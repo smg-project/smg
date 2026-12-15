@@ -274,6 +274,7 @@ fn a_candidate_can_stop_without_taking_the_lease_while_a_decider_works() {
                 holder: String::new(),
                 term: 2,
                 looked: true,
+                takeovers: [0; 2],
             }
         );
     });

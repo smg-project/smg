@@ -49,6 +49,7 @@ async fn a_streaks_wait_ends_at_the_step_that_names_another_holder() {
         holder: holder.to_owned(),
         term,
         looked: true,
+        takeovers: [0; 2],
     };
     let (standing, mut steps) = watch::channel(stands("a@h:1", 1));
     // A step that names the same holder: the wait runs out.
@@ -327,6 +328,7 @@ impl Bed {
             holder: format!("{id}@{}", self.addr),
             term,
             looked: true,
+            takeovers: [0; 2],
         }
     }
 }
@@ -1417,6 +1419,7 @@ async fn the_loop_leaves_a_stream_once_the_lease_names_another_leader_or_this_re
         holder: OWN.to_owned(),
         term: 4,
         looked: true,
+        takeovers: [0; 2],
     };
     standing.send_replace(own.clone());
     assert_eq!(third.frame().await, None, "a leader follows nobody");
@@ -1434,6 +1437,7 @@ pub(super) fn nobody(term: u64) -> ElectionObservation {
         holder: String::new(),
         term,
         looked: true,
+        takeovers: [0; 2],
     }
 }
 
@@ -1879,6 +1883,7 @@ async fn a_replica_that_led_is_not_synced_before_a_frame_of_its_present_leader()
         holder: OWN.to_owned(),
         term: 3,
         looked: true,
+        takeovers: [0; 2],
     });
     assert_eq!(second.frame().await, None, "a leader follows nobody");
     assert!(!held(), "a replica that led holds no frame");

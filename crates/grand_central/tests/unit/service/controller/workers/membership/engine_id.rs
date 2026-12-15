@@ -1,17 +1,11 @@
-//! The engine's KV transfer id at a registration call. A row holds the id
-//! its worker's engine reported last: here a probe's read wrote it, as the
-//! controller's health adapter has it written. A `RegisterWorker` that stays
-//! in the row's life and is silent of the id keeps the row's, by the worker
-//! host's own function, so equal facts answer the row unmoved. A `REPLACE`
-//! starts another life and takes its own labels whole.
+//! Within a row's life, an omitted KV transfer ID preserves that rank's last ID if it fits
+//! the registration bounds. This happens before comparing facts. An explicit label wins.
+//! `REPLACE` starts a new life even for equal facts and takes the supplied labels.
 
 use super::*;
 
-/// The label a row holds its worker's engine id under.
 const LABEL: &str = "kv_engine_id";
 
-/// A registration of `spec` under one label, `tier`, and silent of the
-/// engine's id.
 fn tiered(spec: proto::WorkerSpec, tier: &str) -> proto::WorkerSpec {
     proto::WorkerSpec {
         labels: [("tier".to_owned(), tier.to_owned())].into(),
@@ -19,10 +13,7 @@ fn tiered(spec: proto::WorkerSpec, tier: &str) -> proto::WorkerSpec {
     }
 }
 
-/// The engine of the worker under `key` reports `id`: a health loop's read
-/// leaves it in force on the row's object, and the holder writes the row
-/// again under `term`, as the health adapter has it written behind a probe
-/// that passes. Answers the row as that write left it.
+/// Mirror a successful probe by refreshing the object before the holder writes the row.
 fn engine_reports(
     store: &MemoryStore,
     door: &MembershipCalls,
@@ -45,23 +36,16 @@ fn engine_reports(
     written
 }
 
-/// The id `row` holds.
 fn engine_id(row: &WorkerRow) -> Option<&str> {
     row.facts.labels.get(LABEL).map(String::as_str)
 }
 
-/// The id the object of the row under `key` was built with.
 fn built_with(door: &MembershipCalls, row: &WorkerRow) -> Option<String> {
     let held = door.objects.object(row.id).expect("the row's object");
     let worker = door.objects.registry().get(&held).expect("it stands");
     worker.metadata().spec.kv_engine_id.clone()
 }
 
-/// A registration call stated again, equal but silent of the engine's id,
-/// over a row whose id a probe wrote: the call keeps the row's id, so the
-/// facts are equal. The answer is the row unmoved, with its id. The row
-/// keeps its revision, the store tells no event, and the registry keeps its
-/// object and tells none.
 #[test]
 fn a_registration_call_stated_again_silent_of_the_engine_id_answers_the_row_unmoved() {
     let (store, door) = door();
@@ -90,10 +74,6 @@ fn a_registration_call_stated_again_silent_of_the_engine_id_answers_the_row_unmo
     kept();
 }
 
-/// A registration call that changes another label and is silent of the
-/// engine's id writes the row in place, and the id stands on the row and on
-/// the object laid of it. A call that states the label is of record:
-/// another value is written.
 #[test]
 fn a_registration_call_in_place_silent_of_the_engine_id_keeps_the_rows() {
     let (store, door) = door();
@@ -122,9 +102,6 @@ fn a_registration_call_in_place_silent_of_the_engine_id_keeps_the_rows() {
     assert_eq!(built_with(&door, &another).as_deref(), Some("engine-2"));
 }
 
-/// A `REPLACE` starts the URL's next life whatever its facts, and that life
-/// takes its registration's labels whole: the id the old life's row held
-/// does not cross.
 #[test]
 fn a_replacing_call_silent_of_the_engine_id_takes_its_own_labels_whole() {
     let (store, door) = door();
@@ -146,10 +123,6 @@ fn a_replacing_call_silent_of_the_engine_id_takes_its_own_labels_whole() {
     assert_eq!(built_with(&door, &next), None);
 }
 
-/// A registration call of several ranks, stated again and silent of the
-/// engine's id, keeps each rank's own: every rank answers unmoved and no
-/// row is written. One that changes another label writes each rank in
-/// place, and each keeps the id its own probe wrote.
 #[test]
 fn a_registration_call_of_several_ranks_silent_of_the_engine_id_keeps_each_ranks() {
     use proto::rank_row::Made;
@@ -187,10 +160,7 @@ fn a_registration_call_of_several_ranks_silent_of_the_engine_id_keeps_each_ranks
     }
 }
 
-/// An add that lost its lead behind its first rank is the same add at the
-/// next leader's door, where a probe wrote the engine's id onto the rank
-/// that stood meanwhile: the add is silent of the id, the rank answers
-/// unmoved with it, and the ranks the add left are registered.
+/// A probe can add the ID between attempts without conflicting with this retry that omits it.
 #[test]
 fn an_add_called_again_over_a_rank_a_probe_wrote_the_engine_id_onto_lays_the_rest() {
     use proto::rank_row::Made;

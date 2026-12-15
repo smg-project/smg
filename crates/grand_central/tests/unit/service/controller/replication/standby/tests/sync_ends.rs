@@ -621,8 +621,8 @@ async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_le
         );
         let took = b.tick(late).expect("the take");
         assert_eq!(
-            (took, b.took_unsynced()),
-            (TickOutcome::Acquired { term: 2 }, true)
+            (took, b.took_unsynced(), b.took_over()),
+            (TickOutcome::Acquired { term: 2 }, true, Some(false))
         );
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);

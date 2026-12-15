@@ -126,6 +126,8 @@ pub(crate) struct Sample {
     pub(crate) synced: bool,
     /// How many times this replica asked its leader to be restored.
     pub(crate) restores: u64,
+    /// This replica's takeovers of the lease, not synced first.
+    pub(crate) takeovers: [u64; 2],
 }
 
 impl From<State> for Sample {
@@ -135,6 +137,7 @@ impl From<State> for Sample {
             lag: None,
             synced: false,
             restores: 0,
+            takeovers: [0; 2],
         }
     }
 }
@@ -248,11 +251,13 @@ impl Readiness {
             (lapse, fence_turn) => lapse.or(fence_turn),
         };
         let restores = self.lag.asks();
+        let takeovers = self.steps.borrow().takeovers;
         let sample = Sample {
             state,
             lag,
             synced,
             restores,
+            takeovers,
         };
         (sample, turn)
     }
