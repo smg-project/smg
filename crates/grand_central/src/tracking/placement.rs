@@ -72,9 +72,9 @@ use smg_worker::registry::Generation;
 #[cfg(feature = "follower")]
 use super::lease::{LeaseId, Said};
 use super::{
+    ahead_guard::AheadGuard,
     decision_guard::{micros, DecisionGuard},
     lease::{Outcome, Side},
-    placed::AheadGuard,
     rank_credit::{RankSend, SendSize},
 };
 use crate::{
