@@ -95,7 +95,10 @@ use self::{
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
     document::operator::spec_file::SpecFile,
-    service::elector::{Elector, Fence},
+    service::{
+        elector::{Elector, Fence},
+        protocol::{ANSWER_WAIT, KEEPALIVE},
+    },
     stages::registry::StageRegistry,
     store::MemoryStore,
     worker_host::{KvFeed, KvTables, Members, Objects},
@@ -347,7 +350,9 @@ impl Controller {
         let mut listeners = Vec::with_capacity(config.listeners.len());
         for listener in &config.listeners {
             let name = listener.name.clone();
-            let mut server = Server::builder();
+            let mut server = Server::builder()
+                .http2_keepalive_interval(Some(KEEPALIVE))
+                .http2_keepalive_timeout(Some(ANSWER_WAIT));
             let tls = if let Some(tls) = &listener.tls {
                 let material = tls::Material::read(tls)
                     .await
