@@ -40,6 +40,7 @@ use std::{
     cell::{Cell, RefCell},
     fmt,
     future::poll_fn,
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1131,18 +1132,81 @@ impl InProcess {
         }
         owes
     }
+}
 
-    /// Restates a worker whose listed `sent.in_flight` guard dropped without
-    /// eviction so `Restated` stays in sync with `Listed::live_guards` for
-    /// subsequent preemption lookahead, and wakes waiting tickets if this drop
+/// What a guard the engine keeps on a worker's load tells it as the guard
+/// goes. The guard knows this and not the engine.
+pub(crate) trait LoadReleased: Sync {
+    /// An unlisted guard of `(worker, rank)` dropped.
+    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16);
+
+    /// A listed `sent.in_flight` guard of `went` dropped, on `listed` of
+    /// `room`. An evicted listing hands its room. Otherwise the worker is
+    /// restated so `Restated` stays in sync with `Listed::live_guards` for
+    /// subsequent preemption lookahead, and waiting tickets wake if this drop
     /// reopened the worker.
-    fn restate_guard_drop(&self, went: &Target) {
+    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target);
+
+    /// The id of the engine's `sent.in_flight` wake, held off while a listed
+    /// guard's load falls.
+    fn in_flight_wake_id(&self) -> usize;
+}
+
+impl LoadReleased for InProcess {
+    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16) {
+        Self::in_flight_guard_dropped(self, worker, rank);
+    }
+
+    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
+        if listed.was_put_out() {
+            self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
+            return;
+        }
         let (rooms, now) = (self.in_force(), Instant::now());
         if let Some(admitted) = rooms.spec.engine().admitted() {
             if admitted.restated_of(went, &self.clock, now) {
                 self.tickets.reported(&*rooms, now);
             }
         }
+    }
+
+    fn in_flight_wake_id(&self) -> usize {
+        Self::in_flight_wake_id(self)
+    }
+}
+
+/// Drop-side release hook for an unlisted `WorkerLoadGuard` whose lifetime is
+/// tracked independently of its placement's end (standalone `Placement::guard`
+/// / `Placement::guard_ahead` guards, unpaired `Placed::ahead` guards, and
+/// extra guards 2..N on an unlisted placement): rejudges the worker's live
+/// `sent.in_flight` members and wakes owed tickets behind
+/// `worker.decrement_load()`. Where the placement's end also runs, the second
+/// rejudge is an idempotent no-op.
+pub(crate) struct InFlightDrop {
+    door: &'static dyn LoadReleased,
+    worker: WorkerId,
+    rank: u16,
+}
+
+impl InFlightDrop {
+    pub(crate) fn new(door: &'static dyn LoadReleased, worker: WorkerId, rank: u16) -> Self {
+        Self { door, worker, rank }
+    }
+
+    pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
+        ptr::addr_eq(self.door, door) && self.worker == worker && self.rank == rank
+    }
+}
+
+impl GuardKept for InFlightDrop {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+impl Drop for InFlightDrop {
+    fn drop(&mut self) {
+        self.door.in_flight_dropped(self.worker, self.rank);
     }
 }
 
@@ -1151,7 +1215,7 @@ impl InProcess {
 /// `worker.decrement_load()` and dropping an evicted request restates the
 /// worker and hands its room once to the current in-force room.
 pub(crate) struct GuardHold {
-    door: &'static InProcess,
+    door: &'static dyn LoadReleased,
     room: Arc<LoadLimits>,
     listed: Arc<Listed>,
     target: Target,
@@ -1161,7 +1225,7 @@ pub(crate) struct GuardHold {
 
 impl GuardHold {
     pub(super) fn new(
-        door: &'static InProcess,
+        door: &'static dyn LoadReleased,
         room: Arc<LoadLimits>,
         listed: Arc<Listed>,
         worker: WorkerId,
@@ -1219,16 +1283,8 @@ impl GuardKept for GuardHold {
 impl Drop for GuardHold {
     fn drop(&mut self) {
         self.before_release();
-        if self.listed.was_put_out() {
-            self.door.hand_evicted_room(
-                &self.room,
-                &self.listed,
-                Some(&self.target),
-                self.listed.live_guards() == 0,
-            );
-        } else {
-            self.door.restate_guard_drop(&self.target);
-        }
+        self.door
+            .listed_guard_dropped(&self.room, &self.listed, &self.target);
     }
 }
 
