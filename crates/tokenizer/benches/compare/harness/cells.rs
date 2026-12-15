@@ -573,6 +573,8 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         vec![1f64; reps * ids.len()]
     };
     step_ns.clear();
+    // The stepped figure: each stream timed whole, one clock read before its first id and one after its
+    // end, so the figure is the stream's own cost and no clock read sits inside it.
     let mut streamed = String::new();
     let faults0 = minor_faults();
     for _ in 0..reps {
@@ -580,14 +582,25 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         streamed.clear();
         let t0 = Instant::now();
         for &id in &ids {
-            let t1 = Instant::now();
             s.step(id, &mut streamed).expect("step");
-            step_ns.push(t1.elapsed().as_nanos() as f64);
         }
         s.finish(&mut streamed).expect("finish");
         inc_total.push(t0.elapsed().as_nanos() as f64 / n);
     }
     let inc_faults = minor_faults().saturating_sub(faults0);
+    // The step samples: separate streams of the same ids, each step timed on its own. These streams carry
+    // the clock reads, so they give the time of a step and stay out of the stepped figure.
+    let mut sampled = String::new();
+    for _ in 0..reps {
+        let mut s = tok.stream(skip);
+        sampled.clear();
+        for &id in &ids {
+            let t1 = Instant::now();
+            s.step(id, &mut sampled).expect("step");
+            step_ns.push(t1.elapsed().as_nanos() as f64);
+        }
+        s.finish(&mut sampled).expect("finish");
+    }
     // first delta: a fresh stream fed ids until the first non-empty text
     let fd_reps = reps * 10;
     let mut fd = Vec::with_capacity(fd_reps);
@@ -611,7 +624,7 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         "inc_ns_per_tok": stats(&inc_total),
         "step_ns": stats(&step_ns),
         "first_delta_ns": stats(&fd), "first_delta_ids": fed,
-        "inc_eq_full": streamed == full_text,
+        "inc_eq_full": streamed == full_text && sampled == full_text,
         "backend": tok.backend(),
     }));
 }
