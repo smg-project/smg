@@ -32,9 +32,33 @@ def _run_scheduler_process(
     """SGLang 0.5.21's `run_scheduler_process` signature."""
 
 
+def _run_scheduler_process_0520(
+    server_args,
+    port_args,
+    gpu_id,
+    tp_rank,
+    attn_cp_rank,
+    moe_dp_rank,
+    moe_ep_rank,
+    pp_rank,
+    dp_rank,
+    pipe_writer,
+    display_tp_rank=None,
+    display_dp_rank=None,
+    display_moe_ep_rank=None,
+):
+    """SGLang 0.5.19 and 0.5.20's `run_scheduler_process` signature."""
+
+
 @pytest.fixture
 def scheduler_launcher_mod(monkeypatch):
     """Load scheduler_launcher.py without importing the SGLang engine."""
+    return _load_scheduler_launcher(monkeypatch, _run_scheduler_process)
+
+
+def _load_scheduler_launcher(monkeypatch, run_scheduler_process, engine=None):
+    """Load scheduler_launcher.py against stub SGLang modules. With no `engine`
+    module given, an import of `sglang.srt.entrypoints.engine` fails."""
 
     class TorchMemorySaverAdapter:
         @staticmethod
@@ -56,7 +80,7 @@ def scheduler_launcher_mod(monkeypatch):
         ),
         "sglang.srt.managers.scheduler": _module(
             "sglang.srt.managers.scheduler",
-            run_scheduler_process=_run_scheduler_process,
+            run_scheduler_process=run_scheduler_process,
         ),
         "sglang.srt.server_args": _module(
             "sglang.srt.server_args",
@@ -75,6 +99,11 @@ def scheduler_launcher_mod(monkeypatch):
             TorchMemorySaverAdapter=TorchMemorySaverAdapter,
         ),
     }
+    if engine is not None:
+        stubs["sglang.srt.entrypoints"] = _module("sglang.srt.entrypoints")
+        stubs["sglang.srt.entrypoints.engine"] = engine
+    else:
+        monkeypatch.setitem(sys.modules, "sglang.srt.entrypoints.engine", None)
     for name, module in stubs.items():
         monkeypatch.setitem(sys.modules, name, module)
 
@@ -360,3 +389,97 @@ def test_a_scheduler_process_that_dies_before_its_ready_report_fails_the_launch(
 
     assert len(Process.instances) == 1
     assert Process.instances[0].terminated or not Process.instances[0].is_alive()
+
+
+def _start_ranks(monkeypatch, launcher, **overrides):
+    """Run the direct TP/PP launch with stub processes; return the args of each rank."""
+
+    class Reader:
+        def poll(self, _timeout=None):
+            return True
+
+        def recv(self):
+            return {"status": "ready"}
+
+    class Process:
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.instances.append(self)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(launcher.mp, "set_start_method", lambda *_args, **_kw: None)
+    monkeypatch.setattr(
+        launcher.mp,
+        "Pipe",
+        lambda **_kwargs: (Reader(), SimpleNamespace(close=lambda: None)),
+    )
+    monkeypatch.setattr(launcher.mp, "Process", Process)
+    server_args = SimpleNamespace(
+        resolve_once=lambda: None,
+        check_server_args=lambda: None,
+        dp_size=1,
+        ep_join_mode=None,
+        enable_memory_saver=False,
+        nnodes=1,
+        pp_size=1,
+        tp_size=2,
+        node_rank=0,
+        base_gpu_id=0,
+        gpu_id_step=1,
+    )
+    for key, value in overrides.items():
+        setattr(server_args, key, value)
+    launcher.launch_scheduler_process_only(server_args, port_args=object())
+    return [proc.kwargs["args"] for proc in Process.instances]
+
+
+def test_sglang_0520_schedulers_get_the_attention_and_moe_ranks(monkeypatch):
+    # #12377: SGLang 0.5.19 and 0.5.20 declare attn_cp_rank, moe_dp_rank and
+    # moe_ep_rank before pp_rank. The launcher takes them from the release's
+    # own engine helper, per tp_rank.
+    computed = []
+
+    def compute_parallelism_ranks(tp_rank):
+        computed.append(tp_rank)
+        return (100 + tp_rank, 200 + tp_rank, 300 + tp_rank)
+
+    engine = _module(
+        "sglang.srt.entrypoints.engine",
+        _compute_parallelism_ranks=compute_parallelism_ranks,
+    )
+    launcher = _load_scheduler_launcher(monkeypatch, _run_scheduler_process_0520, engine)
+
+    rank_args = _start_ranks(monkeypatch, launcher, tp_size=2, pp_size=2)
+
+    signature = inspect.signature(_run_scheduler_process_0520)
+    placed = []
+    for args in rank_args:
+        bound = signature.bind(*args).arguments
+        tp_rank = bound["tp_rank"]
+        assert bound["attn_cp_rank"] == 100 + tp_rank
+        assert bound["moe_dp_rank"] == 200 + tp_rank
+        assert bound["moe_ep_rank"] == 300 + tp_rank
+        assert bound["dp_rank"] is None
+        assert bound["pipe_writer"] is not None
+        assert not {"display_tp_rank", "display_dp_rank", "display_moe_ep_rank"} & bound.keys()
+        placed.append((bound["pp_rank"], tp_rank, bound["gpu_id"]))
+    assert placed == [(0, 0, 0), (0, 1, 1), (1, 0, 2), (1, 1, 3)]
+    assert computed == [0, 1, 0, 1]
+
+
+def test_sglang_0521_schedulers_do_not_reach_for_the_engine_helper(
+    monkeypatch, scheduler_launcher_mod
+):
+    # 0.5.21 removed `_compute_parallelism_ranks`; the stub engine import fails,
+    # so a launcher that loads and starts its ranks never asked for it.
+    assert scheduler_launcher_mod._compute_parallelism_ranks is None
+    signature = inspect.signature(_run_scheduler_process)
+    for args in _start_ranks(monkeypatch, scheduler_launcher_mod, tp_size=2):
+        assert len(args) == 7
+        bound = signature.bind(*args).arguments
+        assert bound["dp_rank"] is None
+        assert not {"display_tp_rank", "display_dp_rank", "display_moe_ep_rank"} & bound.keys()

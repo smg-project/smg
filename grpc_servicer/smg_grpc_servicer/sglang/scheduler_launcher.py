@@ -5,6 +5,7 @@ This module handles launching and managing scheduler processes for the gRPC serv
 including tensor parallelism, pipeline parallelism, and data parallelism configurations.
 """
 
+import inspect
 import logging
 import multiprocessing as mp
 import os
@@ -23,6 +24,33 @@ from smg_grpc_servicer.rust_lifecycle import READY_POLL_SECS
 from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV
 
 logger = logging.getLogger(__name__)
+
+# SGLang 0.5.19 and 0.5.20 take the attention-CP and MoE ranks from the launcher,
+# computed by their engine's own helper; 0.5.21 dropped them and derives them itself.
+if "attn_cp_rank" in inspect.signature(run_scheduler_process).parameters:
+    from sglang.srt.entrypoints.engine import _compute_parallelism_ranks
+else:
+    _compute_parallelism_ranks = None
+
+
+def _scheduler_process_args(server_args, port_args, gpu_id, tp_rank, pp_rank, writer) -> tuple:
+    """Positional arguments of `run_scheduler_process` for one rank, in the
+    running release's order."""
+    if _compute_parallelism_ranks is None:
+        return (server_args, port_args, gpu_id, tp_rank, pp_rank, None, writer)
+    attn_cp_rank, moe_dp_rank, moe_ep_rank = _compute_parallelism_ranks(tp_rank)
+    return (
+        server_args,
+        port_args,
+        gpu_id,
+        tp_rank,
+        attn_cp_rank,
+        moe_dp_rank,
+        moe_ep_rank,
+        pp_rank,
+        None,  # dp_rank
+        writer,
+    )
 
 
 class SchedulerStartError(RuntimeError):
@@ -170,18 +198,10 @@ def _start_scheduler_processes(
                     + (tp_rank % tp_size_per_node) * cfg.gpu_id_step
                 )
 
-                # Create scheduler process. The scheduler derives the attention and MoE
-                # ranks itself from tp_rank and pp_rank.
                 proc = mp.Process(
                     target=run_scheduler_with_signal_handling,
-                    args=(
-                        server_args,
-                        port_args,
-                        gpu_id,
-                        tp_rank,
-                        pp_rank,
-                        None,  # dp_rank
-                        writer,
+                    args=_scheduler_process_args(
+                        server_args, port_args, gpu_id, tp_rank, pp_rank, writer
                     ),
                 )
 
