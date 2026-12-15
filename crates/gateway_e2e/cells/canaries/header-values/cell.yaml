@@ -1,0 +1,46 @@
+shows: A canary header of two values takes the requests that carry either value, and leaves a third value and a request with no header.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Counts of 2, 4, 3 and 8: only 2 + 4 make the canary's 6, and only
+  # 3 + 8 make the 11 left, so a send taken wrongly moves both totals.
+  - send: { as: blue, count: 2, headers: { x-canary: blue } }
+  - send: { as: green, count: 4, headers: { x-canary: green } }
+  - send: { as: red, count: 3, headers: { x-canary: red } }
+  - send: { as: bare, count: 8 }
+
+expect:
+  # Even counts: the canary's turns split each of its sends evenly.
+  - answers:
+      of: blue
+      status: 200
+      worker: { a: 1, b: 1 }
+  - answers:
+      of: green
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - answers:
+      of: red
+      status: 200
+      one_worker: true
+  - answers:
+      of: bare
+      status: 200
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 11
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 17
