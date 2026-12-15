@@ -1342,6 +1342,7 @@ pub(crate) mod tests {
         }
         dec.pending.bytes.extend_from_slice(piece.as_bytes());
         if !dec.pending.settled() {
+            dec.fast_limit = 0;
             return Ok(None);
         }
         let text = match String::from_utf8_lossy(&dec.pending.bytes) {
@@ -1354,6 +1355,7 @@ pub(crate) mod tests {
             }
         };
         dec.pending.clear();
+        dec.fast_limit = active_limit(dec.skip_special_tokens);
         Ok(Some(text))
     }
 
@@ -1383,6 +1385,12 @@ pub(crate) mod tests {
             .expect("a two-byte lead");
         let last = table.ids() - 1;
         let state = |dec: &ByteLevelIncremental| {
+            let expected_limit = if dec.pending.bytes.is_empty() {
+                active_limit(dec.skip_special_tokens)
+            } else {
+                0
+            };
+            assert_eq!(dec.fast_limit, expected_limit);
             (
                 dec.pending.bytes.clone(),
                 dec.pending.checked,
@@ -1566,6 +1574,83 @@ pub(crate) mod tests {
             assert_eq!(feed_all(&mut dec, &[stray, h]), "\u{FFFD}h");
             assert!(dec.reported, "step_into={use_step_into}");
             assert_eq!(dec.fed, 2, "step_into={use_step_into}");
+        }
+    }
+
+    /// Every bit field of [`Entry`] round-trips at its exact boundary, and an
+    /// entry or table past the 24-bit length limit or the 32-bit store-offset
+    /// limit declines cleanly instead of truncating.
+    #[test]
+    fn packed_entry_round_trips_at_limits_and_declines_past_them() {
+        for flag in [BYTES, TEXT, SPECIAL_TEXT, SPECIAL_BYTES] {
+            let at_max_len = Entry::try_new(flag, 0, MAX_ENTRY_LEN).expect("max length fits");
+            assert_eq!(at_max_len.flag(), flag);
+            assert_eq!(at_max_len.start(), 0);
+            assert_eq!(at_max_len.len(), MAX_ENTRY_LEN);
+            assert!(Entry::try_new(flag, 0, MAX_ENTRY_LEN + 1).is_none());
+
+            let start = (u32::MAX as usize) - 16;
+            let at_max_end = Entry::try_new(flag, start, u32::MAX as usize).expect("u32::MAX fits");
+            assert_eq!(at_max_end.flag(), flag);
+            assert_eq!(at_max_end.start(), start);
+            assert_eq!(at_max_end.len(), 16);
+            assert!(Entry::try_new(flag, start, u32::MAX as usize + 1).is_none());
+            assert!(Entry::try_new(flag, u32::MAX as usize + 1, u32::MAX as usize + 2).is_none());
+        }
+
+        // A builder pushed a token past MAX_ENTRY_LEN (both text and bytes)
+        // declines the table so the loader falls back to the library decoder.
+        for special in [false, true] {
+            let mut text_over = ByteLevelTableBuilder::with_capacity(2);
+            text_over.push(b"ok", false);
+            text_over.push(&vec![b'a'; MAX_ENTRY_LEN + 1], special);
+            assert!(
+                text_over.finish().is_none(),
+                "text overflow, special={special}"
+            );
+
+            let mut byte_over = ByteLevelTableBuilder::with_capacity(2);
+            byte_over.push(b"ok", false);
+            let mut invalid = vec![b'a'; MAX_ENTRY_LEN + 1];
+            invalid[0] = 0xFF;
+            byte_over.push(&invalid, special);
+            assert!(
+                byte_over.finish().is_none(),
+                "byte overflow, special={special}"
+            );
+
+            // Exact MAX_ENTRY_LEN fits without truncation.
+            let mut at_limit = ByteLevelTableBuilder::with_capacity(1);
+            at_limit.push(&vec![b'x'; MAX_ENTRY_LEN], special);
+            let table = at_limit.finish().expect("exact MAX_ENTRY_LEN fits");
+            assert_eq!(table.token_bytes(0).expect("id 0").0.len(), MAX_ENTRY_LEN);
+        }
+    }
+
+    /// Reusing a decoder after `finish_into` restores `fast_limit` so whole
+    /// tokens take the fast road again and produce the same bytes as a fresh
+    /// stream.
+    #[test]
+    fn finish_into_restores_fast_road_for_reuse() {
+        let tokenizer = byte_level_tokenizer();
+        let table = ByteLevelTable::build(&tokenizer).expect("byte-level table");
+        let lead = tokenizer.token_to_id(&byte_token(0xE2)).expect("lead");
+        let hello = tokenizer.token_to_id("hello").expect("hello");
+        let special = tokenizer.token_to_id(SPECIAL).expect("special");
+
+        for skip in [false, true] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!dec.step_into(lead, &mut out).expect("lead"));
+            assert_eq!(dec.fast_limit, 0);
+            assert!(!dec.finish_into(&mut out).expect("finish drops cut lead"));
+            assert_eq!(dec.fast_limit, active_limit(skip));
+            assert!(dec.step_into(hello, &mut out).expect("hello after finish"));
+            let sp = dec
+                .step_into(special, &mut out)
+                .expect("special after finish");
+            assert_eq!(sp, !skip);
+            assert_eq!(out, if skip { "hello" } else { "hello<|im_end|>" });
         }
     }
 
@@ -2101,6 +2186,80 @@ pub(crate) mod tests {
             assert_eq!(decoder.step(lead).expect("step"), "");
             assert_eq!(decoder.step(hello).expect("step"), "\u{FFFD}hello");
             assert_eq!(decoder.step(hello).expect("step"), "hello");
+        }
+    }
+
+    /// Inline skipped-special and absent-id checks on both `step_into` and
+    /// `step`: a skipped special emits nothing and leaves withheld bytes
+    /// intact (so the following continuation byte still completes the split
+    /// character); an absent id (both a sparse table hole and an id past the
+    /// table) is dropped under `UnknownId::Drop` without disturbing withheld
+    /// bytes and returns `Err` under `UnknownId::Reject`.
+    #[test]
+    fn inline_skip_and_absent_paths_preserve_withheld_and_reject_unknown() {
+        let mut b = ByteLevelTableBuilder::with_capacity(6);
+        b.push(b"hi", false); // 0: TEXT
+        b.push(b"<|s|>", true); // 1: SPECIAL_TEXT
+        b.push(&[0xC3], false); // 2: BYTES (2-byte UTF-8 lead for U+00E9 'é')
+        b.push(&[0xA9], false); // 3: BYTES (continuation byte)
+        b.push_absent(); // 4: ABSENT hole inside table
+        b.push(&[0xE2], true); // 5: SPECIAL_BYTES
+        let table = b.finish().expect("fits");
+        let absent_past = 99u32;
+
+        // 1. Skipped special emits nothing and preserves withheld bytes on both APIs.
+        for skip_id in [1u32, 5u32] {
+            let mut d_into = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!d_into.step_into(skip_id, &mut out).expect("skip empty"));
+            assert!(out.is_empty());
+            assert!(!d_into.step_into(2, &mut out).expect("lead"));
+            assert_eq!(d_into.fast_limit, 0);
+            assert!(!d_into
+                .step_into(skip_id, &mut out)
+                .expect("skip while withheld"));
+            assert_eq!(d_into.pending(), &[0xC3]);
+            assert_eq!(d_into.fast_limit, 0);
+            assert!(d_into.step_into(3, &mut out).expect("cont"));
+            assert_eq!(out, "é");
+            assert_eq!(d_into.fast_limit, 1);
+
+            let mut d_own = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            assert_eq!(d_own.step(skip_id).expect("own skip"), "");
+            assert_eq!(d_own.step(2).expect("own lead"), "");
+            assert_eq!(d_own.step(skip_id).expect("own skip withheld"), "");
+            assert_eq!(d_own.pending(), &[0xC3]);
+            assert_eq!(d_own.step(3).expect("own cont"), "é");
+        }
+
+        // 2. Absent id (in-table hole and past-end) drops under Drop preserving
+        // withheld bytes, and errors under Reject without touching `out` or `pending`.
+        for absent in [4u32, absent_past] {
+            let mut drop_into =
+                ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!drop_into.step_into(2, &mut out).expect("lead"));
+            assert!(!drop_into.step_into(absent, &mut out).expect("drop absent"));
+            assert_eq!(drop_into.pending(), &[0xC3]);
+            assert!(drop_into.step_into(3, &mut out).expect("cont"));
+            assert_eq!(out, "é");
+
+            let mut drop_own = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            assert_eq!(drop_own.step(2).expect("lead"), "");
+            assert_eq!(drop_own.step(absent).expect("own drop"), "");
+            assert_eq!(drop_own.step(3).expect("cont"), "é");
+
+            let mut rej_into =
+                ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Reject);
+            let mut out = String::from("keep");
+            assert!(!rej_into.step_into(2, &mut out).expect("lead"));
+            assert!(rej_into.step_into(absent, &mut out).is_err());
+            assert_eq!(out, "keep");
+            assert_eq!(rej_into.pending(), &[0xC3]);
+
+            let mut rej_own =
+                ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Reject);
+            assert!(rej_own.step(absent).is_err());
         }
     }
 }
