@@ -85,7 +85,9 @@ pub fn kv_cache_cleared() -> KvCacheEvent {
 }
 
 /// `inner` behind a count, in `reads`, of its metadata reads: what a test
-/// counts the workers a read touches with.
+/// counts the workers a read touches with. Only the required `Worker`
+/// methods reach `inner`; the rest keep the trait's defaults, so a setter such
+/// as `set_overloaded` has no effect here.
 pub fn counted(inner: BasicWorker, reads: Arc<AtomicUsize>) -> Arc<dyn Worker> {
     Arc::new(CountedWorker { inner, reads })
 }

@@ -77,7 +77,7 @@ use crate::{
     },
     middleware::{tenant_resolution::TenantResolutionState, RouteRequestMeta, TenantKey},
     routers::{
-        common::test_support::fast_retry_config,
+        common::{snapshot::test_support::counted, test_support::fast_retry_config},
         error::extract_error_code_from_response,
         grpc::backend_client::BasicWorkerBuilder,
         inference_pool::{InferencePoolScope, PoolTlsContext},
@@ -880,4 +880,32 @@ async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_wor
         extract_error_code_from_response(&tx_resp),
         WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
     );
+}
+
+/// The pool that holds the model's last worker is not the one asked.
+#[test]
+fn a_transcription_refused_for_its_pool_reads_no_worker_at_any_fleet_size() {
+    for workers in [8, 512] {
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, Vec::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        for port in 0..workers {
+            let pool = (port + 1 == workers).then_some("ml/pool-a");
+            let worker = pool_worker(&format!("http://127.0.0.1:{}", 9000 + port), pool);
+            let entry = counted(worker, Arc::clone(&reads));
+            router.worker_registry.register(entry).unwrap();
+        }
+        let key = InferencePoolKey::new("ml", "pool-empty").unwrap();
+        let scope = InferencePoolScope::new(key, None);
+        let own = placement::OwnPlacer(router.policy_registry.engine());
+        reads.store(0, Ordering::Relaxed);
+        let refusal = router.select_transcription_worker(
+            own,
+            None,
+            MODEL,
+            PlacementInputs::default(),
+            Some(&scope),
+        );
+        assert!(refusal.is_err());
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "{workers} workers");
+    }
 }

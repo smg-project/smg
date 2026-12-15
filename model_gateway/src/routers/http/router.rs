@@ -103,7 +103,9 @@ use crate::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
                 request_timeout_response, RetryExecutor,
             },
-            snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{
+                BodyFacts, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
+            },
             sse_rechunk::{NoopObserver, RechunkPolicy, SseRechunker},
             stream::GuardedStream,
             worker_selection::{SelectWorkerRequest, WorkerSelector},
@@ -2111,18 +2113,8 @@ impl Router {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if let Some(pool) = scope {
-            if snapshot
-                .routing()
-                .inference_pool(pool.key())
-                .is_none_or(|c| c.http() == 0)
-            {
-                return Err(self.report_refusal(
-                    "Router::route_multipart_transcription",
-                    model_id,
-                    pool_unavailable(format!(
-                        "No eligible workers in InferencePool {pool} for model '{model_id}'"
-                    )),
-                ));
+            if let Some(refusal) = self.refuse_empty_pool(&snapshot, pool, model_id) {
+                return Err(refusal);
             }
         } else if all_workers.is_empty() {
             return Err(self.no_transcription_pool(model_id));
@@ -2172,18 +2164,8 @@ impl Router {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             let pool_workers = snapshot.pool(pool);
             if let Some(scope) = attempt.scope {
-                if snapshot
-                    .routing()
-                    .inference_pool(scope.key())
-                    .is_none_or(|c| c.http() == 0)
-                {
-                    return Err(self.report_refusal(
-                        "Router::route_multipart_transcription",
-                        model_id,
-                        pool_unavailable(format!(
-                            "No eligible workers in InferencePool {scope} for model '{model_id}'"
-                        )),
-                    ));
+                if let Some(refusal) = self.refuse_empty_pool(&snapshot, scope, model_id) {
+                    return Err(refusal);
                 }
             } else if pool_workers.is_empty() {
                 return Err(self.no_transcription_pool(model_id));
@@ -2254,6 +2236,26 @@ impl Router {
                 asked_again: false,
                 missed: None,
             })
+        })
+    }
+
+    /// The refusal of a transcription scoped to a pool that holds no HTTP
+    /// worker of the model, read by the pool's key from `snapshot`.
+    fn refuse_empty_pool(
+        &self,
+        snapshot: &ModelWorkerSnapshot,
+        scope: &InferencePoolScope,
+        model_id: &str,
+    ) -> Option<Response> {
+        let counts = snapshot.routing().inference_pool(scope.key());
+        counts.is_none_or(|pool| pool.http() == 0).then(|| {
+            self.report_refusal(
+                "Router::route_multipart_transcription",
+                model_id,
+                pool_unavailable(format!(
+                    "No eligible workers in InferencePool {scope} for model '{model_id}'"
+                )),
+            )
         })
     }
 

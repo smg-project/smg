@@ -382,12 +382,17 @@ impl GrpcRouter {
         // otherwise it would mask a real single-model fleet behind a
         // spurious second entry.
         let resolved_model_id: Cow<'_, str> = if model_id == UNKNOWN_MODEL_ID {
-            let served_models: Vec<String> = self
-                .worker_registry
-                .get_models()
-                .into_iter()
-                .filter(|served| served != UNKNOWN_MODEL_ID)
-                .collect();
+            // More than two keys hold two real models whatever the wildcard
+            // is, so no model is the sole one and none is listed.
+            let served_models: Vec<String> = if self.worker_registry.indexed_model_count() <= 2 {
+                self.worker_registry
+                    .get_models()
+                    .into_iter()
+                    .filter(|served| served != UNKNOWN_MODEL_ID)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             match served_models.as_slice() {
                 [only] => {
                     debug!(
