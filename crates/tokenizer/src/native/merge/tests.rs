@@ -2444,10 +2444,11 @@ fn the_listing_holds_every_token_under_its_id() {
 
 /// A head or tail fragment blocks pre-formation only when every byte of the
 /// fragment matches, whether the piece takes the short or the long segment.
-/// The fragment merges rank ahead of the character's own merges so a wrong
-/// head or tail decision changes the merged ids against the model; every
-/// near-miss shares the boundary byte of a fragment so it passes the rule's
-/// bit filter and reaches the byte compare.
+/// The fragment merges rank ahead of the character's own merges, so a
+/// matching fragment that fails to block changes the merged ids against the
+/// model, while a near-miss blocked by mistake merges to the same ids and
+/// only `answered` catches it; every near-miss shares the boundary byte of a
+/// fragment so it passes the rule's bit filter and reaches the byte compare.
 #[test]
 fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
     let (_, alphabet) = alphabet_vocab();
