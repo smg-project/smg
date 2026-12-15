@@ -57,30 +57,84 @@ static CHAR_BYTES: LazyLock<[Option<u8>; ALPHABET_END]> = LazyLock::new(|| {
     table
 });
 
-/// What the table knows about an id: whether it is in the vocabulary, which
-/// store holds its bytes, and whether `skip_special_tokens` strips it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// Not in the vocabulary.
-    Absent,
-    /// A token kept in decoded text, whole: in the text store.
-    Text,
-    /// A token kept in decoded text, not whole on its own: in the byte store.
-    Bytes,
-    /// A token `skip_special_tokens` strips, in the text store.
-    SpecialText,
-    /// A token `skip_special_tokens` strips, in the byte store.
-    SpecialBytes,
+/// Per-id classification in the low byte of [`Entry`].
+///
+/// Ordered so the hot stream step tests whole-text eligibility, skip policy,
+/// and empty pending state with one unsigned range compare:
+/// `entry.flag().wrapping_sub(TEXT) < fast_limit`, where `fast_limit` is `0`
+/// while bytes are withheld, `1` when skipping special tokens, and `2` when
+/// keeping them.
+const BYTES: u8 = 0;
+const TEXT: u8 = 1;
+const SPECIAL_TEXT: u8 = 2;
+const SPECIAL_BYTES: u8 = 3;
+const ABSENT: u8 = 4;
+
+/// Longest single token byte length [`Entry`] encodes (24 bits, 16 MiB - 1).
+const MAX_ENTRY_LEN: usize = 0xFF_FFFF;
+
+#[inline(always)]
+const fn active_limit(skip_special_tokens: bool) -> u8 {
+    if skip_special_tokens {
+        1
+    } else {
+        2
+    }
 }
 
-impl Kind {
-    fn special(self) -> bool {
-        matches!(self, Self::SpecialText | Self::SpecialBytes)
+/// One id's classification and store span packed into one 64-bit word:
+/// bits `0..8` hold the flag, bits `8..32` the byte length (up to 16 MiB - 1),
+/// and bits `32..64` the store start offset (with `start + len <= u32::MAX`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Entry(u64);
+
+impl Entry {
+    const ABSENT: Self = Self(ABSENT as u64);
+
+    fn try_new(flag: u8, start: usize, end: usize) -> Option<Self> {
+        let len = end.checked_sub(start)?;
+        if end > u32::MAX as usize || len > MAX_ENTRY_LEN {
+            return None;
+        }
+        Some(Self(
+            u64::from(flag) | ((len as u64) << 8) | ((start as u64) << 32),
+        ))
     }
 
-    /// Whether the token's bytes are in the text store.
-    fn text(self) -> bool {
-        matches!(self, Self::Text | Self::SpecialText)
+    #[inline(always)]
+    const fn flag(self) -> u8 {
+        self.0 as u8
+    }
+
+    #[inline(always)]
+    const fn is_absent(self) -> bool {
+        self.flag() == ABSENT
+    }
+
+    #[inline(always)]
+    const fn is_text(self) -> bool {
+        self.flag().wrapping_sub(TEXT) < 2
+    }
+
+    #[inline(always)]
+    const fn is_special(self) -> bool {
+        self.flag().wrapping_sub(SPECIAL_TEXT) < 2
+    }
+
+    #[inline(always)]
+    const fn start(self) -> usize {
+        (self.0 >> 32) as usize
+    }
+
+    #[inline(always)]
+    const fn len(self) -> usize {
+        ((self.0 as u32) >> 8) as usize
+    }
+
+    #[inline(always)]
+    const fn span(self) -> Range<usize> {
+        let start = self.start();
+        start..start + self.len()
     }
 }
 
@@ -109,29 +163,16 @@ impl Piece<'_> {
 /// Built once at load time: by [`ByteLevelTable::build`] for a `tokenizers`
 /// vocabulary whose decoder is exactly `ByteLevel`, through
 /// [`ByteLevelTableBuilder`] for a tiktoken vocabulary, whose ranks are byte
-/// strings already. The tokens that are whole on their own (valid UTF-8 not
-/// ending in U+FFFD: the common case, the step emits them as they are) live
-/// in a text store, so the decoder reads each as `&str` with no validation
-/// per token; the others live in a byte store. About 9 bytes per id plus the
-/// token bytes themselves.
+/// strings already. Tokens that are whole on their own (valid UTF-8 not ending
+/// in U+FFFD) live in the text store so a step emits each as `&str` without
+/// validation; the others live in the byte store. Each id occupies one 8-byte
+/// packed [`Entry`] plus its token bytes.
 #[derive(Default)]
 pub(crate) struct ByteLevelTable {
-    /// `spans[id]` indexes the store `kind[id]` names for token `id`.
-    spans: Vec<(u32, u32)>,
+    /// `entries[id]` packs the flag and store span for token `id` into 8 bytes.
+    entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
-    kind: Vec<Kind>,
-}
-
-/// A store's span as the table keeps it. The spans are `u32` to keep the
-/// table small, and nothing caps a store's size, so a store past 4 GiB is
-/// refused here, at load, rather than served through wrapped spans later.
-fn span(start: usize, end: usize) -> (u32, u32) {
-    assert!(
-        end <= u32::MAX as usize,
-        "the byte-level table's store exceeds what its u32 spans index"
-    );
-    (start as u32, end as u32)
 }
 
 /// The largest id of the vocabulary, added tokens included: the model's as
@@ -155,19 +196,21 @@ pub(crate) fn max_token_id(tokenizer: &HfTokenizer, model_max_id: Option<u32>) -
 
 /// Builds a [`ByteLevelTable`] one id at a time, from 0 up.
 pub(crate) struct ByteLevelTableBuilder {
-    spans: Vec<(u32, u32)>,
+    entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
-    kind: Vec<Kind>,
+    /// Set when any token exceeds [`Entry`]'s length or store-offset bounds,
+    /// causing [`Self::finish`] to decline the table so the loader falls back.
+    overflowed: bool,
 }
 
 impl ByteLevelTableBuilder {
     pub(crate) fn with_capacity(ids: usize) -> Self {
         Self {
-            spans: Vec::with_capacity(ids),
+            entries: Vec::with_capacity(ids),
             text: String::with_capacity(ids * 4),
             bytes: Vec::new(),
-            kind: Vec::with_capacity(ids),
+            overflowed: false,
         }
     }
 
@@ -175,45 +218,65 @@ impl ByteLevelTableBuilder {
     /// `skip_special_tokens` strips. A token that is whole on its own goes to
     /// the text store, classified here once rather than on every step.
     pub(crate) fn push(&mut self, bytes: &[u8], special: bool) {
-        match std::str::from_utf8(bytes) {
+        if self.overflowed {
+            return;
+        }
+        let entry = match std::str::from_utf8(bytes) {
             Ok(text) if settled(text) => {
                 let start = self.text.len();
-                self.text.push_str(text);
-                self.spans.push(span(start, self.text.len()));
-                self.kind.push(if special {
-                    Kind::SpecialText
-                } else {
-                    Kind::Text
-                });
+                let flag = if special { SPECIAL_TEXT } else { TEXT };
+                match start
+                    .checked_add(text.len())
+                    .and_then(|end| Entry::try_new(flag, start, end))
+                {
+                    Some(entry) => {
+                        self.text.push_str(text);
+                        Some(entry)
+                    }
+                    None => None,
+                }
             }
             _ => {
                 let start = self.bytes.len();
-                self.bytes.extend_from_slice(bytes);
-                self.spans.push(span(start, self.bytes.len()));
-                self.kind.push(if special {
-                    Kind::SpecialBytes
-                } else {
-                    Kind::Bytes
-                });
+                let flag = if special { SPECIAL_BYTES } else { BYTES };
+                match start
+                    .checked_add(bytes.len())
+                    .and_then(|end| Entry::try_new(flag, start, end))
+                {
+                    Some(entry) => {
+                        self.bytes.extend_from_slice(bytes);
+                        Some(entry)
+                    }
+                    None => None,
+                }
             }
+        };
+        match entry {
+            Some(entry) => self.entries.push(entry),
+            None => self.overflowed = true,
         }
     }
 
     /// The next id is not in the vocabulary.
     pub(crate) fn push_absent(&mut self) {
-        self.spans.push((0, 0));
-        self.kind.push(Kind::Absent);
+        if !self.overflowed {
+            self.entries.push(Entry::ABSENT);
+        }
     }
 
-    pub(crate) fn finish(mut self) -> Arc<ByteLevelTable> {
+    /// Returns `None` if any token exceeds [`Entry`]'s 24-bit length or
+    /// 32-bit store-offset limit so the caller falls back without truncating.
+    pub(crate) fn finish(mut self) -> Option<Arc<ByteLevelTable>> {
+        if self.overflowed {
+            return None;
+        }
         self.text.shrink_to_fit();
         self.bytes.shrink_to_fit();
-        Arc::new(ByteLevelTable {
-            spans: self.spans,
+        Some(Arc::new(ByteLevelTable {
+            entries: self.entries,
             text: self.text,
             bytes: self.bytes,
-            kind: self.kind,
-        })
+        }))
     }
 }
 
@@ -267,7 +330,7 @@ impl ByteLevelTable {
                 None => table.push_absent(),
             }
         }
-        Some(table.finish())
+        table.finish()
     }
 
     /// Decode a complete HF sequence using the same bytes as incremental decode.
@@ -350,16 +413,17 @@ impl ByteLevelTable {
         let mut run = Vec::new();
         let mut lossy = false;
         for &id in ids {
-            let Some((kind, span)) = self.locate(id) else {
+            let Some(entry) = self.locate(id) else {
                 if known {
                     return None;
                 }
                 continue;
             };
-            if skip && kind.special() {
+            if skip && entry.is_special() {
                 continue;
             }
-            if !kind.text() {
+            let span = entry.span();
+            if !entry.is_text() {
                 run.extend_from_slice(&self.bytes[span]);
                 continue;
             }
@@ -385,39 +449,33 @@ impl ByteLevelTable {
         Some((text, lossy))
     }
 
-    /// Where `id` lives: its kind and its span in the store the kind names;
-    /// `None` for an id the vocabulary lacks.
+    /// Where `id` lives: its packed entry; `None` for an id the vocabulary lacks.
     #[inline]
-    fn locate(&self, id: TokenIdType) -> Option<(Kind, Range<usize>)> {
-        let id = id as usize;
-        let kind = *self.kind.get(id)?;
-        if kind == Kind::Absent {
-            return None;
-        }
-        let (start, end) = self.spans[id];
-        Some((kind, start as usize..end as usize))
+    fn locate(&self, id: TokenIdType) -> Option<Entry> {
+        let entry = *self.entries.get(id as usize)?;
+        (!entry.is_absent()).then_some(entry)
     }
 
-    /// The raw bytes of a place [`Self::locate`] found, from whichever store
-    /// `kind` names, without the UTF-8 boundary checks of slicing `text`.
+    /// The raw bytes of a packed [`Entry`], from whichever store its flag names,
+    /// without the UTF-8 boundary checks of slicing `text`.
     #[inline]
-    fn bytes_at(&self, kind: Kind, span: Range<usize>) -> &[u8] {
-        let store = if kind.text() {
+    fn bytes_at(&self, entry: Entry) -> &[u8] {
+        let store = if entry.is_text() {
             self.text.as_bytes()
         } else {
             self.bytes.as_slice()
         };
-        &store[span]
+        &store[entry.span()]
     }
 
     /// The bytes of `id` from whichever store holds them, and whether it is
     /// special. The sizing pass of a chunk's decode ([`Self::decoded_len`])
-    /// reads every id through this: one kind test, one span and one slice of
-    /// the store the kind picks, without the text slice's boundary checks.
+    /// reads every id through this: one 8-byte entry load and one slice of the
+    /// store the flag picks, without the text slice's boundary checks.
     #[inline]
     pub(crate) fn token_bytes(&self, id: TokenIdType) -> Option<(&[u8], bool)> {
-        let (kind, span) = self.locate(id)?;
-        Some((self.bytes_at(kind, span), kind.special()))
+        let entry = self.locate(id)?;
+        Some((self.bytes_at(entry), entry.is_special()))
     }
 
     /// The piece of `id` for a step: text when the token is whole on its own
@@ -425,13 +483,14 @@ impl ByteLevelTable {
     /// and whether it is special. `None` for an id the vocabulary lacks.
     #[cfg(test)]
     fn entry(&self, id: TokenIdType) -> Option<(Piece<'_>, bool)> {
-        let (kind, span) = self.locate(id)?;
-        let piece = if kind.text() {
+        let entry = self.locate(id)?;
+        let span = entry.span();
+        let piece = if entry.is_text() {
             Piece::Text(&self.text[span])
         } else {
             Piece::Bytes(&self.bytes[span])
         };
-        Some((piece, kind.special()))
+        Some((piece, entry.is_special()))
     }
 }
 
@@ -447,7 +506,7 @@ pub(crate) trait TextStore {
 
 impl TextStore for ByteLevelTable {
     fn ids(&self) -> u32 {
-        self.kind.len() as u32
+        self.entries.len() as u32
     }
 
     #[inline]
@@ -662,6 +721,10 @@ impl Withheld {
 pub(crate) struct ByteLevelIncremental {
     table: Arc<ByteLevelTable>,
     pending: Withheld,
+    /// `0` while bytes are withheld; `active_limit(skip_special_tokens)` when
+    /// `pending` is empty. Lets a step test whole-text eligibility, skip
+    /// policy, and empty pending state in one range compare.
+    fast_limit: u8,
     skip_special_tokens: bool,
     unknown: UnknownId,
     /// Tokens fed so far, to place the once-per-stream report.
@@ -679,6 +742,7 @@ impl ByteLevelIncremental {
         Self {
             table,
             pending: Withheld::default(),
+            fast_limit: active_limit(skip_special_tokens),
             skip_special_tokens,
             unknown,
             fed: 0,
@@ -749,22 +813,38 @@ pub(crate) fn cut_start(bytes: &[u8]) -> usize {
 }
 
 impl ByteLevelIncremental {
-    /// Counts `token_id` in `fed` and locates its store entry: `Ok(None)` when
-    /// an absent id is dropped or a special token is skipped, `Err` when an
-    /// absent id is rejected (before anything else on the stream is written).
-    #[inline]
-    fn next_token(&mut self, token_id: TokenIdType) -> Result<Option<(Kind, Range<usize>)>> {
-        self.fed += 1;
-        let Some((kind, span)) = self.table.locate(token_id) else {
-            return match self.unknown {
-                UnknownId::Drop => Ok(None),
-                UnknownId::Reject => Err(anyhow!("unknown token id {token_id}")),
-            };
-        };
-        if kind.special() && self.skip_special_tokens {
-            return Ok(None);
+    /// Formats the error for an absent id under [`UnknownId::Reject`].
+    #[cold]
+    #[inline(never)]
+    fn reject_unknown<T>(token_id: TokenIdType) -> Result<T> {
+        Err(anyhow!("unknown token id {token_id}"))
+    }
+
+    /// Handles byte pieces and tokens arriving while bytes are withheld.
+    /// Absent ids and skipped special tokens are filtered in the caller so
+    /// this road receives only active entries and stays hot for multi-token
+    /// UTF-8 streams.
+    #[inline(never)]
+    fn step_withheld(&mut self, entry: Entry, out: &mut String) -> bool {
+        debug_assert!(
+            !entry.is_absent() && !(entry.is_special() && self.skip_special_tokens),
+            "step_withheld expects an active token entry"
+        );
+        let bytes = self.table.bytes_at(entry);
+        let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
+        if emitted {
+            self.fast_limit = active_limit(self.skip_special_tokens);
+        } else if !self.pending.bytes.is_empty() {
+            self.fast_limit = 0;
         }
-        Ok(Some((kind, span)))
+        emitted
+    }
+
+    #[inline(never)]
+    fn step_owned_withheld(&mut self, entry: Entry) -> String {
+        let mut out = String::new();
+        self.step_withheld(entry, &mut out);
+        out
     }
 }
 
@@ -772,6 +852,7 @@ impl ByteLevelIncremental {
 /// straight into `out` and clears the run: `true` when settled text was
 /// appended, `false` while the run stays withheld. `fed` counts the tokens
 /// with this one.
+#[inline(always)]
 fn withhold_into(
     pending: &mut Withheld,
     reported: &mut bool,
@@ -806,40 +887,60 @@ fn withhold_into(
 
 impl IncrementalDecoder for ByteLevelIncremental {
     fn step(&mut self, token_id: TokenIdType) -> Result<String> {
-        let Some((kind, span)) = self.next_token(token_id)? else {
-            return Ok(String::new());
+        self.fed += 1;
+        let Some(&entry) = self.table.entries.get(token_id as usize) else {
+            return match self.unknown {
+                UnknownId::Drop => Ok(String::new()),
+                UnknownId::Reject => Self::reject_unknown(token_id),
+            };
         };
-        if kind.text() && self.pending.bytes.is_empty() {
-            return Ok(self.table.text[span].to_owned());
+        let flag = entry.flag();
+        if flag.wrapping_sub(TEXT) < self.fast_limit {
+            return Ok(self.table.text[entry.span()].to_owned());
         }
-        let bytes = self.table.bytes_at(kind, span);
-        let mut out = String::new();
-        withhold_into(
-            &mut self.pending,
-            &mut self.reported,
-            self.fed,
-            bytes,
-            &mut out,
-        );
-        Ok(out)
+        if flag >= SPECIAL_TEXT {
+            if self.skip_special_tokens && flag != ABSENT {
+                return Ok(String::new());
+            }
+            if flag == ABSENT {
+                return match self.unknown {
+                    UnknownId::Drop => Ok(String::new()),
+                    UnknownId::Reject => Self::reject_unknown(token_id),
+                };
+            }
+        }
+        Ok(self.step_owned_withheld(entry))
     }
 
     fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
-        let Some((kind, span)) = self.next_token(token_id)? else {
-            return Ok(false);
+        self.fed += 1;
+        let Some(&entry) = self.table.entries.get(token_id as usize) else {
+            return match self.unknown {
+                UnknownId::Drop => Ok(false),
+                UnknownId::Reject => Self::reject_unknown(token_id),
+            };
         };
-        if kind.text() && self.pending.bytes.is_empty() {
-            out.push_str(&self.table.text[span]);
+        let flag = entry.flag();
+        if flag.wrapping_sub(TEXT) < self.fast_limit {
+            let text = &self.table.text[entry.span()];
+            if text.is_empty() {
+                return Ok(false);
+            }
+            out.push_str(text);
             return Ok(true);
         }
-        let bytes = self.table.bytes_at(kind, span);
-        Ok(withhold_into(
-            &mut self.pending,
-            &mut self.reported,
-            self.fed,
-            bytes,
-            out,
-        ))
+        if flag >= SPECIAL_TEXT {
+            if self.skip_special_tokens && flag != ABSENT {
+                return Ok(false);
+            }
+            if flag == ABSENT {
+                return match self.unknown {
+                    UnknownId::Drop => Ok(false),
+                    UnknownId::Reject => Self::reject_unknown(token_id),
+                };
+            }
+        }
+        Ok(self.step_withheld(entry, out))
     }
 
     fn finish_into(&mut self, out: &mut String) -> Result<bool> {
@@ -851,11 +952,13 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let end = cut_start(&self.pending.bytes);
         out.push_str(&String::from_utf8_lossy(&self.pending.bytes[..end]));
         self.pending.clear();
+        self.fast_limit = active_limit(self.skip_special_tokens);
         Ok(end != 0)
     }
 
     fn reset(&mut self) {
         self.pending.clear();
+        self.fast_limit = active_limit(self.skip_special_tokens);
         self.fed = 0;
         self.reported = false;
     }
@@ -1186,7 +1289,7 @@ pub(crate) mod tests {
                 builder.push(&bytes, false);
                 lowest.entry(bytes).or_insert(id);
             }
-            let table = builder.finish();
+            let table = builder.finish().expect("table fits");
             let (index, _) = TextIndex::build(&*table);
             for (bytes, &id) in &lowest {
                 assert_eq!(index.get(&*table, bytes), Some(id), "of {ids} ids");

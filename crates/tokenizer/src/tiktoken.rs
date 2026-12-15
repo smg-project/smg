@@ -506,7 +506,7 @@ impl TiktokenTokenizer {
             TiktokenModel::P50kBase | TiktokenModel::P50kEdit => 50281,
             TiktokenModel::R50kBase => 50257,
         };
-        let byte_level = byte_level_ids(vocab_size, &skip_token_ids).map(|ids_end| {
+        let byte_level = byte_level_ids(vocab_size, &skip_token_ids).and_then(|ids_end| {
             byte_level_table(ids_end, &skip_token_ids, |id| {
                 tokenizer.decode_bytes(&[id]).ok()
             })
@@ -771,16 +771,13 @@ impl TiktokenTokenizer {
         // answers a text's id, and a map by text is built only where no
         // table is (it would hold every text a second time).
         let ids_end = byte_level_ids(vocab_size, &skip_token_ids);
-        let text_map = ids_end
-            .is_none()
-            .then(|| build_vocab_map(&ranks, &specials));
         // Every id's bytes as the file's own encoder decodes one: a rank's
         // token, else the special token its map by id holds.
         // `one_token_a_rank`: no two tokens share a rank (the own encoder
         // refuses such a set with a panic).
         let mut one_token_a_rank = true;
         let mut from_special = HashSet::new();
-        let byte_level = ids_end.map(|ids_end| {
+        let byte_level = ids_end.and_then(|ids_end| {
             let mut by_id: Vec<Option<&[u8]>> = vec![None; ids_end];
             for (token, &rank) in &ranks {
                 if let Some(slot) = by_id.get_mut(rank as usize) {
@@ -802,6 +799,9 @@ impl TiktokenTokenizer {
                 by_id.get(id as usize).copied().flatten()
             })
         });
+        let text_map = byte_level
+            .is_none()
+            .then(|| build_vocab_map(&ranks, &specials));
         // The own encoder at load only where an encode or a decode runs on
         // it. Where it waits for a first need the library compiles a split
         // pattern the crate does not ship here, as an encoder over no ranks:
@@ -1340,7 +1340,7 @@ fn byte_level_table<B: AsRef<[u8]>>(
     ids_end: usize,
     skip_token_ids: &HashSet<TokenIdType>,
     bytes_of: impl Fn(TokenIdType) -> Option<B>,
-) -> Arc<ByteLevelTable> {
+) -> Option<Arc<ByteLevelTable>> {
     // An id is asked of the set only where the set has ids and the id lies
     // between the least and the greatest of them: no other id is in it. The
     // emptiness is a test of its own, read once: an empty set's range holds
@@ -2235,7 +2235,8 @@ mod tests {
             (0..600).collect(),
         ] {
             let set: HashSet<TokenIdType> = skipped.iter().copied().collect();
-            let table = byte_level_table(ids_end as usize, &set, |id| Some(format!("<{id}>")));
+            let table = byte_level_table(ids_end as usize, &set, |id| Some(format!("<{id}>")))
+                .expect("test table fits");
             for id in 0..ids_end {
                 assert_eq!(
                     table.decode(&[id], true).is_empty(),
