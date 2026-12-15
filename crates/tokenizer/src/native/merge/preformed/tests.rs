@@ -177,8 +177,9 @@ fn pseudo_random(state: &mut u64) -> u64 {
 /// Exactly `n` distinct pairs: two-character tokens over a set of ASCII
 /// and CJK characters, each pair in three tokens (alone, twice around a
 /// byte that is no character, after a cut character, where it ends the
-/// token). Around a power of two the count decides the filter's size, so
-/// one pair more or fewer shows.
+/// token), and every token a second time after all of them. Around a power
+/// of two the count decides the filter's size, so one pair more or fewer
+/// shows.
 #[test]
 fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
     let table = table_with_a_preformed_character();
@@ -205,6 +206,10 @@ fn the_filter_is_sized_by_the_exact_count_of_distinct_pairs() {
                 made += 1;
             }
         }
+        // Every pair again after all of them: by then a pair whose
+        // repeat-table slot a later pair took is no longer there, and only
+        // the set keeps it from being counted twice.
+        tokens.extend_from_within(..);
         let analysis = analysed(&table, &tokens);
         let (count, filter) = expected_bigrams(&tokens);
         assert_eq!(count, n);
