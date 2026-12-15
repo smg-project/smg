@@ -15,7 +15,9 @@ mod zmq_labels;
 
 use std::{sync::Arc, time::Duration};
 
-pub(crate) use check_local_worker::{CheckLocalWorkerStep, CHECK_LOCAL_WORKER_STEP};
+pub(crate) use check_local_worker::{
+    warn_if_read_as_plain_text, CheckLocalWorkerStep, CHECK_LOCAL_WORKER_STEP,
+};
 pub use find_worker_to_update::FindWorkerToUpdateStep;
 use openai_protocol::worker::WorkerUpdateRequest;
 pub use rediscover_labels::RediscoverLabelsStep;

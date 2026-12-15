@@ -1322,10 +1322,14 @@ fn worker_of(url: &str, card: &ModelCard, connection_mode: ConnectionMode) -> Ar
     )
 }
 
-/// The warning on the registration of a gRPC worker of `card` under `flags`, alone in its model.
-fn plain_table_warning(card: &ModelCard, flags: &Names) -> Option<String> {
-    let joining = [worker_of("grpc://b:1", card, ConnectionMode::Grpc)];
-    plain_reads_a_deepseek_v4_1_model(&card.id, &joining, flags, &[])
+/// The warnings owed to a newly registered gRPC worker of `card` under `flags`.
+fn plain_table_warnings(card: &ModelCard, flags: &Names) -> Vec<String> {
+    plain_text_warnings(
+        None,
+        worker_of("grpc://b:1", card, ConnectionMode::Grpc).as_ref(),
+        flags,
+        &[],
+    )
 }
 
 /// `card` with a tool-parser label naming the DeepSeek-V4.1 table.
@@ -1333,20 +1337,6 @@ fn labeled(card: &ModelCard) -> ModelCard {
     let mut labeled = card.clone();
     labeled.tool_parser = Some("deepseek_v4.1".to_string());
     labeled
-}
-
-/// A worker's URL and the card it serves.
-type UrlAndCard<'a> = (&'a str, &'a ModelCard);
-
-/// A registry holding a gRPC worker of each `(url, card)`.
-fn registry_of(workers: &[UrlAndCard<'_>]) -> WorkerRegistry {
-    let registry = WorkerRegistry::new();
-    for (url, card) in workers {
-        registry
-            .register(worker_of(url, card, ConnectionMode::Grpc))
-            .expect("register");
-    }
-    registry
 }
 
 /// A DeepSeek-V4.1 card marks no table, so it reads with the table its name and the flags pick.
@@ -1365,124 +1355,79 @@ fn a_deepseek_v4_1_card_reads_with_the_table_its_name_and_the_flags_pick() {
     }
 }
 
-/// A gRPC or ZMQ worker of a DeepSeek-V4.1 card under a name the gateway does not list, with no
-/// parser name, is warned about by name, the labels named before the flags; an HTTP worker, whose
-/// output the gateway does not read, is not.
+/// A gRPC or ZMQ worker of a DeepSeek-V4.1 card under a name the gateway reads with the plain
+/// table, unlisted or listed so, with no parser name, is warned about by name, the labels named
+/// before the flags; an HTTP worker, whose output the gateway does not read, is not.
 #[test]
 fn a_deepseek_v4_1_card_read_as_plain_text_is_warned_about_at_registration() {
-    for card in deepseek_v4_1_cards("my-model") {
+    let cards = ["my-model", "microsoft/Phi-4-mini-instruct"]
+        .into_iter()
+        .flat_map(deepseek_v4_1_cards);
+    for card in cards {
         for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
-            let joining = [worker_of("grpc://b:1", &card, connection_mode)];
-            let message =
-                plain_reads_a_deepseek_v4_1_model(&card.id, &joining, &Names::default(), &[]);
+            let worker = worker_of("grpc://b:1", &card, connection_mode);
+            let messages = plain_text_warnings(None, worker.as_ref(), &Names::default(), &[]);
             assert!(
-                message
-                    .as_deref()
-                    .is_some_and(|message| message.contains("'my-model'")
-                        && message.contains("plain text")
-                        && message.contains("labels to 'deepseek_v4.1'")
-                        && message.contains("for every model the gateway serves")),
-                "{connection_mode:?}: {message:?}"
+                matches!(messages.as_slice(), [message] if message
+                    .contains(&format!("'{}'", card.id))
+                    && message.contains("under a name the gateway reads with the plain table")
+                    && message.contains("plain text")
+                    && message.contains("labels to 'deepseek_v4.1'")
+                    && message.contains("for every model the gateway serves")),
+                "{connection_mode:?}: {messages:?}"
             );
         }
-        let joining = [worker_of("http://b:1", &card, ConnectionMode::Http)];
-        assert_eq!(
-            plain_reads_a_deepseek_v4_1_model(&card.id, &joining, &Names::default(), &[]),
-            None
-        );
+        let worker = worker_of("http://b:1", &card, ConnectionMode::Http);
+        assert!(plain_text_warnings(None, worker.as_ref(), &Names::default(), &[]).is_empty());
     }
 }
 
-/// A registration reads its model's workers as requests will once it stands: a parser label on
-/// another worker of the model counts, one on the worker it replaces or on another model's worker
-/// does not, and a DeepSeek-V4.1 card on any worker of the model names the checkpoint.
+/// A replacement warns of each model whose card it builds owes the warning and whose card on the
+/// replaced worker did not: a refresh that first brings the DeepSeek-V4.1 card, one that clears
+/// the worker's own label, and a mesh peer's that changes or adds a model.
 #[test]
-fn a_registration_is_warned_about_by_every_worker_of_its_model_once_it_stands() {
-    let [v4_1, _] = deepseek_v4_1_cards("my-model");
-    let provisional = ModelCard::new("my-model");
-    let labeled_here = labeled(&provisional);
-    let labeled_other = labeled(&ModelCard::new("other-model"));
-    let aliased = labeled(&ModelCard::new("other-model").with_alias("my-model"));
-    // The registered workers, the registering worker's card, and whether the model is warned of.
-    let rows: [(&[UrlAndCard<'_>], &ModelCard, bool); 7] = [
-        (&[], &v4_1, true),
-        (&[("grpc://a:1", &labeled_here)], &v4_1, false),
-        (&[("grpc://b:1", &labeled_here)], &v4_1, true),
-        (&[("grpc://a:1", &labeled_other)], &v4_1, true),
-        (&[("grpc://a:1", &aliased)], &v4_1, true),
-        (&[("grpc://a:1", &v4_1)], &provisional, true),
-        (&[("grpc://a:1", &provisional)], &provisional, false),
+fn a_replacement_warns_of_each_model_whose_card_first_owes_the_warning() {
+    let [a, _] = deepseek_v4_1_cards("a");
+    let [b, _] = deepseek_v4_1_cards("b");
+    let provisional = ModelCard::new("a");
+    // The replaced worker's cards, the new worker's cards, and the models warned about.
+    let rows: [(&[&ModelCard], &[&ModelCard], &[&str]); 8] = [
+        (&[&provisional], &[&a], &["a"]),
+        (&[&a], &[&a], &[]),
+        (&[&labeled(&a)], &[&a], &["a"]),
+        (&[&a], &[&labeled(&a)], &[]),
+        (&[&a], &[&b], &["b"]),
+        (&[&provisional], &[&a, &b], &["a", "b"]),
+        (&[&a], &[&a, &b], &["b"]),
+        (&[&a, &b], &[&b, &a], &[]),
     ];
-    for (row, (registered, card, warned)) in rows.into_iter().enumerate() {
-        let registry = registry_of(registered);
-        let joining = [worker_of("grpc://b:1", card, ConnectionMode::Grpc)];
-        let workers = workers_once_registered("my-model", &joining, &registry);
-        let warning =
-            plain_reads_a_deepseek_v4_1_model("my-model", &workers, &Names::default(), &[]);
-        assert_eq!(warning.is_some(), warned, "row {row}: {warning:?}");
-    }
-    assert_eq!(
-        registry_of(&[("grpc://a:1", &aliased)])
-            .get_by_model("my-model")
-            .len(),
-        1,
-        "the alias row reads another model's worker under the name"
-    );
-}
-
-/// An update warns where it makes the warning due, from the model's workers before it and once it
-/// stands: a refresh that first brings the DeepSeek-V4.1 card, or clearing the model's last parser
-/// label, warns; leaving the model as it was, or a label on another worker, does not.
-#[test]
-fn an_update_warns_where_it_first_makes_the_model_read_as_plain_text() {
-    let [v4_1, _] = deepseek_v4_1_cards("my-model");
-    let provisional = ModelCard::new("my-model");
-    let worker = |url: &str, card: &ModelCard| worker_of(url, card, ConnectionMode::Grpc);
-    // The workers before, the rebuilt worker, the workers once the update stands, and whether
-    // the model is warned of.
-    let rows: [(&[UrlAndCard<'_>], UrlAndCard<'_>, &[UrlAndCard<'_>], bool); 4] = [
-        (
-            &[("grpc://b:1", &provisional)],
-            ("grpc://b:1", &v4_1),
-            &[("grpc://b:1", &v4_1)],
-            true,
-        ),
-        (
-            &[("grpc://b:1", &v4_1)],
-            ("grpc://b:1", &v4_1),
-            &[("grpc://b:1", &v4_1)],
-            false,
-        ),
-        (
-            &[
-                ("grpc://a:1", &labeled(&v4_1)),
-                ("grpc://b:1", &labeled(&v4_1)),
-            ],
-            ("grpc://b:1", &v4_1),
-            &[("grpc://a:1", &labeled(&v4_1)), ("grpc://b:1", &v4_1)],
-            false,
-        ),
-        (
-            &[
-                ("grpc://a:1", &labeled(&provisional)),
-                ("grpc://b:1", &v4_1),
-            ],
-            ("grpc://a:1", &provisional),
-            &[("grpc://a:1", &provisional), ("grpc://b:1", &v4_1)],
-            true,
-        ),
-    ];
-    for (row, (before, (url, card), after, warned)) in rows.into_iter().enumerate() {
-        let before: Vec<Arc<dyn Worker>> =
-            before.iter().map(|(url, card)| worker(url, card)).collect();
-        let warning = plain_reads_a_deepseek_v4_1_model_after_update(
-            &before,
-            &[worker(url, card)],
+    let worker = |cards: &[&ModelCard]| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("grpc://b:1")
+                .models(cards.iter().map(|&card| card.clone()).collect::<Vec<_>>())
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        )
+    };
+    for (row, (old, new, warned)) in rows.into_iter().enumerate() {
+        let warnings = plain_text_warnings(
+            Some(worker(old).as_ref()),
+            worker(new).as_ref(),
             &Names::default(),
             &[],
-            &registry_of(after),
         );
-        assert_eq!(warning.is_some(), warned, "row {row}: {warning:?}");
+        let named = |model: &&str| {
+            let said = format!("model '{model}' is");
+            warnings
+                .iter()
+                .filter(|message| message.starts_with(&said))
+                .count()
+                == 1
+        };
+        assert!(
+            warnings.len() == warned.len() && warned.iter().all(named),
+            "row {row}: {warnings:?}"
+        );
     }
 }
 
@@ -1490,7 +1435,7 @@ fn an_update_warns_where_it_first_makes_the_model_read_as_plain_text() {
 #[test]
 fn a_deepseek_v4_1_card_under_a_listed_name_is_not_warned_about() {
     for card in deepseek_v4_1_cards("deepseek-ai/DeepSeek-V4.1-Flash") {
-        assert_eq!(plain_table_warning(&card, &Names::default()), None);
+        assert!(plain_table_warnings(&card, &Names::default()).is_empty());
     }
 }
 
@@ -1500,12 +1445,14 @@ fn a_deepseek_v4_1_card_under_a_listed_name_is_not_warned_about() {
 fn a_deepseek_v4_1_card_whose_flags_or_labels_name_a_parser_is_not_warned_about() {
     for card in deepseek_v4_1_cards("my-model") {
         for name in ["deepseek_v4.1", "plain"] {
-            assert_eq!(plain_table_warning(&card, &tool_flag(name)), None, "{name}");
+            assert!(
+                plain_table_warnings(&card, &tool_flag(name)).is_empty(),
+                "{name}"
+            );
             let mut labeled = card.clone();
             labeled.reasoning_parser = Some(name.to_string());
-            assert_eq!(
-                plain_table_warning(&labeled, &Names::default()),
-                None,
+            assert!(
+                plain_table_warnings(&labeled, &Names::default()).is_empty(),
                 "{name}"
             );
         }
@@ -1524,6 +1471,86 @@ fn a_card_of_another_family_read_as_plain_text_is_not_warned_about() {
             symphony_table_of(&card, ConnectionMode::Grpc, &Names::default(), &[]),
             Some("plain")
         );
-        assert_eq!(plain_table_warning(&card, &Names::default()), None);
+        assert!(plain_table_warnings(&card, &Names::default()).is_empty());
+    }
+}
+
+/// A DeepSeek-V4.1 worker whose own labels name no parser is warned about at registration, also
+/// beside a worker of its model that carries the labels and may leave or drop them later.
+#[tokio::test]
+async fn a_worker_is_warned_about_by_its_own_labels_beside_a_labeled_worker_of_its_model() {
+    use openai_protocol::worker::WorkerModels;
+
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
+    let [v4_1, _] = deepseek_v4_1_cards("my-model");
+    let host = make_app_context();
+    host.worker_registry
+        .register(worker_of(
+            "grpc://a:1",
+            &labeled(&v4_1),
+            ConnectionMode::Grpc,
+        ))
+        .expect("register");
+    let mut spec = WorkerSpec::new("grpc://127.0.0.1:18001");
+    spec.models = WorkerModels::Single(Box::new(v4_1));
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        host,
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    assert_eq!(
+        CheckLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    assert!(logs.contain("is a DeepSeek-V4.1 checkpoint"));
+}
+
+/// A worker no workflow here registers, a mesh peer's import, is warned about as its registration
+/// would be, also with tokenizer autoload off.
+#[tokio::test]
+async fn a_deepseek_v4_1_worker_imported_from_a_mesh_peer_is_warned_about() {
+    use smg_worker::registry::RemoteWorkerState;
+
+    use crate::{
+        observability::logging::test_support::every_line,
+        workflow::worker_events::spawn_worker_event_reactions,
+    };
+    let logs = every_line();
+    for tokenizer_autoload_off in [true, false] {
+        let model = format!("imported-{tokenizer_autoload_off}");
+        let [v4_1, _] = deepseek_v4_1_cards(&model);
+        let host = app_context_with(
+            RouterConfig::builder()
+                .disable_tokenizer_autoload(tokenizer_autoload_off)
+                .build_unchecked(),
+        );
+        spawn_worker_event_reactions(&host);
+        let worker = worker_of("grpc://peer:1", &v4_1, ConnectionMode::Grpc);
+        host.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: format!("peer-{model}"),
+                model_id: model.clone(),
+                url: worker.url().to_owned(),
+                health: true,
+                version: 1,
+                spec: serde_json::to_vec(&worker.metadata().spec).expect("the worker's spec"),
+            });
+        let said = format!("model '{model}' is a DeepSeek-V4.1 checkpoint");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !logs.contain(&said) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no warning for {model}"));
     }
 }

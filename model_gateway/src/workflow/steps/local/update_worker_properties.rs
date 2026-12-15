@@ -17,8 +17,7 @@ use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::check_local_worker::{
-    parser_flags, plain_reads_a_deepseek_v4_1_model_after_update, validate_parser_overrides,
-    warn_on_conflicting_parser_overrides,
+    validate_parser_overrides, warn_if_read_as_plain_text, warn_on_conflicting_parser_overrides,
 };
 use crate::{
     admin::worker_service::MAX_WORKER_LABELS,
@@ -69,9 +68,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("workers_to_update".to_string()))?
             .clone();
-        let model_before = workers_to_update
-            .first()
-            .map(|worker| app_context.worker_registry.get_by_model(worker.model_id()));
 
         debug!(
             "Updating properties for {} worker(s)",
@@ -79,6 +75,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
         );
 
         let mut updated_workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_update.len());
+        let mut plain_text_warned = false;
 
         // The labels each worker ends up with: the request's merged into its
         // own. The admin check held the cap against the labels the worker had
@@ -385,6 +382,14 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             if let Some(warning) = lost_start {
                 warn!("{warning}");
             }
+            // Said of the first rank taken, before a later rank can fail the update.
+            if !plain_text_warned {
+                plain_text_warned = warn_if_read_as_plain_text(
+                    &app_context,
+                    Some(worker.as_ref()),
+                    new_worker.as_ref(),
+                );
+            }
 
             // Same-URL replace preserves the existing shared runtime. If the
             // update disables health checks, force the lifecycle to Ready so
@@ -432,17 +437,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     updated_workers = published.into_iter().map(|(_, rank)| rank).collect();
                 }
             }
-        }
-
-        // A rebuilt card may be the first to name a DeepSeek-V4.1 checkpoint, as at registration.
-        if let Some(message) = plain_reads_a_deepseek_v4_1_model_after_update(
-            model_before.as_deref().unwrap_or_default(),
-            &updated_workers,
-            &parser_flags(&app_context.router_config),
-            &app_context.by_alias,
-            &app_context.worker_registry,
-        ) {
-            warn!("{message}");
         }
 
         // Log result
