@@ -105,7 +105,7 @@ fn a_tree_is_held_to_its_own_models_index_entry() {
     assert_eq!(n.total_token_size(), 8, "under its entry's size");
 }
 
-/// The engine's tree index uses the registered block size if available, with a one-page minimum.
+/// `max_size` allows one page per whole spec block, or one page if no full block fits.
 #[test]
 fn a_trees_size_is_its_bound_in_tokens_over_the_documents_block_size() {
     let spec = |max_size: u64, block: u32| {
