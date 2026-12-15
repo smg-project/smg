@@ -140,8 +140,7 @@ fn a_failed_end_and_a_release_take_the_word_untrued() {
     assert_eq!(spent(&admitted), Some(200.0), "the release took the word");
 }
 
-/// A pair uses its lease regardless of seed. Prefill leaves a dispatched decode's record
-/// for decode to settle. Here no decode call is pending, so releasing decode drops the record.
+/// Prefill leaves a dispatched decode's charge under the pair's lease regardless of seed.
 #[test]
 fn a_pairs_charge_is_taken_by_its_decodes_end() {
     let admitted = limited(1_000);
@@ -159,6 +158,7 @@ fn a_pairs_charge_is_taken_by_its_decodes_end() {
     lent(7, &pair, |held| admitted.settled(held, &decode, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(150.0), 0));
 
+    // No decode call is pending, so releasing decode drops the record.
     let given_up = leased(Side::Prefill, 42);
     admitted.charged(Key::Lease(42), charged(&admitted, 100));
     lent(7, &given_up, |held| admitted.decode_given_up(held));
@@ -209,8 +209,7 @@ fn a_chosen_decodes_word_leaves_with_its_prefill_unless_the_side_went() {
     assert_eq!(kept(&admitted), 0);
 }
 
-/// A decode call keeps the charge in `asked`, where decode can settle before prefill ends.
-/// If the next event releases just that decode, the charge returns to `chosen`.
+/// If the next event releases only the issued decode, its charge returns from `asked` to `chosen`.
 #[test]
 fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     let admitted = limited(1_000);
@@ -232,6 +231,7 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     lent(7, &again, |held| admitted.settled(held, &decode, || MINUTE));
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(150.0), 0));
 
+    // Decode can settle directly from `asked` before prefill ends.
     let ahead = leased(Side::Prefill, 62);
     admitted.charged(Key::Lease(62), charged(&admitted, 100));
     admitted.stands_chosen(Key::Lease(62));
@@ -260,12 +260,12 @@ fn a_decode_call_that_takes_no_decode_leaves_the_word_chosen_again() {
     assert_eq!((spent(&admitted), kept(&admitted)), (Some(500.0), 0));
 }
 
-/// The deciding thread keeps the charge until filing by lease number. Singles sharing a seed
-/// can be filed in either order without sharing a charge record.
+/// Filing by lease keeps charges separate for singles with the same seed, in either filing order.
 #[cfg(feature = "controller")]
 #[test]
 fn a_filing_keeps_the_word_under_its_leases_number() {
     let admitted = limited(1_000);
+    // Each charge stays with the deciding thread until filing.
     let first = charged(&admitted, 100);
     let second = charged(&admitted, 300);
     admitted.charged(Key::Lease(42), second);

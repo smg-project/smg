@@ -30,8 +30,7 @@ fn counted(admitted: &Admitted, name: &str) -> Vec<(u64, u64, usize)> {
     limits
 }
 
-/// A binding with only rate limits names an active admission without a hold.
-/// No admission or an index past the bindings means no rate limits.
+/// Rate limits alone activate an admission without a hold.
 #[test]
 fn a_bindings_limits_are_those_of_the_admission_it_names() {
     let mut admitted = Admitted::new(3, u64::MAX);
@@ -72,8 +71,7 @@ fn a_bindings_limits_are_those_of_the_admission_it_names() {
     assert_eq!(counted(&admitted, "second"), [(1, 0, 1)]);
 }
 
-/// For a binding with rate limits, one lookup gives the admission name, list and enforcement flag.
-/// Any enforcing limit sets the flag. Otherwise requests are charged limit by limit.
+/// Any enforcing limit sets the list's flag. Otherwise requests are charged limit by limit.
 #[test]
 fn a_lists_word_says_whether_a_limit_of_it_enforces() {
     let mut admitted = Admitted::new(4, u64::MAX);
@@ -114,8 +112,7 @@ fn a_limit_of_tokens_asks_each_size_and_a_limit_by_tenant_each_tenant() {
     assert_eq!(asked(by_tenant), ((false, false), true));
 }
 
-/// For these limits, matching the admission name, position and key carries spending and counts
-/// into the new budget. A new name, an appended position or a changed key starts full.
+/// These limits keep spending and counts when the admission name, list position and key match.
 #[test]
 fn a_limit_goes_on_at_its_place_under_its_admissions_name() {
     let mut standing = Admitted::new(1, u64::MAX);

@@ -133,8 +133,7 @@ fn a_stage_is_named_ahead_of_the_binding() {
     }
 }
 
-/// `bucket` orders only prefill rows. Only `Single` honors a scorer's declaration that it
-/// orders no rows, so the scorer still blocks one pick for decode and encode.
+/// `bucket` orders only prefill rows. Only `Single` honors a scorer's claim to order no rows.
 #[test]
 fn a_scorer_that_orders_nothing_is_out_of_the_way_at_a_single_requests_place_alone() {
     let in_the_way = InTheWay::Scorer("bucket");
@@ -248,11 +247,11 @@ fn a_document_says_whether_one_pick_decides_each_single_place() {
     assert!(engine.singles_alone(), "no single place");
 }
 
-/// When counting sends, placement checks `singles_alone_or_made` before picking a place that
-/// owes a send. Key checks, bare decisions and matches on request facts rule out this shortcut.
+/// At least one single place must allow one pick for every request. The rest must count as made.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_document_says_whether_one_pick_decides_a_single_place_and_the_others_are_made() {
+    // The key checks, bare draw and request match here rule out this shortcut when counting sends.
     for profile in ["round_robin", "random", "passthrough"] {
         let engine = engine_of(&preset(profile));
         assert!(engine.singles_alone_or_made(), "{profile}");
@@ -286,8 +285,7 @@ fn a_document_says_whether_one_pick_decides_a_single_place_and_the_others_are_ma
     assert!(!engine.singles_alone_or_made(), "a match by the request");
 }
 
-/// The shadow shares the live pass's records, so the host must also supply its declared inputs.
-/// Reading just the worker record adds no such requirement.
+/// The shadow shares the live pass's records, so the host must supply its declared inputs too.
 #[test]
 fn a_shadows_needs_are_held_to_what_a_host_feeds() {
     let nothing = Needs::default();
@@ -299,6 +297,7 @@ fn a_shadows_needs_are_held_to_what_a_host_feeds() {
     assert!(!engine.single_and_fed(nothing));
     assert!(engine.single_and_fed(declared));
 
+    // Reading just the worker record requires no extra input.
     let engine = engine_of(&shadowed_by("round_robin", "random"));
     assert!(engine.single_and_fed(nothing));
 }
@@ -350,8 +349,7 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
     }
 }
 
-/// `min_load` and `min_group` read every surviving row. With `delegate` or no rule,
-/// the manual profile does that work itself.
+/// `min_load` and `min_group` scan all survivors, as does `manual` with `delegate` or no rule.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_under_a_sessions_rule_is_one_picks() {
@@ -394,7 +392,6 @@ fn ruled_by(live: &str, assignment: Assignment) -> PolicySpec {
 }
 
 /// If one pick suffices without the rule, any assignment leaves keyless requests to that picker.
-/// A scorer that only scores can stay unused because these pickers ignore scores.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_sessions_rule_leaves_a_request_with_no_key_to_its_profiles_one_pick() {
@@ -408,6 +405,7 @@ fn a_sessions_rule_leaves_a_request_with_no_key_to_its_profiles_one_pick() {
     for profile in ["round_robin", "random", "passthrough"] {
         for assignment in assignments {
             let unscored = ruled_by(profile, assignment);
+            // These pickers ignore scores, so a scorer that only scores can be skipped.
             let mut costed = unscored.clone();
             let live = costed.profiles.get_mut(profile);
             let cost = serde_json::from_str(COST).expect("a scorer");
@@ -630,8 +628,7 @@ fn two_draws_of(document: &mut PolicySpec) -> &mut ProfileSpec {
     profile.expect("the preset's profile")
 }
 
-/// The `power_of_two` preset needs a full decision but reads only the seed and decision time
-/// from the request. The picker draws two rows by seed and the scorer evaluates the rows it gets.
+/// A full `power_of_two` decision needs only the draw seed and decision time from the request.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_place_whose_stages_read_no_request_is_decided_with_none_made() {
@@ -658,8 +655,7 @@ fn a_place_whose_stages_read_no_request_is_decided_with_none_made() {
     assert_eq!(short_path(&document), asked);
 }
 
-/// A stage that does not declare what it reads is assumed to need the request.
-/// A sessions rule here also needs the request for its key.
+/// Assume stages with undeclared inputs need the request. The sessions rule needs it for the key.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_is_decided_with_no_request_made() {
@@ -731,8 +727,7 @@ fn sized(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// For `singles_drawn_by_request`, a request match must exist. Once matched, each single
-/// binding must need only its profile's two-row draw.
+/// A request match must exist. Each single binding must then need only its profile's two-row draw.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
@@ -805,8 +800,7 @@ fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
     }
 }
 
-/// A profile lookup before request construction must agree with the decision, including misses.
-/// `Engine::lend_of` lends a position only for table lookups.
+/// Early and full lookups must agree even on misses. Only table lookups lend a position.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
@@ -864,7 +858,6 @@ fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
 }
 
 /// For these size matches the worker list keeps bindings for the model and phase in spec order.
-/// The stored sizes, profiles and positions must yield the same answer as the full lookup.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_models_own_bindings_find_what_the_lookup_of_every_binding_finds() {
@@ -989,8 +982,7 @@ fn taking() -> crate::stages::StageRegistry {
     stages.holding_labels().keying_by_binding()
 }
 
-/// At least one single binding must match on request facts, and each must need only its
-/// profile's one pick after matching. A match on a pair alone does not qualify.
+/// At least one single binding must match on request facts. One pick must then decide each single.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_document_says_whether_one_pick_decides_each_single_place_but_for_its_match() {
@@ -1296,8 +1288,7 @@ impl Scorer for Named {
     }
 }
 
-/// Only the spec builder vouches for the picker and scorer names used by `leave_unasked`.
-/// A hand-built engine may use host stages with those names.
+/// `leave_unasked` needs the spec builder's guarantee because host stages can reuse built-in names.
 #[test]
 fn a_name_is_read_only_where_the_builder_says_whose_the_stages_are() {
     let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
@@ -1342,7 +1333,6 @@ fn the_listed_scorer_says_each_word_that_puts_it_on_the_list() {
     assert!(!scorer.needs().signal_cells, "it reads no signal");
 }
 
-/// Following a pin here requires an assignment that handles keyless requests without a full scan.
 /// A per-key cap requires building each request to count it, even for a settled key.
 #[cfg(feature = "in-process")]
 #[test]
@@ -1352,6 +1342,7 @@ fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
     let rule = document.rule_mut(0);
     rule.expect("the preset's rule").inflight_cap = 4;
     assert!(!engine_of(&document).follows_settled(), "a cap");
+    // Following a pin here requires handling keyless requests without scanning every row.
     let read = manual_under(Assignment::MinLoad);
     assert!(!engine_of(&read).follows_settled(), "min_load");
     let plain = preset("round_robin");
@@ -1359,7 +1350,6 @@ fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
 }
 
 /// The caller supplies the position and reports dispatch with the returned pin and renewal time.
-/// On a claim or no fit, defer to the full pass without updating the table or reading the clock.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
@@ -1375,6 +1365,7 @@ fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
         reads += 1;
         20
     };
+    // A claim or no fit leaves the full pass to decide, with no table update or clock read here.
     let followed = engine.follow_settled(0, key, clock, |_| Some(0));
     assert_eq!(followed, None, "a claim stands on the key");
     assert_eq!(table.held(key), stood, "nothing is written");

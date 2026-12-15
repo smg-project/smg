@@ -172,8 +172,7 @@ fn a_signals_value_under_zero_reads_as_zero_in_a_load_limits_sum() {
     assert_eq!(told(&room), [(42.0, 200.0, 2)]);
 }
 
-/// A report omitting the signal or using the wrong unit excludes the worker from that limit.
-/// The queue-only limit still counts it while the report is fresh, even after the signal expires.
+/// The queue-only limit counts the worker while its report is fresh, even after the signal expires.
 #[test]
 fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() {
     let rules = vec![
@@ -182,6 +181,7 @@ fn a_load_limit_that_names_a_signal_counts_a_worker_under_a_fresh_value_alone() 
     ];
     let room = naming(rules, 3);
     let start = Instant::now();
+    // A missing signal or wrong unit excludes the worker from the limit that needs the signal.
     let in_requests = NamedValue {
         unit: "requests".into(),
         ..stated("held", 30.0)

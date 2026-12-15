@@ -79,12 +79,12 @@ pub(crate) fn chosen(admitted: &Admitted) -> usize {
     shards.map(|kept| kept.lock().chosen.len()).sum()
 }
 
-/// Each shard has one booking map and three charge maps. Controller builds add 512 bytes
-/// per engine for empty maps tracking leases whose requests an arrival may evict.
+/// Each shard holds one booking map and three charge maps, even when empty.
 #[test]
 fn an_engine_that_keeps_no_charge_holds_1536_bytes_for_the_words() {
     let map = size_of::<FxHashMap<u64, u64>>();
     assert_eq!(map, 32);
+    // Controller builds add 512 bytes per engine for leases whose requests an arrival may evict.
     let kept_out = usize::from(cfg!(feature = "controller"));
     assert_eq!(size_of::<Standing>(), (4 + kept_out) * map);
     assert_eq!(3 * map * SHARDS, 1_536);
