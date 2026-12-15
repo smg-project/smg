@@ -4,7 +4,8 @@
 //! listed chosen, and leaves with its prefill while it stands so. A decode
 //! call's answer takes its place, and the call asked again takes that issue
 //! back. A hello counts the sides one by one, and a keyed side's dispatch
-//! pins that side's own key.
+//! pins that side's own key. The wait that a pair's host took ends with
+//! the pair's last side.
 
 use super::*;
 use crate::service::proto::Pair;
@@ -248,6 +249,40 @@ async fn a_sides_end_that_waits_in_the_line_leaves_the_side_listed_for_the_next_
         assert_eq!(said.frame, Some(report));
     }
     assert_eq!(said(&link, PAGED), (1, vec![went(7, 1, DECODE, 80)]));
+}
+
+/// A pair's host takes one wait, and its mark stands while either side of
+/// the pair does: behind the end of one side a frame's reader still takes
+/// it. The mark ends with the pair's last side, whichever ends last, with
+/// a release that names no side, and with a prefill whose decode still
+/// stood chosen. The end of one side that waits in the line ends the
+/// pair's wait too.
+#[tokio::test]
+async fn a_pairs_wait_ends_with_its_last_side() {
+    let mut peer = Peer::speaking(8, PAGED);
+    let link = peer.link.clone();
+    for (id, lease) in (1..).zip(7..=12) {
+        took(&mut peer, id, pair(lease, &[70], &[80], true)).await;
+    }
+    let (prefill, decode) = (Side::Prefill, Side::Decode);
+    let one = [ended_of(7, prefill)];
+    assert!(taken_behind(&link, 7, &one), "its decode stands");
+    let one = [ended_of(8, decode)];
+    assert!(taken_behind(&link, 8, &one), "its prefill stands");
+    let both = [ended_of(9, prefill), ended_of(9, decode)];
+    assert!(!taken_behind(&link, 9, &both));
+    let both = [ended_of(10, decode), ended_of(10, prefill)];
+    assert!(!taken_behind(&link, 10, &both));
+    let whole = release(11, Side::Unspecified, released::Reason::ClientGone);
+    assert!(!taken_behind(&link, 11, &[whole]));
+
+    took(&mut peer, 7, pair(13, &[70], &[80], false)).await;
+    let one = [ended_of(13, prefill)];
+    assert!(!taken_behind(&link, 13, &one), "its decode stood chosen");
+
+    peer.end_session().await;
+    let one = [ended_of(12, prefill)];
+    assert!(!taken_behind(&link, 12, &one), "its end waits in the line");
 }
 
 /// A hello counts a pair's lease as its two sides, and the bound of a

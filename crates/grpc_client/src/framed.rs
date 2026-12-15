@@ -57,7 +57,8 @@ use tonic::{
     client::GrpcService,
     codec::Streaming,
     codegen::http::{self, header::HeaderValue, Method, Request as HttpRequest, Version},
-    Status,
+    metadata::MetadataMap,
+    Response, Status,
 };
 
 use crate::{
@@ -717,7 +718,7 @@ pub(crate) async fn call_with_frames<R>(
     headers: http::HeaderMap,
     frames: Vec<Bytes>,
     max_decoding_message_size: Option<usize>,
-) -> Result<Streaming<R>, Status>
+) -> Result<Response<Streaming<R>>, Status>
 where
     R: Message + Default + Send + 'static,
 {
@@ -775,26 +776,26 @@ fn call_request<B>(
 fn response_stream<B, R>(
     response: http::Response<B>,
     max_decoding_message_size: Option<usize>,
-) -> Result<Streaming<R>, Status>
+) -> Result<Response<Streaming<R>>, Status>
 where
     B: http_body::Body + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     R: Message + Default + Send + 'static,
 {
     let decoder = FrameDecoder::<R>::default();
-    if let Some(status) = Status::from_header_map(response.headers()) {
+    let (head, body) = response.into_parts();
+    let stream = if let Some(status) = Status::from_header_map(&head.headers) {
         if status.code() != tonic::Code::Ok {
             return Err(status);
         }
-        return Ok(Streaming::new_empty(decoder, response.into_body()));
-    }
-    let status_code = response.status();
-    Ok(Streaming::new_response(
-        decoder,
-        response.into_body(),
-        status_code,
-        None,
-        max_decoding_message_size,
+        Streaming::new_empty(decoder, body)
+    } else {
+        Streaming::new_response(decoder, body, head.status, None, max_decoding_message_size)
+    };
+    Ok(Response::from_parts(
+        MetadataMap::from_headers(head.headers),
+        stream,
+        head.extensions,
     ))
 }
 
@@ -1075,9 +1076,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_trailers_only_ok_response_is_an_empty_stream() {
-        let mut stream = response_stream::<_, ts::GenerateResponse>(trailers_only("0", None), None)
+    async fn a_trailers_only_ok_response_keeps_metadata_on_the_empty_stream() {
+        use crate::vllm_engine::RANKED_LOGPROBS_HEADER;
+
+        let mut wire = trailers_only("0", None);
+        wire.headers_mut()
+            .insert(RANKED_LOGPROBS_HEADER, HeaderValue::from_static("1"));
+        let response = response_stream::<_, vllm::GenerateResponse>(wire, None)
             .expect("an OK status in the headers is not an error");
+        assert_eq!(
+            response
+                .metadata()
+                .get(RANKED_LOGPROBS_HEADER)
+                .expect("version"),
+            "1"
+        );
+        let mut stream = response.into_inner();
         assert!(
             stream.message().await.expect("a clean end").is_none(),
             "no message, no error"
@@ -1124,7 +1138,8 @@ mod tests {
             build_response(framed.clone()),
             Some(36 * 1024 * 1024),
         )
-        .expect("stream builds");
+        .expect("stream builds")
+        .into_inner();
         let item = unlimited
             .message()
             .await
@@ -1134,7 +1149,8 @@ mod tests {
 
         let mut capped =
             response_stream::<_, Box<sglang_proto::GenerateResponse>>(build_response(framed), None)
-                .expect("stream builds");
+                .expect("stream builds")
+                .into_inner();
         let err = capped
             .message()
             .await

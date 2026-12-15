@@ -194,11 +194,7 @@ fn a_record_read_of_its_workers_state_is_the_record_its_object_states() {
         workers[worker].increment_routing_key_load(key);
     }
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.assignment = Assignment::MinGroup;
-        }
-    }
+    document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
     assert!(grouped.engine().needs().active_sessions);
     let (loads, _) = reports(&[10, 20, 30, 40], Duration::from_millis(5));

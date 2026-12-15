@@ -15,14 +15,18 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    thread::{current, ThreadId},
 };
 
 use arc_swap::ArcSwap;
 use dashmap::{mapref::entry::Entry, DashMap};
-use rustc_hash::FxBuildHasher;
+use parking_lot::MutexGuard;
+use rustc_hash::{FxBuildHasher, FxHashSet};
 use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
+use self::overload_edge::{CountedModels, EdgeHeld};
+pub use self::snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot};
 use crate::{
     connection::engine::EngineConnector,
     health::circuit_breaker::CircuitState,
@@ -42,6 +46,7 @@ use crate::{
 
 pub mod event;
 mod pool;
+mod snapshot;
 #[cfg(feature = "workflow")]
 mod zmq_ranks;
 
@@ -92,27 +97,17 @@ pub struct WorkerDescriptor {
 
 /// What a host keeps of one membership generation.
 ///
-/// The registry ends a generation at every membership change: a
-/// registration, a removal, a property rebuild and a refresh of a worker's
-/// cards each publish a new one, and so does the first read of the
-/// model-less generation after any of them. At each publish it builds the
-/// host's value from the generation's members, and a reader that asks for a
-/// generation gets that value. What a host derives from one generation
-/// lives in its value and falls with it, and a selection of several roles
-/// reads every role from the one value it took.
+/// Each membership change publishes a value for every affected model.
+/// The fleet gets one value per write, and a batch's as
+/// [`WorkerRegistry::batch_membership`] says. A card refresh publishes both.
+/// Readers take all roles from one value.
 ///
-/// A value falls when its generation ends: a model's once the write that
-/// replaced it let the index go, the model-less one inside the next
-/// membership change, under the membership order. Its drop keeps the
-/// build's rule: it takes no lock of the registry and calls nothing of it.
+/// A superseded value can fall during a registry write. Its destructor
+/// must take no registry lock and call nothing of the registry.
 pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
-    /// The value of the generation with `members`.
-    ///
-    /// Runs at every publish, under a registry guard: a model's shard of the
-    /// index, or for the model-less generation the membership-order write
-    /// guard that every registration and removal waits on. It makes empty
-    /// cells and returns. It takes no lock, calls nothing of the registry
-    /// and reads no member.
+    /// Build the value under the model index or fleet publication guard.
+    /// Only the worker crate's routing projection reads members here.
+    /// Take no lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
 
     /// The generation's members, as [`Self::of`] took them.
@@ -127,18 +122,6 @@ struct ModelRetry {
     /// ([`WorkerRegistry::settle_model_retry`]); a host's own write
     /// ([`WorkerRegistry::set_model_retry_config`]) is not.
     derived: bool,
-}
-
-/// The global membership snapshot together with the epoch it was built at.
-///
-/// Carrying the epoch inside the published object makes the read fast path
-/// self-validating: load the object, compare its epoch to the live counter.
-/// A bump installs a marker with `epoch: usize::MAX`, which can never match
-/// and therefore can never be served.
-#[derive(Debug)]
-struct GlobalRoutingSnapshot<G> {
-    epoch: usize,
-    snapshot: Arc<G>,
 }
 
 /// Model index using immutable snapshots for lock-free reads.
@@ -187,6 +170,45 @@ type ModelImports = Arc<DashMap<String, Vec<Arc<dyn Worker>>, FxBuildHasher>>;
 /// lock ([`WorkerRegistry::remove_if`]).
 type RemovalCondition<'a> = &'a mut dyn FnMut(&Arc<dyn Worker>) -> bool;
 
+#[derive(Debug, Default)]
+struct FleetUpdate {
+    batch: Option<ThreadId>,
+    changed: bool,
+    /// The models the published fleet shows, and those of the workers a
+    /// batch holds back from it.
+    shown: FxHashSet<String>,
+    events: Vec<WorkerEvent>,
+    /// New aliases of the batch's workers, each with its canonical model.
+    held_aliases: Vec<(String, String)>,
+    #[cfg(any(test, feature = "test-util"))]
+    builds: usize,
+}
+
+impl FleetUpdate {
+    fn batching_here(&self) -> bool {
+        self.batch.is_some_and(|id| id == current().id())
+    }
+}
+
+struct MembershipBatch<'a, G: Generation>(&'a WorkerRegistry<G>);
+
+impl<G: Generation> Drop for MembershipBatch<'_, G> {
+    fn drop(&mut self) {
+        let mut update = self.0.global_routing_update.lock();
+        update.batch = None;
+        let aliases = std::mem::take(&mut update.held_aliases);
+        if update.changed {
+            self.0.publish_global(update);
+        } else {
+            drop(update);
+        }
+        // Outside the publication lock, which an alias entry precedes.
+        for (alias, canonical_id) in aliases {
+            self.0.add_model_alias(&alias, &canonical_id);
+        }
+    }
+}
+
 /// Pauses the next status transition after whatever its caller did outside
 /// the worker's mutation lock and before the lock is taken: the transition
 /// reports in, then waits to be let go. The interleaving proofs place
@@ -197,11 +219,16 @@ type RemovalCondition<'a> = &'a mut dyn FnMut(&Arc<dyn Worker>) -> bool;
 /// binding (before the replacement), behind a refused replacement, and where
 /// its URL then reads free. Each of the four takes the next pause of the
 /// list, if one is left.
+///
+/// `between_fleet_reads` pauses the next read of the fleet and its held-back
+/// flag between the two ([`WorkerRegistry::fleet_and_held_back_body_edit`]).
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct TransitionTestHooks {
     before_lock: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
 /// Worker registry with model-based indexing
@@ -214,53 +241,30 @@ pub struct WorkerRegistry<G> {
     /// Uses `Arc<[T]>` instead of `Arc<RwLock<Vec<T>>>` for lock-free reads.
     model_index: ModelIndex<G>,
 
-    /// The models of `model_index` that hold a worker
-    /// ([`Self::model_count`]). The two writers of an entry's members keep
-    /// it under the entry's shard lock: one more ahead of an entry's first
-    /// worker, one less behind its last, so a read never falls under the
-    /// models the index holds. Nothing that can fail stands between a move
-    /// of the count and the write it belongs to.
-    served_models: AtomicUsize,
+    /// The keys of the model index that hold a worker
+    /// ([`Self::indexed_model_count`]), moved under the entry's shard lock.
+    indexed_models: AtomicUsize,
+    /// The models the published fleet shows, and those of the workers a
+    /// batch holds back from it ([`Self::model_count`]): raised as such a
+    /// worker enters, set with each published fleet.
+    fleet_models: AtomicUsize,
+    /// Set while a batch holds back a worker that edits the HTTP body
+    /// ([`Self::fleet_and_held_back_body_edit`]).
+    unpublished_body_edit: AtomicBool,
 
-    /// Immutable snapshot spanning every registered worker, tagged with the
-    /// `global_epoch` it was built at. Model-less routes use its lazy route
-    /// projections instead of scanning the worker map and cloning every
-    /// matching `Arc` on each request.
-    ///
-    /// Rebuilt lazily: membership mutations only bump `global_epoch` and
-    /// install the shared empty marker (O(1) amortized), and the first read
-    /// after a change rebuilds once from the worker map. A registration or
-    /// removal storm therefore costs one rebuild total, not one full-fleet
-    /// copy per worker.
-    global_routing_snapshot: ArcSwap<GlobalRoutingSnapshot<G>>,
-
-    /// The generation without a member: what an unknown model reads, and
-    /// what the marker of a stale `global_routing_snapshot` carries. Built
-    /// once, with the registry.
+    /// The worker map and its published list advance in one writer order.
+    /// Readers take the last complete generation without the writer lock.
+    global_routing_update: parking_lot::Mutex<FleetUpdate>,
+    global_routing_snapshot: ArcSwap<G>,
     empty_generation: Arc<G>,
-
-    /// Membership generation; bumped on every register / replace / remove.
-    /// `usize::MAX` is reserved for the stale snapshot marker.
-    global_epoch: AtomicUsize,
-
-    /// Orders membership writes against rebuild scans. Mutators hold the
-    /// (shared, O(1)) read side across the worker-map write and the epoch
-    /// bump; the rebuild scan holds the write side, so a published snapshot
-    /// is always a map state that truly existed — DashMap iteration alone
-    /// locks shard by shard and can capture a mixture of generations.
-    global_membership_order: parking_lot::RwLock<()>,
-
-    /// Serializes the cold rebuild path so concurrent stale readers rebuild
-    /// once. Mutations never take it.
-    global_routing_update: parking_lot::Mutex<()>,
 
     /// Alias index kept separate from `model_index` so aliases do not appear as
     /// models in discovery or statistics.
     ///
     /// Lock order: code that holds an entry of this map may then take a
-    /// `model_index` lock, never the reverse. Every alias write below reads
-    /// `model_index` while holding its own entry, so taking them in the other
-    /// order somewhere else would deadlock.
+    /// `model_index` lock or the fleet's publication lock, never the reverse.
+    /// Every alias write below reads `model_index` while holding its own
+    /// entry, so taking them in the other order somewhere else would deadlock.
     model_alias_index: ModelAliasIndex,
 
     #[cfg(any(test, feature = "test-util"))]
@@ -279,9 +283,7 @@ pub struct WorkerRegistry<G> {
     /// Only held during the in-memory model index diff (no I/O, microseconds).
     worker_mutation_locks: Arc<DashMap<WorkerId, Arc<parking_lot::Mutex<()>>>>,
 
-    /// Count of workers currently flagged overloaded, per model-index key.
-    /// Moved only on flag transitions and on registry membership changes, so
-    /// reading it costs one map probe and no worker walk.
+    /// Workers currently flagged overloaded, counted once per model they serve.
     model_overloaded: Arc<DashMap<String, AtomicUsize, FxBuildHasher>>,
 
     /// Count of workers in each pool group, which the pool-size gauge reads.
@@ -294,13 +296,9 @@ pub struct WorkerRegistry<G> {
     /// one. Read by every router at its overload decision points.
     overload_shed: Arc<AtomicBool>,
 
-    /// Serializes overload *edges* so a flag flip and its counter adjustment
-    /// land as one step. Two group loops flipping the same worker in opposite
-    /// directions would otherwise be free to apply their deltas in the reverse
-    /// order and leave the counter disagreeing with the flag. Never taken when
-    /// the verdict is unchanged, which is every poll but the crossing ones, and
-    /// never taken on a request path.
-    overload_transitions: Arc<parking_lot::Mutex<()>>,
+    /// The models counted for each overloaded worker. Flag changes, card
+    /// refreshes and departures move the counts and gauges under one lock.
+    overload_transitions: Arc<parking_lot::Mutex<CountedModels>>,
 
     /// How many overload edges the registry applied ([`Self::overload_edges`]):
     /// one add an edge, made under the lock above.
@@ -398,15 +396,12 @@ impl<G: Generation> WorkerRegistry<G> {
                 FxBuildHasher,
                 MODEL_MAP_SHARDS,
             )),
-            served_models: AtomicUsize::new(0),
-            global_routing_snapshot: ArcSwap::from_pointee(GlobalRoutingSnapshot {
-                epoch: 0,
-                snapshot: Arc::clone(&empty_generation),
-            }),
+            indexed_models: AtomicUsize::new(0),
+            fleet_models: AtomicUsize::new(0),
+            unpublished_body_edit: AtomicBool::new(false),
+            global_routing_update: parking_lot::Mutex::default(),
+            global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
-            global_epoch: AtomicUsize::new(0),
-            global_membership_order: parking_lot::RwLock::new(()),
-            global_routing_update: parking_lot::Mutex::new(()),
             model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
             #[cfg(any(test, feature = "test-util"))]
             transition_test_hooks: parking_lot::Mutex::new(TransitionTestHooks::default()),
@@ -420,7 +415,7 @@ impl<G: Generation> WorkerRegistry<G> {
             )),
             pool_sizes: pool::PoolSizes::default(),
             overload_shed: Arc::new(AtomicBool::new(false)),
-            overload_transitions: Arc::new(parking_lot::Mutex::new(())),
+            overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
@@ -728,69 +723,55 @@ impl<G: Generation> WorkerRegistry<G> {
         self.overload_shed.store(shed, Ordering::Relaxed);
     }
 
-    /// Apply the absolute overload veto to `worker`, returning `true` when the
-    /// flag transitioned. The only sanctioned writer of
-    /// [`Worker::set_overloaded`]: counters and gauge move once per edge.
-    ///
-    /// Writes through a handle the registry no longer holds are dropped — the
-    /// monitor writes its verdict after a multi-second fetch await, by which
-    /// time the worker may have been removed or replaced, and a stale write
-    /// would move a counter no reset path can reach again.
+    /// Apply the absolute overload veto and return whether the flag changed.
+    /// Call this instead of [`Worker::set_overloaded`]. A verdict for a handle
+    /// removed or replaced while the monitor fetched its report is dropped.
     pub fn set_worker_overloaded(&self, worker: &Arc<dyn Worker>, overloaded: bool) -> bool {
-        // Lock-free fast path for the common case: the poll re-asserted a
-        // verdict the worker already carries, so there is no edge to record.
         if worker.is_overloaded() == overloaded {
             return false;
         }
-        // Allocate the keys before taking the edge lock; only the flag flip,
-        // the counter deltas and the gauge publish go inside it. The publish
-        // must share the critical section: published after release, two edges
-        // on one model can land their gauge writes in the reverse order and
-        // pin a stale value until the next transition. Counter GC re-locks a
-        // `model_overloaded` shard, so it stays outside.
-        let model_ids = worker_model_ids(worker);
-        let mut updates = Vec::with_capacity(model_ids.len());
-        {
-            let _edge = self.overload_transitions.lock();
+        let empty = {
+            let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
                 return false;
             }
-            if !worker.set_overloaded(overloaded) {
-                return false;
-            }
-            self.overload_edges.fetch_add(1, Ordering::Relaxed);
-            for model_id in model_ids {
-                let updated = self.adjust_model_overloaded(&model_id, overloaded);
-                Metrics::set_workers_overloaded(&model_id, updated);
-                updates.push((model_id, updated));
-            }
-        }
-        for (model_id, updated) in updates {
-            if updated == 0 {
-                self.model_overloaded
-                    .remove_if(&model_id, |_, count| count.load(Ordering::Acquire) == 0);
-            }
-        }
-        true
+            self.apply_overload_edge(&mut edge, worker, overloaded)
+        };
+        let flipped = empty.is_some();
+        self.forget_emptied_overload_counts(empty);
+        flipped
     }
 
-    /// How many times the overload veto of a worker changed since the
-    /// registry was built, either way: one an edge
-    /// ([`Self::set_worker_overloaded`]). A clear of every flag
-    /// ([`Self::clear_all_overload_flags`]) counts each flag it lowers, and
-    /// the removal or the replacement of an overloaded worker lowers its
-    /// flag and counts that edge. A verdict that is said again counts
-    /// nothing. For a host that renders series of its own.
+    fn apply_overload_edge(
+        &self,
+        edge: &mut EdgeHeld<'_>,
+        worker: &Arc<dyn Worker>,
+        overloaded: bool,
+    ) -> Option<Vec<String>> {
+        if !worker.set_overloaded(overloaded) {
+            return None;
+        }
+        self.overload_edges.fetch_add(1, Ordering::Relaxed);
+        Some(self.update_overload_counts(edge, worker, overloaded))
+    }
+
+    /// Recheck after releasing the edge lock before dropping a zero count.
+    fn forget_emptied_overload_counts(&self, empty: Option<Vec<String>>) {
+        for model_id in empty.into_iter().flatten() {
+            self.model_overloaded
+                .remove_if(&model_id, |_, count| count.load(Ordering::Acquire) == 0);
+        }
+    }
+
+    /// Flag transitions since the registry was built, including each flag
+    /// lowered by a clear, removal or replacement. Repeated verdicts and
+    /// model refreshes do not count.
     pub fn overload_edges(&self) -> u64 {
         self.overload_edges.load(Ordering::Relaxed)
     }
 
-    /// Whether `worker` is the `Arc` the registry currently holds for its URL.
-    ///
-    /// The identity check is by pointer, not by URL: a `replace()` keeps the URL
-    /// and the shared runtime but installs a new worker object with a possibly
-    /// different model card, and the replaced handle must not be allowed to
-    /// attribute a counter move to the model set it used to carry.
+    /// A replacement keeps the URL and runtime but may serve different models.
+    /// Only the current handle can move its counts.
     pub(crate) fn is_current_handle(&self, worker: &Arc<dyn Worker>) -> bool {
         let Some(worker_id) = self.url_to_id.get(worker.url()).map(|id| id.clone()) else {
             return false;
@@ -1068,25 +1049,50 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
-    /// Distinct canonical models with at least one worker serving them.
-    /// Wildcard workers carry no model and contribute nothing.
-    ///
-    /// A kept count: the registry moves it where a model takes its first
-    /// worker and where it loses its last, so a request reads one word and
-    /// no shard of the model index. It goes up ahead of a model's first
-    /// worker and down behind its last: a read never falls under the models
-    /// the index holds.
+    /// Counts the models the published fleet ([`Self::global_generation`])
+    /// shows: each worker's cards and its primary model, `unknown` once for
+    /// untagged workers. The count rises before that fleet is published and
+    /// falls after, so a reader of the fleet that reads the count next is
+    /// never told fewer models than the fleet shows. A worker that a batch
+    /// holds back from the fleet, and that the index may route to already,
+    /// adds its models when it enters ([`Self::batch_membership`]).
     pub fn model_count(&self) -> usize {
-        self.served_models.load(Ordering::Relaxed)
+        self.fleet_models.load(Ordering::Relaxed)
     }
 
-    /// Whether at least one worker serves this name, as a canonical model ID
-    /// or as an alias.
+    /// The published fleet, and whether a batch holds back from it a
+    /// regular HTTP worker, which the index may route to already, that
+    /// edits the body it is sent. The flag is read first: a publication
+    /// swaps in the fleet showing that worker before it clears the flag.
+    pub fn fleet_and_held_back_body_edit(&self) -> (Arc<G>, bool) {
+        let held_back = self.unpublished_body_edit.load(Ordering::SeqCst);
+        #[cfg(test)]
+        self.pause_between_fleet_reads();
+        (self.global_generation(), held_back)
+    }
+
+    #[cfg(test)]
+    fn pause_between_fleet_reads(&self) {
+        let pause = self.transition_test_hooks.lock().between_fleet_reads.take();
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+        }
+    }
+
+    /// Counts the keys of the model index that hold a worker, as
+    /// [`Self::get_models`] lists them, without locking the index.
+    pub fn indexed_model_count(&self) -> usize {
+        self.indexed_models.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` for the model IDs listed by [`Self::get_models`]
+    /// and their registered aliases.
     ///
     /// [`Self::get_models`] lists canonical IDs only, so a membership test
-    /// written against it rejects every alias. Endpoints that gate on "is
-    /// this model servable" use this instead. The `unknown` wildcard is not a
-    /// registered name and stays rejected.
+    /// written against it rejects every alias. An endpoint that asks whether
+    /// a model can be served uses this instead. `contains_model("unknown")`
+    /// returns `true` when a worker is indexed under `unknown`.
     pub fn contains_model(&self, model_id: &str) -> bool {
         if self.model_has_workers(model_id) {
             return true;
@@ -1136,7 +1142,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// `/v1/stats` and monitoring dashboards.
     pub fn stats(&self) -> WorkerRegistryStats {
         let total_workers = self.workers.len();
-        let total_models = self.model_count();
+        let total_models = self.indexed_model_count();
 
         let mut healthy_count = 0;
         let mut total_load = 0;
@@ -1347,11 +1353,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// is treated as a new registration (reuses the reserved ID).
     ///
     /// Emits [`WorkerEvent::Registered`] on success. Holds the per-worker
-    /// mutation lock for the entire `register_inner` call — the index
-    /// updates, origin record, and event broadcast all run under the same
-    /// lock so subscribers cannot observe `Removed` / `Replaced` /
-    /// `StatusChanged` events before the `Registered` event for a
-    /// concurrent same-ID operation.
+    /// mutation lock through the index updates, origin record and queuing
+    /// of the event. A batch releases events in order after publication,
+    /// so a concurrent same-ID event cannot overtake `Registered`.
     pub fn register(&self, worker: Arc<dyn Worker>) -> Option<WorkerId> {
         self.register_inner(worker, WorkerOrigin::Local, true)
     }
@@ -1500,7 +1504,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// remove + register instead).
     ///
     /// Emits [`WorkerEvent::Replaced`] on success. Holds the per-worker
-    /// mutation lock for the entire diff + broadcast sequence.
+    /// mutation lock through the diff and queuing of the event.
     pub fn replace(&self, worker_id: &WorkerId, new_worker: Arc<dyn Worker>) -> bool {
         self.replace_inner(worker_id, new_worker, None, None, None)
     }
@@ -1700,48 +1704,41 @@ impl<G: Generation> WorkerRegistry<G> {
             return false;
         }
 
-        // Release the verdict while `old_worker` is still the current handle:
-        // the replacement inherits the shared runtime, and a flag carried onto
-        // a possibly different model set would leak its counter. The next poll
-        // re-derives the verdict for the URL.
-        self.set_worker_overloaded(&old_worker, false);
-
-        if !new_worker.inherit_shared_state_from(&*old_worker) {
-            tracing::warn!(
-                worker_id = %worker_id.as_str(),
-                worker_url = old_worker.redacted_url(),
-                "replace() did not preserve shared mutable worker state"
-            );
-        }
-        // A registration of the URL as another worker is admitted anew: no
-        // probe counted for the worker replaced counts for it, and it reads
-        // `Pending` where that worker was not draining. No event, as for the
-        // mark below.
-        if anew {
-            if let Some(state) = new_worker.runtime_state() {
-                state.consecutive_failures_reset();
-                state.consecutive_successes_reset();
-                state.total_pending_probes_reset();
+        // Release the verdict while `old_worker` is still the current handle
+        // and before the swap: the replacement inherits the shared runtime,
+        // and a flag carried onto a possibly different model set would leak
+        // its counter. The next poll re-derives the verdict for the URL.
+        let entering = Some(Arc::clone(&new_worker));
+        self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, || {
+            if !new_worker.inherit_shared_state_from(&*old_worker) {
+                tracing::warn!(
+                    worker_id = %worker_id.as_str(),
+                    worker_url = old_worker.redacted_url(),
+                    "replace() did not preserve shared mutable worker state"
+                );
             }
-            if new_worker.status() != WorkerStatus::Draining {
+            // A registration of the URL as another worker is admitted anew: no
+            // probe counted for the worker replaced counts for it, and it reads
+            // `Pending` where that worker was not draining. No event, as for the
+            // mark below.
+            if anew {
+                if let Some(state) = new_worker.runtime_state() {
+                    state.consecutive_failures_reset();
+                    state.consecutive_successes_reset();
+                    state.total_pending_probes_reset();
+                }
+                if new_worker.status() != WorkerStatus::Draining {
+                    new_worker.set_status(WorkerStatus::Pending);
+                }
+            }
+            // The status is shared with the worker replaced. No event: the
+            // `Replaced` event that follows is the one subscribers act on, and
+            // the health manager schedules the replacement by the status it
+            // reads then.
+            if clear_drain && new_worker.status() == WorkerStatus::Draining {
                 new_worker.set_status(WorkerStatus::Pending);
             }
-        }
-        // The status is shared with the worker replaced. No event: the
-        // `Replaced` event that follows is the one subscribers act on, and
-        // the health manager schedules the replacement by the status it
-        // reads then.
-        if clear_drain && new_worker.status() == WorkerStatus::Draining {
-            new_worker.set_status(WorkerStatus::Pending);
-        }
-
-        // Overwrite worker object atomically. The membership-order read
-        // guard keeps the rebuild scan from interleaving with this write.
-        {
-            let _order = self.global_membership_order.read();
-            self.workers.insert(worker_id.clone(), new_worker.clone());
-            self.bump_global_routing_epoch();
-        }
+        });
 
         // The old instance stays alive in the handles that hold it (a load
         // guard taken before the replacement) and writes under the URL until
@@ -1864,7 +1861,7 @@ impl<G: Generation> WorkerRegistry<G> {
             self.import_records.alter(worker_id, |_, _| record);
         }
 
-        let _ = self.event_tx.send(WorkerEvent::Replaced {
+        self.announce(WorkerEvent::Replaced {
             worker_id: worker_id.clone(),
             old: old_worker,
             new: new_worker,
@@ -1917,7 +1914,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Apply a worker-local mutation while holding the per-worker lock
-    /// and optionally emit a `StatusChanged` event under the same lock.
+    /// and optionally queue a `StatusChanged` event under the same lock.
     ///
     /// Used by `WorkerManager` so counter mutation and revision-checked
     /// status transitions cannot race a same-URL `replace()`, and by the
@@ -2010,7 +2007,7 @@ impl<G: Generation> WorkerRegistry<G> {
             Some(new_status) if new_status != old_status => {
                 worker.set_status(new_status);
                 Self::on_status_changed(&worker, new_status);
-                let _ = self.event_tx.send(WorkerEvent::StatusChanged {
+                self.announce(WorkerEvent::StatusChanged {
                     worker_id: worker_id.clone(),
                     worker: worker.clone(),
                     old_status,
@@ -2206,7 +2203,7 @@ impl<G: Generation> WorkerRegistry<G> {
             || overrides.disable_retry.is_some()
     }
 
-    /// Write the model cards a refresh read for `worker`, on the same handle.
+    /// Write refreshed model cards only if `worker` is still the current handle.
     ///
     /// The cards the worker holds already write nothing and publish nothing:
     /// a refresh that repeats them leaves every answer a snapshot keeps as
@@ -2223,9 +2220,21 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.models() == models {
             return false;
         }
-        // Stored before the publish: a snapshot published from here on reads
-        // the new cards.
-        worker.set_models(models);
+        let empty = {
+            let mut edge = self.hold_overload_edge();
+            if !self.is_current_handle(worker) {
+                return false;
+            }
+            // A fleet build reads the cards twice, for its count and its
+            // value, under the publication lock: they change under it too.
+            let publication = self.global_routing_update.lock();
+            worker.set_models(models);
+            drop(publication);
+            worker
+                .is_overloaded()
+                .then(|| self.update_overload_counts(&mut edge, worker, true))
+        };
+        self.forget_emptied_overload_counts(empty);
         let holding = self.indexed_under(worker);
         // As in add_worker_to_model_index: a replaced snapshot drops after
         // its shard guard, not under it.
@@ -2236,8 +2245,7 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
-        let _order = self.global_membership_order.read();
-        self.bump_global_routing_epoch();
+        self.publish_global(self.global_routing_update.lock());
         true
     }
 
@@ -2261,8 +2269,7 @@ impl<G: Generation> WorkerRegistry<G> {
             previous.push(Self::published_again(&mut entry));
         }
         drop(previous);
-        let _order = self.global_membership_order.read();
-        self.bump_global_routing_epoch();
+        self.publish_global(self.global_routing_update.lock());
     }
 
     /// One model's snapshot published again over the list it holds. Answers
@@ -2452,24 +2459,16 @@ impl<G: Generation> WorkerRegistry<G> {
         // clearing afterwards would leak the count, and routing snapshots
         // that still hold this worker must already see it ineligible by the
         // time the removal becomes visible.
-        if let Some(entry) = self.workers.get(worker_id) {
-            let worker = Arc::clone(entry.value());
-            drop(entry);
-            self.set_worker_overloaded(&worker, false);
-            Self::demote_before_removal(&worker);
-        }
-
-        // The membership-order read guard keeps the rebuild scan from
-        // interleaving with this write.
-        let removed = {
-            let _order = self.global_membership_order.read();
-            let removed = self.workers.remove(worker_id);
-            if removed.is_some() {
-                self.bump_global_routing_epoch();
+        let leaving = self
+            .workers
+            .get(worker_id)
+            .map(|entry| Arc::clone(entry.value()));
+        let removed = self.leave_with_flag_lowered(worker_id, leaving.as_ref(), None, || {
+            if let Some(worker) = &leaving {
+                Self::demote_before_removal(worker);
             }
-            removed
-        };
-        if let Some((_, worker)) = removed {
+        });
+        if let Some(worker) = removed {
             // Retire the URL's series while the URL still maps to this id: a
             // registration of the same URL cannot slip in between and have its
             // fresh series retired under it.
@@ -2520,7 +2519,7 @@ impl<G: Generation> WorkerRegistry<G> {
             // Mesh tombstoning rides the `Removed` event below: the
             // outbound sync loop deletes `worker:{id}` for local workers.
 
-            let _ = self.event_tx.send(WorkerEvent::Removed {
+            self.announce(WorkerEvent::Removed {
                 worker_id: worker_id.clone(),
                 worker: worker.clone(),
             });
@@ -2682,12 +2681,8 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// Core registration logic shared by local and mesh paths.
     ///
-    /// Acquires the per-worker mutation lock before making the worker
-    /// visible in any index, and holds it for the full sequence — origin
-    /// record, insert, index updates, and the `Registered` event
-    /// broadcast. Releasing the lock only after the event is sent
-    /// guarantees subscribers cannot observe a mutation event for this
-    /// `WorkerId` before the `Registered` event that created it.
+    /// The per-worker lock covers the origin record, insert, index updates
+    /// and queuing of `Registered` ahead of later events for this worker.
     ///
     /// `origin` records whether this is a local workflow registration or a
     /// mesh import; the outbound mesh sync consults it so imported workers
@@ -2747,13 +2742,12 @@ impl<G: Generation> WorkerRegistry<G> {
         // mesh-imported (peer state could mutate a local worker's status).
         self.worker_origins.insert(worker_id.clone(), origin);
 
-        // The membership-order read guard keeps the rebuild scan from
-        // interleaving with this write.
-        {
-            let _order = self.global_membership_order.read();
-            self.workers.insert(worker_id.clone(), worker.clone());
-            self.bump_global_routing_epoch();
-        }
+        // Read before the worker is current, so no refresh of its cards
+        // falls between the fleet's read of them and the index's.
+        let model_ids = worker_model_ids(&worker);
+        let update = self.global_routing_update.lock();
+        let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        self.membership_changed(update, Some(worker.as_ref()), left.is_some());
 
         // The worker's series are kept for the time its address is
         // registered (see `metrics::series`), and building a worker writes
@@ -2769,7 +2763,7 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
         // Update model index for O(1) lookups using copy-on-write.
-        for model_id in worker_model_ids(&worker) {
+        for model_id in model_ids {
             self.add_worker_to_model_index(&model_id, worker.clone(), origin);
             // Run after the model index so `add_model_alias` below sees the
             // model IDs this worker just contributed, and never while an index
@@ -2795,9 +2789,7 @@ impl<G: Generation> WorkerRegistry<G> {
             .or_default()
             .push(worker_id.clone());
 
-        // Broadcast under the lock so event order per worker_id is
-        // strictly: Registered → (Replaced | StatusChanged | Removed).
-        let _ = self.event_tx.send(WorkerEvent::Registered {
+        self.announce(WorkerEvent::Registered {
             worker_id: worker_id.clone(),
             worker: worker.clone(),
         });
@@ -2835,7 +2827,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 // An entry a removal emptied and has not evicted yet takes
                 // its first worker again.
                 if existing.members().is_empty() {
-                    self.served_models.fetch_add(1, Ordering::Relaxed);
+                    self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 }
                 previous = Some(std::mem::replace(existing, next));
             })
@@ -2846,87 +2838,102 @@ impl<G: Generation> WorkerRegistry<G> {
                     Some((&worker, origin)),
                 );
                 let first = Arc::new(G::of(Arc::from(vec![worker].into_boxed_slice())));
-                self.served_models.fetch_add(1, Ordering::Relaxed);
+                self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 first
             });
         drop(previous);
     }
 
-    /// Mark the global routing snapshot stale and release the superseded
-    /// generation. O(1) amortized: the first bump after a published
-    /// generation drops it (otherwise model-scoped-only traffic would retain
-    /// a full-fleet generation until a model-less read that may never come),
-    /// and every further bump in a storm drops only the shared marker. The
-    /// marker's `usize::MAX` epoch can never match the live counter, so a
-    /// racing fast-path reader can never serve it.
-    ///
-    /// Callers must hold a `global_membership_order` read guard across the
-    /// worker-map mutation and this bump, so the rebuild scan cannot observe
-    /// a half-applied write.
-    fn bump_global_routing_epoch(&self) {
-        self.global_epoch
-            .update(Ordering::Release, Ordering::Relaxed, |epoch| {
-                let next = epoch.wrapping_add(1);
-                if next == usize::MAX {
-                    0
-                } else {
-                    next
-                }
-            });
-        let previous = self
-            .global_routing_snapshot
-            .swap(Arc::new(GlobalRoutingSnapshot {
-                epoch: usize::MAX,
-                snapshot: Arc::clone(&self.empty_generation),
-            }));
+    /// Group synchronous writes on this thread, so a pass that adds or
+    /// removes several workers builds the fleet once. The batch ends before
+    /// the caller can yield. Its new aliases wait for that fleet too. Until
+    /// then, what a held-back worker adds to [`Self::model_count`] and
+    /// [`Self::fleet_and_held_back_body_edit`] is counted when it enters,
+    /// as the index may route to it. A replacement, whose retired handle
+    /// shares the entering one's runtime, or a competing writer publishes
+    /// the changes so far.
+    pub fn batch_membership<T>(&self, count: usize, write: impl FnOnce() -> T) -> T {
+        let _batch = if count > 1 {
+            let mut update = self.global_routing_update.lock();
+            update.batch.is_none().then(|| {
+                update.batch = Some(current().id());
+                MembershipBatch(self)
+            })
+        } else {
+            None
+        };
+        write()
+    }
+
+    fn membership_changed(
+        &self,
+        mut update: MutexGuard<'_, FleetUpdate>,
+        entering: Option<&dyn Worker>,
+        replaced: bool,
+    ) {
+        update.changed = true;
+        if replaced || !update.batching_here() {
+            self.publish_global(update);
+        } else if let Some(worker) = entering {
+            add_models_shown(worker, &mut update.shown);
+            self.fleet_models
+                .fetch_max(update.shown.len(), Ordering::Relaxed);
+            if RoutingPool::HttpRegular.matches(worker) && worker.mutates_request() {
+                self.unpublished_body_edit.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {
+        let members = if update.changed {
+            self.workers
+                .iter()
+                .map(|entry| Arc::clone(entry.value()))
+                .collect()
+        } else {
+            Arc::clone(self.global_routing_snapshot.load().members())
+        };
+        update.shown = models_shown_by(&members);
+        let models = update.shown.len();
+        self.fleet_models.fetch_max(models, Ordering::Relaxed);
+        let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
+        self.fleet_models.store(models, Ordering::Relaxed);
+        self.unpublished_body_edit.store(false, Ordering::SeqCst);
+        update.changed = false;
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            update.builds += 1;
+        }
+        for event in std::mem::take(&mut update.events) {
+            let _ = self.event_tx.send(event);
+        }
+        drop(update);
         drop(previous);
     }
 
-    /// The global generation, over every registered worker, rebuilt first
-    /// when membership changed since it was last published.
-    ///
-    /// The fast path is self-validating: the published object carries the
-    /// epoch it was built at, so a snapshot superseded between the counter
-    /// load and the pointer load fails the comparison and falls through to
-    /// the rebuild. The rebuild scans the worker map under the
-    /// `global_membership_order` write side, so every published snapshot is
-    /// a membership state that truly existed at one instant — never a
-    /// mixture of generations from interleaved shard reads.
+    fn announce(&self, event: WorkerEvent) {
+        let mut update = self.global_routing_update.lock();
+        if update.changed {
+            if update.batching_here() {
+                update.events.push(event);
+                return;
+            }
+            self.publish_global(update);
+        } else {
+            drop(update);
+        }
+        let _ = self.event_tx.send(event);
+    }
+
+    /// The last complete generation of all registered workers.
     pub fn global_generation(&self) -> Arc<G> {
-        let published = self.global_routing_snapshot.load_full();
-        if published.epoch == self.global_epoch.load(Ordering::Acquire) {
-            return Arc::clone(&published.snapshot);
-        }
-        drop(published);
-        let _update = self.global_routing_update.lock();
-        // Re-check under the rebuild lock: a concurrent reader may have
-        // already rebuilt for the current epoch.
-        let published = self.global_routing_snapshot.load_full();
-        if published.epoch == self.global_epoch.load(Ordering::Acquire) {
-            return Arc::clone(&published.snapshot);
-        }
-        drop(published);
-        let (epoch, fresh) = {
-            let _order = self.global_membership_order.write();
-            let epoch = self.global_epoch.load(Ordering::Acquire);
-            let members: Vec<Arc<dyn Worker>> = self
-                .workers
-                .iter()
-                .map(|entry| Arc::clone(entry.value()))
-                .collect();
-            let fresh = Arc::new(G::of(Arc::from(members.into_boxed_slice())));
-            (epoch, fresh)
-        };
-        let previous = self
-            .global_routing_snapshot
-            .swap(Arc::new(GlobalRoutingSnapshot {
-                epoch,
-                snapshot: Arc::clone(&fresh),
-            }));
-        // Superseded generations can own large projection slices; drop them
-        // outside the membership-order guard.
-        drop(previous);
-        fresh
+        self.global_routing_snapshot.load_full()
+    }
+
+    /// How many fleet generations this registry has built.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn fleet_builds(&self) -> usize {
+        self.global_routing_update.lock().builds
     }
 
     /// Drop `worker` from the copy-on-write model index slice for
@@ -2961,7 +2968,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 // The entry lost its last worker here, unless another
                 // removal emptied it already.
                 if !emptied.members().is_empty() {
-                    self.served_models.fetch_sub(1, Ordering::Relaxed);
+                    self.indexed_models.fetch_sub(1, Ordering::Relaxed);
                 }
                 previous = Some(emptied);
                 should_remove_entry = true;
@@ -3028,7 +3035,19 @@ impl<G: Generation> WorkerRegistry<G> {
             ),
             Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
-                entry.insert(Arc::from(canonical_id));
+                let mut update = self.global_routing_update.lock();
+                if update.batching_here() {
+                    update
+                        .held_aliases
+                        .push((alias.to_owned(), canonical_id.to_owned()));
+                    return;
+                }
+                drop(update);
+                // A held alias arrives after its batch, when its worker may
+                // have left.
+                if self.model_declares_alias(canonical_id, alias) {
+                    entry.insert(Arc::from(canonical_id));
+                }
             }
         }
     }
@@ -3609,6 +3628,21 @@ impl<G: Generation> WorkerRegistry<G> {
                     );
                     return PublishedSpec::HostLocal;
                 }
+                // Discovery-owned InferencePool workers (both plaintext and
+                // TLS) rely on process-local `PoolBackendTlsRegistry` guards
+                // and `BackendTLSPolicy` material that never travel in
+                // `WorkerSpec`. Importing them without the peer's live guard
+                // would allow stale plaintext or default-client probes/traffic
+                // and block local InferencePool discovery as a mesh-owned
+                // address; keep all InferencePool workers host-local so each
+                // node registers them against its own policy registry.
+                if crate::inference_pool::is_inference_pool_spec(&spec) {
+                    tracing::debug!(
+                        url = %Endpoint::redacted_str(&state.url),
+                        "Ignoring mesh state for host-local InferencePool worker"
+                    );
+                    return PublishedSpec::HostLocal;
+                }
                 PublishedSpec::Spec(Box::new(spec))
             }
             Err(err) => PublishedSpec::Undecodable(err),
@@ -3672,6 +3706,25 @@ pub fn worker_model_ids(worker: &Arc<dyn Worker>) -> Vec<String> {
     model_ids
 }
 
+/// The distinct models `members` show.
+fn models_shown_by(members: &[Arc<dyn Worker>]) -> FxHashSet<String> {
+    let mut models = FxHashSet::<String>::default();
+    for worker in members {
+        add_models_shown(worker.as_ref(), &mut models);
+    }
+    models
+}
+
+/// Adds the models `worker` shows, as `snapshot::any_model_shown` reads them.
+fn add_models_shown(worker: &dyn Worker, models: &mut FxHashSet<String>) {
+    snapshot::any_model_shown(worker, &mut |model_id| {
+        if !models.contains(model_id) {
+            models.insert(model_id.to_owned());
+        }
+        false
+    });
+}
+
 /// Statistics for the worker registry
 #[derive(Debug, Clone)]
 pub struct WorkerRegistryStats {
@@ -3705,7 +3758,104 @@ pub struct WorkerRegistryStats {
     pub circuit_breaker_half_open: usize,
 }
 
+/// A worker leaves `workers` only in [`WorkerRegistry::leave_with_flag_lowered`],
+/// under the hold of the overload edge lock that lowered its flag.
+mod overload_edge {
+    use std::sync::Arc;
+
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    use super::{worker_model_ids, Generation, Metrics, Worker, WorkerId, WorkerRegistry};
+
+    pub(super) type CountedModels = FxHashMap<String, FxHashSet<String>>;
+
+    /// A hold of the overload edge lock, and of no other lock.
+    pub(super) struct EdgeHeld<'a> {
+        counted: parking_lot::MutexGuard<'a, CountedModels>,
+    }
+
+    impl<G: Generation> WorkerRegistry<G> {
+        pub(super) fn hold_overload_edge(&self) -> EdgeHeld<'_> {
+            EdgeHeld {
+                counted: self.overload_transitions.lock(),
+            }
+        }
+
+        /// A clear reverses exactly what the last rise or refresh counted.
+        /// Publish under the same lock so two gauge writes cannot land out of order.
+        pub(super) fn update_overload_counts(
+            &self,
+            edge: &mut EdgeHeld<'_>,
+            worker: &Arc<dyn Worker>,
+            overloaded: bool,
+        ) -> Vec<String> {
+            let before = edge.counted.remove(worker.url()).unwrap_or_default();
+            let after = if overloaded {
+                worker_model_ids(worker).into_iter().collect()
+            } else {
+                FxHashSet::default()
+            };
+            let left = before.difference(&after).map(|id| (id, false));
+            let joined = after.difference(&before).map(|id| (id, true));
+            let mut empty = Vec::new();
+            for (id, added) in left.chain(joined) {
+                let count = self.adjust_model_overloaded(id, added);
+                Metrics::set_workers_overloaded(id, count);
+                if count == 0 {
+                    empty.push(id.clone());
+                }
+            }
+            if overloaded {
+                edge.counted.insert(worker.url().to_owned(), after);
+            }
+            empty
+        }
+
+        pub(super) fn leave_with_flag_lowered(
+            &self,
+            worker_id: &WorkerId,
+            leaving: Option<&Arc<dyn Worker>>,
+            entering: Option<Arc<dyn Worker>>,
+            prepare: impl FnOnce(),
+        ) -> Option<Arc<dyn Worker>> {
+            let mut edge = self.hold_overload_edge();
+            let veto = |w: &Arc<dyn Worker>| w.runtime_state().filter(|r| r.is_overloaded());
+            let pair = leaving.and_then(veto).zip(entering.as_ref().and_then(veto));
+            let independent = pair.is_some_and(|(a, b)| !Arc::ptr_eq(&a, &b));
+            let empty = match &entering {
+                Some(w) if independent => Some(self.update_overload_counts(&mut edge, w, true)),
+                _ => leaving.and_then(|w| self.apply_overload_edge(&mut edge, w, false)),
+            };
+            prepare();
+            let left = self.write_worker_entry(&edge, worker_id, entering);
+            drop(edge);
+            self.forget_emptied_overload_counts(empty);
+            left
+        }
+
+        fn write_worker_entry(
+            &self,
+            _edge: &EdgeHeld<'_>,
+            worker_id: &WorkerId,
+            entering: Option<Arc<dyn Worker>>,
+        ) -> Option<Arc<dyn Worker>> {
+            let update = self.global_routing_update.lock();
+            let left = match &entering {
+                Some(worker) => self.workers.insert(worker_id.clone(), Arc::clone(worker)),
+                None => self.workers.remove(worker_id).map(|(_, worker)| worker),
+            };
+            if entering.is_some() || left.is_some() {
+                let replaced = entering.is_some() && left.is_some();
+                self.membership_changed(update, entering.as_deref(), replaced);
+            }
+            left
+        }
+    }
+}
+
 #[cfg(test)]
 mod generation_tests;
+#[cfg(test)]
+mod overload_flag_tests;
 #[cfg(test)]
 mod tests;

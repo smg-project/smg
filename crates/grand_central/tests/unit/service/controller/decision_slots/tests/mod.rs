@@ -22,8 +22,8 @@ use tokio::{
 };
 
 use super::{
-    decode_call, watched, Clock, DecideStats, Deciding, DecisionCall, DecisionSlots, FiledBeside,
-    Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
+    FiledBeside, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -74,6 +74,45 @@ use crate::{
     },
 };
 
+impl DecideStats {
+    pub(in crate::service::controller) fn count(&self, key: DecideCounter) -> u64 {
+        let mut found = None;
+        self.observe(|counter, value| {
+            if counter == key {
+                found = Some(value);
+            }
+        });
+        found.expect("the scrape includes this counter")
+    }
+
+    pub(in crate::service::controller) fn set_distinct_counts(&self) {
+        let all = self.busy.iter().chain([
+            &self.faults,
+            &self.pair_sides,
+            &self.texts,
+            &self.gone,
+            &self.dropped_full,
+            &self.dropped_gone,
+            &self.outlasted,
+            &self.unleased,
+            &self.awaited,
+            &self.again[0],
+            &self.again[1],
+            &self.no_member,
+        ]);
+        for (count, value) in all.zip(1..) {
+            count.store(value, Ordering::Relaxed);
+        }
+        // The two counts kept in parts are read as the sums of their
+        // deciders' parts.
+        let (first, fourth) = (self.part(0), self.part(3));
+        first.undialed.store(14, Ordering::Relaxed);
+        fourth.undialed.store(17, Ordering::Relaxed);
+        first.hashes_cut.store(20, Ordering::Relaxed);
+        fourth.hashes_cut.store(22, Ordering::Relaxed);
+    }
+}
+
 impl DecisionSlots {
     /// What a decider's thread tells at its unwind, told by a case.
     pub(in crate::service::controller) fn tell_unwound(&self) {
@@ -82,9 +121,11 @@ impl DecisionSlots {
 }
 
 pub(crate) mod admitted;
+mod answer_times;
 #[path = "deciders/busy.rs"]
 mod busy;
 mod canary_holders;
+mod each_worker;
 pub(crate) mod encode;
 #[path = "deciders/faults.rs"]
 mod faults;
@@ -234,6 +275,7 @@ pub(crate) fn written(standing: watch::Receiver<ElectionObservation>) -> (RunSid
     static UNTOLD: OnceLock<(watch::Sender<bool>, watch::Sender<Option<u64>>)> = OnceLock::new();
     let (stop, role) = UNTOLD.get_or_init(|| (watch::Sender::new(false), watch::Sender::new(None)));
     let (writer, lag) = Lag::new(standby::synced_within(Duration::ZERO));
+    writer.of_one_take();
     ((standing, stop.subscribe(), role.subscribe(), lag), writer)
 }
 
@@ -280,7 +322,7 @@ pub(crate) fn holding_under(name: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a preset of this build");
     document.generation = generation;
     let load_limits =
-        serde_json::json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+        serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     holding_with(document, load_limits, StageRegistry::builtin())
 }
 
@@ -296,8 +338,8 @@ pub(crate) fn holding_with(
 /// `document` with an admission that holds every band under zero, which its
 /// first binding names, over the stages of `catalog`. The admission has the
 /// load limits `load_limits`, the share `share` of their room, a wait of a
-/// second and eight tickets at most. It is validated for a host that states
-/// bands and holds requests.
+/// second and eight tickets at most. It is validated for a host that holds
+/// requests.
 pub(crate) fn holding_at(
     share: f64,
     mut document: PolicySpec,
@@ -310,14 +352,13 @@ pub(crate) fn holding_at(
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
-            "queues": [{ "priority": { "max": -1 }, "size": 8, "timeout_ms": 1000 }],
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
     });
     let admission = serde_json::from_value(written).expect("a well-formed admission");
     document.admissions.insert("batch".to_owned(), admission);
-    let named = spec::BindingAdmission::Named("batch".to_owned());
-    document.bindings[0].admission = Some(named);
-    let catalog = catalog.stating_priorities().holding_requests();
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = catalog.holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates for a host that holds requests")
 }
@@ -1691,12 +1732,7 @@ fn constrained(
     frame
 }
 
-/// The counts a made decision can move are kept in parts, a decider's
-/// own at its index, so no line is written by two of them, and each is
-/// read whole. A model on each of the bed's two deciders, each with one
-/// member its gateway cannot dial, and each decider's first request
-/// with one block hash more than the view reads: a decision counts in
-/// its own decider's part, and deciders past the parts share one.
+/// Separate parts share no cache line. Further deciders share the existing parts in turn.
 #[tokio::test]
 async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     let mut bed = leading([]);
@@ -1743,9 +1779,9 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
         ((1, 1), (2, 1))
     );
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (3, 2));
-    // A part stands on cache lines of its own, so two deciders' parts
-    // share none.
-    assert_eq!((size_of::<Part>(), align_of::<Part>()), (128, 128));
+    let (buckets, nanos) = bed.counts.answer_times(0);
+    assert_eq!((buckets[0], nanos), (3, 0), "all three sheds");
+    assert_eq!((size_of::<Part>(), align_of::<Part>()), (640, 128));
     let counts = DecideStats::default();
     for index in 0..PARTS + 2 {
         let part = counts.part(index);

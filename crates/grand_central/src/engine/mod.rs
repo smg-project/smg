@@ -1,9 +1,9 @@
 //! The decision engine: the stages run over one request's candidate workers,
-//! what a decision reads (the view) and what it returns, and the engine that
-//! decides over the policy store. Behind the `in-process` feature,
-//! `InProcess` is the engine in a gateway's own process: it gives the
-//! gateway's own placement its pick over the gateway's worker objects, read
-//! in place.
+//! what a decision reads (the view) and what it returns, and the engine
+//! itself: the validated profiles and the ordered bindings over them.
+//! Behind the `in-process` feature, `InProcess` is the engine in a
+//! gateway's own process: it gives the gateway's own placement its pick
+//! over the gateway's worker objects, read in place.
 //!
 //! [`PromptHashes`] are the block hashes of a request's prompt, made under
 //! its [`HashSeeds`]. A caller writes them into the request facts of the
@@ -37,8 +37,8 @@ pub(crate) mod warm_up;
 pub use decision::{
     refuses_under, Decision, DecodePlacing, LiftedVeto, LimitAmount, Overlap, OverlapSource, Pair,
     PairSide, Pick, PlacedBy, Queue, ShadowKind, Shed, ShedReason, Survivors, Target, Targets,
-    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, BINDING, MAX_TARGETS, PROFILE_OVERRIDE,
-    TARGET_WORKER, TRACE_TOP,
+    Trace, ADMISSION, ADMISSION_CLOSED, ADMISSION_LIMIT, ADMISSION_PREEMPTED, BINDING, MAX_TARGETS,
+    PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
 };
 pub use decision_engine::{
     AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, DecodeRefused,
@@ -81,6 +81,12 @@ pub use in_process::place::DecodeAsked;
 #[cfg(feature = "in-process")]
 pub use in_process::policy_labels::{PolicyLabelHost, PolicyLabels};
 #[cfg(feature = "in-process")]
+pub use in_process::put_out::Preemptible;
+#[cfg(feature = "in-process")]
+pub use in_process::refusal::RefusalBlock;
+#[cfg(feature = "in-process")]
+pub(crate) use in_process::refusal::Refusals;
+#[cfg(feature = "in-process")]
 pub use in_process::request::issued::IssuedSession;
 #[cfg(feature = "in-process")]
 pub use in_process::request::RuleCell;
@@ -92,6 +98,8 @@ pub use in_process::request_hold::RequestHold;
 pub use in_process::start::WorkerData;
 #[cfg(feature = "in-process")]
 pub use in_process::unplaced::{Declined, GivenUp, Refusal, Turn, Unplaced};
+#[cfg(feature = "follower")]
+pub use in_process::{ByHost, WithoutController};
 #[cfg(feature = "in-process")]
 pub use in_process::{
     InProcess, LendsLists, SpecHandle, WorkerLists, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
@@ -112,3 +120,31 @@ pub use view::{
     TEXT_BYTES_PER_TOKEN,
 };
 pub use warm_up::{WarmUpRule, WarmUpState};
+
+/// A read-only view of refusal data in one ordered worker list.
+/// The count and rank lookup take bounded time regardless of list size.
+pub trait RefusedPlaces: std::fmt::Debug {
+    /// The size of the list behind this view.
+    fn list_size(&self) -> usize;
+
+    /// How many places the view marks refused. A concurrent update can make this a hint.
+    fn refused_count(&self) -> usize;
+
+    /// Look up an open rank in list order, skipping `except`.
+    /// If that rank is gone, return the number of open ranks observed, at most `rank`.
+    fn open_at(&self, except: Option<usize>, rank: usize) -> Result<usize, usize>;
+}
+
+#[cfg(feature = "in-process")]
+impl dyn RefusedPlaces + '_ {
+    pub(crate) fn with_open_count(&self, places: usize) -> Option<(&Self, usize)> {
+        if places != self.list_size() {
+            return None;
+        }
+        Some((self, places.saturating_sub(self.refused_count())))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/engine/refused_places.rs"]
+pub(crate) mod refused_places;

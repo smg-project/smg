@@ -26,15 +26,15 @@
 //!   text). A block under the mark `<!-- a host that states tenants -->`
 //!   turns on a limit by tenant: it runs over a catalog that states each
 //!   request's tenant, as an SMG gateway's does, and the stock catalog
-//!   refuses it at the limit's `by`. A block under the mark
+//!   refuses it at the limit's `shared`. A block under the mark
 //!   `<!-- a host that holds requests -->` turns on a hold: it runs over a
-//!   catalog that states each request's priority band and holds requests,
-//!   as an SMG gateway's does with its priority scheduler off, and the
-//!   stock catalog refuses it at the admission's `enabled`;
+//!   catalog that holds requests, as an SMG gateway's does with its
+//!   priority scheduler off, and the stock catalog refuses it at its
+//!   scheduler's `mode`;
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
-//!   the validator's words: the guarantees page shows two, and the policy
-//!   spec's page two;
+//!   the validator's words. The guarantees page shows two and the policy
+//!   spec's page shows four.
 //! - the three stage tables of the stages' page and of the page of
 //!   reference tables, each between its `begin` and `end` marks, name the
 //!   catalog's filters, scorers and pickers: every name, no other, in the
@@ -249,7 +249,7 @@ const SHOWS: &str = "<!-- documents: ";
 
 /// The mark on the line before a document that turns on a limit by tenant.
 /// It runs under a host that states each request's tenant, as an SMG
-/// gateway does, and the stock catalog refuses it at the limit's `by`.
+/// gateway does, and the stock catalog refuses it at the limit's `shared`.
 const TENANTS: &str = "<!-- a host that states tenants -->";
 
 /// The documents the pages show under that mark: the two worked examples of
@@ -257,14 +257,15 @@ const TENANTS: &str = "<!-- a host that states tenants -->";
 const TENANT_DOCUMENTS: usize = 2;
 
 /// The mark on the line before a document that turns on a hold. It runs
-/// under a host that states each request's priority band and says that it
-/// holds requests, as an SMG gateway does with its priority scheduler off,
-/// and the stock catalog refuses it at the admission's name.
+/// under a host that says that it holds requests, as an SMG gateway does
+/// with its priority scheduler off, and the stock catalog refuses it at its
+/// scheduler's `mode`.
 const HOLDS: &str = "<!-- a host that holds requests -->";
 
 /// The documents the pages show under that mark: the three worked examples
-/// of the page of a hold, and its hold of two queues.
-const HOLD_DOCUMENTS: usize = 4;
+/// of the page of a hold, its hold of two queues, its hold of three and its
+/// hold whose upper queue writes every word of a queue.
+const HOLD_DOCUMENTS: usize = 6;
 
 /// The commands the README shows, counted as its documents are: the run of
 /// the example program.
@@ -275,12 +276,12 @@ const README_COMMANDS: usize = 1;
 const REFERENCE_COMMANDS: usize = 1;
 
 /// The commands the service's page shows, counted the same way: the
-/// service's build and its start, the build with discovery and a start that
-/// reads a file of workers.
-const SERVICE_COMMANDS: usize = 4;
+/// service's build and its start, the build with discovery, a start that
+/// reads a file of workers and the run of the example of a program's own
+/// client.
+const SERVICE_COMMANDS: usize = 5;
 
-/// The documents the pages show refused: two stand on the guarantees page
-/// and four on the policy spec's page.
+/// The guarantees page shows two refused documents and the policy spec's page shows four.
 const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
@@ -613,12 +614,10 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
                 continue;
             }
             shown += 1;
-            // The stock catalog states no tenant: it refuses the limit at
-            // its `by`.
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ".by: a rate limit by tenant, under a host that states no tenant is not in this build"
+                    ".shared: a rate limit by tenant, under a host that states no tenant is not in this build"
                 )),
                 "the stock catalog on a document by tenant of the {name} says {words:?}"
             );
@@ -653,16 +652,14 @@ fn a_document_by_tenant_runs_under_a_host_that_states_tenants() {
 
 #[test]
 fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
-    // A catalog that states each request's priority band and says that it
-    // holds requests, as an SMG gateway's does with its priority scheduler
-    // off. Only a build with the engine over worker lists holds a request,
-    // so only there can a catalog say that word.
+    // A catalog that says that it holds requests, as an SMG gateway's does
+    // with its priority scheduler off. Only a build with the engine over
+    // worker lists holds a request, so only there can a catalog say that
+    // word.
     #[cfg(feature = "in-process")]
-    let holding = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let holding = StageRegistry::builtin().holding_requests();
     #[cfg(not(feature = "in-process"))]
-    let holding = StageRegistry::builtin().stating_priorities();
+    let holding = StageRegistry::builtin();
     let mut shown = 0;
     for (name, path, _) in pages() {
         let page = fs::read_to_string(path).expect("the page is readable");
@@ -671,12 +668,12 @@ fn a_document_that_holds_runs_under_a_host_that_holds_requests() {
                 continue;
             }
             shown += 1;
-            // The stock catalog states no priority band: it refuses the
-            // admission at its name.
+            // The stock catalog holds no request: it refuses the admission
+            // at its scheduler's `mode`.
             let words = refusal(&block.body);
             assert!(
                 words.as_deref().is_some_and(|words| words.ends_with(
-                    ": an admission that a binding names, under a host that states no priority band is not in this build"
+                    ".scheduler.mode: an admission in `enforce`, under a host that holds no request is not in this build"
                 )),
                 "the stock catalog on a document that holds of the {name} says {words:?}"
             );

@@ -740,8 +740,6 @@ fn what_a_shadow_said_names_its_binding_its_kind_and_its_first_target() {
         word,
         single::Unstepped,
     );
-    // The shadow's picker takes the row behind the live pick's: the live
-    // pick's alternate.
     let pick = decision.pick().expect("a pick");
     let alternate = pick.targets.as_slice().get(1).expect("an alternate").id;
     let said_of = Shadowed {
@@ -1311,7 +1309,6 @@ fn a_shadow_held_to_another_test_runs_behind_a_lent_trees_match() {
     for seed in 8..16 {
         assert_eq!(sent(seed), holder, "seed {seed}");
     }
-    // Agreed, another target, another outcome, skipped.
     let kinds = kinds(&engine);
     assert_eq!((kinds.iter().sum::<u64>(), kinds[3]), (9, 0), "{kinds:?}");
 }
@@ -1355,7 +1352,6 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
     asked.facts.named = Some(named(&holders[..1], 64));
     let decision = decided(&engine, &Asks::of(asked, Some(&members))).decision;
     assert_eq!(first(&decision), 1, "the worker its host named");
-    // Agreed, another target, another outcome, skipped.
     assert_eq!(kinds(&engine), [1, 0, 0, 0]);
 
     // No holder, and a match of nothing.
@@ -1392,7 +1388,7 @@ fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
 #[test]
 fn a_shadow_under_a_sessions_rule_moves_no_session_pin() {
     let (engine, _) = bed_of("manual", Rule::Place(0), Some(Rule::Place(1)), |document| {
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         rule.expect("the preset's rule").assignment = Assignment::Delegate;
     });
     let list = pool(4);

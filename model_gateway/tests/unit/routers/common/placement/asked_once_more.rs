@@ -1,46 +1,41 @@
-//! A pair asked of the gateway's own engine once more. The engine reads a
-//! pair's workers, and the gateway reads them again behind a miss. Where
-//! the engine shed the pair for want of a worker and that later read finds
-//! a worker available on each side, the gateway asks the engine once more,
-//! as its classic placement makes one pass more, and that answer is the
-//! call's. Nothing else is asked again, and no pair is asked a third time.
+//! As in classic placement, a pair call gets at most one retry. The gateway retries its
+//! own engine only if `asked_again` is false and the `NoEndpoints` shed is neither a
+//! decline nor a refusal. A fresh read must find an available worker on each side that
+//! the wire and request filter allow. The engine's `Keeps` filter may still reject every prefill.
 //!
-//! Each case stands two prefills and one decode. All but the decline's run
-//! the stock pair document with a filter of the case's own among the
-//! prefill profile's ([`Keeps`]). The filter makes the turn inside the
-//! call, with no sleep and no thread, and counts its calls on the case's
-//! thread: twice the calls of one ask say that the engine was asked twice
-//! ([`kept`]). The engine counts the shed that answers a call, once: where
-//! a second ask follows, the first ask's count is taken back.
+//! The engine retracts the first shed before retrying. Only the final answer contributes
+//! to the selection trace and worker selection counts. See [`charged_once`] for the
+//! single rate-limit charge on a successful retry and [`under_controller`] for a
+//! controller that gave no answer.
 
 use std::{cell::Cell, time::Duration};
 
 use smg_grand_central::engine::{DecisionRefused, ADMISSION_LIMIT};
 
 use super::*;
-use crate::routers::common::prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt};
+use crate::routers::common::{
+    placement::hold::limited_spec,
+    prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+};
+
+mod charged_once;
+mod under_controller;
 
 thread_local! {
     /// The calls of [`Keeps`] on this thread since the last read ([`kept`]).
     static KEPT: Cell<u32> = const { Cell::new(0) };
 }
 
-/// The calls of [`Keeps`] on this thread since the last read, which this
-/// read clears. A placing call runs on its caller's thread, so a case
-/// counts its own asks alone.
+/// Placement runs on the caller's thread, so taking the count isolates this test's asks.
 fn kept() -> u32 {
     KEPT.take()
 }
 
-/// A filter of a host's own for the prefill profile. It keeps the worker
-/// at one place of its list, or nobody. Where the case hands it a worker,
-/// each of its calls makes that worker ready: a veto that lifts inside one
-/// call, behind the engine's read of its workers.
+/// This prefill filter can lift a veto after the engine reads its workers but before the
+/// gateway checks again, all within one placement call.
 #[derive(Debug)]
 struct Keeps {
-    /// The place of the list that it keeps: `None` keeps nobody.
     place: Option<u32>,
-    /// The worker that its calls make ready.
     lifts: Option<Arc<dyn Worker>>,
 }
 
@@ -58,15 +53,19 @@ impl Filter for Keeps {
     }
 }
 
-/// The first prefill of the cases' fleet.
 const FIRST: &str = "grpc://p:1";
 
-/// Two prefills and one decode on one KV transport, the first prefill
-/// left as `first`, and the policies of a gateway whose engine runs the
-/// stock pair document with [`Keeps`] among the prefill profile's filters.
-/// The filter keeps the worker at `place`, and makes the first prefill
-/// ready at each call where `lifts`.
 fn under_keeps(first: Stands, place: Option<u32>, lifts: bool) -> (WorkerRegistry, PolicyRegistry) {
+    limited_under_keeps(first, place, lifts, None)
+}
+
+/// `place: None` keeps nobody. With `lifts`, each `Keeps::keep` call still makes `FIRST` ready.
+fn limited_under_keeps(
+    first: Stands,
+    place: Option<u32>,
+    lifts: bool,
+    limits: Option<serde_json::Value>,
+) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&[
         (FIRST, WorkerType::Prefill, Some("NixlConnector")),
         ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
@@ -87,14 +86,15 @@ fn under_keeps(first: Stands, place: Option<u32>, lifts: bool) -> (WorkerRegistr
     let prefill = document.profiles.get_mut("prefill");
     let prefill = prefill.expect("the prefill's profile");
     prefill.filter.push("keeps".into());
+    if let Some(limits) = limits {
+        document = limited_spec(document, limits);
+    }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
     let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
     engine_on(&policies, spec.expect("the stages hold the filter"));
     (registry, policies)
 }
 
-/// One pair asked of the gateway's placement over `registry`, with what
-/// `inputs` state and the prefills' admission limit where the case has one.
 fn ask(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -108,8 +108,7 @@ fn ask(
     )
 }
 
-/// The sheds that the engine's page of series counts, over every reason
-/// and name: one for each call of the gateway that a shed answered.
+/// Sums all names and reasons. A call ending in a shed counts once, even after two asks.
 pub(super) fn sheds(policies: &PolicyRegistry) -> u64 {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
@@ -122,13 +121,7 @@ pub(super) fn sheds(policies: &PolicyRegistry) -> u64 {
     rows.sum()
 }
 
-/// A prefill whose veto lifts inside the call is placed. The first
-/// prefill is not ready, and the filter keeps it alone: the engine reads
-/// it as vetoed and sheds the pair, since the filter keeps nobody else.
-/// The filter's call made it ready, so the gateway's read behind the miss
-/// finds a prefill and a decode available. The engine is asked once more,
-/// and the pair stands on the first prefill. The engine counts no shed:
-/// the first ask's is taken back, and the call's answer is a placement.
+/// The first read vetoes the only prefill `Keeps` accepts. The retry sees it ready.
 #[test]
 fn a_prefill_whose_veto_lifts_inside_the_call_is_placed() {
     let (registry, policies) = under_keeps(Stands::Down, Some(0), true);
@@ -141,11 +134,7 @@ fn a_prefill_whose_veto_lifts_inside_the_call_is_placed() {
     assert_eq!(sheds(&policies), 0, "a placed call counts no shed");
 }
 
-/// Where that prefill is at its admission limit, the pair waits for its
-/// room, as a classic placement's second pass says the wait. The engine's
-/// second answer is that every prefill is at the limit: the route waits
-/// for a slot and asks again. The engine counts no shed: the first ask's
-/// is taken back, and a wait counts none.
+/// As on a second classic pass, `PrefillAtCapacity` tells the route to wait for a slot and retry.
 #[test]
 fn a_prefill_whose_veto_lifts_at_its_limit_makes_the_pair_wait() {
     let (registry, policies) = under_keeps(Stands::Down, Some(0), true);
@@ -167,13 +156,7 @@ fn a_prefill_whose_veto_lifts_at_its_limit_makes_the_pair_wait() {
     assert_eq!(sheds(&policies), 0, "a wait counts no shed");
 }
 
-/// A pair is asked once more at the most. Both prefills are ready, and the
-/// filter keeps nobody: the engine sheds the pair at each ask, and the
-/// gateway's read finds both sides available each time. The engine is
-/// asked twice and no more: the filter is called twice as often as by one
-/// ask, which an ask made again at its attempt is. The answer is the one a
-/// single ask gave: the prefill's role, under the filter's name. The engine
-/// counts one shed for the call that both asks refused.
+/// `asked_again` gives the filter count for one ask even though both sides are available.
 #[test]
 fn a_pair_is_asked_once_more_and_no_third_time() {
     let (registry, policies) = under_keeps(Stands::Open, None, false);
@@ -193,9 +176,7 @@ fn a_pair_is_asked_once_more_and_no_third_time() {
     assert_eq!(sheds(&policies), before + 1, "one refused call, one shed");
 }
 
-/// A shed of the engine's for `reason` under `emptied_by`, as the gateway's
-/// read behind a miss is handed one. It names the prefill side, which that
-/// read does not look at.
+/// `pair_came_free` ignores which side the shed names.
 pub(super) fn shed(reason: ShedReason, emptied_by: &'static str) -> Unplaced {
     Unplaced::Shed {
         reason,
@@ -205,11 +186,6 @@ pub(super) fn shed(reason: ShedReason, emptied_by: &'static str) -> Unplaced {
     }
 }
 
-/// A side with nobody available at the gateway's read is asked once. No
-/// prefill is ready, so the engine sheds the pair and the gateway's read
-/// closes the prefill side: the answer is that side's, and nothing is
-/// asked again. That read, the one road to a second ask, says no to a
-/// shed for want of a worker over these lists.
 #[test]
 fn a_side_closed_at_the_gateways_read_is_asked_once() {
     let (registry, policies) = under_keeps(Stands::Down, Some(0), false);
@@ -225,10 +201,6 @@ fn a_side_closed_at_the_gateways_read_is_asked_once() {
     assert_eq!(sheds(&policies), 1, "one refused call, one shed");
 }
 
-/// A route's rule that takes no worker is asked once. Every worker is
-/// ready, and the request's own rule refuses each: the gateway's read
-/// finds nobody that the request may use, so nothing is asked again. That
-/// read says no to a shed for want of a worker under this rule.
 #[test]
 fn a_rule_that_takes_no_worker_is_asked_once() {
     let (registry, policies) = under_keeps(Stands::Open, Some(0), false);
@@ -246,11 +218,7 @@ fn a_rule_that_takes_no_worker_is_asked_once() {
     assert_eq!(sheds(&policies), 1, "one refused call, one shed");
 }
 
-/// A decline is asked once. The fleet stands ready under the stock pair of
-/// two hash rings, and the request names a worker by a number that reaches
-/// no prefill: the engine declines it under the name of that word. Both
-/// sides read available, and nothing is asked again: no worker's state
-/// made this answer.
+/// Both sides are available here. Target 2 is out of range for the two prefills.
 #[test]
 fn a_decline_is_asked_once() {
     let registry = pd_registry(&[
@@ -276,13 +244,7 @@ fn a_decline_is_asked_once() {
     assert_eq!(sheds(&policies), 1, "one refused call, one shed");
 }
 
-/// The second ask follows one answer alone: a first ask's shed for want of
-/// a worker that is no decline and no refusal of a limit. With a worker
-/// available on each side, every other answer of the engine is asked once:
-/// a shed as saturated, at a limit, by a policy's decline or past its time,
-/// a shed under the worker the request names or under a limit's name, the
-/// engine's own refusal, and each wait. The wait for a prefill's room is
-/// answered ahead of this test, and is refused here all the same.
+/// Placement handles `PrefillsFull` before `pair_came_free`, which must also reject it.
 #[test]
 fn a_shed_for_want_of_a_worker_alone_is_asked_once_more() {
     let (registry, policies) = under_keeps(Stands::Open, Some(0), false);
@@ -313,16 +275,8 @@ fn a_shed_for_want_of_a_worker_alone_is_asked_once_more() {
     }
 }
 
-/// A call that asked twice writes its answer once. For the pair that the
-/// second ask placed, the gateway counts one selection a side, and a traced
-/// request's record holds that pair's two rows: nothing of the first ask's
-/// shed, which the engine counts no more. A traced pair that both asks shed
-/// records one row with no worker, as a pair asked once does, and the
-/// engine counts one shed for it.
 #[tokio::test]
 async fn a_call_that_asked_twice_writes_its_answer_once() {
-    // The worker of each row of the record in scope, empty where a row
-    // names none.
     let recorded = || {
         let rows = cache_trace::captured_selections();
         let worker = |row: &serde_json::Value| row["worker"].as_str().unwrap_or("").to_owned();

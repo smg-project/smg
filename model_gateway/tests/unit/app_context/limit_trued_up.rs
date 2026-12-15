@@ -1,20 +1,11 @@
-//! A controller's limit of tokens is trued up at the end of a request that
-//! the controller's answer placed. The limit charged the size the request
-//! stated. The gateway states the answer's own counts on the request's end,
-//! its prompt's tokens and its output's, and the controller settles the
-//! limit by them: it gives back what it charged beyond the counts, and it
-//! takes what the answer used beyond the charge. Two routes show each way:
-//! a generation of the regular gRPC router, and a chat of the regular HTTP
-//! router whose whole answer states its usage.
+//! The controller charges the stated request size against an enforced tenant budget.
+//! For requests it places, the gateway reports prompt and output counts at request end.
+//! The controller refunds any overcharge or debits the shortfall. The second request
+//! tests the resulting balance. See `kinds` for limits on individual token kinds.
 //!
-//! Each case serves a controller whose spec gives every tenant
-//! [`BUDGET`] tokens a minute, in `enforce`, and reads the second request
-//! of a round: two requests of one tenant, the second behind the first
-//! one's end at the controller ([`second_of_a_round`]).
-//!
-//! A budget for one kind of token is trued up the same way, by the cached
-//! part of the answer's prompt too: its cases stand in a file of their own
-//! ([`kinds`]).
+//! The regular gRPC route states the number of input ids. For these HTTP chats the
+//! tenant rate limiter estimates 1.3 tokens per word, rounded up, and the gateway
+//! reads usage from the complete response.
 
 use axum::http::header::RETRY_AFTER;
 use openai_protocol::chat::ChatCompletionRequest;
@@ -22,6 +13,7 @@ use smg_worker::identity::basic::RuntimeType;
 
 use super::*;
 use crate::routers::{
+    common::placement::controller_answers_within,
     error::extract_error_code_from_response,
     grpc::{mode::Mode, router::GrpcRouter},
     http::tenant_rate_limit::TenantCharge,
@@ -29,13 +21,12 @@ use crate::routers::{
 
 mod kinds;
 
-/// The tokens a minute that the cases' spec gives each tenant.
+/// Tokens per minute for each budget.
 const BUDGET: u32 = 60;
-/// What a limit of [`BUDGET`] fills again in the longest wait of a case
-/// ([`WITHIN`], a third of a minute).
+/// Maximum refill during `WITHIN`, a third of a minute.
 const REFILL: u32 = BUDGET / 3;
 
-/// What a worker's answer counts: its prompt's tokens and its output's.
+/// Token counts reported by the worker.
 #[derive(Clone, Copy)]
 struct Counts {
     prompt: u32,
@@ -43,17 +34,12 @@ struct Counts {
 }
 
 impl Counts {
-    /// Both counts together: what a limit of tokens holds of the request
-    /// once its end is settled.
     fn both(self) -> u32 {
         self.prompt + self.output
     }
 }
 
-/// The sizes of a round whose first request stated too much: the request
-/// states `stated` tokens, and its answer counts `counts`. A limit that
-/// keeps the charge has no room for the tenant's next request, even behind
-/// the refill of a case's longest wait. One that settles by the counts has.
+/// Only a refund lets the next request fit, even allowing the maximum refill.
 fn stated_too_much(stated: u32, counts: Counts) {
     assert!(stated <= BUDGET, "the first request has room: {stated}");
     assert!(
@@ -66,12 +52,8 @@ fn stated_too_much(stated: u32, counts: Counts) {
     );
 }
 
-/// The sizes of a round whose first answer's output takes the budget: the
-/// request states `stated` tokens, and its answer counts `counts`. A limit
-/// that keeps the charge alone has room for the tenant's next request. One
-/// that settles by the counts has none, even behind the refill of a case's
-/// longest wait, and has it again inside the minute a refusal's hint may
-/// name.
+/// The initial charge alone would let both requests fit. After settlement the shortfall
+/// must outlast `WITHIN` but clear within the minute a refusal's `Retry-After` may specify.
 fn output_takes_the_budget(stated: u32, counts: Counts) {
     assert!(
         2 * stated <= BUDGET,
@@ -88,9 +70,6 @@ fn output_takes_the_budget(stated: u32, counts: Counts) {
     );
 }
 
-/// A controller that leads under the cases' spec, as a gateway and a case
-/// reach it: its gateway listener, its admin listener, its control listener,
-/// and the store and the holder a case tells it a worker through.
 struct Limiting {
     address: SocketAddr,
     admin: SocketAddr,
@@ -99,9 +78,6 @@ struct Limiting {
     holder: Arc<Objects<worker_host::Members>>,
 }
 
-/// Serves a controller whose spec gives each tenant [`BUDGET`] tokens a
-/// minute, in `enforce`, runs `gateway` beside it once it leads, and stops
-/// it: what `gateway` answered.
 fn beside_a_limiting_controller<Gateway, Read>(
     gateway: Gateway,
 ) -> impl std::future::Future<Output = Read::Output>
@@ -113,9 +89,7 @@ where
     beside_a_controller_limiting(spec, gateway)
 }
 
-/// Serves a controller under `spec`, the stock single spec under one limit,
-/// runs `gateway` beside it once it leads, and stops it: what `gateway`
-/// answered.
+/// Run `gateway` only after the controller becomes leader.
 async fn beside_a_controller_limiting<Gateway, Read>(
     spec: PolicySpec,
     gateway: Gateway,
@@ -125,7 +99,6 @@ where
     Read: std::future::Future,
 {
     let (mut controller, [address, admin], _file) = controller_limiting(&spec).await;
-    // A case reads the controller's leases as its operator does, by name.
     controller
         .identity_as_told("control")
         .expect("a listener of the configuration");
@@ -156,10 +129,8 @@ where
     read
 }
 
-/// A gateway under the controller `limiting` that follows the one worker at
-/// `url`, once its own engine runs the pushed spec and its routes read that
-/// spec's limit of tokens: a route states a body's size, and reads an
-/// answer's counts for its request's end, by that word alone.
+/// After the pushed spec takes effect, wait for `limits_tokens`. Routes rely on this flag
+/// to state the request size and report the answer's counts at request end.
 async fn gateway_reading_the_limit(limiting: &Limiting, url: &str) -> (Arc<AppContext>, Router) {
     let (app, router) = gateway_under_the_limit(limiting.address, url).await;
     until("the routes' word of the limit of tokens", || {
@@ -169,7 +140,6 @@ async fn gateway_reading_the_limit(limiting: &Limiting, url: &str) -> (Arc<AppCo
     (app, router)
 }
 
-/// The usage of a whole chat answer that counts `counts`.
 fn usage_of(counts: Counts) -> serde_json::Value {
     serde_json::json!({
         "prompt_tokens": counts.prompt,
@@ -178,14 +148,11 @@ fn usage_of(counts: Counts) -> serde_json::Value {
     })
 }
 
-/// A loopback worker that answers every chat with one whole answer, whose
-/// `usage` states `counts`.
 async fn chat_worker(counts: Counts) -> String {
     chat_worker_stating(usage_of(counts)).await
 }
 
-/// A loopback worker that answers every chat with one whole answer under
-/// `usage`.
+/// Each chat gets a complete, non-streaming answer with the supplied usage.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -222,7 +189,6 @@ async fn chat_worker_stating(usage: serde_json::Value) -> String {
     format!("http://{address}")
 }
 
-/// A chat of [`MODEL`] whose one message holds `words` words, read whole.
 fn chat_of(words: usize) -> ChatCompletionRequest {
     let content = vec!["word"; words].join(" ");
     let written = serde_json::json!({
@@ -232,11 +198,8 @@ fn chat_of(words: usize) -> ChatCompletionRequest {
     serde_json::from_value(written).expect("a chat request")
 }
 
-/// The mock engine of the gRPC routers' cases on a loopback port, as
-/// `test_engine::mock_engine` serves it, with the count of its output
-/// stated: every answer of it counts one token of prompt and `output`
-/// tokens of output, whatever its request holds. Its address is the one a
-/// gateway dials a gRPC worker at.
+/// Regardless of the input, the unscripted engine reports one prompt token and `output`
+/// output tokens. Keep `engine_counts` in sync.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -261,8 +224,6 @@ async fn engine_writing(output: u32) -> String {
         realistic: false,
         ..mock_worker::config::Config::default()
     };
-    // A port an earlier case's engine served on keeps that engine's
-    // overrides; this engine starts from fresh ones.
     mock_worker::overrides::fresh_for_port(port);
     tokio::spawn(mock_worker::grpc::serve_with_listener(
         Arc::new(config),
@@ -271,16 +232,11 @@ async fn engine_writing(output: u32) -> String {
     format!("grpc://127.0.0.1:{port}")
 }
 
-/// What the mock engine counts of an answer of `output` tokens
-/// ([`engine_writing`]).
 fn engine_counts(output: u32) -> Counts {
     Counts { prompt: 1, output }
 }
 
-/// Tells the controller the engine at `url` as a single worker of
-/// [`MODEL`] over the gRPC wire, of the mock engine's runtime, and makes
-/// its row ready there as a registration makes one. Nobody probes it. The
-/// gateway that follows the row dials the engine by that runtime's client.
+/// The registered runtime selects the gateway's gRPC client and must match the mock engine.
 fn tell_engine(limiting: &Limiting, url: &str) {
     let stated = WorkerFacts {
         key: url.to_owned(),
@@ -304,32 +260,22 @@ fn tell_engine(limiting: &Limiting, url: &str) {
     holder.connect_row(store, id, revision);
 }
 
-/// A generation of [`MODEL`] whose prompt is `ids` token ids, read whole:
-/// each is the first token of the cases' tokenizer, since the route refuses
-/// an id that is no token of its model. A gRPC route states a body's size
-/// as the count of its token ids.
+/// The gRPC route rejects ids outside the model's vocabulary.
 fn generation_of(ids: u32) -> GenerateRequest {
     let ids: Vec<u32> = (0..ids).map(|_| 1).collect();
     let written = serde_json::json!({ "model": MODEL, "input_ids": ids });
     serde_json::from_value(written).expect("a generate request")
 }
 
-/// The route a case sends its requests through, with the request it sends.
 enum Sent<'a> {
-    /// A chat through the regular HTTP router.
     Chat(&'a Router, &'a ChatCompletionRequest),
-    /// A generation through the regular gRPC router.
     Generation(&'a GrpcRouter, &'a GenerateRequest),
 }
 
-/// What a request was answered: its status, the code of a refusal and its
-/// `Retry-After` ([`Refusal`]), with the message that an error's body says.
+/// Status, error code and optional `Retry-After`, plus any message from the error body.
 type Answered = (Refusal, Option<String>);
 
 impl Sent<'_> {
-    /// One request of `tenant`, its answer read to its end: the answer's
-    /// status, the code of a refusal and its `Retry-After`, with the message
-    /// that an error's body says beside them.
     async fn by(&self, tenant: &RouteRequestMeta) -> Answered {
         let answer = match *self {
             Self::Chat(router, chat) => {
@@ -356,24 +302,19 @@ impl Sent<'_> {
     }
 }
 
-/// What the selection series and the gateway's own engine count, read
-/// around a request to tell who decided it.
 struct Deciders<'a> {
     app: &'a AppContext,
     series: &'a metrics_exporter_prometheus::PrometheusHandle,
 }
 
 impl Deciders<'_> {
-    /// One request of `tenant` through `sent`: its answer, and whether its
-    /// controller decided it. A request the controller's answer placed is
-    /// counted under the policy value `controller`
-    /// ([`counted_for_the_controller`]). A refusal that moved no count of
-    /// the gateway's own engine is the controller's ([`counted_here`]). A
-    /// request whose answer came behind the route's wait is decided by the
-    /// gateway's own engine, against a budget of its own.
+    /// A controller placement increments the selection series for `controller`. Attribute a
+    /// refusal to the controller if the gateway's own refusal count stays unchanged. After
+    /// the route's wait expires, the gateway decides against its own budget.
     async fn decided(&self, sent: &Sent<'_>, tenant: &RouteRequestMeta) -> (Answered, bool) {
         let placed = counted_for_the_controller(self.series);
         let refused_here = counted_here(self.app, "refused");
+        let before = placed_without_controller(self.app, &[]);
         let answer = sent.by(tenant).await;
         let ((status, ..), _) = &answer;
         let by_controller = if *status == StatusCode::OK {
@@ -381,26 +322,25 @@ impl Deciders<'_> {
         } else {
             counted_here(self.app, "refused") == refused_here
         };
+        let local_sends = placed_without_controller(self.app, &[]) - before;
+        if by_controller || *status != StatusCode::OK {
+            assert_eq!(local_sends, 0, "no local placement");
+        } else {
+            assert_eq!(local_sends, 1, "the gateway sent the request once");
+        }
         (answer, by_controller)
     }
 }
 
-/// The most rounds a case asks ([`second_of_a_round`]).
 const ROUNDS: u32 = 32;
 
-/// The tenant a round names by `name`.
 fn tenant_of(name: &str) -> RouteRequestMeta {
     RouteRequestMeta::new(TenantKey::new(format!("auth:{name}")))
 }
 
-/// One round through `sent` that its controller decided whole: a request of
-/// `first`, then one of `second` sent behind the first one's end at the
-/// controller, and the answer to that second request. The first is
-/// answered: the budget it is charged to is whole. The controller's
-/// operator then reads no lease on its control listener `control`: the
-/// controller heard the first request's end, with the counts the gateway
-/// stated on it. `None` where the gateway's own engine decided one of the
-/// two, behind the route's wait.
+/// Start with a full budget. Wait until the controller holds no leases before sending
+/// the second request so it has processed the first request's end and usage.
+/// Return `None` if the gateway decided either request locally.
 async fn a_round(
     sent: &Sent<'_>,
     deciders: &Deciders<'_>,
@@ -419,17 +359,8 @@ async fn a_round(
     by_controller.then_some(answer)
 }
 
-/// The answer to the second request of a round: two requests of one tenant
-/// through `sent` that its controller decided both, the second sent behind
-/// the first one's end at the controller ([`a_round`]). A tenant's budget
-/// is whole at its first request.
-///
-/// A request whose answer came behind the route's wait is decided by the
-/// gateway's own engine. That is no fault, and it says nothing of the
-/// controller's limit: the round is asked again of another tenant, whose
-/// budget is whole. The rounds are bounded, [`ROUNDS`] of them inside
-/// [`WITHIN`], and a case whose every round came late fails and says so: no
-/// case passes on a round its controller did not decide.
+/// A local decision tells us nothing about the controller's limit. Retry `a_round` with
+/// a fresh tenant so both requests share a budget that starts full.
 async fn second_of_a_round(
     sent: &Sent<'_>,
     deciders: &Deciders<'_>,
@@ -461,20 +392,14 @@ async fn second_of_a_round(
     }
 }
 
-/// The second answer of a round of `chat`s ([`second_of_a_round`]) through
-/// the regular HTTP router of a gateway under `limiting`, whose one worker
-/// answers every chat with `counts` as its usage.
 async fn second_chat(limiting: Limiting, counts: Counts, chat: &ChatCompletionRequest) -> Answered {
     let url = chat_worker(counts).await;
-    second_chat_at(limiting, &url, chat).await
+    Box::pin(second_chat_at(limiting, &url, chat)).await
 }
 
-/// The second answer of a round of `chat`s ([`second_of_a_round`]) through
-/// the regular HTTP router of a gateway under `limiting`, whose one worker
-/// is the chat worker at `url`.
 async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequest) -> Answered {
     tell(&limiting.store, &limiting.holder, url, Role::Single, MODEL);
-    let (app, router) = gateway_reading_the_limit(&limiting, url).await;
+    let (app, router) = Box::pin(gateway_reading_the_limit(&limiting, url)).await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let _recording = metrics::set_default_local_recorder(&recorder);
     let series = recorder.handle();
@@ -482,14 +407,11 @@ async fn second_chat_at(limiting: Limiting, url: &str, chat: &ChatCompletionRequ
         app: &app,
         series: &series,
     };
-    second_of_a_round(&Sent::Chat(&router, chat), &deciders, limiting.control).await
+    let sent = Sent::Chat(&router, chat);
+    let round = second_of_a_round(&sent, &deciders, limiting.control);
+    controller_answers_within(WITHIN, Box::pin(round)).await
 }
 
-/// The second answer of a round of `generation`s ([`second_of_a_round`])
-/// through the regular gRPC router of a gateway under `limiting`, whose one
-/// worker is the mock engine that writes `output` tokens
-/// ([`engine_writing`]). The gateway decodes an answer by the mock
-/// tokenizer.
 async fn second_generation(
     limiting: Limiting,
     output: u32,
@@ -499,10 +421,6 @@ async fn second_generation(
     second_generation_at(limiting, &url, generation).await
 }
 
-/// The second answer of a round of `generation`s ([`second_of_a_round`])
-/// through the regular gRPC router of a gateway under `limiting`, whose one
-/// worker is the mock engine at `url`. The gateway decodes an answer by the
-/// mock tokenizer.
 async fn second_generation_at(
     limiting: Limiting,
     url: &str,
@@ -513,23 +431,16 @@ async fn second_generation_at(
     second.expect("rounds of one tenant each end in an answer")
 }
 
-/// Who asks the two requests of a round, by what the cases' limit counts by.
 #[derive(Clone, Copy)]
 enum Askers {
-    /// One tenant asks both, and each round is another tenant's
-    /// ([`second_of_a_round`]): a limit by tenant keeps each a budget.
+    /// Retry as in `second_of_a_round`.
     OneTenant,
-    /// Two tenants ask one each, in one round alone ([`a_round`]): a limit
-    /// by admission keeps one budget for every request, so no later round
-    /// of its controller finds that budget whole.
+    /// One round per controller for a shared admission budget.
     TwoTenants,
 }
 
-/// The second answer of a round of `generation`s that `askers` ask through
-/// the regular gRPC router of a gateway under `limiting`, whose one worker
-/// is the mock engine at `url`. The gateway decodes an answer by the mock
-/// tokenizer. `None` where the one round of two tenants came late: the
-/// gateway's own engine decided a request of it.
+/// As for HTTP chats, allow `WITHIN` per controller answer because a busy machine can
+/// outlast the route's own wait. Only `TwoTenants` can return `None` on a local decision.
 async fn generations_at(
     limiting: Limiting,
     url: &str,
@@ -553,19 +464,20 @@ async fn generations_at(
         series: &series,
     };
     let sent = Sent::Generation(&router, generation);
-    match askers {
-        Askers::OneTenant => Some(second_of_a_round(&sent, &deciders, limiting.control).await),
-        Askers::TwoTenants => {
-            let (first, second) = (tenant_of("first"), tenant_of("second"));
-            let round = a_round(&sent, &deciders, limiting.control, (&first, &second));
-            let round = tokio::time::timeout(WITHIN, round).await;
-            round.expect("the round of two tenants ends inside the wait")
+    let asked = async {
+        match askers {
+            Askers::OneTenant => Some(second_of_a_round(&sent, &deciders, limiting.control).await),
+            Askers::TwoTenants => {
+                let (first, second) = (tenant_of("first"), tenant_of("second"));
+                let round = a_round(&sent, &deciders, limiting.control, (&first, &second));
+                let round = tokio::time::timeout(WITHIN, round).await;
+                round.expect("the round of two tenants ends inside the wait")
+            }
         }
-    }
+    };
+    controller_answers_within(WITHIN, Box::pin(asked)).await
 }
 
-/// The second request of a round was answered: its controller gave back
-/// what the first request's charge held beyond its answer's counts.
 fn passes(second: Answered) {
     let ((status, code, _), _) = second;
     assert_eq!(
@@ -575,9 +487,6 @@ fn passes(second: Answered) {
     );
 }
 
-/// The second request of a round was answered the limit's 429, under the
-/// limit's own code and with its hint ([`limits_refusal`]): its controller
-/// took what the first answer's output used beyond the request's charge.
 fn is_refused(second: Answered) {
     let (second, _) = second;
     assert_eq!(
@@ -588,13 +497,6 @@ fn is_refused(second: Answered) {
     limits_refusal(second);
 }
 
-/// A gRPC generation that stated more than its answer counts leaves its
-/// tenant room. The generation's prompt is 45 token ids, the size its ask
-/// states, and its controller charges that size to the tenant's budget of
-/// 60 tokens a minute. The engine's answer counts three tokens, and the
-/// gateway states them on the generation's end. The controller settles the
-/// limit there: the tenant's next generation, of the same size, is
-/// answered. Under a limit that kept its charge it would be answered 429.
 #[tokio::test]
 async fn a_grpc_generation_that_stated_too_much_leaves_its_tenant_room() {
     const IDS: u32 = 45;
@@ -609,14 +511,6 @@ async fn a_grpc_generation_that_stated_too_much_leaves_its_tenant_room() {
     passes(Box::pin(second).await);
 }
 
-/// The output of a gRPC generation takes its tenant's budget. The
-/// generation's prompt is three token ids, and its controller charges that
-/// size to the tenant's budget of 60 tokens a minute. The engine's answer
-/// counts 88 tokens, 87 of them output, and the gateway states them on the
-/// generation's end. The controller settles the limit there, and the
-/// budget is in debt: the tenant's next generation is answered the limit's
-/// 429, with its hint. Under a limit that kept its charge alone it would
-/// be answered.
 #[tokio::test]
 async fn a_grpc_generations_output_takes_its_tenants_budget() {
     const IDS: u32 = 3;
@@ -631,14 +525,6 @@ async fn a_grpc_generations_output_takes_its_tenants_budget() {
     is_refused(Box::pin(second).await);
 }
 
-/// An HTTP chat that stated more than its answer's usage leaves its tenant
-/// room. The route states the chat's size by the estimate the tenant rate
-/// limiter makes of its body, 1.3 tokens a word, and its controller charges
-/// that size to the tenant's budget of 60 tokens a minute. The worker's
-/// whole answer states a usage of three tokens, and the gateway states them
-/// on the chat's end. The controller settles the limit there: the tenant's
-/// next chat, of the same size, is answered. Under a limit that kept its
-/// charge it would be answered 429.
 #[tokio::test]
 async fn an_http_chat_that_stated_too_much_leaves_its_tenant_room() {
     let counts = Counts {
@@ -649,21 +535,12 @@ async fn an_http_chat_that_stated_too_much_leaves_its_tenant_room() {
     stated_too_much(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     passes(Box::pin(second).await);
 }
 
-/// The output of an HTTP chat's answer takes its tenant's budget. The route
-/// states the chat's size by the tenant rate limiter's estimate of its
-/// body, three tokens for its two words, and its controller charges that
-/// size to the tenant's budget of 60 tokens a minute. The worker's whole
-/// answer states a usage of 90 tokens, 87 of them output, and the gateway
-/// states them on the chat's end. The controller settles the limit there,
-/// and the budget is in debt: the tenant's next chat is answered the
-/// limit's 429, with its hint. Under a limit that kept its charge alone it
-/// would be answered.
 #[tokio::test]
 async fn an_http_chat_answers_output_takes_its_tenants_budget() {
     let counts = Counts {
@@ -674,7 +551,7 @@ async fn an_http_chat_answers_output_takes_its_tenants_budget() {
     output_takes_the_budget(chat.estimated_input_tokens(None), counts);
 
     let second = beside_a_limiting_controller(|limiting| async move {
-        second_chat(limiting, counts, chat).await
+        Box::pin(second_chat(limiting, counts, chat)).await
     });
 
     is_refused(Box::pin(second).await);

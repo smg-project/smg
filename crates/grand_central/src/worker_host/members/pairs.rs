@@ -56,4 +56,10 @@ impl PairAdmission for OpenAdmission {
     fn has_room(&self, _: usize) -> bool {
         true
     }
+
+    // Both sides are open at every instant: a decision that reads its
+    // lists whole asks this once and no place.
+    fn open_sides(&self) -> (bool, bool) {
+        (true, true)
+    }
 }

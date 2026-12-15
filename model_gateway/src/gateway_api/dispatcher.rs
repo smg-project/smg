@@ -10,6 +10,7 @@ use std::{
     future::Future,
     io,
     net::SocketAddr,
+    ops::Bound,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -57,8 +58,14 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    gateway_api::service_proxy::{ListenerScheme, ProxyTarget, ServiceProxy, ServiceProxyClient},
-    routers::error::extract_error_code_from_response,
+    gateway_api::{
+        listeners::ClientCertIdentity,
+        service_proxy::{ListenerScheme, ProxyTarget, ServiceProxy, ServiceProxyClient},
+    },
+    routers::{
+        error::extract_error_code_from_response,
+        inference_pool::{InferencePoolScope, PoolTlsContext},
+    },
 };
 
 const DEFAULT_MAX_BUFFERED_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -241,11 +248,20 @@ impl EndpointUnavailable {
     }
 }
 
-#[derive(Default)]
-struct TlsClientCacheSlot {
+struct SnapshotCacheSlot<T> {
     version: u64,
-    clients: HashMap<[u8; 32], ServiceProxyClient>,
-    previous: HashMap<[u8; 32], ServiceProxyClient>,
+    entries: HashMap<[u8; 32], T>,
+    previous: HashMap<[u8; 32], T>,
+}
+
+impl<T> Default for SnapshotCacheSlot<T> {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            entries: HashMap::new(),
+            previous: HashMap::new(),
+        }
+    }
 }
 
 /// Request dispatcher executing the Gateway API v1 pipeline against a
@@ -259,21 +275,26 @@ pub struct GatewayApiDispatcher {
     config: GatewayApiDispatcherConfig,
     mirror_permits: Arc<Semaphore>,
     mirror_byte_permits: Arc<Semaphore>,
-    /// Two-generation cache of per-backend TLS clients keyed by the compiled
-    /// policy digest. Unchanged policies are promoted across snapshot bumps so
-    /// unrelated Gateway/HTTPRoute edits do not flush warm TLS pools.
-    tls_clients: RwLock<TlsClientCacheSlot>,
+    /// Two-generation cache of per-backend Service TLS clients keyed by the
+    /// compiled policy digest. Unchanged policies are promoted across snapshot
+    /// bumps so unrelated Gateway/HTTPRoute edits do not flush warm TLS pools.
+    tls_clients: RwLock<SnapshotCacheSlot<ServiceProxyClient>>,
+    /// Two-generation cache of validated `InferencePool` backend TLS contexts
+    /// keyed by the compiled policy digest, avoiding per-request PEM cloning
+    /// and keeping per-Pod TLS clients warm across snapshot bumps.
+    pool_tls_contexts: RwLock<SnapshotCacheSlot<Arc<PoolTlsContext>>>,
 }
 
 impl GatewayApiDispatcher {
     /// Creates a new dispatcher over the provided snapshot, endpoint store,
     /// and service proxy.
     ///
-    /// `inference_router` serves `InferencePool` backends. It receives the
-    /// selected [`InferencePoolKey`] (and any [`BackendTlsPolicyConfig`]) as
-    /// request extensions and MUST restrict worker selection to that pool and
-    /// enforce that TLS policy. When `None`, `InferencePool` backends fail
-    /// closed with `503 Service Unavailable`.
+    /// `inference_router` serves `InferencePool` backends. It receives a single
+    /// `Arc<InferencePoolScope>` request extension (carrying the selected
+    /// [`InferencePoolKey`] and any validated `PoolTlsContext`) and MUST
+    /// restrict worker selection to that pool and enforce that TLS policy. When
+    /// `None`, `InferencePool` backends fail closed with `503 Service
+    /// Unavailable`.
     pub fn new(
         snapshot: GatewaySnapshotHandle,
         endpoint_slices: Arc<EndpointSliceStore>,
@@ -296,7 +317,8 @@ impl GatewayApiDispatcher {
             config,
             mirror_permits,
             mirror_byte_permits,
-            tls_clients: RwLock::new(TlsClientCacheSlot::default()),
+            tls_clients: RwLock::new(SnapshotCacheSlot::default()),
+            pool_tls_contexts: RwLock::new(SnapshotCacheSlot::default()),
         }
     }
 
@@ -366,6 +388,38 @@ impl GatewayApiDispatcher {
     /// so a draining plaintext socket can never serve HTTPS-only routes during
     /// a port protocol transition.
     pub async fn dispatch_with_scheme(
+        self: &Arc<Self>,
+        listener_port: u16,
+        expected_scheme: Option<ListenerScheme>,
+        req: Request<Body>,
+    ) -> Response<Body> {
+        let mtls_access = req.extensions().get::<ClientCertIdentity>().map(|id| {
+            (
+                id.subject.clone(),
+                id.spiffe_uri().map(str::to_owned),
+                req.method().clone(),
+                req.uri().path().to_owned(),
+            )
+        });
+        let response = self
+            .dispatch_inner(listener_port, expected_scheme, req)
+            .await;
+        if let Some((subject, spiffe_uri, method, path)) = mtls_access {
+            debug!(
+                target: "smg::gateway_api::access",
+                %method,
+                path = %path,
+                listener_port,
+                status_code = response.status().as_u16(),
+                client_cert_subject = %subject,
+                client_cert_spiffe_uri = spiffe_uri.as_deref(),
+                "handled mTLS Gateway API request"
+            );
+        }
+        response
+    }
+
+    async fn dispatch_inner(
         self: &Arc<Self>,
         listener_port: u16,
         expected_scheme: Option<ListenerScheme>,
@@ -861,25 +915,39 @@ impl GatewayApiDispatcher {
             );
         };
 
+        if has_section_scoped_pool_tls_policy(state, namespace, name) {
+            warn!(
+                %gateway_key,
+                namespace,
+                name,
+                "failing closed on unsupported per-port (sectionName) BackendTLSPolicy for InferencePool"
+            );
+            return status_response(
+                StatusCode::BAD_GATEWAY,
+                "unsupported per-port backend TLS policy",
+            );
+        }
+
         let tls_key = BackendTlsTargetKey::inference_pool(namespace, name, None);
-        match state.backend_tls_for(gateway_key, &tls_key) {
+        let pool_tls = match state.backend_tls_for(gateway_key, &tls_key) {
             BackendTlsResolution::Invalid(reason) => {
                 warn!(%gateway_key, namespace, name, %reason, "failing closed on invalid InferencePool BackendTLSPolicy");
                 return status_response(StatusCode::BAD_GATEWAY, "invalid backend TLS policy");
             }
             BackendTlsResolution::Configured(compiled_tls) => {
-                if let Err(reason) = self.tls_client_for(snapshot_version, &compiled_tls) {
-                    warn!(%gateway_key, namespace, name, %reason, "failed to validate InferencePool backend TLS policy");
-                    return status_response(
-                        StatusCode::BAD_GATEWAY,
-                        "failed to build backend TLS client",
-                    );
+                match self.pool_tls_for(snapshot_version, &compiled_tls) {
+                    Ok(ctx) => Some(ctx),
+                    Err(reason) => {
+                        warn!(%gateway_key, namespace, name, %reason, "failed to validate InferencePool backend TLS policy");
+                        return status_response(
+                            StatusCode::BAD_GATEWAY,
+                            "failed to build backend TLS client",
+                        );
+                    }
                 }
-                req.extensions_mut()
-                    .insert(to_worker_tls_policy(&compiled_tls));
             }
-            BackendTlsResolution::Plaintext => {}
-        }
+            BackendTlsResolution::Plaintext => None,
+        };
 
         let Ok(pool_key) = InferencePoolKey::new(namespace, name) else {
             return status_response(
@@ -887,7 +955,8 @@ impl GatewayApiDispatcher {
                 "invalid InferencePool key",
             );
         };
-        req.extensions_mut().insert(pool_key);
+        req.extensions_mut()
+            .insert(Arc::new(InferencePoolScope::new(pool_key, pool_tls)));
 
         if let Some(host_override) = rewrite_host {
             match HeaderValue::from_str(host_override) {
@@ -1086,62 +1155,107 @@ impl GatewayApiDispatcher {
         snapshot_version: u64,
         compiled: &CompiledBackendTls,
     ) -> Result<ServiceProxyClient, String> {
-        {
-            let guard = self.tls_clients.read();
-            if guard.version == snapshot_version {
-                if let Some(client) = guard.clients.get(&compiled.digest) {
-                    return Ok(client.clone());
-                }
+        cached_for(&self.tls_clients, snapshot_version, compiled.digest, || {
+            let policy = to_worker_tls_policy(compiled);
+            let tls_config = build_client_config(&policy, false).map_err(|err| err.to_string())?;
+            let server_name = policy
+                .sni_hostname
+                .map(|host| {
+                    ServerName::try_from(host)
+                        .map_err(|err| format!("invalid BackendTLSPolicy hostname: {err}"))
+                })
+                .transpose()?;
+            Ok(self
+                .service_proxy
+                .build_tls_client(Arc::new(tls_config), server_name))
+        })
+    }
+
+    fn pool_tls_for(
+        &self,
+        snapshot_version: u64,
+        compiled: &CompiledBackendTls,
+    ) -> Result<Arc<PoolTlsContext>, String> {
+        cached_for(
+            &self.pool_tls_contexts,
+            snapshot_version,
+            compiled.digest,
+            || PoolTlsContext::new(to_worker_tls_policy(compiled)).map(Arc::new),
+        )
+    }
+}
+
+fn cached_for<T: Clone>(
+    slot: &RwLock<SnapshotCacheSlot<T>>,
+    snapshot_version: u64,
+    digest: [u8; 32],
+    build: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    {
+        let guard = slot.read();
+        if guard.version == snapshot_version {
+            if let Some(entry) = guard.entries.get(&digest) {
+                return Ok(entry.clone());
             }
         }
-        {
-            let mut guard = self.tls_clients.write();
-            if snapshot_version > guard.version {
-                guard.previous = std::mem::take(&mut guard.clients);
-                guard.version = snapshot_version;
-            }
-            if snapshot_version == guard.version {
-                if let Some(client) = guard.clients.get(&compiled.digest) {
-                    return Ok(client.clone());
-                }
-                if let Some(client) = guard.previous.remove(&compiled.digest) {
-                    guard.clients.insert(compiled.digest, client.clone());
-                    return Ok(client);
-                }
-            } else if let Some(client) = guard
-                .clients
-                .get(&compiled.digest)
-                .or_else(|| guard.previous.get(&compiled.digest))
-            {
-                return Ok(client.clone());
-            }
-        }
-        let policy = to_worker_tls_policy(compiled);
-        let tls_config = build_client_config(&policy, false).map_err(|err| err.to_string())?;
-        let server_name = policy
-            .sni_hostname
-            .map(|host| {
-                ServerName::try_from(host)
-                    .map_err(|err| format!("invalid BackendTLSPolicy hostname: {err}"))
-            })
-            .transpose()?;
-        let client = self
-            .service_proxy
-            .build_tls_client(Arc::new(tls_config), server_name);
-        let mut guard = self.tls_clients.write();
+    }
+    {
+        let mut guard = slot.write();
         if snapshot_version > guard.version {
-            guard.previous = std::mem::take(&mut guard.clients);
+            guard.previous = std::mem::take(&mut guard.entries);
             guard.version = snapshot_version;
         }
         if snapshot_version == guard.version {
-            return Ok(guard
-                .clients
-                .entry(compiled.digest)
-                .or_insert(client)
-                .clone());
+            if let Some(entry) = guard.entries.get(&digest) {
+                return Ok(entry.clone());
+            }
+            if let Some(entry) = guard.previous.remove(&digest) {
+                guard.entries.insert(digest, entry.clone());
+                return Ok(entry);
+            }
+        } else if let Some(entry) = guard
+            .entries
+            .get(&digest)
+            .or_else(|| guard.previous.get(&digest))
+        {
+            return Ok(entry.clone());
         }
-        Ok(client)
     }
+    let built = build()?;
+    let mut guard = slot.write();
+    if snapshot_version > guard.version {
+        guard.previous = std::mem::take(&mut guard.entries);
+        guard.version = snapshot_version;
+    }
+    if snapshot_version == guard.version {
+        return Ok(guard.entries.entry(digest).or_insert(built).clone());
+    }
+    Ok(built)
+}
+
+/// Whether `state` contains any per-port (`sectionName`) `BackendTLSPolicy`
+/// targeting the `InferencePool` `(namespace, name)`.
+///
+/// Per-port (`sectionName`) `BackendTLSPolicy` on `InferencePool` is not yet
+/// supported; both discovery planning and request dispatch check this
+/// predicate to fail closed rather than falling back to plaintext.
+pub(crate) fn has_section_scoped_pool_tls_policy(
+    state: &CompiledGatewayState,
+    namespace: &str,
+    name: &str,
+) -> bool {
+    let base = BackendTlsTargetKey::inference_pool(namespace, name, None);
+    state
+        .backend_tls
+        .range((Bound::Excluded(&base), Bound::Unbounded))
+        .next()
+        .is_some_and(|(key, _)| {
+            key.group == base.group
+                && key.kind == base.kind
+                && key.namespace == base.namespace
+                && key.name == base.name
+                && key.section_name.is_some()
+        })
 }
 
 /// Converts a compiled Gateway API [`CompiledBackendTls`] policy into a worker
@@ -1367,6 +1481,9 @@ fn rebuild_request(parts: &Parts, body_bytes: Bytes) -> Request<Body> {
     *req.headers_mut() = parts.headers.clone();
     if let Some(connect_info) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
         req.extensions_mut().insert(*connect_info);
+    }
+    if let Some(client_cert) = parts.extensions.get::<ClientCertIdentity>() {
+        req.extensions_mut().insert(client_cert.clone());
     }
     req
 }

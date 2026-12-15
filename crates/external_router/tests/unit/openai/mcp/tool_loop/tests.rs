@@ -19,7 +19,7 @@ use crate::{
     header_utils::ApiProvider,
     openai::mcp::test_support,
     openai_bridge::{FormatRegistry, ResponseFormat},
-    test_support::{answering, counting_alloc, http_client, RefusedAddress},
+    test_support::{answering, counting_alloc, http_client, RefusedAddress, StubWorker},
 };
 
 fn test_tool(name: &str) -> Tool {
@@ -1646,11 +1646,11 @@ async fn rounds_and_items_of_a_loop_with_request_functions(
             .collect::<Vec<_>>()
     }))
     .expect("a request");
+    let worker = StubWorker::at(&format!("http://{addr}"));
     let url = format!("http://{addr}/v1/responses");
     let answered = super::execute_tool_loop(
-        &http_client(),
+        worker.as_ref(),
         &url,
-        None,
         None,
         json!({ "model": "m", "input": "q" }),
         super::ToolLoopExecutionContext {

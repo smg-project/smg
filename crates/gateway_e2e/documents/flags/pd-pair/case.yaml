@@ -1,0 +1,16 @@
+kind: printed
+flags:
+  - --pd-disaggregation
+  - --prefill
+  - http://prefill:8000
+  - --decode
+  - http://decode:8000
+  - --policy
+  - random
+  - --prefill-policy
+  - round_robin
+  - --decode-policy
+  - power_of_two
+  - --pd-pairing-mode
+  - strict
+expected: spec.yaml

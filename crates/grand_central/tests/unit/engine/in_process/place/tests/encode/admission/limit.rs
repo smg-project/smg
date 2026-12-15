@@ -9,22 +9,16 @@
 //! shed, and the prefill side's stage is read with the limit set aside.
 //! A rule the request states is asked before the call waits.
 //!
-//! The pair presets list the limit behind the health stage and the
-//! overload veto. Each state here is asked with the limit behind those
-//! two and ahead of both, and is answered alike. The table's
-//! seventeenth and eighteenth states list the veto ahead of the health
-//! stage, and its every other state lists the two as the presets do.
-//! The gateway's own pair selection asks its overload shed ahead of its
-//! capacity test (`pair_pass` in
-//! `model_gateway/src/routers/common/placement.rs`).
+//! The pair presets list the limit behind the health stage and the overload veto. Each state here
+//! is answered alike with the limit behind those two and ahead of both. The table's seventeenth and
+//! eighteenth states list the veto ahead of the health stage; every other state lists the two as
+//! the presets do. The gateway's own pair selection asks its overload shed ahead of its capacity
+//! test (`pair_pass` in `model_gateway/src/routers/common/placement.rs`).
 //!
-//! Two states more stand outside the table. Each states a hard demand
-//! and a route's rule that takes no prefill, and their case holds the
-//! workers the call asks that rule of. One case more holds a route's
-//! rule that is asked ahead of a wait. Another lists a host's own filter
-//! behind the limit, one that reads the request's ring: the pass that
-//! sets the limit aside is shown that ring and the request's place on
-//! it.
+//! Outside the table stand two states ([`RULED`]), each a hard demand with a route's rule that
+//! takes no prefill, and two cases more: a route's rule asked ahead of a wait, and a host's own
+//! filter that reads the request's ring, listed behind the limit: the pass that sets the limit
+//! aside is shown that ring and the request's place on it.
 //!
 //! A worker is written as in the pair's rows
 //! ([`rows`](super::super::pair::rows)): `o` under its thresholds, `v`
@@ -54,11 +48,9 @@ const LIMIT_FIRST: [[&str; 3]; 2] = [
     ["has-capacity", "not-overloaded", "healthy"],
 ];
 
-/// An engine under the encode document of the `power_of_two` preset, with
-/// bindings that shed a list wholly over its thresholds (`sheds`) or
-/// steer. The prefill profile lists the health stage, the overload veto
-/// and its admission limit in `order`, at the three places the preset
-/// lists them.
+/// An engine under the encode document of the `power_of_two` preset, with bindings that shed a list
+/// wholly over its thresholds (`sheds`) or steer, and the prefill profile's health stage, veto and
+/// limit in `order`, at the three places the preset lists them.
 fn under(order: [&'static str; 3], sheds: bool) -> &'static InProcess {
     let mut document = fewest(DecodePick::default());
     for binding in &mut document.bindings {
@@ -74,11 +66,9 @@ fn under(order: [&'static str; 3], sheds: bool) -> &'static InProcess {
         let found = filters.iter().position(|filter| *filter == named);
         found.expect("a filter of the preset")
     };
-    // The preset lists the health stage, the veto and then the limit.
     let places = [at("healthy"), at("not-overloaded"), at("has-capacity")];
     let rising = places.windows(2).all(|two| two[0] < two[1]);
     assert!(rising, "the preset's order");
-    // An order names each of the three once.
     let mut names = order;
     names.sort_unstable();
     assert_eq!(names, ["has-capacity", "healthy", "not-overloaded"]);
@@ -125,11 +115,9 @@ enum Told {
     Ruled,
 }
 
-/// One state: its two lists, the place of the one prefill at its
-/// admission limit (the first or the second: no state here names a
-/// third), the request, whether it states its lists' rule, the binding's
-/// word, whether its profile lists the overload veto ahead of the health
-/// stage, and what the call answers.
+/// One state. `full` is the place of the prefill at its admission limit: the first or the second,
+/// as no state here names a third. `sheds` and `veto_first` pick the binding and the profile's
+/// order.
 struct State {
     name: &'static str,
     prefills: &'static str,
@@ -163,34 +151,54 @@ const fn state(
     }
 }
 
-/// The states. In the first eleven no prefill stands but for its limit:
-/// each is over its thresholds or not ready, at its limit or not. In the
-/// tenth and the eleventh the limit, listed first, drops the prefill over
-/// its thresholds ahead of the stage that refuses the one that is not
-/// ready. In the next four a prefill at its limit is waited for: it
-/// stands but for its limit beside an open partner, or the binding
-/// steers and the pair's default takes the prefill over its thresholds.
-/// In the sixteenth the binding steers and the one decode is not ready:
-/// no class is open, and the prefill side's own run ends ahead of its
-/// filters. A pass that reads that shed's stage with the limit in it,
-/// listed first, ends at the health stage: the limit drops the prefill
-/// over its thresholds.
+/// The states, numbered from one. Each has one decode, which stands except in the sixteenth and
+/// eighteenth. The health stage is listed ahead of the veto except in the seventeenth and
+/// eighteenth.
 ///
-/// The seventeenth and the eighteenth list the veto ahead of the health
-/// stage, and the prefill at its limit is the one that is not ready. Such
-/// a pass ends at the veto there: the limit drops the prefill that is not
-/// ready. The seventeenth states a hard demand under a binding that
-/// sheds, where the count of its prefills sheds it ahead of that pass.
-/// The eighteenth stands under a binding that steers, beside a decode
-/// that is not ready.
+/// First eleven: no prefill stands but for its limit (each is over its thresholds or not ready, at
+/// its limit or not). Under a binding that sheds, where each prefill at the request's places is
+/// over its thresholds, the request is shed as saturated for the prefill side, under the veto's
+/// name, and its host is told no wait: the count of a pair's prefills sheds it ahead of any name,
+/// and so it does for a pair that states a hard demand, which is handed no part. A request the
+/// encode pass is laid for (an item, an image need, references beside an image) stands over whole
+/// lists too: its pass hands the pair's decision both lists and admits every worker. A lone prefill
+/// that is not ready and under its thresholds is not waited for: no endpoint, under the health
+/// stage's name.
+/// - Tenth (hard demand) and eleventh (item): beside a prefill that is not ready, one over its
+///   thresholds at its limit keeps the shed saturated. The limit, listed first, drops that prefill
+///   ahead of the health stage, but the count sheds ahead of the pass that reads a stage.
 ///
-/// In the nineteenth a route's rule takes the one prefill at its limit,
-/// which is not ready, and refuses the other, which is over its
-/// thresholds. The decision among the rule's workers reads that prefill
-/// alone. So it does in the twentieth, a pair's, where the prefill the
-/// rule refuses stands: a pass that read both prefills would end at no
-/// stage. The last is the eighth for a request that states a hard
-/// demand.
+/// Twelfth to fifteenth: a prefill at its limit is waited for. It stands but for its limit beside
+/// an open partner, or (fifteenth) the binding steers and the pair's default lifts the veto and
+/// takes the prefill over its thresholds.
+///
+/// Sixteenth: the binding steers, the one decode is not ready, and a prefill over its thresholds at
+/// its limit stands beside one that is not ready. No class has an open partner, so the prefill
+/// side's own run ends ahead of its filters. The pass that reads the shed's stage sets the limit
+/// aside and ends at the veto; with the limit in it, listed first, that pass would end at the
+/// health stage (it drops the prefill over its thresholds). So the shed takes its name under the
+/// presets' order: `partnered`.
+///
+/// Seventeenth and eighteenth: the veto is ahead of the health stage and the prefill at its limit
+/// is the one that is not ready. The seventeenth states a hard demand under a binding that sheds:
+/// the count sheds it as saturated ahead of that pass, and the gateway's own selection sheds it for
+/// overload (`all_overloaded` in `model_gateway/src/routers/common/overload.rs`). The eighteenth
+/// steers, beside a decode that is not ready: the pass that reads the shed's stage sets the limit
+/// aside and ends at the health stage, so the request has no endpoint under `healthy`. With the
+/// limit listed first, that pass would end at the veto (the limit drops the prefill that is not
+/// ready): a shed with no endpoint under `partnered`.
+///
+/// Nineteenth: a route's rule takes the prefill at its limit, which is not ready, and refuses the
+/// one over its thresholds. The first decision reads both and is shed as saturated, so the rule is
+/// asked. The decision among the rule's workers reads that prefill alone, and the pass that reads
+/// its shed's stage sets the limit aside and ends at the health stage; with the limit in it, listed
+/// first, it would end at the limit (a wait).
+///
+/// Twentieth: the prefill the rule refuses stands and the first decision takes it; no target holds,
+/// so the rule is asked. The decision among the rule's workers is held to the one prefill as its
+/// place, over the list whole, and the pass that reads its shed's stage opens at the request's
+/// places and ends at the health stage. Opened over every prefill it would end at no stage: the
+/// prefill that stands passes each filter. The last is the eighth for a hard demand.
 const STATES: [State; 21] = [
     state(
         "an item; the rule's one prefill is full and pairs with nobody",
@@ -375,13 +383,19 @@ const STATES: [State; 21] = [
     ),
 ];
 
-/// Two states outside the table, each with the workers its call asks the
-/// rule of, in the call's order and by the names of [`heard`]. Each
-/// states a hard demand and a route's rule that takes no prefill, over a
-/// prefill that is not ready and one over its thresholds. In the first
-/// the profile lists the health stage ahead of the veto, and the prefill
-/// over its thresholds is at its limit. In the second it lists the veto
-/// first, and the prefill that is not ready is at its limit.
+/// Two states outside the table, each with the workers its call asks the rule of, in the call's
+/// order and by the names of [`heard`]. Each states a hard demand and a route's rule that takes no
+/// prefill, over a prefill that is not ready and one over its thresholds. In the first the profile
+/// lists the health stage ahead of the veto and the prefill over its thresholds is at its limit; in
+/// the second it lists the veto first and the prefill that is not ready is at its limit.
+///
+/// The count sheds the request as saturated over its prefills, ahead of the pass that reads a
+/// shed's stage, so the profile's order and the place of the limit name no shed there. The rule is
+/// asked of each prefill and of no decode; it takes no prefill, and the shed stands, for the
+/// prefill side. The gateway's own selection judges both prefills there: a narrowing that admits no
+/// prefill is left out, the wire's and its filter's alike (`admitted_pool` in
+/// `model_gateway/src/routers/common/placement.rs`). It sheds both states for overload
+/// (`all_overloaded` in `model_gateway/src/routers/common/overload.rs`).
 const RULED: [(State, &str); 2] = [
     (
         state(
@@ -410,13 +424,10 @@ const RULED: [(State, &str); 2] = [
     ),
 ];
 
-/// The engines of one place of the limit. The first two list the health
-/// stage ahead of the overload veto, and the last two the veto first:
-/// each two under bindings that steer, and under bindings that shed.
+/// The engines of one place of the limit: the health stage or the veto first, each under bindings
+/// that steer and under bindings that shed.
 type Engines = [[&'static InProcess; 2]; 2];
 
-/// The engines of the two orders of `orders` ([`LIMIT_LAST`],
-/// [`LIMIT_FIRST`]).
 fn engines(orders: [[&'static str; 3]; 2]) -> Engines {
     orders.map(|order| [false, true].map(|sheds| under(order, sheds)))
 }
@@ -452,8 +463,6 @@ fn heard(engines: Engines, state: &State) -> (Told, String) {
             three.published[list] = PublishedList::with_facts(workers, runtime);
         }
     }
-    // Each worker of the two lists under the name its ask is told by,
-    // and the workers the rule takes.
     let (mut names, mut taken) = (Vec::new(), Vec::new());
     for (list, workers) in [&prefills, &decodes].into_iter().enumerate() {
         for (at, worker) in workers.iter().enumerate() {
@@ -479,16 +488,12 @@ fn heard(engines: Engines, state: &State) -> (Told, String) {
     let Some(full) = full else {
         panic!("{}: no such prefill", state.name);
     };
-    // Over two prefills, one over its thresholds and one not ready, a
-    // pass of the three hard filters with the limit listed first ends
-    // where one with the limit aside ends, unless the limit is on the
-    // prefill the next filter keeps. That is the one over its thresholds
-    // where the health stage is next, and the one not ready where the
-    // veto is. No state here states places, an encode pass here admits
-    // every worker, and a demand here leaves both lists whole: so under
-    // no rule the pass that sets the limit aside reads both prefills.
-    // Such a state puts the limit there, and one that does not stops
-    // here.
+    // Over two prefills, one over its thresholds and one not ready, a pass with the limit listed
+    // first ends where one with the limit aside ends, unless the limit is on the prefill the next
+    // filter keeps: the one over its thresholds before the health stage, the one not ready before
+    // the veto. Nothing here states places, and the encode pass and a demand leave both lists
+    // whole, so under no rule the pass that sets the limit aside reads both prefills: a state that
+    // does not put the limit there stops here.
     let any = |kind: char| listed().any(|word| word.starts_with(kind));
     let two = !state.ruled && listed().count() == 2 && any('v') && any('u');
     let kept = if state.veto_first { 'u' } else { 'v' };
@@ -571,89 +576,8 @@ fn heard(engines: Engines, state: &State) -> (Told, String) {
     (answered, told.join(" "))
 }
 
-/// What each state is answered under a profile that lists the admission
-/// limit ahead of its other filters. The health stage stands ahead of
-/// the overload veto in every state but the seventeenth and the
-/// eighteenth. Each state has one decode, which stands in every state
-/// but the sixteenth and the eighteenth. In these states the limit names
-/// a wait for a prefill with an open partner that stands but for its
-/// limit, and for the one the pair's default takes.
-///
-/// In these states, under a binding that sheds, where each prefill at
-/// the request's places is over its thresholds, none stands but for its
-/// limit: the request is shed as saturated for the prefill side, under
-/// the overload veto's name, and its host is told no wait. The count of
-/// a pair's prefills sheds it so, ahead of any name. So it is for a pair
-/// that states a hard demand, which is handed no part. A request the
-/// encode pass is laid for, by an item, by an image need or by
-/// references beside an image, stands over whole lists too: its pass
-/// hands its pair's decision both lists, and admits every worker here.
-/// Where the one prefill is not ready and under its thresholds it is not
-/// waited for either: the request has no endpoint, under the health
-/// stage's name.
-///
-/// Beside a prefill that is not ready, one over its thresholds and at
-/// its limit keeps the shed saturated. The limit, listed first, drops
-/// that prefill ahead of the health stage, which then leaves the
-/// profile's own pass nobody. The count sheds the request ahead of the
-/// pass that reads a stage, so the overload veto's name stands as under
-/// the presets' order: in the tenth state, which states a hard demand,
-/// and in the eleventh, which states an item.
-///
-/// In these states a prefill at its limit that is ready and under its
-/// thresholds is waited for: its one partner stands.
-/// Under the binding that steers, the pair's default lifts the overload
-/// veto and takes the prefill over its thresholds: that prefill is
-/// waited for as well.
-///
-/// In the sixteenth state the binding steers, the one decode is not ready,
-/// and a prefill over its thresholds at its limit stands beside one that
-/// is not ready. The request has no endpoint, over whole lists. No class
-/// has an open partner, so the prefill side's own run ends ahead of its
-/// filters. The pass that reads the shed's stage sets the limit aside
-/// and ends at the overload veto. With the limit in it, listed first,
-/// that pass ends at the health stage: the limit drops the prefill over
-/// its thresholds. So the shed takes the name it has under the presets'
-/// order: `partnered`, for a prefill that stands but for that veto and
-/// its limit, and pairs with nobody that stands.
-///
-/// The seventeenth and the eighteenth states list the veto ahead of the
-/// health stage, and the prefill at its limit is the one that is not
-/// ready. In the eighteenth, under the binding that steers, the pass
-/// that reads the shed's stage sets the limit aside and ends at the
-/// health stage: the request has no endpoint. With the limit in it,
-/// listed first, that pass ends at the veto: the limit drops the prefill
-/// that is not ready. That shed has no endpoint under `partnered`.
-///
-/// The seventeenth states a hard demand under a binding that sheds. Of
-/// its prefills the one that is ready is over its thresholds: the count
-/// sheds the request as saturated, ahead of that pass and under either
-/// place of the limit. The gateway's own selection sheds the state for
-/// overload (`all_overloaded` in
-/// `model_gateway/src/routers/common/overload.rs`). While a pair's
-/// decision was handed a part behind a demand it asked no question
-/// there, and the request had no endpoint under the health stage's name.
-///
-/// In the nineteenth state a route's rule takes the prefill at its
-/// limit, which is not ready, and refuses the one over its thresholds.
-/// The first decision reads both prefills and is shed as saturated, so
-/// the rule is asked. The decision among the rule's workers reads the
-/// one prefill, and the pass that reads its shed's stage sets the limit
-/// aside: the request has no endpoint, under the health stage's name.
-/// With the limit in it, listed first, that pass ends at the limit,
-/// whose name says a wait.
-///
-/// In the twentieth state the prefill the rule refuses stands, and the
-/// first decision takes it. No target of that decision holds, so the
-/// rule is asked. The decision among the rule's workers is held to the
-/// one prefill as its place, over the list whole. The pass that reads
-/// its shed's stage opens at the request's places, and ends at the
-/// health stage. Opened over every prefill of the list it would end at
-/// no stage: the prefill that stands passes each filter.
-///
-/// A failure names each state that parts, with what it was answered. An
-/// answer of no shape of [`Told`], or a fault, stops the case at its
-/// state.
+/// With the limit listed first, each state is answered as [`STATES`] says. A failure names each
+/// state that parts, with what it was answered.
 #[test]
 fn a_refused_prefill_sides_stage_is_read_with_its_limit_aside() {
     let limit_first = engines(LIMIT_FIRST);
@@ -665,15 +589,8 @@ fn a_refused_prefill_sides_stage_is_read_with_its_limit_aside() {
     assert!(parted.is_empty(), "{parted:#?}");
 }
 
-/// Where a profile lists the admission limit among its hard filters
-/// changes no answer of these states: each is answered alike with the
-/// limit behind the health stage and the overload veto, where the pair
-/// presets list it, and ahead of both. The filters are the stock ones,
-/// whose word on a row does not turn on how often they are asked.
-///
-/// A failure names each state that parts, with its answer under each
-/// order. An answer of no shape of [`Told`], or a fault, stops the case
-/// at its state.
+/// The place of the limit among a profile's filters changes no answer of these states. The filters
+/// are the stock ones, whose word on a row does not turn on how often they are asked.
 #[test]
 fn the_place_of_the_limit_among_a_profiles_filters_changes_no_answer() {
     let (limit_last, limit_first) = (engines(LIMIT_LAST), engines(LIMIT_FIRST));
@@ -688,32 +605,8 @@ fn the_place_of_the_limit_among_a_profiles_filters_changes_no_answer() {
     assert!(parted.is_empty(), "{parted:#?}");
 }
 
-/// Behind a hard demand a pair's call asks its route's rule as behind
-/// none, and the place of the limit changes neither the shed nor the
-/// ask. Each state of [`RULED`] states such a demand and a rule that
-/// takes no prefill, and is answered alike with the limit behind the
-/// profile's other two hard filters and ahead of both. The workers the
-/// rule is asked of are held, in the call's order.
-///
-/// In both states the one prefill that is ready is over its thresholds.
-/// The count sheds the request as saturated over its prefills, ahead of
-/// the pass that reads a shed's stage: the profile's order of the health
-/// stage and the veto, and the place of the limit, name no shed there.
-/// The rule is asked of each prefill and of no decode. It takes no
-/// prefill, and the shed stands, for the prefill side.
-///
-/// The gateway's own selection judges both prefills there: a narrowing
-/// that admits no prefill is left out, the wire's and its filter's alike
-/// (`admitted_pool` in `model_gateway/src/routers/common/placement.rs`).
-/// It sheds both states for overload: the one prefill that is ready is
-/// over its thresholds (`all_overloaded` in
-/// `model_gateway/src/routers/common/overload.rs`). While a pair's
-/// decision was handed a part behind a demand, the first state was shed
-/// under the rule's name, and the second had no endpoint under the
-/// health stage's name with no rule asked.
-///
-/// An answer of no shape of [`Told`], or a fault, stops the case at its
-/// state.
+/// Behind a hard demand a pair's call asks its route's rule as behind none, and the place of the
+/// limit changes neither the shed nor the ask ([`RULED`]).
 #[test]
 fn the_place_of_the_limit_changes_no_ask_of_a_routes_rule_behind_a_hard_demand() {
     let (limit_last, limit_first) = (engines(LIMIT_LAST), engines(LIMIT_FIRST));
@@ -724,18 +617,9 @@ fn the_place_of_the_limit_changes_no_ask_of_a_routes_rule_behind_a_hard_demand()
     }
 }
 
-/// A route's rule is asked before a call waits. The one prefill is under
-/// its thresholds and at its limit, and its one partner stands. A rule
-/// that refuses that prefill is asked of it alone, and the request is
-/// shed under the rule's name, for no side: no host waits for a prefill
-/// its rule refuses. A rule that takes both workers is asked of each, and
-/// the decision among them says the wait. So it is for a pair's request,
-/// for one that states a hard demand and for an encode request with an
-/// item, with the limit behind the profile's other two hard filters and
-/// ahead of both.
-///
-/// An answer of no shape of [`Told`], or a fault, stops the case at its
-/// request.
+/// A route's rule is asked before a call waits: a rule that refuses the one prefill (full, under
+/// its thresholds, partner stands) sheds under its name for no side; one that takes both says the
+/// wait.
 #[test]
 fn a_routes_rule_is_asked_ahead_of_a_calls_wait() {
     let orders = [engines(LIMIT_LAST), engines(LIMIT_FIRST)];
@@ -794,20 +678,10 @@ fn owner_at(ring: &dyn LentRing, place: u64) -> Option<WorkerId> {
     owner
 }
 
-/// The pass that reads a refused prefill side's stage is shown the
-/// request's ring and its place on it. A host's own filter keeps the
-/// key's owner alone where it is shown a ring that holds a worker and a
-/// place on it, and every row else ([`KeysOwner`]). The live prefill
-/// profile lists it behind the admission limit. The one prefill is at
-/// its limit and is not the key's owner, and the one decode stands open.
-///
-/// The prefill does not stand but for its limit: the host's filter
-/// refuses it too. So the request has no endpoint for the prefill side,
-/// under that filter's name, and its host is told no wait. The profile's
-/// own pass ends at the limit, whose name says a wait. A pass with the
-/// limit aside that is shown no ring, or no place, would end at no
-/// stage. The filter notes a place, and each place it notes is the
-/// request's own.
+/// The pass that reads a refused prefill side's stage is shown the request's ring and place
+/// ([`KeysOwner`]). The prefill at its limit is not the key's owner, so the host's filter refuses
+/// it too: no endpoint under that filter's name and no wait; with the limit aside and no ring or
+/// place it would end at no stage.
 #[test]
 fn a_hosts_filter_that_reads_the_ring_names_the_shed_behind_the_limit() {
     let three = Three::of([1, 1, 1], |list, _| list == 1);
@@ -821,7 +695,6 @@ fn a_hosts_filter_that_reads_the_ring_names_the_shed_behind_the_limit() {
     let mut document = PolicySpec::pair_presets(plain, plain).expect("the pair presets");
     let prefill = document.profiles.get_mut("prefill");
     let filters = &mut prefill.expect("the prefill profile").filter;
-    // The host's filter goes right behind the limit.
     let limit = FilterSpec::Name("has-capacity".to_owned());
     let listed = filters.iter().position(|filter| *filter == limit);
     let behind = listed.expect("the preset lists the limit") + 1;
@@ -854,7 +727,6 @@ fn a_hosts_filter_that_reads_the_ring_names_the_shed_behind_the_limit() {
         other => panic!("answered {other:?}"),
     };
     assert_eq!(named, name, "the stage that names the shed");
-    // The filter noted a place, and each it noted is the request's own.
     let shown = shown.lock();
     let own = !shown.is_empty() && shown.iter().all(|&at| at == place);
     assert!(own, "the places the filter was shown: {shown:?}");

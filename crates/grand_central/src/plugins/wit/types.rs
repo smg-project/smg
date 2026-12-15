@@ -91,6 +91,7 @@ pub(crate) const TYPES: &[Item] = &[
             "commit-failed",
             "expired",
             "worker-removed",
+            "preempted",
         ],
         blank_before: false,
     },

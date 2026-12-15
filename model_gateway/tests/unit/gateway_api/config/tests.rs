@@ -269,3 +269,185 @@ fn probe_and_admin_isolation_is_enforced_when_enabled() {
     cfg.validate(30000, Some(9001), None).unwrap();
     cfg.validate(30000, Some(9001), Some(8081)).unwrap();
 }
+
+#[test]
+fn gateway_addresses_parse_deduplicate_and_reject_invalid_values() {
+    let mut cfg = valid_enabled_config();
+    cfg.gateway_addresses = vec![
+        "10.0.0.1".to_string(),
+        "IPAddress:10.0.0.1".to_string(), // canonical duplicate of 10.0.0.1
+        "2001:db8:0:0::1".to_string(),
+        "IPAddress:2001:db8::1".to_string(), // canonical duplicate of 2001:db8::1
+        "gw.example.com".to_string(),
+        "Hostname:gw.example.com".to_string(), // duplicate of gw.example.com
+        "localhost".to_string(),
+    ];
+    cfg.validate(30000, Some(9001), None).unwrap();
+
+    let parsed = cfg.parsed_gateway_addresses().unwrap();
+    assert_eq!(
+        parsed,
+        vec![
+            GatewayAddress {
+                kind: GatewayAddressType::IpAddress,
+                value: "10.0.0.1".to_string(),
+            },
+            GatewayAddress {
+                kind: GatewayAddressType::IpAddress,
+                value: "2001:db8::1".to_string(),
+            },
+            GatewayAddress {
+                kind: GatewayAddressType::Hostname,
+                value: "gw.example.com".to_string(),
+            },
+            GatewayAddress {
+                kind: GatewayAddressType::Hostname,
+                value: "localhost".to_string(),
+            },
+        ]
+    );
+    assert_eq!(parsed[0].to_string(), "IPAddress:10.0.0.1");
+    assert_eq!(parsed[2].to_string(), "Hostname:gw.example.com");
+
+    // Up to MAX_GATEWAY_STATUS_ADDRESSES (16) distinct addresses succeed; 17 fails.
+    cfg.gateway_addresses = (1..=MAX_GATEWAY_STATUS_ADDRESSES)
+        .map(|i| format!("10.0.0.{i}"))
+        .collect();
+    cfg.validate(30000, Some(9001), None).unwrap();
+    cfg.gateway_addresses.push("10.0.0.17".to_string());
+    let err = cfg.validate(30000, Some(9001), None).unwrap_err();
+    assert!(matches!(err, ConfigError::InvalidValue { .. }), "{err}");
+
+    let long_label = format!("{}.example.com", "a".repeat(64));
+    for bad in [
+        "",
+        " 10.0.0.1",
+        "10.0.0.1 ",
+        "10.0.0.1:8080",
+        "gw.example.com:8080",
+        "http://gw.example.com",
+        "IPAddress:",
+        "IPAddress:not-an-ip",
+        "IPAddress:gw.example.com",
+        "Hostname:",
+        "Hostname:10.0.0.1",
+        "Hostname:2001:db8::1",
+        "Hostname:UPPER.example.com",
+        "Hostname:gw.123",
+        "NamedAddress:pool-a",
+        "UPPER.example.com",
+        "gw..example.com",
+        ".gw.example.com",
+        "gw.example.com.",
+        "-gw.example.com",
+        "gw.123",
+        long_label.as_str(),
+    ] {
+        let mut bad_cfg = valid_enabled_config();
+        bad_cfg.gateway_addresses = vec![bad.to_string()];
+        let err = bad_cfg.validate(30000, Some(9001), None).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidValue { .. }),
+            "bad gateway_address {bad:?} gave {err:?}"
+        );
+    }
+}
+
+#[test]
+fn endpoint_picker_parses_and_rejects_invalid_values() {
+    let mut cfg = valid_enabled_config();
+    assert_eq!(cfg.parsed_endpoint_picker().unwrap(), None);
+
+    for (raw, expected) in [
+        (
+            "smg-router",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: None,
+                port: None,
+            },
+        ),
+        (
+            "prod/smg-router",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: Some("prod".to_string()),
+                port: None,
+            },
+        ),
+        (
+            "smg-router:8080",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: None,
+                port: Some(8080),
+            },
+        ),
+        (
+            "prod/smg-router:8080",
+            SelfEndpointPicker {
+                name: "smg-router".to_string(),
+                namespace: Some("prod".to_string()),
+                port: Some(8080),
+            },
+        ),
+        (
+            "1team/a:65535",
+            SelfEndpointPicker {
+                name: "a".to_string(),
+                namespace: Some("1team".to_string()),
+                port: Some(65535),
+            },
+        ),
+    ] {
+        cfg.endpoint_picker = Some(raw.to_string());
+        cfg.validate(30000, Some(9001), None).unwrap();
+        assert_eq!(cfg.parsed_endpoint_picker().unwrap(), Some(expected));
+    }
+
+    // Disabled config skips validation even if endpoint_picker is malformed.
+    let disabled = GatewayApiConfig {
+        enabled: false,
+        endpoint_picker: Some("http://bad".to_string()),
+        ..GatewayApiConfig::default()
+    };
+    disabled.validate(30000, None, None).unwrap();
+
+    let long_label = "a".repeat(64);
+    let long_ns = format!("{long_label}/smg-router");
+    for bad in [
+        "",
+        ":8080",
+        "UPPER",
+        "NS/smg-router",
+        "ns/",
+        "/smg-router",
+        "smg-router:",
+        "ns/smg-router:",
+        "smg-router:0",
+        "smg-router:70000",
+        "smg-router:+8080",
+        "smg-router:abc",
+        "http://x",
+        "a/b/c",
+        "smg-router:8080:9090",
+        "ns:8080/smg-router",
+        "123-svc",
+        "-smg-router",
+        "smg-router-",
+        "ns.dot/smg-router",
+        "smg.router",
+        " smg-router",
+        "smg-router ",
+        long_label.as_str(),
+        long_ns.as_str(),
+    ] {
+        let mut bad_cfg = valid_enabled_config();
+        bad_cfg.endpoint_picker = Some(bad.to_string());
+        let err = bad_cfg.validate(30000, Some(9001), None).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidValue { .. }),
+            "bad endpoint_picker {bad:?} gave {err:?}"
+        );
+    }
+}

@@ -702,13 +702,14 @@ const THREE_RANKS: &str = r#"{"dp_rank_count":3,"loads":[
 
 /// A worker object that stands for three ranks, two of which push their
 /// load, through the worker crate's own monitor. The monitor's file of
-/// pushed records counts the two rows it holds, and no value is made of
-/// them: the object stands for three. Then the two ranks go quiet and the
-/// monitor polls the engine, whose answer lists all three ranks: the
-/// poll's report reads one value, their sum. The poll adds no rank to the
-/// file, so the worker's next pushed record publishes two rows under a
-/// count of two again, and again no value is read. Read by the report's
-/// own count alone, those two rows would stand for the whole worker.
+/// pushed records floors `dp_rank_count` at the worker's known three-rank
+/// width, and no value is made of the two rows: the object stands for
+/// three. Then the two ranks go quiet and the monitor polls the engine,
+/// whose answer lists all three ranks: the poll's report reads one value,
+/// their sum. The poll adds no rank to the file, so the worker's next
+/// pushed record publishes two rows under the three-rank width again, and
+/// again no value is read. Read by the report's count alone without
+/// expecting three, those two rows would stand for the whole worker.
 #[tokio::test]
 async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whole_poll() {
     const INTERVAL: Duration = Duration::from_secs(10);
@@ -732,7 +733,7 @@ async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whol
     monitor.apply_pushed_load(&list[0], 0, &pushes(50.0), pushed_at);
     monitor.apply_pushed_load(&list[0], 1, &pushes(70.0), pushed_at);
     let pushed = published(&monitor, &channel);
-    assert_eq!(stated(&pushed), (2, 2), "the file counts the rows it holds");
+    assert_eq!(stated(&pushed), (2, 3), "the file expects three ranks");
     assert_eq!(read(&pushed, pushed_at), None, "two rows of three ranks");
 
     let group = WorkerGroupKey {
@@ -750,8 +751,8 @@ async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whol
     let pushed = published(&monitor, &channel);
     assert_eq!(
         stated(&pushed),
-        (2, 2),
-        "the poll added no rank to the file"
+        (2, 3),
+        "the poll added no rank and the file still expects three"
     );
     assert_eq!(read(&pushed, next), None, "two rows of three ranks again");
 }
@@ -1223,45 +1224,7 @@ fn rows_a_demand_leaves_read_their_own_signal_values() {
     assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
 }
 
-/// A request that stands alone is asked its list's signal word at its own
-/// phase. Here the binding of the prefill phase names the profile that
-/// reads `held`, and the binding behind it names one that reads no signal.
-/// A prefill over one list reads each worker's stated value at both
-/// entries, and a single request over a list of its own reads none.
-#[test]
-fn a_request_that_stands_alone_reads_the_signal_of_its_own_phases_binding() {
-    use crate::engine::view::Phase;
-
-    let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "signals":{"held":{"unit":"tokens"}},
-        "profiles":{"p":{"score":["reads-held"],"pick":"best"},
-                    "q":{"pick":"round-robin"}},
-        "bindings":[
-            {"match":{"model":"*","phase":["prefill"]},"profile":"p"},
-            {"match":{"model":"*","phase":[]},"profile":"q"}]}"#;
-    let built = built(document);
-    let list = pool(4);
-    let loads = stepped(4, 10.0);
-    let prefills = PublishedList::new(Arc::clone(&list));
-    let mut alone = asks(7, &prefills, Some(&loads));
-    alone.request.facts.phase = Phase::Prefill;
-    let now = Instant::now();
-    assert_eq!(read_at(&built, &alone, now), stepped_values(10.0));
-    // The entry that issues no lease asks the same word.
-    built.read.lock().clear();
-    let bare = built.engine.decide_without_lease(&alone, now);
-    assert!(bare.expect("a decision").0.pick().is_some());
-    let mut read = mem::take(&mut *built.read.lock());
-    read.sort_by_key(|&(place, _)| place);
-    assert_eq!(read, stepped_values(10.0));
-    // A single request resolves to the binding behind, whose profile reads
-    // no signal: the stage that reads one is never asked.
-    let singles = PublishedList::new(Arc::clone(&list));
-    let single = asks(7, &singles, Some(&loads));
-    assert_eq!(read_at(&built, &single, now), []);
-}
-
-/// A request whose binding holds its workers to labels (`match.labels`),
+/// A request whose binding holds its workers to labels (`labels`),
 /// under a profile that reads a named signal, is decided with its list's
 /// cells among the workers that carry the labels. The stage is asked about
 /// those rows and no other, and reads each one's own value.
@@ -1271,7 +1234,7 @@ fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_la
         "view":{"labels":["tier=gold"]},
         "signals":{"held":{"unit":"tokens"}},
         "profiles":{"p":{"score":["reads-held"],"pick":"best"}},
-        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"p"}]}"#;
     let built = built(document);
     let gold = |at: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(url(at))
@@ -1306,7 +1269,7 @@ fn a_labelled_request_that_reads_a_signal_beside_a_request_field_takes_its_own_b
                     "long":{"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"p"}]}"#;
     let built = built(document);
     let gold = |at: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(url(at))

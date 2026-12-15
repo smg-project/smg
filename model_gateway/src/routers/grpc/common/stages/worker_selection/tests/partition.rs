@@ -513,6 +513,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         decode_needs_vision: false,
         language_model_reads_grids: true,
         cache_partition: partition,
+        runtime_pin: None,
     };
     let ledger = AttemptLedger::default();
     let request = RequestAgain {
@@ -520,6 +521,7 @@ async fn decode_asked_again(partition: CachePartitionDemand) -> Option<String> {
         routing: &routing,
         headers: None,
         tokens: &[1, 2, 3],
+        prefill_prompt_tokens: 0,
         wire: grpc_wire(RuntimeType::Vllm),
         tried: &[],
         ledger: &ledger,

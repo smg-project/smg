@@ -15,16 +15,16 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 
 | What fails | What happens to requests | What to do |
 |---|---|---|
-| The controller does not answer in 5 ms | Each gateway decides by itself, under the spec the controller last sent it. | Nothing at once. On each gateway, watch the fraction of `smg_worker_selection_total` that counts under `policy="controller"`, and alarm on the controller's `/readiness`. |
+| The controller does not answer in time | The gateway places an unqueued request itself under its current spec. A later decode keeps the first pick. | Watch `smg_policy_placed_without_controller_total{reason="late"}` on each gateway and alert on the controller's `/readiness`. |
 | The controller does not answer a [held request](#a-held-request): a low-priority request that waits in a queue, a *hold*, while the workers are busy | The request keeps waiting at its gateway, which asks again while the wait lasts. For workers reached over gRPC, the request ends once its asks have taken `--queue-timeout-secs` together. | For those workers, keep the hold's longest waits (each queue's `timeout_ms`) under `--queue-timeout-secs`, 60 seconds by default: [A held request](#a-held-request) has the rules. |
-| The controller restarts | Gateways decide most requests themselves while it is down, then until its new worker list is [proven](#the-controller-restarts): at most 120 seconds. A held request waits instead, within its own wait. | Register again each worker that a call registered; discovered ones return by themselves. Without TLS, a second controller that copies the worker list makes a restart a change of leader. |
-| The leader changes | A *standby*, a second controller, takes over. It restores what each gateway tells it: requests in flight, and the worker of each sticky session (requests kept on one worker). | Run a second controller on the same *lease*, the lock a leader holds (`--lease-file` or `--lease-name`). Without TLS, have it copy the leader's worker list: [The leader changes](#the-leader-changes) says how. |
+| The controller restarts | Gateways decide most requests themselves while it is down, then until its new worker list is [proven](#the-controller-restarts): at most 120 seconds. A held request waits instead, within its own wait. | Repeat each `RegisterWorker` call. Discovered workers return on their own. A second controller that copies the worker list makes a restart a change of leader. |
+| The leader changes | A *standby*, a second controller, takes over. It restores what each gateway tells it: requests in flight, and the worker of each sticky session (requests kept on one worker). | Run a second controller on the same *lease*, the lock a leader holds (`--lease-file` or `--lease-name`). Have it [copy the leader's worker list](#the-leader-changes). |
 | A gateway's stream of decisions ends | On such a stream the gateway asks, and the controller answers. The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a worker that the controller chose in an answer the gateway never read is freed after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
 | A worker fails | After five failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
 | Every worker is filtered out | The decision tries again: first it also lets in overloaded workers, then also workers that seem unreachable or stuck. | To keep overloaded workers out, set `overload.shed_when_all_vetoed` on the *binding*, the spec's rule for those requests: a request with no other worker is then refused. |
 | The load reports stop | With `view.max_report_age_ms` set, each stage that reads a worker's load treats an older report as none ([Old reports](route-by-load.md#old-reports)); without it, a report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | An *admission* in `enforce` mode, a part of the spec that makes low-priority requests wait, keeps them waiting once no worker has a fresh report. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1. Under a controller, alarm on the controller's series, not a gateway's; with no controller, on the gateway's own. |
+| The load reports stop, under an admission | An *admission* in `enforce` mode, a part of the spec that makes low-priority requests wait, keeps them waiting once no worker has the fresh report its load limit reads. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1. Under a controller, alarm on the controller's series, not a gateway's; with no controller, on the gateway's own. |
 | A plugin fails | Only a program that embeds Grand Central loads a plugin: no gateway or controller does yet. The plugin's stage keeps its workers or refuses the request, by its `failure` setting. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -49,22 +49,32 @@ This table says what each section of this page means for such a gateway:
 
 ## The controller does not answer
 
-- A gateway waits 5 ms for an answer.
+- A gateway waits up to 5 ms for an answer by default.
+  Set `--grand-central-answer-wait-ms` to choose a wait from 1 to 50 ms.
 - With no answer in time, the gateway's own copy of Grand Central, its *own engine*, decides, over the worker list it follows.
 - The same happens while the gateway has no link to the controller.
 - It also happens where an answer gives only workers that the gateway cannot send to: ones its own [circuit breaker](#a-worker-fails) shuts out, or ones it does not know yet.
 - It decides under the spec the controller last sent it.
 - Before the first one arrives, it runs the spec that its own flags imply.
+- A gateway under a controller polls no worker's load, so its own engine decides with no load report.
+- The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
+- Such a gateway judges no worker overloaded, and runs no health check.
+- A worker's status there is the one that the controller's list last told.
+- So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
 - A request it decides by itself still tells the controller how it ended, while the link is open.
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
-- `share` is a field of the spec's admission, `admissions.NAME.share`, and 1 by default: each gateway then hands out a whole budget.
+- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.
 - So set it to one over the number of gateways: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
 - On a gateway, `smg_worker_selection_total` counts a request that the controller placed under `policy="controller"`, and a request the gateway decided by itself under another name.
+- `smg_policy_placed_without_controller_total{reason}` counts each request the gateway placed by itself, by why.
+- Its `reason` is `no-session`, `late`, `busy`, `no-credit`, `in-flight` or `unsent` for an ask with no answer.
+- It is `past-deadline` or `no-target-held` for an answer the gateway gave up.
+- It is `not-asked` where the placing call asks no controller by its own rule; a route that never asks counts nothing.
 - No fixed fraction under `controller` is normal: a gateway never asks about a few kinds of request.
 - [A gateway that calls the service](service.md#a-gateway-that-calls-the-service) lists those kinds of request, route by route.
 - The choice of an encode worker, which turns an image or other media item into a model's input, never counts under `controller` either.
@@ -89,6 +99,7 @@ This table says what each section of this page means for such a gateway:
 - With no lease flag, the restarted controller treats a held request that asks again as a new arrival: the request keeps no place from before the restart.
 - A controller on a lease file or a named `Lease` takes the lead again in the way a new leader does: [The leader changes](#the-leader-changes) has the rules.
 - It first waits out its earlier run's lease, `--lease-duration-ms`, unless that run gave the lease up at its shutdown.
+- Where it copies a leader's list, it holds no frame of a leader at its start, and waits two renew periods more in both cases.
 - It keeps the number of a *ticket*, a held request's place in the hold, that its earlier run issued: that request keeps its place among the held requests that asked.
 - A request that reaches the controller before the first watch does is decided over the workers registered again by then.
 - With no worker registered yet for its model, the controller answers that request `Busy` too, until the list is proven.
@@ -120,24 +131,30 @@ This table says what each section of this page means for such a gateway:
 - Its end, good or bad, is not counted by the controller's circuit breaker for that worker.
 - The requests that a gateway decided by itself are not restored: the controller keeps no count of them, before or after.
 - A spec's sessions rule keeps the requests that share a key on one worker, a *sticky session*, and records that worker as the key's *session pin*.
-- Under a spec with a sessions rule, the controller restores session pins too: for each key, the worker on which a controller last placed it.
+- Under a spec whose bindings name a sessions rule, the controller restores session pins too: for each key, the worker on which a controller last placed it.
 - The controller's log line `a gateway is welcomed` counts what each gateway listed and what was restored: [The leader changes](#the-leader-changes) has its fields.
 - A restarted controller's rate-limit counters start full, its circuit breakers closed and its failed-probe counts at nothing.
 - Its *decision records* are gone too: what it had kept of single decisions, for an operator to read later.
-- So in the minute that a budget takes to refill, a tenant can spend five budgets.
-- A full counter and that minute's refill are two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
+- So in the minute that a budget takes to refill, a tenant can spend five budgets, with no [`burst_s`](rate-limit.md#the-bucket) written.
+- A full counter and that minute's refill are then two budgets at the controller, and two at the gateways by `share`; the new run's full counter is the fifth.
+- Requests that ask more than one gateway's `share` of a budget can raise that sum, by one budget for each further gateway: [Several gateways](rate-limit-tenants.md#several-gateways) says how.
 
 ## The leader changes
 
 - Controllers that run together are called replicas, and share one lease: a file, or a named Kubernetes `Lease`.
 - The controller that holds the lease leads; the others are standbys, and one of them takes over when the leader fails.
 - A leader renews the lease every `--lease-renew-period-ms`, 1 second by default, and each standby looks at the lease as often.
-- When the leader fails, the lease stops changing: a standby takes it once it has seen it unchanged for `--lease-duration-ms`, 3 seconds by default.
-- A leader that shuts down gives the lease up, and a standby takes it at its next look.
+- A standby waits for the lease to stand unchanged for `--lease-duration-ms`, 3 seconds by default.
+  A clean shutdown normally releases it at once.
+- An unsynced standby waits two renew periods more in either case.
+- With checks on time, [failover](guarantees.md#replication) takes up to 4 s from the leader's death for a synced standby and 6 s for an unsynced one by default.
 - A standby copies its leader's worker list over the leader's replication listener, `--replication-listen`.
-- It copies only where `--identity-as-told` lists `replication` and the controllers start without `--tls-cert`.
-- So under TLS no standby copies it: each replica writes `this replica follows no leader` in its log at its start, with the reason.
-- `smg_grand_central_replication_synced` reads 1 on a standby that has its leader's list; where standbys copy it, alarm on a standby that reads 0, as [What to alert on](watch-it.md#what-to-alert-on) says.
+- For mutual TLS, [configure the replication CA and replica certificates](run-as-a-service.md#6-run-more-than-one-controller).
+  For plaintext, list `replication` in `--identity-as-told`.
+- With neither setting, each replica logs `this replica follows no leader` at startup with the reason.
+- `smg_grand_central_replication_synced` drops to 0 on a restore request, a rejected event or a change of leader, and once the last frame is older than the sync bound.
+- It returns to 1 when a frame leaves the standby at its leader's head; after a restore request, once the snapshot is restored and caught up.
+  [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.
@@ -147,7 +164,7 @@ This table says what each section of this page means for such a gateway:
 - It sends them in a series of messages, right after it connects.
 - Each message must come within 5 seconds of the one before, and all of them within 30 seconds.
 - A gateway that misses either bound has its connection ended, and sends the lists again on its next connection.
-- The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec with a sessions rule.
+- The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec whose bindings name a sessions rule.
 - A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
 - For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
 - Its fields `leases` and `pins` count what the gateway listed, and no series counts either.
@@ -166,7 +183,8 @@ What a new leader does not keep:
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
 | A held request's ticket at a full hold | New arrivals can fill the hold before its gateway asks: the request, if it would still wait, then gets 429 with the code `policy_hold_full`. |
 
-In the minute that a budget takes to refill, a tenant can spend five budgets, as [after a restart](#the-controller-restarts).
+In the minute that a budget takes to refill, a tenant can spend five budgets with no `burst_s` written, as [after a restart](#the-controller-restarts).
+Requests that ask more than one gateway's `share` of a budget can raise that sum, as the same list says.
 
 A *pair* is a request that two workers serve together: one reads the prompt (prefill), and another writes the answer (decode).
 Under `plans.pd-pair.decode: after-prefill`, a pair's decode worker is picked a second time once its prefill has answered: [Pick the decode after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill) has the rules.
@@ -213,11 +231,11 @@ A client's retry carries no mark, and counts as a second request.
 An [admission](policy-spec.md#admissions) is a named part of a spec that can make requests wait.
 In `enforce` mode it puts low-priority requests in its queues, called a hold, while the workers are too busy.
 
-Each request has a priority band, a number for its priority class: 200, 100, 0 or -100.
-The `x-smg-priority` header gives the class, up to the highest class that the gateway's settings allow the tenant (`max_class`).
-A request with no such header is in band 0, and a hold covers the bands that its queues name.
+The hold uses the request's [priority after its tenant's cap](policy-spec.md#tenants).
+A queue holds the request only if its range includes that number.
+An unmarked request can wait too, including one that gets its priority from its tenant.
 A held request has a ticket, its place in the hold, and waits until its turn comes or its wait runs out: its queue's `timeout_ms`.
-Each queue gives its bands a wait and a cap of their own.
+Each queue caps how many tickets it keeps.
 
 A gateway can make requests wait in a hold only while its priority scheduler is off.
 That scheduler is the gateway's own queue by priority, turned on with `--priority-scheduler-enabled`; with it on, the gateway refuses a spec in `enforce`.
@@ -233,14 +251,14 @@ The controller tells the gateway when a request's turn has come, and the gateway
 | The ticket's wait runs out | The request gets 429 with the code `policy_hold_timeout`, and a `Retry-After` header. |
 | The hold is full, or a queue has as many requests as its `size` allows | The next request that would wait, or that queue's next, gets 429 with the code `policy_hold_full`. |
 
-- For a request that has a ticket, the gateway waits for the controller's answer as long as the ticket's wait has left, not 5 ms.
+- A controller ticket extends the wait for an answer if the ticket has more time left.
 - Where the gateway reaches its workers over gRPC, `--queue-timeout-secs` also bounds the request's whole wait for a worker: 60 seconds by default, counted from the request queue's permit.
 - All of the request's asks share that bound: past it with no worker, the request gets 503 with the code `selection_queue_timeout`.
   The time on a ticket between two asks does not count toward it.
-- To avoid that 503, keep each queue's `timeout_ms` under the bound: an ask waits no longer than its ticket has left.
+- To avoid that 503, keep each queue's `timeout_ms` and the gateway's answer wait under the bound.
 - A pick that comes more than 5 seconds after its ask is not used, and the gateway's own engine decides that request.
 - Those 5 seconds are the time for which the controller keeps a pick that is not reported as sent: [A gateway stops](#a-gateway-stops) has that rule.
-- Do not read them as the 5 ms of an ordinary ask: an ask for a request that has a ticket waits as long as the ticket has left.
+- Those 5 seconds are separate from the gateway's `--grand-central-answer-wait-ms`.
 - The hold's cap is the most requests that it keeps: the admission's `scheduler.size`, or the sum of its queues' sizes where the spec writes none.
 - Under a controller, that number counts the held requests of all its gateways together.
 - Each gateway also counts the requests that wait on tickets of its own, separately and up to the same number: its `smg_policy_admission_held` can read up to twice that cap.
@@ -295,10 +313,11 @@ A refusal says which stage or check removed the last worker.
 - A report older than `view.max_report_age_ms` no longer counts.
 - The stages that read a worker's load then do what they do with no report, such as counting requests in flight.
 - They are `least-load`, `resident-work`, `least-cost`, `has-room` where the spec gives it a rule, and the load gates of `prefix-affinity` and `warmup-slice`.
-- An admission watches *load limits*: each compares the summed load of one *pool* of workers with a *ceiling*.
+- An admission watches *load limits*: each compares the load of every worker of one *pool* with that worker's *ceiling*.
 - A pool is the workers that serve one model, or one side of them: the prefill, the decode or the encode workers.
-- The ceiling is the load at which the load limit has no room left: under `enforce`, the admission then makes its low-priority requests wait.
-- A load limit leaves out each worker with no fresh report.
+- A worker at its ceiling is *overloaded*: under `enforce`, the admission makes its low-priority requests wait while every worker of the pool is.
+- A load limit that reads a `load.` name leaves out each worker with no fresh report.
+- A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - Where no worker is left, the admission's low-priority requests wait, up to their longest wait.
 - `smg_policy_admission_load_limit_workers` then reads 0 for that load limit.
 - A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.

@@ -57,6 +57,7 @@ These are its fields:
 | `apiVersion` | Always `smg.policy/v1`. | Required |
 | `generation` | The spec's number; 0 asks the controller, the standalone Grand Central service, to number it. | `0` |
 | `profiles` | The profiles, by name; at least one. | Required |
+| `sessions` | Sticky rules by name. A binding can name one to keep requests of a key on one worker. | Empty |
 | `bindings` | The bindings, in order. | Empty |
 | `view` | What a decision may read, such as request headers and worker labels. | Each field's own default |
 | `explain` | `sample: N` keeps every Nth decision for `/policy/explain`. | `0`: none |
@@ -65,6 +66,7 @@ These are its fields:
 | `signals` | Extra named values of a worker's load report, for stages to read. | Empty |
 | `plugins` | The plugins the profiles name: stages that run as a WebAssembly component or a gRPC service, each loaded by the program that runs the spec. | Empty |
 | `admissions` | Named blocks that a binding can point to: each queues low-priority requests while workers are busy, limits request rates, or both. | Empty |
+| `tenants` | The ids that bindings and canaries can name, each with its own priority and the highest priority its requests may reach, both optional. | Empty |
 
 [The policy spec's page](policy-spec.md) has each field's rules.
 
@@ -110,19 +112,18 @@ The controller refuses a spec that writes one, and so does a gateway that reads 
 ## Bindings
 
 A binding's `match` block has the fields below.
-All but `match.labels` match a request, and a request must meet every one that the binding writes:
+A request must meet every field in the block.
 
 | Field | What it matches | Default |
 |---|---|---|
 | `match.model` | An exact id, `prefix*`, `*suffix` or `*`. | `*` |
-| `match.phase` | The kind of worker the decision is for: a list of `single`, `prefill`, `decode` and `encode`. | Every phase |
 | `match.prompt_tokens` | A prompt size from `min` to `max`; write one bound or both. | Every size |
-| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding alone: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
+| `match.uncached_tokens` | An estimate of the request's uncached tokens from `min` to `max`; write one bound or both. A controller takes it on a `single` binding whose `override` is `locked`: [its rules](policy-spec.md#the-estimated-uncached-tokens). | Every request |
 | `match.header` | A header's `name`, and the `values` that match. | Every request |
 | `match.tenant` | One tenant id: the gateway's name for a caller, as [By tenant and priority](#by-tenant-and-priority) lists. | Every request |
-| `match.priority` | A priority band from `min` to `max`: the request's class as a number, as [By tenant and priority](#by-tenant-and-priority) says. | Every band |
+| `match.priority` | The request's [band after its tenant's cap](#by-tenant-and-priority), from `min` to `max`. | Every band |
 
-`match.labels` matches no request: it limits the workers, as [By worker labels](#by-worker-labels) says.
+A single request passes over a binding of `pd-pair` or `epd`.
 A spec with one profile and no bindings sends every request that one worker answers alone to that profile, whatever its model.
 A spec with more than one profile and no bindings is refused.
 A binding's *plan* says how many workers one decision picks: [`single`, the default, `pd-pair` or `epd`](how-a-decision-works.md#4-the-plan-says-how-many-workers-to-pick).
@@ -174,31 +175,22 @@ The gateway names each caller's tenant in one of four forms:
 | `ip:<address>` | A caller known by its address alone. |
 | `anonymous` | A caller the gateway knows nothing of. |
 
-Write `match.tenant` in one of these forms.
+Write `match.tenant` in one of these forms and list the id under `tenants`.
 A gateway refuses any other, and a `header:` form while it does not trust the tenant header.
 
-A request's priority band comes from the class that its `x-smg-priority` header names.
-The gateway first caps that class at the tenant's highest allowed class.
-That cap is a setting of the priority scheduler, the gateway's own queue by class.
+Write `view.priority` to choose the header and the values that state a request's band.
+A tenant can have its own `priority` for requests whose header and host state none.
+A request can lower its band freely and raise it only to its [tenant's cap](policy-spec.md#tenants).
 
-A tenant listed under `tenant_policies` in the file that `--priority-scheduler-config` names has the `max_class` written there.
-Every other tenant has the class of `--priority-scheduler-default-max-class`, which is `default` unless you set it.
-The gateway reads both with the scheduler on or off.
-So by default no request is above the class `default`, which is band 0, and a match above band 0 matches no request until you raise a cap.
+With the default table and no `max_priority`, a caller can mark work down to `bulk`, but the highest band is 0.
+For a binding with `priority: { min: 100 }`, write `tenants: { "*": { max_priority: 200 } }` to let both `interactive` and `system` reach their bands.
+To grant that priority only to named tenants, write the cap on their entries.
 
-| Class | Band |
-|---|---|
-| `bulk` | -100 |
-| `default` | 0 |
-| `interactive` | 100 |
-| `system` | 200 |
-
-With the cap raised to `system`, `priority: { min: 100 }` matches the interactive and the system class.
-A request with no tenant matches no `match.tenant`, and a request with no band is in band 0.
+A request with no tenant matches no `match.tenant`.
 
 ### By worker labels
 
-`match.labels` does not choose requests: it limits the binding's requests to the workers that carry every label.
+List `labels` on the binding to hold its requests to workers that carry every label.
 A worker's *labels* are the `key=value` pairs that it registers with: at a gateway, the body of a `POST /workers` call carries them, as in `"labels": {"tier": "gold"}`.
 At a controller, a `RegisterWorker` call or discovery registers a worker with its labels.
 List each label under `view.labels` too, as `key` or `key=value`.
@@ -232,6 +224,9 @@ Check a spec in the program that will run it, because each program supports a di
 - **A starting point.**
   The gateway's `--print-policy-spec` prints the spec that its routing flags, such as `--policy`, amount to.
   The gateway accepts that print unchanged as a spec file.
+
+When the spec passes, the gateway lists each profile's filters, scorers and picker.
+Use the rows to check stage order and any `sample` or `temperature` set on a built-in picker.
 
 A refusal gives the reason, and usually the place of the fault.
 The place is a field's path, a binding's number or a profile's name.

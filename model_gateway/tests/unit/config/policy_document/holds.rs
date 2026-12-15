@@ -5,6 +5,7 @@
 //! read by field, value and reason.
 
 use super::*;
+use crate::config::types::{DiscoveryConfig, KubernetesDiscoveryConfig};
 
 /// A spec of one admission a binding. Each of `admissions` is a name, a
 /// mode and a cap, and the binding that names it matches the model of that
@@ -13,9 +14,9 @@ fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     let section = |&(name, mode, cap): &(&str, &str, u16)| {
         format!(
             r#""{name}":{{
-                "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":4}}],
+                "load_limits":{{"single":[{{"limit":4,"metrics":[{{"name":"sent.requests"}}]}}]}},
                 "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":1,"max":2}},
-                    "queues":[{{"priority":{{"max":-1}},"size":{cap},"timeout_ms":1000}}]}}}}"#
+                    "queues":[{{"priority":-1,"size":{cap},"timeout_ms":1000}}]}}}}"#
         )
     };
     let binding = |&(name, ..): &(&str, &str, u16)| {
@@ -140,9 +141,9 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
                 "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":1}}],
+                    "load_limits":{{"single":[{{"limit":1,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{"mode":"{mode}","retry_after_s":{{"min":3,"max":3}},
-                        "queues":[{{"priority":{{"max":0}},"size":1,"timeout_ms":1000}}]}}}}}},
+                        "queues":[{{"priority":0,"size":1,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
         );
         serde_json::from_str(&text).expect("a policy spec")
@@ -192,4 +193,107 @@ fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     assert_eq!(room(true, false, 0), None);
     assert_eq!(room(false, false, 256), None);
     assert_eq!(room(false, true, 256), None);
+}
+
+/// Only a gateway whose router settings name a watch promises a count.
+///
+#[test]
+fn a_share_of_auto_is_taken_by_every_gateway() {
+    let sharing = |share: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+                "admissions":{{"batch":{{"share":{share},"rate_limits":
+                    [{{"requests_per_minute":600}}]}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
+        );
+        serde_json::from_str(&text).expect("a policy spec")
+    };
+    let discovering = |selector: &[(&str, &str)]| {
+        let pairs = selector
+            .iter()
+            .map(|&(label, value)| (label.to_owned(), value.to_owned()));
+        let kubernetes = KubernetesDiscoveryConfig {
+            router_selector: pairs.collect(),
+            ..Default::default()
+        };
+        RouterConfig {
+            discovery: Some(DiscoveryConfig::Kubernetes(kubernetes)),
+            ..RouterConfig::default()
+        }
+    };
+    let alone = RouterConfig::default();
+    let watching = discovering(&[("role", "router")]);
+    let unselected = discovering(&[]);
+    let under_a_controller = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        ..RouterConfig::default()
+    };
+    let started = |config: &RouterConfig, spec: &PolicySpec| {
+        let stages = config.stage_table(None);
+        config.hosted_policy(spec, &stages).map(|_| ())
+    };
+
+    let auto = sharing(r#""auto""#);
+    let half = sharing("0.5");
+    for config in [&alone, &watching, &unselected, &under_a_controller] {
+        assert_eq!(started(config, &auto), Ok(()));
+        assert_eq!(started(config, &half), Ok(()));
+    }
+
+    let watch = watching.router_watch().expect("the watch's settings");
+    assert_eq!(watch.router_selector["role"], "router");
+    for config in [&alone, &unselected, &under_a_controller] {
+        assert!(config.router_watch().is_none());
+    }
+}
+
+/// The gateway states `counting_worker_load` when deciding in its own process,
+/// so `sent.in_flight` validates locally and is rejected under a controller.
+#[test]
+fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
+            "admissions":{"batch":{
+                "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.in_flight"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+                    "queues":[{"priority":-1,"size":4,"timeout_ms":1000}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("a policy spec");
+
+    let local = RouterConfig::default();
+    let local_stages = local.stage_table(None);
+    assert!(
+        local.hosted_policy(&spec, &local_stages).is_ok(),
+        "in-process gateway accepts sent.in_flight"
+    );
+
+    let remote = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        ..RouterConfig::default()
+    };
+    let remote_stages = remote.stage_table(None);
+    assert!(
+        matches!(
+            remote.hosted_policy(&spec, &remote_stages),
+            Err(SpecError::NotInBuild { ref path, .. })
+                if path == "admissions.batch.load_limits.single[0].metrics[0].name"
+        ),
+        "controller-backed gateway rejects sent.in_flight"
+    );
+
+    // Even when a caller passes a custom registry that already enables
+    // `counting_worker_load`, `stage_table` clears it under a controller.
+    let pre_enabled = StageRegistry::builtin().counting_worker_load();
+    let remote_from_own = remote.stage_table(Some(pre_enabled));
+    assert!(
+        matches!(
+            remote.hosted_policy(&spec, &remote_from_own),
+            Err(SpecError::NotInBuild { ref path, .. })
+                if path == "admissions.batch.load_limits.single[0].metrics[0].name"
+        ),
+        "controller-backed gateway clears pre-enabled counting_worker_load"
+    );
 }

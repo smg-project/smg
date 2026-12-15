@@ -18,7 +18,6 @@ use crate::{
 /// router; nothing in it is specific to a provider.
 #[derive(Clone)]
 pub struct ExternalContext {
-    pub client: reqwest::Client,
     pub request_timeout: Duration,
     pub retry: RetryConfig,
     pub workers: Arc<dyn WorkerSource>,

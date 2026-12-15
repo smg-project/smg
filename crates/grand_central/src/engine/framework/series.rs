@@ -17,15 +17,18 @@
 //! page. A recorder keeps a series it was handed once.
 //!
 //! No request reads this module. An engine whose document asks for none of
-//! the admissions' and the tenants' families writes none of them. Two
+//! the admissions' and the tenants' families writes none of them. Three
 //! writers stand under every document: [`render_spec`] writes the spec's
-//! two, and [`Engine::render_sheds`] the sheds an engine answered, which
-//! is nothing until the first shed is counted.
+//! two, [`render_hosts`] the count of hosts that the engine's host
+//! stated, and [`Engine::render_sheds`] the sheds an engine answered,
+//! which is nothing until the first shed is counted.
 
 use std::{borrow::Cow, fmt::Write as _, sync::Arc};
 
 use super::{
-    admission::{self, AdmissionCount, AdmissionResult, TicketCounts, WAIT_BOUNDS_MICROS},
+    admission::{
+        self, AdmissionCount, AdmissionResult, PutOutCount, TicketCounts, WAIT_BOUNDS_MICROS,
+    },
     limits::{Counts, KINDS, RESULTS},
     Engine,
 };
@@ -44,6 +47,14 @@ const TICKETS: Family = Family {
     kind: "counter",
     help: "Tickets by their end.",
 };
+/// Placed requests that an arrival put out, ahead of their first byte or
+/// behind it, by `admission`, by their own `band` and by the band of that
+/// arrival, `by_band`: under a queue that says `can_preempt`.
+const PREEMPTED: Family = Family {
+    name: "smg_policy_admission_preempted_total",
+    kind: "counter",
+    help: "Placed requests that an arrival put out.",
+};
 /// The tickets an admission holds now: those that wait, the count its
 /// cap bounds. A ticket whose turn came is not in it, taken up or not.
 const HELD: Family = Family {
@@ -58,18 +69,25 @@ const WAIT: Family = Family {
     kind: "histogram",
     help: "How long a ticket waited.",
 };
-/// A load limit's use over its ceiling in one model's pool, by `admission`,
-/// `model` and `load_limit`.
+/// The summed load of the workers that a load limit counts in one model's
+/// pool over their summed limits, by `admission`, `model`, `role` and
+/// `load_limit`, its index in the role's list. No request is judged by it.
 const LOAD_LIMIT_USE: Family = Family {
     name: "smg_policy_admission_load_limit_use_ratio",
     kind: "gauge",
-    help: "A load limit's use over its ceiling. At 1 the load limit is crossed. An encoders' load limit with no list that holds a worker reads 0.",
+    help: "The summed load of the workers that a load limit counts, over their summed limits. Each worker is judged by itself, so a value under 1 does not say that every worker has capacity. An encoders' load limit with no list that holds a worker reads 0.",
 };
 /// The workers a load limit counts in that pool.
 const LOAD_LIMIT_WORKERS: Family = Family {
     name: "smg_policy_admission_load_limit_workers",
     kind: "gauge",
     help: "The workers a load limit counts. Zero says its reports are stale.",
+};
+/// Those of a load limit's workers that state no running window where the load limit reads it.
+const LOAD_LIMIT_WITHOUT_WINDOW: Family = Family {
+    name: "smg_policy_admission_load_limit_workers_without_window",
+    kind: "gauge",
+    help: "The workers a load limit counts that state no running window. Each always has capacity, and the use ratio leaves it out.",
 };
 /// Requests at their first decision by a limit's answer, by `admission`,
 /// `rate_limit` and `result`, and under a refusal's two results by `amount`
@@ -93,9 +111,9 @@ const LIMIT_TOKENS: Family = Family {
     kind: "counter",
     help: "Tokens of a rate limit's charged requests at their ends, by kind.",
 };
-/// Requests whose stated priority band stood over the highest band of
-/// their tenant (`tenants`), each at its first decision. No label: a
-/// document may name 1,024 tenants.
+/// Requests whose asked priority band stood over their tenant's cap
+/// (`tenants`), each at its first decision. No label: a document may
+/// name 65,536 tenants.
 const TENANT_CUTS: Family = Family {
     name: "smg_policy_tenant_priority_cut_total",
     kind: "counter",
@@ -120,6 +138,22 @@ const SPEC_APPLIES: Family = Family {
     kind: "counter",
     help: "Policy spec documents handed to the engine, by result (applied, rejected).",
 };
+/// The count of hosts that decide alone under one spec, as the engine's
+/// host stated it last: what an admission's `share: auto` divides by in
+/// this program. Zero while the host stated none.
+const HOSTS: Family = Family {
+    name: "smg_policy_hosts",
+    kind: "gauge",
+    help:
+        "Hosts deciding alone under the policy spec, as last stated to the engine (0: none stated).",
+};
+/// How long the policy spec in force waited for its first count of hosts under `share: auto`,
+/// in seconds, as the engine's upkeep measured it.
+const HOSTS_WAIT: Family = Family {
+    name: "smg_policy_hosts_wait_seconds",
+    kind: "gauge",
+    help: "How long the policy spec in force waited, or has waited so far, for a first count of hosts (0: it never waited).",
+};
 /// The sheds an engine answered, by `reason` and `name`: why the request
 /// was shed ([`shed_reason`]), and the stage or the check that stopped its
 /// decision. No label names a model, a binding or a tenant.
@@ -127,6 +161,13 @@ const SHEDS: Family = Family {
     name: "smg_policy_sheds_total",
     kind: "counter",
     help: "Sheds answered, by reason and by the stage or check that stopped the decision.",
+};
+/// The requests a host placed in its controller's stead, by [`crate::engine::ByHost`].
+#[cfg(feature = "follower")]
+const PLACED_WITHOUT_CONTROLLER: Family = Family {
+    name: "smg_policy_placed_without_controller_total",
+    kind: "counter",
+    help: "Requests a gateway under a controller placed by itself, by why.",
 };
 
 /// A shed's reason as [`SHEDS`] labels it: lower case, as the page's other
@@ -166,8 +207,8 @@ impl Engine {
     /// tenant's highest ([`TENANT_CUTS`]) to `out`: its two head lines and
     /// its one row, `count`. The count is its caller's: the engine over
     /// worker lists keeps it for its life, across documents. An engine
-    /// whose document states no such band (`tenants`) leaves `out` as it
-    /// was.
+    /// whose document neither states a priority nor reads one leaves
+    /// `out` as it was.
     pub(crate) fn render_tenant_cuts(&self, count: u64, out: &mut String) {
         let Family { name, kind, help } = TENANT_CUTS;
         if self.cuts_bands() {
@@ -194,6 +235,19 @@ impl Engine {
                 out,
                 "{name}{{reason=\"{reason}\",name=\"{stage}\"}} {count}"
             );
+        }
+    }
+
+    /// Appends [`PLACED_WITHOUT_CONTROLLER`]'s rows above zero to `out`.
+    #[cfg(feature = "follower")]
+    pub(crate) fn render_placed_without_controller(rows: &[(&str, u64)], out: &mut String) {
+        if rows.iter().all(|&(_, count)| count == 0) {
+            return;
+        }
+        let Family { name, kind, help } = PLACED_WITHOUT_CONTROLLER;
+        let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for &(reason, count) in rows.iter().filter(|&&(_, count)| count > 0) {
+            let _ = writeln!(out, "{name}{{reason=\"{reason}\"}} {count}");
         }
     }
 
@@ -226,21 +280,28 @@ impl Engine {
         });
         let mut load_limits = Vec::new();
         admitted.uses_told(|load_limit, idle| {
-            let names = (load_limit.admission.to_owned(), load_limit.model.to_owned());
-            // A load limit of the encoders that closes nothing reads 0.
-            let ratio = if idle {
+            let names = (
+                load_limit.admission.to_owned(),
+                load_limit.model.to_owned(),
+                load_limit.role.to_owned(),
+            );
+            let workers = (load_limit.workers, load_limit.without_window);
+            // A load limit of the encoders that closes nothing reads 0, and so
+            // does one whose every counted worker states no window.
+            let ratio = if idle || (workers.0 > 0 && workers.0 == workers.1) {
                 0.0
             } else {
                 ratio(load_limit.used, load_limit.ceiling)
             };
-            load_limits.push((names, load_limit.load_limit, ratio, load_limit.workers));
+            load_limits.push((names, load_limit.load_limit, ratio, workers));
         });
-        for ((admission, model), load_limit, ratio, workers) in &load_limits {
-            text.load_limit((admission, model, *load_limit), *ratio, *workers);
+        for ((admission, model, role), load_limit, ratio, workers) in &load_limits {
+            text.load_limit((admission, model, role, *load_limit), *ratio, *workers);
         }
         admitted.limit_counts(|admission, limit, counts| {
             text.limit((admission, limit), counts);
         });
+        admitted.put_outs(|put_out| text.put_out(&put_out));
         text.write(out);
     }
 }
@@ -260,10 +321,24 @@ pub(crate) fn render_spec(generation: u64, applied: u64, rejected: u64, out: &mu
     let _ = writeln!(out, "{name}{{result=\"rejected\"}} {rejected}");
 }
 
-/// A load limit's use over its ceiling. A load limit that counts no worker
-/// has no ceiling to stand under: it reads 1, the ratio a crossed load
-/// limit begins at. A load limit of the encoders that closes nothing is not
-/// read here: its caller writes 0 for it ([`Engine::render_series`]).
+/// Appends the family of the count of hosts to `out` ([`HOSTS`]): its two
+/// head lines and its one row, `hosts`, a zero too. The count is its
+/// caller's: the engine over worker lists keeps the one its host stated
+/// last.
+pub(crate) fn render_hosts(hosts: u32, waited_micros: u64, out: &mut String) {
+    let Family { name, kind, help } = HOSTS;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {hosts}");
+    let Family { name, kind, help } = HOSTS_WAIT;
+    let seconds = waited_micros as f64 / 1_000_000.0;
+    let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}");
+    let _ = writeln!(out, "{name} {seconds}");
+}
+
+/// The summed load of a load limit's workers over their summed limits. A
+/// load limit that counts no worker has no limit to stand under: it reads
+/// 1. A load limit of the encoders that closes nothing is not read here:
+/// its caller writes 0 for it ([`Engine::render_series`]).
 fn ratio(used: f64, ceiling: f64) -> f64 {
     if ceiling > 0.0 {
         used / ceiling
@@ -272,7 +347,7 @@ fn ratio(used: f64, ceiling: f64) -> f64 {
     }
 }
 
-/// The rows of the admission's nine families as they are told, a family
+/// The rows of the admission's ten families as they are told, a family
 /// a text.
 #[derive(Default)]
 struct Text {
@@ -282,12 +357,27 @@ struct Text {
     wait: String,
     load_limit_use: String,
     load_limit_workers: String,
+    load_limit_without_window: String,
     limit_requests: String,
     limit_counters: String,
     limit_tokens: String,
+    preempted: String,
 }
 
 impl Text {
+    /// One pair of bands of the requests that an arrival put out: its row,
+    /// by the request's band and by the arrival's.
+    fn put_out(&mut self, put_out: &PutOutCount<'_>) {
+        let admission = escaped(put_out.admission);
+        let (band, by) = (band_label(put_out.band), band_label(put_out.by));
+        let name = PREEMPTED.name;
+        let _ = writeln!(
+            self.preempted,
+            "{name}{{admission=\"{admission}\",band=\"{band}\",by_band=\"{by}\"}} {}",
+            put_out.count
+        );
+    }
+
     /// One count: its row of the requests, by the answer's name.
     fn count(&mut self, count: &AdmissionCount<'_>) {
         let admission = escaped(count.admission);
@@ -360,12 +450,12 @@ impl Text {
     /// its use over its ceiling, and the workers it counts.
     fn load_limit(
         &mut self,
-        (admission, model, load_limit): (&str, &str, usize),
+        (admission, model, role, load_limit): (&str, &str, &str, usize),
         ratio: f64,
-        workers: u32,
+        (workers, without_window): (u32, u32),
     ) {
         let labels = format!(
-            "{{admission=\"{}\",model=\"{}\",load_limit=\"{load_limit}\"}}",
+            "{{admission=\"{}\",model=\"{}\",role=\"{role}\",load_limit=\"{load_limit}\"}}",
             escaped(admission),
             escaped(model)
         );
@@ -374,6 +464,11 @@ impl Text {
         let _ = writeln!(
             self.load_limit_workers,
             "{load_limit_workers}{labels} {workers}"
+        );
+        let without = LOAD_LIMIT_WITHOUT_WINDOW.name;
+        let _ = writeln!(
+            self.load_limit_without_window,
+            "{without}{labels} {without_window}"
         );
     }
 
@@ -430,9 +525,11 @@ impl Text {
             (WAIT, self.wait),
             (LOAD_LIMIT_USE, self.load_limit_use),
             (LOAD_LIMIT_WORKERS, self.load_limit_workers),
+            (LOAD_LIMIT_WITHOUT_WINDOW, self.load_limit_without_window),
             (LIMIT_REQUESTS, self.limit_requests),
             (LIMIT_COUNTERS, self.limit_counters),
             (LIMIT_TOKENS, self.limit_tokens),
+            (PREEMPTED, self.preempted),
         ] {
             if rows.is_empty() {
                 continue;

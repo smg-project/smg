@@ -159,11 +159,13 @@ impl InProcess {
         // asked first is its own word, and the road reads it there. A
         // request whose binding was found by its estimated uncached tokens
         // is placed by the count that lookup took.
-        let own = self.under(decides);
+        let own = self.under(decides).for_request(request);
         let placed = match held {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
         };
+        #[cfg(feature = "follower")]
+        let placed = self.marked(request.without_controller, placed);
         // One match takes the placement out, as the `?` it stands for did.
         // The call's answer is final on its other arm, where a shed is
         // counted by what it states: a request that is placed runs none of
@@ -275,7 +277,7 @@ impl InProcess {
     /// placing states it and takes none ([`placed_by_count`]): one
     /// estimate a call. None where the lookup took none: under a document
     /// that matches by no estimate, and for a request estimated whole. A
-    /// request that carries its binding's number is asked no list, and
+    /// request that names its worker by number is asked no list, and
     /// its count is zero (`Made::held_blocks`): the binding that its whole
     /// prompt finds is the one whose word counts for its name.
     ///
@@ -333,17 +335,17 @@ impl InProcess {
 /// No one binding takes its model's every request, so its model names no
 /// place, and each of those asks hands such a request on to its decision.
 ///
-/// A request that carries a number under its binding's target source
+/// A request that names its worker by the spec's target source
 /// ([`target::number`](super::target::number)) is [`placed_under`]'s,
 /// which reads a named worker first. The lookup of its name took no
 /// estimate of it, and no statement of its call takes one
 /// (`Made::held_blocks`): `held` is zero. A request over no list is
 /// [`placed_under`]'s too: no estimate is taken of it.
 ///
-/// Under a document that states a tenant's highest band the call goes on
-/// with the request's copy in its cut band, as [`placed_under`]'s does
-/// (`Loaded::cut_copy`): this road hands a request over its lists to
-/// its decision by itself. The copy keeps `held`.
+/// Under a document that states a priority or reads one the call goes on
+/// with the request's band made, as [`placed_under`]'s does
+/// (`Loaded::make_band`): this road hands a request over its lists to
+/// its decision by itself, with `held` as it stands.
 ///
 /// Out of line and cold: a request that names no profile, and one whose
 /// binding no estimate found, run none of it.
@@ -356,9 +358,7 @@ fn placed_by_count<'a>(
     request: &PlaceRequest<'a>,
     held: u16,
 ) -> Result<Placement<'a>, Unplaced> {
-    if own.cuts_bands() && !request.band_cut {
-        return placed_by_count(own, &own.cut_copy(request, true), held);
-    }
+    let _made = own.band_made(request, true);
     let spec = &own.document.spec;
     let listed = !matches!(request.lists, WorkerLists::None);
     let numbered = || super::target::number(own, request).map(|named| named.is_some());

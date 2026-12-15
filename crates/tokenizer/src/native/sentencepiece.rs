@@ -18,7 +18,7 @@
 //! the raw text, a space standing for the marker (the bridge table is built
 //! in that form), and a piece is keyed in the caches by its raw bytes, so a
 //! hit reads the text once and copies nothing; a piece met for the first
-//! time is written in the vocabulary's form for the merge alone.
+//! time is merged from its raw text too, a space read as the marker.
 
 use rustc_hash::FxHashMap;
 use tokenizers::{models::ModelWrapper, Model};
@@ -144,13 +144,17 @@ impl CharSymbols {
     /// Reads one vocabulary token: the pairs of bytes it holds adjacent, and
     /// the character it stands for when it is one.
     fn read_token(&mut self, token: &str, id: u32) -> Result<(), Declined> {
-        if token.contains("<0x") && !is_byte_token(token) {
+        // A token that holds `<0x` holds the pair `<0`: only such a token is
+        // searched for a byte token's spelling.
+        let mut spells = false;
+        for pair in token.as_bytes().array_windows() {
+            self.bridge[pair_entry(*pair)] = true;
+            spells |= *pair == *b"<0";
+        }
+        if spells && token.contains("<0x") && !is_byte_token(token) {
             return Err(Declined::from(format!(
                 "the token {token:?} spells a byte token inside it"
             )));
-        }
-        for pair in token.as_bytes().array_windows() {
-            self.bridge[pair_entry(*pair)] = true;
         }
         let mut chars = token.chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {
@@ -259,19 +263,6 @@ impl CharSymbols {
         }
     }
 
-    /// `piece` (raw text) in the vocabulary's form, written into `out`: its
-    /// spaces as the word marker.
-    pub(super) fn normalized<'o>(piece: &str, out: &'o mut String) -> &'o str {
-        out.clear();
-        let mut parts = piece.split(' ');
-        out.push_str(parts.next().unwrap_or_default());
-        for part in parts {
-            out.push(WORD_MARKER);
-            out.push_str(part);
-        }
-        out
-    }
-
     /// Calls `f` with the start and end of each piece of the raw `text`:
     /// the text cut between two bytes it does not bridge (see the module
     /// documentation; a space reads as the marker). `f` is taken by value so
@@ -325,10 +316,41 @@ impl CharSymbols {
     /// Appends the ids `piece` (normalized text) merges to: its initial
     /// symbols as the model's `merge_word` makes them, a character's token,
     /// else its bytes' tokens, written into `symbols` (a scratch list of the
-    /// thread), then merged over the table.
+    /// thread), then merged over the table. Out of line: the load's seed
+    /// calls it from a closure that every family's load runs, and the body
+    /// is not compiled into that closure.
+    #[inline(never)]
     pub(super) fn merge(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        self.merge_chars(piece.chars(), symbols, ids);
+    }
+
+    /// [`Self::merge`] of a raw piece. A space is mapped to the word marker
+    /// here, as the merge reads each character, so the merge sees the piece
+    /// in the vocabulary's form and no copy of it is written. A space is the
+    /// only character mapped, as [`Self::bridge_raw_text`] maps only a space
+    /// for the cut, so the cut and the merge read one text: a marker already
+    /// in the text is read as itself by both; a token that holds a literal
+    /// space is never reached, since no space reaches the merge; and where
+    /// the vocabulary has no token for the bare marker, the marker falls
+    /// back to its bytes' tokens, as it does in the vocabulary's form.
+    pub(super) fn merge_raw(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        let chars = piece
+            .chars()
+            .map(|c| if c == ' ' { WORD_MARKER } else { c });
+        self.merge_chars(chars, symbols, ids);
+    }
+
+    /// The body of [`Self::merge`] and [`Self::merge_raw`], over the
+    /// characters of a piece in the vocabulary's form.
+    #[inline(always)]
+    fn merge_chars(
+        &self,
+        chars: impl Iterator<Item = char>,
+        symbols: &mut Vec<u32>,
+        ids: &mut Vec<u32>,
+    ) {
         symbols.clear();
-        for c in piece.chars() {
+        for c in chars {
             let id = self.char_id(c);
             if id != NO_ID {
                 symbols.push(id);
@@ -396,21 +418,5 @@ mod tests {
         assert_eq!(CharSymbols::entry_key(" the"), None);
         assert_eq!(CharSymbols::entry_key(&"\u{2581}".repeat(16)), None);
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
-    }
-
-    #[test]
-    fn a_raw_piece_is_written_in_the_vocabularys_form() {
-        let mut out = String::new();
-        assert_eq!(
-            CharSymbols::normalized(" the cat", &mut out),
-            "\u{2581}the\u{2581}cat"
-        );
-        assert_eq!(CharSymbols::normalized("x", &mut out), "x");
-        assert_eq!(CharSymbols::normalized("", &mut out), "");
-        assert_eq!(CharSymbols::normalized("  ", &mut out), "\u{2581}\u{2581}");
-        assert_eq!(
-            CharSymbols::normalized("\u{2581}y z", &mut out),
-            "\u{2581}y\u{2581}z"
-        );
     }
 }

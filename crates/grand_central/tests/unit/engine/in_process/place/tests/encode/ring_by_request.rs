@@ -148,10 +148,8 @@ fn an_encode_requests_items_are_lent_the_ring_by_their_bindings_encode_profile()
 const LONG: &[u32] = &[7; 1024];
 const SHORT: &[u32] = &[7; 64];
 
-/// A routing key that an `epd` binding states beside a match on the
-/// request places the ring side of its pair, under a host that keys a
-/// request by the request's own binding, as a pair's binding's does. Here
-/// the decode side of both bindings reads the ring by the key's own text.
+/// Each binding's sessions rule reads a header and pins the prefill side.
+/// The decode side of both bindings reads the ring by that key.
 /// A long prompt's key is the value of `x-talk`, and every other
 /// request's the value of `x-chat`. An encode request's decode is the
 /// first decode the ring's walk reaches from where its own binding's key
@@ -159,15 +157,15 @@ const SHORT: &[u32] = &[7; 64];
 /// decode call that states a prompt of the other binding walks from that
 /// binding's key. The keys spread over the decodes.
 #[test]
-fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_own_bindings_routing_key() {
+fn an_encode_requests_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""encode":"turns","prefill":"turns","decode":"ring""#;
     let mut document = by_ring("epd", BY_KEY, [sides, sides], "");
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     document.view.headers.push("x-chat".to_owned());
-    for (binding, header) in document.bindings.iter_mut().zip(["x-talk", "x-chat"]) {
-        let block = format!(r#"{{"sources":[{{"header":"{header}"}}]}}"#);
-        let block = serde_json::from_str(&block).expect("a routing key");
-        binding.routing_key = Some(block);
+    for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
+        let rule = format!(r#"{{"sticky_header":"{header}","sides":["prefill"]}}"#);
+        let rule = serde_json::from_str(&rule).expect("a sessions rule");
+        document.set_rule(at, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);

@@ -33,14 +33,17 @@ impl Abi {
     /// The major the host speaks.
     pub const MAJOR: u32 = 1;
     /// The oldest minor the host speaks.
-    pub const FLOOR_MINOR: u32 = 2;
+    pub const FLOOR_MINOR: u32 = 3;
     /// The newest minor the host speaks.
-    pub const SUPPORTED_MINOR: u32 = 2;
+    pub const SUPPORTED_MINOR: u32 = 3;
 
     /// The version before `score` answered a record: under the floor.
     pub const V1_1: Self = Self { major: 1, minor: 1 };
-    /// The one committed version today.
+    /// The version before `release-reason` gained `preempted`: under the
+    /// floor.
     pub const V1_2: Self = Self { major: 1, minor: 2 };
+    /// The one committed version today.
+    pub const V1_3: Self = Self { major: 1, minor: 3 };
 
     /// The version `major.minor`. It takes both fields: a version is its
     /// two numbers, and neither has a neutral value. It checks nothing:

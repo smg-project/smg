@@ -322,7 +322,6 @@ fn a_request_no_binding_covers_is_declined_by_the_binding() {
         vec![least_requests_profile()],
         vec![Binding {
             model: "pd/*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -576,10 +575,9 @@ fn a_narrowing_picker_that_declines_sheds_whatever_it_passed_over() {
 fn bindings_match_globs_and_phases_in_order() {
     let b = Binding {
         model: "pd/*".into(),
-        phases: vec![Phase::Prefill],
-        plan: Plan::Single,
+        plan: Plan::PdPair,
         profile: 0,
-        decode_profile: None,
+        decode_profile: Some(0),
         shadow: None,
         decode_shadow: None,
         sessions: None,
@@ -589,7 +587,6 @@ fn bindings_match_globs_and_phases_in_order() {
     assert!(!b.matches("x/a", Phase::Prefill));
     let any = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -610,12 +607,12 @@ fn bindings_match_globs_and_phases_in_order() {
 // a walk of them (`ByModel::find`, `Engine::walked`): the two roads answer
 // alike, whatever the document and whatever its count of bindings.
 
-/// A binding of the pattern `model` that covers `phases`, each of them
-/// where the list is empty.
-fn bound(model: &str, phases: &[Phase]) -> Binding {
+/// A binding of the pattern `model` under `plan`.
+fn bound(model: &str, plan: Plan) -> Binding {
     Binding {
         model: model.into(),
-        phases: phases.to_vec(),
+        plan,
+        decode_profile: (plan != Plan::Single).then_some(0),
         ..single_binding()
     }
 }
@@ -674,23 +671,21 @@ fn orders(count: usize) -> Vec<Vec<usize>> {
 
 /// The index answers as the walk does, and both as the document reads,
 /// for every order of a document's bindings. Six bindings stand in each
-/// of their 720 orders: an id bound twice under two phase lists, a second
-/// id, a prefix and a suffix that each cover one of the ids, and a
-/// catch-all of one phase. Each order is asked six ids in every phase:
-/// the two ids bindings name, an id no binding names that the prefix
-/// covers, one that the suffix covers, and one that the catch-all alone
-/// covers in its phase and nothing covers in another. The sixth is a
-/// bound id with a blank behind it: another id, which no binding names.
+/// of their 720 orders. An id is bound under two plans. A second id,
+/// a prefix, a suffix and a pair catch-all complete the document.
+/// Each order is asked about six ids in every phase. Two are exact ids.
+/// The others exercise the prefix, the suffix, the catch-all and a bound
+/// id with a trailing blank.
 #[test]
 fn the_index_answers_as_the_walk_for_every_order_of_a_documents_bindings() {
-    use Phase::{Decode, Prefill, Single};
-    let bindings: [(&str, &[Phase]); 6] = [
-        ("alpha", &[]),
-        ("alpha", &[Prefill]),
-        ("beta", &[Single, Decode]),
-        ("al*", &[]),
-        ("*ta", &[Single]),
-        ("*", &[Decode]),
+    use Plan::{Epd, PdPair, Single};
+    let bindings = [
+        ("alpha", Single),
+        ("alpha", PdPair),
+        ("beta", Epd { encode: 0 }),
+        ("al*", Single),
+        ("*ta", PdPair),
+        ("*", PdPair),
     ];
     let asked = ["alpha", "beta", "alto", "delta", "gamma", "alpha "];
     let all = orders(bindings.len());
@@ -701,13 +696,18 @@ fn the_index_answers_as_the_walk_for_every_order_of_a_documents_bindings() {
     let (mut found, mut refused) = (0, 0);
     for order in &all {
         let document: Vec<_> = order.iter().map(|&at| bindings[at]).collect();
-        let made = document.iter().map(|&(model, phases)| bound(model, phases));
+        let made = document.iter().map(|&(model, plan)| bound(model, plan));
         let engine = under(made.collect());
         let by_model = ByModel::over(&engine.bindings);
         for model in asked {
             for phase in PHASES {
-                let first = document.iter().position(|&(pattern, phases)| {
-                    covers(pattern, model) && (phases.is_empty() || phases.contains(&phase))
+                let first = document.iter().position(|&(pattern, plan)| {
+                    let serves = match plan {
+                        Single => true,
+                        PdPair => matches!(phase, Phase::Prefill | Phase::Decode),
+                        Epd { .. } => phase != Phase::Single,
+                    };
+                    covers(pattern, model) && serves
                 });
                 let place = place(&engine, &by_model, model, phase);
                 assert_eq!(place, first, "{document:?}");
@@ -727,51 +727,71 @@ fn the_index_answers_as_the_walk_for_every_order_of_a_documents_bindings() {
 /// Three rules of the lookup, each by a document written out with the
 /// place it answers. A pattern ahead of an id's binding wins where it
 /// covers the id. A pattern behind an id's binding does not, though it
-/// covers the id too. A binding whose phase list leaves a phase out
-/// passes that phase to the next binding that matches: the id's next
-/// one, or a pattern that stands between the two.
+/// covers the id too. A binding whose plan has no profile for a phase
+/// passes it to the next binding that matches. This can be another binding
+/// of the id or a pattern between the two.
 #[test]
 fn a_pattern_wins_ahead_of_an_id_and_a_phase_left_out_passes_on() {
-    use Phase::{Decode, Prefill, Single};
-    type Document = &'static [(&'static str, &'static [Phase])];
+    use Plan::{PdPair, Single};
+    type Document = &'static [(&'static str, Plan)];
     let table: [(Document, &str, Phase, Option<usize>); 9] = [
-        (&[("al*", &[]), ("alpha", &[])], "alpha", Single, Some(0)),
-        (&[("alpha", &[]), ("al*", &[])], "alpha", Single, Some(0)),
-        (&[("alpha", &[]), ("al*", &[])], "alto", Single, Some(1)),
         (
-            &[("alpha", &[Prefill]), ("alpha", &[])],
+            &[("al*", Single), ("alpha", Single)],
             "alpha",
-            Prefill,
+            Phase::Single,
             Some(0),
         ),
         (
-            &[("alpha", &[Prefill]), ("alpha", &[])],
+            &[("alpha", Single), ("al*", Single)],
             "alpha",
-            Single,
+            Phase::Single,
+            Some(0),
+        ),
+        (
+            &[("alpha", Single), ("al*", Single)],
+            "alto",
+            Phase::Single,
             Some(1),
         ),
         (
-            &[("alpha", &[Prefill]), ("*", &[]), ("alpha", &[])],
+            &[("alpha", PdPair), ("alpha", Single)],
             "alpha",
-            Single,
+            Phase::Prefill,
+            Some(0),
+        ),
+        (
+            &[("alpha", PdPair), ("alpha", Single)],
+            "alpha",
+            Phase::Single,
             Some(1),
         ),
         (
-            &[("alpha", &[Prefill]), ("*", &[Decode]), ("alpha", &[])],
+            &[("alpha", PdPair), ("*", Single), ("alpha", Single)],
             "alpha",
-            Single,
+            Phase::Single,
+            Some(1),
+        ),
+        (
+            &[("alpha", PdPair), ("*", PdPair), ("alpha", Single)],
+            "alpha",
+            Phase::Single,
             Some(2),
         ),
         (
-            &[("alpha", &[Prefill]), ("beta", &[])],
+            &[("alpha", PdPair), ("beta", Single)],
             "alpha",
-            Single,
+            Phase::Single,
             None,
         ),
-        (&[("alpha", &[]), ("beta", &[])], "gamma", Single, None),
+        (
+            &[("alpha", Single), ("beta", Single)],
+            "gamma",
+            Phase::Single,
+            None,
+        ),
     ];
     for (document, model, phase, answer) in table {
-        let made = document.iter().map(|&(model, phases)| bound(model, phases));
+        let made = document.iter().map(|&(model, plan)| bound(model, plan));
         let engine = under(made.collect());
         let by_model = ByModel::over(&engine.bindings);
         let place = place(&engine, &by_model, model, phase);
@@ -783,7 +803,7 @@ fn a_pattern_wins_ahead_of_an_id_and_a_phase_left_out_passes_on() {
 /// under which a document is walked ([`WALKED_ID_BINDINGS`]): a document
 /// with that many bindings that name an id holds no table, and the same
 /// document with one such binding more holds one. An id is bound twice,
-/// under two phase lists, ahead of the bindings of other ids, and a
+/// under two plans, ahead of the bindings of other ids, and a
 /// catch-all stands last. Each id of the smaller document, and one that
 /// the catch-all alone covers, resolves to a binding of the same text
 /// under both. The id bound twice resolves by the request's phase under
@@ -791,13 +811,19 @@ fn a_pattern_wins_ahead_of_an_id_and_a_phase_left_out_passes_on() {
 /// neither covers the phase.
 #[test]
 fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
-    use Phase::{Prefill, Single};
+    use Phase::{Decode, Encode, Prefill, Single};
     // A document of `named` bindings that name an id, ahead of its
     // catch-all: the id bound twice, then ids of their own.
     let ids = |named: usize| {
-        let twice = [bound("twice", &[Prefill]), bound("twice", &[Single])];
-        let ids = (0..named - 2).map(|at| bound(&format!("id-{at}"), &[]));
-        let all = twice.into_iter().chain(ids).chain([bound("*", &[])]);
+        let twice = [
+            bound("twice", Plan::PdPair),
+            bound("twice", Plan::Epd { encode: 0 }),
+        ];
+        let ids = (0..named - 2).map(|at| bound(&format!("id-{at}"), Plan::Single));
+        let all = twice
+            .into_iter()
+            .chain(ids)
+            .chain([bound("*", Plan::Single)]);
         all.collect::<Vec<_>>()
     };
     let at_count = under(ids(WALKED_ID_BINDINGS));
@@ -812,9 +838,9 @@ fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
     for (engine, last) in both {
         for phase in PHASES {
             let want = match phase {
-                Prefill => 0,
-                Single => 1,
-                _ => last,
+                Prefill | Decode => 0,
+                Encode => 1,
+                Single => last,
             };
             let at = engine.binding_position("twice", phase);
             assert_eq!(at, u32::try_from(want).ok(), "twice at {phase:?}");
@@ -854,11 +880,11 @@ fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
 /// and one that none names, as the document reads.
 #[test]
 fn a_document_holds_a_table_by_its_bindings_that_name_an_id() {
-    let id = |at: usize| bound(&format!("id-{at}"), &[]);
+    let id = |at: usize| bound(&format!("id-{at}"), Plan::Single);
     let pattern = |at: usize| match at % 3 {
-        0 => bound(&format!("p{at}-*"), &[]),
-        1 => bound(&format!("*-s{at}"), &[]),
-        _ => bound("*", &[]),
+        0 => bound(&format!("p{at}-*"), Plan::Single),
+        1 => bound(&format!("*-s{at}"), Plan::Single),
+        _ => bound("*", Plan::Single),
     };
     let most = 3 * WALKED_ID_BINDINGS;
     // Past that range: more ids than a large document names.

@@ -1,17 +1,10 @@
-//! A request whose forwarded media references carry per-item hints, where
-//! Grand Central places it.
+//! Grand Central and the classic policy must agree on media references with per-item hints.
+//! Both must match the two hinted rows in the media sheet Grand Central replays. Across
+//! pipeline pins and retry wires, only workers that apply hints may receive hinted requests.
+//! A refusal records status, code, message and whether Retry-After is present.
+//! Placements record the set of workers observed, regardless of frequency.
 //!
-//! The hard demands' recorder writes two rows of such a request into the
-//! media sheet the Grand Central crate replays
-//! (`classic_hard_demand_rows.rs`): a pool of which some workers apply
-//! hints, and a pool of which none does. The first case below answers both
-//! rows as the recorder does, by the gateway's own policy and with the
-//! engine on, and holds each to the sheet. The second asks every pool of
-//! that sheet a hinted request, and holds the two answers to each other.
-//!
-//! An answer is the set of workers a request may land on, or its refusal,
-//! as a row of the sheet records one: how often each worker of the set is
-//! taken is no part of it.
+//! For the other pools the sheet has no hinted answers, so compare the two policies directly.
 
 use std::fs;
 
@@ -21,16 +14,13 @@ use super::super::classic_hard_demand_rows::{
     hinted_rows, media_pools_asked_hinted, recorded, Placer,
 };
 
-/// The code of the refusal a hinted request gets where workers may take
-/// its references and none of them applies hints.
+/// The hints-specific 400 when workers can take the references but none applies hints.
 const HINTS_NOT_APPLIED: &str = "multimodal_hint_unsupported_in_worker_mode";
 
-/// A recorded object's list under `key`, empty where it holds none.
 fn list<'a>(of: &'a Value, key: &str) -> &'a [Value] {
     of[key].as_array().map_or(&[][..], Vec::as_slice)
 }
 
-/// The media sheet as it is checked in.
 fn kept_sheet() -> Value {
     let text = fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -40,9 +30,8 @@ fn kept_sheet() -> Value {
     serde_json::from_str(&text).expect("a sheet")
 }
 
-/// What a kept row says of its hinted requests: the workers one was placed
-/// on that apply no hints, how many were placed, and how many were refused
-/// with the hints' own 400.
+/// For hinted requests, return the indices of recipients that do not apply hints,
+/// the number of requests placed and the number refused with the hints-specific 400.
 fn hinted_answers(row: &Value) -> (Vec<u64>, usize, usize) {
     let workers = list(row, "workers");
     let (mut strays, mut placed, mut refused) = (Vec::new(), 0, 0);
@@ -63,17 +52,6 @@ fn hinted_answers(row: &Value) -> (Vec<u64>, usize, usize) {
     (strays, placed, refused)
 }
 
-/// With Grand Central on, a request whose references carry per-item hints is
-/// answered as the gateway's own policy answers it, and both as the sheet
-/// holds the row: each row whole, its workers as the gateway reads them and
-/// the answer to each request, a refusal by its status, its code, its
-/// message and whether it says when to come back.
-///
-/// The sheet's two rows say what that answer is. Where some workers apply
-/// hints, a hinted request is placed on those and on no other, under each
-/// pipeline pin and on the wire of a retry. Where workers may take the
-/// references and none of them applies hints, it is refused with the
-/// request's own 400.
 #[tokio::test]
 async fn grand_central_answers_a_hinted_request_as_the_sheet_holds_it() {
     let sheet = kept_sheet();
@@ -106,23 +84,12 @@ async fn grand_central_answers_a_hinted_request_as_the_sheet_holds_it() {
     );
 }
 
-/// How many of a recorded row's answers hold `key`.
 fn answers_with(row: &Value, key: &str) -> usize {
     let answers = list(row, "answers");
     answers.iter().filter(|kept| !kept[key].is_null()).count()
 }
 
-/// With Grand Central on, every pool of the media sheet answers a hinted
-/// request as the gateway's own policy answers it: under each pipeline pin,
-/// as the pool's row states it and again with the hints' label on every
-/// worker. The pools whose workers are down or over their thresholds are
-/// among them. Of these answers the sheet records its two hinted rows' own
-/// and no other: the two are held to each other.
-///
-/// A pool over on every worker a request may take is steered by a draw
-/// among them, as the sheet's own steered rows are. Each answer is then a
-/// sample of one set: where this case steers a request between two
-/// workers, its 48 placements miss one of them with a chance of 2^-47.
+/// With both eligible workers over threshold, 48 steering draws miss one with probability 2^-47.
 #[tokio::test]
 async fn grand_central_answers_a_hinted_request_over_each_media_pool_as_the_gateway_does() {
     let rows = media_pools_asked_hinted();
@@ -148,8 +115,7 @@ async fn grand_central_answers_a_hinted_request_over_each_media_pool_as_the_gate
                 && asked.iter().all(|request| request["hints"] == true),
             "{name} (pool {at}): a hinted request under each pin, not {pins:?}"
         );
-        // Each pool stands twice, in the sheet's order: as its row states
-        // it, then with the hints' label on every worker.
+        // Each sheet row yields its pool, then a copy with mm_item_hints on every worker.
         let stated = &kept[at / 2];
         assert_eq!(stated["name"], name, "pool {at}: in the sheet's order");
         let workers = list(&classic, "workers");

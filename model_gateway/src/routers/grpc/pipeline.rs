@@ -88,6 +88,7 @@ use crate::{
             snapshot::{RoutingPool, WorkerRegistry},
         },
         error,
+        inference_pool::scope_of_meta,
     },
 };
 
@@ -411,6 +412,11 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    fn stage_refusal(response: &Response) -> bool {
+        response.extensions().get::<ReportedRefusal>().is_some()
+            || error::is_admission_refusal(error::extract_error_code_from_response(response))
+    }
+
     /// Ingress phase: run the request-owning stages through request building.
     async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
         macro_rules! step {
@@ -426,13 +432,7 @@ impl RequestPipeline {
                         &ctx.input.model_id,
                         response,
                     );
-                    if response.extensions().get::<ReportedRefusal>().is_some()
-                        || response.status().is_client_error()
-                    {
-                        // A refusal is the gateway's answer, not a failure of
-                        // its own: a reported one has its line from the stage
-                        // that refused, any other 4xx the access log's WARN
-                        // line.
+                    if Self::stage_refusal(&response) || response.status().is_client_error() {
                         debug!(
                             "Stage {} refused the request with status {}",
                             $stage,
@@ -710,9 +710,7 @@ impl RequestPipeline {
                     Err(response) => response,
                 };
 
-                if failure.extensions().get::<ReportedRefusal>().is_some() {
-                    // The re-selection wrote this refusal's line (rate-limited,
-                    // with the pool's state), as for the first selection.
+                if Self::stage_refusal(&failure) {
                     debug!(
                         attempt,
                         status = %failure.status(),
@@ -742,6 +740,7 @@ impl RequestPipeline {
                     // among the workers that decide the constraint alike too.
                     let pools = self.retry_pools(&dctx.model_id, dctx.wire);
                     let decided_on = dctx.constraint_decided_on;
+                    let scope = scope_of_meta(dctx.caller.as_ref());
                     dctx.ledger.settle(
                         &mut failure,
                         workers.workers(),
@@ -749,8 +748,10 @@ impl RequestPipeline {
                             .iter()
                             .flat_map(|pool| pool.as_slice().iter())
                             .filter(|worker| {
-                                decided_on
-                                    .is_none_or(|decoding| decoding.decides_alike(worker.as_ref()))
+                                scope.is_none_or(|pool| pool.accepts(worker.as_ref()))
+                                    && decided_on.is_none_or(|decoding| {
+                                        decoding.decides_alike(worker.as_ref())
+                                    })
                                     && dctx
                                         .routing
                                         .context_requirements
@@ -1515,6 +1516,7 @@ impl RequestPipeline {
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
             self.run(ctx, None, None)
         };
+        let run = processor::SCORE_LAYOUT.scope(Default::default(), run);
         let result = match run.await {
             Ok(RunOutcome::Early(_)) => {
                 // Streaming not supported for responses sync mode

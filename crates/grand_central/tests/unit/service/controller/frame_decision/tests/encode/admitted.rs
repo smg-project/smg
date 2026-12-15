@@ -15,7 +15,7 @@ use crate::{
         decision_slots::tests::admitted::admitting,
         lifecycle::{
             self,
-            tests::{a_released, open},
+            tests::{a_dispatched, a_released, open},
         },
     },
     tracking::lease::Lease,
@@ -40,15 +40,15 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
 /// A frame with items under an `epd` binding whose admission is on. The
 /// service asks the admission once a request, at the deciding thread's
 /// entry, and decides the request for its pair and its item's encoder.
-/// The load limit counts the prefills' sends against a capacity the case does
+/// The load limit counts the prefills' sends against a limit the case does
 /// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
-    let line = r#"{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 4 }"#;
+    let line = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
     let binding = r#"{ "plan": "epd", "admission": "batch",
-        "profiles": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
+        "profile": { "encode": "p", "prefill": "p", "decode": "p" } }"#;
     let store = Arc::new(MemoryStore::new());
-    let applied = store.apply(admitting(line, binding));
+    let applied = store.apply(admitting("prefill", line, binding));
     applied.expect("above the unbound start");
     let objects = holder(&store);
     let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
@@ -65,8 +65,8 @@ fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
 }
 
 /// A document of generation 1 whose `epd` binding names the admission
-/// `batch`: on under `enforce`, holding band 0 alone, with one load limit a
-/// side of the pair, of `capacity` sends a worker.
+/// `batch`: on under `enforce`, holding band 0 and every band under it,
+/// with one load limit a side of the pair, of `capacity` sends a worker.
 fn holding_document(capacity: u32) -> PolicySpec {
     let document = format!(
         r#"{{
@@ -75,22 +75,26 @@ fn holding_document(capacity: u32) -> PolicySpec {
               "view": {{ "max_report_age_ms": 60000 }},
               "profiles": {{ "p": {{ "pick": "random" }} }},
               "admissions": {{ "batch": {{
-                "load_limits": [
-                  {{ "pool": "prefill", "used": {{ "sent.requests": 1 }},
-                     "capacity_per_worker": {capacity} }},
-                  {{ "pool": "decode", "used": {{ "sent.requests": 1 }},
-                     "capacity_per_worker": {capacity} }}
-                ],
+                "load_limits": {{
+                    "prefill": [{{
+                        "limit": {capacity},
+                        "metrics": [{{ "name": "sent.requests" }}]
+                    }}],
+                    "decode": [{{
+                        "limit": {capacity},
+                        "metrics": [{{ "name": "sent.requests" }}]
+                    }}]
+                }},
                 "scheduler": {{
                   "mode": "enforce",
                   "retry_after_s": {{ "min": 1, "max": 2 }},
                   "queues": [{{
-                    "priority": {{ "min": 0, "max": 0 }}, "size": 2, "timeout_ms": 60000
+                    "priority": 0, "size": 2, "timeout_ms": 60000
                   }}]
                 }}
               }} }},
               "bindings": [{{ "plan": "epd", "admission": "batch",
-                "profiles": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]
+                "profile": {{ "encode": "p", "prefill": "p", "decode": "p" }} }}]
             }}"#
     );
     serde_json::from_str(&document).expect("a document of this build")
@@ -182,9 +186,7 @@ fn the_services_door_takes_enforce_on_an_epd_binding() {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let taken = AppliedSpec::validate_in(&document, &served, &[]);
     assert!(taken.is_ok(), "the service holds such a request: {taken:?}");
-    let own = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let own = StageRegistry::builtin().holding_requests();
     let taken = AppliedSpec::validate_in(&document, &own, &[]);
     assert!(taken.is_ok(), "a host's own process holds such a request");
 }
@@ -319,7 +321,7 @@ const RING: &str = "consistent_hashing";
 
 /// [`holding`] of one request a pool, under the encode plan whose pair's
 /// two sides are the presets `prefill` and `decode`. A side that is the
-/// plain hash ring's brings the binding its target source, and reads the
+/// plain hash ring's sets the view's target source, and reads the
 /// number a frame names its worker by. The admission is the one of
 /// [`holding_document`].
 fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
@@ -420,4 +422,68 @@ fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
 fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
     left_unread_takes_a_ticket("round_robin", 0);
     left_unread_takes_a_ticket("round_robin", 1);
+}
+
+/// [`holding_document`] of one send a worker, whose admission holds the
+/// bands under 0. Its first queue gives bands -10 to -1 the right to put
+/// a placed request of a lower queue out (`can_preempt`), and its second
+/// holds every band under -10.
+/// Two requests wait at the most.
+fn granting_document() -> PolicySpec {
+    let mut document = holding_document(1);
+    let written = serde_json::json!({
+        "load_limits": {
+            "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "size": 2,
+            "queues": [
+                {
+                    "priority": -1,
+                    "size": 2,
+                    "timeout_ms": 60000,
+                    "can_preempt": true,
+                },
+                { "priority": -11, "size": 2, "timeout_ms": 60000, "preemptible": "before_first_byte" },
+            ],
+        },
+    });
+    let admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document
+}
+
+/// An encode request stands on its controller's list as its pair does,
+/// under its pair's one lease, from its prefill's send. The word that its
+/// items went out to their encoder comes first, and the file tells it to
+/// nobody: it lists nothing. An arrival of a band with the right that
+/// finds the prefills full names the lease, once, to the gateway that
+/// holds it.
+#[test]
+fn an_encode_request_is_named_by_its_pairs_one_lease() {
+    let (bed, _) = holding_under(&granting_document());
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = store.with_snapshot(|world| world.front().turned_of(GATEWAY));
+    let of_band = |n: u8, band: i32| {
+        let mut frame = held_frame(n, None);
+        frame.facts.as_mut().expect("the frame's facts").priority = band;
+        frame
+    };
+    let lease = filed(&bed, of_band(1, -100));
+    for side in [proto::Side::Encode, proto::Side::Prefill] {
+        let sent = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(lease.id.0)
+        };
+        lifecycle::dispatched(store, &hand, &sent, Instant::now()).expect("the frame reads");
+    }
+
+    let (held, placed) = answered(&bed, of_band(2, -5));
+    let _ticket = ticket_of(&held);
+    assert_eq!(encoders_of(placed.as_ref()), [], "it is placed nowhere");
+    assert_eq!(session.take_named(), [lease.id.0], "the pair's one lease");
 }

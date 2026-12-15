@@ -648,7 +648,7 @@ pub fn start_service_discovery_on(
 /// Wake the reconcile loop when the store changes. The initial list wakes the
 /// store's readiness waiter; later complete re-lists wake this loop too. A
 /// watcher error is logged, and the stream retries with its own backoff.
-async fn drive_watch(
+pub(super) async fn drive_watch(
     mut stream: impl Stream<Item = watcher::Result<watcher::Event<Pod>>> + Unpin,
     notify: &Notify,
 ) {
@@ -766,6 +766,8 @@ fn compute_desired_state(pods: &[Arc<Pod>], config: &ServiceDiscoveryConfig) -> 
                 kv_role: None,
                 kv_engine_id: info.kv_engine_ids.get(index).cloned().flatten(),
                 pairing_protocol: info.pairing_protocol.clone(),
+                transport_tag: None,
+                expected_pool_tls_digest: None,
                 compat_labels: BTreeMap::from([
                     (POD_NAME_LABEL.to_string(), info.name.clone()),
                     (POD_UID_LABEL.to_string(), info.uid.clone()),

@@ -9,33 +9,45 @@
 //! decides which pools it draws from and what a failure means on its wire.
 //!
 //! Distinct from [`super::worker_selection`], the least-load selector with
-//! refresh-on-miss that the provider and realtime paths use; this is the
+//! refresh-on-miss. The provider path uses it, and so does a realtime
+//! session's set-up where no engine is started. This is the
 //! policy-registry path over the self-hosted routing pools.
 
 use std::{
-    borrow::Borrow, fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration,
+    borrow::Borrow,
+    fmt,
+    future::Future,
+    num::NonZeroU16,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 
 use axum::{
-    http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue},
+    http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
 use rand::RngExt;
+pub(crate) use smg_external_router::error::{
+    HOLD_FULL_CODE, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
+};
 // What the cases beside this file read of an answer.
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
 pub(crate) use smg_grand_central::tracking::{
-    Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+    CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
 use smg_grand_central::{
     engine::{
-        Asked, Declined, DecodeAsked, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList,
-        LimitAmount, MediaCounts, OverlapSource, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, References, Refusal as EngineRefusal, RequestHold as EngineHold, ShedReason,
-        Ticket, Turn, Unplaced, WorkerLists,
+        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
+        IssuedSession, LentList, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Preemptible, References,
+        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket,
+        Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
-    tracking::{Placement, PlacementSide},
+    stages::NotOverloaded,
+    tracking::{KeyRead, Placement, PlacementSide},
 };
 use smg_worker::{
     health::overload::{
@@ -49,7 +61,10 @@ use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
 use crate::{
-    middleware::{shutdown_notice::shutting_down, ReportedRefusal},
+    middleware::{
+        edge_body::BodyDuties, scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down,
+        ReportedRefusal,
+    },
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
@@ -213,18 +228,47 @@ pub(crate) struct PlacementInputs<'a> {
     /// then states it, and no ticket (`with_pair_request`). A single
     /// request is asked once.
     pub asked_again: bool,
+    /// The first reason the controller did not place this request.
+    /// A later local selection carries it to the first send.
+    pub missed: Option<&'a OnceLock<ByHost>>,
 }
 
-impl PlacementInputs<'_> {
+/// What a selection that the prefill admission runs more than once keeps
+/// across its runs ([`PlacementInputs::at_run`]).
+#[derive(Default)]
+pub(crate) struct Runs {
+    ran: bool,
+    missed: OnceLock<ByHost>,
+}
+
+impl<'a> PlacementInputs<'a> {
     /// These inputs at one run of a selection that the prefill admission
-    /// runs as its request arrives and again behind a wait for a slot.
-    /// `ran` is the selection's own word that it ran, which this call
-    /// sets: the first run states the request as it stands, and each
-    /// later one as asked again.
-    pub(crate) fn at_run(self, ran: &mut bool) -> Self {
-        Self {
-            asked_again: std::mem::replace(ran, true) || self.asked_again,
-            ..self
+    /// runs as its request arrives and again behind a wait for a slot. The
+    /// first run states the request as it stands, and each later one as
+    /// asked again, under the first run's miss.
+    pub(crate) fn at_run<'b>(self, runs: &'b mut Runs) -> PlacementInputs<'b>
+    where
+        'a: 'b,
+    {
+        let asked_again = std::mem::replace(&mut runs.ran, true) || self.asked_again;
+        let inputs: PlacementInputs<'b> = self;
+        PlacementInputs {
+            asked_again,
+            missed: Some(&runs.missed),
+            ..inputs
+        }
+    }
+
+    /// These inputs at the ask ahead of those runs ([`Asking::ask_pair`]):
+    /// what the ask misses is kept for them.
+    pub(crate) fn at_ask<'b>(self, runs: &'b Runs) -> PlacementInputs<'b>
+    where
+        'a: 'b,
+    {
+        let inputs: PlacementInputs<'b> = self;
+        PlacementInputs {
+            missed: Some(&runs.missed),
+            ..inputs
         }
     }
 }
@@ -393,11 +437,10 @@ pub(crate) enum PlacementFailure {
     /// the fleet's state, judged from no pool. Carries the refusal
     /// ([`decision_failed`]).
     DecisionFailed(Response),
-    /// Grand Central refused the request by a typed word of its own
-    /// ([`EngineRefusal`]): a limit of the policy spec in force, a full
-    /// hold of it or its closed step. The spec's verdict, judged from no
-    /// pool. Carries the answer ([`refusal_answer`]). So is a request that
-    /// names a profile its binding cannot take ([`unknown_profile`]).
+    /// Grand Central refused the request by a typed word of its own ([`EngineRefusal`]): a limit of
+    /// the policy spec in force, a full hold of it or its closed step. The spec's verdict, judged
+    /// from no pool. Carries the answer ([`refusal_answer`]). So is a request that names a profile
+    /// its binding cannot take ([`unknown_profile`]).
     Refused(Response),
     /// Candidates exist and are not shed whole for overload, and Grand
     /// Central shed the request under this name, the one its answer
@@ -442,6 +485,24 @@ pub(crate) struct PairFailure {
 impl PrefillCandidateError for PairFailure {
     fn is_at_capacity(&self) -> bool {
         self.verdict.is_at_capacity()
+    }
+}
+
+/// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
+pub(crate) enum EngineMiss {
+    Pair(Box<PairFailure>),
+    Saturated,
+}
+
+impl EngineMiss {
+    pub(crate) fn into_failure(self, model_id: &str) -> Box<PairFailure> {
+        match self {
+            Self::Pair(failure) => failure,
+            Self::Saturated => Box::new(PairFailure {
+                role: WorkerRole::Decode,
+                verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+            }),
+        }
     }
 }
 
@@ -587,29 +648,21 @@ fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static st
     }
 }
 
-/// Why a single placement placed nobody, in the two words a route answers
-/// by. A classic pass says nothing ([`Self::UNSAID`]). Under Grand Central
-/// it is the engine's answer ([`Unplaced`]), read once where the engine is
-/// asked ([`Self::of`]). It holds no more of that answer than a route
-/// answers by, so the fronts' answer keeps the size it had with no miss in
-/// it. The engine's own line keeps the whole answer ([`report_unplaced`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a single placement placed nobody, in the words a route answers by. A classic pass says
+/// nothing ([`Self::UNSAID`]). Under Grand Central it is the engine's answer ([`Unplaced`]), read
+/// once where the engine is asked ([`Self::of`]). The miss stays two words wide: only a refusal or
+/// a decline needs a box. The engine's own line keeps the whole answer ([`report_unplaced`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SingleMiss {
-    /// Grand Central shed the request under this name. The one judge reads
-    /// the pool's state, and where that reads unavailable the name is for
-    /// the refusal line of that answer ([`PlacementFailure::ShedUnder`]).
+    /// Stage for `classify_miss` and the refusal log. After typed refusals and declines,
+    /// `from_call` restores `not-overloaded` for `Saturated` even if a controller hid the stage.
     Shed(&'static str),
-    /// A miss that names no such word.
-    Unnamed(Unnamed),
+    /// `None` leaves the answer to the pool or the request's ticket.
+    Unnamed(Option<Box<Unnamed>>),
 }
 
-/// A single placement's miss that names no word of the engine's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Unnamed {
-    /// Nothing is said, and the pool's state answers as it always did: a
-    /// classic pass, and an engine that queued the request or had no worker
-    /// to send it to.
-    Unsaid,
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
     Unbound,
@@ -618,48 +671,54 @@ pub(crate) enum Unnamed {
     Profile,
     /// Grand Central refused the decision ([`Unplaced::Refused`]).
     Refused,
-    /// Grand Central refused the request by a typed word of its own
-    /// ([`Unplaced::refusal`]), which the miss keeps whole: a limit of the
-    /// policy spec in force, a full hold or a closed step, with its retry
-    /// hint. Beside it stands the amount that a limit's refusal names,
-    /// which the request bears ([`SingleMiss::naming`]).
-    Typed(EngineRefusal, Option<LimitAmount>),
+    Typed(EngineRefusal, Option<RefusalDetails>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RefusalDetails {
+    amount: Option<LimitAmount>,
+    block: Option<RefusalBlock>,
 }
 
 impl SingleMiss {
     /// The miss of a classic pass, which says nothing.
-    pub(crate) const UNSAID: Self = Self::Unnamed(Unnamed::Unsaid);
+    pub(crate) const UNSAID: Self = Self::Unnamed(None);
 
-    /// What a route answers by, of the engine's answer for a request it
-    /// placed nowhere. The engine's typed word is read first: the gateway
-    /// reads no name for what that word says. A request an admission holds
-    /// says nothing here: a route that waits reads its hold ahead of the
-    /// miss ([`turn`]).
-    fn of(unplaced: &Unplaced) -> Self {
-        if let Some(refusal) = unplaced.refusal() {
-            return Self::Unnamed(Unnamed::Typed(refusal, None));
-        }
-        match *unplaced {
-            Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
-            Unplaced::Shed { emptied_by, .. } => match unplaced.declined() {
-                Some(Declined::Unbound) => Self::Unnamed(Unnamed::Unbound),
-                Some(Declined::Profile) => Self::Unnamed(Unnamed::Profile),
-                _ => Self::Shed(emptied_by),
-            },
-            _ => Self::UNSAID,
+    fn unnamed(reason: Unnamed) -> Self {
+        Self::Unnamed(Some(Box::new(reason)))
+    }
+
+    fn reason(&self) -> Option<&Unnamed> {
+        match self {
+            Self::Unnamed(reason) => reason.as_deref(),
+            Self::Shed(_) => None,
         }
     }
 
-    /// This miss with `amount`, the amount that a limit's refusal of the
-    /// request names ([`PlaceRequest::refusal_amount`]): the engine's
-    /// answer has no field for it, so it is read off the request. A miss
-    /// that holds no typed word of the engine's stands as it is.
-    fn naming(self, amount: Option<LimitAmount>) -> Self {
-        match self {
-            Self::Unnamed(Unnamed::Typed(refusal, _)) => {
-                Self::Unnamed(Unnamed::Typed(refusal, amount))
+    pub(crate) fn is_unbound(&self) -> bool {
+        matches!(self.reason(), Some(Unnamed::Unbound))
+    }
+
+    pub(crate) fn is_typed(&self) -> bool {
+        matches!(self.reason(), Some(Unnamed::Typed(..)))
+    }
+
+    fn of(unplaced: &Unplaced) -> Self {
+        Self::from_call(unplaced, None)
+    }
+
+    #[cold]
+    pub(in crate::routers) fn from_call(miss: &Unplaced, details: Option<RefusalDetails>) -> Self {
+        match (miss.refusal(), miss.declined(), miss) {
+            (Some(refusal), _, _) => Self::unnamed(Unnamed::Typed(refusal, details)),
+            (_, Some(Declined::Unbound), _) => Self::unnamed(Unnamed::Unbound),
+            (_, Some(Declined::Profile), _) => Self::unnamed(Unnamed::Profile),
+            (_, None, Unplaced::Shed { reason, .. }) if *reason == ShedReason::Saturated => {
+                Self::Shed(NotOverloaded.name())
             }
-            miss => miss,
+            (_, _, Unplaced::Shed { emptied_by, .. }) => Self::Shed(emptied_by),
+            (_, _, Unplaced::Refused(_)) => Self::unnamed(Unnamed::Refused),
+            _ => Self::UNSAID,
         }
     }
 }
@@ -740,14 +799,44 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     }
 }
 
+/// Counts the source of a routing key as the gateway's own sticky override
+/// counts it (`smg_routing_key_source_total`): once for a side whose
+/// placement states one ([`Placement::key_read`]). That override counts a
+/// key where it enters its selection over a policy that does not place by
+/// the key itself. The engine's answer states the same of a side: its
+/// sessions rule read the key as an override of the side's own picker. A
+/// side that states none counts nothing, and neither does a request the
+/// engine refused: no answer states its key. Nor does a request a
+/// controller placed: its answer carries no word of a rule's read.
+///
+/// The test stands in line, one compare a side. The writer stands out of
+/// line ([`count_key_source`]): a request with no key holds none of it.
+#[inline]
+fn count_key_read(read: KeyRead) {
+    if read != KeyRead::NONE {
+        count_key_source(read);
+    }
+}
+
+/// [`count_key_read`] of a side that states a source, under the series' two
+/// values: `header`, and `rid` for the request's own id.
+#[inline(never)]
+fn count_key_source(read: KeyRead) {
+    let source = match read {
+        KeyRead::HEADER => "header",
+        KeyRead::REQUEST_ID => "rid",
+        _ => return,
+    };
+    Metrics::record_routing_key_source(source);
+}
+
 /// Grand Central's answer for a single request over `lent`, the
 /// request's list with its cell: what `inputs` state of the request
 /// is handed as the engine reads it ([`place_request`]), with `ring`, the
 /// model's hash ring ([`ModelRing`]), and the engine places the request
 /// with one call. A request pinned to `wire` states it as its demand, and
 /// the engine decides among the list's workers on that wire. Where the
-/// engine names no worker the answer is what it says of that
-/// ([`SingleMiss::of`]).
+/// engine names no worker, the route keeps its verdict in `SingleMiss`.
 ///
 /// Records the selection metric under the chosen worker's own transport
 /// label, as a classic selection does, and under the name of the request's
@@ -786,10 +875,10 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// where the route asked it ([`Asking::ask`]) and holds the answer. The
 /// request is then placed by that answer, over the request as it is
 /// stated here: the crate's one placing call takes the answer
-/// ([`InProcess::place_by`]). Its word on an answer that was given up is
-/// dropped: no line and no series tell it. A request that holds no answer
-/// is placed by the gateway's own engine, under the profile it names
-/// ([`place_named`]). No other place knows who answers. The answer is one
+/// ([`InProcess::place_by`]). When the engine gives up a pick, a local
+/// placement carries the reason's counter to the send. With no answer
+/// the engine uses the profile the request names ([`place_named`]).
+/// No other place knows who answers. The answer is one
 /// pointer wide ([`AskedSingle`]): a selection that may hold one is handed
 /// one word, and pays one test of it where its two roads part
 /// ([`OwnPlacer::select_single_of`]).
@@ -822,31 +911,36 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     let places = {
         #[inline(always)]
         |request: &mut PlaceRequest<'_>| {
-            // A placement counted nowhere is a realtime session's set-up. No
+            // A realtime session's set-up writes no selection metric. No
             // response of the gateway bears its answer, so its request gives
             // the lent value back and is issued no session id.
             if !COUNTED {
                 request.issued_session = None;
             }
-            let seen = cache_trace::observe(lent.workers);
             let held: Option<AskedSingle<'k>> = answer.into();
             // The carrier's one pointer is the crate's answer.
             let held = held.map(|asked| *asked.0);
-            // The placement goes on behind one look at a miss: a ticket of the
-            // admission step is left for the route's hold there. A copy of
-            // this body built with no answer holds the engine's own call alone,
-            // under the profile the request names ([`place_named`]). An answer
-            // keeps the name its ask stated.
-            let placed = if held.is_some() {
-                engine.place_by(request, held).0
-            } else {
-                place_named(engine, request, inputs.headers)
-            };
-            let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
-            // A limit's refusal names its amount in the cell the request
-            // lends: the miss takes it while the request is at hand.
-            placed_of::<COUNTED>(policies, model_id, seen, placed)
-                .map_err(|miss| miss.naming(request.refusal_amount()))
+            // A copy of this body built with no answer holds the engine's own
+            // call alone, under the profile the request names
+            // ([`place_named`]). An answer keeps the name its ask stated. Under
+            // its handler's watch the request may be put out ([`consenting`]):
+            // the call takes its words by value, so that none of them is kept
+            // in memory for it.
+            let request = &*request;
+            // Passing the list and placement directly avoids an extra copy of each.
+            placed_of::<COUNTED>(
+                policies,
+                model_id,
+                cache_trace::observe(lent.workers),
+                consenting(engine, move || match held {
+                    Some(_) => engine.place_by(request, held).0,
+                    None => place_named(engine, request, inputs.headers),
+                }),
+                |miss| keep_miss(request, inputs.hold, engine, miss),
+            )
+            // A realtime set-up writes no selection row, but its fallback
+            // to an overloaded worker is counted, as classic counts it.
+            .inspect(|_| count_fallback(request.lifted_veto()))
         }
     };
     // The answer says the session id the call was issued, off the value the
@@ -917,6 +1011,8 @@ fn with_single_request<const REALTIME: bool, R>(
     with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
     says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
+    use std::cell::Cell;
+
     // Made where the list holds no worker alone: a list with workers pays
     // the test of its length.
     let own;
@@ -930,9 +1026,9 @@ fn with_single_request<const REALTIME: bool, R>(
     if !inputs.tried.is_empty() {
         tried_ids(lent.workers, inputs.tried, &mut tried);
     }
-    // The cell the request lends for the amount that a limit's refusal
-    // names: the call that places the request reads it off the request.
-    let lacking = std::cell::Cell::new(None);
+    let lacking = Cell::new(None);
+    let block = Cell::new(None);
+    let lifted = Cell::new(LiftedVeto::None);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -946,6 +1042,8 @@ fn with_single_request<const REALTIME: bool, R>(
     }
     request.ring = ring;
     request.refusal_amount_kept = Some(&lacking);
+    request.refusal_block_kept = Some(&block);
+    request.lifted_veto_kept = Some(&lifted);
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
     // The value lives in the arm that lends it, and that arm hands it on
@@ -976,19 +1074,23 @@ fn no_id<R>(answer: R, _: &IssuedSession<'_>) -> R {
 /// no selection with no engine either
 /// ([`OwnPlacer::select_single_uncounted`]). Everything else of an answer is
 /// kept for both.
+///
+/// `missed` saves a ticket or returns the details of an immediate refusal.
 #[inline(always)]
 fn placed_of<const COUNTED: bool>(
     policies: &PolicyRegistry,
     model_id: &str,
     seen: Option<cache_trace::Observed>,
     answer: Result<Placement<'_>, Unplaced>,
+    missed: impl FnOnce(&Unplaced) -> Option<RefusalDetails>,
 ) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
+            let details = missed(unplaced);
             report_unplaced(model_id, unplaced, "Grand Central placed no worker");
             engine_row(seen, || row_name(policies, None, ""), None);
-            return Err(SingleMiss::of(unplaced));
+            return Err(SingleMiss::from_call(unplaced, details));
         }
     };
     if COUNTED {
@@ -1010,26 +1112,40 @@ fn placed_of<const COUNTED: bool>(
     if stated.of != 0 && stated.source != OverlapSource::Map {
         observe_match_ratio(stated.blocks, stated.of);
     }
+    // The sticky override's count of the key's source, by what the answer
+    // states of the request's one side. A controller's states none.
+    count_key_read(placement.key_read()[0]);
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
+    // The count of a placement made in its controller's stead goes with the
+    // answer, and is made where the request is sent.
+    let owed = placement.without_controller();
     // A placement is moved whole only where the engine is owed the request's
     // events and keeps its side: of every other the worker is taken in place.
-    let owed = placement.owes_events();
+    if !placement.owes_events() {
+        return match answer {
+            Ok(Placement {
+                worker,
+                routing_key,
+                ..
+            }) => Ok(Placed::by_engine(worker, None, routing_key).counting(owed)),
+            // Answered above, with its report: this arm only completes the match.
+            Err(unplaced) => Err(SingleMiss::of(&unplaced)),
+        };
+    }
+    // What the route keeps of an owed placement is read where the answer
+    // stands, and the side's box is allocated ahead of the placement's move:
+    // moved first, the placement stood across the allocation, and a release
+    // build copied it once more. The side is then written into the box:
+    // boxed behind its making, it was copied once more on the stack.
+    let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
+    let boxed = Box::new_uninit();
     match answer {
-        Ok(placement) if owed => {
-            let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
-            // The box is allocated first and the side written into it:
-            // boxed behind its making, a release build copied the side
-            // once more on the stack.
-            let side = Box::write(Box::new_uninit(), placement.kept().sides().0);
-            Ok(Placed::by_engine(worker, Some(side), key))
+        Ok(placement) => {
+            let side = Box::write(boxed, placement.kept().sides().0);
+            Ok(Placed::by_engine(worker, Some(side), key).counting(owed))
         }
-        Ok(Placement {
-            worker,
-            routing_key,
-            ..
-        }) => Ok(Placed::by_engine(worker, None, routing_key)),
-        // Answered above, with its report: this arm only completes the match.
+        // Answered above too.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
 }
@@ -1204,7 +1320,12 @@ impl OwnPlacer {
     pub(crate) fn decider(self, policies: &PolicyRegistry) -> Decider {
         if let Some(engine) = self.0 {
             if let Some(under) = policies.controller() {
-                return Decider::Controller(Asking { engine, under });
+                return Decider::Controller(Asking {
+                    engine,
+                    under,
+                    wait: policies.controller_answer_wait(),
+                    demands: Demands::default(),
+                });
             }
         }
         Decider::Here(self)
@@ -1350,20 +1471,36 @@ fn classic_single(
     classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
 
-/// How long a request waits for its controller's decision before the
-/// gateway's own engine decides it: a single request, a pair, and a pair's
-/// decode asked again behind its prefill. The round trip of one ask reads
-/// in tenths of a millisecond, so a controller that answers is heard, and
-/// one that hangs costs a request this much. One constant, and no option.
-///
-/// Two requests are exceptions, by the crate's asking call
-/// ([`InProcess::place_asked_overriding`]). The ask of a request that
-/// states its controller's ticket waits as long as the ticket has left,
-/// and with no answer the request keeps the ticket. A first ask of a band
-/// that the gateway's own spec holds takes a ticket of the gateway's own
-/// where no answer comes. The route of either waits on its ticket and
-/// asks again ([`turn`]).
-pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
+/// The wait of a route's ask: the configured wait
+/// ([`PolicyRegistry::controller_answer_wait`]).
+#[cfg(not(test))]
+#[inline]
+const fn controller_wait(configured: Duration) -> Duration {
+    configured
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The wait a case holds its routes' asks to ([`controller_answers_within`]).
+    static CASE_WAIT: Duration;
+}
+
+/// The wait of a route's ask: the configured wait, or the wait the case
+/// that runs the route holds it to ([`controller_answers_within`]).
+#[cfg(test)]
+fn controller_wait(configured: Duration) -> Duration {
+    CASE_WAIT.try_with(|wait| *wait).unwrap_or(configured)
+}
+
+/// Runs `case` with each ask its own task makes waiting `wait` for the
+/// controller's answer, in place of the configured wait. A case that reads
+/// what its controller decides runs under a wait a loaded machine meets:
+/// the controller's round trip, in process, can outlast five milliseconds
+/// there, and the gateway's own engine would decide the request.
+#[cfg(test)]
+pub(crate) async fn controller_answers_within<F: Future>(wait: Duration, case: F) -> F::Output {
+    CASE_WAIT.scope(wait, case).await
+}
 
 /// Who decides a request a route is about to place, a single request or a
 /// pair ([`OwnPlacer::decider`]).
@@ -1384,33 +1521,41 @@ pub(crate) enum Decider {
     Controller(Asking),
 }
 
-/// A placement that is asked of this gateway's controller: a single
-/// request's, a pair's, or a pair's decode again. It holds
-/// the gateway's own engine, which makes the request and decides it where
-/// no answer comes, and the gateway's side of the controller. The route
-/// keeps it until the answer is placed: the ask borrows it. A request
-/// that waits on a ticket is not decided by that engine: with no answer
-/// it keeps its ticket, or takes one of the gateway's own
-/// ([`CONTROLLER_WAIT`]). The registry's
-/// cell is emptied at the gateway's leave
-/// ([`PolicyRegistry::controller`]), and a request that asks then
-/// still asks and reports over the link it holds here.
+impl Decider {
+    pub(crate) fn requiring(mut self, demands: impl FnOnce() -> Demands) -> Self {
+        if let Self::Controller(asking) = &mut self {
+            asking.require(demands());
+        }
+        self
+    }
+}
+
+/// The route keeps this link through placement, even if the gateway leaves.
+/// With no answer within `wait`, the gateway's own engine decides unless the
+/// request waits on a ticket. It then keeps its ticket or takes a local one.
 pub(crate) struct Asking {
     engine: &'static InProcess,
     under: Arc<UnderController>,
+    demands: Demands,
+    wait: Duration,
+}
+
+fn apply_demands(request: &mut PlaceRequest<'_>, mut demands: Demands) {
+    demands.runtime = request.demands.runtime;
+    demands.realtime = request.demands.realtime;
+    if request.demands.references != References::None {
+        demands.references = request.demands.references;
+    }
+    request.demands = demands;
 }
 
 impl Asking {
-    /// The first half of the asked placement: asks the controller for the
-    /// worker of a single request, over the pool's list of the model's
-    /// snapshot as it stands now, and answers the wait ([`single_ask`]).
-    /// The route waits with nothing of its request borrowed, and states the
-    /// request again where the answer is placed: its own selection, over
-    /// the snapshot it reads behind the wait
-    /// ([`OwnPlacer::select_single_of`]).
-    /// A request pinned to a wire is asked too: the engine's call states
-    /// it under the number the controller reads the pinned workers' rows
-    /// by, and asks nobody where those rows bear no one number.
+    pub(crate) fn require(&mut self, demands: Demands) {
+        self.demands = demands;
+    }
+
+    /// Ask over the current snapshot. The route checks the answer against
+    /// the snapshot it reads after the wait (`OwnPlacer::select_single_of`).
     pub(crate) fn ask(
         &self,
         registry: &WorkerRegistry,
@@ -1440,10 +1585,7 @@ impl Asking {
         stated: Stated,
     ) -> Ask<'_> {
         let snapshot = registry.get_routing_snapshot(model_id);
-        let (engine, under) = (self.engine, &*self.under);
-        single_ask::<true>(
-            engine, under, model_id, &snapshot, pool, None, inputs, stated,
-        )
+        single_ask::<true>(self, model_id, &snapshot, pool, None, inputs, stated)
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
@@ -1459,10 +1601,7 @@ impl Asking {
         inputs: &PlacementInputs<'_>,
         stated: Stated,
     ) -> Ask<'_> {
-        let (engine, under) = (self.engine, &*self.under);
-        single_ask::<false>(
-            engine, under, model_id, snapshot, pool, wire, inputs, stated,
-        )
+        single_ask::<false>(self, model_id, snapshot, pool, wire, inputs, stated)
     }
 
     /// The gateway's own placer by the engine this asking holds: the
@@ -1538,13 +1677,8 @@ pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 /// gateway's ring gives them. The document's word is one word, read with
 /// no counted reference of it ([`InProcess::needs_ring`]). No ring crosses
 /// in a frame, and the model's own is read where the answer is placed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the placement's own arguments, the engine and the controller's side it asks through"
-)]
 fn single_ask<'k, const REALTIME: bool>(
-    engine: &'static InProcess,
-    under: &'k UnderController,
+    asking: &'k Asking,
     model_id: &str,
     snapshot: &ModelWorkerSnapshot,
     pool: RoutingPool,
@@ -1552,6 +1686,7 @@ fn single_ask<'k, const REALTIME: bool>(
     inputs: &PlacementInputs<'_>,
     stated: Stated,
 ) -> Ask<'k> {
+    let (engine, under) = (asking.engine, &*asking.under);
     let lent = snapshot.lent(pool);
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
@@ -1559,7 +1694,9 @@ fn single_ask<'k, const REALTIME: bool>(
     // model's first requests are lent: the ask reads places and no worker.
     let ring: Option<&dyn LentRing> = if keyed { Some(&Unfilled) } else { None };
     let asks = |request: &mut PlaceRequest<'_>| {
-        engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
+        apply_demands(request, asking.demands);
+        let wait = controller_wait(asking.wait);
+        engine.place_asked_overriding(&under.link, &under.objects, request, named, wait)
     };
     // The ask's frame states the issued id, and its answer is no placed
     // one yet: nothing is put on it here.
@@ -1851,54 +1988,60 @@ pub(crate) fn single_failure(
     )
 }
 
-/// Judge a single placement that placed nobody: what it said of that
-/// ([`SingleMiss`]), then the candidates it drew from. Every single route
-/// answers a miss by this one function, in this order. The pair router's
-/// token count asks it only of a miss that says something. A pool nobody
-/// is in keeps its answer, whatever the engine says: a classic pass answers
-/// a model nobody serves the same. Then Grand Central's own verdict, judged
-/// from no pool: no plan bound ([`no_plan_bound`]), a named profile the
-/// binding cannot take ([`unknown_profile`]), a decision it refused
-/// ([`decision_failed`]), or a refusal of the policy spec by the engine's
-/// typed word ([`refusal_answer`]). Then the pool's state ([`failure_from`]),
-/// and where that is neither empty nor a shed, the word the engine shed
-/// the request under ([`PlacementFailure::ShedUnder`]). A miss that says
-/// nothing answers what [`failure_from`] answers. `shedding` is
-/// `--worker-overload-shed`.
+/// The streamed route can still discard a refusal. Count only the shed it answers.
+pub(crate) enum MissVerdict {
+    AllOverloaded,
+    Other(PlacementFailure),
+}
+
 pub(crate) fn miss_failure(
     miss: SingleMiss,
     candidates: &[Arc<dyn Worker>],
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
+    use MissVerdict::{AllOverloaded, Other};
+    match classify_miss(miss, candidates, model_id, shedding) {
+        AllOverloaded => PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
+        Other(failure) => failure,
+    }
+}
+
+/// Empty pools take precedence, then policy verdicts. Only an unnamed miss consults worker flags
+/// and `shedding`.
+pub(crate) fn classify_miss(
+    miss: SingleMiss,
+    candidates: &[Arc<dyn Worker>],
+    model_id: &str,
+    shedding: bool,
+) -> MissVerdict {
+    use MissVerdict::{AllOverloaded, Other};
+    use PlacementFailure::{
+        DecisionFailed, NoCandidates, NoPlanBound, Refused, ShedUnder, Unavailable,
+    };
+
     if candidates.is_empty() {
-        return PlacementFailure::NoCandidates;
+        return Other(NoCandidates);
     }
+    let by_pool = |stage: Option<&'static str>| {
+        let saturated = stage.is_some();
+        if (saturated || shedding) && overload::selection_overloaded(candidates, saturated) {
+            AllOverloaded
+        } else {
+            Other(stage.map_or(Unavailable, ShedUnder))
+        }
+    };
     match miss {
-        SingleMiss::Unnamed(Unnamed::Unbound) => {
-            let refusal = no_plan_bound(model_id, "single-request");
-            return PlacementFailure::NoPlanBound(refusal);
-        }
-        SingleMiss::Unnamed(Unnamed::Profile) => {
-            return PlacementFailure::Refused(unknown_profile());
-        }
-        SingleMiss::Unnamed(Unnamed::Refused) => {
-            return PlacementFailure::DecisionFailed(decision_failed(model_id));
-        }
-        // A typed word this gateway has no answer for is judged by the
-        // pool's state below, as a miss that says nothing.
-        SingleMiss::Unnamed(Unnamed::Typed(refusal, amount)) => {
-            if let Some(answer) = refusal_answer(refusal, amount) {
-                return PlacementFailure::Refused(answer);
-            }
-        }
-        SingleMiss::Unnamed(Unnamed::Unsaid) | SingleMiss::Shed(_) => {}
-    }
-    match (failure_from(candidates, model_id, shedding), miss) {
-        (PlacementFailure::Unavailable, SingleMiss::Shed(name)) => {
-            PlacementFailure::ShedUnder(name)
-        }
-        (verdict, _) => verdict,
+        SingleMiss::Shed(name) if name != NotOverloaded.name() => Other(ShedUnder(name)),
+        SingleMiss::Shed(name) => by_pool(Some(name)),
+        SingleMiss::Unnamed(None) => by_pool(None),
+        SingleMiss::Unnamed(Some(reason)) => match *reason {
+            Unnamed::Unbound => Other(NoPlanBound(no_plan_bound(model_id, "single-request"))),
+            Unnamed::Profile => Other(Refused(unknown_profile())),
+            Unnamed::Refused => Other(DecisionFailed(decision_failed(model_id))),
+            Unnamed::Typed(refusal, details) => refusal_answer(refusal, details.as_ref())
+                .map_or_else(|| by_pool(None), |answer| Other(Refused(answer))),
+        },
     }
 }
 
@@ -1910,13 +2053,7 @@ pub(crate) fn failure_from(
     model_id: &str,
     shedding: bool,
 ) -> PlacementFailure {
-    if candidates.is_empty() {
-        return PlacementFailure::NoCandidates;
-    }
-    if let Some(shed) = overload::shed_if_all_overloaded(candidates, model_id, shedding) {
-        return PlacementFailure::AllOverloaded(shed);
-    }
-    PlacementFailure::Unavailable
+    miss_failure(SingleMiss::UNSAID, candidates, model_id, shedding)
 }
 
 /// Seconds a client is told to wait before retrying a request every worker
@@ -1991,14 +2128,37 @@ pub(crate) fn no_media_ref_capable_worker(message: impl Into<String>) -> Respons
     response
 }
 
+/// What a pair's 501 of [`no_plan_bound`] says behind its cause: the one
+/// order of bindings that leaves a pair's binding with no request, and its
+/// cure. The engine finds a pair by its prefill, and a binding of the
+/// `single` plan that matches the model first takes that lookup: the pair
+/// is declined, and no binding behind that one is asked. The sentence is
+/// conditional: the gateway cannot tell that order from a spec that holds
+/// no pair's binding for the model, which answers the same 501.
+const PAIR_BINDING_NOT_REACHED: &str = ". Where a pair's binding of the model stands behind a single binding that matches it, write the pair's binding first";
+
+/// What an encode request's 501 of [`no_plan_bound`] says behind its
+/// cause, as [`PAIR_BINDING_NOT_REACHED`] does for a pair: a binding of the
+/// `single` plan that matches the model first takes that request's lookup
+/// too, and the `epd` binding behind it is not asked.
+const EPD_BINDING_NOT_REACHED: &str = ". Where an epd binding of the model stands behind a single binding that matches it, write the epd binding first";
+
 /// The 501 for a request of a kind that the policy spec in force binds no
 /// plan for, for its model: `plan` names the kind, as "pair". A verdict on
 /// the spec, not a pool state: a 501 is terminal for the retry layer by
 /// status, and it carries no `Retry-After` (a client's pacing fixes nothing
 /// here; the spec does). The client's message names the cause, and the
-/// line's reason is the same words.
+/// line's reason is the same words. A pair's message says one sentence
+/// more ([`PAIR_BINDING_NOT_REACHED`]), and so does an encode request's
+/// ([`EPD_BINDING_NOT_REACHED`]).
 pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
-    let message = format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    let mut message =
+        format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
+    match plan {
+        "pair" => message.push_str(PAIR_BINDING_NOT_REACHED),
+        "encode" => message.push_str(EPD_BINDING_NOT_REACHED),
+        _ => {}
+    }
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
     response
@@ -2028,45 +2188,37 @@ pub(crate) fn unknown_profile() -> Response {
     response
 }
 
-/// The client-visible code of [`rate_limited`]: a limit of the policy spec
-/// in force refused the request. The gateway's own tenant limiter answers
-/// under a code of its own, so a client can tell the two apart.
-pub(crate) const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
-
-/// The 429 for a request a limit of the policy spec in force refused
-/// ([`EngineRefusal::Limit`]), with the engine's retry hint as `Retry-After`. A
-/// hint of `None` says that no retry helps, and sends no header. It is
-/// marked terminal for the retry layer, which retries a 429: a limit judges
-/// a request's first decision alone, so a retry inside the gateway would
-/// pass unjudged.
-///
-/// `amount` is the amount that the refusal names, where the engine named
-/// one: the first that had no room for the request
-/// ([`PlaceRequest::refusal_amount`]). The message says it by the word that
-/// a limit's series labels it by, under the same status and code. A
-/// refusal that names none keeps the message as it was: its controller is
-/// older than the wire's `amount`, or names one this build does not know.
+/// A rate limit's refusal names the first amount with no room, when known.
 pub(crate) fn rate_limited(
     retry_after: Option<NonZeroU16>,
-    amount: Option<LimitAmount>,
+    details: Option<&RefusalDetails>,
 ) -> Response {
     let limited = "A rate limit of the policy spec in force refused this request";
-    let refusal = match amount {
-        Some(amount) => {
-            let said = format!("{limited}: no room in its {}", amount.as_str());
-            error::too_many_requests(POLICY_RATE_LIMIT_CODE, said)
-        }
-        None => error::too_many_requests(POLICY_RATE_LIMIT_CODE, limited),
+    let message = match details.and_then(|details| details.amount) {
+        Some(amount) => format!("{limited}: no room in its {}", amount.as_str()),
+        None => limited.to_owned(),
     };
-    spec_refusal(refusal, retry_after)
+    let block = details.and_then(|details| details.block.as_ref());
+    admission_error(POLICY_RATE_LIMIT_CODE, message, block, retry_after)
 }
 
-/// A refusal of the policy spec in force as a route sends it: `refusal`
-/// with the engine's retry hint as `Retry-After`, and no header where the
-/// hint is `None`. It is terminal for the retry layer: a retry inside the
-/// gateway would be judged as a new arrival, or not at all. It is the
-/// spec's word and no fault of the fleet, so no refusal line is written
-/// for it: the access log has it.
+fn admission_error(
+    code: &'static str,
+    message: impl Into<String>,
+    block: Option<&RefusalBlock>,
+    retry_after: Option<NonZeroU16>,
+) -> Response {
+    let status = block.map_or(StatusCode::TOO_MANY_REQUESTS, RefusalBlock::status);
+    let mut response = error::create_error(status, code, message);
+    if let Some(block) = block {
+        response
+            .headers_mut()
+            .extend(block.headers().iter().cloned());
+    }
+    spec_refusal(response, retry_after)
+}
+
+/// A retry inside the gateway could count as a new arrival or bypass the limit.
 fn spec_refusal(mut refusal: Response, retry_after: Option<NonZeroU16>) -> Response {
     mark_non_retryable(&mut refusal);
     if let Some(secs) = retry_after {
@@ -2076,35 +2228,169 @@ fn spec_refusal(mut refusal: Response, retry_after: Option<NonZeroU16>) -> Respo
     refusal
 }
 
-/// The client-visible code of [`hold_full`]: the request would wait on an
-/// admission's ticket, and the hold is at its cap of tickets.
-pub(crate) const HOLD_FULL_CODE: &str = "policy_hold_full";
-
-/// The client-visible code of the 429 for a request whose ticket's longest
-/// wait passed ahead of its turn ([`Turn::Waited`]).
-pub(crate) const HOLD_TIMEOUT_CODE: &str = "policy_hold_timeout";
-
-/// The 429 for a request that would wait while its admission's hold is at
-/// its cap ([`EngineRefusal::Full`]), with the engine's retry hint.
-pub(crate) fn hold_full(retry_after: Option<NonZeroU16>) -> Response {
+fn hold_full(retry_after: Option<NonZeroU16>, block: Option<&RefusalBlock>) -> Response {
     let full = "The hold this request would wait in is full";
-    spec_refusal(error::too_many_requests(HOLD_FULL_CODE, full), retry_after)
+    admission_error(HOLD_FULL_CODE, full, block, retry_after)
 }
 
-/// The answer for a request Grand Central refused by a typed word of its
-/// own ([`Unplaced::refusal`]), built here once for every route: a limit's
-/// 429, a full hold's 429, and the shutdown's 503 where the admission step
-/// is closed. `None` for a word this gateway answers by no status of its
-/// own: its judge reads the pool's state, as for a shed it has no word of.
-/// `amount` is the amount that a limit's refusal names, as the request
-/// bears it: a limit's 429 says it ([`rate_limited`]).
-fn refusal_answer(refusal: EngineRefusal, amount: Option<LimitAmount>) -> Option<Response> {
+/// The client-visible code of [`preempted`]: an arrival of a band that the
+/// policy spec in force gives the right put the placed request out.
+pub(crate) const PREEMPTED_CODE: &str = "policy_preempted";
+
+/// The 503 for a placed request that an arrival put out ahead of the first
+/// byte of its answer ([`EngineRefusal::Preempted`]), with the engine's
+/// retry hint. It bears the header by which a client tells a preemption
+/// from an overload, as the priority scheduler's own 503 does.
+pub(crate) fn preempted(retry_after: Option<NonZeroU16>) -> Response {
+    let put_out = "A request of a higher priority band took this request's place";
+    let mut refusal = error::service_unavailable(PREEMPTED_CODE, put_out);
+    let marked = HeaderValue::from_static("true");
+    refusal.headers_mut().insert(HEADER_X_SMG_PREEMPTED, marked);
+    spec_refusal(refusal, retry_after)
+}
+
+/// A refusal the gateway answers without consulting the pool.
+fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> Option<Response> {
     match refusal {
-        EngineRefusal::Limit { retry_after } => Some(rate_limited(retry_after, amount)),
-        EngineRefusal::Full { retry_after } => Some(hold_full(retry_after)),
+        EngineRefusal::Limit { retry_after } => Some(rate_limited(retry_after, details)),
+        EngineRefusal::Full { retry_after } => {
+            let block = details.and_then(|details| details.block.as_ref());
+            Some(hold_full(retry_after, block))
+        }
         EngineRefusal::Closed { retry_after } => Some(spec_refusal(shutting_down(), retry_after)),
+        EngineRefusal::Preempted { retry_after } => Some(preempted(retry_after)),
         _ => None,
     }
+}
+
+tokio::task_local! {
+    /// What a handler's watch lends its request's task ([`watched`]):
+    /// whether a placing call of the request has placed or its route let
+    /// the wait go ([`committed`]), and that call's wait where the engine
+    /// listed the request as one an arrival may put out ([`consenting`]). A
+    /// placing call outside a watch finds no cell: a task of the route's
+    /// own, a body's stream behind its head, a session's set-up.
+    static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+}
+
+/// `placing`, one placing call of the gateway's engine on the calling
+/// thread, for a request that may be put out: its route's work runs under
+/// its handler's watch ([`watched`]). The engine's entry takes the call as
+/// the host's consent, and the watch is left the wait where the engine
+/// listed the request. One call of a watch is listed, the request's first
+/// that places. A later one follows work that a client's next ask would
+/// run again: a tool loop's next model call, a retry on another worker.
+/// Outside a watch the call is `placing` alone: nobody would hear the
+/// request being put out, so it is never listed. Under a spec that gives
+/// no band the right it is `placing` behind one load
+/// ([`InProcess::can_preempt`]).
+#[inline(always)]
+fn consenting<'a>(
+    engine: &'static InProcess,
+    placing: impl FnOnce() -> Result<Placement<'a>, Unplaced>,
+) -> Result<Placement<'a>, Unplaced> {
+    if !engine.can_preempt() || PUT_OUT.try_with(|(closed, _)| closed.get()).unwrap_or(true) {
+        return placing();
+    }
+    let (placed, wait) = engine.preemptible(placing);
+    // The watch closes behind the call that placed, and keeps its wait.
+    PUT_OUT
+        .try_with(|(closed, kept)| {
+            closed.set(placed.is_ok());
+            kept.set(wait);
+        })
+        .unwrap_or_default();
+    placed
+}
+
+/// A route's `work` under the watch for its request being put out: what a
+/// handler runs its route under. A band of the policy spec in force may
+/// have the right to put a placed request of a lower band out, ahead of
+/// the first byte of its answer (`can_preempt`). The watch answers such a
+/// request by [`preempted`] and ends its work there: the call to its
+/// worker ends, and the placement with it, whose end hands the request's
+/// room on. An answer whose head comes first bears the request's wait to
+/// the edge's body wrapper ([`BodyDuties::placed`]): put out behind its
+/// head, the body ends with no frame, as a stream that the priority
+/// scheduler preempts does.
+///
+/// A gateway that started no engine is handed `work` itself, behind one
+/// test. So is one whose spec gives no band the right, behind one load
+/// more ([`InProcess::can_preempt`]): no cell is lent there.
+pub(crate) fn watched(
+    policies: &PolicyRegistry,
+    work: impl Future<Output = Response>,
+) -> impl Future<Output = Response> {
+    use std::{cell::Cell, task::Poll};
+
+    use futures_util::future::Either;
+
+    if !policies.engine().is_some_and(InProcess::can_preempt) {
+        return Either::Left(work);
+    }
+    let watch = async move {
+        let mut work = std::pin::pin!(work);
+        let race = std::future::poll_fn(|cx| {
+            let polled = work.as_mut().poll(cx);
+            // The wait that a placing call left, read out of its cell.
+            let wait = PUT_OUT.try_with(|(_, kept)| kept.take()).ok().flatten();
+            let put_out = match &wait {
+                Some(wait) => std::pin::pin!(wait.preempted()).poll(cx),
+                None => Poll::Pending,
+            };
+            match (put_out, polled) {
+                // Put out ahead of its first byte, whatever the work ended
+                // with: the watch ends here and its work with it. The call
+                // to the worker ends there, and the placement's end hands
+                // the request's room on.
+                (Poll::Ready(put_out), _) => {
+                    let word = put_out.refusal();
+                    let answer = word.and_then(|word| refusal_answer(word, None));
+                    Poll::Ready(answer.unwrap_or_else(|| preempted(Some(NonZeroU16::MIN))))
+                }
+                // The answer's head: its body keeps the wait from here on.
+                (Poll::Pending, Poll::Ready(mut response)) => {
+                    if let Some(wait) = wait {
+                        BodyDuties::hand(&mut response, |duties| duties.placed = Some(wait));
+                    }
+                    Poll::Ready(response)
+                }
+                // The wait stays in its cell for the watch's next poll.
+                (Poll::Pending, Poll::Pending) => {
+                    PUT_OUT
+                        .try_with(|(_, kept)| kept.set(wait))
+                        .unwrap_or_default();
+                    Poll::Pending
+                }
+            }
+        });
+        race.await
+    };
+    Either::Right(PUT_OUT.scope((Cell::new(false), Cell::new(None)), watch))
+}
+
+/// The calling task's request comes to work that no later ask of its client
+/// takes back: a tool loop's first tool, a pair's drain that runs on behind
+/// the answer. [`Preemptible::commit`] takes the request off the list
+/// before that work starts. No later placement of the request is listed.
+/// It returns `false` where an arrival put the request
+/// out first: the caller ends its work ahead of that act, and the watch
+/// answers [`preempted`]. `true` for every other request, and outside a
+/// watch. A route whose work runs on behind its answer says so ahead of its
+/// first placing call and is never listed: a background response.
+pub(crate) fn committed() -> bool {
+    let told = PUT_OUT.try_with(|(closed, kept)| {
+        let wait = kept.take();
+        let goes = wait.as_ref().is_none_or(Preemptible::commit);
+        if goes {
+            closed.set(true);
+        } else {
+            // The wait stays for the watch, which answers by it.
+            kept.set(wait);
+        }
+        goes
+    });
+    told.unwrap_or(true)
 }
 
 /// The client-visible code of [`decision_failed`].
@@ -2143,26 +2429,12 @@ pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
     }
 }
 
-/// One request's hold as its route keeps it between two asks: the one way
-/// a gateway route holds a request on an admission's ticket. It keeps the
-/// engine's hold of the request ([`EngineHold`]) and, under a controller's
-/// address, the request's place among the requests this gateway holds
-/// ([`PolicyRegistry::wait_place`]). A route that can wait makes an empty
-/// one, lends it with the request's inputs ([`PlacementInputs::hold`]) and
-/// hands it to [`turn`] behind each ask.
-///
-/// Both parts stand in one box, made where an admission first holds the
-/// request ([`Self::keep`]) and kept from one hold of the request to the
-/// next. A request that never waits makes none: it costs its route two
-/// words. The place lives as long as the box does: from the request's
-/// first wait, through each ask again, to the read that finds the request
-/// placed or refused, to a wait that ends with no turn, or to the drop of
-/// its route's frame.
+/// A request keeps its place across waits. Each ticket has its own refusal block.
 #[derive(Default)]
 pub(crate) struct RequestHold {
     /// The hold's parts, boxed where an admission first holds the request:
     /// nothing for a request no admission held.
-    held: std::sync::OnceLock<Box<Held>>,
+    held: OnceLock<Box<Held>>,
 }
 
 /// What a route's hold keeps for a request an admission held.
@@ -2171,6 +2443,8 @@ struct Held {
     /// The engine's hold: the ticket the last ask left, and the ticket the
     /// next ask states.
     hold: EngineHold,
+    block: Option<RefusalBlock>,
+    new_block: OnceLock<Option<RefusalBlock>>,
     /// The request's place among the requests this gateway holds, taken at
     /// its first wait ([`turning`]). `None` ahead of that wait, and where
     /// nothing bounds those requests here.
@@ -2185,15 +2459,23 @@ impl RequestHold {
         self.held.get()?.hold.stated()
     }
 
-    /// Reads `unplaced`, the engine's answer for a request it placed
-    /// nowhere, at an ask that `lent` was lent to ([`EngineHold::keep`]).
-    /// The box is made for a ticket alone: any other answer makes none.
-    /// With no hold lent the engine's own read gives a ticket up at once.
+    /// A busy controller can return the same ticket with less time and no new block.
     #[cold]
-    pub(crate) fn keep(lent: Option<&Self>, engine: &'static InProcess, unplaced: &Unplaced) {
-        let lent = lent.filter(|_| matches!(unplaced, Unplaced::Held(_)));
-        let lent = lent.map(|lent| &lent.held.get_or_init(Box::default).hold);
-        EngineHold::keep(lent, engine, unplaced);
+    fn keep(
+        lent: Option<&Self>,
+        engine: &'static InProcess,
+        ticket: Ticket,
+        block: Option<RefusalBlock>,
+    ) {
+        let lent = lent.map(|lent| {
+            let held = lent.held.get_or_init(Box::default);
+            let same = held.hold.stated().is_some_and(|old| old.id == ticket.id);
+            if !same && !held.hold.waits() {
+                drop(held.new_block.set(block));
+            }
+            &held.hold
+        });
+        EngineHold::keep(lent, engine, &Unplaced::Held(ticket));
     }
 
     /// Whether the admission step holds the request of the ask this hold
@@ -2202,6 +2484,24 @@ impl RequestHold {
     pub(crate) fn waits(&self) -> bool {
         self.held.get().is_some_and(|held| held.hold.waits())
     }
+}
+
+#[cold]
+fn keep_miss(
+    request: &PlaceRequest<'_>,
+    hold: Option<&RequestHold>,
+    engine: &'static InProcess,
+    miss: &Unplaced,
+) -> Option<RefusalDetails> {
+    let block = request.refusal_block();
+    if let Unplaced::Held(ticket) = *miss {
+        RequestHold::keep(hold, engine, ticket, block);
+        return None;
+    }
+    Some(RefusalDetails {
+        amount: request.refusal_amount(),
+        block,
+    })
 }
 
 /// A held request's wait as its route awaits it ([`turn`]): the hold of
@@ -2259,50 +2559,46 @@ pub(crate) fn turn(hold: RequestHold, policies: &impl Borrow<PolicyRegistry>) ->
 /// hold does not wait, in a wait that ends with no turn, and where the
 /// route's frame is dropped.
 ///
-/// The request that would be one too many does not wait: its hold is
-/// dropped here, which gives its ticket up, a controller's by name, and
-/// its route answers a full hold's 429 ([`hold_full`]). The hint is one
-/// second: no call reads the admission's own range for a ticket.
+/// At the gateway's cap the ticket is returned immediately. The gateway
+/// sets a one-second hint because the ticket carries no retry range.
 #[cold]
 #[inline(never)]
 fn turning(mut held: Box<Held>, policies: &PolicyRegistry) -> Option<Turning> {
     if !held.hold.waits() {
         return None;
     }
+    if let Some(block) = held.new_block.take() {
+        held.block = block;
+    }
     if held.place.is_none() {
         let Ok(place) = policies.wait_place() else {
-            drop(held);
-            let full: Result<RequestHold, Response> = Err(hold_full(NonZeroU16::new(1)));
-            return Some(Box::pin(std::future::ready(full)));
+            let full = hold_full(NonZeroU16::new(1), held.block.as_ref());
+            return Some(Box::pin(std::future::ready(Err(full))));
         };
         held.place = place;
     }
     let wait = std::mem::take(&mut held.hold).turn()?;
     Some(Box::pin(async move {
-        held.hold = wait.await.map_err(hold_ended)?;
+        held.hold = wait
+            .await
+            .map_err(|end| hold_ended(end, held.block.as_ref()))?;
         Ok(RequestHold {
-            held: std::sync::OnceLock::from(held),
+            held: OnceLock::from(held),
         })
     }))
 }
 
-/// The answer for a held request whose wait ended with no turn, by the
-/// engine's word for that end ([`Turn`]). Past the ticket's longest wait
-/// it is a 429 under [`HOLD_TIMEOUT_CODE`], and at the close of the step
-/// the shutdown's 503, each with the engine's retry hint
-/// ([`spec_refusal`]).
-fn hold_ended(ended: Turn) -> Response {
-    let waited = "The request waited its longest for a turn and got none";
-    let late = || error::too_many_requests(HOLD_TIMEOUT_CODE, waited);
-    let (refusal, retry_after_secs) = match ended {
-        Turn::Closed { retry_after_secs } => (shutting_down(), retry_after_secs),
-        Turn::Waited { retry_after_secs } => (late(), retry_after_secs),
-        // A word a later build of the crate ends a wait by: no turn came,
-        // and the request is answered as one whose wait ran out, with the
-        // hint of a second.
-        _ => (late(), 1),
+/// Only a timeout uses the block of the scheduler that issued the ticket.
+fn hold_ended(ended: Turn, block: Option<&RefusalBlock>) -> Response {
+    let (seconds, block) = match ended {
+        Turn::Closed { retry_after_secs } => {
+            return spec_refusal(shutting_down(), NonZeroU16::new(retry_after_secs));
+        }
+        Turn::Waited { retry_after_secs } => (retry_after_secs, block),
+        _ => (1, None),
     };
-    spec_refusal(refusal, NonZeroU16::new(retry_after_secs))
+    let waited = "The request waited its longest for a turn and got none";
+    admission_error(HOLD_TIMEOUT_CODE, waited, block, NonZeroU16::new(seconds))
 }
 
 /// The reason a refusal's line names, when the router gave one (a
@@ -2854,6 +3150,55 @@ pub(crate) fn select_pair(
     stated: impl FnOnce() -> Stated,
     answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
+    let picked = select_pair_with_veto(
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        answer,
+    )?;
+    Ok(accept_pair(picked, prefill_capacity))
+}
+
+fn count_fallback(lifted: LiftedVeto) {
+    if lifted == LiftedVeto::Overload {
+        Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+    }
+}
+
+/// Takes the pair a placement picked and counts its overload fallback.
+/// Under the prefill admission the pair is counted only when the admission
+/// takes its prefill ([`PrefillSelectionContext::select`] asks the same
+/// question under the same lock): a pick it refuses is picked again, and
+/// counting each would count one request many times.
+pub(crate) fn accept_pair(
+    (pair, lifted): (PlacedPair, LiftedVeto),
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+) -> PlacedPair {
+    if prefill_capacity.is_none_or(|capacity| capacity.has_capacity(pair.prefill.worker())) {
+        count_fallback(lifted);
+    }
+    pair
+}
+
+/// An encode request can ask for a pair just to diagnose a failure.
+#[inline(always)]
+#[expect(clippy::too_many_arguments, reason = "the arguments of select_pair")]
+pub(crate) fn select_pair_with_veto(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
         // Two callers of the pair's one body, each out of line. A pair no
         // answer is held for runs the engine's own, the code it was: an
@@ -2900,7 +3245,7 @@ pub(crate) fn select_pair(
         prefill_capacity,
         inputs,
     )
-    .map(PlacedPair::from)
+    .map(|pair| (PlacedPair::from(pair), LiftedVeto::None))
 }
 
 /// The wait for a controller's answer to one pair ([`Asking::ask_pair`]).
@@ -2926,7 +3271,7 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// one placing call ([`InProcess::place_by`]): no second fallback stands
 /// here. A pair that waits on a ticket is not decided so: with no answer
 /// it keeps its ticket, or takes one of the gateway's own
-/// ([`CONTROLLER_WAIT`]). A controller's pair is counted under the profile
+/// after the wait. A controller's pair is counted under the profile
 /// `controller` on both sides.
 ///
 /// Under a document that picks the decode with its prefill, the decode
@@ -2959,33 +3304,48 @@ impl AskedPair<'_> {
     pub(crate) fn refused(&self) -> bool {
         self.0.refused()
     }
+
+    /// Whether the answer states why the controller gave none
+    /// ([`smg_grand_central::engine::Asked::unavailable`]), as where it was
+    /// away, answered behind the route's wait, or left the request to its
+    /// host. The gateway's own engine decides such a request, and the
+    /// pair's arm may ask that engine once more behind its miss
+    /// ([`pair_and_encoders_by_engine`]). A pick is no such answer, nor is
+    /// one that is given up: its controller charged that request, the
+    /// engine takes it as passed, and an ask made once more would state it
+    /// as the engine's own.
+    ///
+    /// Nor is the answer of a request that the placing call asks of no
+    /// controller by its own rule. That answer states no cause: it reads
+    /// here as a pick does, and the pair is asked once.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.0.unavailable().is_some()
+    }
+
+    /// Why the gateway's engine places the pair: `None` where an answer came.
+    pub(crate) fn by_host(&self) -> Option<ByHost> {
+        self.0.by_host()
+    }
 }
 
 impl Asking {
-    /// The first half of a pair's placement for a route under a controller:
-    /// the controller is asked for both workers at once, over `pairs` as
-    /// the index stands now, and the wait that is answered holds nothing of
-    /// the request ([`InProcess::place_asked_overriding`]). The frame states
-    /// the profile the request names, where it names one
-    /// ([`named_profile`]). The route waits, [`CONTROLLER_WAIT`] at most,
-    /// and hands the answer to its own selection ([`select_pair`]). A pair
-    /// that states its ticket waits as long as the ticket has left.
+    /// Ask for both workers over the current index. The route waits up to
+    /// the configured answer wait or the time left on its ticket, then
+    /// places the answer with `select_pair`.
     ///
     /// It answers `None`, and nothing of the request is stated, for a pair
     /// the index cannot pair at all: the route's own placement refuses it
-    /// by name ([`select_pair`]). A route reads who decides its pair first
+    /// by name ([`select_pair`]). The request's runs keep that nobody was
+    /// asked ([`PlacementInputs::at_ask`]): a selection that reads the index
+    /// again and finds a pair places it under `not-asked`. A route reads who
+    /// decides its pair first
     /// ([`OwnPlacer::decider`]) and calls this in the asked arm alone. So a
     /// pair that no controller is asked for reads the registry's engine
     /// once there, and the controller's cell under an engine alone.
     ///
-    /// Unlike a single request's ask ([`Self::ask`]), this one's answer is
-    /// not placed where it is awaited. A pair route selects under its
-    /// admission's lock, which no wait may stand in: so the ask goes out
-    /// ahead of the admission, with no admission read and no claim, and
-    /// the admission's first selection places the answer, as the pair
-    /// arrives there. The host's lists, its vetoes, its pair classes and
-    /// its admission cross in no frame of the ask: each is read where the
-    /// answer is placed.
+    /// The wait ends before the route takes the admission lock. Its first
+    /// selection checks the answer against the local lists, vetoes, pair
+    /// classes and admission.
     ///
     /// `encode` is what an encode request with items adds ([`EncodeAsk`]):
     /// the controller is then asked for the pair and each item's encoder
@@ -3007,10 +3367,14 @@ impl Asking {
         encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ) -> Option<AskPair<'_>> {
         if !pairs.can_pair() {
+            if let Some(missed) = inputs.missed {
+                let _ = missed.set(ByHost::NotAsked);
+            }
             return None;
         }
         let (engine, under) = (self.engine, &*self.under);
         let profile = named_profile(engine, inputs.headers);
+        let since = Instant::now();
         let ask = with_pair_request(
             engine,
             registry,
@@ -3024,13 +3388,29 @@ impl Asking {
             stated,
             encode,
             |request| {
+                apply_demands(request, self.demands);
                 let (link, objects) = (&under.link, &under.objects);
-                engine.place_asked_overriding(link, objects, request, profile, CONTROLLER_WAIT)
+                engine.place_asked_with_cancel(
+                    link,
+                    objects,
+                    request,
+                    profile,
+                    controller_wait(self.wait),
+                    Some((since, |start| {
+                        Metrics::record_controller_ask("pair", false, start.elapsed());
+                    })),
+                )
             },
             // The ask's frame states the issued id: its answer is placed later.
             no_id,
         );
-        Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                Metrics::record_controller_ask("pair", heard, since.elapsed());
+            }
+            AskedPair(Box::new(asked))
+        }))
     }
 }
 
@@ -3340,6 +3720,8 @@ fn with_pair_request<'e, R>(
     ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
     says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
+    use std::cell::Cell;
+
     let ([prefill, decode], classes) = pairs.lent();
     let gates = PairGates {
         prefills: prefill.workers,
@@ -3366,9 +3748,9 @@ fn with_pair_request<'e, R>(
     tried_ids(decode.workers, inputs.tried, &mut decodes_tried);
     tried.append(&mut decodes_tried);
     let ring;
-    // The cell of a limit's refusal, as a single request lends one
-    // ([`with_single_request`]).
-    let lacking = std::cell::Cell::new(None);
+    let lacking = Cell::new(None);
+    let block = Cell::new(None);
+    let lifted = Cell::new(LiftedVeto::None);
     let mut request = match encode {
         None => {
             // A pair alone is decided in its prefill and decode phases.
@@ -3409,6 +3791,8 @@ fn with_pair_request<'e, R>(
     };
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
+    request.refusal_block_kept = Some(&block);
+    request.lifted_veto_kept = Some(&lifted);
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
@@ -3462,9 +3846,14 @@ fn with_pair_request<'e, R>(
 /// engine once more, and that answer is the call's ([`pair_came_free`]): a
 /// classic placement makes one pass more there. Nothing of the first miss
 /// is written, and the engine takes its count back
-/// ([`InProcess::take_back`]). An encode request, a pair under a
-/// controller's answer and an ask that was itself made again at its
-/// attempt are asked once.
+/// ([`InProcess::take_back`]). An encode request with items, a pair under
+/// a controller's pick or its refusal and an ask that was itself made
+/// again at its attempt are asked once. So is a pair that the placing call
+/// asks of no controller by its own rule: its answer states no cause, and
+/// reads as a pick does. A pair whose answer states why its controller
+/// gave none ([`AskedPair::unanswered`]) is asked once more, as the pairs
+/// of a gateway with no controller are. The ask made once more holds no
+/// answer, so its pair tells the controller nothing of its end.
 ///
 /// Any other miss is judged from the pools, as a classic pass judges its own
 /// ([`failure_from`]). Where a pair stands over the vetoes alone
@@ -3526,7 +3915,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
-) -> Result<PlacedPair, Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
         registry,
@@ -3541,43 +3930,23 @@ fn pair_by_engine<'k>(
         |_| {},
         answer(),
     )
+    .map_err(|miss| miss.into_failure(model_id))
 }
 
-/// The one body of the engine's two arms, inlined by force into each: a
-/// pair's own placement ([`pair_by_engine`]), and the encode stage's arm
-/// for a request with items, where `encode` holds what such a request adds
-/// ([`EncodeAsk`]). For a pair's own, `encode` is `None` of the type with
-/// no value ([`NoEncode`]): its placement is compiled with no line of the
-/// encode side's and answers the pair alone.
+/// One placement for a pair and any encode items. Inlining with the uninhabited
+/// [`NoEncode`] removes the encode path from [`pair_by_engine`]. With items,
+/// [`EncodeAsk`] adds the third list to the same call.
 ///
-/// `answer` is the controller's answer where the route holds one
-/// ([`AskedPair`]): the request is then placed by it, and by the gateway's
-/// own engine where the route holds none. An arm that asks no controller
-/// hands `None`.
+/// The controller's `answer` places the request when supplied. Otherwise the
+/// gateway's engine places it. Only the pair consults the route's rule.
 ///
-/// An encode request is placed by one call over its three lists: its pair
-/// as the engine places a pair's own, and each item's encoder. `read` reads
-/// such a request's placement ahead of its split, and is called for no
-/// other request: the encoders stand in the items' order, one alone where
-/// the items were placed as one. The route's rule is the pair's: the engine
-/// asks it of no encoder.
+/// Only an encode placement calls `read`, before the split. Encoders follow item
+/// order, with one encoder for items placed together. The encode stage counts
+/// them separately because the trace records only the pair.
 ///
-/// Four misses of an encode request are answered here, and none writes a
-/// row of a traced request's record. Prefills all at the admission limit
-/// answer as a pair's do, and the route waits. A decision the engine
-/// refused is [`PlacementFailure::DecisionFailed`], as a pair's is: judged
-/// from no pool and for no side. A limit's refusal of the policy spec is
-/// [`PlacementFailure::Refused`], as a pair's is ([`rate_limited`]). A
-/// request the engine declined because
-/// the policy spec in force binds its model no plan with an encode side
-/// ([`Unplaced::declined`]) answers [`PlacementFailure::NoPlanBound`], as a
-/// pair with no pair plan does, in the words of its own plan. Any other miss is
-/// judged by nobody here, and its failure names no side to read: the
-/// encode stage answers the request by its classic lines, which name a gap
-/// of the fleet or ask this placement for the pair alone.
-///
-/// No row of a traced request's record is an encoder's, as none is under
-/// the classic policies. The encode stage's arm counts each encoder.
+/// An encode miss writes no trace row. The route diagnoses gaps in encoder
+/// and pair membership before answering saturation or retrying another miss
+/// with its own pair filter.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -3596,16 +3965,13 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-) -> Result<PlacedPair, Box<PairFailure>> {
-    let fail =
-        |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
-    // No refusal of an encode request is named here: its stage's classic
-    // lines name it, behind the gaps of its encoders.
+) -> Result<(PlacedPair, LiftedVeto), EngineMiss> {
+    let fail = |role, verdict| EngineMiss::Pair(Box::new(PairFailure { role, verdict }));
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     }
     if let Some(failure) = unpairable(policies, model_id, pairs) {
-        return Err(failure);
+        return Err(EngineMiss::Pair(failure));
     }
     let stated = stated();
     let side_row = |side: RowSide, label| row_name(policies, Some(side), label);
@@ -3614,14 +3980,30 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         .as_ref()
         .and_then(|_| cache_trace::observe(&pairs.decode_pool));
     let headers = inputs.headers;
-    // The amount that a limit's refusal of the request names: the ask
-    // below reads it off the request, which the refusal's answer outlives.
-    let mut lacking = None;
-    // Whether the call is a pair's own, with no items, that the gateway's
-    // own engine alone answers: read ahead of the ask, which takes a
-    // controller's answer. Each caller hands both as constants, so no
-    // placed request pays for the word.
-    let own = encode.is_none() && answer.is_none();
+    let mut details = None;
+    let mut lifted = LiftedVeto::None;
+    // Whether the call is a pair's own, with no items, whose route holds
+    // no controller's answer, or holds one that states why the controller
+    // gave none. A controller's refusal is the request's answer, and a
+    // pick that is given up was charged by its controller: neither is
+    // asked again. Nor is a pair that the placing call asks of no
+    // controller by its own rule: its answer states no cause, and reads as
+    // a pick does. Read ahead of the ask, which takes the answer whole. A
+    // caller with no controller hands both as constants, so its placed
+    // request pays nothing for the word; under an answer it is one read of
+    // the answer's state.
+    let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
+    // Later runs keep the first miss. Only a send counts it.
+    let local = OnceLock::new();
+    let missed = inputs.missed.unwrap_or(&local);
+    let inputs = PlacementInputs {
+        missed: Some(missed),
+        ..inputs
+    };
+    if let Some(why) = answer.as_ref().and_then(AskedPair::by_host) {
+        let _ = missed.set(why);
+    }
+    let carried = answer.is_none().then(|| missed.get().copied()).flatten();
     let placed = with_pair_request(
         engine,
         registry,
@@ -3639,22 +4021,28 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         // issued id is then the ask as it stands with no such value.
         #[inline(always)]
         |request| {
-            // Who answers: the crate's one placing call, by the controller's
-            // answer where the route holds one, on the gateway's own objects
-            // of its workers. Why an answer was given up is let go: no series
-            // and no log line reads it. A request that holds none is placed
-            // by the gateway's own engine, under the profile it names
-            // ([`place_named`]). A ticket of the admission step is left for
-            // the route's hold.
-            let answered = match answer {
-                Some(asked) => engine.place_by(request, Some(*asked.0)).0,
+            // The gateway applies the controller's answer to its own workers.
+            // With no answer it uses the profile the request names ([`place_named`]).
+            // The route keeps any admission ticket. Under its handler's watch
+            // the request may be put out whole ([`consenting`]), by a call
+            // that takes its words by value.
+            request.without_controller = carried;
+            let request = &*request;
+            let answered = consenting(engine, move || match answer {
+                Some(asked) => {
+                    let (placed, given_up) = engine.place_by(request, Some(*asked.0));
+                    // The answer is spent here. A later run places the
+                    // request alone: its pick did not hold a prefill slot.
+                    let _ = missed.set(given_up.map_or(ByHost::NoTargetHeld, ByHost::from));
+                    placed
+                }
                 None => place_named(engine, request, headers),
-            };
+            });
             let answered = answered.inspect_err(|miss| {
-                RequestHold::keep(inputs.hold, engine, miss);
-                lacking = request.refusal_amount();
+                details = keep_miss(request, inputs.hold, engine, miss);
             });
             let placement = answered?;
+            lifted = request.lifted_veto();
             Ok({
                 let labels = (
                     placement.profile,
@@ -3670,10 +4058,14 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 // prefill: the placement's own word, read ahead of the
                 // split.
                 let again = placement.decode_chosen();
+                // What the answer states of each side's routing key, read
+                // ahead of the split as well.
+                let keys = placement.key_read();
                 (
                     labels,
                     share,
                     again,
+                    keys,
                     PlacedPair::by_engine(placement, stated),
                 )
             })
@@ -3681,16 +4073,16 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         // The decode's answer says the session id the call was issued: a
         // pair's route keeps that answer to its response.
         |placed, issued| {
-            placed.map(|(labels, share, again, pair)| {
+            placed.map(|(labels, share, again, keys, pair)| {
                 let pair = pair.map(|mut pair| {
                     pair.decode = pair.decode.issuing(issued);
                     pair
                 });
-                (labels, share, again, pair)
+                (labels, share, again, keys, pair)
             })
         },
     );
-    let (labels, (blocks, of), again, pair) = match placed {
+    let (labels, (blocks, of), again, keys, pair) = match placed {
         Ok(placed) => placed,
         Err(Unplaced::PrefillsFull) => {
             return Err(fail(
@@ -3711,28 +4103,21 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
                 return Err(fail(WorkerRole::Single, verdict));
             }
-            // A refusal by the engine's typed word, a limit of the spec:
-            // no side's either, and judged from no pool.
-            let typed = refused.refusal();
-            if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, lacking)) {
+            if let Some(answer) = refused
+                .refusal()
+                .and_then(|refusal| refusal_answer(refusal, details.as_ref()))
+            {
                 return Err(fail(WorkerRole::Single, PlacementFailure::Refused(answer)));
             }
-            // The spec's own verdict, judged from no pool: the pair's
-            // whole, as an unbound pair's is, and as a pair's is that
-            // names a profile its binding cannot take.
-            match refused.declined() {
+            let verdict = match refused.declined() {
                 Some(Declined::Unbound) => {
-                    let refusal = no_plan_bound(model_id, "encode");
-                    let verdict = PlacementFailure::NoPlanBound(refusal);
-                    return Err(fail(WorkerRole::Single, verdict));
+                    PlacementFailure::NoPlanBound(no_plan_bound(model_id, "encode"))
                 }
-                Some(Declined::Profile) => {
-                    let verdict = PlacementFailure::Refused(unknown_profile());
-                    return Err(fail(WorkerRole::Single, verdict));
-                }
-                _ => {}
-            }
-            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+                Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
+                _ if refuses_overloaded(&refused) => return Err(EngineMiss::Saturated),
+                _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
+            };
+            return Err(fail(WorkerRole::Single, verdict));
         }
         Err(unplaced) => {
             // A pair that the gateway's own engine shed while a worker of
@@ -3760,9 +4145,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     inputs,
                     stated_before(stated),
                     no_answer,
-                );
+                )
+                .map_err(EngineMiss::Pair);
             }
-            return Err(pair_unplaced(
+            return Err(EngineMiss::Pair(pair_unplaced(
                 registry,
                 policies,
                 model_id,
@@ -3770,10 +4156,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 wire,
                 &inputs,
                 &unplaced,
-                lacking,
+                details.as_ref(),
                 prefill_seen,
                 decode_seen,
-            ));
+            )));
         }
     };
     let Some(pair) = pair else {
@@ -3818,7 +4204,13 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         decode = %pair.decode.redacted_url(),
         "Grand Central placed a PD pair"
     );
-    Ok(pair)
+    // The sticky override's count of the key's source, by what the engine's
+    // answer states of each side of the pair it placed, once a side. A
+    // decode decided again behind its prefill ([`decode_again`]) counts
+    // nothing more.
+    count_key_read(keys[0]);
+    count_key_read(keys[1]);
+    Ok((pair, lifted))
 }
 
 /// Whether a pair that the gateway's own engine shed is asked of it once
@@ -3898,9 +4290,7 @@ fn no_answer<'k>() -> Option<AskedPair<'k>> {
 /// prefills all at their admission limit: what [`pair_by_engine`] answers
 /// behind the engine's refusal, with the one row the refusal leaves in a
 /// traced request's decision record. A function of its own, cold and never
-/// inlined: a placed pair's path holds none of its values. `lacking` is the
-/// amount that a limit's refusal of the pair names, as its request bears
-/// it: the limit's 429 says it.
+/// inlined so a placed pair's path holds none of its values.
 #[cold]
 #[inline(never)]
 #[expect(
@@ -3915,7 +4305,7 @@ fn pair_unplaced(
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     unplaced: &Unplaced,
-    lacking: Option<LimitAmount>,
+    details: Option<&RefusalDetails>,
     prefill_seen: Option<cache_trace::Observed>,
     decode_seen: Option<cache_trace::Observed>,
 ) -> Box<PairFailure> {
@@ -3944,14 +4334,19 @@ fn pair_unplaced(
     // A refusal by the engine's typed word names no side: the spec's
     // verdict on the pair's whole, judged from no pool.
     let typed = unplaced.refusal();
-    if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, lacking)) {
+    if let Some(answer) = typed.and_then(|refusal| refusal_answer(refusal, details)) {
         return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
     }
+    let admitted = |worker: &Arc<dyn Worker>| {
+        WireConstraint::admits(wire, worker.as_ref())
+            && inputs
+                .candidate_filter
+                .is_none_or(|accepts| accepts(worker.as_ref()))
+    };
     match unplaced.declined() {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
-            let verdict = PlacementFailure::NoPlanBound(refusal);
-            return fail(WorkerRole::Single, verdict);
+            return fail(WorkerRole::Single, PlacementFailure::NoPlanBound(refusal));
         }
         // A name its binding cannot take is the request's own fault: no
         // side's, and no pool is judged for it.
@@ -3964,14 +4359,18 @@ fn pair_unplaced(
             row(role);
             return fail(role, PlacementFailure::PolicyDeclined(name));
         }
+        // A side with no worker the request may use is a lasting gap, answered ahead of overload.
+        _ if refuses_overloaded(unplaced)
+            && pairs.prefill.iter().any(admitted)
+            && pairs.decode_pool.iter().any(admitted) =>
+        {
+            let role = named.unwrap_or(WorkerRole::Decode);
+            row(role);
+            let refusal = overload::selection_shed(model_id);
+            return fail(role, PlacementFailure::AllOverloaded(refusal));
+        }
         _ => {}
     }
-    let admitted = |worker: &Arc<dyn Worker>| {
-        WireConstraint::admits(wire, worker.as_ref())
-            && inputs
-                .candidate_filter
-                .is_none_or(|accepts| accepts(worker.as_ref()))
-    };
     // A side stands open where a worker of it that the request may use is
     // available. Where the sides' own reads close one, both stand open
     // over a pair that stands over the vetoes alone. The pairs are walked
@@ -4007,14 +4406,19 @@ fn pair_unplaced(
     let judged = admitted_pool(pool, wire, inputs);
     let shedding = registry.overload_shed_enabled();
     let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
-        // The engine's word, for the line of a role whose side is neither
-        // empty nor shed whole for overload.
         (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
             PlacementFailure::ShedUnder(emptied_by)
         }
         (verdict, _) => verdict,
     };
     fail(role, verdict)
+}
+
+/// Whether the engine shed `unplaced` as saturated: a spec that refuses a
+/// pool over on every worker, answered as the overload refusal with no
+/// worker flag asked.
+fn refuses_overloaded(unplaced: &Unplaced) -> bool {
+    matches!(unplaced, Unplaced::Shed { reason, .. } if *reason == ShedReason::Saturated)
 }
 
 /// A pair's decode asked again behind its prefill's answer: the placement
@@ -4161,7 +4565,7 @@ fn decode_taken(
         // `ahead` counts the request on its first decode across this
         // decision: the engine reads that decode without it.
         request.counted_on_decode = true;
-        taking(request)
+        taking(request).inspect(|_| count_fallback(request.lifted_veto()))
     });
     match taken {
         Ok(worker) => Some(worker),
@@ -4206,7 +4610,7 @@ impl Asking {
     /// `decode` is the pair's decode as [`select_pair`] answered it, and
     /// `call` states the request again for the call's frame
     /// ([`PlacementSide::decode_asked`]). The route waits for the answer,
-    /// [`CONTROLLER_WAIT`] at most, and hands it to the second half
+    /// up to the configured limit, and hands it to the second half
     /// ([`Self::decode_placed`]).
     ///
     /// It answers `None`, and states nothing, for a decode that is owed no
@@ -4226,14 +4630,30 @@ impl Asking {
         &self,
         call: DecodeCall<'_>,
         decode: &Placed,
+        demands: Demands,
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
+        let since = Instant::now();
         let ask = decode.decode_asked(|side, stated| {
             call.stated_again(engine, None, stated, |request| {
-                side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
+                apply_demands(request, demands);
+                side.decode_asked_with_cancel(
+                    &under.objects,
+                    request,
+                    controller_wait(self.wait),
+                    Some((since, |start| {
+                        Metrics::record_controller_ask("decode", false, start.elapsed());
+                    })),
+                )
             })
         })?;
-        Some(Box::pin(async move { AskedDecode(ask.await) }))
+        Some(Box::pin(async move {
+            let asked = ask.await;
+            if let Some(heard) = asked.heard() {
+                Metrics::record_controller_ask("decode", heard, since.elapsed());
+            }
+            AskedDecode(asked)
+        }))
     }
 
     /// The second half: places the pair's decode by the controller's
@@ -4632,6 +5052,10 @@ pub(crate) mod hold;
 mod vetoed_sides;
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/key_source.rs"]
+mod key_source;
+
+#[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/tests.rs"]
 pub(crate) mod tests;
 
@@ -4650,6 +5074,10 @@ mod head_places;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]
 mod holders_by_profile;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/limit_burst.rs"]
+mod limit_burst;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/limit_refusal.rs"]

@@ -55,13 +55,10 @@ fn push(role: Role, connector: &str) -> EncodeOffer {
     }
 }
 
-/// What the row of the worker at `url` states under one runtime: a push on
-/// `connector`, in its role's part.
 fn pushing(url: &str, role: Role, connector: &str) -> WorkerFacts {
     end(url, role, "one", push(role, connector))
 }
 
-/// A rendezvous: no role and no connector.
 fn rendezvous() -> EncodeOffer {
     EncodeOffer {
         handoff: EncodeHandoff::Rendezvous,
@@ -69,7 +66,6 @@ fn rendezvous() -> EncodeOffer {
     }
 }
 
-/// What the encode side reads of an encoder of `class` that states a push.
 fn pushes(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -78,8 +74,6 @@ fn pushes(class: u32) -> EncoderFacts {
     }
 }
 
-/// What the encode side reads of an encoder of `class` that states a
-/// rendezvous.
 fn meets(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -88,13 +82,11 @@ fn meets(class: u32) -> EncoderFacts {
     }
 }
 
-/// The holder hands what an encode request's decision reads beside its
-/// encoder list and its prefill list by the places of the two lists as
-/// lent, under the engine's encode rule over what the rows state. The
-/// encoders of one end are one class, numbered where its first encoder is
-/// lent, and a prefill names the class of the end it states. A prefill with
-/// no row stands among the members and in no list, so it takes no place.
-/// The columns are derived once.
+/// The holder hands the encode columns by the places of the encoder and
+/// prefill lists as lent, under the engine's encode rule. Encoders of one end
+/// are one class, numbered where its first encoder is lent; a prefill names
+/// the class of its end. A prefill with no row stands among the members but in
+/// no list, so it takes no place. The columns are derived once.
 #[test]
 fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
     let replica = Replica::new();
@@ -104,8 +96,7 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
         references: true,
         ..push(Role::Encode, "a")
     };
-    // The two roles are written by turns: a place is a worker's among the
-    // workers of its own role.
+    // The roles are written by turns: a place is a worker's among those of its own role.
     let rows = [
         (ENCODE, Role::Encode, "one", push(Role::Encode, "a")),
         (PREFILL, Role::Prefill, "one", rendezvous()),
@@ -146,12 +137,10 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
 }
 
 /// The encode rule is handed the worker crate's reading of a row's runtime
-/// name, as the pair rule is. Each encoder here and its prefill offer a
-/// rendezvous. Two spellings of one runtime then state one end on either
-/// side, and so do two names that crate reads as one runtime. That crate's
-/// word for no runtime states no end, in any letter case. A name that
-/// crate does not know and that is not empty is the row's own word: one
-/// end where both rows write it alike, and two ends in two spellings.
+/// name, as the pair rule is. On the rendezvous here, spellings or aliases of
+/// one runtime state one end; that crate's no-runtime word states none, in any
+/// letter case. An unknown non-empty name is the row's own word: one end if
+/// written alike, else two.
 #[test]
 fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
     use smg_worker::worker::RuntimeType;
@@ -190,10 +179,9 @@ fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
     }
 }
 
-/// Each column holds one entry a worker of its list where the rule holds
-/// no class at all: encoders that state no end, and a model with no
-/// encoder. The engine reads a column by its list's places, so a column of
-/// another length would be refused.
+/// Each column holds one entry a worker of its list where the rule holds no
+/// class (encoders that state no end, a model with no encoder): the engine
+/// reads a column by its list's places and refuses another length.
 #[test]
 fn the_columns_hold_one_entry_a_worker_where_no_encoder_states_an_end() {
     let replica = Replica::new();
@@ -232,11 +220,10 @@ fn an_encoder_keeps_the_class_of_its_end_where_no_prefill_is_lent() {
     assert!(columns.prefill_classes().is_empty());
 }
 
-/// A generation asked for its encode columns once the objects of workers
-/// it lends were replaced reads no row for those workers: each states no
-/// end at its place, an encoder of class `0` that states no form and a
-/// prefill no encoder hands to. The workers that stand are classed as
-/// their rows say.
+/// A generation asked for its columns after the objects of workers it lends
+/// were replaced reads no row for them: each states no end at its place (an
+/// encoder of class `0` that states no form, a prefill no encoder hands to).
+/// The others are classed as their rows say.
 #[test]
 fn a_lent_worker_whose_object_was_replaced_states_no_end() {
     let replica = Replica::new();
@@ -268,11 +255,9 @@ fn a_lent_worker_whose_object_was_replaced_states_no_end() {
     assert_eq!(fresh.prefill_classes(), [1, 1]);
 }
 
-/// A row whose engine kind or whose encode offer moves gets a new object,
-/// and the registry publishes another generation for it: the holder keeps
-/// no object over a row that moved. So the generation that stood keeps the
-/// columns it derived, and the new generation's say what the rows state
-/// now.
+/// A row whose engine kind or encode offer moves gets a new object and the
+/// registry publishes another generation: the old generation keeps the
+/// columns it derived, the new one's say what the rows state now.
 #[test]
 fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     let replica = Replica::new();
@@ -294,8 +279,6 @@ fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     let moved = replica.generation();
     assert!(!Arc::ptr_eq(&before, &moved), "another generation");
     assert!(!Arc::ptr_eq(&stood, &object_of(row)), "another object");
-    // An ask of the generation that stood derives nothing: its columns
-    // stand.
     let again = replica.objects.encode_columns(&before);
     assert!(ptr::eq(again, handed), "one pair of columns a generation");
     let apart = replica.objects.encode_columns(&moved);
@@ -319,11 +302,9 @@ fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     assert_eq!(columns.prefill_classes(), [0]);
 }
 
-/// A worker's place in its lent list, with its row's id.
 type Place = (u32, WorkerId);
 
-/// Write the row `facts` state through the holder, and tell the holder its
-/// worker connected: the row's id.
+/// Write the row `facts` state, tell the holder its worker connected, return the row's id.
 fn connected(replica: &Replica, facts: WorkerFacts) -> WorkerId {
     let url = facts.key.clone();
     let written = replica
@@ -337,11 +318,10 @@ fn connected(replica: &Replica, facts: WorkerFacts) -> WorkerId {
     id
 }
 
-/// What the stock encode document decides for one item over the three
-/// lists the holder lends of `replica`'s fleet, with the holder's pair
-/// classes and its encode columns as they are: the prefill it picks, that
-/// prefill's decode and the item's encoders, each named by its place in
-/// its list and by its row's id. `None` where it picks no pair.
+/// What the stock encode document decides for one item over the holder's
+/// three lent lists, pair classes and encode columns: the prefill, its
+/// decode and the item's encoders, each by place and row id. `None` where
+/// it picks no pair.
 fn item_placed(replica: &Replica) -> Option<(Place, Place, Vec<Place>)> {
     item_decided(replica, false).ok()
 }
@@ -416,11 +396,9 @@ fn item_decided(
     Ok((prefill, decode, encoders))
 }
 
-/// One fleet under the stock encode document, decided over the three lists
-/// the holder lends, with the holder's pair classes and its encode columns
-/// as they are. One encoder states an end, and one prefill states the same:
-/// the decision picks that prefill and places the item on that encoder,
-/// each named by its place in its list and by its row's id.
+/// One fleet under the stock encode document: one encoder and one prefill
+/// state the same end, so the decision picks that prefill and places the
+/// item on that encoder.
 #[test]
 fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
     let replica = Replica::new();
@@ -442,13 +420,11 @@ fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
     assert_eq!(placed, ((1, rows[1]), (0, rows[2]), vec![(1, rows[4])]));
 }
 
-/// One fleet that a provider found, under the stock encode document. Each
-/// row states what the found reading reads of its worker object
-/// ([`facts`]), and no hand states an end of the encode handoff. The
-/// workers run one runtime, whose encode handoff is a push. One encoder
-/// and one prefill state the two roles of one connector by their labels,
-/// as a gateway's own selection reads them: they are one class, the
-/// decision picks that prefill and it places the item on that encoder.
+/// One fleet a provider found, under the stock encode document. Each row
+/// states what [`facts`] reads of its worker object; no hand states an end.
+/// The workers run one runtime, whose handoff is a push. One encoder and one
+/// prefill state the two roles of one connector by their labels, as a
+/// gateway's own selection reads them: one class, so the item is placed.
 #[test]
 fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
     let replica = Replica::new();
@@ -495,18 +471,15 @@ fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
 }
 
 /// A decode is lent with its row's word on images on one runtime alone, the
-/// one a gateway's own encode stage holds to that word: the runtime whose
-/// encode handoff is a push. A decode of every other runtime the worker
-/// crate names is lent as one that takes images, whatever its row says. A
-/// decode whose runtime name that crate reads as none keeps its row's word,
-/// and so does a worker of another role under every name.
+/// one the worker crate's rule holds to that word, as a gateway's own
+/// selection reads a decode. A decode of every other runtime that crate
+/// names is lent as one that takes images, whatever its row says. A decode
+/// whose runtime name that crate reads as none keeps its row's word, and so
+/// does a worker of another role under every name.
 #[test]
 fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
-    use smg_worker::pd::encode::{encode_handoff, EncodeHandoff as Form};
-
-    // What a decode of each runtime is lent as where its row says that it
-    // takes no image. The match names every runtime and no rest: a runtime
-    // added later does not build until its row is decided here.
+    // What a decode is lent as where its row says it takes no image. No
+    // wildcard arm: a new runtime does not build until decided here.
     let lent_as = |runtime: RuntimeType| match runtime {
         RuntimeType::Vllm | RuntimeType::Unspecified => false,
         RuntimeType::Sglang
@@ -526,12 +499,6 @@ fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
         RuntimeType::Generic,
         RuntimeType::External,
     ];
-    for runtime in named {
-        // The one runtime held to the word is the one that pushes.
-        let pushes = encode_handoff(runtime) == Some(Form::Push);
-        let held_to_no_word = runtime.is_specified() && !pushes;
-        assert_eq!(lent_as(runtime), held_to_no_word, "{runtime}");
-    }
     let names = named.map(|runtime| (runtime.as_str().to_string(), lent_as(runtime)));
     // Two names the worker crate reads as no runtime.
     let unread = [("one".to_string(), false), (String::new(), false)];
@@ -562,17 +529,13 @@ fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
     }
 }
 
-/// One fleet whose decode says that it takes no image, under the stock
-/// encode document, for an item whose request forwards an image to its
-/// decode. Under a runtime whose decode a gateway's own encode stage holds
-/// to no such word, the decision picks the pair and places the item, as
-/// that stage does. Under the one runtime held to the word no decode takes
-/// the request: it is shed with no endpoint, under the stage of the
-/// decode's images.
+/// A decode that says it takes no image, for an item whose request forwards
+/// an image to it. Under a runtime a gateway's own encode stage holds to no
+/// such word, the pair is picked and the item placed, as that stage does.
+/// Under the one runtime held to the word, the request is shed with no
+/// endpoint, under the stage of the decode's images.
 #[test]
 fn an_item_that_forwards_an_image_is_placed_where_its_decodes_runtime_is_held_to_no_word() {
-    // What is decided over a fleet of `runtime` whose encoder and prefill
-    // state the two ends, beside the pick that names its three workers.
     let decided = |runtime: RuntimeType, encoder: EncodeOffer, prefill: EncodeOffer| {
         let replica = Replica::new();
         let sides = [

@@ -1,0 +1,17 @@
+# One budget of 1000 uncached input tokens a minute for the whole
+# admission, enforced. The profile reads no cache, so each prompt is
+# charged whole as uncached.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  uncached:
+    rate_limits:
+      - by: admission
+        uncached_tokens_per_minute: 1000
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: uncached

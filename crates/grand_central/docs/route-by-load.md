@@ -107,7 +107,7 @@ A request whose prompt size is not known when it is sent counts as `mean_prefill
 |---|---|
 | `kv_pressure_weight` | 0.15 |
 | `mean_prefill_tokens` | 1024 |
-| `default_throughput` | 2000 tokens a second, used when no worker reports a live rate |
+| `default_throughput` | 2000 tokens a second, always used for `single` and `decode` workers; other roles without a live rate use the eligible peer mean, falling back to this default |
 
 **`resident-work`** adds a worker's resident tokens and `request_tokens` for each of its requests.
 When no report counts resident tokens, it uses the counts of requests in flight.
@@ -179,7 +179,8 @@ Of the built-in stages, those are `least-load`, `least-cost` with a `sent.` term
 ## Keep workers from overfilling
 
 The `has-room` filter with a rule keeps only workers whose load is under a capacity you set.
-This spec adds one to the `least_load` preset's profile:
+This spec adds one to the filters of the `least_load` preset, in a profile named `default`.
+It writes no binding: one profile with no bindings takes every request that one worker answers alone, as [Bindings](write-a-spec.md#bindings) says.
 
 ```yaml
 apiVersion: smg.policy/v1

@@ -2,9 +2,9 @@
 //! outputs on every wire and the encode of an add-request allocate, pinned at
 //! today's counts, so the next change that adds a copy fails a test rather
 //! than moving a bench inside its noise. A separate executable, so it can
-//! declare the counting allocator the pin needs. `ZMQ_DECODE_COUNTED=<n>`
-//! runs the decode `n` times and exits, for a counter-based reading
-//! (`perf stat`).
+//! declare the counting allocator the pin needs. The counted modes that read
+//! the instructions of the same decodes and encodes stand in
+//! `instruction_counts`, an executable without it.
 
 #![expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 #![expect(
@@ -14,34 +14,18 @@
 
 mod common;
 
-use std::hint::black_box;
-
 use bytes::Bytes;
-use common::counting_alloc::{bytes, calls, Counting};
-use engine_zmq_client::{
-    codec::encode_msgpack,
-    protocol::{
-        sglang::{
-            output::BatchTokenIDSlimOutput,
-            request::{SglangRequest, TokenizedGenerateReqInput as SglangGenerate},
-            SglangLayout, SglangProtocol,
-        },
-        tokenspeed::{
-            output::BatchTokenIDOutSlim, request::TokenizedGenerateReqInput as TokenSpeedGenerate,
-            TokenSpeedProtocol,
-        },
-        trtllm::{request::TrtllmGenerateReqInput, TrtllmProtocol},
-        vllm::{
-            logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
-            output::{
-                decode_engine_core_outputs, EngineCoreFinishReason, EngineCoreOutput,
-                EngineCoreOutputs, RequestBatchOutputs,
-            },
-            request::EngineCoreRequest,
-            VllmProtocol,
-        },
-        EngineProtocol,
-    },
+use common::{
+    counting_alloc::{bytes, calls, Counting},
+    one_token_five_candidates, plain_step, sglang_add, slim_steps, tokenspeed_add, trtllm_add,
+    vllm_add,
+};
+use engine_zmq_client::protocol::{
+    sglang::{SglangLayout, SglangProtocol},
+    tokenspeed::TokenSpeedProtocol,
+    trtllm::TrtllmProtocol,
+    vllm::{logprobs::Logprobs, output::decode_engine_core_outputs, VllmProtocol},
+    EngineProtocol,
 };
 
 #[global_allocator]
@@ -52,35 +36,6 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = calls();
     let out = work();
     (out, calls() - before)
-}
-
-/// One engine step for one request: one new token with its logprob and five
-/// ranked candidates (the sampled token first, as the engine lists them).
-fn one_token_five_candidates() -> Vec<Bytes> {
-    let entries = (0..6)
-        .map(|rank| TokenLogprob {
-            token_id: 100 + rank,
-            logprob: -0.25 * (rank as f32 + 1.0),
-            rank: if rank == 0 { 7 } else { rank },
-        })
-        .collect();
-    let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "req-1".into(),
-            new_token_ids: vec![100],
-            new_logprobs: Some(Logprobs {
-                positions: vec![PositionLogprobs { entries }],
-            }),
-            finish_reason: Some(EngineCoreFinishReason::Length),
-            ..Default::default()
-        }],
-        scheduler_stats: None,
-        kv_transfer: None,
-        timestamp: 0.0,
-        finished_requests: None,
-    });
-    vec![Bytes::from(encode_msgpack(&outputs).expect("encode"))]
 }
 
 /// Decoding one output whose logprobs ride inline: the outputs vector, the
@@ -102,47 +57,6 @@ fn decoding_one_output_with_inline_logprobs_allocates_this_much() {
     assert_eq!(outputs[0].new_logprobs.as_ref().map(Logprobs::len), Some(1));
     eprintln!("allocation calls per decode: {allocations}");
     assert_eq!(allocations, 12, "allocation calls per decode");
-}
-
-/// `ZMQ_DECODE_COUNTED=<n>`: the decode `n` times, for a counter-based
-/// reading of the instructions per decode (the difference of two counts).
-#[test]
-fn counted_decodes() {
-    let Some(count) = std::env::var("ZMQ_DECODE_COUNTED")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    else {
-        return;
-    };
-    let frames = one_token_five_candidates();
-    for _ in 0..count {
-        black_box(decode_engine_core_outputs(black_box(&frames)).expect("decode"));
-    }
-}
-
-/// A request id of the length the gateway mints, numbered.
-fn request_id(index: usize) -> String {
-    format!("req-0123456789abcdef0123456789abcdef{index:06}")
-}
-
-/// One engine step of `outputs` plain outputs (one new token each, no
-/// logprobs, none finished) on the vLLM wire.
-fn plain_step(outputs: usize) -> Vec<Bytes> {
-    let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: (0..outputs)
-            .map(|index| EngineCoreOutput {
-                request_id: request_id(index).into(),
-                new_token_ids: vec![100 + index as u32],
-                ..Default::default()
-            })
-            .collect(),
-        scheduler_stats: None,
-        kv_transfer: None,
-        timestamp: 0.0,
-        finished_requests: None,
-    });
-    vec![Bytes::from(encode_msgpack(&outputs).expect("encode"))]
 }
 
 /// One warm decode, then the counted one: the batch and the allocation calls
@@ -223,44 +137,6 @@ fn decoding_a_slim_step_of_finished_outputs_copies_no_id() {
     );
 }
 
-/// The two slim wires' step of `outputs` outputs (one new token each, no
-/// logprobs), every output finished with `reason` when it is not empty: the
-/// first wire's batch, then the second's, each as its one frame.
-fn slim_steps(outputs: usize, reason: &str) -> (Vec<Bytes>, Vec<Bytes>) {
-    let reasons: Vec<String> = (0..outputs).map(|_| reason.to_string()).collect();
-    let zeros: Vec<u32> = vec![0; outputs];
-    let no_logprobs: Vec<Vec<f64>> = vec![Vec::new(); outputs];
-    let no_logprob_ids: Vec<Vec<u32>> = vec![Vec::new(); outputs];
-    let sglang = BatchTokenIDSlimOutput {
-        rids: (0..outputs).map(|index| request_id(index).into()).collect(),
-        output_ids: (0..outputs).map(|index| vec![100 + index as u32]).collect(),
-        finished_reasons: reasons.clone(),
-        finished_messages: vec![None; outputs],
-        finished_matched: vec![None; outputs],
-        prompt_tokens: zeros.clone(),
-        completion_tokens: zeros.clone(),
-        cached_tokens: zeros.clone(),
-        output_token_logprobs_val: no_logprobs.clone(),
-        output_token_logprobs_idx: no_logprob_ids.clone(),
-        ..Default::default()
-    };
-    let tokenspeed = BatchTokenIDOutSlim {
-        rids: (0..outputs).map(|index| request_id(index).into()).collect(),
-        output_ids: (0..outputs).map(|index| vec![100 + index as u32]).collect(),
-        finished_reasons: reasons,
-        prompt_tokens: zeros.clone(),
-        completion_tokens: zeros.clone(),
-        cached_tokens: zeros,
-        output_token_logprobs_val: no_logprobs,
-        output_token_logprobs_idx: no_logprob_ids,
-        ..Default::default()
-    };
-    (
-        vec![Bytes::from(encode_msgpack(&sglang).expect("encode"))],
-        vec![Bytes::from(encode_msgpack(&tokenspeed).expect("encode"))],
-    )
-}
-
 /// The allocation calls of one slim step's decode on each wire, the output
 /// count checked on both.
 fn slim_decode_allocations(outputs: usize, reason: &str) -> (usize, usize) {
@@ -290,19 +166,6 @@ const TOKENSPEED_SLIM_STEP_ALLOCATIONS: usize = 43;
 const SGLANG_SLIM_FINISHED_STEP_ALLOCATIONS: usize = 78;
 const TOKENSPEED_SLIM_FINISHED_STEP_ALLOCATIONS: usize = 76;
 
-/// The prompt of the encode pins: 8,192 token ids, a long prompt, spread over
-/// the id range so the ids take their usual three bytes each.
-const PINNED_PROMPT_TOKENS: u32 = 8192;
-
-fn prompt_ids() -> Vec<u32> {
-    (0..PINNED_PROMPT_TOKENS)
-        .map(|position| 1_000 + (position * 7_919) % 150_000)
-        .collect()
-}
-
-/// A request id of the length the gateway mints.
-const PINNED_REQUEST_ID: &str = "req-0123456789abcdef0123456789abcdef012345";
-
 /// One warm encode, then the counted one: the payload, the allocation calls
 /// and the bytes requested by one add-request encode on wire `P`.
 fn encode_allocations<P: EngineProtocol>(
@@ -330,22 +193,13 @@ fn encode_allocations<P: EngineProtocol>(
 #[test]
 fn encoding_an_add_request_allocates_once_on_every_wire() {
     let mut rows = Vec::new();
-    let request = EngineCoreRequest {
-        request_id: PINNED_REQUEST_ID.to_string(),
-        prompt_token_ids: Some(prompt_ids()),
-        sampling_params: Some(Default::default()),
-        ..Default::default()
-    };
+    let request = vllm_add();
     let (payload, allocations, bytes) =
         encode_allocations::<VllmProtocol>(&request, &Default::default());
     assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
     rows.push(("vllm", payload.len(), allocations, bytes));
 
-    let request = SglangRequest::Generate(SglangGenerate {
-        rid: PINNED_REQUEST_ID.to_string(),
-        input_ids: prompt_ids(),
-        ..Default::default()
-    });
+    let request = sglang_add();
     for tensor_aux_frames in [true, false] {
         let layout = SglangLayout { tensor_aux_frames };
         let (payload, allocations, bytes) = encode_allocations::<SglangProtocol>(&request, &layout);
@@ -358,21 +212,13 @@ fn encoding_an_add_request_allocates_once_on_every_wire() {
         rows.push((wire, payload.len(), allocations, bytes));
     }
 
-    let request = TokenSpeedGenerate {
-        rid: PINNED_REQUEST_ID.to_string(),
-        input_ids: prompt_ids(),
-        ..Default::default()
-    };
+    let request = tokenspeed_add();
     let (payload, allocations, bytes) =
         encode_allocations::<TokenSpeedProtocol>(&request, &Default::default());
     assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
     rows.push(("tokenspeed", payload.len(), allocations, bytes));
 
-    let request = TrtllmGenerateReqInput {
-        rid: PINNED_REQUEST_ID.to_string(),
-        input_ids: prompt_ids(),
-        ..Default::default()
-    };
+    let request = trtllm_add();
     let (payload, allocations, bytes) = encode_allocations::<TrtllmProtocol>(&request, &());
     assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
     rows.push(("trtllm", payload.len(), allocations, bytes));

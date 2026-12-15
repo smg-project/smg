@@ -105,6 +105,7 @@ pub fn release_reason() -> &'static [&'static str] {
             CommitFailed,
             Expired,
             WorkerRemoved,
+            Preempted,
         }
     )
 }
@@ -426,7 +427,8 @@ pub fn limit_amount() -> &'static [&'static str] {
             Tokens,
             OutputTokens,
             UncachedTokens,
-            CachedTokens
+            CachedTokens,
+            InputTokens
         }
     )
 }

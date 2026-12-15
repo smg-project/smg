@@ -1,18 +1,11 @@
-//! The cases of an encode request under a document whose `epd` bindings
-//! ask a fact of the request: which binding its pass runs under, and whose
-//! word answers for encoders the overload veto left none of.
-//! Its pair's decode side runs the decode profile of that binding.
-//! Its items are placed by that binding's encode profile.
+//! The first `epd` binding matching the model and all request fields supplies the pair
+//! and encode profiles. The same rule selects the pair for a request without items.
 
 use super::*;
-use crate::{engine::view::Header, stages::StageRegistry};
+use crate::{document::spec::ProfileNames, engine::view::Header, stages::StageRegistry};
 
-/// The document of [`engine`] with its binding stated three times. A
-/// prompt of 4,096 token ids or more pairs under the prefill profile
-/// `prefill-long`, a request that carries the header `x-tier: gold` under
-/// `prefill-gold`, and every other request under `prefill`: three copies
-/// of one profile. The three bindings name the one encode profile and the
-/// one decode profile. `sheds` says the overload block of all three.
+/// The long prompt match takes precedence over gold. All three bindings share
+/// the encode and decode profiles and the same overload rule.
 fn by_request(sheds: bool) -> PolicySpec {
     let mut text = serde_json::to_value(document()).expect("the spec serializes");
     let prefill = text["profiles"]["prefill"].clone();
@@ -31,7 +24,7 @@ fn by_request(sheds: bool) -> PolicySpec {
         text["profiles"][name] = prefill.clone();
         let mut binding = rest.clone();
         binding["match"] = asks;
-        binding["profiles"]["prefill"] = name.into();
+        binding["profile"]["prefill"] = name.into();
         bindings.push(binding);
     }
     bindings.push(rest);
@@ -43,18 +36,12 @@ fn by_request(sheds: bool) -> PolicySpec {
     serde_json::from_value(text).expect("a well-formed document")
 }
 
-/// The place of the profile `name` in `engine`, as a decision's trace says
-/// a profile: by the order of the profiles' names.
+/// A trace identifies a profile by its index in profile name order.
 pub(super) fn place_of(spec: &PolicySpec, name: &str) -> u16 {
     let at = spec.profiles.keys().position(|profile| profile == name);
     at.expect("a profile of the document") as u16
 }
 
-/// An encode request's pass runs under the binding its request takes: the
-/// first of its model's `epd` bindings whose every request field holds for
-/// it, by the prompt's size and by a header. The pick's trace names that
-/// binding's prefill profile, and each item's encoder is placed. A request
-/// with no item is its pair's alone, and takes its binding the same way.
 #[test]
 fn an_encode_requests_pass_runs_under_the_binding_its_request_takes() {
     let spec = by_request(false);
@@ -93,11 +80,7 @@ fn an_encode_requests_pass_runs_under_the_binding_its_request_takes() {
     }
 }
 
-/// Encoders the overload veto left none of are answered by the word of the
-/// binding the request takes. The model's bindings state one overload
-/// block, and no one binding is the model's. Where they steer, the item
-/// goes to the encoder that holds fewer requests, under each binding. Where
-/// they shed, the fleet is saturated, and the pair is not decided.
+/// When the overload veto leaves no encoder, a shedding binding reports saturation before pairing.
 #[test]
 fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
     let mut bed = Bed::new();
@@ -128,8 +111,7 @@ fn encoders_the_veto_left_none_of_follow_the_word_of_the_requests_binding() {
     }
 }
 
-/// A hard filter of a host's own. It refuses the first decode of a bed,
-/// and it says that it reads the request's text.
+/// This hard filter declares a text requirement even though it checks only the decode ID.
 #[derive(Debug)]
 pub(super) struct RefusesFirstDecode;
 
@@ -150,11 +132,7 @@ impl framework::Filter for RefusesFirstDecode {
     }
 }
 
-/// The document of [`engine`] with its binding stated twice. A prompt of
-/// 4,096 token ids or more pairs under the binding's own decode profile,
-/// `decode`. Every other request pairs under `decode-rest`, a copy of it
-/// with [`RefusesFirstDecode`]. The two bindings name the one encode
-/// profile and the one prefill profile.
+/// Only the decode profile varies. Below 4,096 tokens it includes `RefusesFirstDecode`.
 fn decodes_by_size() -> PolicySpec {
     let mut stated = document();
     let mut rest = stated.profiles["decode"].clone();
@@ -165,23 +143,15 @@ fn decodes_by_size() -> PolicySpec {
         min: Some(4096),
         max: None,
     });
-    let sides = &mut stated.bindings[0].profiles;
+    let Some(ProfileNames::Sides(sides)) = &mut stated.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
     sides.insert("decode".to_owned(), "decode-rest".to_owned());
     stated.bindings.insert(0, long);
     stated
 }
 
-/// A fact of the request chooses the decode profile of an encode request's
-/// pair. The pass decides the pair under the binding its request takes, so
-/// the pair's decode side runs that binding's decode profile, with an item
-/// and with none. Here the first decode of the bed holds no request and
-/// the second three. A long prompt's profile takes the first, and every
-/// other request's, which refuses the first, the second. A decode decided
-/// after its prefill runs the decode profile of the binding its call's
-/// request takes, and its trace names it. What a host feeds the model's
-/// decode side holds what each of the two profiles reads, and the later
-/// binding's reads the text. The profile that picked a pair's decode side
-/// is asked by the pair's request, and of no model alone.
+/// The model's decode needs include both profiles' requirements, even if only one needs text.
 #[test]
 fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair() {
     let spec = decodes_by_size();
@@ -196,7 +166,6 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
     for bed in [&mut carries, &mut bare] {
         bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 1, 3)];
     }
-    // A prompt's size, the row of its pair's decode and its decode profile.
     let by_size = [(4096, 0, "decode"), (4095, 1, "decode-rest")];
     for (bed, encoders) in [(&carries, 1), (&bare, 0)] {
         let (facts, pool) = bed.asked();
@@ -238,11 +207,7 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
     }
 }
 
-/// The document of [`engine`] with its binding stated twice. A prompt of
-/// 4,096 token ids or more has its items placed by the binding's own
-/// encode profile, `encode`. Every other request's items are placed by
-/// `encode-rest`, a copy of it with [`RefusesOne`]. The two bindings name
-/// the one prefill profile and the one decode profile.
+/// Only the encode profile varies. Below 4,096 tokens it includes `RefusesOne`.
 fn encodes_by_size() -> PolicySpec {
     let mut stated = document();
     let mut rest = stated.profiles["encode"].clone();
@@ -253,20 +218,15 @@ fn encodes_by_size() -> PolicySpec {
         min: Some(4096),
         max: None,
     });
-    let sides = &mut stated.bindings[0].profiles;
+    let Some(ProfileNames::Sides(sides)) = &mut stated.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
     sides.insert("encode".to_owned(), "encode-rest".to_owned());
     stated.bindings.insert(0, long);
     stated
 }
 
-/// A fact of the request chooses an encode request's encode profile. The
-/// pass runs under the binding its request takes, so each item is placed
-/// by that binding's encode profile. Here the first encoder of the bed
-/// holds no request and the second three. A long prompt's profile takes
-/// the first, and every other request's, which refuses the first, the
-/// second. A shed of the encode side is made under the profile of the
-/// request's own binding, and its trace names it: here no encoder is
-/// ready.
+/// With no ready encoder, the shed trace must still name the selected encode profile.
 #[test]
 fn a_fact_of_the_request_chooses_an_encode_requests_encode_profile() {
     let spec = encodes_by_size();
@@ -283,7 +243,6 @@ fn a_fact_of_the_request_chooses_an_encode_requests_encode_profile() {
         prompt_tokens: tokens,
         ..facts
     };
-    // A prompt's size, the row of its item's encoder and its encode profile.
     let by_size = [(4096, 0, "encode"), (4095, 1, "encode-rest")];
     for (tokens, encoder, _) in by_size {
         let (decision, placed) = bed.decide_asked(&engine, &sized(tokens), &pool);

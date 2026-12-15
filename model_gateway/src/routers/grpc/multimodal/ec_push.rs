@@ -22,6 +22,7 @@ use smg_worker::identity::basic::Worker;
 use uuid::Uuid;
 
 use crate::routers::{
+    common::placement::CountAtSend,
     error,
     grpc::{
         backend_client::get_backend_client,
@@ -58,46 +59,56 @@ impl PushEncodePlan {
     /// groups' prompts merge back on the anchor; a processor that edits tokens
     /// outside the anchors declines the merge, and the whole prompt goes to the
     /// one encoder instead. The returned guards own the pushed reservations
-    /// until the prefill/decode dispatch takes them.
+    /// until the prefill/decode dispatch takes them. The first encoder
+    /// called makes `count`.
     pub(crate) async fn encode(
         self,
         request: &mut ProtoGenerateRequest,
+        count: CountAtSend,
     ) -> Result<Vec<PushCleanup>, Response> {
-        if let Some(mut groups) = self
+        let Some(mut groups) = self
             .fanout
             .as_ref()
             .and_then(|fanout| images::split(request, &fanout.assignments, fanout.anchor))
-        {
-            let cleanups = futures::future::try_join_all(
-                groups
-                    .iter_mut()
-                    .map(|group| self.encode_on(group.worker.as_ref(), &mut group.request)),
-            )
-            .await?;
-            if let Some(merged) = images::merge(
-                request,
-                &groups,
-                self.fanout.as_ref().map(|fanout| fanout.anchor),
-            ) {
-                *request = merged;
-                return Ok(cleanups);
-            }
-            // A processor may update tokens outside the image anchor. Preserve its
-            // full-prompt behavior rather than guessing how to splice those edits.
-            tracing::debug!("Encoder prompt updates require single-worker encoding");
-            drop(cleanups);
+        else {
+            let cleanup = self
+                .encode_on(self.encoder.as_ref(), request, count)
+                .await?;
+            return Ok(vec![cleanup]);
+        };
+        // One leg per group, and one for the whole prompt below.
+        let mut legs = count.legs(groups.len() + 1);
+        let calls = groups
+            .iter_mut()
+            .zip(legs.by_ref())
+            .map(|(group, count)| self.encode_on(group.worker.as_ref(), &mut group.request, count));
+        let cleanups = futures::future::try_join_all(calls).await?;
+        if let Some(merged) = images::merge(
+            request,
+            &groups,
+            self.fanout.as_ref().map(|fanout| fanout.anchor),
+        ) {
+            *request = merged;
+            return Ok(cleanups);
         }
-        self.encode_on(self.encoder.as_ref(), request)
-            .await
-            .map(|cleanup| vec![cleanup])
+        // A processor may update tokens outside the image anchor. Preserve its
+        // full-prompt behavior rather than guessing how to splice those edits.
+        tracing::debug!("Encoder prompt updates require single-worker encoding");
+        drop(cleanups);
+        let count = legs.next().unwrap_or_default();
+        let cleanup = self
+            .encode_on(self.encoder.as_ref(), request, count)
+            .await?;
+        Ok(vec![cleanup])
     }
 
     /// Encode `request` (the built prompt, or one image group's share of it)
-    /// on `worker` and apply the completion to it.
+    /// on `worker` and apply the completion to it. The call makes `count`.
     async fn encode_on(
         &self,
         worker: &dyn Worker,
         request: &mut ProtoGenerateRequest,
+        count: CountAtSend,
     ) -> Result<PushCleanup, Response> {
         let ProtoGenerateRequest::Vllm(original) = request else {
             return Err(error::internal_error(
@@ -114,8 +125,9 @@ impl PushEncodePlan {
                 error::service_unavailable("ec_encoder_connection", "Encoder is not connected")
             })?;
         let mut client = backend.as_ref().clone();
+        let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
         let mut stream = client
-            .generate(ProtoGenerateRequest::Vllm(Box::new(encoder)))
+            .generate_with_cache_session(encoder, None, count)
             .await
             .map_err(|e| encode_start_failure(&e))?;
         while let Some(reply) = stream.next().await {

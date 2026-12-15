@@ -1,0 +1,883 @@
+#![expect(
+    clippy::unwrap_used,
+    reason = "unit test helpers panic on setup failure"
+)]
+
+use std::{
+    net::{SocketAddr, TcpListener as StdTcpListener},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{
+        header::{HeaderName, HeaderValue, CONTENT_TYPE, HOST},
+        Method, StatusCode,
+    },
+    response::IntoResponse,
+    routing::{get, post},
+    Extension, Json, Router as AxumRouter,
+};
+use axum_server::tls_rustls::RustlsConfig;
+use bytes::Bytes;
+use openai_protocol::{
+    chat::ChatCompletionRequest, model_card::ModelCard,
+    realtime_session::RealtimeSessionCreateRequest, transcription::TranscriptionRequest,
+};
+use openssl::{
+    asn1::Asn1Time,
+    bn::BigNum,
+    hash::MessageDigest,
+    pkey::PKey,
+    rsa::Rsa,
+    x509::{extension::SubjectAlternativeName, X509NameBuilder, X509},
+};
+use parking_lot::Mutex;
+use rustls::{
+    crypto::ring,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+    ServerConfig,
+};
+use serde_json::json;
+use smg_gateway_api::{
+    compiler::{BackendTlsTargetKey, CompiledBackendTls, CompiledGateway, CompiledGatewayState},
+    matcher::{
+        AppProtocol, BackendTarget, CompiledListener, CompiledRule, ListenerProtocol, PathMatcher,
+        RequestMatcher, RouteEntry, RouteTable, RouteTimeouts, ValueMatcher, WeightedBackend,
+        WeightedBackends,
+    },
+    snapshot_channel, ObjectKey,
+};
+use smg_service_discovery::EndpointSliceStore;
+use smg_worker::{
+    connection::backend_tls::BackendTlsPolicyConfig,
+    inference_pool::{InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+    labels::DISCOVERY_PROVIDER_LABEL,
+    test_support::no_health_check,
+};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+use super::{
+    tests::{fixed_status_upstream, streamed_request, streaming_router},
+    *,
+};
+use crate::{
+    config::{types::PolicyConfig, RouterConfig},
+    gateway_api::{
+        dispatcher::{GatewayApiDispatcher, GatewayApiDispatcherConfig},
+        runtime::inference_pool_router,
+        service_proxy::{ServiceProxy, ServiceProxyConfig},
+    },
+    middleware::{tenant_resolution::TenantResolutionState, RouteRequestMeta, TenantKey},
+    routers::{
+        common::test_support::fast_retry_config,
+        error::extract_error_code_from_response,
+        grpc::backend_client::BasicWorkerBuilder,
+        inference_pool::{InferencePoolScope, PoolTlsContext},
+    },
+    server::install_crypto_provider,
+};
+
+const MODEL: &str = "llama-3";
+
+fn pool_worker(url: &str, pool: Option<&str>) -> BasicWorker {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .model(ModelCard::new(MODEL))
+        .worker_type(WorkerType::Regular)
+        .health_config(no_health_check());
+    if let Some(pool) = pool {
+        builder = builder
+            .label(INFERENCE_POOL_LABEL, pool)
+            .label(DISCOVERY_PROVIDER_LABEL, INFERENCE_POOL_DISCOVERY_PROVIDER);
+    }
+    builder.build()
+}
+
+fn meta_with_scope(scope: Arc<InferencePoolScope>) -> TenantRequestMeta {
+    RouteRequestMeta::new(TenantKey::new("tenant-a")).with_extension(scope)
+}
+
+fn chat_request() -> Arc<ChatCompletionRequest> {
+    Arc::new(
+        serde_json::from_value(json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .unwrap(),
+    )
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "mock upstream server runs for the duration of the unit test"
+)]
+async fn tagged_upstream(tag: &'static str) -> (String, Arc<AtomicUsize>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    let post_handler = post(move || {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, "application/json")],
+                format!(r#"{{"pool_worker":"{tag}"}}"#),
+            )
+        }
+    });
+    let seen_get = Arc::clone(&hits);
+    let get_handler = get(move || {
+        let seen = Arc::clone(&seen_get);
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, "application/json")],
+                format!(r#"{{"pool_worker":"{tag}"}}"#),
+            )
+        }
+    });
+
+    let app = AxumRouter::new()
+        .route("/v1/chat/completions", post_handler.clone())
+        .route("/generate", post_handler.clone())
+        .route("/v1/audio/transcriptions", post_handler.clone())
+        .route("/v1/responses/{id}/cancel", post_handler)
+        .route("/get_server_info", get_handler);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), hits)
+}
+
+async fn body_text(resp: Response) -> String {
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_simple_and_get() {
+    let (url_a, hits_a) = tagged_upstream("a").await;
+    let (url_b, hits_b) = tagged_upstream("b").await;
+    let (url_c, hits_c) = tagged_upstream("c").await;
+    let (url_d, hits_d) = tagged_upstream("d").await;
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_a, Some("ml/pool-p")),
+            pool_worker(&url_b, Some("ml/pool-p")),
+            pool_worker(&url_c, Some("ml/pool-q")),
+            pool_worker(&url_d, None),
+        ],
+    );
+    router.retry_config = fast_retry_config(2);
+
+    let scope_p = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-p").unwrap(),
+        None,
+    ));
+    let scope_q = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-q").unwrap(),
+        None,
+    ));
+    let scope_empty = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-empty").unwrap(),
+        None,
+    ));
+    let meta_p = meta_with_scope(Arc::clone(&scope_p));
+    let meta_q = meta_with_scope(Arc::clone(&scope_q));
+    let meta_empty = meta_with_scope(Arc::clone(&scope_empty));
+
+    // 1. Typed chat: 50 requests to pool-p hit ONLY A & B, never C or D.
+    for _ in 0..50 {
+        let resp = router
+            .route_chat(None, &meta_p, chat_request(), MODEL)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst),
+        50
+    );
+    assert!(hits_a.load(Ordering::SeqCst) > 0);
+    assert!(hits_b.load(Ordering::SeqCst) > 0);
+    assert_eq!(hits_c.load(Ordering::SeqCst), 0);
+    assert_eq!(hits_d.load(Ordering::SeqCst), 0);
+
+    // 2. Typed chat to pool-q hits ONLY C.
+    for _ in 0..10 {
+        let resp = router
+            .route_chat(None, &meta_q, chat_request(), MODEL)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(hits_c.load(Ordering::SeqCst), 10);
+    assert_eq!(hits_d.load(Ordering::SeqCst), 0);
+
+    // 3. Empty pool fails closed with 503 inference_pool_unavailable (never 404).
+    let empty_resp = router
+        .route_chat(None, &meta_empty, chat_request(), MODEL)
+        .await;
+    assert_eq!(empty_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&empty_resp),
+        "inference_pool_unavailable"
+    );
+
+    // 4. Streamed pass-through stays strictly inside pool-p.
+    let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
+    for _ in 0..6 {
+        let mut req = streamed_request(&[br#"{"model":"llama-3","text":"hi"}"#]);
+        req.extensions_mut().insert(Arc::clone(&scope_p));
+        let resp = router
+            .route_streaming_request(req, "/generate", false)
+            .await
+            .expect("streamed response");
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst),
+        before_p + 6
+    );
+    assert_eq!(hits_c.load(Ordering::SeqCst), 10);
+    assert_eq!(hits_d.load(Ordering::SeqCst), 0);
+
+    // Streamed empty pool -> returns Err(req) (hands back to buffered path without touching C/D)
+    // while preserving the InferencePoolScope extension for buffered 503 refusal.
+    let mut empty_stream = streamed_request(&[br#"{"model":"llama-3","text":"hi"}"#]);
+    empty_stream
+        .extensions_mut()
+        .insert(Arc::clone(&scope_empty));
+    let returned = router
+        .route_streaming_request(empty_stream, "/generate", false)
+        .await
+        .expect_err("empty pool must not select out-of-pool worker on streaming path");
+    assert!(returned
+        .extensions()
+        .get::<Arc<InferencePoolScope>>()
+        .is_some());
+    assert_eq!(hits_c.load(Ordering::SeqCst), 10);
+    assert_eq!(hits_d.load(Ordering::SeqCst), 0);
+
+    // 5. Multipart transcription stays strictly inside pool-p.
+    let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
+    let tx_req = TranscriptionRequest {
+        model: MODEL.to_owned(),
+        ..Default::default()
+    };
+    for _ in 0..6 {
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_owned(),
+            content_type: Some("audio/wav".to_owned()),
+        };
+        let resp = router
+            .route_audio_transcriptions(None, &meta_p, &tx_req, audio, MODEL)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst),
+        before_p + 6
+    );
+    assert_eq!(hits_c.load(Ordering::SeqCst), 10);
+    assert_eq!(hits_d.load(Ordering::SeqCst), 0);
+
+    // Transcription empty pool -> 503 inference_pool_unavailable.
+    let audio = AudioFile {
+        bytes: Bytes::from_static(b"RIFF-clip"),
+        file_name: "clip.wav".to_owned(),
+        content_type: Some("audio/wav".to_owned()),
+    };
+    let resp = router
+        .route_audio_transcriptions(None, &meta_empty, &tx_req, audio, MODEL)
+        .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&resp),
+        "inference_pool_unavailable"
+    );
+
+    // 6. Simple POST (cancel_response) fans out strictly to pool-p (returning on first 2xx so
+    // 1..=2 pool-p workers observe it) and GET (get_server_info) hits one worker in pool-p (+1),
+    // never touching C or D.
+    let before_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
+    let resp = router.cancel_response(None, &meta_p, "resp-123").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut info_req = Request::builder()
+        .method(Method::GET)
+        .uri("/get_server_info")
+        .body(Body::empty())
+        .unwrap();
+    info_req.extensions_mut().insert(Arc::clone(&scope_p));
+    let resp = router.get_server_info(info_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after_p = hits_a.load(Ordering::SeqCst) + hits_b.load(Ordering::SeqCst);
+    assert!(
+        (before_p + 2..=before_p + 3).contains(&after_p),
+        "expected 2..=3 pool-p hits (1..=2 cancel + 1 get_server_info), got {}",
+        after_p - before_p
+    );
+    assert_eq!(hits_c.load(Ordering::SeqCst), 10);
+    assert_eq!(hits_d.load(Ordering::SeqCst), 0);
+
+    let resp = router.cancel_response(None, &meta_empty, "resp-123").await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&resp),
+        "inference_pool_unavailable"
+    );
+
+    // 7. Realtime routes fail closed with 501 inference_pool_route_unsupported.
+    let rt_req: RealtimeSessionCreateRequest =
+        serde_json::from_value(json!({ "type": "realtime", "model": MODEL })).unwrap();
+    let resp = router
+        .route_realtime_session(None, Some(&meta_p), &rt_req)
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        extract_error_code_from_response(&resp),
+        "inference_pool_route_unsupported"
+    );
+
+    let mut ws_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/realtime")
+        .body(Body::empty())
+        .unwrap();
+    ws_req.extensions_mut().insert(Arc::clone(&scope_p));
+    let resp = router.route_realtime_ws(ws_req, MODEL).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        extract_error_code_from_response(&resp),
+        "inference_pool_route_unsupported"
+    );
+
+    let mut rtc_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/realtime/calls")
+        .body(Body::empty())
+        .unwrap();
+    rtc_req.extensions_mut().insert(Arc::clone(&scope_p));
+    let resp = router.route_realtime_webrtc(rtc_req, MODEL).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(
+        extract_error_code_from_response(&resp),
+        "inference_pool_route_unsupported"
+    );
+}
+
+#[tokio::test]
+async fn retry_stays_inside_pool_and_ledger_does_not_retry_sole_pool_worker() {
+    let paths = ["/v1/chat/completions"];
+    let (url_a, hits_a) = fixed_status_upstream(&paths, StatusCode::INTERNAL_SERVER_ERROR).await;
+    let (url_b, hits_b) = tagged_upstream("b").await;
+    let (url_c, hits_c) = tagged_upstream("c").await;
+
+    // Pool-p has A (500) + B (200); Pool-q has C (200).
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_a, Some("ml/pool-p")),
+            pool_worker(&url_b, Some("ml/pool-p")),
+            pool_worker(&url_c, Some("ml/pool-q")),
+        ],
+    );
+    router.retry_config = fast_retry_config(3);
+
+    let scope_p = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-p").unwrap(),
+        None,
+    ));
+    let meta_p = meta_with_scope(scope_p);
+
+    // Two requests so round-robin starts on both A and B; retries from A must land on B, never C.
+    for _ in 0..4 {
+        let resp = router
+            .route_chat(None, &meta_p, chat_request(), MODEL)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_text(resp).await.contains(r#""pool_worker":"b""#));
+    }
+    assert!(hits_a.load(Ordering::SeqCst) > 0);
+    assert_eq!(hits_b.load(Ordering::SeqCst), 4);
+    assert_eq!(hits_c.load(Ordering::SeqCst), 0);
+
+    // Single-worker pool: A (500) is the ONLY worker in ml/pool-sole, while C (200) is healthy in
+    // another pool. AttemptLedger::settle must see 0 other workers in pool-sole and NOT retry A.
+    let (url_sole, hits_sole) =
+        fixed_status_upstream(&paths, StatusCode::INTERNAL_SERVER_ERROR).await;
+    let mut sole_router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_sole, Some("ml/pool-sole")),
+            pool_worker(&url_c, Some("ml/pool-q")),
+        ],
+    );
+    sole_router.retry_config = fast_retry_config(4);
+
+    let scope_sole = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-sole").unwrap(),
+        None,
+    ));
+    let resp = sole_router
+        .route_chat(None, &meta_with_scope(scope_sole), chat_request(), MODEL)
+        .await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        hits_sole.load(Ordering::SeqCst),
+        1,
+        "sole pool worker must not be retried just because a worker exists in another pool"
+    );
+    assert_eq!(hits_c.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Debug)]
+struct RecordingResolver {
+    key: Arc<CertifiedKey>,
+    observed_sni: Arc<Mutex<Option<String>>>,
+}
+
+impl ResolvesServerCert for RecordingResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        *self.observed_sni.lock() = client_hello.server_name().map(str::to_owned);
+        Some(Arc::clone(&self.key))
+    }
+}
+
+fn generate_self_signed_backend_cert(
+    dns_san: &str,
+) -> (Vec<u8>, CertificateDer<'static>, PrivateKeyDer<'static>) {
+    let rsa = Rsa::generate(2048).unwrap();
+    let pkey = PKey::from_rsa(rsa).unwrap();
+
+    let mut name_builder = X509NameBuilder::new().unwrap();
+    name_builder.append_entry_by_text("CN", dns_san).unwrap();
+    let name = name_builder.build();
+
+    let mut cert_builder = X509::builder().unwrap();
+    cert_builder.set_version(2).unwrap();
+    let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+    cert_builder.set_serial_number(&serial).unwrap();
+    cert_builder.set_subject_name(&name).unwrap();
+    cert_builder.set_issuer_name(&name).unwrap();
+    cert_builder.set_pubkey(&pkey).unwrap();
+    cert_builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    cert_builder
+        .set_not_after(&Asn1Time::days_from_now(7).unwrap())
+        .unwrap();
+
+    let san = SubjectAlternativeName::new()
+        .dns(dns_san)
+        .build(&cert_builder.x509v3_context(None, None))
+        .unwrap();
+    cert_builder.append_extension(san).unwrap();
+    cert_builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+
+    let cert = cert_builder.build();
+    let cert_pem = cert.to_pem().unwrap();
+    let cert_der = CertificateDer::from(cert.to_der().unwrap());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        pkey.private_key_to_pkcs8().unwrap(),
+    ));
+    (cert_pem, cert_der, key_der)
+}
+
+struct TlsUpstream {
+    addr: SocketAddr,
+    ca_pem: Vec<u8>,
+    observed_sni: Arc<Mutex<Option<String>>>,
+    hits: Arc<AtomicUsize>,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "mock HTTPS upstream runs for the duration of the unit test"
+)]
+fn spawn_tls_upstream(dns_san: &str, tag: &'static str) -> TlsUpstream {
+    install_crypto_provider();
+    let (ca_pem, cert_der, key_der) = generate_self_signed_backend_cert(dns_san);
+    let signing_key = ring::sign::any_supported_type(&key_der).unwrap();
+    let certified_key = Arc::new(CertifiedKey::new(vec![cert_der], signing_key));
+    let observed_sni = Arc::new(Mutex::new(None));
+    let hits = Arc::new(AtomicUsize::new(0));
+
+    let mut server_tls = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(RecordingResolver {
+            key: certified_key,
+            observed_sni: Arc::clone(&observed_sni),
+        }));
+    server_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let rustls_config = RustlsConfig::from_config(Arc::new(server_tls));
+
+    let seen = Arc::clone(&hits);
+    let app = AxumRouter::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let seen = Arc::clone(&seen);
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    format!(r#"{{"tls_backend":"{tag}"}}"#),
+                )
+            }
+        }),
+    );
+
+    let std_listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    std_listener.set_nonblocking(true).unwrap();
+    let addr = std_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum_server::from_tcp_rustls(std_listener, rustls_config)
+            .unwrap()
+            .serve(app.into_make_service())
+            .await;
+    });
+
+    TlsUpstream {
+        addr,
+        ca_pem,
+        observed_sni,
+        hits,
+    }
+}
+
+#[tokio::test]
+async fn backend_tls_enforces_sni_and_ca_on_ip_worker_and_fails_closed_on_untrusted_cert() {
+    let TlsUpstream {
+        addr,
+        ca_pem,
+        observed_sni,
+        hits,
+    } = spawn_tls_upstream("backend.internal", "tls-worker");
+    // Discovered Pod workers carry plaintext `http://<pod-ip>:<port>` URLs.
+    let worker_url = format!("http://{addr}");
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![pool_worker(&worker_url, Some("ml/tls-pool"))],
+    );
+    router.retry_config = fast_retry_config(1);
+
+    // Matching CA + SNI -> 200 OK over HTTPS with wire SNI == "backend.internal".
+    let good_policy = BackendTlsPolicyConfig {
+        ca_certificates: vec![ca_pem],
+        use_well_known_roots: false,
+        sni_hostname: Some("backend.internal".to_owned()),
+        subject_alt_names: vec![],
+        client_identity: None,
+    };
+    let good_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "tls-pool").unwrap(),
+        Some(Arc::new(PoolTlsContext::new(good_policy).unwrap())),
+    ));
+    let resp = router
+        .route_chat(None, &meta_with_scope(good_scope), chat_request(), MODEL)
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_text(resp)
+        .await
+        .contains(r#""tls_backend":"tls-worker""#));
+    assert_eq!(observed_sni.lock().as_deref(), Some("backend.internal"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Wrong CA -> fail closed with 502 BAD_GATEWAY, never downgrading to plaintext.
+    let (other_ca_pem, _, _) = generate_self_signed_backend_cert("backend.internal");
+    let bad_policy = BackendTlsPolicyConfig {
+        ca_certificates: vec![other_ca_pem],
+        use_well_known_roots: false,
+        sni_hostname: Some("backend.internal".to_owned()),
+        subject_alt_names: vec![],
+        client_identity: None,
+    };
+    let bad_scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "tls-pool").unwrap(),
+        Some(Arc::new(PoolTlsContext::new(bad_policy).unwrap())),
+    ));
+    let resp = router
+        .route_chat(None, &meta_with_scope(bad_scope), chat_request(), MODEL)
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+fn header_pool_entry(header_value: &str, pool_name: &str) -> RouteEntry {
+    RouteEntry {
+        rule: Arc::new(CompiledRule {
+            route: ObjectKey::new("ml", format!("route-{pool_name}")),
+            route_created: None,
+            rule_index: 0,
+            rule_name: None,
+            filters: vec![],
+            backends: WeightedBackends::new(vec![WeightedBackend {
+                weight: 1,
+                target: Some(BackendTarget::InferencePool {
+                    namespace: "ml".to_owned(),
+                    name: pool_name.to_owned(),
+                    app_protocol: AppProtocol::Http,
+                    filters: Arc::from([]),
+                }),
+            }]),
+            timeouts: RouteTimeouts::default(),
+            retry: None,
+        }),
+        match_index: 0,
+        matcher: RequestMatcher {
+            path: PathMatcher::Exact("/v1/chat/completions".to_owned()),
+            headers: vec![(
+                HeaderName::from_static("x-pool"),
+                ValueMatcher::Exact(header_value.to_owned()),
+            )],
+            query_params: vec![],
+            method: Some(Method::POST),
+        },
+        hostnames: vec!["api.example.com".to_owned()],
+    }
+}
+
+#[tokio::test]
+async fn end_to_end_dispatcher_to_http_router_isolates_two_pools_and_enforces_backend_tls() {
+    let (url_alpha, hits_alpha) = tagged_upstream("alpha").await;
+    let TlsUpstream {
+        addr: tls_addr,
+        ca_pem: tls_ca_pem,
+        observed_sni,
+        hits: hits_beta,
+    } = spawn_tls_upstream("beta.internal", "beta-tls");
+    let url_beta = format!("http://{tls_addr}");
+
+    let mut http_router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_alpha, Some("ml/pool-alpha")),
+            pool_worker(&url_beta, Some("ml/pool-beta")),
+        ],
+    );
+    http_router.retry_config = fast_retry_config(1);
+    let http_router = Arc::new(http_router);
+
+    // Wire an Axum data router through TenantResolutionState middleware -> HttpRouter::route_chat,
+    // wrapped in `inference_pool_router(...)`, matching server.rs + runtime.rs.
+    let tenant_state = TenantResolutionState::new(&RouterConfig::default()).unwrap();
+    let router_for_handler = Arc::clone(&http_router);
+    let raw_data = AxumRouter::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |Extension(meta): Extension<TenantRequestMeta>,
+                      Json(body): Json<ChatCompletionRequest>| {
+                    let r = Arc::clone(&router_for_handler);
+                    async move {
+                        let model = body.model.clone();
+                        r.route_chat(None, &meta, Arc::new(body), &model).await
+                    }
+                },
+            ),
+        )
+        .route(
+            "/get_server_info",
+            get(|| async { StatusCode::OK.into_response() }),
+        )
+        .layer(tenant_state.layer());
+    let data_router = inference_pool_router(raw_data);
+
+    // Build GatewayApiDispatcher with three InferencePool routes + BackendTLSPolicy on pool-beta.
+    let gw_key = ObjectKey::new("ml", "gw");
+    let listener = CompiledListener::new(
+        gw_key.clone(),
+        "http".to_owned(),
+        8080,
+        ListenerProtocol::Http,
+        None,
+        None,
+        vec![
+            header_pool_entry("alpha", "pool-alpha"),
+            header_pool_entry("beta", "pool-beta"),
+            header_pool_entry("empty", "pool-empty"),
+        ],
+    );
+    let mut state = CompiledGatewayState {
+        routes: RouteTable::new(vec![listener]),
+        gateways: vec![CompiledGateway {
+            key: gw_key,
+            backend_client_certificate: None,
+            backend_client_certificate_error: None,
+        }],
+        ..Default::default()
+    };
+    state.backend_tls.insert(
+        BackendTlsTargetKey::inference_pool("ml", "pool-beta", None),
+        Ok(Arc::new(CompiledBackendTls::new(
+            vec![tls_ca_pem],
+            false,
+            "beta.internal".to_owned(),
+            vec![],
+            None,
+        ))),
+    );
+
+    let (tx, rx) = snapshot_channel();
+    tx.publish(state);
+    let proxy = ServiceProxy::new(ServiceProxyConfig::default()).unwrap();
+    let dispatcher = Arc::new(GatewayApiDispatcher::new(
+        rx,
+        Arc::new(EndpointSliceStore::new()),
+        proxy,
+        Some(data_router),
+        GatewayApiDispatcherConfig::default(),
+    ));
+
+    let send_chat = |pool_header: &str| {
+        let dispatcher = Arc::clone(&dispatcher);
+        let pool_header = pool_header.to_owned();
+        async move {
+            let body = serde_json::to_vec(&json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(HOST, HeaderValue::from_static("api.example.com"))
+                .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+                .header("x-pool", pool_header)
+                .body(Body::from(body))
+                .unwrap();
+            dispatcher.dispatch(8080, req).await
+        }
+    };
+
+    // Alpha hits only alpha plaintext worker.
+    let resp_alpha = send_chat("alpha").await;
+    assert_eq!(resp_alpha.status(), StatusCode::OK);
+    assert!(body_text(resp_alpha)
+        .await
+        .contains(r#""pool_worker":"alpha""#));
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 0);
+
+    // Beta hits only beta HTTPS worker with verified CA & SNI == "beta.internal".
+    let resp_beta = send_chat("beta").await;
+    assert_eq!(resp_beta.status(), StatusCode::OK);
+    assert!(body_text(resp_beta)
+        .await
+        .contains(r#""tls_backend":"beta-tls""#));
+    assert_eq!(observed_sni.lock().as_deref(), Some("beta.internal"));
+    assert_eq!(hits_beta.load(Ordering::SeqCst), 1);
+    assert_eq!(hits_alpha.load(Ordering::SeqCst), 1);
+
+    // Empty pool fails closed with 503 inference_pool_unavailable.
+    let resp_empty = send_chat("empty").await;
+    assert_eq!(resp_empty.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&resp_empty),
+        "inference_pool_unavailable"
+    );
+
+    // Non-allowlisted path directly on inference_pool_router returns 404.
+    let probe = AxumRouter::new().route(
+        "/get_server_info",
+        get(|| async { StatusCode::OK.into_response() }),
+    );
+    let gated = inference_pool_router(probe);
+    let resp_not_allowed = gated
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/get_server_info")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_not_allowed.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        extract_error_code_from_response(&resp_not_allowed),
+        "route_not_available_for_inference_pool"
+    );
+}
+
+#[tokio::test]
+async fn scoped_overload_shed_fires_for_typed_and_transcription_despite_free_worker_in_other_pool()
+{
+    use crate::routers::common::overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE;
+
+    let (url_p, _hits_p) = tagged_upstream("p").await;
+    let (url_q, _hits_q) = tagged_upstream("q").await;
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_p, Some("ml/pool-p")),
+            pool_worker(&url_q, Some("ml/pool-q")),
+        ],
+    );
+    let mut marked = false;
+    for worker in router.worker_registry.get_all() {
+        if worker.url() == url_p {
+            assert!(router.worker_registry.set_worker_overloaded(&worker, true));
+            marked = true;
+        }
+    }
+    assert!(marked, "expected pool-p worker in registry");
+    router.worker_registry.set_overload_shed(true);
+
+    let scope_p = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-p").unwrap(),
+        None,
+    ));
+    let meta_p = meta_with_scope(scope_p);
+
+    // Typed chat completions scoped to overloaded pool-p must shed with
+    // worker_overload_protection_shed (not plain no_available_workers).
+    let chat_resp = router
+        .route_chat(None, &meta_p, chat_request(), MODEL)
+        .await;
+    assert_eq!(chat_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&chat_resp),
+        WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+
+    // Multipart transcription scoped to overloaded pool-p must also shed.
+    let tx_req = TranscriptionRequest {
+        model: MODEL.to_owned(),
+        ..Default::default()
+    };
+    let audio = AudioFile {
+        bytes: Bytes::from_static(b"RIFF-clip"),
+        file_name: "clip.wav".to_owned(),
+        content_type: Some("audio/wav".to_owned()),
+    };
+    let tx_resp = router
+        .route_audio_transcriptions(None, &meta_p, &tx_req, audio, MODEL)
+        .await;
+    assert_eq!(tx_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&tx_resp),
+        WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+}

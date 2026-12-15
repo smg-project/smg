@@ -38,6 +38,7 @@ impl From<ReleaseReason> for proto::released::Reason {
             ReleaseReason::CommitFailed => Self::CommitFailed,
             ReleaseReason::Expired => Self::Expired,
             ReleaseReason::WorkerRemoved => Self::WorkerRemoved,
+            ReleaseReason::Preempted => Self::Preempted,
         }
     }
 }

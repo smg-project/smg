@@ -46,6 +46,7 @@ use crate::{
 
 mod admitted;
 mod canary;
+mod credited;
 mod labelled;
 mod named;
 mod sessions;
@@ -475,7 +476,7 @@ fn shadowed_encode_document() -> PolicySpec {
       },
       "bindings": [
         { "plan": "epd",
-          "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+          "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
           "shadow": { "prefill": "next", "decode": "next" } }
       ]
     }"#;
@@ -960,7 +961,7 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
 /// over workers that state nothing.
 #[test]
 fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_that_state_none() {
-    let answers = |stated: DemandFacts| {
+    let answers = |stated: DemandFacts<()>| {
         let store = encode_store();
         let objects = holder(&store);
         for member in [
@@ -981,6 +982,7 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
         window: 16,
         decoding: 3,
         realtime: true,
+        support: (),
     };
     let (pairs, encoders) = answers(stated);
     assert_eq!(
@@ -1145,9 +1147,9 @@ fn an_encode_requests_items_go_by_the_encode_profile_of_the_binding_its_frame_fi
               "turns":{"filter":["healthy"],"pick":"round-robin"}},
             "bindings":[
               {"match":{"prompt_tokens":{"min":1024}},"plan":"epd",
-               "profiles":{"encode":"turns","prefill":"first","decode":"first"}},
+               "profile":{"encode":"turns","prefill":"first","decode":"first"}},
               {"plan":"epd",
-               "profiles":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
+               "profile":{"encode":"first","prefill":"first","decode":"first"}}]}"#,
     )
     .expect("a well-formed document");
     let catalog = Controller::served_catalog(StageRegistry::builtin());

@@ -595,7 +595,7 @@ fn a_labelled_pair_is_placed_among_the_workers_that_carry_its_labels() {
         document.view.labels.push("tier=gold".to_owned());
         let binding = document.bindings.first_mut();
         let binding = binding.expect("the presets' binding");
-        binding.matcher.labels.push("tier=gold".to_owned());
+        binding.labels.push("tier=gold".to_owned());
         let stages = RouterConfig::default().stage_table(None);
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);

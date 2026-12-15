@@ -1,10 +1,12 @@
 //! `best-fit`: at every turn of a band, the ticket of the band's first
-//! tickets whose part leaves the least room on the tightest load limit
-//! goes, and a tie goes to the earlier one.
+//! tickets whose part leaves the least of a worker's own room on its tightest
+//! load limit goes, and a tie goes to the earlier one. Nobody passes a starved
+//! ticket: those first tickets end at one that waited its entry's
+//! threshold.
 //!
 //! The order keeps nothing beside the arrivals. A ticket's part states the
-//! numbers that its admission's load limits book it by, and the room says
-//! which load limit is the tightest at a turn ([`Room::measure`]). So the
+//! numbers that its admission's load limits count it by, and the room says
+//! which worker's room it is set against at a turn ([`Room::measure`]). So the
 //! order reads no new fact of a request, and a ticket's record keeps
 //! nothing for it.
 //!
@@ -18,7 +20,7 @@ use std::cmp::Reverse;
 use rustc_hash::FxHashMap;
 
 use super::{
-    order::{Asks, Chooses, Key, Look, Order, REACH},
+    order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
     Part, Room, Ticket,
 };
 
@@ -59,34 +61,69 @@ pub(super) struct BestFit {
     /// The number behind the last ticket read: the band's next ticket has
     /// that number, or a later one.
     behind: u64,
-    /// Whether the band holds no ticket behind the reach.
+    /// Whether the reach has ended: the band holds no ticket behind it,
+    /// or the next one is starved.
     whole: bool,
     /// The place in `reach` of the ticket the last turn gave.
     given: usize,
     /// How many bookings lost their room.
     gone: usize,
+    /// Which tickets are starved at the pass's instant ([`Starved`]):
+    /// taken at the pass's first fill, the first to hear its asks.
+    starved: Option<Starved>,
 }
 
 impl BestFit {
     /// Reads the band's next tickets into the free places of the reach:
     /// all 32 at a pass's first turn, and one behind each turn that
     /// booked. Each ticket is read off the file once a pass.
+    ///
+    /// Nobody passes a starved ticket: the reach ends at the first ticket
+    /// that waited its entry's `starvation_threshold_ms`, as the walk of
+    /// `first-fit` does. Each ticket is asked its age as it is read, one
+    /// compare of its issue time with one time of the pass. The band's
+    /// first ticket may be the younger one: a new leader files an older
+    /// leader's ticket ahead of its own, with its age counted from that
+    /// filing.
+    ///
+    /// The pass's band is the order's first ([`super::File::chosen`]), so
+    /// its tickets stand at the order's head. A pass's first fill reads
+    /// them from there, with no search of the order. A later one searches
+    /// for its place once, behind the last ticket read. Either walk ends
+    /// at the first ticket of another band: the key says its band.
     #[inline(always)]
-    fn fill(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>, band: i32) {
+    fn fill(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>, asks: Asks) {
         if self.whole || self.held == REACH {
             return;
         }
-        let next = (Reverse(band), self.behind)..=(Reverse(band), u64::MAX);
-        let mut next = order.range(next);
+        let (band, ..) = asks;
+        let starved = *self.starved.get_or_insert_with(|| Starved::of(asks));
+        let mut next = if self.behind == u64::MIN {
+            debug_assert!(
+                order.first().is_none_or(|at| at.0 == Reverse(band)),
+                "a pass of another band than the order's first"
+            );
+            order.range(..)
+        } else {
+            order.range((Reverse(band), self.behind)..)
+        };
         while let Some(free) = self.reach.get_mut(self.held) {
-            let Some(&(_, id)) = next.next() else {
+            let Some(&(Reverse(of), id)) = next.next() else {
                 self.whole = true;
                 return;
             };
+            if of != band {
+                self.whole = true;
+                return;
+            }
             self.behind = id.saturating_add(1);
             let Some(ticket) = tickets.get(&id) else {
                 continue;
             };
+            if starved.at(ticket.issued) {
+                self.whole = true;
+                return;
+            }
             *free = Read {
                 id,
                 part: ticket.part,
@@ -114,6 +151,7 @@ impl Chooses for BestFit {
             whole: false,
             given: 0,
             gone: 0,
+            starved: None,
         }
     }
 
@@ -122,7 +160,7 @@ impl Chooses for BestFit {
     /// ([`Room::candidate`]) and leaves the least room on the measure load
     /// limit ([`Room::measure`]). A tie stays with the earliest. The
     /// measure is read once a turn, ahead of the walk, and no look writes
-    /// a sum.
+    /// a count.
     ///
     /// A measure that stands at its ceiling ends the turn: no part fits
     /// there, so no ticket is read and none gets a look. That is the turn
@@ -136,23 +174,24 @@ impl Chooses for BestFit {
     /// look either. So a turn looks at the tickets that can fit and would
     /// better its choice, and an ask is 32 looks at the most.
     ///
-    /// Each ask chooses again: the turn ahead of it booked a part, so the
-    /// load limits' sums moved and the tightest of them may be another.
+    /// Each ask chooses again: the turn ahead of it took a worker's room,
+    /// so the measure may be another worker's.
     /// A ticket whose booking lost its room is passed for the rest of the
     /// pass ([`Self::went`]). The pass ends at the first ask that finds
     /// no ticket to give, and once 32 bookings lost their room. No look
-    /// reads a clock: the pass asked the band's earliest ticket its age
-    /// ahead of the order.
+    /// reads a clock: each ticket was asked its age as the pass read it
+    /// into the reach ([`Self::fill`]).
     #[inline(always)]
     fn next<'t>(
         &mut self,
         order: &Order,
         tickets: &'t mut FxHashMap<u64, Ticket>,
         room: &dyn Room,
-        (band, ..): Asks,
+        asks: Asks,
     ) -> Look<'t> {
-        // Nothing is left to give where the band holds no ticket behind
-        // the reach and each one in it lost its room: no measure is read.
+        let (band, ..) = asks;
+        // Nothing is left to give where the reach has ended and each
+        // ticket in it lost its room: no measure is read.
         if self.gone == REACH || (self.whole && self.held == self.gone) {
             return Look::End;
         }
@@ -160,7 +199,7 @@ impl Chooses for BestFit {
         if measure.full() {
             return Look::End;
         }
-        self.fill(order, tickets, band);
+        self.fill(order, tickets, asks);
         let (mut least, mut best) = (f64::INFINITY, None);
         for (at, read) in self.reach.iter().take(self.held).enumerate() {
             if read.lost {

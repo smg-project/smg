@@ -36,7 +36,7 @@ impl HeaderRead for Noted<'_> {
     }
 }
 
-/// A document whose binding takes its routing value from [`KEY`], then a
+/// A document that takes its routing value from [`KEY`], then a
 /// client's value from `x-client`. Its view lists `x-tier` and then
 /// [`KEY`]. The lineage suffixes stay on the value or leave it.
 fn shown(strip_lineage: bool) -> InProcess {
@@ -47,7 +47,7 @@ fn shown(strip_lineage: bool) -> InProcess {
         client,
         ..KeySourceSpec::default()
     };
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![header(KEY, false), header("x-client", true)],
         strip_lineage,
     });
@@ -206,7 +206,7 @@ fn a_name_no_map_of_headers_holds_is_read_by_its_text() {
     assert!(parsed.is_err(), "no map of headers holds the name");
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.view.headers = vec![long.clone()];
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some(long.clone()),
             ..KeySourceSpec::default()

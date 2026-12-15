@@ -618,14 +618,34 @@ fn gateway_tls_frontend_round_trips() {
                 "tls": {
                     "validation": {
                         "mode": "AllowInsecureFallback",
-                        "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "alt-ca"}]
+                        "caCertificateRefs": [{
+                            "group": "",
+                            "kind": "ConfigMap",
+                            "name": "alt-ca",
+                            "namespace": "certs"
+                        }]
                     }
                 }
             }]
         }
     });
     let tls: GatewayTlsConfig = serde_json::from_value(fixture.clone()).unwrap();
-    assert!(tls.frontend.is_some());
+    let frontend = tls.frontend.as_ref().unwrap();
+    let default_val = frontend.default.validation.as_ref().unwrap();
+    assert_eq!(default_val.mode.as_deref(), Some("AllowValidOnly"));
+    assert_eq!(default_val.ca_certificate_refs.len(), 1);
+    assert_eq!(default_val.ca_certificate_refs[0].group, "");
+    assert_eq!(default_val.ca_certificate_refs[0].kind, "ConfigMap");
+    assert_eq!(default_val.ca_certificate_refs[0].name, "client-ca");
+    assert_eq!(default_val.ca_certificate_refs[0].namespace, None);
+    assert_eq!(frontend.per_port.len(), 1);
+    assert_eq!(frontend.per_port[0].port, 8443);
+    let per_port_val = frontend.per_port[0].tls.validation.as_ref().unwrap();
+    assert_eq!(per_port_val.mode.as_deref(), Some("AllowInsecureFallback"));
+    assert_eq!(
+        per_port_val.ca_certificate_refs[0].namespace.as_deref(),
+        Some("certs")
+    );
     assert_eq!(
         tls.backend
             .as_ref()
@@ -635,6 +655,39 @@ fn gateway_tls_frontend_round_trips() {
     );
     let out = serde_json::to_value(&tls).unwrap();
     assert_eq!(out, fixture);
+
+    // Unknown fields inside `spec.tls.frontend` deserialize cleanly.
+    let with_unknown = serde_json::json!({
+        "frontend": {
+            "futureTopLevel": true,
+            "default": {
+                "futureDefaultField": "ignored",
+                "validation": {
+                    "caCertificateRefs": [{"kind": "ConfigMap", "name": "client-ca", "futureRef": 1}],
+                    "futureValidationField": "ignored"
+                }
+            },
+            "perPort": [{
+                "port": 8443,
+                "futurePortField": "ignored",
+                "tls": {}
+            }]
+        }
+    });
+    let parsed: GatewayTlsConfig = serde_json::from_value(with_unknown).unwrap();
+    let parsed_fe = parsed.frontend.as_ref().unwrap();
+    assert_eq!(
+        parsed_fe
+            .default
+            .validation
+            .as_ref()
+            .unwrap()
+            .ca_certificate_refs[0]
+            .name,
+        "client-ca"
+    );
+    assert_eq!(parsed_fe.per_port[0].port, 8443);
+    assert!(parsed_fe.per_port[0].tls.is_empty());
 }
 
 #[test]
