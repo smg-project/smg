@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use rustc_hash::FxHashMap;
 
-use super::{bigram_bit, char_len, one_char, whole_char, Preformed, Raws, BIGRAM_BITS_PER_PAIR};
+use super::{
+    bigram_bit, char_len, fragment_eq, one_char, whole_char, Preformed, Raws, BIGRAM_BITS_PER_PAIR,
+};
 use crate::native::merge::MergeTable;
 
 /// What `whole_char` answers, read through `str::from_utf8`: the character
@@ -323,4 +325,22 @@ fn a_pair_is_inside_one_token() {
     assert_eq!(*analysis.bigrams, *filter);
     assert!(analysis.joinable(u32::from('a'), u32::from('b')));
     assert!(analysis.joinable(u32::from('d'), u32::from('文')));
+}
+
+/// `fragment_eq` accepts equal slices and rejects a shorter slice or one
+/// differing at any byte position, across lengths 0 to 20.
+#[test]
+fn fragment_eq_checks_length_and_every_byte() {
+    for len in 0..=20usize {
+        let a: Vec<u8> = (0..len).map(|i| b'a' + (i as u8)).collect();
+        assert!(fragment_eq(&a, &a), "len {len}");
+        if len > 0 {
+            assert!(!fragment_eq(&a, &a[..len - 1]), "len {len}");
+        }
+        for pos in 0..len {
+            let mut b = a.clone();
+            b[pos] ^= 1;
+            assert!(!fragment_eq(&a, &b), "len {len} pos {pos}");
+        }
+    }
 }

@@ -479,6 +479,24 @@ impl InForce {
         );
     }
 
+    /// Warns of each binding an earlier one hides
+    /// ([`Engine::hidden_bindings`](crate::engine::Engine::hidden_bindings)), by place from zero.
+    fn warn_of_hidden_bindings(spec: &AppliedSpec) {
+        let hidden = spec.engine().hidden_bindings();
+        if hidden.is_empty() {
+            return;
+        }
+        let places: Vec<String> = hidden
+            .iter()
+            .map(|(binding, first)| format!("{binding} behind {first}"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding stands behind one of its plan that asks nothing of a request and matches every model it matches: that one takes each of its requests, so write it first or remove it"
+        );
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
@@ -1061,7 +1079,8 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, one for a pair's binding behind a `single` one, one for the values
+    /// of its binding can key, one for a pair's binding behind a `single` one, one for a binding
+    /// an earlier one hides, one for the values
     /// of its priority table no request can claim, and one where a queue permits eviction with
     /// `preemptible` but no higher queue sets `can_preempt: true`.
     /// It then logs an admission's `share` of `auto` at info level if no host count is stated.
@@ -1075,6 +1094,7 @@ impl InProcess {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
         InForce::warn_of_pairs_behind_singles(spec);
+        InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);
         InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
