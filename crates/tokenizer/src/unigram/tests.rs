@@ -1743,12 +1743,13 @@ fn line_feed_and_every_split_class_splits_before_a_stop() {
     }
 }
 
-/// `UnigramEncoder::mapped` takes the exact prefix `UnigramEncoder::taken`
-/// names and normalizes identically to the library on every ordered pair and
-/// triple of all seven byte/character classes (kept ASCII, `\n`, unkept `\t`,
-/// `\r`, CJK `unit`, and four stopping classes), with 0, 1, or 2 kept ASCII
-/// bytes between them (1,944 cases across both an unkept-LF map and a
-/// kept-LF map).
+/// `UnigramEncoder::mapped` takes the prefix `UnigramEncoder::taken` names
+/// (with the kept-`\n` exception handled by `expected_mapped_taken_bytes`)
+/// and normalizes identically to the library on every ordered pair and
+/// triple of all nine byte/character classes (kept ASCII, `\n`, unkept `\t`,
+/// `\r`, CJK `unit`, and four non-ASCII stops: 2-byte, excluded `0xE3`,
+/// excluded `0xEF`, and 4-byte), with 0, 1, or 2 kept ASCII bytes between
+/// them (1,944 cases across both an unkept-LF map and a kept-LF map).
 #[test]
 fn mapped_matches_taken_on_every_pair_and_triple_of_classes() {
     let classes = [

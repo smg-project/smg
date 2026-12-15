@@ -1098,11 +1098,14 @@ fn ideographs_beside_ascii_are_mapped_without_the_librarys_string() {
     );
 }
 
-/// Every class of stopping character with no CJK character before it goes
-/// to the library whole (allocating a string per stretch: >= 64 calls for
-/// 64 more stretches), while stretches with no stopping character (line
-/// feeds between ideographs, Extension A, compatibility ideographs) are
-/// walked whole with zero library calls (< 16 calls).
+/// Every stretch containing a stopping character calls the library once per
+/// stretch (`>= 64` allocator calls for 64 more stretches): inputs with no
+/// CJK character before the stop or with a single ideograph right before it
+/// go to the library whole, and inputs with an earlier CJK prefix split so
+/// `map_taken` walks the prefix and the library normalizes the tail.
+/// Stretches with no stopping character (line feeds between ideographs,
+/// Extension A, compatibility ideographs, CJK punctuation and kana) are
+/// walked whole with zero library calls (`< 16` calls).
 #[test]
 fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
     let tokenizer = unigram_without_map_entries();
