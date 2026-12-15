@@ -1,5 +1,4 @@
-//! The cases of the gateway a decision is made for: whose request it is,
-//! the vetoes it holds, and the wires and the hint it states.
+//! The asking gateway's vetoes and wire limits also apply to alternate targets.
 
 use super::*;
 use crate::service::controller::gateways::SessionPlace;
@@ -16,14 +15,11 @@ async fn a_decision_is_made_for_the_gateway_its_request_came_from() {
     held_back_for_its_gateway_alone(&mut bed, vetoed).await;
 }
 
-/// 48 seeded requests of [`GATEWAY`], of which none picks `vetoed`, each
-/// asked of [`OTHER`] too: some of those pick it.
 async fn held_back_for_its_gateway_alone(bed: &mut Bed, vetoed: WorkerId) {
     held_back_under(bed, MODEL, vetoed).await;
 }
 
-/// [`held_back_for_its_gateway_alone`] for requests that name `model`. No
-/// target of an answer to [`GATEWAY`] names `vetoed`, an alternate either.
+/// Replay identical seeds for `OTHER` to isolate the veto's scope.
 async fn held_back_under(bed: &mut Bed, model: &str, vetoed: WorkerId) {
     let mut theirs = Vec::new();
     for (id, seed) in (1..=48).zip(1..) {
@@ -34,13 +30,10 @@ async fn held_back_under(bed: &mut Bed, model: &str, vetoed: WorkerId) {
         assert_eq!(bed.submit_at(other, OTHER, Duration::ZERO), None);
         theirs.push(picked(&bed.answer().await));
     }
-    // The veto is the asking gateway's alone.
     assert!(theirs.contains(&vetoed), "{theirs:?}");
 }
 
-/// One more single of the bed's model, joined behind the bed's start: its
-/// row is written as a registration call writes it, and its connect signal
-/// makes it ready. The write lists the worker in the store's world.
+/// Registration must list the worker by the time the write returns so a veto can follow at once.
 fn late_single(bed: &Bed) -> WorkerId {
     let key = String::from("http://late:8000");
     let facts = WorkerFacts {
@@ -61,8 +54,6 @@ fn late_single(bed: &Bed) -> WorkerId {
     late
 }
 
-/// [`GATEWAY`]'s session in a presence table over the bed's store, taken
-/// at the bed's instant.
 fn seated(bed: &Bed) -> SessionPlace {
     let fence = bed.elector.fence();
     let gateways = Arc::new(Gateways::new(GRACE, 1_024, fence, Arc::clone(&bed.store)));
@@ -71,10 +62,6 @@ fn seated(bed: &Bed) -> SessionPlace {
         .expect("the table takes the Hello")
 }
 
-/// A gateway's veto holds a worker back from that gateway's decisions
-/// from the worker's first write on: a worker that joined behind the
-/// bed's start is a member when its write answers, and the veto written
-/// next stands on it.
 #[tokio::test]
 async fn a_gateways_veto_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
@@ -84,9 +71,7 @@ async fn a_gateways_veto_on_a_worker_that_just_joined_holds_it_back() {
     held_back_for_its_gateway_alone(&mut bed, late).await;
 }
 
-/// A veto frame of the gateway's session holds such a worker back too. It
-/// is the door a served gateway's report of an open breaker takes: the
-/// presence table writes the frame's end through its note.
+/// A session reports an open breaker through the presence table's veto path.
 #[tokio::test]
 async fn a_veto_frame_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
@@ -98,8 +83,7 @@ async fn a_veto_frame_on_a_worker_that_just_joined_holds_it_back() {
     held_back_for_its_gateway_alone(&mut bed, late).await;
 }
 
-/// So does a veto the gateway's `Hello` lists: the table writes each
-/// listed worker's end through the same door of the store.
+/// `Hello` restores each veto through the same store path as a session frame.
 #[tokio::test]
 async fn a_hellos_veto_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
@@ -111,13 +95,7 @@ async fn a_hellos_veto_on_a_worker_that_just_joined_holds_it_back() {
     held_back_for_its_gateway_alone(&mut bed, late).await;
 }
 
-/// A gateway's veto holds a listed worker back from that gateway's requests
-/// for a model the worker takes under its id, too. Two members of the bed
-/// are written again in place with one more model, through the holder of
-/// the worker objects, and the registry names both under it when the write
-/// returns. The vetoed member's write is the last, so no later build lists
-/// it. The veto stood at the write in one bed and is written behind it in
-/// the other.
+/// Write the vetoed worker last so its registration alone must list it for the added model.
 #[tokio::test]
 async fn a_veto_on_a_worker_given_one_more_model_in_place_holds_it_back_there() {
     const ADDED: &str = "model-b";
@@ -140,12 +118,7 @@ async fn a_veto_on_a_worker_given_one_more_model_in_place_holds_it_back_there() 
     }
 }
 
-/// The kinds of a gateway's vetoes reach its decisions. A pool it doubts
-/// for liveness on every worker is steered: a doubt is not an outage. A
-/// breaker's open window on each worker refuses the pool, as the gateway
-/// refuses it. One doubted worker among held ones takes every request,
-/// a kind this build has no name for holds as a breaker does, and
-/// another gateway reads none of it.
+/// Open breakers block as on the gateway. Unknown kinds also block. Liveness doubts allow fallback.
 #[tokio::test]
 async fn a_pool_behind_the_gateways_open_breakers_is_refused_and_one_it_doubts_is_steered() {
     let mut bed = leading([]);
@@ -183,7 +156,6 @@ async fn a_pool_behind_the_gateways_open_breakers_is_refused_and_one_it_doubts_i
     assert!(workers.contains(&picked(&bed.answer().await)));
 }
 
-/// Every worker a pick names, its alternates with it.
 fn targets(answer: &proto::DecideAnswer) -> Vec<WorkerId> {
     match outcome(answer) {
         Outcome::Pick(pick) => pick.targets.iter().map(|t| WorkerId(t.id)).collect(),
@@ -191,8 +163,7 @@ fn targets(answer: &proto::DecideAnswer) -> Vec<WorkerId> {
     }
 }
 
-/// How many times each worker of `picked` stands in it, in the
-/// workers' order.
+/// Counts in worker ID order, omitting workers never picked.
 fn turns(mut picked: Vec<WorkerId>) -> Vec<usize> {
     picked.sort_unstable();
     picked
@@ -201,16 +172,7 @@ fn turns(mut picked: Vec<WorkerId>) -> Vec<usize> {
         .collect()
 }
 
-/// One ready member that speaks HTTP alone, asked for under each thing
-/// a gateway states of itself. A gateway that states no wire, or one
-/// the member speaks, is answered the member. One whose wires the
-/// member shares none of is shed under the wires' stage, and so is one
-/// that states only a wire this build does not know. A hint of 0 is a
-/// decision over no candidates, shed under the hint's stage whatever
-/// the wires, and a positive hint cuts nothing and names no stage: the
-/// wires that share none are the stage under one. Then a member the
-/// gateway cannot dial and a second one it can, beside the first, which
-/// it just failed to reach: the second is its whole answer.
+/// A positive hint neither filters nor names a stage. An unknown wire alone cannot match.
 #[tokio::test]
 async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of_0() {
     const SPOKEN: &str = "model-http";
@@ -226,8 +188,6 @@ async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of
     );
     let answer = bed.ask(frame_for(SPOKEN, 100, 100)).await;
     assert_eq!(targets(&answer), [first], "no constraints");
-    // The wires a gateway states, its hint, and the stage its decision
-    // is shed under where it is shed.
     let cells = [
         (0b001, None, None),
         (0b011, None, None),
@@ -254,8 +214,7 @@ async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of
             None => assert_eq!(targets(&answer), [first], "{cell}"),
         }
     }
-    // The wires took the member in four decisions: under a hint of 0
-    // they had none to take.
+    // A zero hint leaves no candidates for the wire filter to count.
     assert_eq!(bed.counts.undialed(), 4);
     ready(
         &store,
@@ -283,12 +242,7 @@ async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of
     assert_eq!(bed.counts.undialed(), 4 + 32);
 }
 
-/// A gateway that states its wires is answered members that share one
-/// with it, its alternates too, and each one its wires took is counted.
-/// A member that states no wire is no candidate of a gateway that
-/// states some: silence is no waiver. A gateway that states none is not
-/// narrowed, and a positive hint, which no stage reads yet, cuts
-/// nothing.
+/// A gateway stating no wires imposes no wire limit. A worker stating none matches no wire.
 #[tokio::test]
 async fn a_gateways_wires_narrow_its_decision_to_the_members_that_share_one() {
     let mut bed = leading([]);
@@ -313,7 +267,6 @@ async fn a_gateways_wires_narrow_its_decision_to_the_members_that_share_one() {
         named.extend(targets(&answer));
     }
     assert_eq!(named.into_iter().collect::<Vec<_>>(), dialed);
-    // The member that speaks HTTP alone, in each of the 32 decisions.
     assert_eq!(bed.counts.undialed(), 3 + 32);
     for (id, hint) in (40..).zip([None, Some(1), Some(2), Some(64)]) {
         let answer = bed.ask(constrained(frame(id, 40), 0, hint)).await;
@@ -322,15 +275,7 @@ async fn a_gateways_wires_narrow_its_decision_to_the_members_that_share_one() {
     assert_eq!(bed.counts.undialed(), 3 + 32);
 }
 
-/// The rows a gateway's wires leave are a list of their own and turn a
-/// rotation of their own. Sixteen members speak HTTP alone and sixteen
-/// gRPC alone under `round_robin`, and the asks alternate between the
-/// two wires: each list is sixteen rows cut out of one build, and every
-/// member is the pick once in its list's sixteen asks. Under one
-/// rotation between the two each list was drawn at every other row.
-/// Wires that take no row leave the build's own list and its rotation:
-/// asks that state the one wire a pool speaks, in turn with asks that
-/// state none, walk its sixteen rows once.
+/// Sharing a rotation here would skip alternate rows. Keeping all rows keeps the pool's rotation.
 #[tokio::test]
 async fn the_rows_a_gateways_wires_leave_turn_a_rotation_of_their_own() {
     const TWO: &str = "model-two-wires";
