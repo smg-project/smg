@@ -664,13 +664,13 @@ def resolved_mm_limits(mm_config) -> dict[str, dict[str, Any]]:
     """Per-modality prompt limits as vLLM validated them, so equivalent
     --limit-mm-per-prompt spellings match and a real skew fails closed.
 
-    "*" holds the unset count. A configured modality holds each option set away
-    from its declared default, the count as get_limit_per_prompt resolves it, and
-    is left out when that is nothing. The count follows the same rule: vLLM 0.35
-    declares the video count unset (None) and caps an unset count by the model's
-    default_mm_limits, so a count set even to 999 differs from one left at its
-    default. A shape that declares no defaults takes the unset count as its
-    count's default.
+    "*" holds the unset count. A configured modality is kept when it sets an
+    option, the count included, away from its declared default; it then holds
+    those options and its count as get_limit_per_prompt resolves it, unless the
+    count is left at a declared default of None. vLLM 0.35 declares the video
+    count None and caps it by the model's default_mm_limits, so a count set even
+    to 999 is a setting. A shape that declares no defaults takes the unset count
+    as its count's default.
     """
     unset_count = mm_config.get_limit_per_prompt(_UNSET_MODALITY)
     limits: dict[str, dict[str, Any]] = {"*": {"count": unset_count}}
@@ -683,10 +683,11 @@ def resolved_mm_limits(mm_config) -> dict[str, dict[str, Any]]:
             for name, value in _limit_options(options).items()
             if name not in defaults or value != defaults[name]
         }
-        if "count" in entry:
+        if not entry:
+            continue
+        if "count" in entry or defaults["count"] is not None:
             entry["count"] = mm_config.get_limit_per_prompt(modality)
-        if entry:
-            limits[modality] = entry
+        limits[modality] = entry
     return limits
 
 

@@ -281,7 +281,7 @@ class TestFingerprintDerivation:
             refused = _MmConfig({"image": options(count=999, allow_embeds=False)})
             assert mm_processor.resolved_mm_limits(refused) == {
                 "*": {"count": 999},
-                "image": {"allow_embeds": False},
+                "image": {"count": 999, "allow_embeds": False},
             }, options
 
     def test_count_spelled_away_from_its_declared_default_is_a_setting(self):
@@ -297,6 +297,7 @@ class TestFingerprintDerivation:
         class _Count999:
             count: int = 999
             allow_embeds: bool = True
+            num_frames: int | None = None
 
         refused = {"allow_embeds": False}
         frames = {"num_frames": 16}
@@ -311,8 +312,9 @@ class TestFingerprintDerivation:
             (_CountUnset, {"count": 999, **frames}, {"video": {"count": 999, **frames}}),
             (_Count999, {"count": 999}, {}),
             (_Count999, {}, {}),
-            (_Count999, refused, {"video": refused}),
-            (_Count999, {"count": 999, **refused}, {"video": refused}),
+            (_Count999, refused, {"video": {"count": 999, **refused}}),
+            (_Count999, {"count": 999, **refused}, {"video": {"count": 999, **refused}}),
+            (_Count999, frames, {"video": {"count": 999, **frames}}),
         ):
             cfg = _MmConfig({"video": options(**spelled)})
             assert mm_processor.resolved_mm_limits(cfg) == {"*": {"count": 999}, **expected}, (
@@ -325,8 +327,8 @@ class TestFingerprintDerivation:
         from vllm.config import MultiModalConfig
         from vllm.multimodal.processing import BaseProcessingInfo
 
-        # The derivation leaves out a count at its default, which is only right
-        # while every default resolves to the one probed unset count and an
+        # The derivation keeps no modality for a count at its default, which is only
+        # right while every default resolves to the one probed unset count and an
         # unknown key resolves to it instead of raising.
         cfg = MultiModalConfig()
         modalities = ("image", "video", "audio")
