@@ -1,0 +1,23 @@
+shows: Under passthrough with a scorer every request goes to the first worker of the gateway's list, though it holds every other request in flight.
+
+workers:
+  # Each answers after half a second: the requests sent together overlap.
+  - name: a
+    args: [--gen-ms, "500"]
+  - name: b
+    args: [--gen-ms, "500"]
+
+script:
+  - send: { as: together, count: 20, at_once: true }
+
+expect:
+  # Which worker leads the list is the gateway's own order. The `best`
+  # picker would send the later requests to the worker holding fewer.
+  - answers:
+      of: together
+      status: 200
+      one_worker: true
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 20
