@@ -639,6 +639,7 @@ async fn a_replica_that_follows_starts_no_provider() -> Result<(), Box<dyn Error
         holder: "controller".to_owned(),
         term: 1,
         looked: true,
+        takeovers: [0; 2],
     });
     bed.run();
     assert!(bed.stays_at(0).await, "the follower queued a worker");

@@ -81,6 +81,10 @@ pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_
 /// so the count is the standby's.
 pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
+/// This replica's takes of a lease an earlier holder wrote, by `synced`: its
+/// standby's sync as of first seeing that record or its loss, read at the take.
+/// A take of a lease nobody held is not counted.
+pub(crate) const LEASE_TAKEOVERS_TOTAL: &str = "smg_grand_central_lease_takeovers_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
 /// connection, each time the arbitration decides for it. That can be more
@@ -243,6 +247,8 @@ pub(crate) struct Metrics {
     mismatch_gauge: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
+    /// The lease's takeovers, `synced="false"` first, from that sample too.
+    takeovers: [Counter; 2],
     loads: LoadCounters,
     /// The health probes by worker type and result, in the order of
     /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
@@ -547,6 +553,11 @@ impl Metrics {
             "Restores from a snapshot this replica asked of its leader after an event that did not land".into(),
         );
         recorder.describe_counter(
+            KeyName::from_const_str(LEASE_TAKEOVERS_TOTAL),
+            None,
+            "Takes of the lease from an earlier holder by this replica, by its standby's sync as of first seeing that holder's record or its loss, read at the take; a take of a lease nobody held is not counted".into(),
+        );
+        recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),
             None,
             "Load polls by the arbitration's decision (poll, fallback, suppressed), one for each worker on a connection each time the arbitration decides for it".into(),
@@ -655,6 +666,8 @@ impl Metrics {
                 &metadata,
             )
         };
+        let takeovers =
+            ["false", "true"].map(|synced| counter(LEASE_TAKEOVERS_TOTAL, "synced", synced));
         let loads = LoadCounters {
             polls: ["poll", "fallback", "suppressed"]
                 .map(|mode| counter(LOAD_POLLS_TOTAL, "mode", mode)),
@@ -715,6 +728,7 @@ impl Metrics {
             mismatches,
             mismatch_gauge,
             restores,
+            takeovers,
             loads,
             probes: Default::default(),
             decides,
@@ -829,6 +843,9 @@ impl Metrics {
         self.lag
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
         self.restores.absolute(sample.restores);
+        for (counter, count) in self.takeovers.iter().zip(sample.takeovers) {
+            counter.absolute(count);
+        }
         self.observe_loads(loads);
         self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {

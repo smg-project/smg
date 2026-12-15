@@ -189,7 +189,7 @@ async fn a_controller_hands_out_the_fence_its_bind_took() {
 async fn a_controller_hands_its_candidate_the_sync_its_lag_reads() {
     let controller = Controller::bind(valid()).await.expect("the listeners bind");
     let now = Instant::now();
-    assert_eq!(controller.elector.reads_unsynced(now), Some(false));
+    assert_eq!(controller.elector.reads_unsynced(now), Some(None));
 }
 
 /// The thread gone at its take, before the serve read ready, and at its

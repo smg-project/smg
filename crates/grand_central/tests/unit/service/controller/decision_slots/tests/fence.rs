@@ -16,6 +16,7 @@ async fn a_replica_that_does_not_lead_answers_not_leader_under_the_highest_term_
         holder: "controller-1@10.0.0.8:30100".to_owned(),
         term: 4,
         looked: true,
+        takeovers: [0; 2],
     });
     let answer = bed.ask(frame(2, 2)).await;
     assert_eq!((busy(&answer), answer.term), (Reason::NotLeader, 4));
@@ -89,6 +90,7 @@ async fn a_decision_leaves_under_the_fences_term_while_the_election_has_seen_a_l
         holder: "controller-1@10.0.0.8:30100".to_owned(),
         term: 4,
         looked: true,
+        takeovers: [0; 2],
     });
     let answer = bed.ask(frame(1, 1)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");

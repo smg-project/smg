@@ -186,6 +186,7 @@ fn a_stop_queued_behind_the_logs_leave_ends_the_loop_with_no_further_take() {
             holder: String::new(),
             term: 5,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     assert_eq!(lines_with(&text, "started no term"), 1, "{text}");
@@ -214,6 +215,7 @@ fn a_stop_queued_behind_a_words_leave_ends_the_loop_with_no_further_take() {
             holder: String::new(),
             term: 1,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     assert_eq!(lines_with(&text, RETAKES), 1, "{text}");
@@ -241,6 +243,7 @@ fn a_stop_queued_behind_a_said_terms_leave_ends_the_loop_with_no_further_take() 
             holder: String::new(),
             term: 7,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     assert_eq!(lines_with(&text, RETAKES), 1, "{text}");
@@ -270,6 +273,7 @@ fn a_stop_queued_behind_a_hand_over_and_a_said_term_ends_the_loop_with_no_furthe
             holder: String::new(),
             term: 7,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     assert_eq!(lines_with(&text, RETAKES), 1, "{text}");
@@ -299,6 +303,7 @@ fn a_channel_closed_behind_a_hand_over_ends_the_loop_with_no_further_take() {
             holder: String::new(),
             term: 1,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     assert_eq!(left_under(&text), [None], "{text}");
@@ -397,6 +402,7 @@ fn a_release_read_again_at_a_stop_is_counted_by_the_last_standing() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         },
         "{text}"
     );
@@ -575,6 +581,7 @@ fn two_candidates_hand_over_at_a_stop() {
             holder: String::new(),
             term: 1,
             looked: true,
+            takeovers: [0; 2],
         },
         "a stopped replica names nobody"
     );

@@ -103,6 +103,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected. |
 | `smg_grand_central_replication_lag_seconds` | Seconds since the standby last applied a frame and stood at the head its leader stated, as a rule. 0 when leading or before such a frame. |
 | `smg_grand_central_replication_restores_asked_total` | Standby's restore requests. |
+| `smg_grand_central_lease_takeovers_total` | Takes of an earlier holder's lease, by `synced`: the standby's sync as of first seeing that record or its loss, read at the take. Fresh leases are not counted. |
 | `smg_grand_central_load_polls_total` | The load monitor's poll decisions for workers on a connection, by `mode` (`poll`, `fallback`, `suppressed`). |
 | `smg_grand_central_load_poll_failures_total` | Failures of a poll over a connection, by `reason`. |
 | `smg_grand_central_load_scrapes_total` | Load reads over HTTP that brought a report: the native load route or the `/metrics` gauges. The ranks of one engine share one read. |

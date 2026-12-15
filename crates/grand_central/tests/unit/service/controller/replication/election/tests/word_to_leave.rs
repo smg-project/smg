@@ -98,6 +98,7 @@ fn a_leader_told_a_term_above_its_own_leaves_and_the_standby_leads_above_that_te
                 holder: "b@127.0.0.1:2".to_owned(),
                 term: 8,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     assert_eq!(first_fence.leader_term(Instant::now()), None);
@@ -252,6 +253,7 @@ fn a_replica_with_no_standby_that_is_told_to_leave_waits_one_lease_duration_and_
                 holder: String::new(),
                 term: 7,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     assert_eq!(fence.leader_term(Instant::now()), None);
@@ -335,6 +337,7 @@ fn a_replica_that_waits_its_turn_names_nobody_over_a_record_that_ran_out() {
                 holder: String::new(),
                 term: 8,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     assert_eq!(fence.leader_term(Instant::now()), None);
@@ -384,6 +387,7 @@ fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
                 holder: String::new(),
                 term: 8,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     let restored = LeaseRecord {
@@ -407,6 +411,7 @@ fn a_replica_that_waits_its_turn_counts_a_term_it_read_in_a_release() {
             holder: String::new(),
             term: 8,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (fallen, text) = looping.stopped_with("the lease's term is under the highest");
@@ -444,7 +449,8 @@ fn a_term_told_stands_over_a_release_read_under_a_lower_term() {
         ElectionObservation {
             holder: String::new(),
             term: 9,
-            looked: true
+            looked: true,
+            takeovers: [0; 2],
         }
     );
     let (gone, text) = looping.stopped_with("the lease's record is gone or names no holder");
@@ -498,7 +504,8 @@ fn a_word_past_the_door_that_leaves_no_term_to_take_counts_nothing() {
         ElectionObservation {
             holder: "a@127.0.0.1:1".to_owned(),
             term: 1,
-            looked: true
+            looked: true,
+            takeovers: [0; 2],
         }
     );
     let (refused, text) = looping.stopped_with("the word is refused");
@@ -540,6 +547,7 @@ fn a_term_said_to_a_follower_is_counted_and_its_take_is_above_it() {
                 holder: String::new(),
                 term: 9,
                 looked: true,
+                takeovers: [0; 2],
             }
     });
     // Looks at the holder's record under the lower term: one line a
@@ -600,6 +608,7 @@ fn a_term_said_to_a_follower_stands_before_its_next_step() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (stepped, text) = looping.stopped_with("stepped down");
@@ -633,6 +642,7 @@ fn a_release_read_again_at_a_word_is_counted_before_the_next_step() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (stepped, text) = looping.stopped_with("stepped down; the lease is released");

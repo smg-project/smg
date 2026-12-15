@@ -439,9 +439,57 @@ fn a_lease_replaced_by_an_empty_one_is_waited_out() {
 }
 
 #[test]
+fn a_take_past_a_record_lost_under_its_holder_takes_over_by_the_standbys_sync() {
+    // Deleted or emptied, the record had a holder this run saw. A replica
+    // that runs no standby is not synced.
+    let held = held_by("x@host:8", 1, 3_000);
+    for emptied in [false, true] {
+        for (unsynced, over) in [
+            (Some(false), Some(true)),
+            (Some(true), Some(false)),
+            (None, Some(false)),
+        ] {
+            let mut lease = MemoryLease::new();
+            assert_eq!(
+                lease.write(None, &held).expect("a write"),
+                ConditionalWriteOutcome::Done
+            );
+            let mut b = candidate(&lease, "b@host:2");
+            b.unsynced_at(move |_| unsynced);
+            let t0 = Instant::now() + AHEAD;
+            assert!(matches!(
+                b.tick(t0).expect("follow"),
+                TickOutcome::Following { term: 1, .. }
+            ));
+            if emptied {
+                assert_eq!(
+                    lease
+                        .write(Some(&held), &LeaseRecord::default())
+                        .expect("a write"),
+                    ConditionalWriteOutcome::Done
+                );
+            } else {
+                lease.lose();
+            }
+            let saw = t0 + S;
+            assert_eq!(b.tick(saw).expect("look"), TickOutcome::Gone { term: 1 });
+            assert_eq!(
+                b.tick(saw + 5 * S).expect("take"),
+                TickOutcome::Acquired { term: 2 }
+            );
+            assert_eq!(
+                b.took_over(),
+                over,
+                "emptied: {emptied}, out of sync: {unsynced:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_candidate_that_never_saw_the_lease_held_takes_an_empty_one_at_once() {
     // A first start over the empty `Lease` a chart renders, or over a
-    // new lease file: there is no record to wait out.
+    // new lease file: there is no record to wait out, and no takeover.
     let mut lease = MemoryLease::new();
     assert_eq!(
         lease.write(None, &LeaseRecord::default()).expect("a write"),
@@ -450,6 +498,7 @@ fn a_candidate_that_never_saw_the_lease_held_takes_an_empty_one_at_once() {
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
     assert_eq!(a.tick(t0).expect("take"), TickOutcome::Acquired { term: 1 });
+    assert_eq!(a.took_over(), None);
 }
 
 #[test]

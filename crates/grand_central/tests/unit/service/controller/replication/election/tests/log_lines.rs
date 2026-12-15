@@ -212,7 +212,7 @@ fn an_unsynced_standby_logs_one_info_line_while_it_waits_out_a_release() {
     );
     let mut follower = Elector::new(Box::new(lease.clone()), "b@127.0.0.1:2", brisk())
         .expect("the settings are in order");
-    follower.unsynced_at(|_| true);
+    follower.unsynced_at(|_| Some(true));
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let looping = looping(follower, standing);
     until("the first look", || stood.borrow().holder == held.holder);

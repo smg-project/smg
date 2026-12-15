@@ -395,6 +395,7 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
         lag,
         synced,
         restores: 0,
+        takeovers: [0; 2],
     };
 
     // No standby runs: a follower is ready, as before one existed.
@@ -490,6 +491,7 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
             lag: Some(behind),
             synced: true,
             restores: 0,
+            takeovers: [0; 2],
         };
         assert_eq!(readiness.sample_at(frame + behind), (ready, None));
     }

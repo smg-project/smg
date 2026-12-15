@@ -103,6 +103,7 @@ fn a_failed_look_names_nobody() {
             holder: String::new(),
             term: 1,
             looked: true,
+            takeovers: [0; 2],
         }
     );
 
@@ -252,6 +253,7 @@ fn a_term_read_at_the_look_that_loses_the_lease_stands_over_a_holder_restored_un
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (fallen, text) = looping.stopped_with("the lease's term is under the highest");
@@ -299,6 +301,7 @@ fn a_release_read_again_after_a_moved_write_stands_over_a_holder_restored_under_
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (fallen, text) = looping.stopped_with("the lease's term is under the highest");
@@ -338,6 +341,7 @@ fn a_term_read_at_a_step_that_then_failed_is_counted_while_the_steps_fail() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     let (failed, text) = looping.stopped_with("an election step failed");
@@ -392,6 +396,7 @@ fn a_step_that_reads_a_term_and_then_a_holder_restored_under_it_names_nobody() {
             holder: String::new(),
             term: 9,
             looked: true,
+            takeovers: [0; 2],
         }
     );
     until("the line of the fallen term", || looping.said(FALLEN));
