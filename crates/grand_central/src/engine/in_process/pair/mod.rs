@@ -985,7 +985,7 @@ impl<'a> PairLists<'a> {
             counted,
             None,
             false,
-            None,
+            false,
             NoStep,
             room,
         );
@@ -1053,7 +1053,7 @@ impl<'a> PairLists<'a> {
             SessionCountedUnder::default,
             None,
             false,
-            None,
+            false,
             stepped,
             room,
         );
@@ -1107,7 +1107,8 @@ impl<'a> PairLists<'a> {
     /// The word is stated to the engine's scratch as a single request's
     /// is ([`Live::unread`]), for the prefill side's run: a pair's trace
     /// is that side's. The decode side's pick is joined under it and
-    /// names no best row of its own under any document.
+    /// names no best row of its own under any document. A request whose
+    /// controller passed it (`passed`, [`Made::passed`]) reads no verdict.
     ///
     /// The decode decided again is handed `held`, the target its pair
     /// holds, and `decided`, the pair's first decision where its caller
@@ -1116,9 +1117,6 @@ impl<'a> PairLists<'a> {
     /// The count of the request's key reads the decode session of
     /// `decided`: a call that reads another key than that decision read
     /// takes the request off no count of the key.
-    ///
-    /// `late` is the request as the engine's own call made it: one its
-    /// controller passed reads no worker verdict ([`Made::passed`]).
     ///
     /// The decision is written into `room`, which the caller lends, and
     /// each road here writes it once. Answered as a value, a pair's
@@ -1129,7 +1127,7 @@ impl<'a> PairLists<'a> {
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
         clippy::too_many_arguments,
-        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its call's request and its own room"
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
     )]
     fn decide_sides<'p, 'h, const TREES: bool>(
         &self,
@@ -1145,7 +1143,7 @@ impl<'a> PairLists<'a> {
         counted: impl FnOnce() -> SessionCountedUnder,
         said: Option<Room<'_, '_>>,
         unread: bool,
-        late: Option<&Made<'_, '_>>,
+        passed: bool,
         mut stepped: impl PairStep,
         room: &mut Decision,
     ) {
@@ -1168,10 +1166,9 @@ impl<'a> PairLists<'a> {
         } else {
             [None; 2]
         };
-        let verdicts = match late {
-            Some(made) if made.passed() => None,
-            _ => engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now),
-        };
+        let verdicts = (!passed)
+            .then(|| engine.worker_verdicts(&request.facts, &[prefill, decode], loads, now))
+            .flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref())
             .unread(unread);
@@ -2744,7 +2741,7 @@ pub(super) fn decide<'p>(
     let room = &mut decision;
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, said, false,
-        None, NoStep, room,
+        false, NoStep, room,
     );
     debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
     decision
@@ -2820,12 +2817,12 @@ pub(super) fn judge_first(
 /// side's shadow said beside it, and a decode decided again what its
 /// decode side's said, for the caller to count. A request declined for
 /// its wires has no shadow: no profile decided it. `unread` is the word
-/// of the decision's trace, `late` the call's request, and `room` is where
-/// the decision is written ([`PairLists::decide_sides`]).
+/// of the decision's trace, `passed` the controller's ([`Made::passed`]),
+/// and `room` where the decision is written ([`PairLists::decide_sides`]).
 #[inline]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its call's request and its own room"
+    reason = "a pair's decision as its entries ask it, its shadows' room, its trace's word, its controller's word and its own room"
 )]
 fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -2840,7 +2837,7 @@ fn decide_with<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     said: Option<Room<'_, '_>>,
     unread: bool,
-    late: Option<&Made<'_, '_>>,
+    passed: bool,
     stepped: impl PairStep,
     room: &mut Decision,
 ) {
@@ -2861,7 +2858,7 @@ fn decide_with<'p, 'h>(
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_sides::<true>(
             own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
-            unread, late, stepped, room,
+            unread, passed, stepped, room,
         );
         return;
     }
@@ -2870,7 +2867,7 @@ fn decide_with<'p, 'h>(
     let hashed = overlap::no_list;
     lists.decide_sides::<false>(
         own, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said, unread,
-        late, stepped, room,
+        passed, stepped, room,
     );
 }
 
@@ -3044,8 +3041,9 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 /// decision it keeps behind a placement. `late` is the request as that
 /// call made it. An admission's two roads read off it whether the decision
 /// is its call's first ask, and the hold the ticket the pair's host hands
-/// back. The sides' decision reads no worker verdict where the request's
-/// controller passed it ([`Made::passed`]).
+/// back. The decision is handed a word of it, whether its controller passed
+/// it ([`Made::passed`]): handed the request, it kept one register more
+/// through the placing call, 1 to 7 instructions a decision, counted with Callgrind.
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request and its answer's room"
@@ -3108,9 +3106,10 @@ pub(super) fn decided<'p, 'h>(
             }
         }
     };
+    let passed = late.is_some_and(Made::passed);
     decided_beside(
         own, lists, request, None, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        late, shadowed, answer,
+        passed, shadowed, answer,
     );
 }
 
@@ -3248,7 +3247,7 @@ pub(super) fn decided_again<'p, 'h>(
     let (held, into) = (Some(held), &mut answer);
     decided_beside(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, lends, unread,
-        None, shadowed, into,
+        false, shadowed, into,
     );
     answer
 }
@@ -3262,7 +3261,7 @@ pub(super) fn decided_again<'p, 'h>(
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request, its shadows' word and its answer's room"
+    reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its controller's word, its shadows' word and its answer's room"
 )]
 fn decided_beside<'p, 'h>(
     own: Loaded<'_, '_>,
@@ -3277,7 +3276,7 @@ fn decided_beside<'p, 'h>(
     counted: impl FnOnce() -> SessionCountedUnder,
     lends: Lends<'_>,
     unread: bool,
-    late: Option<&Made<'_, '_>>,
+    passed: bool,
     shadowed: bool,
     answer: &mut DecideOutcome,
 ) {
@@ -3298,7 +3297,7 @@ fn decided_beside<'p, 'h>(
     let into = &mut answer.decision;
     decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        late, NoStep, into,
+        passed, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, held.is_some());
@@ -3376,9 +3375,10 @@ fn decided_holding<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
+    let passed = late.is_some_and(Made::passed);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        late, NoStep, into,
+        passed, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);
@@ -3451,9 +3451,10 @@ fn decided_sizing<'p, 'h>(
     );
     let first = (None, None);
     let into = &mut answer.decision;
+    let passed = late.is_some_and(Made::passed);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        late, stepped, into,
+        passed, stepped, into,
     );
     // A decision that reached no column was declined ahead of it.
     let facts = &request.facts;
@@ -3557,9 +3558,10 @@ fn decided_settling<'p, 'h>(
     let counted = move || counted();
     let first = (None, None);
     let into = &mut answer.decision;
+    let passed = late.is_some_and(Made::passed);
     decide_with(
         own, lists, request, first, loads, now, token_key, hashed, sends_to, counted, room, unread,
-        late, NoStep, into,
+        passed, NoStep, into,
     );
     if shadowed {
         count_sides(own, &said, false);

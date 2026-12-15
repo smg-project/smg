@@ -349,7 +349,7 @@ impl Host {
                     noted,
                     SessionCountedUnder::default,
                     None,
-                    None,
+                    false,
                     NoStep,
                     &mut decision,
                 );

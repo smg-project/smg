@@ -98,6 +98,7 @@ pub(super) fn decide<'p>(
     // lends is asked for its tree on a road of its own, as a pair's is.
     let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
     let kind = request.facts.hash_kind;
+    let passed = late.is_some_and(|made| made.passed());
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
         lists.decide_over::<true>(
             own,
@@ -113,7 +114,7 @@ pub(super) fn decide<'p>(
             sends_to_encoder,
             counted,
             room,
-            late,
+            passed,
             stepped,
             into,
         );
@@ -133,7 +134,7 @@ pub(super) fn decide<'p>(
         sends_to_encoder,
         counted,
         room,
-        late,
+        passed,
         stepped,
         into,
     );
