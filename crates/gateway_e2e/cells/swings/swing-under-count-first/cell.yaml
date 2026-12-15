@@ -1,5 +1,10 @@
 shows: Under a count-first profile the worker with a request in flight is passed over in each phase, and the stated queue decides among the others as it moves.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   # Answers each request after a minute: what it takes stays in flight
   # for the cell's whole length.
@@ -11,24 +16,36 @@ workers:
 script:
   # Until the load limit counts the workers: see the README (#11676). The
   # three leave together and the setup binding rotates, so slow holds one
-  # request for the cell's whole length and a and b answer theirs.
+  # request for the cell's whole length and a and b answer theirs. The
+  # picker counts those two in flight until the gateway has ended them.
   - send: { as: prime, count: 3, open: true, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 0 }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 0 }
   # slow states no queue, a a short one and b a long one. The engine
-  # restates the load limit as it takes a report: 3 running of 3 * 64 is
-  # this phase's reports read.
+  # restates the load limit as it takes a report. Its workers less its use,
+  # 3 - 3/192, holds only once the three reports are read: an aged-out
+  # report drops its worker.
   - state_load: { worker: slow, load: { num_running_reqs: 1 } }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.015625 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.984375
   - send: { as: b-longer, count: 10 }
-  # The queues swap, and 5 running of 3 * 64 marks the new reports.
+  # The queues swap, and 3 - 5/192 marks the new reports.
   - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0260416667 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.9739583333
   - send: { as: a-longer, count: 10 }
 
 expect:
