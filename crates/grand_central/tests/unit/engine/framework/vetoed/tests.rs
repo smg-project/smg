@@ -46,6 +46,7 @@ mod overload;
 mod pair;
 mod pair_lift;
 mod pair_shadows;
+mod sampled;
 mod weighed_fallback;
 
 thread_local! {

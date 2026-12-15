@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{fence, AtomicBool, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -12,13 +12,16 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use tokio::{
-    sync::{mpsc, Notify, OnceCell},
+    sync::{mpsc, watch, Notify, OnceCell},
     task::AbortHandle,
     time,
 };
 
-use super::metadata::http_route_url;
-pub use super::metadata::WorkerMetadata;
+use super::{metadata::http_route_url, running_window::ReportedWindow};
+pub use super::{
+    metadata::WorkerMetadata,
+    running_window::{running_window, WINDOW_LABELS},
+};
 pub(crate) use crate::runtime::COLD_PREFILL_TOKENS_PER_SEC;
 // The wire type, re-exported beside the worker that carries it
 pub use crate::worker::ConnectionMode;
@@ -50,7 +53,9 @@ use crate::{
     runtime::{
         routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
     },
-    worker::{EngineDial, ProviderType, WorkerInfo, WorkerModels, WorkerStatus},
+    worker::{
+        EngineDial, ProviderType, WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
+    },
 };
 pub use crate::{
     load::inflight::{GuardKept, WorkerLoadGuard, WorkerRoutingKeyLoad},
@@ -100,35 +105,6 @@ fn context_length_from(models: &WorkerModels, model_id: &str) -> Option<u32> {
         .find(model_id)
         .or_else(|| models.primary())
         .and_then(|card| card.context_length)
-}
-
-/// The labels that name a worker's running window, the two spellings engines
-/// use for one count, in the order [`running_window`] prefers them: the order
-/// the servicer's load report reads them in, so the label and `GetLoads` agree.
-pub const WINDOW_LABELS: [&str; 2] = ["max_num_seqs", "max_running_requests"];
-
-/// The running window `labels` name: the first label of [`WINDOW_LABELS`]
-/// that holds a count above zero. Whoever builds a worker's metadata reads
-/// it here once, into [`WorkerMetadata::running_window`].
-pub fn running_window(labels: &HashMap<String, String>, worker: &str) -> Option<u16> {
-    let window = WINDOW_LABELS.iter().find_map(|label| {
-        let value = labels.get(*label)?;
-        let window = value.parse::<u64>().ok().filter(|n| *n > 0);
-        if window.is_none() {
-            tracing::warn!(
-                %worker,
-                %label,
-                value = %value.chars().take(32).collect::<String>(),
-                bytes = value.len(),
-                "skipped a running-window label with no count"
-            );
-        }
-        window
-    })?;
-    // A figure wider than the count (an explicit flag above 65535 on
-    // a large engine) saturates: a window that wide is the widest the
-    // gate and the capacity sum can use, not no window at all.
-    Some(u16::try_from(window).unwrap_or(u16::MAX))
 }
 
 /// The labels that name a model's context window (one spelling per engine
@@ -458,9 +434,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         None
     }
 
-    /// Worker-reported in-flight capacity: the window [`running_window`]
-    /// read once at construction ([`WorkerMetadata::running_window`]).
-    /// `None` when no label of [`WINDOW_LABELS`] holds a count above zero.
+    /// Worker-reported in-flight capacity: the window the labels name
+    /// ([`WorkerMetadata::running_window`]), which a hand-set label makes the
+    /// operator's, else the window the newest complete load record states
+    /// (see [`Self::record_running_window`]). `None` when neither states one.
     ///
     /// `WorkerCapacity` uses this to derive total fleet capacity when
     /// every worker reports; falls back to a configured per-worker
@@ -468,6 +445,17 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// side's admission bound.
     fn max_running_requests(&self) -> Option<u16> {
         self.metadata().running_window
+    }
+
+    /// Keep the running window `load` states, for
+    /// [`Self::max_running_requests`]. No-op for implementations that keep
+    /// none.
+    fn record_running_window(&self, _load: &WorkerLoadResponse) {}
+
+    /// Told of each move a load record makes to [`Self::max_running_requests`],
+    /// which no registry event says. `None` when no record can move it.
+    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        None
     }
 
     /// Whether this worker can serve the Realtime API (WS/WebRTC/REST
@@ -1217,6 +1205,8 @@ pub struct BasicWorker {
     /// (a trip of a shared breaker behind a request in flight, a stall) marks
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
+    /// The running window this worker's newest complete load record states.
+    pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
     /// manager the instant the ZMQ handshake completes or a demoted worker
     /// is heard from again, and it says each move of the liveness veto. Set
@@ -1280,6 +1270,7 @@ impl Clone for BasicWorker {
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
+            reported_window: self.reported_window.clone(),
             http_client: Arc::clone(&self.http_client),
             http_request_base_url: self.http_request_base_url.clone(),
             resilience: self.resilience.clone(),
@@ -1314,8 +1305,23 @@ impl BasicWorker {
         self.circuit_breaker.load().config().clone()
     }
 
-    fn update_running_requests_metrics(&self, load: usize) {
-        Metrics::set_worker_requests_active(&self.metric_handles, load);
+    /// Writes the running-request gauge. A writer that read the count before
+    /// another's change can store after that change's own store, so each
+    /// reads the count again and stores until the one it stored is the count.
+    /// The fence keeps the store from settling after that read, which would
+    /// let a change made between the two store its own count first.
+    fn update_running_requests_metrics(&self, runtime: &WorkerRuntime) {
+        fence(Ordering::SeqCst);
+        let mut stored = runtime.load();
+        loop {
+            Metrics::set_worker_requests_active(&self.metric_handles, stored);
+            fence(Ordering::SeqCst);
+            let current = runtime.load();
+            if current == stored {
+                return;
+            }
+            stored = current;
+        }
     }
 
     /// Whether `status` is in the retryable set of the settings, asked of
@@ -1898,6 +1904,21 @@ impl Worker for BasicWorker {
         self.runtime.load().enable_load_timeline();
     }
 
+    fn max_running_requests(&self) -> Option<u16> {
+        self.metadata
+            .running_window
+            .or_else(|| self.reported_window.get())
+    }
+
+    fn record_running_window(&self, load: &WorkerLoadResponse) {
+        self.reported_window.record(load);
+    }
+
+    fn running_window_moves(&self) -> Option<watch::Receiver<u16>> {
+        let labelled = self.metadata.running_window.is_some();
+        (!labelled).then(|| self.reported_window.moves())
+    }
+
     fn load_at_window(&self, start: Instant, end: Instant) -> Option<usize> {
         self.runtime.load().load_at_window(start, end)
     }
@@ -1905,14 +1926,14 @@ impl Worker for BasicWorker {
     fn increment_load(&self) {
         let runtime = self.runtime.load();
         runtime.increment_load();
-        self.update_running_requests_metrics(runtime.load());
+        self.update_running_requests_metrics(&runtime);
     }
 
     fn try_increment_load(&self, max: usize) -> bool {
         let runtime = self.runtime.load();
         let incremented = runtime.try_increment_load(max);
         if incremented {
-            self.update_running_requests_metrics(runtime.load());
+            self.update_running_requests_metrics(&runtime);
         }
         incremented
     }
@@ -1925,7 +1946,7 @@ impl Worker for BasicWorker {
                 "Attempted to decrement load counter that is already at 0"
             );
         }
-        self.update_running_requests_metrics(runtime.load());
+        self.update_running_requests_metrics(&runtime);
     }
 
     fn try_admit_pd(&self, count: usize, window: usize) -> bool {

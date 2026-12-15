@@ -595,6 +595,7 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
+                    worker.record_running_window(&report.load);
                     let earlier = snapshot
                         .entries
                         .get(url)
@@ -1359,6 +1360,63 @@ mod tests {
             );
             assert!(snapshot.sample_for(other).is_none());
         }
+    }
+
+    /// A report of `ranks` ranks whose listed ranks state `windows`.
+    fn windows(windows: &[i32], ranks: i32) -> LoadOutcome {
+        LoadOutcome::report(Arc::new(WorkerLoadResponse {
+            dp_rank_count: ranks,
+            loads: (0..)
+                .zip(windows)
+                .map(|(dp_rank, &max_running_requests)| SchedulerLoadSnapshot {
+                    dp_rank,
+                    max_running_requests,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn a_worker_with_no_window_label_answers_the_window_its_record_states() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        let _ = state.publish(vec![(Arc::clone(&worker), windows(&[4, 4], 2))]);
+        assert_eq!(worker.max_running_requests(), Some(8));
+    }
+
+    #[test]
+    fn a_window_label_stands_over_the_window_a_record_states() {
+        let (registry, state) = setup();
+        let worker = BasicWorkerBuilder::new("http://w1:8080")
+            .labels(HashMap::from([(
+                "max_num_seqs".to_string(),
+                "16".to_string(),
+            )]))
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        let worker: Arc<dyn Worker> = Arc::new(worker);
+        registry.register(Arc::clone(&worker)).unwrap();
+
+        let _ = state.publish(vec![(Arc::clone(&worker), windows(&[2, 2], 2))]);
+        assert_eq!(worker.max_running_requests(), Some(16));
+    }
+
+    #[test]
+    fn a_replacement_at_the_same_url_does_not_answer_its_predecessors_window() {
+        let (registry, state) = setup();
+        let old = ready_worker("http://w1:8080", "m");
+        let old_id = registry.register(Arc::clone(&old)).unwrap();
+        let _ = state.publish(vec![(Arc::clone(&old), windows(&[4, 4], 2))]);
+
+        let new: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::carrying(&old).build());
+        assert!(registry.replace(&old_id, Arc::clone(&new)));
+        assert_eq!(old.max_running_requests(), Some(8));
+        assert_eq!(new.max_running_requests(), None);
     }
 
     /// A group publish checks the incarnation by identity, not by URL: a
