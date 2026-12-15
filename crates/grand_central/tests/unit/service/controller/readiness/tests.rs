@@ -310,6 +310,17 @@ async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
     );
 }
 
+#[test]
+fn a_sample_carries_the_takeovers_the_election_loop_counted() {
+    let (_elector, _phase, steps, reader, _writer) = fenced_written();
+    steps.send_replace(ElectionObservation {
+        takeovers: [2, 1],
+        ..ElectionObservation::default()
+    });
+    let (sample, _) = reader.sample_at(Instant::now());
+    assert_eq!(sample.takeovers, [2, 1]);
+}
+
 /// One release of the lease while the writer of the phase holds its
 /// lock, under two readers started there: a sample and the teller's read.
 /// A reader that read its fence ahead of the release does not pass its

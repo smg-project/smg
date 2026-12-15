@@ -997,6 +997,8 @@ fn a_scrape_tells_the_lease_takeovers_by_whether_the_standby_was_synced() {
     // Both series are there before any takeover.
     assert_eq!(scrape([0, 0]), [read("false", 0), read("true", 0)]);
     assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
+    // A scrape tells the loop's own count: it is set, never added.
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
 }
 
 /// The `random` preset as generation `generation`, with a twin of its

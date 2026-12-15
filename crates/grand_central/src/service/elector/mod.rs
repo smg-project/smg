@@ -450,7 +450,7 @@ pub struct Elector {
     take_in_doubt: bool,
     /// Whether this run's last take waited for its sync, set by an attempt that may have landed.
     took_unsynced: bool,
-    /// Whether this run's last take replaced a record an earlier holder wrote, and if so
+    /// Whether this run's last take replaced a record another replica wrote, and if so
     /// whether this replica's standby was synced, as that take judged it.
     took_over: Option<bool>,
     /// Whether this run's last step waited out a release for its sync alone.
@@ -1032,6 +1032,21 @@ impl Elector {
         Ok(self.lose(mine.term, current.filter(|record| record != mine)))
     }
 
+    /// Whether the record a take replaces had a holder other than this replica. A lost
+    /// record had the holder of the last take this run saw held.
+    fn replaces_another(&self, current: Option<&LeaseRecord>, lost: bool) -> bool {
+        let (held, by) = match current {
+            _ if lost => (true, self.held_take.as_ref().map(|(take, ..)| &take.holder)),
+            Some(record) if !record.is_released() => (true, Some(&record.holder)),
+            Some(record) => (
+                record.term > 0,
+                record.released_by.as_ref().map(|(holder, _)| holder),
+            ),
+            None => (false, None),
+        };
+        held && by != Some(&self.identity)
+    }
+
     fn gone(&self, current: Option<&LeaseRecord>) -> Option<(u64, Duration)> {
         let (term, duration) = self.last_held?;
         match current {
@@ -1422,9 +1437,9 @@ impl Elector {
         // A refused write cannot land, so an earlier attempt that still may keeps its judgement.
         if !landed && !matches!(written, Ok(ConditionalWriteOutcome::Moved)) {
             self.took_unsynced = unsynced;
-            // A record lost under a holder this run saw had a holder all the same.
-            let held = gone.is_some() || current.as_ref().is_some_and(|record| record.term > 0);
-            self.took_over = held.then_some(sync == Some(false));
+            self.took_over = self
+                .replaces_another(current.as_ref(), gone.is_some())
+                .then_some(sync == Some(false));
         }
         let written = written.inspect_err(|_| self.attempted = Some(record.clone()))?;
         match written {

@@ -262,7 +262,7 @@ pub(crate) struct ElectionObservation {
     pub(crate) term: u64,
     /// Readiness waits for the first successful look. A step waiting on the clock does not count.
     pub(crate) looked: bool,
-    /// This replica's takes of a record an earlier holder wrote, by whether its standby was
+    /// This replica's takes of a record another replica wrote, by whether its standby was
     /// synced: not synced first ([`Elector::took_over`]).
     pub(crate) takeovers: [u64; 2],
 }

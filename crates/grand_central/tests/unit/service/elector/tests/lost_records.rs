@@ -486,6 +486,66 @@ fn a_take_past_a_record_lost_under_its_holder_takes_over_by_the_standbys_sync() 
     }
 }
 
+/// Ticks `b` a minute apart from `from` until it takes, and says whether it did.
+fn takes_within_minutes(b: &mut Elector, from: Instant) -> bool {
+    (0..4).any(|minute| {
+        let now = from + 60 * S * minute;
+        matches!(b.tick(now).expect("a step"), TickOutcome::Acquired { .. })
+    })
+}
+
+#[test]
+fn a_take_counts_as_a_takeover_only_over_a_record_another_replica_wrote() {
+    let own = "b@host:2";
+    let other = "x@host:8";
+    let released = |by: Option<&str>, term: u64| LeaseRecord {
+        term,
+        acquired_at_micros: 1,
+        renewed_at_micros: 2,
+        duration_ms: 1_000,
+        released_by: by.map(|holder| (holder.to_owned(), term)),
+        ..LeaseRecord::default()
+    };
+    let unnumbered = LeaseRecord {
+        term: 0,
+        ..held_by(other, 1, 1_000)
+    };
+    // Whether the take is counted, with the record it replaces.
+    let cases = [
+        (true, held_by(other, 3, 1_000)),
+        (false, held_by(own, 3, 1_000)),
+        (true, unnumbered),
+        (true, released(Some(other), 3)),
+        (false, released(Some(own), 3)),
+        (true, released(None, 3)),
+        (false, released(None, 0)),
+    ];
+    for (counted, record) in cases {
+        let mut lease = MemoryLease::new();
+        assert_eq!(
+            lease.write(None, &record).expect("a write"),
+            ConditionalWriteOutcome::Done
+        );
+        let mut b = candidate(&lease, own);
+        assert!(
+            takes_within_minutes(&mut b, Instant::now() + AHEAD),
+            "{record:?}"
+        );
+        assert_eq!(b.took_over().is_some(), counted, "{record:?}");
+    }
+}
+
+#[test]
+fn a_take_of_the_lease_this_replica_released_is_no_takeover() {
+    let lease = MemoryLease::new();
+    let mut a = candidate(&lease, "a@host:1");
+    let t0 = Instant::now() + AHEAD;
+    a.lead_at(t0);
+    assert!(a.release().expect("a release"));
+    assert!(takes_within_minutes(&mut a, t0 + 60 * S));
+    assert_eq!(a.took_over(), None);
+}
+
 #[test]
 fn a_candidate_that_never_saw_the_lease_held_takes_an_empty_one_at_once() {
     // A first start over the empty `Lease` a chart renders, or over a
