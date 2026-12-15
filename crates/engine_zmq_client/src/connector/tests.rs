@@ -19,6 +19,7 @@ use crate::{
                 EngineCoreOutputs, RequestBatchOutputs,
             },
             request::{EngineCoreRequest, UtilityCall},
+            sampling::EngineCoreSamplingParams,
             stats::SchedulerStats,
         },
     },
@@ -781,6 +782,48 @@ async fn retiring_one_request_twice_frees_only_its_own_slot() {
     let _next = unpinned_request_lands_on(&client, &mut engines[1], "next").await;
 }
 
+fn pd_prefill_request(id: &str, rank: u32) -> EngineCoreRequest {
+    let mut req = request_for(id, rank);
+    let mut sp = req
+        .sampling_params
+        .take()
+        .unwrap_or_else(EngineCoreSamplingParams::for_test);
+    sp.extra_args = Some(HashMap::from([(
+        "kv_transfer_params".to_string(),
+        serde_json::json!({ "do_remote_decode": true, "do_remote_prefill": false }),
+    )]));
+    req.sampling_params = Some(sp);
+    req
+}
+
+async fn send_batch_and_wait_kv(
+    engine: &mut MockEngine,
+    client: &EngineCoreClient,
+    batch: RequestBatchOutputs,
+    expected_kv: f64,
+) -> EngineLoad {
+    let index = batch.engine_index;
+    let payload = EngineCoreOutputs::RequestBatch(batch);
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&payload).unwrap())])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(load) = client.engine_load(index) {
+            if (load.kv_cache_usage - expected_kv).abs() < 1e-9 {
+                return load;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "batch with kv_cache_usage={expected_kv} should be processed: {:?}",
+            client.engine_load(index)
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn an_emptied_rank_sheds_its_stale_queue_counts() {
     // Engines report load only on output batches, and a terminal batch's
@@ -805,6 +848,7 @@ async fn an_emptied_rank_sheds_its_stale_queue_counts() {
         scheduler_stats: Some(SchedulerStats {
             num_running_reqs: 3,
             num_waiting_reqs: 5,
+            kv_cache_usage: 0.65,
             ..Default::default()
         }),
         finished_requests: Some(std::collections::BTreeSet::from(["last".to_string()])),
@@ -817,6 +861,35 @@ async fn an_emptied_rank_sheds_its_stale_queue_counts() {
     while stream.next().await.is_some() {}
     let load = client.engine_load(0).expect("snapshot stored");
     assert_eq!((load.num_running, load.num_waiting), (0, 0));
+    assert_eq!(
+        (load.kv_cache_usage, load.active_kv_usage),
+        (0.65, Some(0.0)),
+        "confirmed completion preserves resident KV usage while zeroing active KV usage"
+    );
+
+    // A stats-only batch arriving while the rank is confirmed idle must
+    // preserve active_kv_usage == Some(0.0) instead of reverting to resident KV.
+    let after_stats = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.61,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.61,
+    )
+    .await;
+    assert_eq!(
+        after_stats.active_kv_usage,
+        Some(0.0),
+        "stats-only batch must preserve confirmed idle active KV"
+    );
 
     // Rank 1 holds one live request. The next unpinned request must go to
     // the genuinely idle rank 0 — trusting the stale snapshot would send
@@ -824,6 +897,308 @@ async fn an_emptied_rank_sheds_its_stale_queue_counts() {
     let _held = client.submit(request_for("held", 1)).await.unwrap();
     engines[1].recv().await.unwrap();
     let _next = unpinned_request_lands_on(&client, &mut engines[0], "next").await;
+}
+
+#[tokio::test]
+async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let mut req = client.submit(request_for("aborted", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let mid = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "aborted".into(),
+            new_token_ids: vec![8],
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            kv_cache_usage: 0.45,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&mid).unwrap())])
+        .await
+        .unwrap();
+    assert!(!req.next().await.expect("mid chunk").unwrap().finished());
+    drop(req);
+    engines[0].recv().await.unwrap();
+    let aborted = client.engine_load(0).expect("snapshot after local abort");
+    assert_eq!((aborted.num_running, aborted.num_waiting), (0, 0));
+    assert_eq!(
+        (aborted.kv_cache_usage, aborted.active_kv_usage),
+        (0.45, None),
+        "a local drop awaits engine cancellation and does not claim zero active KV"
+    );
+
+    // A nonterminal batch arriving before the engine processes the abort must
+    // not falsely confirm zero active KV.
+    let unacked = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "aborted".into(),
+                new_token_ids: vec![9],
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: 0.55,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.55,
+    )
+    .await;
+    assert_eq!(
+        unacked.active_kv_usage, None,
+        "a nonterminal batch without finished ids must not zero active KV"
+    );
+
+    // On vLLM DP=1 / SGLang, client aborts produce no finished_requests entry;
+    // a subsequent request finishing on an emptied rank with engine counts <=
+    // finished_from_inflight reconciles pending_aborts and zeroes active KV.
+    let mut follow_up = client.submit(request_for("after-abort", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let dp1_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "after-abort".into(),
+            new_token_ids: vec![12],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            kv_cache_usage: 0.48,
+            ..Default::default()
+        }),
+        finished_requests: None,
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&dp1_done).unwrap())])
+        .await
+        .unwrap();
+    while follow_up.next().await.is_some() {}
+    let reconciled = client
+        .engine_load(0)
+        .expect("snapshot after DP=1 reconciliation");
+    assert_eq!(
+        (reconciled.kv_cache_usage, reconciled.active_kv_usage),
+        (0.48, Some(0.0)),
+        "subsequent normal finish on an emptied rank with engine counts <= finished in-flight ids clears pending_aborts"
+    );
+}
+
+#[tokio::test]
+async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+
+    // A rejected transfer-backed prefill (finish_reason = Error, no KV handoff)
+    // must NOT pin the rank when cached prefix pages remain resident.
+    let mut err_pd = client
+        .submit(pd_prefill_request("pd-error", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    let err_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "pd-error".into(),
+            finish_reason: Some(EngineCoreFinishReason::Error),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            kv_cache_usage: 0.46,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&err_done).unwrap())])
+        .await
+        .unwrap();
+    while err_pd.next().await.is_some() {}
+    let after_err = client
+        .engine_load(0)
+        .expect("snapshot after rejected pd prefill");
+    assert_eq!(
+        (after_err.kv_cache_usage, after_err.active_kv_usage),
+        (0.46, Some(0.0)),
+        "error-finished prefill with no KV handoff must not pin cached KV as active"
+    );
+
+    // An aborted transfer-backed prefill acknowledged out of band (no terminal
+    // output) freed its blocks immediately and must NOT pin the rank.
+    let aborted_pd = client
+        .submit(pd_prefill_request("pd-aborted", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(aborted_pd);
+    engines[0].recv().await.unwrap();
+    let after_abort_ack = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 0,
+                kv_cache_usage: 0.44,
+                ..Default::default()
+            }),
+            finished_requests: Some(std::collections::BTreeSet::from(["pd-aborted".to_string()])),
+            ..Default::default()
+        },
+        0.44,
+    )
+    .await;
+    assert_eq!(
+        after_abort_ack.active_kv_usage,
+        Some(0.0),
+        "out-of-band abort ack without terminal output must not pin prefill KV"
+    );
+
+    // Disaggregated prefill requests (`do_remote_decode: true`, including
+    // Mooncake where terminal output carries no `kv_transfer_params`) hold
+    // blocks pinned past terminal output even if the client dropped locally
+    // right before the engine completed prefill — and a concurrently reserved
+    // request in `inflight` must not discard the cancelled prefill's marker.
+    let pd_stream = client
+        .submit(pd_prefill_request("pd-prefill", 0))
+        .await
+        .unwrap();
+    engines[0].recv_request().await.unwrap();
+    drop(pd_stream);
+    engines[0].recv().await.unwrap();
+    let mut other_stream = client.submit(request_for("other-req", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let _ = send_batch_and_wait_kv(
+        &mut engines[0],
+        &client,
+        RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "pd-prefill".into(),
+                new_token_ids: vec![9],
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                kv_cache_usage: 0.69,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        0.69,
+    )
+    .await;
+    let pd_and_other_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![
+            EngineCoreOutput {
+                request_id: "pd-prefill".into(),
+                new_token_ids: vec![10],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                kv_transfer_params: None,
+                ..Default::default()
+            },
+            EngineCoreOutput {
+                request_id: "other-req".into(),
+                new_token_ids: vec![11],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                kv_transfer_params: None,
+                ..Default::default()
+            },
+        ],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 2,
+            kv_cache_usage: 0.72,
+            ..Default::default()
+        }),
+        finished_requests: Some(std::collections::BTreeSet::from([
+            "pd-prefill".to_string(),
+            "other-req".to_string(),
+        ])),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&pd_and_other_done).unwrap(),
+        )])
+        .await
+        .unwrap();
+    while other_stream.next().await.is_some() {}
+    let pinned = client.engine_load(0).expect("snapshot after pd prefill");
+    assert_eq!((pinned.num_running, pinned.num_waiting), (0, 0));
+    assert_eq!(
+        (pinned.kv_cache_usage, pinned.active_kv_usage),
+        (0.72, None),
+        "transfer-backed prefill preserves measured KV occupancy even after racing cancel and concurrent reservation"
+    );
+}
+
+#[tokio::test]
+async fn clear_confirmed_idle_ignores_a_request_that_already_finished() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+
+    let mut fast = client.submit(request_for("fast", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "fast".into(),
+            new_token_ids: vec![7],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            kv_cache_usage: 0.65,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engines[0]
+        .send_output(vec![Bytes::from(encode_msgpack(&done).unwrap())])
+        .await
+        .unwrap();
+    while fast.next().await.is_some() {}
+    assert_eq!(
+        client
+            .engine_load(0)
+            .expect("idle snapshot")
+            .active_kv_usage,
+        Some(0.0)
+    );
+
+    // Simulating `submit`'s post-write `clear_confirmed_idle` running after the
+    // dispatcher already retired `"fast"` must not strip the idle KV override.
+    client.inner.clear_confirmed_idle(&engine_id, "fast");
+    assert_eq!(
+        client.engine_load(0).expect("still idle").active_kv_usage,
+        Some(0.0),
+        "a fast completion racing clear_confirmed_idle must preserve active_kv_usage = Some(0.0)"
+    );
+
+    // A request that is genuinely still in flight does clear confirmed idle.
+    client.inner.select_engine(Some(0), "live", false).unwrap();
+    client.inner.clear_confirmed_idle(&engine_id, "live");
+    assert_eq!(
+        client.engine_load(0).expect("cleared idle").active_kv_usage,
+        None,
+        "an in-flight request handed to the engine clears the confirmed-idle override"
+    );
+    client.inner.release_one(&engine_id, "live", false);
 }
 
 /// The step's finished set is the union of the out-of-band finished list
@@ -857,13 +1232,7 @@ async fn an_out_of_band_finish_without_a_terminal_output_ends_the_request() {
     );
     assert!(stream.next().await.is_none());
     assert!(
-        !client
-            .inner
-            .routing
-            .lock()
-            .inflight
-            .values()
-            .any(|ids| ids.contains("req-1")),
+        !client.inner.routing.lock().has_inflight("req-1"),
         "the out-of-band finish should free the request's slot"
     );
 }
@@ -907,11 +1276,11 @@ async fn a_terminal_output_alone_frees_its_slot_and_no_other() {
     );
     let routing = client.inner.routing.lock();
     assert!(
-        !routing.inflight.values().any(|ids| ids.contains("done")),
+        !routing.has_inflight("done"),
         "the terminal output should free the request's slot"
     );
     assert!(
-        routing.inflight.values().any(|ids| ids.contains("held")),
+        routing.has_inflight("held"),
         "a request the step did not finish keeps its slot"
     );
 }
@@ -956,8 +1325,8 @@ async fn a_finish_named_twice_or_for_a_stranger_retires_at_most_once() {
     // stranger's, had freed a slot the step never finished.
     let _next = unpinned_request_lands_on(&client, &mut engines[1], "next").await;
     let routing = client.inner.routing.lock();
-    assert!(!routing.inflight.values().any(|ids| ids.contains("twice")));
-    assert!(routing.inflight.values().any(|ids| ids.contains("held")));
+    assert!(!routing.has_inflight("twice"));
+    assert!(routing.has_inflight("held"));
 }
 
 #[tokio::test]
@@ -986,8 +1355,8 @@ async fn selection_and_release_race_without_deadlocking() {
             std::thread::spawn(move || {
                 for iteration in 0..ITERATIONS {
                     let request_id = format!("race-{thread}-{iteration}");
-                    let position = inner.select_engine(None, &request_id).unwrap();
-                    inner.release_one(&inner.engines[position].engine_id, &request_id);
+                    let position = inner.select_engine(None, &request_id, false).unwrap();
+                    inner.release_one(&inner.engines[position].engine_id, &request_id, false);
                 }
                 completed.fetch_add(1, Ordering::Release);
             })
@@ -1008,7 +1377,7 @@ async fn selection_and_release_race_without_deadlocking() {
 
     // Every reservation was released, so no rank carries a phantom floor.
     let routing = inner.routing.lock();
-    assert!(routing.inflight.values().all(HashSet::is_empty));
+    assert!(routing.all_inflight_empty());
 }
 
 /// The `EngineId` of one connected rank, by index.
@@ -2999,13 +3368,7 @@ async fn an_abandoned_submit_aborts_its_request_and_frees_its_id() {
         "the engine is not reading a frame this large"
     );
     assert!(
-        !client
-            .inner
-            .routing
-            .lock()
-            .inflight
-            .values()
-            .any(|ids| ids.contains("req-large")),
+        !client.inner.routing.lock().has_inflight("req-large"),
         "the abandoned request still holds its in-flight slot"
     );
     // The engine reads again: the queued add, then its abort.
@@ -4841,12 +5204,7 @@ async fn retained_input_releases_on_send_and_enqueue_failure() {
     assert_eq!(inner.retained_input_bytes.load(Ordering::Relaxed), 0);
     assert_eq!(inner.waiting_adds.load(Ordering::Relaxed), 0);
     assert_eq!(inner.waiting_add_bytes.load(Ordering::Relaxed), 0);
-    assert!(inner
-        .routing
-        .lock()
-        .inflight
-        .values()
-        .all(HashSet::is_empty));
+    assert!(inner.routing.lock().all_inflight_empty());
     assert!(inner.registry.lock().requests.is_empty());
 }
 

@@ -31,7 +31,8 @@ use crate::{
         handshake::EngineCoreReadyResponse,
         vllm::{
             output::{
-                decode_engine_core_outputs, DpControlMessage, EngineCoreOutput, EngineCoreOutputs,
+                decode_engine_core_outputs, DpControlMessage, EngineCoreFinishReason,
+                EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -70,6 +71,21 @@ impl EngineOutput for EngineCoreOutput {
 
     fn finished(&self) -> bool {
         EngineCoreOutput::finished(self)
+    }
+
+    fn completed_normally(&self) -> bool {
+        match self.finish_reason {
+            Some(
+                EngineCoreFinishReason::Stop
+                | EngineCoreFinishReason::Length
+                | EngineCoreFinishReason::Repetition,
+            ) => true,
+            Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error) | None => false,
+        }
+    }
+
+    fn retains_kv_on_finish(&self) -> bool {
+        self.kv_transfer_params.is_some()
     }
 }
 
@@ -153,6 +169,17 @@ impl EngineProtocol for VllmProtocol {
 
     fn data_parallel_rank(request: &Self::Request) -> Option<u32> {
         request.data_parallel_rank
+    }
+
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        request
+            .sampling_params
+            .as_ref()
+            .and_then(|params| params.extra_args.as_ref())
+            .and_then(|args| args.get("kv_transfer_params"))
+            .and_then(|params| params.get("do_remote_decode"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
     }
 
     fn validate(request: &Self::Request) -> Result<()> {
