@@ -1194,12 +1194,6 @@ impl MergeTable {
     /// holds and nothing else.
     #[inline(always)]
     fn merge_preformed_in<const N: usize>(&self, piece: &[u8], ids: &mut Vec<u32>) -> bool {
-        // A piece takes the smallest segment that holds all of its bytes.
-        debug_assert!(
-            (N == SHORT_PIECE_SMALL) == (piece.len() <= SHORT_PIECE_SMALL),
-            "a piece of {} bytes in a segment of {N}",
-            piece.len()
-        );
         debug_assert!(
             !self.lacks_a_token_for(piece),
             "a piece holding a byte the table has no token for is the model's"
@@ -1294,6 +1288,12 @@ impl MergeTable {
         bytes: &[u8],
         ids: &mut Vec<u32>,
     ) {
+        // Every symbol takes at least one byte, so a piece short enough for
+        // the short segment never outgrows it.
+        debug_assert!(
+            !overflow || segment.len() == SHORT_PIECE_SYMBOLS,
+            "a piece outgrew the short segment"
+        );
         if overflow {
             self.merge_bytes(bytes, ids);
         } else if n == 1 {
