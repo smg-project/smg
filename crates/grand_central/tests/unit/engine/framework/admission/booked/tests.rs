@@ -1,6 +1,4 @@
-//! The parts an engine keeps booked, as the cases of a hold read them, and
-//! what the limits charged the requests that are out, as the cases of a
-//! limit of tokens read it.
+//! Booking and token charge counts for the hold and rate limit tests.
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -8,9 +6,7 @@ use rustc_hash::FxHashMap;
 
 use super::{Admitted, Standing, SHARDS};
 
-/// How many parts stand booked under the engine: the records that book a
-/// pool. A case of the hold reads it to hold that no booking outlives its
-/// request's last word.
+/// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
     let mut parts = 0;
     for kept in &admitted.bookings.0 {
@@ -21,15 +17,9 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
     parts
 }
 
-/// What each worker holds under each load limit that the engine tells, in
-/// the order of that telling ([`Admitted::uses`]): the load of each worker
-/// that the load limit counts, in the order of the workers' addresses. A
-/// worker's load is what its last restate stated and what the host put on
-/// it since: its picks that are not sent yet, and its sends. Beside them
-/// stand the turns that are out: the requests that passed and hold no
-/// worker yet, over every pool. A case of the hold reads the two to hold
-/// which worker a request's part stands on, and that a turn ends at its
-/// request's placing call.
+/// Limits follow [`Admitted::uses`] order, with counted workers sorted by address within each.
+/// Load includes the last restatement plus unsent picks and sends since, weighted by the rule.
+/// Turns count admitted requests without a worker across all pools. Each ends at the placing call.
 pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
     let kept = admitted.kept.lock();
     let mut loads = Vec::new();
@@ -59,27 +49,21 @@ pub(crate) fn on_workers(admitted: &Admitted) -> (Vec<Vec<f64>>, u32) {
     (loads, turns)
 }
 
-/// How many records the engine keeps of its bookings, those that book no
-/// pool too: a pair that a decode call asked keeps its record off the
-/// load limits until its next word. A case of the hold reads it to hold that no
-/// record outlives its pair.
+/// A decode call may leave a pair's record with no pool booked until its next event.
+/// No booking record may outlive its pair.
 pub(crate) fn records(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     shards.map(|kept| kept.lock().booked.len()).sum()
 }
 
-/// The room the engine's maps of bookings hold, in entries: none until
-/// a first booking is kept. A case of the hold reads it to hold that a
-/// word which ends no booking allocates nothing.
+/// Capacity in entries must stay zero until the first booking, even on a missed lookup.
 pub(crate) fn room(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     shards.map(|kept| kept.lock().booked.capacity()).sum()
 }
 
-/// How many requests the engine keeps the word of a charge for: each
-/// waits for the end that trues it up, a pair whose decode stands chosen
-/// or was issued by a decode call among them. A case of a limit of tokens
-/// reads it to hold that no word outlives its request's last word.
+/// Pending charge records include chosen and issued decodes.
+/// None may outlive the request's last word.
 pub(crate) fn charged(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     let words = shards.map(|kept| {
@@ -89,20 +73,14 @@ pub(crate) fn charged(admitted: &Admitted) -> usize {
     words.sum()
 }
 
-/// How many of those words are a pair's whose decode stands chosen: the
-/// prefill's last word takes such a word.
+/// Prefill's last word drops the charge record without adjustment if decode is still chosen.
 pub(crate) fn chosen(admitted: &Admitted) -> usize {
     let shards = admitted.bookings.0.iter();
     shards.map(|kept| kept.lock().chosen.len()).sum()
 }
 
-/// What the words of the charges cost an engine that keeps none: three
-/// maps beside the bookings' one under each of the engine's locks, 32
-/// bytes an empty map. So 1,536 bytes an engine, once.
-///
-/// A controller's build keeps one map more under each lock, of the leases
-/// whose requests an arrival may put out ([`Admitted::keep_out`]): 512
-/// bytes more an engine, once.
+/// Each shard has one booking map and three charge maps. Controller builds add 512 bytes
+/// per engine for empty maps tracking leases whose requests an arrival may evict.
 #[test]
 fn an_engine_that_keeps_no_charge_holds_1536_bytes_for_the_words() {
     let map = size_of::<FxHashMap<u64, u64>>();
