@@ -1341,13 +1341,25 @@ fn byte_level_table<B: AsRef<[u8]>>(
     skip_token_ids: &HashSet<TokenIdType>,
     bytes_of: impl Fn(TokenIdType) -> Option<B>,
 ) -> Arc<ByteLevelTable> {
+    // An id is asked of the set only where the set has ids and the id lies
+    // between the least and the greatest of them: no other id is in it. The
+    // emptiness is a test of its own, read once: an empty set's range holds
+    // no id either, but each id would still be held against that range.
+    let (least, greatest) = skip_token_ids.iter().fold(
+        (TokenIdType::MAX, TokenIdType::MIN),
+        |(least, greatest), &id| (least.min(id), greatest.max(id)),
+    );
+    let skips = !skip_token_ids.is_empty();
     let mut table = ByteLevelTableBuilder::with_capacity(ids_end);
     for id in 0..ids_end {
         let Ok(id) = TokenIdType::try_from(id) else {
             break;
         };
         match bytes_of(id) {
-            Some(bytes) => table.push(bytes.as_ref(), skip_token_ids.contains(&id)),
+            Some(bytes) => table.push(
+                bytes.as_ref(),
+                skips && (least..=greatest).contains(&id) && skip_token_ids.contains(&id),
+            ),
             None => table.push_absent(),
         }
     }
@@ -2156,6 +2168,40 @@ mod tests {
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };
+
+    /// The table marks skipped exactly the ids of the set, whether they lie
+    /// below, inside or above the other ids, at the two ends of the range,
+    /// or spread over all of it; an empty set marks none, a set of one marks
+    /// that id. Each id decodes to a text of its own, so a skipped id's text
+    /// is the one `decode` strips with `skip_special_tokens`.
+    #[test]
+    fn the_byte_table_skips_exactly_the_ids_of_the_set() {
+        let ids_end = 600u32;
+        for skipped in [
+            vec![],
+            vec![0],
+            vec![599],
+            vec![300],
+            vec![0, 599],
+            vec![0, 1, 2],
+            vec![597, 598, 599],
+            vec![1, 598],
+            vec![17, 250, 251, 433],
+            (0..600).step_by(3).collect(),
+            (0..600).collect(),
+        ] {
+            let set: HashSet<TokenIdType> = skipped.iter().copied().collect();
+            let table = byte_level_table(ids_end as usize, &set, |id| Some(format!("<{id}>")));
+            for id in 0..ids_end {
+                assert_eq!(
+                    table.decode(&[id], true).is_empty(),
+                    set.contains(&id),
+                    "{skipped:?}: {id}"
+                );
+                assert_eq!(table.decode(&[id], false), format!("<{id}>"), "{id}");
+            }
+        }
+    }
 
     /// A limit of the file's own pattern engine met on a text piece answers
     /// the encode error, as it does on a control piece.
