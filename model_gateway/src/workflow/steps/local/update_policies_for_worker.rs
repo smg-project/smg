@@ -116,6 +116,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
         // starts anything, since a stream for such an object would run until
         // the URL registers again.
         for worker in updated_workers {
+            pd_admission::follow_rebuilt_decode_window(worker.as_ref());
             let needs_kv_events = app_context
                 .policy_registry
                 .worker_needs_kv_events(worker.as_ref());
