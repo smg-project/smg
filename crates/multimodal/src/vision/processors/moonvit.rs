@@ -396,10 +396,11 @@ const PLANE_STEP: usize = 16;
 /// no run ends in a part of a step: the words past it land on the cells that
 /// follow it in `dst` (the next channel's plane, or the next patch's), which
 /// are written after them, in this patch or the next, or by the gathered
-/// rows below, which are written last. A run with fewer cells than that after it in `dst` (the last
-/// patch's last channels) is its plane's cells alone. The words past a run
-/// come from the bytes after it in the scratch: none of them stays in
-/// `dst`. GLM's band writer splits its sub-patches the same way, over merged
+/// rows below, which are written last. Only the last patch's blue run can
+/// have fewer cells than that after it in `dst` (at the sides whose plane is
+/// not a whole number of steps): it is its plane's cells alone. The words
+/// past a run come from the bytes after it in the scratch: none of them
+/// stays in `dst`. GLM's band writer splits its sub-patches the same way, over merged
 /// blocks whose planes it copies to each temporal slot; a MoonViT image has
 /// one slot and patches row by row of the grid, so the two walks stay apart.
 /// `#[inline(never)]`: the planes' scratch is this function's own, so a
