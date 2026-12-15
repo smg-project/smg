@@ -574,3 +574,41 @@ fn a_reserve_with_no_held_band_under_its_queue_is_refused() {
     let alone = queues(json!([queue_with(100, reserve)]));
     assert_eq!(refused_field(&alone), bad(path, "0.25"));
 }
+
+/// An admission of the old layout with a load limit wrote its cap, its
+/// longest wait and its retry range: none had a default. It wrote no range
+/// of bands where it held the bands under 0, the old default. So every such
+/// admission meets the cap's refusal, and that sentence names the priority
+/// that holds the old bands. It names it every time, beside the new
+/// layout's words too: an old range is refused ahead of the cap, so no
+/// document that meets the cap's refusal still writes one. A queue that
+/// writes the named priority holds the bands under 0, as before. A queue
+/// that leaves its priority out holds band 0 and every band above it too.
+#[test]
+fn the_old_caps_refusal_names_the_priority_that_holds_the_old_bands() {
+    let old = json!({
+        "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
+        "queue_size": 8,
+        "queue_timeout_ms": 1000,
+        "retry_after_s": { "min": 1, "max": 2 }
+    });
+    let told = "admissions.held.queue_size = 8 is not left out: a queue under `scheduler.queues` \
+                states its `size` and holds its `priority` and every number under it, every \
+                priority where it states none; an admission of the old layout that wrote no \
+                `priority` held the bands under 0, and its queue writes `priority: -1`; the cap \
+                over all queues is `scheduler.size`";
+    let beside = admission(json!({ "queue_size": 8 }));
+    for document in [listing(old), listing(beside)] {
+        assert_eq!(refusal(&document).to_string(), told);
+    }
+    // The priority between the sentence's ticks, as a queue writes it.
+    let named = "priority: -1";
+    assert!(told.contains(&format!("`{named}`")), "{told}");
+    let queue = |priority: &str| -> AdmissionQueue {
+        let written = format!("{{ {priority}size: 8, timeout_ms: 1000 }}");
+        serde_yaml::from_str(&written).expect("a well-formed queue")
+    };
+    let bands = |queue: AdmissionQueue| bands_of(std::slice::from_ref(&queue), &queue);
+    assert_eq!(bands(queue(&format!("{named}, "))), (i32::MIN, -1));
+    assert_eq!(bands(queue("")), (i32::MIN, i32::MAX));
+}

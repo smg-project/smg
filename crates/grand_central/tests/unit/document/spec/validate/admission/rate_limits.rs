@@ -521,3 +521,20 @@ fn a_limit_of_an_admission_that_is_on_is_counted_or_told_what_lacks() {
     let told = bad("admissions.held.rate_limits[0]", "no amount");
     assert_eq!(refused_field(&misshapen), told);
 }
+
+/// An empty list of limits holds no limit: it reads as the key left out,
+/// and so does the key with nothing under it, down to the document's bytes
+/// and its digest.
+#[test]
+fn an_empty_list_of_limits_reads_as_left_out() {
+    let plain = listing(least());
+    let digest = plain.digest().expect("a digest").to_string();
+    let bytes = serde_json::to_string(&plain).expect("JSON");
+    for written in [json!([]), Value::Null] {
+        let empty = listing(admission(json!({ "rate_limits": written })));
+        assert!(empty.validate().is_ok(), "{written}");
+        assert!(empty.admissions["held"].rate_limits.is_empty(), "{written}");
+        assert_eq!(empty.digest().expect("a digest").to_string(), digest);
+        assert_eq!(serde_json::to_string(&empty).expect("JSON"), bytes);
+    }
+}

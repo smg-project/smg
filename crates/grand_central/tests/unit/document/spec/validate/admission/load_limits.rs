@@ -4,6 +4,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::document::spec::LOAD_LIMITS_LISTED;
 
 /// A load limit's fields, each at an edge. A load limit reads the workers
 /// of a role.
@@ -314,23 +315,6 @@ fn a_load_limit_that_reads_a_report_needs_its_age_limit() {
     assert!(no_age.validate().is_ok());
 }
 
-/// An empty list of limits holds no limit: it reads as the key left out,
-/// and so does the key with nothing under it, down to the document's bytes
-/// and its digest.
-#[test]
-fn an_empty_list_of_limits_reads_as_left_out() {
-    let plain = listing(least());
-    let digest = plain.digest().expect("a digest").to_string();
-    let bytes = serde_json::to_string(&plain).expect("JSON");
-    for written in [json!([]), Value::Null] {
-        let empty = listing(admission(json!({ "rate_limits": written })));
-        assert!(empty.validate().is_ok(), "{written}");
-        assert!(empty.admissions["held"].rate_limits.is_empty(), "{written}");
-        assert_eq!(empty.digest().expect("a digest").to_string(), digest);
-        assert_eq!(serde_json::to_string(&empty).expect("JSON"), bytes);
-    }
-}
-
 /// An admission states load limits, rate limits or both. With no load limit
 /// the hold's rules fall away: it states no scheduler, and no load limit
 /// names a `sent.` metric. An admission that no binding names may state
@@ -392,116 +376,4 @@ fn a_limit_on_sends_and_a_scheduler_come_together() {
     let words = refusal(&bare).to_string();
     let states = "an admission with a `sent.` metric states one";
     assert!(words.contains(states), "{words}");
-}
-
-/// A word that left the layout is refused first, by its old path, with the
-/// value as the document writes it, in a sentence that names the word's
-/// new place: at its old default too, and ahead of every word of the new
-/// layout. Among several the first of the layout's old order is told. A
-/// print of such a document keeps the word, so a copy that is printed and
-/// read again is refused as the document is.
-#[test]
-fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
-    let left = [
-        (
-            json!({ "mode": "count-only" }),
-            "mode",
-            "count-only",
-            "`scheduler.mode`",
-        ),
-        (
-            json!({ "priority": { "max": -1 } }),
-            "priority",
-            "{ max: -1 }",
-            "`scheduler.queues[N].priority`",
-        ),
-        (
-            json!({ "queue_size": 8 }),
-            "queue_size",
-            "8",
-            "`scheduler.size`",
-        ),
-        (
-            json!({ "queue_timeout_ms": 1000 }),
-            "queue_timeout_ms",
-            "1000",
-            "`timeout_ms`",
-        ),
-        (
-            json!({ "retry_after_s": { "min": 1 } }),
-            "retry_after_s",
-            "{ min: 1 }",
-            "`scheduler.retry_after_s`",
-        ),
-        (
-            json!({ "bands": [{ "priority": { "max": -1 } }] }),
-            "bands",
-            "1 entry",
-            "`scheduler.queues`",
-        ),
-    ];
-    for (written, word, value, place) in left {
-        let path = format!("admissions.held.{word}");
-        // Beside the new layout's words, and in an admission that writes
-        // the old word alone: the old word is told, never an unset one.
-        for document in [
-            listing(admission(written.clone())),
-            listing(written.clone()),
-        ] {
-            assert_eq!(refused_field(&document), bad(&path, value), "{written}");
-            let words = refusal(&document).to_string();
-            assert!(words.contains(place), "{words}");
-            // A print of the document keeps the word, as its text: a copy
-            // that is printed and read again is refused as the document is.
-            let printed = serde_json::to_string(&document).expect("JSON");
-            let copy: PolicySpec = serde_json::from_str(&printed).expect("a well-formed copy");
-            assert_eq!(refused_field(&copy), bad(&path, value), "{printed}");
-        }
-    }
-    // The first of several, in the order the old layout listed them.
-    let several = admission(json!({ "bands": [], "queue_size": 8 }));
-    let told = bad("admissions.held.queue_size", "8");
-    assert_eq!(refused_field(&listing(several)), told);
-    // An old word inside a queue is a word no queue has: the reader
-    // refuses it as any unknown one.
-    let inside = queued(json!({ "queue_size": 8 }));
-    assert!(serde_json::from_value::<Admission>(inside).is_err());
-}
-
-/// An admission of the old layout with a load limit wrote its cap, its
-/// longest wait and its retry range: none had a default. It wrote no range
-/// of bands where it held the bands under 0, the old default. So every such
-/// admission meets the cap's refusal, and that sentence names the priority
-/// that holds the old bands. It names it every time, beside the new
-/// layout's words too: an old range is refused ahead of the cap, so no
-/// document that meets the cap's refusal still writes one. A queue that
-/// writes the named priority holds the bands under 0, as before. A queue
-/// that leaves its priority out holds band 0 and every band above it too.
-#[test]
-fn the_old_caps_refusal_names_the_priority_that_holds_the_old_bands() {
-    let old = json!({
-        "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
-        "queue_size": 8,
-        "queue_timeout_ms": 1000,
-        "retry_after_s": { "min": 1, "max": 2 }
-    });
-    let told = "admissions.held.queue_size = 8 is not left out: a queue under `scheduler.queues` \
-                states its `size` and holds its `priority` and every number under it, every \
-                priority where it states none; an admission of the old layout that wrote no \
-                `priority` held the bands under 0, and its queue writes `priority: -1`; the cap \
-                over all queues is `scheduler.size`";
-    let beside = admission(json!({ "queue_size": 8 }));
-    for document in [listing(old), listing(beside)] {
-        assert_eq!(refusal(&document).to_string(), told);
-    }
-    // The priority between the sentence's ticks, as a queue writes it.
-    let named = "priority: -1";
-    assert!(told.contains(&format!("`{named}`")), "{told}");
-    let queue = |priority: &str| -> AdmissionQueue {
-        let written = format!("{{ {priority}size: 8, timeout_ms: 1000 }}");
-        serde_yaml::from_str(&written).expect("a well-formed queue")
-    };
-    let bands = |queue: AdmissionQueue| bands_of(std::slice::from_ref(&queue), &queue);
-    assert_eq!(bands(queue(&format!("{named}, "))), (i32::MIN, -1));
-    assert_eq!(bands(queue("")), (i32::MIN, i32::MAX));
 }

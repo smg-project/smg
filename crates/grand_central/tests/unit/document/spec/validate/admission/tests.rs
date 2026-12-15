@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use super::*;
-use crate::{document::spec::LOAD_LIMITS_LISTED, stages::registry::StageRegistry};
+use crate::stages::registry::StageRegistry;
 
 mod bands;
 mod bindings;
@@ -372,4 +372,78 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         let document = listing(written.clone());
         assert!(document.validate().is_ok(), "{written}");
     }
+}
+
+/// A word that left the layout is refused first, by its old path, with the
+/// value as the document writes it, in a sentence that names the word's
+/// new place: at its old default too, and ahead of every word of the new
+/// layout. Among several the first of the layout's old order is told. A
+/// print of such a document keeps the word, so a copy that is printed and
+/// read again is refused as the document is.
+#[test]
+fn each_word_that_left_the_layout_is_refused_by_its_old_path() {
+    let left = [
+        (
+            json!({ "mode": "count-only" }),
+            "mode",
+            "count-only",
+            "`scheduler.mode`",
+        ),
+        (
+            json!({ "priority": { "max": -1 } }),
+            "priority",
+            "{ max: -1 }",
+            "`scheduler.queues[N].priority`",
+        ),
+        (
+            json!({ "queue_size": 8 }),
+            "queue_size",
+            "8",
+            "`scheduler.size`",
+        ),
+        (
+            json!({ "queue_timeout_ms": 1000 }),
+            "queue_timeout_ms",
+            "1000",
+            "`timeout_ms`",
+        ),
+        (
+            json!({ "retry_after_s": { "min": 1 } }),
+            "retry_after_s",
+            "{ min: 1 }",
+            "`scheduler.retry_after_s`",
+        ),
+        (
+            json!({ "bands": [{ "priority": { "max": -1 } }] }),
+            "bands",
+            "1 entry",
+            "`scheduler.queues`",
+        ),
+    ];
+    for (written, word, value, place) in left {
+        let path = format!("admissions.held.{word}");
+        // Beside the new layout's words, and in an admission that writes
+        // the old word alone: the old word is told, never an unset one.
+        for document in [
+            listing(admission(written.clone())),
+            listing(written.clone()),
+        ] {
+            assert_eq!(refused_field(&document), bad(&path, value), "{written}");
+            let words = refusal(&document).to_string();
+            assert!(words.contains(place), "{words}");
+            // A print of the document keeps the word, as its text: a copy
+            // that is printed and read again is refused as the document is.
+            let printed = serde_json::to_string(&document).expect("JSON");
+            let copy: PolicySpec = serde_json::from_str(&printed).expect("a well-formed copy");
+            assert_eq!(refused_field(&copy), bad(&path, value), "{printed}");
+        }
+    }
+    // The first of several, in the order the old layout listed them.
+    let several = admission(json!({ "bands": [], "queue_size": 8 }));
+    let told = bad("admissions.held.queue_size", "8");
+    assert_eq!(refused_field(&listing(several)), told);
+    // An old word inside a queue is a word no queue has: the reader
+    // refuses it as any unknown one.
+    let inside = queued(json!({ "queue_size": 8 }));
+    assert!(serde_json::from_value::<Admission>(inside).is_err());
 }
