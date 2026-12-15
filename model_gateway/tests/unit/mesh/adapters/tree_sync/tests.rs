@@ -67,6 +67,7 @@ struct MockTreeHandle {
     bound: Mutex<Vec<(u64, Vec<RepairEntry>)>>,
     applied_pages: Mutex<Vec<TreeRepairPage>>,
     seed_states: DashMap<(String, TreeKind), TreeSeedState>,
+    apply_gate: Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
 
 impl MockTreeHandle {
@@ -166,6 +167,10 @@ impl TreeHandle for MockTreeHandle {
             })
             .count();
         self.applied_pages.lock().push(page.clone());
+        if let Some((enter, resume)) = self.apply_gate.lock().take() {
+            enter.wait();
+            resume.wait();
+        }
         applied
     }
 }
@@ -2004,36 +2009,24 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
         .collect();
     let tree = empty_handle();
     *tree.bound.lock() = vec![(11, Vec::new()), (22, decode_entries.clone())];
-    let req = |target: &str, cur: Option<Vec<u8>>| {
-        make_request(
-            Uuid::now_v7(),
-            target,
-            "node-b",
-            "model-1",
-            TreeKind::String,
-            cur,
-        )
-    };
-
+    let ks = TreeKind::String;
+    let req = |t: &str, c| make_request(Uuid::now_v7(), t, "node-b", "model-1", ks, c);
     let mesh_a = MeshKV::new("node-a".into());
     let adapter_a = adapter_over(&mesh_a, tree.clone(), empty_peers());
     let initial = collect_pages(&adapter_a, &mesh_a, req("node-a", None));
     assert!(initial.len() >= 2);
     let cur = initial[0].next_cursor.clone().unwrap();
     assert_eq!(bincode::deserialize::<u64>(&cur).unwrap(), 0);
-
     let prefill_only = vec![string_entry("prefill-only", &[("http://p0:8000", 99)])];
     tree.bound.lock()[0].1 = prefill_only.clone();
-    assert_eq!(
-        collect_entries(&adapter_a, &mesh_a, req("node-a", Some(cur.clone()))),
-        decode_entries[1..]
-    );
+    let got = collect_entries(&adapter_a, &mesh_a, req("node-a", Some(cur.clone())));
+    assert_eq!(got, decode_entries[1..]);
 
     let legacy = bincode::serialize(&2u64).unwrap();
     let stale = encode_cursor(2, 999, adapter_a.responder_instance_id);
     for (node, c, msg) in [
         ("node-a", cur.clone(), "restarted"),
-        ("node-c", cur, "different responder"),
+        ("node-c", cur, "diff"),
     ] {
         let m = MeshKV::new(node.into());
         let a = adapter_over(&m, tree.clone(), empty_peers());
@@ -2043,12 +2036,9 @@ async fn bound_repair_cursor_reopens_same_policy_and_resets_across_peers_or_repl
             "{msg}"
         );
     }
-    for (c, msg) in [(legacy, "legacy cursor"), (stale, "stale policy")] {
-        assert_eq!(
-            collect_entries(&adapter_a, &mesh_a, req("node-a", Some(c))),
-            prefill_only,
-            "{msg}"
-        );
+    for (c, msg) in [(legacy, "legacy"), (stale, "stale")] {
+        let got = collect_entries(&adapter_a, &mesh_a, req("node-a", Some(c)));
+        assert_eq!(got, prefill_only, "{msg}");
     }
 }
 
@@ -2081,8 +2071,12 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
     );
 
     let (mesh_fo, adapter_fo) = setup(&["node-c"], 0);
-    adapter_fo.scan_for_retries(Instant::now(), Duration::from_secs(5), 3);
+    let pre_wait = Instant::now();
+    adapter_fo.scan_for_retries(pre_wait - Duration::from_secs(3), Duration::from_secs(5), 3);
     let rfo = next_repair_req(&mesh_fo).unwrap();
+    let k = ("model-1".into(), TreeKind::String);
+    let rp = adapter_fo.outstanding_repairs.get(&k).unwrap();
+    assert!(rp.started_at >= pre_wait && rp.last_activity_at >= pre_wait);
     assert_eq!((rfo.target_peer_id.as_str(), rfo.cursor), ("node-c", None));
 }
 
@@ -2147,16 +2141,16 @@ fn deliv1(a: &TreeSyncAdapter, sid: Uuid, idx: u32, toks: &[u32], url: &str, las
 }
 
 fn seed_tok(p: &CacheAwarePolicy, toks: &[u32], url: &str) {
-    let pg = make_page(
+    let e = vec![token_entry(toks, &[(url, 1)])];
+    p.apply_repair_page(&make_page(
         Uuid::nil(),
         "glm-5",
         TreeKind::Token,
         0,
-        vec![token_entry(toks, &[(url, 1)])],
+        e,
         None,
         true,
-    );
-    p.apply_repair_page(&pg);
+    ));
 }
 
 fn next_repair_req(mesh: &MeshKV) -> Option<TreeRepairRequest> {
@@ -2383,15 +2377,9 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
         }
         ex_a.outstanding_repairs.insert((model.into(), tk), p);
     };
-    let live_w = "http://w-live:8000";
+    let (live_w, ten_s) = ("http://w-live:8000", Duration::from_secs(10));
     let g_items = [(live_h, live_w), (purged_h, purged_w)];
-    add(
-        Uuid::now_v7(),
-        "glm-5",
-        live_h,
-        Duration::from_secs(10),
-        &g_items,
-    );
+    add(Uuid::now_v7(), "glm-5", live_h, ten_s, &g_items);
     let (other_sid, om, ow) = (Uuid::now_v7(), "other-model", "http://w-other:8000");
     add(other_sid, om, other_h, Duration::ZERO, &[(other_h, ow)]);
     ex_a.with_repair_purge_guard(Some("glm-5"), |w| w == purged_w, || {});
@@ -2407,25 +2395,25 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
     assert!(applied.contains(&("glm-5".into(), TreeKind::Token, live_h, live_w.into())));
     assert!(applied.contains(&(om.into(), TreeKind::Token, other_h, ow.into())));
     assert!(!applied.iter().any(|(_, _, _, w)| w == purged_w));
-    let (cap, tk, id) = (
+    let (cap, tw, g2) = (
         MAX_COALESCED_DELTAS_PER_REPAIR,
-        TreeKind::Token,
-        Uuid::now_v7(),
+        "http://t:8000",
+        empty_handle(),
     );
-    let td = |h| TreeDelta {
-        tree_kind: tk,
-        node_hash: h,
-        worker_url: "t".into(),
-        epoch: 1,
-    };
-    let mut rp = RepairProgress::with_trigger_delta(id, "n".into(), now, &td(0xBEEF), 0);
-    rp.reserved_coalesced = std::mem::take(&mut rp.coalesced_deltas).len();
-    rp.coalesced_hashes.clear();
-    for i in 0..cap as u64 {
-        rp.push_coalesced_delta(&td(0xC000 + i), 0);
-    }
-    assert_eq!(rp.coalesced_deltas.len(), cap - 1);
-    rp.reserved_coalesced = 0;
-    rp.push_coalesced_delta(&td(0xBEEF), 0);
-    assert!(rp.coalesced_hashes.contains(&0xBEEF) && rp.coalesced_deltas.len() == cap);
+    let m2 = MeshKV::new("b".into());
+    let ca2 = adapter_over(&m2, g2.clone(), MockPeerList::with(&["node-a"]));
+    let init_255: Vec<_> = (0..cap - 1).map(|i| (0xC000 + i as u64, tw)).collect();
+    send_t(&ca2, &init_255);
+    let c_sid = next_repair_req(&m2).unwrap().session_id;
+    let b = || Arc::new(std::sync::Barrier::new(2));
+    let (enter, resume) = (b(), b());
+    *g2.apply_gate.lock() = Some((enter.clone(), resume.clone()));
+    std::thread::scope(|s| {
+        s.spawn(|| d1(&ca2, c_sid, 0, &other_p, "http://p-other:8000", false));
+        enter.wait();
+        send_t(&ca2, &[(0xC000, tw), (0xDEAD, tw)]);
+        resume.wait();
+    });
+    let rp = ca2.outstanding_repairs.get(&("glm-5".into(), tk)).unwrap();
+    assert!(rp.coalesced_deltas.len() == cap && rp.coalesced_hashes.contains(&0xDEAD));
 }

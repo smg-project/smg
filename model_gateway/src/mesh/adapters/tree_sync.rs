@@ -483,6 +483,7 @@ const MAX_COALESCED_DELTAS_PER_REPAIR: usize = 256;
 /// Max follow-up repair hops a coalesced miss may trigger (covers Encode/Prefill/Decode roles).
 const MAX_COALESCED_REPLAY_HOPS: u8 = 3;
 
+#[derive(Clone)]
 struct CoalescedDelta {
     delta: TreeDelta,
     replay_hops: u8,
@@ -512,8 +513,6 @@ struct RepairProgress {
     coalesced_deltas: Vec<CoalescedDelta>,
     /// `node_hash` index into `coalesced_deltas` for O(1) page-arrival checks.
     coalesced_hashes: HashSet<u64>,
-    /// Slots temporarily detached during non-terminal page replay to preserve cap room.
-    reserved_coalesced: usize,
 }
 
 impl RepairProgress {
@@ -539,7 +538,6 @@ impl RepairProgress {
             trigger_hash,
             coalesced_deltas: Vec::new(),
             coalesced_hashes: HashSet::new(),
-            reserved_coalesced: 0,
         }
     }
 
@@ -564,8 +562,7 @@ impl RepairProgress {
             existing.replay_hops = existing.replay_hops.min(replay_hops);
             return;
         }
-        if self.coalesced_deltas.len() + self.reserved_coalesced >= MAX_COALESCED_DELTAS_PER_REPAIR
-        {
+        if self.coalesced_deltas.len() >= MAX_COALESCED_DELTAS_PER_REPAIR {
             return;
         }
         self.coalesced_hashes.insert(delta.node_hash);
@@ -1298,7 +1295,7 @@ impl TreeSyncAdapter {
         // Serialize page application, alias promotion, and coalesced replay against worker purges.
         let _purge_guard = self.replay_purge_lock.lock();
         let key = (page.model_id.clone(), page.tree_kind);
-        let (buffered_deltas, token_promotions, is_complete) = {
+        let (non_terminal_snapshot, token_promotions, is_complete) = {
             let Some(mut entry) = self.outstanding_repairs.get_mut(&key) else {
                 debug!(
                     model_id = %page.model_id,
@@ -1334,16 +1331,6 @@ impl TreeSyncAdapter {
             }
 
             let token_promotions = collect_matched_page_promotions(&page, &entry);
-            // Replay every buffered delta after a non-empty page applies so
-            // cross-block-size or alias hits attach immediately under `_purge_guard`.
-            let buffered_deltas = if page.entries.is_empty() {
-                Vec::new()
-            } else {
-                entry.coalesced_hashes.clear();
-                let detached = std::mem::take(&mut entry.coalesced_deltas);
-                entry.reserved_coalesced = detached.len();
-                detached
-            };
             entry
                 .applied
                 .insert(page.page_index, page.next_cursor.clone());
@@ -1352,7 +1339,14 @@ impl TreeSyncAdapter {
                 entry.terminal_page_index = Some(page.page_index);
             }
             let is_complete = entry.is_contiguously_complete();
-            (buffered_deltas, token_promotions, is_complete)
+            // Snapshot queued deltas while keeping them in `entry` so concurrent misses
+            // still deduplicate against all queued pairs and cannot displace them.
+            let non_terminal_snapshot = if !is_complete && !page.entries.is_empty() {
+                entry.coalesced_deltas.clone()
+            } else {
+                Vec::new()
+            };
+            (non_terminal_snapshot, token_promotions, is_complete)
         };
 
         let applied = self.tree.apply_repair_page(&page);
@@ -1373,18 +1367,12 @@ impl TreeSyncAdapter {
             "applied tree:page:",
         );
 
-        let mut missed = if applied > 0 && !buffered_deltas.is_empty() {
-            self.apply_coalesced_deltas(&page.model_id, buffered_deltas)
-                .1
-        } else {
-            buffered_deltas
-        };
         if is_complete {
             if let Some((_, completed)) = self
                 .outstanding_repairs
                 .remove_if(&key, |_, progress| progress.session_id == page.session_id)
             {
-                let total_coalesced = missed.len() + completed.coalesced_deltas.len();
+                let total_coalesced = completed.coalesced_deltas.len();
                 debug!(
                     model_id = %page.model_id,
                     kind = ?page.tree_kind,
@@ -1392,9 +1380,8 @@ impl TreeSyncAdapter {
                     coalesced = total_coalesced,
                     "repair session complete",
                 );
-                let (_, rest_missed) =
+                let (_, missed) =
                     self.apply_coalesced_deltas(&page.model_id, completed.coalesced_deltas);
-                missed.extend(rest_missed);
                 for queued in missed {
                     if queued.delta.node_hash == completed.trigger_hash
                         || queued.replay_hops >= MAX_COALESCED_REPLAY_HOPS
@@ -1420,12 +1407,34 @@ impl TreeSyncAdapter {
                     "repair session completed but current progress changed before cleanup",
                 );
             }
-        } else if let Some(mut entry) = self.outstanding_repairs.get_mut(&key) {
-            if entry.session_id == page.session_id {
-                entry.reserved_coalesced = 0;
-                entry.last_activity_at = Instant::now();
-                for queued in missed {
-                    entry.push_coalesced_delta(&queued.delta, queued.replay_hops);
+        } else {
+            let applied_keys: Vec<(u64, String)> =
+                if applied > 0 && !non_terminal_snapshot.is_empty() {
+                    non_terminal_snapshot
+                        .into_iter()
+                        .filter(|queued| {
+                            self.tree.apply_known_remote_insert(
+                                &page.model_id,
+                                queued.delta.tree_kind,
+                                queued.delta.node_hash,
+                                &queued.delta.worker_url,
+                            )
+                        })
+                        .map(|queued| (queued.delta.node_hash, queued.delta.worker_url))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            if let Some(mut entry) = self.outstanding_repairs.get_mut(&key) {
+                if entry.session_id == page.session_id {
+                    entry.last_activity_at = Instant::now();
+                    if !applied_keys.is_empty() {
+                        entry.retain_coalesced_deltas(|queued| {
+                            !applied_keys.iter().any(|(h, w)| {
+                                *h == queued.delta.node_hash && w == &queued.delta.worker_url
+                            })
+                        });
+                    }
                 }
             }
         }
@@ -1572,18 +1581,18 @@ impl TreeSyncAdapter {
                     }
                     let coalesced_deltas = std::mem::take(&mut progress.coalesced_deltas);
                     let coalesced_hashes = std::mem::take(&mut progress.coalesced_hashes);
+                    let stamp = now.max(Instant::now());
                     *progress = RepairProgress {
                         session_id: new_session_id,
                         target_peer_id: target.clone(),
-                        started_at: now,
-                        last_activity_at: now,
+                        started_at: stamp,
+                        last_activity_at: stamp,
                         retry_count: retry_count + 1,
                         applied: BTreeMap::new(),
                         terminal_page_index: None,
                         trigger_hash,
                         coalesced_deltas,
                         coalesced_hashes,
-                        reserved_coalesced: 0,
                     };
                     true
                 });
