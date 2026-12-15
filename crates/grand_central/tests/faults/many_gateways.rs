@@ -86,7 +86,14 @@ struct Run {
 }
 
 impl Run {
-    const HEADER: &str = "gateways\trun\tleader_cpu_ns\tbackground_cpu_ns\tdecided\talone\tcpu_us_a_request\tstandby_cpu_ns";
+    /// A debug build's CPU times are no reading of the optimized controller,
+    /// so every row names the build that took it.
+    const BUILD: &str = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "optimized"
+    };
+    const HEADER: &str = "build\tgateways\trun\tleader_cpu_ns\tbackground_cpu_ns\tdecided\talone\tcpu_us_a_request\tstandby_cpu_ns";
 
     /// Charges the requests the controller decided with the leader's CPU
     /// beyond its idle rate over the loaded window. Refuses a run that leaves
@@ -99,9 +106,13 @@ impl Run {
         alone: u64,
     ) -> Result<Self, String> {
         let [leader_nanos, standby_nanos] = loaded.nanos;
-        // The loaded window also holds the loads' starts and drains.
-        let background_nanos =
-            (idle.nanos[0] as f64 * loaded.elapsed.div_duration_f64(idle.elapsed)) as u64;
+        // The loaded window also holds the loads' starts and drains. Rounded
+        // up, so that a run with only its idle rate left is refused.
+        let background_nanos = u64::try_from(
+            (u128::from(idle.nanos[0]) * loaded.elapsed.as_nanos())
+                .div_ceil(idle.elapsed.as_nanos()),
+        )
+        .unwrap_or(u64::MAX);
         if decided == 0 || leader_nanos <= background_nanos {
             return Err(format!(
                 "{decided} requests decided at {gateways} gateways in {leader_nanos} ns of the leader's CPU, {background_nanos} ns of it at its idle rate"
@@ -123,7 +134,8 @@ impl Run {
 
     fn row(&self, turn: usize) -> String {
         format!(
-            "{}\t{turn}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
+            "{}\t{}\t{turn}\t{}\t{}\t{}\t{}\t{:.2}\t{}",
+            Self::BUILD,
             self.gateways,
             self.leader_nanos,
             self.background_nanos,
@@ -136,22 +148,18 @@ impl Run {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs the smg program built with the test's profile: cargo build --release -p smg, then cargo test --release"]
+#[ignore = "a measurement of optimized programs: cargo build --release -p smg, then cargo test --release -p smg-grand-central --features controller --test faults many_gateways -- --include-ignored --test-threads=1"]
 async fn what_a_request_costs_the_controller_at_1_4_and_16_gateways() {
     let mode = Mode::from_env();
     // Kept whether the case passes or not: it holds the table of runs.
     let mut dir = tempfile::tempdir().expect("a temp dir");
     dir.disable_cleanup(true);
     let logs = dir.path();
-    let build = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "optimized"
-    };
     writeln!(
         io::stdout().lock(),
-        "MANY_GATEWAYS mode={} build={build} rate={} window={:?} logs={}",
+        "MANY_GATEWAYS mode={} build={} rate={} window={:?} logs={}",
         mode.name,
+        Run::BUILD,
         mode.rate,
         mode.window,
         logs.display()
@@ -161,7 +169,7 @@ async fn what_a_request_costs_the_controller_at_1_4_and_16_gateways() {
         .await
         .expect("the case ends within its limit");
     // At opt-level 0 the controller's own code slows far more than its
-    // system calls, so a debug build checks the case and reads nothing.
+    // system calls, so a debug build checks the case and prints no RESULT line.
     if !cfg!(debug_assertions) {
         results(&runs);
     }
@@ -459,6 +467,22 @@ fn a_stat_line_gives_the_cpu_time_of_a_running_process_only() {
 }
 
 #[test]
+fn a_row_names_the_build_that_took_it() {
+    let idle = Spent {
+        nanos: [0; 2],
+        elapsed: Duration::from_secs(1),
+    };
+    let loaded = Spent {
+        nanos: [1_000_000; 2],
+        elapsed: Duration::from_secs(1),
+    };
+    let row = Run::new(1, &idle, &loaded, 1, 0).expect("a run").row(0);
+    assert_eq!(row.split('\t').next(), Some(Run::BUILD));
+    assert_eq!(Run::HEADER.split('\t').count(), row.split('\t').count());
+    assert!(Run::HEADER.starts_with("build\t"));
+}
+
+#[test]
 fn a_run_charges_its_requests_the_leaders_cpu_beyond_its_idle_rate() {
     let spent = |cpu_millis: u64, window_millis: u64| Spent {
         nanos: [cpu_millis * 1_000_000, 0],
@@ -471,6 +495,8 @@ fn a_run_charges_its_requests_the_leaders_cpu_beyond_its_idle_rate() {
         (spent(450, 12_500), 1_000, Some(200.0)),
         (spent(200, 10_000), 1_000, None),
         (spent(150, 10_000), 1_000, None),
+        // The idle rate over a window a fortieth longer, not a nanosecond less.
+        (spent(205, 10_250), 1_000, None),
         (spent(400, 10_000), 0, None),
     ];
     let costs: Vec<_> = cases
