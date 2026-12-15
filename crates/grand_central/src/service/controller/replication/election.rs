@@ -82,7 +82,7 @@ impl fmt::Display for LeasePlace {
 ///
 /// Clients use [`advertise`](Self::advertise) to dial the leader without a Service.
 /// A shared lease requires it if the gateway listener binds a wildcard address.
-/// Use standard IP notation. Wildcards and hostnames ending in a number are refused.
+/// Use a hostname without a numeric last label or a non-wildcard IP address in standard notation.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ElectionConfig {
