@@ -120,6 +120,7 @@ impl BuildStage for MessageRequestBuildingStage {
             ));
         };
 
+        let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
         let provider = ctx
             .state
@@ -133,6 +134,7 @@ impl BuildStage for MessageRequestBuildingStage {
                 utils::messages_reasoning_starts_in_prefill_for(
                     &messages_request,
                     provider,
+                    generation_prompt,
                     continued_final_message,
                     tokenizer,
                 )
