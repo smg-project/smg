@@ -1070,9 +1070,16 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
         let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
         let order = tok.rendered_tool_result_order(&turns);
         let request_order: Vec<usize> = (0..messages.len()).collect();
-        let named: Vec<usize> = order
-            .clone()
-            .unwrap_or(request_order)
+        let full_order = order.clone().unwrap_or_else(|| request_order.clone());
+        let mut places = full_order.clone();
+        places.sort_unstable();
+        assert_eq!(places, request_order, "{row}: every place once");
+        for (slot, &place) in full_order.iter().enumerate() {
+            if !matches!(turns[slot], ToolTurn::Result(_)) {
+                assert_eq!(place, slot, "{row}: a message that is no tool result stays");
+            }
+        }
+        let named: Vec<usize> = full_order
             .into_iter()
             .filter(|&place| messages[place]["content"].to_string().contains("about-"))
             .collect();
