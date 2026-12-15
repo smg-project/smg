@@ -329,9 +329,9 @@ const BFLOAT16: bool = true;
 const FLOAT16: bool = false;
 
 /// Each channel's levels as the two bytes of their word on a narrow wire,
-/// `bfloat16` where `BF16` holds and `float16` otherwise: one function a
-/// dtype, so the conversion is inlined in its loops rather than called
-/// once a level through a pointer.
+/// `bfloat16` where `BF16` holds and `float16` otherwise. The dtype is a
+/// constant of the function: each of its loops names its conversion, and
+/// none is passed in as a function pointer.
 fn on_wire<const BF16: bool>(levels: [[f32; 256]; 3]) -> WireLevels {
     let narrow = |level: f32| {
         if BF16 {
@@ -402,9 +402,9 @@ const PLANE_STEP: usize = 16;
 /// `dst`. GLM's band writer splits its sub-patches the same way, over merged
 /// blocks whose planes it copies to each temporal slot; a MoonViT image has
 /// one slot and patches row by row of the grid, so the two walks stay apart.
-/// `#[inline(never)]`: its loop and its planes' scratch stay out of
-/// [`preprocess_wire`], which every request on the gathered and table roads
-/// runs.
+/// `#[inline(never)]`: the planes' scratch is this function's own, so a
+/// request on the gathered or table roads, which never calls it, does not
+/// carry it.
 #[inline(never)]
 fn write_patch_planes(
     dst: &mut [u8],
