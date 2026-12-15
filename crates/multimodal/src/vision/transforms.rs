@@ -8655,8 +8655,12 @@ mod tests {
     /// through 17 and 29 through 33, hitting zero fours, `fours..safe`,
     /// `safe..out_w`, and `near..fours`); one-row, two-row and odd-height
     /// frames (kept height and banded height); and scale factors covering
-    /// every group count from one through six, seven (looping), and a
-    /// downscale past 28:1 (empty `fours` table).
+    /// every group count from one through six, seven and twelve and beyond
+    /// (looping with `G = 0` and empty `fours`), and a downscale past 28:1
+    /// (empty `fours`). On AVX2-capable x86-64 hosts, also invokes
+    /// `WidthPass::Avx2(split).rows::<C>` directly against
+    /// `WidthPass::Portable.rows::<C>` so the AVX2 split-tap pass runs even on
+    /// hosts where `WidthArm::here` selects AVX-512.
     #[test]
     fn pillow_split_tap_width_pass_equals_the_i64_reference_across_every_road() {
         fn check_all<const C: usize>(
@@ -8706,8 +8710,9 @@ mod tests {
             }
         }
 
-        // Group counts G = 1..=6, G = 7 (looping), empty `fours` (>28:1),
-        // narrow source (1 pixel wide), and upscale past row length.
+        // Group counts G = 1..=6, G = 7 (650->101), G = 12 (1150->101),
+        // 4000->336 Lanczos, empty `fours` (>28:1), narrow source (1 pixel
+        // wide), and upscale past row length.
         let group_cases = [
             (1, 3, 7, 3),
             (37, 3, 61, 3),
@@ -8717,6 +8722,8 @@ mod tests {
             (450, 3, 101, 3),
             (550, 3, 101, 3),
             (650, 3, 101, 3),
+            (1150, 3, 101, 3),
+            (4000, 3, 336, 3),
             (300, 3, 9, 3),
             (300, 1, 9, 1),
             (257, 7, 131, 5),
@@ -8733,27 +8740,109 @@ mod tests {
             check_all::<1>(case, PilResizeFilter::Bicubic, i * 29 + 11);
         }
 
-        // Verify the exact group counts reached on AVX2 for Bicubic (1..=6 and 7+)
-        // and that the >28:1 case leaves `fours` empty.
+        // On x86-64: verify the exact group counts, the `SPLIT_FOURS_MAX_GROUPS`
+        // table gate (non-empty for G <= 6 within NEAR_STEPS, empty for G > 6
+        // and C == 1), and execute `WidthPass::Avx2(split).rows::<C>` directly
+        // against `WidthPass::Portable` on AVX2-capable hosts (independent of
+        // whether `WidthArm::here` prefers AVX-512).
         #[cfg(target_arch = "x86_64")]
         {
-            let mut seen_groups = Vec::new();
-            for (in_w, _, out_w, _) in group_cases {
-                let kernel = FixedKernel::new(
-                    in_w,
-                    out_w,
-                    PilResizeFilter::Bicubic,
-                    KernelQuantization::Pillow,
+            fn check_avx2_rows<const C: usize>(
+                in_w: usize,
+                rows: usize,
+                out_w: usize,
+                filter: PilResizeFilter,
+                seed: usize,
+            ) -> usize {
+                let kernel = FixedKernel::new(in_w, out_w, filter, KernelQuantization::Pillow);
+                let split = SplitTaps::of_width::<C>(&kernel);
+                assert!(
+                    !split.whole,
+                    "C={C} {filter:?} {in_w}->{out_w} uses split taps"
                 );
-                let split = SplitTaps::of_width::<3>(&kernel);
-                assert!(!split.whole, "{in_w}->{out_w} should use split taps");
-                assert!(split.hi.is_empty(), "3-channel split taps interleave in lo");
-                seen_groups.push(split.pairs / 2);
-                if in_w == 300 && out_w == 9 {
-                    assert!(split.fours.is_empty(), "300->9 exceeds NEAR_STEPS");
+                let groups = split.pairs / 2;
+                if C == 1 {
+                    assert!(split.fours.is_empty(), "C=1 split taps leave fours empty");
+                } else {
+                    assert!(split.hi.is_empty(), "C={C} split taps interleave in lo");
+                    if groups > SPLIT_FOURS_MAX_GROUPS {
+                        assert!(
+                            split.fours.is_empty() && split.fours.capacity() == 0,
+                            "C={C} {filter:?} {in_w}->{out_w} ({groups} groups) skips fours"
+                        );
+                    } else if !four_starts::<C>(&kernel.bounds).is_empty() {
+                        assert_eq!(
+                            split.fours.len(),
+                            out_w / 4,
+                            "C={C} {filter:?} {in_w}->{out_w} ({groups} groups) builds fours"
+                        );
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let data = gradient_of::<C>(in_w, rows, seed);
+                    let mut portable = vec![0_u8; rows * out_w * C];
+                    WidthPass::Portable.rows::<C>(
+                        &data,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut portable,
+                        &mut BandScratch::default(),
+                    );
+                    let mut vector = vec![0_u8; rows * out_w * C];
+                    let pass = WidthPass::Avx2(split);
+                    if C != 1 && groups > SPLIT_FOURS_MAX_GROUPS {
+                        let expected_bytes = match &pass {
+                            WidthPass::Avx2(s) => capacity_bytes(&s.lo),
+                            _ => 0,
+                        };
+                        assert_eq!(
+                            pass.heap_bytes(),
+                            expected_bytes,
+                            "C={C} {filter:?} {in_w}->{out_w}: no FourStarts bytes kept"
+                        );
+                    }
+                    pass.rows::<C>(
+                        &data,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut vector,
+                        &mut BandScratch::default(),
+                    );
+                    assert_same_bytes(
+                        &vector,
+                        &portable,
+                        &format!("forced AVX2 C={C} {filter:?} {in_w}x{rows}->{out_w} ({groups}g)"),
+                    );
+                }
+                groups
+            }
+
+            let mut seen_groups = Vec::new();
+            for (i, (in_w, rows, out_w, _)) in group_cases.into_iter().enumerate() {
+                for filter in [
+                    PilResizeFilter::Bilinear,
+                    PilResizeFilter::Bicubic,
+                    PilResizeFilter::Lanczos,
+                ] {
+                    let g = check_avx2_rows::<3>(in_w, rows, out_w, filter, i * 31 + 3);
+                    if filter == PilResizeFilter::Bicubic {
+                        seen_groups.push(g);
+                    }
+                    check_avx2_rows::<4>(in_w, rows, out_w, filter, i * 37 + 5);
+                    check_avx2_rows::<1>(in_w, rows, out_w, filter, i * 41 + 7);
                 }
             }
-            for g in 1..=7 {
+            for out_w in [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 29, 30, 31, 32, 33] {
+                for rows in [1, 2, 3] {
+                    check_avx2_rows::<3>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
+                    check_avx2_rows::<4>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
+                }
+            }
+            for g in [1, 2, 3, 4, 5, 6, 7, 12] {
                 assert!(
                     seen_groups.contains(&g),
                     "group count {g} missing from {seen_groups:?}"
