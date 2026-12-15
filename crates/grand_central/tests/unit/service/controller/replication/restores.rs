@@ -176,6 +176,62 @@ async fn every_page_of_a_sample_gets_the_longest_refill_seen_once() {
 }
 
 #[test]
+fn a_page_that_does_not_continue_the_copy_before_it_is_refused() {
+    use super::rate_limits::{passes, source_with, standby, POLICY};
+
+    let leader = Leader::leading();
+    let source = source_with(&leader, POLICY);
+    assert!(passes(&leader.store, 7, 0, leader.at));
+    let (mut parts, _) = source
+        .restore(leader.term, || leader.at, true)
+        .expect("the leader's cut")
+        .expect("room for a restore");
+    let document = parts.next(leader.at).expect("the policy").0;
+    let mut first = parts.next(leader.at).expect("a spent bucket").0;
+    let part = first.snapshot.as_mut().expect("the tenant part");
+    part.part = 1;
+    part.rate_limits.as_mut().expect("a page").last_page = false;
+    let mut next = first.clone();
+    let part = next.snapshot.as_mut().expect("the tenant part");
+    part.part = 2;
+    let page = part.rate_limits.as_mut().expect("a page");
+    page.page = 1;
+    page.last_page = true;
+    page.tenant_fingerprints[0] = 8;
+
+    let cases: [(&str, fn(&mut proto::RateLimitCopy)); 9] = [
+        ("the next page", |_| {}),
+        ("a skipped page", |page| page.page = 2),
+        ("another sample", |page| page.source_seq -= 1),
+        ("another policy", |page| page.generation += 1),
+        ("another budget", |page| page.digest.push('0')),
+        ("another admission", |page| page.admission.push('0')),
+        ("another limit", |page| page.limit_index += 1),
+        ("other amounts", |page| page.amount_mask <<= 1),
+        ("other refunds", |page| page.refund_mask ^= 1),
+    ];
+    let mut refusals = Vec::new();
+    for (case, change) in cases {
+        let (_, follower) = standby();
+        let mut staged = follower.staging();
+        for earlier in [&document, &first] {
+            assert!(staged.take(earlier, stream_now()).expect(case).is_none());
+        }
+        let mut sent = next.clone();
+        let snapshot = sent.snapshot.as_mut().expect("the tenant part");
+        change(snapshot.rate_limits.as_mut().expect("a page"));
+        let refused = staged.take(&sent, stream_now()).err();
+        refusals.push((case, refused.map(|refused| refused.path)));
+    }
+    assert_eq!(refusals[0], ("the next page", None));
+    let page = Some("batch.snapshot.rate_limits");
+    assert!(
+        refusals[1..].iter().all(|(_, path)| *path == page),
+        "{refusals:?}"
+    );
+}
+
+#[test]
 fn a_policy_change_during_a_sample_keeps_the_stream_and_its_unfinished_snapshot() {
     use crate::service::controller::policy::generations::Format;
 
