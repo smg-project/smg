@@ -1140,6 +1140,10 @@ pub(crate) fn finish_generate_request(
     function: &'static str,
 ) -> Result<(), Response> {
     let builder = builder_client(ctx.state.clients.as_ref(), function)?;
+    // A stop ID derived from a string would also fire inside a thought.
+    if ctx.state.response.stop_rest.is_some() {
+        proto_request.take_stop_strings();
+    }
     ctx.state.response.router_stop_obligations =
         builder.finalize_generate_request(proto_request, ctx.tokenizer_arc().as_ref());
 

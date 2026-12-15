@@ -1,0 +1,23 @@
+shows: Where the queue and resident work disagree, resident work at three times the weight picks the worker with fewer resident tokens.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `a` has the shorter queue, `b` the fewer resident tokens.
+  - state_load: { worker: a, load: { num_waiting_reqs: 0, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 2, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 2 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  # Under a weight below 1, the queue would send all six to `a`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 0, b: 6 }
