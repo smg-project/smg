@@ -247,3 +247,53 @@ fn a_share_of_auto_is_taken_by_every_gateway() {
         assert!(config.router_watch().is_none());
     }
 }
+
+/// The gateway states `counting_worker_load` when deciding in its own process,
+/// so `sent.in_flight` validates locally and is rejected under a controller.
+#[test]
+fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
+    let spec: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
+            "admissions":{"batch":{
+                "load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.in_flight"}]}]},
+                "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
+                    "queues":[{"priority":-1,"size":4,"timeout_ms":1000}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"p","admission":"batch"}]}"#,
+    )
+    .expect("a policy spec");
+
+    let local = RouterConfig::default();
+    let local_stages = local.stage_table(None);
+    assert!(
+        local.hosted_policy(&spec, &local_stages).is_ok(),
+        "in-process gateway accepts sent.in_flight"
+    );
+
+    let remote = RouterConfig {
+        grand_central_address: Some("127.0.0.1:9".to_owned()),
+        ..RouterConfig::default()
+    };
+    let remote_stages = remote.stage_table(None);
+    assert!(
+        matches!(
+            remote.hosted_policy(&spec, &remote_stages),
+            Err(SpecError::NotInBuild { ref path, .. })
+                if path == "admissions.batch.load_limits.single[0].metrics[0].name"
+        ),
+        "controller-backed gateway rejects sent.in_flight"
+    );
+
+    // Even when a caller passes a custom registry that already enables
+    // `counting_worker_load`, `stage_table` clears it under a controller.
+    let pre_enabled = StageRegistry::builtin().counting_worker_load();
+    let remote_from_own = remote.stage_table(Some(pre_enabled));
+    assert!(
+        matches!(
+            remote.hosted_policy(&spec, &remote_from_own),
+            Err(SpecError::NotInBuild { ref path, .. })
+                if path == "admissions.batch.load_limits.single[0].metrics[0].name"
+        ),
+        "controller-backed gateway clears pre-enabled counting_worker_load"
+    );
+}

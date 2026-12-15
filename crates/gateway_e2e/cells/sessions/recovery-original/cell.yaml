@@ -1,0 +1,35 @@
+shows: Under recovery original a key moved off its overloaded worker returns to it once that worker reports under the thresholds.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` overloaded: the key's first request goes to `a`.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  # `a` overloaded and `b` under the thresholds: the key moves to `b`.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: moved, headers: { x-session-id: talk-1 } }
+  # Both under the thresholds: the key has two routable pins.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: back, count: 3, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: moved, status: 200, worker: { b: 1 } }
+  # `original`: the first pin, `a`, leads again.
+  - answers: { of: back, status: 200, worker: { a: 3 } }
