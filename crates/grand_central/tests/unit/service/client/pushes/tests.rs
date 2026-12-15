@@ -31,6 +31,8 @@ use crate::{
     store::StaleGeneration,
 };
 
+mod lost;
+
 const WAIT: Duration = Duration::from_secs(5);
 /// A term at the floor of a peer's session.
 const TERM: u64 = 4;
