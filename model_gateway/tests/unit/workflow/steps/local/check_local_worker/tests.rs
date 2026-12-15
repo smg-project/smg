@@ -164,6 +164,30 @@ fn the_table_the_cards_mark_is_resolved_at_the_registration_of_a_grpc_or_zmq_wor
     }
 }
 
+/// A DeepSeek-V4.1 checkpoint served under a name no group lists is read by the V4.1 table when
+/// its card says the family's architecture or model type, as a worker reports them from the
+/// checkpoint's `config.json`; the same name without either fact reads with the plain table.
+#[test]
+fn a_deepseek_v41_card_under_a_name_no_group_lists_resolves_the_v41_table() {
+    let table =
+        |card: &ModelCard| symphony_table_of(card, ConnectionMode::Grpc, &Names::default(), &[]);
+    let unlisted = ModelCard::new("my-org/dsv41-finetune");
+    assert_eq!(table(&unlisted), Some("plain"));
+    for card in [
+        unlisted
+            .clone()
+            .with_architectures(vec!["DeepseekV41ForCausalLM".to_string()]),
+        unlisted.clone().with_hf_model_type("deepseek_v41"),
+    ] {
+        assert_eq!(
+            table(&card),
+            Some("deepseek_v4.1"),
+            "{:?}",
+            card.architectures
+        );
+    }
+}
+
 /// A card that marks a table is read by that table ahead of the flags and the registry, so the
 /// registration of its worker says nothing of the registry's table over the flags, also under a
 /// served name the registry knows.

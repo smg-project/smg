@@ -99,6 +99,10 @@ content, a call with no parameters takes an empty object, and a turn with no tho
 
 What this table says beyond the Qwen ones:
 
+- **A model card marks it.** A card whose architecture is `DeepseekV41ForCausalLM` or whose model
+  type is `deepseek_v41` marks the table (`formats::table_for_card`), so a checkpoint of the family
+  served under a name no group lists reads with it. The gateway reads the mark ahead of every parser
+  name.
 - **Two states for the calls.** `calls` is the template's wrapping between invokes (a newline,
   dropped; anything else malformed), and `invoke` is one call's arguments, read by the
   attributed assembler with DSML's tags (`tagged::attributed`,

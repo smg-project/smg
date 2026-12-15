@@ -153,8 +153,9 @@ impl ParserResolver {
         let mut tool = CardPick::default();
         let mut reasoning = CardPick::default();
         // The table the cards' facts mark: the card of the model where a worker holds one, the
-        // worker's own id where it holds none. One row of the registry says marks, so two
-        // workers cannot mark two tables; the first found in the walk's order stands.
+        // worker's own id where it holds none. No fact marks two rows of the registry, so two
+        // workers mark two tables only where their cards disagree; the first found in the walk's
+        // order stands.
         let mut table = None;
         for worker in workers {
             let Some(card) = worker.metadata().spec.models.find(model) else {

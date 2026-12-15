@@ -83,7 +83,11 @@ tables! {
     /// [`deepseek_v4()`].
     DeepSeekV4 => "deepseek_v4", deepseek_v4;
     /// [`deepseek_v4_1()`].
-    DeepSeekV4_1 => "deepseek_v4.1", deepseek_v4_1;
+    DeepSeekV4_1 => "deepseek_v4.1", deepseek_v4_1, marked Marks {
+        architectures: &["DeepseekV41ForCausalLM"],
+        model_types: &["deepseek_v41"],
+        id_part: None,
+    };
     /// [`seed_oss()`].
     SeedOss => "seed_oss", seed_oss;
     /// [`hy4()`].
@@ -190,8 +194,9 @@ struct Row {
 
 /// What a model card says of a checkpoint that marks it as a table's family, whatever name it is
 /// served under: an architecture or a model type of its configuration, as written, or a part its
-/// id holds in any ASCII case. A row says the three that mark its family; most rows say none, and
-/// their checkpoints are found by repository name alone ([`table_for`]).
+/// id holds in any ASCII case. A row says the facts that mark its family, and no fact marks two
+/// rows; most rows say none, and their checkpoints are found by repository name alone
+/// ([`table_for`]).
 struct Marks {
     architectures: &'static [&'static str],
     model_types: &'static [&'static str],
@@ -1237,6 +1242,14 @@ mod tests {
         ] {
             assert_eq!(table_for_card(&none, None, id), Some(Table::GptOss), "{id}");
         }
+        assert_eq!(
+            table_for_card(&["DeepseekV41ForCausalLM"], None, "served-name"),
+            Some(Table::DeepSeekV4_1)
+        );
+        assert_eq!(
+            table_for_card(&none, Some("deepseek_v41"), "served-name"),
+            Some(Table::DeepSeekV4_1)
+        );
     }
 
     #[test]
@@ -1252,22 +1265,43 @@ mod tests {
             None
         );
         assert_eq!(table_for_card(&none, None, "gpt_oss"), None);
+        assert_eq!(
+            table_for_card(
+                &["DeepseekV4ForCausalLM"],
+                Some("deepseek_v4"),
+                "served-name"
+            ),
+            None
+        );
         assert_eq!(table_for_card(&none, None, ""), None);
         assert!(!holds("anything", ""));
     }
 
     #[test]
-    fn one_row_alone_says_what_marks_its_family() {
-        let marked: Vec<Table> = ROWS
+    fn two_rows_say_what_marks_their_families_and_no_fact_marks_both() {
+        let marked: Vec<&Row> = ROWS
             .iter()
             .filter(|row| {
                 !row.marks.architectures.is_empty()
                     || !row.marks.model_types.is_empty()
                     || row.marks.id_part.is_some()
             })
-            .map(|row| row.table)
             .collect();
-        assert_eq!(marked, [Table::GptOss]);
+        let tables: Vec<Table> = marked.iter().map(|row| row.table).collect();
+        assert_eq!(tables, [Table::DeepSeekV4_1, Table::GptOss]);
         assert_eq!(Table::named("gpt_oss"), Some(Table::GptOss));
+        // The first row a card marks is the one it reads with: each fact must mark one row alone.
+        let none: [&str; 0] = [];
+        for row in &marked {
+            for architecture in row.marks.architectures {
+                assert_eq!(table_for_card(&[*architecture], None, ""), Some(row.table));
+            }
+            for model_type in row.marks.model_types {
+                assert_eq!(table_for_card(&none, Some(model_type), ""), Some(row.table));
+            }
+            if let Some(part) = row.marks.id_part {
+                assert_eq!(table_for_card(&none, None, part), Some(row.table));
+            }
+        }
     }
 }
