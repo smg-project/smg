@@ -1,5 +1,4 @@
-//! Which calls a listener admits: the scopes it mounts and the principal
-//! its layer placed, for every method of the contract.
+//! Of the GrandCentral RPCs, only `Leader` bypasses the scope and principal checks.
 
 use super::*;
 
@@ -23,8 +22,7 @@ impl Call {
     ];
 }
 
-/// The table a second time, copied by hand from the contract's header:
-/// a change of a call's scopes is made in both.
+/// Keep this hand-written table in sync with the scopes in the contract header.
 #[test]
 fn every_call_keeps_the_scopes_copied_here_from_the_contracts_header() {
     let expected: [(&str, &[Scope]); 14] = [
@@ -46,9 +44,7 @@ fn every_call_keeps_the_scopes_copied_here_from_the_contracts_header() {
     assert_eq!(Call::ALL.map(|call| (call.name(), call.scopes())), expected);
 }
 
-/// Admission hands back the principal the layer placed, on the scopes
-/// the listener mounts. Off them the call is denied whoever asks; on
-/// them a call with no principal is refused as unauthenticated.
+/// Admission checks the listener's scopes before looking for the principal set by the layer.
 #[test]
 fn a_listener_admits_the_calls_of_its_scopes_from_a_caller_with_a_principal() {
     let listeners: [&[Scope]; 4] = [
@@ -107,8 +103,7 @@ async fn an_unserved_call_is_denied_off_its_scope_and_unimplemented_to_a_princip
         unserved.message(),
         "GetPolicySpec is not served by a controller started with no spec source"
     );
-    // A caller no layer placed is refused before the call is named
-    // unserved: no call body is reached without a principal.
+    // Even without a spec source, a missing principal takes precedence over `Unimplemented`.
     let unplaced = control
         .get_policy_spec(Request::new(proto::GetPolicySpecRequest::default()))
         .await
@@ -116,9 +111,7 @@ async fn an_unserved_call_is_denied_off_its_scope_and_unimplemented_to_a_princip
     assert_eq!(unplaced.code(), Code::Unauthenticated);
     assert_eq!(unplaced.message(), NO_PRINCIPAL);
 
-    // The snapshot is the operators' read and the leader's to serve:
-    // this replica does not lead. A standby is restored on its
-    // Replicate stream: the replication scope does not make the call.
+    // Standbys restore over `Replicate`. `GetSnapshot` requires the control scope.
     let snapshot = || from("standby-a", proto::SnapshotRequest::default());
     for (listener, code) in [
         (&gateway, Code::PermissionDenied),
@@ -133,8 +126,6 @@ async fn an_unserved_call_is_denied_off_its_scope_and_unimplemented_to_a_princip
     }
 }
 
-/// The path the transport routes `Decide` by is the contract's: its
-/// service's name, then its method's.
 #[test]
 fn the_decide_calls_path_is_the_contracts_services_and_its_methods() {
     assert!(methods().contains(&"Decide"));
@@ -144,7 +135,6 @@ fn the_decide_calls_path_is_the_contracts_services_and_its_methods() {
     );
 }
 
-/// The methods of the contract's service, by the contract's own text.
 fn methods() -> Vec<&'static str> {
     const CONTRACT: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -159,22 +149,9 @@ fn methods() -> Vec<&'static str> {
         .collect()
 }
 
-/// Every method of the contract, called by its own name over a socket
-/// on a listener of each scope set, three ways: a name stated to a
-/// listener with no layer, a name stated to one that takes identities
-/// as told, and no name stated to that one. `Leader` is served every
-/// way; any other answers in its own name: denied off the listener's
-/// scopes, and on them unauthenticated to a caller the layer did not
-/// place. To the caller it placed, a call no step serves is
-/// unimplemented, `Session` is reached (the empty message is no
-/// `Hello`), and registration, watching rows, snapshots and Explain
-/// are refused by a replica that does not lead. The names are read
-/// from the contract, so a method added there joins the case. A name
-/// the contract dropped is no method: whoever calls it, the transport
-/// answers unimplemented and no body admits the call first.
+/// Use contract names to include new RPCs. The transport rejects the dropped RPCs before admission.
 #[tokio::test]
 async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_callers_principal() {
-    /// The relays' two calls, which left the contract.
     const DROPPED: [&str; 2] = ["PushLoad", "PushKvEvents"];
     let methods = methods();
     assert_eq!(
@@ -270,15 +247,12 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                     format!("{method} is not served by a controller started with no spec source"),
                 )
             } else if layer == Layer::AsTold && stated && *method == "Decide" {
-                // The stream opens, and the call itself refuses the
-                // case's one frame: it carries no id.
+                // The stream opened. `Decide` rejects the empty frame for lack of an ID.
                 (
                     Code::InvalidArgument,
                     "request_id is out of its range in this protocol version".to_owned(),
                 )
             } else if layer == Layer::AsTold && stated {
-                // Every other call is served by a step: none answers as
-                // a call this build does not serve.
                 let (code, why) = call
                     .and_then(refused_off_the_leader)
                     .expect("a served call's refusal off the leader");

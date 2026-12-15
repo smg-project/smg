@@ -906,3 +906,178 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         assert_eq!(tok.decode(&ids, false).expect("decode"), text, "{typed}");
     }
 }
+
+/// The message a chat request holds at each place, as
+/// [`TokenizerTrait::rendered_tool_result_order`] is asked with it.
+fn tool_turn(message: &Value) -> ToolTurn<'_> {
+    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        return ToolTurn::Calls(
+            calls
+                .iter()
+                .filter_map(|call| call["id"].as_str())
+                .collect(),
+        );
+    }
+    match message["role"].as_str() {
+        Some("tool") => ToolTurn::Result(message["tool_call_id"].as_str().unwrap_or_default()),
+        Some("user") => ToolTurn::User,
+        _ => ToolTurn::Other,
+    }
+}
+
+#[test]
+fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
+    let shot = |place: usize| {
+        json!([
+            {"type": "image_url", "image_url": {"url": format!("https://example.com/{place}.png")}},
+            {"type": "text", "text": format!("about-{place};")}
+        ])
+    };
+    let note = |place: usize| json!(format!("about-{place};"));
+    let calls = |ids: &[&str]| {
+        let calls: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"id": id, "type": "function", "function": {"name": "shot", "arguments": "{}"}}))
+            .collect();
+        json!({"role": "assistant", "content": "", "tool_calls": calls})
+    };
+    let result =
+        |id: &str, content: Value| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let ask = json!({"role": "user", "content": "take the screenshots"});
+    let marked = format!("x{}", marks::START);
+    let v41 = v41_like(&ADDED);
+    let v4 = v4_like(&ADDED);
+    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 9] = [
+        (
+            "a user message inside a run, an unknown id, two runs",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", shot(2)),
+                json!({"role": "user", "content": shot(3)}),
+                result("b", shot(4)),
+                result("unknown", shot(5)),
+                calls(&["d", "e"]),
+                result("e", shot(7)),
+                result("d", shot(8)),
+            ],
+        ),
+        (
+            "an assistant message without calls keeps the ranks of the list before it",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                result("a", shot(3)),
+                json!({"role": "assistant", "content": "and again"}),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "an empty list clears the ranks",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                result("a", shot(3)),
+                calls(&[]),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "a system message splits a run",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d"]),
+                result("d", shot(2)),
+                result("c", shot(3)),
+                json!({"role": "system", "content": "go on"}),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "a developer message splits a run",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c", "d"]),
+                result("d", shot(2)),
+                result("c", shot(3)),
+                json!({"role": "developer", "content": "go on"}),
+                result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "an id repeated in a list takes its last rank",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "a"]),
+                result("a", shot(2)),
+                result("b", shot(3)),
+            ],
+        ),
+        (
+            "ids are compared without the renderer's marks",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["x", &marked]),
+                result(&marked, shot(2)),
+                result("x", shot(3)),
+            ],
+        ),
+        (
+            "one tool result",
+            &v41,
+            vec![ask.clone(), calls(&["a", "b"]), result("b", shot(2))],
+        ),
+        (
+            "text results under V4",
+            &v4,
+            vec![
+                ask.clone(),
+                calls(&["a", "b", "c"]),
+                result("c", note(2)),
+                result("a", note(3)),
+                result("b", note(4)),
+            ],
+        ),
+    ];
+    for (row, tok, messages) in rows {
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let prompt = tok
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation")
+            .text;
+        let in_prompt: Vec<usize> = prompt
+            .split("about-")
+            .skip(1)
+            .filter_map(|behind| behind.split(';').next()?.parse().ok())
+            .collect();
+        let turns: Vec<ToolTurn<'_>> = messages.iter().map(tool_turn).collect();
+        let order = tok.rendered_tool_result_order(&turns);
+        let request_order: Vec<usize> = (0..messages.len()).collect();
+        let named: Vec<usize> = order
+            .clone()
+            .unwrap_or(request_order)
+            .into_iter()
+            .filter(|&place| messages[place]["content"].to_string().contains("about-"))
+            .collect();
+        assert_eq!(named, in_prompt, "{row}");
+        let moved = in_prompt.windows(2).any(|pair| pair[0] > pair[1]);
+        assert_eq!(order.is_some(), moved, "{row}");
+    }
+}
