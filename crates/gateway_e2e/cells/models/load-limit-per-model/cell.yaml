@@ -75,6 +75,12 @@ expect:
       name: smg_policy_admission_tickets_total
       labels: { admission: gate, band: "0", end: turn }
       is: 1
+  # `ahead` was answered in full before `behind` was placed: the page is read
+  # before the harness ends the open requests.
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200" }
+      is: 5
   # The fleet serves two models, so the gateway reads each body whole for
   # its model, though an open request turns the retries off.
   - metric:

@@ -84,7 +84,8 @@ expect:
   - answers: { of: plain-first, status: 200, worker: { plain-1: 1 } }
   - answers: { of: code-first, status: 200, worker: { code-1: 1 } }
   - answers: { of: chat-first, status: 200, worker: { chat-1: 1 } }
-  # One entry of the key for all three models holds two pins: chat-first's
+  # Were the key one entry for all three models, its two pins, the preferred
+  # worker and the failover, would end as chat-1 and code-1: chat-first's
   # would have pushed out plain-1's, and these would have gone to plain-2.
   - answers: { of: plain-again, status: 200, worker: { plain-1: 3 } }
   - answers: { of: code-again, status: 200, worker: { code-1: 3 } }

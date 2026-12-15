@@ -23,18 +23,19 @@ script:
 
 expect:
   # In turn over both workers: three requests give one worker two and the
-  # other one. A send all to one worker would be in turn by itself.
+  # other one. A send all to one worker would be in turn by itself, and
+  # none goes to a worker of the other model.
   - answers:
       of: plain-first
       status: 200
       in_turn: true
-      worker: { plain-1: { min: 1, max: 2 }, plain-2: { min: 1, max: 2 } }
+      worker: { plain-1: { min: 1, max: 2 }, plain-2: { min: 1, max: 2 }, code-1: 0, code-2: 0 }
   - answers: { of: code-first, status: 200 }
   - answers:
       of: plain-second
       status: 200
       in_turn: true
-      worker: { plain-1: { min: 1, max: 2 }, plain-2: { min: 1, max: 2 } }
+      worker: { plain-1: { min: 1, max: 2 }, plain-2: { min: 1, max: 2 }, code-1: 0, code-2: 0 }
   - answers: { of: code-second, status: 200 }
   # Six requests in turn over two workers, and two over two.
   - received: { plain-1: 3, plain-2: 3, code-1: 1, code-2: 1 }
