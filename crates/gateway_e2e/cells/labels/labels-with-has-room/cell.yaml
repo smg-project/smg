@@ -1,0 +1,27 @@
+shows: Has-room drops the labelled worker at capacity, so the other labelled worker takes every request and the roomy unlabelled one none.
+
+workers:
+  - name: full
+    args: [--context-length, "65536"]
+  - name: room
+    args: [--context-length, "65536"]
+  - name: other
+
+script:
+  # 3 running is over the bound of 2; 2 running is at it, which is room.
+  # other states nothing and runs none: it has the most room of all.
+  - state_load: { worker: full, load: { num_running_reqs: 3 } }
+  - state_load: { worker: room, load: { num_running_reqs: 2 } }
+  - until:
+      report_read: { worker: full, running: 3 }
+  - until:
+      report_read: { worker: room, running: 2 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  # Without the label, other would take every second request.
+  - answers:
+      of: burst
+      status: 200
+      worker: { room: 6 }
+  - received: { full: 0, room: 6, other: 0 }
