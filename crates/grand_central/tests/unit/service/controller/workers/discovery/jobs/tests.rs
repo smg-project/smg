@@ -530,6 +530,40 @@ async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
     assert_eq!((plain_dialed(), ranked_dialed()), (0, 0));
 }
 
+/// A source that lists an address with no scheme meets another maker's row
+/// under either wire: the registration ends ahead of its dial.
+#[tokio::test]
+async fn a_bare_address_meets_another_makers_row_under_either_wire() {
+    const ENDED: &str = "the registration ended ahead of its dial: the row was made by a control \
+                         call: its maker alone changes it";
+    let (store, jobs, queue) = queue(true);
+    for wire in ["grpc", "http"] {
+        let (worker, dialed, _task) = silent_worker().await;
+        let bare = worker.trim_start_matches("http://");
+        let held = format!("{wire}://{bare}");
+        let facts = WorkerFacts {
+            key: held.clone(),
+            engine: held.clone(),
+            models: vec!["served".to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        let laid = jobs.objects.upsert(&store, facts, Registrant::Control);
+        assert!(laid.is_some(), "a control call's row under {wire}");
+
+        let refused = queue.submit_and_wait(found(bare), WAIT).await;
+        assert!(
+            matches!(&refused, Err(JobOutcomeError::Failed(why)) if why == ENDED),
+            "{wire}: {refused:?}"
+        );
+        assert_eq!(dialed(), 0, "{wire}: the worker was dialed");
+        assert!(
+            jobs.objects.read_row_under(bare).is_none(),
+            "{wire}: a row stands beside the call's under the bare address"
+        );
+    }
+}
+
 /// The door reads the term at the write. A job whose replica leads no more
 /// by then fails with the door's refusal, and no row is written.
 #[tokio::test]
