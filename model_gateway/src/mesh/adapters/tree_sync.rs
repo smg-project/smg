@@ -588,26 +588,6 @@ impl RepairProgress {
         }
     }
 
-    fn take_matching_coalesced(&mut self, matched_hashes: &HashSet<u64>) -> Vec<CoalescedDelta> {
-        if matched_hashes.is_empty() || self.coalesced_deltas.is_empty() {
-            return Vec::new();
-        }
-        let mut matched = Vec::new();
-        let mut kept = Vec::with_capacity(self.coalesced_deltas.len());
-        for queued in std::mem::take(&mut self.coalesced_deltas) {
-            if matched_hashes.contains(&queued.delta.node_hash) {
-                matched.push(queued);
-            } else {
-                kept.push(queued);
-            }
-        }
-        self.coalesced_deltas = kept;
-        self.coalesced_hashes.clear();
-        self.coalesced_hashes
-            .extend(self.coalesced_deltas.iter().map(|q| q.delta.node_hash));
-        matched
-    }
-
     /// Cursor at the end of the highest contiguous applied
     /// prefix. `None` if no pages applied or page 0 is missing.
     fn contiguous_cursor(&self) -> Option<Vec<u8>> {
@@ -1321,7 +1301,7 @@ impl TreeSyncAdapter {
         // Serialize page application, alias promotion, and coalesced replay against worker purges.
         let _purge_guard = self.replay_purge_lock.lock();
         let key = (page.model_id.clone(), page.tree_kind);
-        let (matched_deltas, token_promotions, is_complete) = {
+        let (buffered_deltas, token_promotions, is_complete) = {
             let Some(mut entry) = self.outstanding_repairs.get_mut(&key) else {
                 debug!(
                     model_id = %page.model_id,
@@ -1356,8 +1336,15 @@ impl TreeSyncAdapter {
                 return;
             }
 
-            let (matched_hashes, token_promotions) = collect_matched_page_entries(&page, &entry);
-            let matched_deltas = entry.take_matching_coalesced(&matched_hashes);
+            let token_promotions = collect_matched_page_promotions(&page, &entry);
+            // Replay every buffered delta after a non-empty page applies so
+            // cross-block-size or alias hits attach immediately under `_purge_guard`.
+            let buffered_deltas = if page.entries.is_empty() {
+                Vec::new()
+            } else {
+                entry.coalesced_hashes.clear();
+                std::mem::take(&mut entry.coalesced_deltas)
+            };
             entry
                 .applied
                 .insert(page.page_index, page.next_cursor.clone());
@@ -1366,7 +1353,7 @@ impl TreeSyncAdapter {
                 entry.terminal_page_index = Some(page.page_index);
             }
             let is_complete = entry.is_contiguously_complete();
-            (matched_deltas, token_promotions, is_complete)
+            (buffered_deltas, token_promotions, is_complete)
         };
 
         let applied = self.tree.apply_repair_page(&page);
@@ -1387,7 +1374,12 @@ impl TreeSyncAdapter {
             "applied tree:page:",
         );
 
-        let (_, mut missed) = self.apply_coalesced_deltas(&page.model_id, matched_deltas);
+        let mut missed = if applied > 0 && !buffered_deltas.is_empty() {
+            self.apply_coalesced_deltas(&page.model_id, buffered_deltas)
+                .1
+        } else {
+            buffered_deltas
+        };
         if is_complete {
             if let Some((_, completed)) = self
                 .outstanding_repairs
@@ -1621,34 +1613,27 @@ impl TreeSyncAdapter {
     }
 }
 
-fn collect_matched_page_entries<'a>(
+fn collect_matched_page_promotions<'a>(
     page: &'a TreeRepairPage,
     progress: &RepairProgress,
-) -> (HashSet<u64>, Vec<(u64, &'a [u32])>) {
-    if progress.trigger_hash == 0 && progress.coalesced_hashes.is_empty() {
-        return (HashSet::new(), Vec::new());
+) -> Vec<(u64, &'a [u32])> {
+    if page.tree_kind != TreeKind::Token
+        || (progress.trigger_hash == 0 && progress.coalesced_hashes.is_empty())
+    {
+        return Vec::new();
     }
-    let mut matched_hashes = HashSet::new();
-    let mut token_promotions = Vec::new();
-    for candidate in &page.entries {
-        let (hash, tokens) = match candidate {
-            RepairEntry::String { path, .. } if !path.is_empty() => {
-                (kv_index::hash_node_path(path), None)
-            }
+    page.entries
+        .iter()
+        .filter_map(|candidate| match candidate {
             RepairEntry::Token { tokens, .. } if !tokens.is_empty() => {
-                (kv_index::hash_token_path(tokens), Some(tokens.as_slice()))
+                let hash = kv_index::hash_token_path(tokens);
+                (hash != 0
+                    && (hash == progress.trigger_hash || progress.coalesced_hashes.contains(&hash)))
+                .then_some((hash, tokens.as_slice()))
             }
-            _ => continue,
-        };
-        if hash != 0 && (hash == progress.trigger_hash || progress.coalesced_hashes.contains(&hash))
-        {
-            matched_hashes.insert(hash);
-            if let Some(tokens) = tokens {
-                token_promotions.push((hash, tokens));
-            }
-        }
-    }
-    (matched_hashes, token_promotions)
+            _ => None,
+        })
+        .collect()
 }
 
 /// The walk a repair ask admits: it takes the key of its requester and

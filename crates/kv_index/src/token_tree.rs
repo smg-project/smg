@@ -664,7 +664,7 @@ impl TokenTree {
     ) {
         let mut aliases = end.remote_aliases.lock();
         if evict_on_full {
-            promote_alias_slot(&mut aliases, alias_hash);
+            promote_alias_slot(&mut aliases, alias_hash, true);
             while aliases.len() > MAX_REMOTE_HASH_ALIASES_PER_NODE {
                 if let Some(victim) = aliases.pop_front() {
                     self.remote_hashed.remove_if(&victim, |_, alias| {
@@ -690,7 +690,7 @@ impl TokenTree {
 
     fn touch_remote_hash_alias(node: &NodeRef, alias_hash: u64) {
         let mut aliases = node.remote_aliases.lock();
-        promote_alias_slot(&mut aliases, alias_hash);
+        promote_alias_slot(&mut aliases, alias_hash, false);
     }
 
     /// Resolve the live node covering page-aligned `tokens`, retrying across splits/evictions.
@@ -2780,12 +2780,14 @@ impl RadixTree for TokenTree {
 }
 
 #[inline]
-fn promote_alias_slot(aliases: &mut VecDeque<u64>, alias_hash: u64) {
+fn promote_alias_slot(aliases: &mut VecDeque<u64>, alias_hash: u64, insert_if_missing: bool) {
     if aliases.back() == Some(&alias_hash) {
         return;
     }
     if let Some(pos) = aliases.iter().position(|&h| h == alias_hash) {
         aliases.remove(pos);
+    } else if !insert_if_missing {
+        return;
     }
     aliases.push_back(alias_hash);
 }

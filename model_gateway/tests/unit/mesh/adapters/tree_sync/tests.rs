@@ -6,6 +6,11 @@ use std::{
 use smg_mesh::{MeshKV, StreamConfig, StreamRouting};
 
 use super::*;
+use crate::{
+    config::types::PolicyConfig,
+    mesh::wiring::PolicyRegistryTreeHandle,
+    policies::{CacheAwareConfig, CacheAwarePolicy, PolicyRegistry},
+};
 
 fn td_namespace(mesh: &MeshKV) -> Arc<StreamNamespace> {
     mesh.configure_stream_prefix(
@@ -2085,19 +2090,16 @@ async fn retry_scan_prefers_original_peer_with_cursor_and_clears_cursor_on_failo
 }
 
 struct PdEnv {
-    reg: Arc<crate::policies::PolicyRegistry>,
-    pre: Arc<crate::policies::CacheAwarePolicy>,
-    dec: Option<Arc<crate::policies::CacheAwarePolicy>>,
-    h: Arc<crate::mesh::wiring::PolicyRegistryTreeHandle>,
+    reg: Arc<PolicyRegistry>,
+    pre: Arc<CacheAwarePolicy>,
+    dec: Option<Arc<CacheAwarePolicy>>,
+    h: Arc<PolicyRegistryTreeHandle>,
     m: MeshKV,
     a: Arc<TreeSyncAdapter>,
 }
 
 fn pd_ad(p_blk: usize, d_blk: Option<usize>) -> PdEnv {
-    use crate::policies::{CacheAwareConfig, CacheAwarePolicy, PolicyRegistry};
-    let reg = Arc::new(PolicyRegistry::new(
-        crate::config::types::PolicyConfig::Random,
-    ));
+    let reg = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let mk = |bs| {
         Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
             block_size: bs,
@@ -2111,9 +2113,7 @@ fn pd_ad(p_blk: usize, d_blk: Option<usize>) -> PdEnv {
         reg.set_decode_policy(p.clone());
         p
     });
-    let h = Arc::new(crate::mesh::wiring::PolicyRegistryTreeHandle::new(
-        reg.clone(),
-    ));
+    let h = Arc::new(PolicyRegistryTreeHandle::new(reg.clone()));
     let m = MeshKV::new("node-b".into());
     let a = adapter_over(&m, h.clone(), MockPeerList::with(&["node-a"]));
     reg.set_mesh_tree_sync(Some(a.clone()));
@@ -2149,7 +2149,7 @@ fn deliv1(a: &TreeSyncAdapter, sid: Uuid, idx: u32, toks: &[u32], url: &str, las
     deliv(a, sid, idx, vec![token_entry(toks, &[(url, 1)])], last);
 }
 
-fn seed_tok(p: &crate::policies::CacheAwarePolicy, toks: &[u32], url: &str) {
+fn seed_tok(p: &CacheAwarePolicy, toks: &[u32], url: &str) {
     let pg = make_page(
         Uuid::nil(),
         "glm-5",
@@ -2175,14 +2175,14 @@ fn ins_tok(h: &dyn TreeHandle, hash: u64, url: &str) -> bool {
     h.apply_known_remote_insert("glm-5", TreeKind::Token, hash, url)
 }
 
-fn tok_entry(p: &crate::policies::CacheAwarePolicy, hash: u64) -> Option<Vec<String>> {
+fn tok_entry(p: &CacheAwarePolicy, hash: u64) -> Option<Vec<String>> {
     match p.lookup_repair_entry("glm-5", TreeKind::Token, hash)? {
         RepairEntry::Token { tenants, .. } => {
             let mut urls: Vec<_> = tenants.into_iter().map(|(u, _)| u.to_string()).collect();
             urls.sort_unstable();
             Some(urls)
         }
-        _ => None,
+        RepairEntry::String { .. } => None,
     }
 }
 
@@ -2324,11 +2324,11 @@ async fn out_of_order_repair_promotes_trigger_and_coalesced_aliases_past_cap() {
     let creq = next_repair_req(&c.m).unwrap();
     deliv(&c.a, creq.session_id, 0, entries[..261].to_vec(), true);
     assert!(next_repair_req(&c.m).is_none());
-    for i in 256..261 {
+    for (i, &h) in hashes[256..261].iter().enumerate() {
         assert!(ins_tok(
             c.h.as_ref(),
-            hashes[i],
-            &format!("http://w-after-{}:8000", i - 256)
+            h,
+            &format!("http://w-after-{i}:8000")
         ));
     }
 }
@@ -2367,6 +2367,23 @@ async fn repair_purge_guard_serializes_completion_exhaustion_and_attaches_live_s
     assert!(next_repair_req(&pd.m).is_none());
     assert_eq!(
         tok_entry(pd.dec.as_deref().unwrap(), shared_h).unwrap(),
+        vec![dw]
+    );
+
+    // Cross-block-size sibling: Page 0 delivers 48 tokens (wire hash h48) while
+    // (h32, dw) is buffered under dec's 32-token page size before pw is purged.
+    let full: Vec<u32> = (1500..1548).collect();
+    let (h32, h48) = (hash_token_path(&full[..32]), hash_token_path(&full));
+    let pd2 = pd_ad(16, Some(32));
+    send_t(&pd2.a, &[(h48, pw), (h32, dw)]);
+    let pd2_sid = next_repair_req(&pd2.m).unwrap().session_id;
+    d1(&pd2.a, pd2_sid, 0, &full, pw, false);
+    pd2.reg
+        .remove_workers_from_cache_aware("glm-5", &HashSet::from([pw.into()]));
+    d1(&pd2.a, pd2_sid, 1, &other_p, "http://p-other:8000", true);
+    assert!(next_repair_req(&pd2.m).is_none());
+    assert_eq!(
+        tok_entry(pd2.dec.as_deref().unwrap(), h32).unwrap(),
         vec![dw]
     );
 

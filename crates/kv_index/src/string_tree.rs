@@ -1284,20 +1284,21 @@ impl Tree {
         // Chars consumed by full-match nodes; with the unmatched tail this gives
         // the input length without another pass over `text`.
         let mut consumed_chars = 0usize;
+        struct MatchStep {
+            node: NodeRef,
+            key: char,
+            cumulative_chars: usize,
+        }
         // Every full-match node we descended through, in order. Each node is
         // cloned once, into `path`; `current` indexes it (`None` = root).
-        let mut path: Vec<NodeRef> = Vec::with_capacity(16);
-        // The char each edge of `path` was descended by, so the replay can
-        // confirm an edge still exists before it attaches a tenant under it.
-        let mut keys: Vec<char> = Vec::with_capacity(16);
-        let mut cumulative_chars: Vec<usize> = Vec::with_capacity(16);
+        let mut path: Vec<MatchStep> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
         // The child the match ended inside, when it ended on a partial match.
         let mut partial: Option<NodeRef> = None;
 
         while let Some(first_char) = remaining.chars().next() {
             let current_node = match current {
-                Some(i) => &path[i],
+                Some(i) => &path[i].node,
                 None => &self.root,
             };
             let child_node = current_node
@@ -1327,9 +1328,11 @@ impl Tree {
                 matched_chars += shared_count;
                 consumed_chars += shared_count;
                 remaining = &remaining[shared_bytes..];
-                path.push(matched_node);
-                keys.push(first_char);
-                cumulative_chars.push(matched_chars);
+                path.push(MatchStep {
+                    node: matched_node,
+                    key: first_char,
+                    cumulative_chars: matched_chars,
+                });
                 current = Some(path.len() - 1);
             } else {
                 // Partial match: match stops, resolving on this child node.
@@ -1360,9 +1363,10 @@ impl Tree {
                 if resolved.is_none() {
                     if let Some(deepest) = current {
                         for idx in (0..=deepest).rev() {
-                            let tenants = path[idx].matched_tenants_for_candidates(visit);
+                            let tenants = path[idx].node.matched_tenants_for_candidates(visit);
                             if !tenants.is_empty() {
-                                resolved = Some((&path[idx], cumulative_chars[idx], tenants));
+                                resolved =
+                                    Some((&path[idx].node, path[idx].cumulative_chars, tenants));
                                 break;
                             }
                         }
@@ -1390,7 +1394,7 @@ impl Tree {
         } else {
             let match_curr: &NodeRef = match (&partial, current) {
                 (Some(node), _) => node,
-                (None, Some(i)) => &path[i],
+                (None, Some(i)) => &path[i].node,
                 (None, None) => &self.root,
             };
             let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
@@ -1430,20 +1434,25 @@ impl Tree {
         // two serialize. A detach that came first shows here as a lost edge;
         // an attach that came first leaves a node the detach keeps.
         let mut lost_edge = false;
-        for (i, node) in path.iter().enumerate() {
+        for (i, step) in path.iter().enumerate() {
             // Already attached (the common hit: the request routes to the
             // worker it matched): nothing to credit, no write lock.
-            if node
+            if step
+                .node
                 .tenant_last_access_time
                 .contains_key(tenant_id.as_ref())
             {
                 continue;
             }
-            let parent = if i == 0 { &self.root } else { &path[i - 1] };
-            let edge = parent.children.get(&keys[i]);
+            let parent = if i == 0 {
+                &self.root
+            } else {
+                &path[i - 1].node
+            };
+            let edge = parent.children.get(&step.key);
             if !edge
                 .as_ref()
-                .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
+                .is_some_and(|edge| Arc::ptr_eq(edge.value(), &step.node))
             {
                 lost_edge = true;
                 break;
@@ -1454,8 +1463,12 @@ impl Tree {
             // tenant now owns and whether the clone inherits it. The
             // match-time count would over-credit a node truncated since.
             // Count only on first attach (atomic).
-            let text_guard = node.text.read();
-            self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT);
+            let text_guard = step.node.text.read();
+            self.attach_counted(
+                &step.node,
+                &tenant_id,
+                text_guard.char_count() + NODE_WEIGHT,
+            );
             drop(text_guard);
             drop(edge);
         }
@@ -1479,7 +1492,7 @@ impl Tree {
             // if it is on the path.
             let epoch = get_epoch();
             let leaf = match current {
-                Some(i) => &path[i],
+                Some(i) => &path[i].node,
                 None => &self.root,
             };
             leaf.tenant_last_access_time
@@ -1494,11 +1507,15 @@ impl Tree {
             // since: the splice confirms the edge that reaches it and holds
             // it (see `insert_from`).
             let resume = current.map(|i| {
-                let parent = if i == 0 { &self.root } else { &path[i - 1] };
+                let parent = if i == 0 {
+                    &self.root
+                } else {
+                    &path[i - 1].node
+                };
                 (
                     Arc::clone(parent),
-                    keys[i],
-                    Arc::clone(&path[i]),
+                    path[i].key,
+                    Arc::clone(&path[i].node),
                     text.len() - remaining.len(),
                 )
             });

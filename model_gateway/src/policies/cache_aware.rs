@@ -1212,7 +1212,8 @@ impl CacheAwarePolicy {
     /// and token tree. A removed worker's tenant count never grows again, so
     /// size-based eviction alone would retain its subtree forever.
     pub fn remove_worker_by_url(&self, url: &str) {
-        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+        let adapter = self.mesh_tree_sync.read().as_ref().map(Arc::clone);
+        if let Some(adapter) = adapter {
             adapter.with_repair_purge_guard(
                 None,
                 |w| w == url,

@@ -3703,6 +3703,12 @@ fn remote_hash_aliases_stay_bounded_per_node_and_preserve_distinct_nodes_and_pur
     for &hot in &hashes[..2] {
         assert_eq!(out(hot, "w1"), HashInsertOutcome::Alias { remote_len: 48 });
     }
+    let shared_node = tree.hashed.get(&h32).unwrap().upgrade().unwrap();
+    TokenTree::touch_remote_hash_alias(&shared_node, 0xBAD_CAFE);
+    let aliases = shared_node.remote_aliases.lock();
+    assert_eq!(aliases.len(), cap);
+    assert!(!aliases.contains(&0xBAD_CAFE));
+    drop(aliases);
 
     // 2. Distinct aligned nodes keep their own aliases past the per-node cap.
     let distinct = TokenTree::with_config(32, EvictionPolicy::Lru);

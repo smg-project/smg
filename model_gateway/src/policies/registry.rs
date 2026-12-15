@@ -1997,7 +1997,8 @@ impl PolicyRegistry {
         matches_worker: impl Fn(&str) -> bool,
         f: impl FnOnce() -> R,
     ) -> R {
-        if let Some(adapter) = self.mesh_tree_sync.read().as_ref().map(Arc::clone) {
+        let adapter = self.mesh_tree_sync.read().as_ref().map(Arc::clone);
+        if let Some(adapter) = adapter {
             adapter.with_repair_purge_guard(model_id, matches_worker, f)
         } else {
             f()

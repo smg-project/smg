@@ -400,8 +400,8 @@ fn pick<'a>(
 ) -> &'a str {
     use crate::policies::LoadBalancingPolicy;
     let info = SelectWorkerInfo {
-        tokens,
         request_text,
+        tokens,
         ..Default::default()
     };
     w[p.select_worker(w, &info).unwrap()].url()
@@ -418,7 +418,7 @@ fn urls_tok(h: &dyn TreeHandle, hash: u64) -> Vec<String> {
 fn stream_strs(s: Box<dyn Iterator<Item = RepairEntry> + Send>) -> Vec<String> {
     s.filter_map(|e| match e {
         RepairEntry::String { path, .. } => Some(path),
-        _ => None,
+        RepairEntry::Token { .. } => None,
     })
     .collect()
 }
@@ -609,7 +609,7 @@ async fn bridge_open_repair_stream_bound_and_decode_selection_past_prefill_cap()
     let streamed: Vec<_> = s
         .filter_map(|e| match e {
             RepairEntry::Token { tokens, .. } => Some(tokens),
-            _ => None,
+            RepairEntry::String { .. } => None,
         })
         .collect();
     assert!(
