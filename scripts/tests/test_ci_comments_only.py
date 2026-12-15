@@ -786,3 +786,14 @@ def test_a_comment_only_pull_request_skips_the_lanes_on_gpu_runners_alone(
         COMMENT_ONLY="true",
     )
     assert all(value == "false" for key, value in push.items() if key.startswith("skip-"))
+
+
+def test_every_script_with_a_shebang_is_executable() -> None:
+    """The pre-commit hook `check-shebang-scripts-are-executable` fails the job otherwise."""
+    scripts = sorted(SCRIPT.parent.glob("*.py")) + sorted(SCRIPT.parent.glob("*.sh"))
+    unmarked = [
+        path.name
+        for path in scripts
+        if path.read_bytes().startswith(b"#!") and not os.access(path, os.X_OK)
+    ]
+    assert unmarked == []
