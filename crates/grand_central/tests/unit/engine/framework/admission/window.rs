@@ -398,6 +398,9 @@ fn a_stale_report_leaves_a_worker_with_no_label_unbound() {
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let room = windowed(load_limit(&[(SENT, 1.0)], 1.0, Some(&tally)), 100, &[None]);
     let start = Instant::now();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].max_running_requests = 8;
+    room.workers[0].record_running_window(&report);
     room.staffed(&stating(&room, &[(0, 0, 8)], start), start);
     assert_eq!(room.first(), (0.0, 8.0, 1));
     room.admitted
