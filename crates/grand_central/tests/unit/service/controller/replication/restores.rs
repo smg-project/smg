@@ -946,9 +946,27 @@ fn a_snapshot_a_take_landed_inside_is_refused() {
     assert_eq!(served.at.term, later);
 }
 
-/// A frame built before the fence closed is dropped, and what its build moved stays moved.
+/// A dropped frame is unsent: the reopened stream sends at once, the word if it moved state.
 #[test]
-fn a_frame_the_fence_drops_after_its_build_is_followed_by_the_word_to_resync() {
+fn a_frame_the_fence_drops_after_its_build_is_unsent() {
+    let cases: [(&str, fn(&mut Feed, Instant), bool); 4] = [
+        (
+            "a heartbeat",
+            |feed, at| assert!(matches!(feed.look(at), Step::Batch(_))),
+            false,
+        ),
+        ("events", |_, _| {}, true),
+        (
+            "the word",
+            |feed, _| feed.restore = Restore::Word(Why::Dropped),
+            true,
+        ),
+        (
+            "a part",
+            |feed, _| feed.restore = Restore::Cut(Why::Dropped),
+            true,
+        ),
+    ];
     let leader = Leader::leading();
     let source = rate_limits::source(&leader);
     let _first = source
@@ -960,75 +978,39 @@ fn a_frame_the_fence_drops_after_its_build_is_followed_by_the_word_to_resync() {
     source.names(leader.term, STANDBY.to_owned(), |answer| {
         owed = Some(answer);
     });
-    let calls = Cell::new(0);
-    let counting = || {
-        calls.set(calls.get() + 1);
-        leader.at
-    };
-    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
-    assert!(matches!(feed.look_with(counting), Step::Batch(_)));
-    let last = calls.replace(0);
-    let closing = || {
-        calls.set(calls.get() + 1);
-        if calls.get() < last {
-            leader.at
-        } else {
-            late
-        }
-    };
-    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
-    assert!(matches!(feed.look_with(closing), Step::Idle));
-    // The renewal reopens the fence under the same term.
-    match feed.look(leader.at) {
-        Step::Batch(word) => assert!(word.resync_required),
-        other => panic!("the word to re-sync, not {other:?}"),
-    }
-    assert!(owed.is_some());
-}
-
-/// A heartbeat the fence drops moves nothing: the reopened stream sends no word.
-#[test]
-fn a_heartbeat_the_fence_drops_is_not_followed_by_the_word_to_resync() {
-    let leader = Leader::leading();
-    let source = rate_limits::source(&leader);
-    let _first = source
-        .sample(leader.term, leader.at, true, || leader.at)
-        .expect("the first set");
-    let late = source.fence.turns_at(leader.at).expect("the lease") + Duration::from_micros(1);
-    let mut owed = None;
-    source.names(leader.term, STANDBY.to_owned(), |answer| {
-        owed = Some(answer);
-    });
     let beat = leader.at + BEAT;
-    let calls = Cell::new(0);
-    let counting = || {
-        calls.set(calls.get() + 1);
-        beat
-    };
-    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
-    assert!(matches!(feed.look(leader.at), Step::Batch(_)));
-    match feed.look_with(counting) {
-        Step::Batch(sent) => assert!(sent.events.is_empty() && !sent.resync_required),
-        other => panic!("the heartbeat, not {other:?}"),
-    }
-    let last = calls.replace(0);
-    let closing = || {
-        calls.set(calls.get() + 1);
-        if calls.get() < last {
+    for (frame, before, resyncs) in cases {
+        let calls = Cell::new(0);
+        let counting = || {
+            calls.set(calls.get() + 1);
             beat
-        } else {
-            late
-        }
-    };
-    let mut feed = rate_limits::follows_from(&source, &leader, START, true);
-    assert!(matches!(feed.look(leader.at), Step::Batch(_)));
-    assert!(matches!(feed.look_with(closing), Step::Idle));
-    // The renewal reopens the fence under the same term.
-    assert!(matches!(feed.look(beat), Step::Idle));
+        };
+        let mut counted = rate_limits::follows_from(&source, &leader, START, true);
+        before(&mut counted, leader.at);
+        assert!(
+            matches!(counted.look_with(counting), Step::Batch(_)),
+            "{frame}"
+        );
+        let last = calls.replace(0);
+        let closing = || {
+            calls.set(calls.get() + 1);
+            if calls.get() < last {
+                beat
+            } else {
+                late
+            }
+        };
+        let mut feed = rate_limits::follows_from(&source, &leader, START, true);
+        before(&mut feed, leader.at);
+        assert!(matches!(feed.look_with(closing), Step::Idle), "{frame}");
+        // The renewal reopens the fence under the same term.
+        let next = batch(feed.look(beat));
+        assert_eq!(next.resync_required, resyncs, "after {frame}");
+    }
     assert!(owed.is_some());
 }
 
-/// A cut that ends in a lapse is owed again where the fence reopens, at every point of its look.
+/// A cut a lapse ends anywhere in its look is owed where the fence reopens, from part zero.
 #[test]
 fn a_cut_the_fence_ends_is_still_owed_where_it_reopens() {
     let leader = Leader::leading();
@@ -1062,12 +1044,18 @@ fn a_cut_the_fence_ends_is_still_owed_where_it_reopens() {
         };
         let mut feed = rate_limits::follows_from(&source, &leader, START, true);
         feed.restore = Restore::Cut(Why::Dropped);
-        if matches!(feed.look_with(lapsing), Step::Idle) {
-            assert!(
-                !matches!(feed.restore, Restore::No),
-                "the cut is lost when the fence closes at clock call {lapses_at}"
-            );
+        let step = feed.look_with(lapsing);
+        assert!(
+            matches!(step, Step::Idle),
+            "clock call {lapses_at}: {step:?}"
+        );
+        // The renewal reopens the fence under the same term.
+        let mut sent = batch(feed.look(leader.at));
+        if sent.resync_required {
+            sent = batch(feed.look(leader.at));
         }
+        let part = sent.snapshot.map(|part| part.part);
+        assert_eq!(part, Some(0), "the fence closed at clock call {lapses_at}");
     }
     assert!(owed.is_some());
 }

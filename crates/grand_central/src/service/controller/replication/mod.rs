@@ -1102,7 +1102,7 @@ struct Feed {
     /// room in it.
     full: Option<Instant>,
     /// When the stream's last frame was made: the hello's instant, then
-    /// each batch's and each heartbeat's.
+    /// each sent batch's and each sent heartbeat's.
     beat: Instant,
     next_look: Instant,
     /// After a failed sample, when the next look may sample again.
@@ -1489,8 +1489,10 @@ impl Feed {
     /// that end waits for the election's answer and names the successor
     /// ([`Leave`]): the looks until then find nothing to send. An end found
     /// inside a sample or a cut while the fence is closed is that same end. A frame built
-    /// before the fence closed is dropped, and the word to re-sync follows if the fence reopens.
+    /// before the fence closed is dropped unsent, the beat left at the last frame sent, and
+    /// one that moved state owes the word to re-sync where the fence reopens.
     fn look_with(&mut self, clock: impl Fn() -> Instant + Copy) -> Step {
+        let last_sent = self.beat;
         match self.unstamped(clock) {
             Step::Batch(mut batch) => {
                 batch.acquired_at_micros = self.take.stamp;
@@ -1504,7 +1506,11 @@ impl Feed {
                 // A heartbeat moves nothing, so dropping it owes no word.
                 let moved =
                     !batch.events.is_empty() || batch.resync_required || batch.snapshot.is_some();
-                self.left(clock(), moved).unwrap_or(Step::Batch(batch))
+                let Some(step) = self.left(clock(), moved) else {
+                    return Step::Batch(batch);
+                };
+                self.beat = last_sent;
+                step
             }
             Step::Close(status) => self.left(clock(), false).unwrap_or(Step::Close(status)),
             Step::Idle => Step::Idle,
