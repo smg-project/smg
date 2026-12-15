@@ -1143,10 +1143,14 @@ fn compared_maps() -> Vec<(&'static str, Value)> {
         ("\r", "x"),
         ("\t", " "),
     ];
+    let line_feed_removed: &[(&str, &str)] = &[("\n", ""), ("\r\n", "q")];
+    let line_feed_changed: &[(&str, &str)] = &[("\n", " \u{4e2d}"), ("\r\n", ""), ("\r", "x")];
     let empty: &[(&str, &str)] = &[];
     vec![
         ("first bytes", first_bytes_map()),
         ("answers", json!(character_map(answers))),
+        ("line feed removed", json!(character_map(line_feed_removed))),
+        ("line feed changed", json!(character_map(line_feed_changed))),
         ("empty", json!(character_map(empty))),
     ]
 }
@@ -1167,9 +1171,9 @@ fn with_map(charsmap: &Value) -> (UnigramEncoder, tokenizers::normalizers::Preco
 }
 
 /// Each code point of `characters` alone, doubled, after each neighbor and
-/// before each, and, for `between`, between each two neighbors: the
-/// encoder's normalized text equals the library's over the whole text,
-/// under `map`.
+/// before each, and, for `between`, between each two neighbors (the
+/// `#[ignore]`d sweep runs that for the ends of the ranges): the encoder's
+/// normalized text equals the library's over the whole text, under `map`.
 fn compare_around(
     encoder: &UnigramEncoder,
     map: &tokenizers::normalizers::Precompiled,
@@ -1387,6 +1391,25 @@ fn a_stretch_is_cut_only_after_its_taken_prefix() {
     let ends = [
         "\u{301}", "\u{200d}", "\u{fe00}", "\u{3099}", "\u{e9}", "\u{600}", "\r\n", "\n\r", "\r",
     ];
+    // Line feeds and carriage returns among ideographs and before and after
+    // each neighbor, and after one to three bytes of ASCII.
+    for x in NEIGHBORS {
+        for text in [
+            format!("\u{4e2d}\n{x}\u{6587}"),
+            format!("\u{4e2d}{x}\n\u{6587}"),
+            format!("\n{x}"),
+            format!("{x}\n"),
+            format!("\u{4e2d}\n\n{x}"),
+            format!("\u{4e2d}\r\n{x}"),
+            format!("\u{4e2d}\n\r{x}\u{6587}"),
+        ] {
+            texts.push(text);
+        }
+    }
+    for kept in 1..=3 {
+        texts.push(format!("\u{4e2d}{}\n\u{6587}\n", "a".repeat(kept)));
+        texts.push(format!("\u{4e2d}{}\r\n\u{6587}", "a".repeat(kept)));
+    }
     for count in 0..=3 {
         let run = "\u{4e2d}".repeat(count);
         for end in ends {
@@ -1412,7 +1435,7 @@ fn a_stretch_is_cut_only_after_its_taken_prefix() {
 fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
     let ideographs = "\u{4e2d}".repeat(5);
     let kana = "\u{304b}".repeat(20);
-    let cases: [(&str, usize); 20] = [
+    let cases: [(&str, usize); 24] = [
         ("\u{4e2d}\u{6587}\u{5b57}", 9),
         // The last ideograph joins the mark after it; the walk does not go
         // on past the mark.
@@ -1423,10 +1446,15 @@ fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
         ("a\u{4e2d}b", 5),
         ("ab\u{301}", 1),
         ("\u{4e2d}a\u{301}", 3),
-        // A carriage return or a line feed is not taken, and ends the walk.
+        // A carriage return is not taken, and ends the walk; a line feed
+        // is taken whatever follows it.
         ("\u{4e2d}\r\n\u{6587}", 3),
         ("\r\u{4e2d}", 0),
-        ("\n\u{4e2d}", 0),
+        ("\n\u{4e2d}", 4),
+        ("\u{4e2d}\n\u{6587}\n\n\u{5b57}", 12),
+        ("\u{4e2d}\n\u{301}", 4),
+        ("\u{4e2d}\n\u{e9}", 4),
+        ("\n\r\n", 1),
         // First bytes 0xE3, 0xE9 and 0xEF, and the code points beside them.
         ("\u{3000}", 3),
         ("\u{2fff}", 0),
@@ -1494,7 +1522,8 @@ fn random_text(state: &mut u64, ends: &[char], text: &mut String) {
 }
 
 /// The whole sweep: every code point alone, doubled and beside each
-/// neighbor, and two million random texts, under each map of
+/// neighbor, each end of the ranges between every two neighbors, and two
+/// million random texts, under each map of
 /// `compared_maps` and, where `UNIGRAM_CHARSMAP_FROM` names a tokenizer
 /// file, under its precompiled map too. Run it with:
 ///
@@ -1505,7 +1534,7 @@ fn random_text(state: &mut u64, ends: &[char], text: &mut String) {
 #[ignore = "the whole sweep runs for minutes; its command is in the doc"]
 fn every_code_point_and_random_texts_map_as_the_library_does() {
     let mut maps = compared_maps();
-    if let Ok(path) = std::env::var("UNIGRAM_CHARSMAP_FROM") {
+    if let Some(path) = std::env::var_os("UNIGRAM_CHARSMAP_FROM") {
         let file: Value = serde_json::from_str(
             &std::fs::read_to_string(&path).expect("the tokenizer file reads"),
         )
@@ -1524,6 +1553,7 @@ fn every_code_point_and_random_texts_map_as_the_library_does() {
             (0..=0x10_FFFF).filter_map(char::from_u32),
             false,
         );
+        compare_around(&encoder, &map, range_ends(), true);
         let mut out = String::new();
         let mut text = String::new();
         let mut state = 0x2545_F491_4F6C_DD1D;
