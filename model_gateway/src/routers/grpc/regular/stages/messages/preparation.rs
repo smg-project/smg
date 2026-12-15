@@ -71,7 +71,7 @@ impl MessagePreparationStage {
         // narrowed by tool_choice and shared with count_tokens so both render
         // the same prompt; the constraints read the narrowed tools too, the
         // parsers read them all from the spec.
-        let spec = Box::new(MessagesResponseSpec::with_tools(
+        let mut spec = Box::new(MessagesResponseSpec::with_tools(
             request,
             ctx.state.messages_tools.clone(),
         ));
@@ -99,6 +99,11 @@ impl MessagePreparationStage {
         // and read by the later stages from the state.
         let provider = ProviderProfile::for_model(&request.model);
         ctx.state.provider = Some(provider);
+        // Keep explicit requests' zero-usage detail, and include thinking
+        // enabled by effort or the actual renderer's default. Continuation
+        // affects parser phase, not this usage eligibility.
+        spec.thinking_requested |=
+            utils::messages_thinking_enabled_for(request, provider, &*tokenizer);
 
         // Step 2: Process messages and apply chat template
         let (mut processed_messages, prompt_encoding, forced_calls) =

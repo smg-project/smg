@@ -223,7 +223,9 @@ impl From<&GenerateRequest> for GenerateResponseSpec {
 /// decide.
 #[derive(Clone)]
 pub(crate) struct MessagesResponseSpec {
-    /// The `thinking` block asks for thinking (`enabled` or `adaptive`).
+    /// Report thinking usage when explicitly requested (`enabled` or
+    /// `adaptive`), or enabled by the actual renderer during preparation.
+    /// This is not the parser's phase: a continuation can start in content.
     pub thinking_requested: bool,
     /// The thinking blocks carry their text: a `thinking.display` other than
     /// `omitted`, or none (see `ThinkingDisplay::returns_text`).
