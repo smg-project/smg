@@ -561,20 +561,10 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         let _ = stream_all(tok, &ids, skip);
     }
     let mut inc_total = Vec::new();
-    // The sample buffer is written once before any stream runs: a non-zero fill, then cleared (a zeroed allocation
-    // does not touch its pages), so no sampled step times the first write into its own sample. `--rawbuf 1` keeps
-    // an untouched allocation for a comparison; the cell says which form ran (sample_buf). The streams that
-    // give the stepped figure write no sample; inc_faults is the minor page faults they took.
-    let raw_buf = flags.contains_key("rawbuf");
-    let buf_form = if raw_buf { "raw" } else { "written" };
-    let mut step_ns = if raw_buf {
-        Vec::with_capacity(reps * ids.len())
-    } else {
-        vec![1f64; reps * ids.len()]
-    };
-    step_ns.clear();
     // The stepped figure: each stream timed whole, one clock read before its first id and one after its
-    // end, so the figure is the stream's own cost and no clock read sits inside it.
+    // end, so the figure is the stream's own cost and no clock read sits inside it. Every stream's text is
+    // compared with the full decode, outside the timed interval.
+    let mut inc_ok = reps > 0;
     let mut streamed = String::new();
     let faults0 = minor_faults();
     for _ in 0..reps {
@@ -586,11 +576,26 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         }
         s.finish(&mut streamed).expect("finish");
         inc_total.push(t0.elapsed().as_nanos() as f64 / n);
+        inc_ok &= streamed == full_text;
     }
     let inc_faults = minor_faults().saturating_sub(faults0);
     // The step samples: separate streams of the same ids, each step timed on its own. These streams carry
     // the clock reads, so they give the time of a step and stay out of the stepped figure.
+    // Their sample buffer is written once before them: a non-zero fill, then cleared (a zeroed allocation
+    // does not touch its pages), so no step times the first write into its own sample. `--rawbuf 1` keeps
+    // an untouched allocation for a comparison; the cell says which form ran (sample_buf) and how many
+    // minor page faults the sampled streams took (step_faults). inc_faults is the faults of the streams
+    // timed whole, which write no sample.
+    let raw_buf = flags.contains_key("rawbuf");
+    let buf_form = if raw_buf { "raw" } else { "written" };
+    let mut step_ns = if raw_buf {
+        Vec::with_capacity(reps * ids.len())
+    } else {
+        vec![1f64; reps * ids.len()]
+    };
+    step_ns.clear();
     let mut sampled = String::new();
+    let faults1 = minor_faults();
     for _ in 0..reps {
         let mut s = tok.stream(skip);
         sampled.clear();
@@ -600,7 +605,9 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
             step_ns.push(t1.elapsed().as_nanos() as f64);
         }
         s.finish(&mut sampled).expect("finish");
+        inc_ok &= sampled == full_text;
     }
+    let step_faults = minor_faults().saturating_sub(faults1);
     // first delta: a fresh stream fed ids until the first non-empty text
     let fd_reps = reps * 10;
     let mut fd = Vec::with_capacity(fd_reps);
@@ -619,12 +626,13 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         fd.push(t0.elapsed().as_nanos() as f64);
     }
     emit(&json!({
-        "cell":"dec","sample_buf":buf_form,"inc_faults":inc_faults,"len":ids.len(),"reps":reps,"skip":skip,
+        "cell":"dec","sample_buf":buf_form,"inc_faults":inc_faults,"step_faults":step_faults,
+        "len":ids.len(),"reps":reps,"skip":skip,
         "full_ns_per_tok": stats(&full),
         "inc_ns_per_tok": stats(&inc_total),
         "step_ns": stats(&step_ns),
         "first_delta_ns": stats(&fd), "first_delta_ids": fed,
-        "inc_eq_full": streamed == full_text && sampled == full_text,
+        "inc_eq_full": inc_ok,
         "backend": tok.backend(),
     }));
 }
