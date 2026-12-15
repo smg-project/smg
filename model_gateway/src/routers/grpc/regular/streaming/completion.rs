@@ -464,7 +464,7 @@ impl<'a> CompletionStream<'a> {
             choice.reasoning_tokens = chunk.reasoning_tokens();
             // The tracker keys by the engine's own choice index, as its
             // chunks and Completes do; `index` is the client's.
-            self.total_completion.record_local_stop(chunk.index());
+            self.total_completion.record_local_stop(chunk.index(), None);
 
             if let Some(sfx) = self.spec.suffix.as_deref() {
                 StreamingProcessor::write_completion_chunk(
