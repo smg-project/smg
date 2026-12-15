@@ -9,12 +9,12 @@ script:
   - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
-  # Placement reads the engine's copy of the reports, which the gateway can
-  # show sooner. Only both reports sum to 2 of 2 * 64.
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  # Placement reads the engine's copy of the reports, which can lag the gateway's.
+  # A prime open at a poll counts 1 and no resident tokens: only both stated loads sum to 5 of 2 * 64.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.015625 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0390625 }
   # Token ids route before any text: a request hashed by its text is never
   # sliced, so these reach the slice's reading of the index.
   - send:
