@@ -219,11 +219,16 @@ impl<G: Generation> Drop for MembershipBatch<'_, G> {
 /// binding (before the replacement), behind a refused replacement, and where
 /// its URL then reads free. Each of the four takes the next pause of the
 /// list, if one is left.
+///
+/// `between_fleet_reads` pauses the next read of the fleet and its held-back
+/// flag between the two ([`WorkerRegistry::fleet_and_held_back_body_edit`]).
 #[cfg(any(test, feature = "test-util"))]
 #[derive(Debug, Default)]
 struct TransitionTestHooks {
     before_lock: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     upsert_pauses: std::collections::VecDeque<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
+    #[cfg(test)]
+    between_fleet_reads: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
 }
 
 /// Worker registry with model-based indexing
@@ -1061,7 +1066,18 @@ impl<G: Generation> WorkerRegistry<G> {
     /// swaps in the fleet showing that worker before it clears the flag.
     pub fn fleet_and_held_back_body_edit(&self) -> (Arc<G>, bool) {
         let held_back = self.unpublished_body_edit.load(Ordering::SeqCst);
+        #[cfg(test)]
+        self.pause_between_fleet_reads();
         (self.global_generation(), held_back)
+    }
+
+    #[cfg(test)]
+    fn pause_between_fleet_reads(&self) {
+        let pause = self.transition_test_hooks.lock().between_fleet_reads.take();
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
+        }
     }
 
     /// Counts the keys of the model index that hold a worker, as

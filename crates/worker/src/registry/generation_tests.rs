@@ -368,6 +368,43 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
     assert_eq!(registry.model_count(), 2, "primary `m` and the card `n`");
 }
 
+/// A batch publishing between the two reads leaves its body edit in the
+/// flag or in the fleet read.
+#[test]
+fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    registry
+        .register(ready_worker("http://a:8000", "m"))
+        .expect("standing");
+    let rank = crate::test_support::BasicWorkerBuilder::new("http://b:8000")
+        .dp_config(0, 2)
+        .model(ModelCard::new("m"))
+        .health_config(crate::test_support::no_health_check())
+        .build();
+    rank.set_status(WorkerStatus::Ready);
+    let (reached, at_pause) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+
+    let (fleet, held_back) = thread::scope(|scope| {
+        let read = registry.batch_membership(2, || {
+            registry.register(Arc::new(rank)).expect("registered");
+            registry.transition_test_hooks.lock().between_fleet_reads = Some((reached, paused));
+            let read = scope.spawn(|| registry.fleet_and_held_back_body_edit());
+            at_pause
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the read pauses between its two reads");
+            read
+        });
+        resume.send(()).expect("the read waits");
+        read.join().expect("the read ends")
+    });
+    assert!(held_back || fleet.members().len() == 2);
+}
+
 /// A worker that records whether its registry's publication lock was held
 /// at its last card write.
 struct WritesCards {

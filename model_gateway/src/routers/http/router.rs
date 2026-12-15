@@ -7150,7 +7150,9 @@ mod tests {
             let pause = self.metadata_pause.lock().take();
             if let Some((reached, resume)) = pause {
                 reached.send(()).expect("the test waits for the pause");
-                resume.recv().expect("the test lets the read go");
+                resume
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the test lets the read go");
             }
             self.inner.metadata()
         }
@@ -7275,7 +7277,9 @@ mod tests {
                 // The decision pauses as it walks the fleet it read.
                 *standing.metadata_pause.lock() = Some((reached, paused));
                 let decision = scope.spawn(|| router.request_body_path(&headers, false));
-                at_pause.recv().expect("the decision reads the fleet");
+                at_pause
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the decision reads the fleet");
                 decision
             });
             resume.send(()).expect("the decision waits");
