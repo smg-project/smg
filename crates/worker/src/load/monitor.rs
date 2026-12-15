@@ -748,6 +748,17 @@ impl PushedFile {
         })
     }
 
+    /// Count distinct ranks present in either `load` or `self.report`.
+    fn union_rank_count(&self, load: &WorkerLoadResponse) -> usize {
+        let extra = self
+            .report
+            .loads
+            .iter()
+            .filter(|row| !load.loads.iter().any(|r| r.dp_rank == row.dp_rank))
+            .count();
+        distinct_dp_ranks(load).saturating_add(extra)
+    }
+
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
@@ -847,6 +858,17 @@ impl PushedFile {
     }
 }
 
+/// Whether a polled rank row carries direct engine activity rather than an
+/// unreported zero-filled placeholder entry.
+fn row_has_engine_activity(row: &SchedulerLoadSnapshot) -> bool {
+    row.num_running_reqs > 0
+        || row.num_waiting_reqs > 0
+        || row.num_used_tokens > 0
+        || row.token_usage > 0.0
+        || row.active_token_usage.is_some_and(|u| u > 0.0)
+        || row.num_resident_tokens.is_some_and(|n| n > 0)
+}
+
 /// A push can omit either fixed token count. Its age then dates back to
 /// the push or poll that supplied it, measured from this rank's sample
 /// instant regardless of when another rank reported.
@@ -864,7 +886,9 @@ struct RankSample {
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
     /// Whether this rank's latest push on an unpinned worker carried a `Some(0)`
-    /// placeholder rather than a positive width or confirmed poll snapshot.
+    /// placeholder. A later positive or legacy (`None`) push clears it, as does
+    /// a non-stale verified poll or a non-stale poll row showing direct engine
+    /// activity; an unverified idle poll row keeps it.
     pushed_placeholder: bool,
 }
 
@@ -1519,9 +1543,11 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Keep `dp_rank_count` at or above the rows the file carried into the poll
-    /// and any learned unpinned per-rank width (already updated by `lay_polled`
-    /// on confirmed shrinks), so incomplete or zero-capacity polls stay partial.
+    /// Keep `dp_rank_count` at or above the rows the file carried into the poll,
+    /// any learned unpinned per-rank width (already updated by `lay_polled` on
+    /// confirmed shrinks), `load.loads.len() + 1` when an outgoing row is still
+    /// a `Some(0)` placeholder, and the distinct union of retained and returned
+    /// ranks on unverified polls that cannot establish membership.
     fn floor_rank_count(
         &self,
         worker: &Arc<dyn Worker>,
@@ -1547,9 +1573,17 @@ impl<G: Generation> WorkerMonitor<G> {
                     } else {
                         file.advertised_pushed_dp_ranks()
                     };
+                    let unverified_union = if load.verified_dp_rank_count().is_none()
+                        && !confirms_complete_ranks(load)
+                    {
+                        file.union_rank_count(load)
+                    } else {
+                        0
+                    };
                     file.expected_dp_ranks
                         .max(pushed_floor)
                         .max(file.report.loads.len())
+                        .max(unverified_union)
                 }
                 None => self
                     .polled_dp_ranks
@@ -1645,14 +1679,17 @@ impl<G: Generation> WorkerMonitor<G> {
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             if !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
-                    row.clone_from(&load.loads[i]);
+                    let polled_row = &load.loads[i];
+                    row.clone_from(polled_row);
                     row.sampled_at = Some(received);
                     let pushed_width = if clear_pushed_width {
                         0
                     } else {
                         sample.pushed_width
                     };
-                    let pushed_placeholder = !clear_pushed_placeholder && sample.pushed_placeholder;
+                    let row_active = !stale_version && row_has_engine_activity(polled_row);
+                    let pushed_placeholder =
+                        !(clear_pushed_placeholder || row_active) && sample.pushed_placeholder;
                     *sample =
                         RankSample::polled(received, version, pushed_width, pushed_placeholder);
                     return true;
@@ -8980,6 +9017,58 @@ mod native_loads_tests {
             )),
             (2, 3, false),
             "subsequent rank 0 push must remain partial while rank 1 is still a placeholder"
+        );
+
+        // An unverified zero-capacity `1/1` poll for rank 0 while rank 1 is
+        // retained on file must floor to the distinct union width (`1/2`).
+        let unverified_omitted =
+            reg_worker(&reg, "grpc://unverified-omitted-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&unverified_omitted, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let legacy_1of1 = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(1, &[0], 0)
+        };
+        let mut unverified_omitted_eng = vec![(Arc::clone(&unverified_omitted), Some(legacy_1of1))];
+        let _ = mon.reconcile_engine(&mut unverified_omitted_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(unverified_omitted_eng[0].1.as_ref().unwrap()),
+            (1, 2, false),
+            "unverified zero-capacity 1/1 poll omitting retained rank 1 must stay 1/2"
+        );
+
+        // Mixed-snapshot unverified poll: rank 0 stays unreported (idle) while
+        // rank 1 reports real running requests. The poll itself stays unverified
+        // partial (`2/3`), rank 1's placeholder flag clears, and a subsequent
+        // `Some(2)` push from rank 0 publishes complete `2/2`.
+        let mixed_ph = reg_worker(&reg, "grpc://mixed-snapshot-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&mixed_ph, 0, &width_rec(0), t0);
+        mon.apply_pushed_load(&mixed_ph, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut mixed_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        mixed_poll.loads[1].num_running_reqs = 3;
+        let mut mixed_eng = vec![(Arc::clone(&mixed_ph), Some(mixed_poll))];
+        let _ = mon.reconcile_engine(&mut mixed_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(mixed_eng[0].1.as_ref().unwrap()),
+            (2, 3, false),
+            "mixed poll with unreported rank 0 must remain unverified partial (2/3)"
+        );
+        mon.apply_pushed_load(&mixed_ph, 0, &width_rec(2), t0 + Duration::from_secs(2));
+        mon.flush_pushed();
+        let mixed_after = mon
+            .load_state
+            .snapshot()
+            .get(mixed_ph.url())
+            .expect("published mixed push after rank 0 reports")
+            .clone();
+        assert_eq!(
+            shape(&mixed_after),
+            (2, 2, true),
+            "rank 1's real poll activity cleared its placeholder so rank 0's Some(2) push publishes 2/2"
         );
     }
 
