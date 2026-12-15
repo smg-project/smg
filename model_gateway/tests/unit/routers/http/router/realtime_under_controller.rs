@@ -69,7 +69,7 @@ pub(super) struct Served {
 /// The controller's sole profile uses round robin.
 const TURNS: &str = PUSHED[1];
 
-/// With no `x-talk`, this rule issues a key for pinning except on realtime setup.
+/// With no `x-talk`, this rule can issue a pinning key. The gateway issues none on realtime setup.
 const TURNS_ISSUING: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\nsessions:\n  sticky: {sticky_header: x-talk, issue_session_id: true}\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  sessions: sticky\n";
 
 /// Runs the cases under a leader that accepts the gateway's stated name.

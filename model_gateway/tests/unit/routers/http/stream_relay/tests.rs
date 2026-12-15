@@ -145,7 +145,7 @@ async fn a_steps_rest_follows_its_bytes_in_order() {
     );
 }
 
-/// Models a hook that buffers part of a frame split across chunks.
+/// Holds each whole chunk until the next to mimic a split frame. `finish` returns the last chunk.
 struct HoldsOne(Option<Bytes>);
 
 impl ChunkHook for HoldsOne {
