@@ -8747,9 +8747,9 @@ mod tests {
             }
         }
 
-        // Group counts G = 1..=6, G = 7 (650->101), G = 12 (1150->101),
-        // 4000->336 Lanczos, empty `fours` (>28:1), narrow source (1 pixel
-        // wide), and upscale past row length.
+        // Group counts G = 1..=6, 7, 8, 12, 18, 24 and 40, 4000->336 Lanczos
+        // (18g), empty `fours` (>28:1), narrow source (1 pixel wide), and
+        // upscale past row length.
         let group_cases = [
             (1, 3, 7, 3),
             (37, 3, 61, 3),
@@ -8759,7 +8759,11 @@ mod tests {
             (450, 3, 101, 3),
             (550, 3, 101, 3),
             (650, 3, 101, 3),
+            (750, 3, 103, 3),
             (1150, 3, 101, 3),
+            (1750, 3, 101, 3),
+            (2350, 3, 101, 3),
+            (3950, 3, 101, 3),
             (4000, 3, 336, 3),
             (300, 3, 9, 3),
             (300, 1, 9, 1),
@@ -8879,7 +8883,7 @@ mod tests {
                     check_avx2_rows::<4>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
                 }
             }
-            for g in [1, 2, 3, 4, 5, 6, 7, 12] {
+            for g in [1, 2, 3, 4, 5, 6, 7, 8, 12, 18, 24, 40] {
                 assert!(
                     seen_groups.contains(&g),
                     "group count {g} missing from {seen_groups:?}"
