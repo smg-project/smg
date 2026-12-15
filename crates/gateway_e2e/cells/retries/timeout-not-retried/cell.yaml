@@ -12,15 +12,17 @@ workers:
   - name: fast
 
 script:
-  # `fast` states a queue, so the request is placed on `slow`.
+  # `fast` states a queue and `slow` an empty one: the request goes to `slow`.
   - state_load: { worker: fast, load: { num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: fast, waiting: 8 }
+  - until:
+      report_read: { worker: slow, running: 0, waiting: 0 }
   - send: { as: timed-out }
 
-# The request timeout bounds the request, not one try, so its 504 is the
-# answer: a second try would go to `fast`, the one worker not tried, and
-# answer 200 there.
+# The request timeout bounds each try, and the gateway marks its own 504
+# terminal, so that 504 is the answer: a second try would go to `fast`, the
+# one worker not tried, and answer 200 there.
 expect:
   - answers:
       of: timed-out
@@ -34,5 +36,5 @@ expect:
   # With retries on, the gateway reads the body whole to send it again.
   - metric:
       name: smg_router_request_body_path_total
-      labels: { path: buffered }
+      labels: { path: buffered, reason: retryable }
       is: 1
