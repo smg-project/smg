@@ -126,6 +126,13 @@ impl Progress {
         }
     }
 
+    /// A policy landing ends a leader's word that it owes no copies of the one before.
+    pub(crate) fn policy_landed(&mut self) {
+        if self.copies.is_empty() {
+            self.generation = 0;
+        }
+    }
+
     pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec, installed: usize) -> bool {
         self.term = at.term;
         self.generation = spec.generation();

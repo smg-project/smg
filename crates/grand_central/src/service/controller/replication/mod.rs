@@ -1031,6 +1031,8 @@ enum Why {
     /// standby adopts them.
     NoTerm,
     Sample,
+    /// The standby's report lacks a copy the log placed at or before its place.
+    Uncovered,
     /// An event after the standby's place copies spending of an earlier
     /// term or policy, which this leader keeps no sample of.
     Superseded,
@@ -1052,6 +1054,7 @@ impl fmt::Display for Why {
             ),
             Self::NoTerm => f.write_str("the next events were written under no term"),
             Self::Sample => f.write_str("the leader could not keep the rest of a split sample"),
+            Self::Uncovered => f.write_str("the standby lacks a copy placed before its position"),
             Self::Superseded => {
                 f.write_str("the next events copy spending of an earlier term or policy")
             }
@@ -1218,10 +1221,21 @@ impl Feed {
         }
     }
 
-    fn takes_copies(&mut self, copies: impl Iterator<Item = u64>, installed: &[u64]) {
+    fn takes_copies(&mut self, copies: impl Iterator<Item = u64> + Clone, installed: &[u64]) {
         self.rate_limit_copies = true;
+        let behind = self.place.seq;
+        let lacks = copies
+            .clone()
+            .zip(installed)
+            .any(|(copy, &through)| copy <= behind && through < copy);
+        if lacks && matches!(self.restore, Restore::No) {
+            // Replay never sends a copy at or behind the place, and the
+            // place vouches for nothing the report says it lacks.
+            self.restore = Restore::Word(Why::Uncovered);
+            self.vouched = false;
+        }
         self.baseline(1, copies, installed);
-        self.ack(self.place.seq);
+        self.ack(behind);
     }
 
     /// A handoff waits for each missing copy or the policy removing the limits.
@@ -1658,6 +1672,16 @@ impl Feed {
         } else {
             None
         };
+        // A limit's entry goes out with its copy: one sent bare would credit a hand-off.
+        if self.rate_limit_copies
+            && samples.is_none()
+            && self
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.event, Written::RateLimits { .. }))
+        {
+            return self.idle_until(now + RECHECK);
+        }
         let head = self.head();
         // The take's holder is stamped on the batch after it is made.
         let holder = string::encoded_len(8, &self.take.holder);

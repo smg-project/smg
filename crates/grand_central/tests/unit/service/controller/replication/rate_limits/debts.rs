@@ -19,3 +19,81 @@ fn each_copy_of_a_returned_policy_inherits_the_wait_of_the_pointer_it_replaces()
     assert!(feed.owed.is_empty());
     assert_eq!(feed.said.load(Ordering::Relaxed), 14);
 }
+
+#[test]
+fn a_policy_without_limits_releases_the_sample_of_the_one_before() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let documents = Arc::clone(source.documents.as_ref().expect("the door"));
+    let sample = source
+        .sample(leader.term, leader.at, true, || leader.at)
+        .expect("a sample");
+    drop(sample);
+    source.release_old_samples();
+    assert!(source.samples.lock().is_some(), "its policy still runs");
+    documents
+        .apply(PLAIN.into(), Format::Yaml)
+        .expect("a policy with no limit");
+    source.release_old_samples();
+    assert!(source.samples.lock().is_none(), "no stream holds it");
+}
+
+#[test]
+fn a_redial_reporting_a_copy_behind_its_place_that_it_lacks_is_restored_not_credited() {
+    // The copies' places, what the standby reports installed at its place 100, and
+    // whether the leader restores it: replay never sends a copy at or behind the place.
+    type Row = (&'static [u64], &'static [u64], bool);
+    let cases: [Row; 7] = [
+        (&[90, 95], &[100, 100], false),
+        (&[90, 95], &[0, 100], true),
+        (&[90, 95], &[100, 0], true),
+        (&[90, 95], &[80, 100], true),
+        (&[90, 95], &[], false),
+        (&[90, 120], &[100, 0], false),
+        (&[90, 120], &[0, 0], true),
+    ];
+    let leader = Leader::leading();
+    for (copies, installed, restores) in cases {
+        let mut feed = leader.feed(Position { seq: 100, term: 1 }, RING);
+        assert!(matches!(feed.restore, Restore::No), "{copies:?}");
+        feed.takes_copies(copies.iter().copied(), installed);
+        let credit = feed.said.load(Ordering::Relaxed);
+        if restores {
+            assert_eq!(
+                resync(&mut feed, leader.at),
+                Why::Uncovered,
+                "{copies:?} {installed:?}"
+            );
+            assert_eq!(credit, 0, "{copies:?} {installed:?}");
+        } else {
+            assert!(
+                matches!(feed.restore, Restore::No),
+                "{copies:?} {installed:?}"
+            );
+        }
+    }
+}
+
+/// A policy landing in the replay window releases the sample, and a copy waits for the next.
+#[test]
+fn a_negotiated_stream_idles_where_the_sample_of_a_limits_entry_is_gone() {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut feed = follows_from(&source, &leader, START, true);
+    batch(feed.look(leader.at));
+    let at = leader.at + BEAT;
+    assert!(passes(&leader.store, 7, 0, at));
+    let wake = source
+        .sample(leader.term, at, false, || at)
+        .expect("a sample")
+        .wake(at + BEAT);
+    *source.samples.lock() = None;
+    let step = feed.replay(at, wake, || at);
+    assert!(matches!(step, Step::Idle), "{step:?}");
+    let set = source
+        .sample(leader.term, at, false, || at)
+        .expect("the next sample");
+    let live = batch(feed.replay(at, set.wake(at + BEAT), || at));
+    assert!(!live.events.is_empty());
+    assert_eq!(copies(&live).len(), live.events.len());
+}

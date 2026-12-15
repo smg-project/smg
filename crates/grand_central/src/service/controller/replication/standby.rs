@@ -387,6 +387,9 @@ impl Follower {
                         .following(told)
                         .and_then(|following| following.land(Some(at)))
                         .map_err(Halt::Unread)?;
+                    if let Some(progress) = spending.as_mut() {
+                        progress.policy_landed();
+                    }
                 }
                 // A kind this build does not apply, and one it does not know.
                 Some(_) | None => return Err(Halt::Unread(UNAPPLIED)),

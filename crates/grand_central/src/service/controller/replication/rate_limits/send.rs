@@ -62,7 +62,8 @@ pub(crate) struct Samples {
 impl Replication {
     pub(in super::super) fn release_old_samples(&self) {
         if let Some(mut published) = self.samples.try_lock() {
-            published.take_if(|set| set.term < self.log.term());
+            let generation = self.store.snapshot().spec().generation();
+            published.take_if(|set| set.term < self.log.term() || !set.current(generation));
         }
     }
 
@@ -201,7 +202,7 @@ impl Samples {
         self.generation == generation
     }
 
-    pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + '_ {
+    pub(crate) fn positions(&self) -> impl Iterator<Item = u64> + Clone + '_ {
         self.samples.iter().map(|sample| sample.header.source_seq)
     }
 
