@@ -12,18 +12,17 @@
 
 #[cfg(feature = "follower")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, fmt, ops::Deref, ptr, sync::Arc};
+use std::{any::Any, fmt, ops::Deref, sync::Arc};
 
 use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
 
-use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
+use super::{ahead_guard::AheadGuard, Outcome, Placement, PlacementSide, SideEnd, TransportClass};
 #[cfg(feature = "follower")]
 use crate::engine::WithoutController;
 use crate::{
     document::spec::routing_key::ISSUED_BYTES,
     engine::{
-        framework::admission::AheadState,
         in_process::{GuardHold, InFlightDrop, InProcess},
         view::WorkerId,
         IssuedSession,
@@ -757,53 +756,6 @@ impl CountAtSend {
 /// gRPC batch) notify `sent.in_flight` admission limits immediately.
 type InFlightTarget = (&'static InProcess, (WorkerId, u16), Option<u64>);
 
-/// Release-side handle kept on a [`Placed::ahead`] guard of an unsent single
-/// placement under `sent.in_flight`. Paired with its booking, its release runs
-/// the guard's load decrement and, where it is the booking's last `ahead()`
-/// guard and the booking still stands unsent, moves the booking's unit back in
-/// the same change, ahead of any completion sink. Its drop judges the worker's
-/// `sent.in_flight` members again and wakes the tickets that reopens, its own
-/// admission's or a sibling's (a sibling never counted the booking's unit). A
-/// listed guard's [`GuardHold`] does that for it.
-pub(super) struct AheadGuard {
-    state: AheadState,
-    target: Option<InFlightTarget>,
-    has_hold: bool,
-}
-
-impl AheadGuard {
-    pub(super) fn new(state: AheadState, target: Option<InFlightTarget>, has_hold: bool) -> Self {
-        Self {
-            state,
-            target,
-            has_hold,
-        }
-    }
-
-    fn matches(&self, door: &'static InProcess, worker: WorkerId, rank: u16) -> bool {
-        self.target
-            .is_some_and(|(d, (w, r), _)| ptr::eq(d, door) && w == worker && r == rank)
-    }
-}
-
-impl GuardKept for AheadGuard {
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
-        self
-    }
-
-    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
-        self.state.release_guard(decrement);
-    }
-}
-
-impl Drop for AheadGuard {
-    fn drop(&mut self) {
-        if let (false, Some((door, (worker, rank), _))) = (self.has_hold, self.target) {
-            InProcess::in_flight_guard_dropped(door, worker, rank);
-        }
-    }
-}
-
 /// The engine's side of a placement before its first guard sends it, then
 /// the in-process target retained for extra guards of the same placement.
 enum SideSlot {
@@ -1535,11 +1487,9 @@ impl ByEngine {
         });
         let has_hold = hold.is_some();
         let guard = match paired {
-            Some(state) => guard.keeping_with_release(Box::new(AheadGuard {
-                state,
-                target,
-                has_hold,
-            })),
+            Some(state) => {
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+            }
             None => match target {
                 Some((door, (worker_id, rank), _)) if !has_hold => {
                     guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
