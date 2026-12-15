@@ -1,0 +1,29 @@
+shows: Under a least-cost profile on KV usage each phase goes to the worker that states the lower usage, and the traffic follows the usage when it moves.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # 700 thousandths against 100, both under the default overload ceiling
+  # of 800. The running counts mark each phase's reports.
+  - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.7 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, token_usage: 0.1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 1 }
+  - send: { as: full-a, count: 10 }
+  - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, token_usage: 0.7 } }
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - send: { as: full-b, count: 10 }
+
+expect:
+  - answers: { of: full-a, status: 200, worker: { b: 10 } }
+  # A cost read from the first reports would send these to b as well.
+  - answers: { of: full-b, status: 200, worker: { a: 10 } }
+  - received: { a: 10, b: 10 }

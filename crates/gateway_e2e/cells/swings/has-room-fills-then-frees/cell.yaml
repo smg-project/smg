@@ -1,0 +1,31 @@
+shows: A has-room rule on running requests passes over a worker while its stated running count fills its room, and takes it in turn again once that count frees it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One running is at the room of one: both have room.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 1 }
+  - send: { as: room, count: 4 }
+  # Two running is over it: a is full.
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  - until:
+      report_read: { worker: a, running: 2 }
+  - send: { as: a-full, count: 6 }
+  - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0 }
+  - send: { as: a-freed, count: 6 }
+
+expect:
+  - answers: { of: room, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: a-full, status: 200, worker: { b: 6 } }
+  # A rule that kept a full would send these to b as well.
+  - answers: { of: a-freed, status: 200, worker: { a: 3, b: 3 }, in_turn: true }
+  - received: { a: 5, b: 11 }

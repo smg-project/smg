@@ -1,0 +1,41 @@
+shows: With shed_when_all_vetoed, requests are shed while every worker is overloaded, and the worker stated under the thresholds serves the next phase.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests: each worker states it is overloaded.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - send: { as: all-over, count: 3 }
+  # b alone comes under the thresholds; its running count of 2 marks the
+  # report stated after the first phase.
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: b-under, count: 4 }
+
+expect:
+  - answers:
+      of: all-over
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        # The load-poll interval, 100 ms under the harness, in whole seconds.
+        retry-after: "1"
+  # Round robin would send two of the four to a, which is still over.
+  - answers: { of: b-under, status: 200, worker: { b: 4 } }
+  - received: { a: 0, b: 4 }
+  # Each refusal of the first phase is shed at selection, and no other.
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 3

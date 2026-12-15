@@ -1,0 +1,10 @@
+# A worker has room while it runs at most one request. Among the workers
+# with room, requests go in turn.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.running: 1 }
+          capacity_per_worker: 1
+    pick: round-robin

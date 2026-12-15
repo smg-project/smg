@@ -1,0 +1,39 @@
+shows: Under a random profile a burst sent at once spreads over the workers the filter keeps, each within the bound of a uniform draw.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+  - name: d
+
+script:
+  # d states it is overloaded: the first burst draws among three.
+  - state_load: { worker: d, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: d, running: 1, waiting: 8 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: three, count: 120, at_once: true }
+  - state_load: { worker: d, load: { num_running_reqs: 2, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: d, running: 2, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: four, count: 200, at_once: true }
+
+expect:
+  # A third of 120 is 40, and a quarter of 200 is 50. The bounds lie about
+  # five standard deviations off: a fair draw falls outside one run in
+  # 180,000.
+  - answers:
+      of: three
+      status: 200
+      worker: { a: { min: 14, max: 66 }, b: { min: 14, max: 66 }, c: { min: 14, max: 66 }, d: 0 }
+  - answers:
+      of: four
+      status: 200
+      worker: { a: { min: 20, max: 80 }, b: { min: 20, max: 80 }, c: { min: 20, max: 80 }, d: { min: 20, max: 80 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: draw }
+      is: 320

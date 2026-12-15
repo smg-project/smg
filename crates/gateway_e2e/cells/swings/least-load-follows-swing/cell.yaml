@@ -1,0 +1,34 @@
+shows: Under a least-load profile each phase goes to the worker without the stated queue, and the traffic follows the queue when it moves.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # A million waiting tokens outweigh the ten sends of a phase, which the
+  # scorer counts at 1,024 tokens each until a report shows them.
+  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      report_read: { worker: a, waiting: 1 }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send: { as: queue-on-a, count: 10 }
+  # The queue moves to b. Its waiting count of 2, and a's of 0, mark the
+  # reports stated after the first phase.
+  - state_load: { worker: b, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      report_read: { worker: b, waiting: 2 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - send: { as: queue-on-b, count: 10 }
+
+expect:
+  - answers: { of: queue-on-a, status: 200, worker: { b: 10 } }
+  # A scorer that kept the first reports would send these to b as well.
+  - answers: { of: queue-on-b, status: 200, worker: { a: 10 } }
+  - received: { a: 10, b: 10 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 20

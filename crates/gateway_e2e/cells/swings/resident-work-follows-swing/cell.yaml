@@ -1,0 +1,29 @@
+shows: Under a resident-work profile each phase goes to the worker that states the fewer resident tokens, and the traffic follows them when they move.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Ten sends at 1,024 tokens each leave the lighter worker under 12,000,
+  # far below 100,000. The running counts mark each phase's reports.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      report_read: { worker: b, running: 1 }
+  - send: { as: heavy-a, count: 10 }
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 100000 } }
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - send: { as: heavy-b, count: 10 }
+
+expect:
+  - answers: { of: heavy-a, status: 200, worker: { b: 10 } }
+  # Tokens read from the first reports would send these to b as well.
+  - answers: { of: heavy-b, status: 200, worker: { a: 10 } }
+  - received: { a: 10, b: 10 }
