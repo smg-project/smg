@@ -116,8 +116,8 @@ pub(super) struct TokenizerShares {
     slots: DashMap<FilesRead, Slot>,
 }
 
-/// Share across registries only within one remote-code policy. `None` selects the factory's
-/// `Readings::Released` rules for gateways started without remote code.
+/// Share across registries only within one remote-code policy. `None` selects the pool for
+/// `Readings::Released` loads on gateways started without remote code.
 pub(super) fn shares(trust_remote_code: Option<bool>) -> &'static TokenizerShares {
     static TRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
     static UNTRUSTED: LazyLock<TokenizerShares> = LazyLock::new(TokenizerShares::default);
