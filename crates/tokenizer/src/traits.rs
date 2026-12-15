@@ -216,10 +216,15 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
 
-    /// Position the decoder after `ids` of prompt context without emitting
-    /// their text. The default steps each id and drops the output; a decoder
-    /// whose seeded state differs from stepping (for example, standalone
-    /// `Metaspace` when the seed ends in U+FFFD) overrides it.
+    /// Position a fresh (or just reset) decoder after `ids` of prompt context
+    /// without emitting their text. The default steps each id and drops the
+    /// output; a decoder whose seeded state differs from stepping (for example,
+    /// standalone `Metaspace` when the seed ends in U+FFFD) overrides it and
+    /// may rebuild its state from `ids` alone. The crate's decoders suppress
+    /// any seed-held text if `finish_into` is called before any token is
+    /// stepped; a decoder using the default may release what the seed left at
+    /// `finish_into`, so a caller that may finish without stepping calls
+    /// `reset()`.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         let mut discard = String::new();
         for &id in ids {
