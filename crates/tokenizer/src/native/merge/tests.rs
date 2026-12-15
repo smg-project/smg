@@ -758,7 +758,7 @@ fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTo
     let merges = merges.to_vec();
     let proven = table
         .merges_build_up(&merges)
-        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size()));
+        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size(), table.byte_tokens()));
     (table, proven)
 }
 
@@ -920,7 +920,7 @@ fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
     assert_proven_merge_whole(&bpe, &table, &proven);
     assert!(held > 0 && held <= whole, "{held} proven of {whole} whole");
     // A range short of the vocabulary proves nothing past it.
-    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300);
+    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300, table.byte_tokens());
     assert!((300..size as u32).all(|id| !short.holds(id)));
 }
 
@@ -1251,11 +1251,12 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let every = WholeTokens(vec![u64::MAX; size.div_ceil(64)].into_boxed_slice());
     let model = ModelWrapper::BPE(bpe);
     let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::super::NativeEncoder::vocabulary_seed_proven(
+        super::super::NativeEncoder::vocabulary_seed_proven::<false>(
             &model,
             None,
             &alphabet,
             &table,
+            None,
             &every,
             std::time::Instant::now(),
         )
@@ -1272,7 +1273,7 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
                 .map(String::as_str)
                 .unwrap_or_default();
             assert!(
-                message.contains("proven but not the merge of its bytes"),
+                message.contains("proven but not the merge of its symbols"),
                 "{message}"
             );
         }
@@ -1283,6 +1284,87 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
             assert_eq!(ids, [id], "the proof's ids");
         }
     }
+}
+
+/// The sentencepiece seed takes a proven entry's ids from the proof too:
+/// over a byte-fallback model whose `abcd` merges to `a` `bc` `d`, a proof
+/// that claims every entry seeds `abcd` (keyed by its own text) with its own
+/// id where assertions are off and trips the check where they are on. A
+/// seed that merged the entry's characters regardless would pass neither.
+#[test]
+fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
+    let mut vocab = Vocab::default();
+    let mut add = |token: String| {
+        let id = vocab.len() as u32;
+        vocab.entry(token).or_insert(id);
+    };
+    add("<unk>".to_owned());
+    for byte in 0..=255u8 {
+        add(format!("<0x{byte:02X}>"));
+    }
+    for token in ["a", "b", "c", "d", "bc", "ab", "cd", "abcd"] {
+        add(token.to_owned());
+    }
+    let merges: Merges = [("b", "c"), ("a", "b"), ("c", "d"), ("ab", "cd")]
+        .iter()
+        .map(|&(a, b)| (a.to_owned(), b.to_owned()))
+        .collect();
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .byte_fallback(true)
+        .unk_token("<unk>".to_owned())
+        .build()
+        .expect("a byte-fallback BPE");
+    let id = bpe.token_to_id("abcd").expect("abcd");
+    let size = bpe.get_vocab_size();
+    let model = ModelWrapper::BPE(bpe);
+    let chars = super::super::sentencepiece::CharSymbols::from_model(
+        &model,
+        super::super::sentencepiece::Marker::Never,
+        None,
+    )
+    .expect("the sentencepiece path");
+    let (mut symbols, mut ids) = (Vec::new(), Vec::new());
+    chars.merge("abcd", &mut symbols, &mut ids);
+    assert_ne!(ids, [id], "abcd does not merge whole");
+    let mut bits = vec![0u64; size.div_ceil(64)];
+    bits[id as usize / 64] |= 1 << (id % 64);
+    let only_abcd = WholeTokens(bits.into_boxed_slice());
+    let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::super::NativeEncoder::vocabulary_seed_proven::<true>(
+            &model,
+            None,
+            &bytes_char_array(),
+            chars.table(),
+            Some(&chars),
+            &only_abcd,
+            std::time::Instant::now(),
+        )
+    }));
+    assert_eq!(seeded.is_err(), cfg!(debug_assertions));
+    match seeded {
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or_default();
+            let expected = format!("entry {id} proven but not the merge of its symbols");
+            assert!(message.contains(&expected), "{message}");
+        }
+        Ok((seed, _, _)) => {
+            let key = super::super::short_pieces::ShortPieceKey::of(b"abcd").expect("a key");
+            let mut ids = Vec::new();
+            assert!(seed.ids_into(key, &mut ids));
+            assert_eq!(ids, [id], "the proof's ids");
+        }
+    }
+}
+
+/// The byte-level alphabet as an array, which the seed's signature takes.
+fn bytes_char_array() -> [char; 256] {
+    let mut alphabet = [' '; 256];
+    alphabet.copy_from_slice(&bytes_char()[..]);
+    alphabet
 }
 
 #[test]

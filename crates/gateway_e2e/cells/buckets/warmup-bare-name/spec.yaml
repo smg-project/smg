@@ -1,0 +1,11 @@
+# The warm-up slice at its defaults beside least-load. Mock workers send
+# no cache events, so the model's index holds no block and no worker warms.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score: [warmup-slice, least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

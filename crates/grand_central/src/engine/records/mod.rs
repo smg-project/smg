@@ -532,10 +532,9 @@ impl<'a> Live<'a> {
     ///   asks once a record ([`Singly::write`]), or once a decision where
     ///   its caller holds the answer ([`Singly::write_as`]).
     /// - `state`, the worker's own, where its list stands
-    ///   ([`PoolRecords::counted`]): the routing state is not read, and
-    ///   health and in-flight count are [`state_stated`]'s. The session
-    ///   counts are still read on the object. A whole write hands `state`
-    ///   for every row or for none.
+    ///   ([`PoolRecords::counted`]): the object is not read. Health and
+    ///   in-flight count are [`state_stated`]'s, and the session counts are
+    ///   `state`'s. A whole write hands `state` for every row or for none.
     #[inline(always)]
     fn object_as<const REST: bool>(
         &self,
@@ -563,18 +562,24 @@ impl<'a> Live<'a> {
             row.health.overloaded = overloaded;
         }
         if let Some(key) = self.counted_key {
-            row.session_in_flight =
-                u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
+            let in_flight = match state {
+                Some(state) => state.routing_key_inflight(key),
+                None => worker.routing_key_inflight(key),
+            };
+            row.session_in_flight = u16::try_from(in_flight).unwrap_or(u16::MAX);
         }
         if self.row.sessions() {
-            row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+            let keys = match state {
+                Some(state) => state.routing_key_load(),
+                None => worker.routing_key_load(),
+            };
+            row.active_sessions = u16::try_from(keys).unwrap_or(u16::MAX);
         }
     }
 
-    /// Whether a stage of the spec reads either session count only a worker
-    /// object keeps ([`Self::object_as`]): the request key's, or the keys in
-    /// flight. Asked once a list by a write handed every worker's own state
-    /// ([`Self::states_over`]).
+    /// Whether a stage of the spec reads either session count, the request
+    /// key's or the keys in flight ([`Self::object_as`]). Asked once a list
+    /// by a write handed every worker's own state ([`Self::states_over`]).
     #[inline(always)]
     const fn counts_sessions(&self) -> bool {
         self.counted_key.is_some() || self.row.sessions()
@@ -597,8 +602,8 @@ impl<'a> Live<'a> {
     /// are the list's, one a worker ([`PoolRecords::counted`]).
     ///
     /// Whether a stage reads a session count is asked once, ahead of the
-    /// rows ([`Self::counts_sessions`]): where one does, each row is also
-    /// written by its worker's object ([`Self::object_as`]); where none
+    /// rows ([`Self::counts_sessions`]): where one does, each row is
+    /// written by [`Self::object_as`], with its worker named; where none
     /// does, rows and states are walked alone, with no worker named. Asking
     /// per row, with each worker named, cost 133 instructions more over a
     /// list of 8 rows that carry a report and 1,085 over 64.

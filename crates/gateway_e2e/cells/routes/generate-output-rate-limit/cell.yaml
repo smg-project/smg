@@ -1,0 +1,54 @@
+shows: On the native generate route, an output budget charges each answer at its end, streamed and not, and then refuses with 429 policy_rate_limit_exceeded and a Retry-After.
+
+workers:
+  # Each answer states 600 output tokens.
+  - name: a
+    args: [--output-tokens, "600"]
+
+script:
+  - send:
+      as: plain
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 800 } }
+  # Passed with 400 left: the output budget refuses only below zero.
+  - send:
+      as: streamed
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 800 }, stream: true }
+  - send:
+      as: over
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 800 } }
+
+expect:
+  - answers:
+      of: plain
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: streamed
+      status: 200
+      worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
+  # The two answers leave a debt of 200: 12 seconds of refill, less the
+  # time gone. A stream whose usage went unread would leave 400.
+  - answers:
+      of: over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 9, max: 12 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: output, result: refused, amount: output_tokens }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_tokens_total
+      labels: { admission: output, kind: output }
+      is: 1200
