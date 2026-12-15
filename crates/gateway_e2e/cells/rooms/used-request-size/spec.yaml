@@ -1,0 +1,12 @@
+# A worker holds 100 for each running request, and a request asks its
+# prompt and its output limit, in tokens. A worker has room while the sum
+# is at most 1000. Among workers with room, the shorter queue wins.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.running: 100, request.prompt_tokens: 1, request.max_output_tokens: 1 }
+          capacity_per_worker: 1000
+    score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
+    pick: best

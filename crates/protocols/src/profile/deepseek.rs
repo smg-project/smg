@@ -38,7 +38,11 @@ use crate::{
     common::invalid,
 };
 
-const V41_MODELS: [&str; 2] = ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"];
+const V41_MODELS: [&str; 3] = [
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
+    "deepseek-v4.1-flash-1214",
+];
 
 pub(super) fn matches_model(segment: &str) -> bool {
     const NAMES: [&str; 3] = ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"];
