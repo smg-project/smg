@@ -125,7 +125,6 @@ const TOOL_CALLS_BLOCK_NAME: &str = "tool_calls";
 const DSML_TAGS: DsmlTags = DsmlTags {
     invoke: "invoke",
     parameter: "parameter",
-    marks_grounding: false,
 };
 
 // ---------------------------------------------------------------------------

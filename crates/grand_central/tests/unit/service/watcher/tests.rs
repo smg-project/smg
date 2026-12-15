@@ -36,6 +36,8 @@ use crate::{
     worker_host::{wire_number, Members, Objects},
 };
 
+mod followed_rows;
+
 const TERM: u64 = 1;
 
 fn facts(key: &str, incarnation: u64) -> WorkerFacts {

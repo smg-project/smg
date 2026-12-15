@@ -20,6 +20,7 @@ mod topology;
 mod worker;
 
 use std::{
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::Stdio,
     slice,
@@ -55,6 +56,10 @@ const HOST: &str = "127.0.0.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two looks at a program that is coming up.
 const POLL: Duration = Duration::from_millis(50);
+/// How many times a start is tried where its program file is still busy.
+const BUSY_TRIES: u32 = 100;
+/// The pause between two such tries.
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
 /// How often a bed is started again where a program found its port taken:
 /// a port is free when the harness picks it, and another process can take
 /// it before the program binds it.
@@ -290,13 +295,13 @@ impl Bed {
         for name in NOT_HANDED {
             command.env_remove(name);
         }
-        let child = command
+        command
             .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let child = spawn_again_if_busy(&mut command)
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
@@ -410,6 +415,22 @@ impl Program {
             tail.join("\n")
         )
     }
+}
+
+/// Spawns `command`. A program file written a moment ago is busy (`ETXTBSY`)
+/// while a child that another thread of this process forked, and that has not
+/// yet executed, still holds the file's write handle. The file is free once
+/// that child has executed, so a busy file is tried again.
+fn spawn_again_if_busy(command: &mut Command) -> std::io::Result<Child> {
+    for _ in 1..BUSY_TRIES {
+        match command.spawn() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(BUSY_PAUSE);
+            }
+            spawned => return spawned,
+        }
+    }
+    command.spawn()
 }
 
 /// Whether a start that failed with `error` on its try `tries` is tried
