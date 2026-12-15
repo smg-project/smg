@@ -1,0 +1,38 @@
+shows: One key sent on the chat route and on the Messages route stays on the worker its first request took.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` overloaded: the key's first request, on chat, goes to `a`.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  - send: { as: first-chat, headers: { x-session-id: talk-1 } }
+  # Both under the thresholds: round-robin alone would take both.
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: messages
+      count: 3
+      path: /v1/messages
+      headers: { x-session-id: talk-1 }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - send: { as: chat, count: 2, headers: { x-session-id: talk-1 } }
+  # No key, on Messages: the profile alone takes the workers in turn.
+  - send:
+      as: unkeyed
+      count: 2
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: first-chat, status: 200, worker: { a: 1 } }
+  - answers: { of: messages, status: 200, worker: { a: 3 } }
+  - answers: { of: chat, status: 200, worker: { a: 2 } }
+  - answers: { of: unkeyed, status: 200, worker: { a: 1, b: 1 } }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1
