@@ -668,11 +668,8 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 
 - A held band's request waits for its controller: a gateway keeps the request's first ask on its own ticket, and sends no second frame while that ask is out.
 
-- So the controller charges such a request twice for a lost answer: its session ends between the decision and its answer, and the request asks again.
+- So the controller charges such a request twice only for a lost answer: its session ends between the decision and its answer, and the request asks again.
   A client that leaves keeps its charge.
-
-- A replica that leads again holds no ticket of its earlier lead.
-  A request it held then is charged again when it asks, against counters that still hold its first charge.
 
 - A pick that is given up is asked no second time: the gateway's own engine decides that request.
   That is a pick behind its lease's dispatch deadline, or one with no target to send to.

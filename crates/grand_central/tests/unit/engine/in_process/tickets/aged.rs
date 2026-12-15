@@ -7,12 +7,12 @@ use super::*;
 use crate::engine::framework::admission::BandTerms;
 
 /// The age the cases' entries state: half a second.
-pub(super) const AGE: Duration = Duration::from_millis(500);
+const AGE: Duration = Duration::from_millis(500);
 
 /// One entry for the bands from `bands.0` to `bands.1`, which ages at
 /// `starves_ms` milliseconds, and at zero does not. Its cap and its
 /// longest wait are the admission's own, and it reserves nothing.
-pub(super) fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
+fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
     BandTerms {
         bands,
         queue_timeout_ms: 10_000,
@@ -24,7 +24,7 @@ pub(super) fn entry(bands: (i32, i32), starves_ms: u32) -> BandTerms {
 }
 
 /// A document whose one room has no free place and states `entries`.
-pub(super) fn ageing(entries: &[BandTerms]) -> Spec {
+fn ageing(entries: &[BandTerms]) -> Spec {
     let pool = Pool {
         entries: BandEntries::of(entries.iter().copied()),
         ..Pool::with_room(0)
