@@ -556,7 +556,11 @@ impl WordPieceEncoder {
                     }
                     run.word.push_ascii(letter);
                 }
-                Ascii::Space => self.end_word(run),
+                Ascii::Space => {
+                    if run.word.chars != 0 {
+                        self.end_word(run);
+                    }
+                }
                 Ascii::Punctuation => self.punctuation(byte, run),
                 Ascii::Removed => {}
                 Ascii::Added => {
@@ -566,7 +570,9 @@ impl WordPieceEncoder {
             }
             at += 1;
         }
-        self.end_word(run);
+        if run.word.chars != 0 {
+            self.end_word(run);
+        }
     }
 
     /// Scans an ASCII letter run starting at `at` with no word in hand:
@@ -691,7 +697,9 @@ impl WordPieceEncoder {
     /// A punctuation character of ASCII: a word of its own.
     #[inline(always)]
     fn punctuation(&self, byte: u8, run: &mut Run<'_>) {
-        self.end_word(run);
+        if run.word.chars != 0 {
+            self.end_word(run);
+        }
         self.emit_punct(byte, run);
     }
 
@@ -792,7 +800,9 @@ impl WordPieceEncoder {
             return next;
         }
         if entry == known::SPACE {
-            self.end_word(run);
+            if run.word.chars != 0 {
+                self.end_word(run);
+            }
             return next;
         }
         if !self.rules.strip_accents {
@@ -958,7 +968,9 @@ impl WordPieceEncoder {
     /// compatibility ideograph is its decomposition, one ideograph that
     /// does not decompose.
     fn ideograph(&self, c: char, run: &mut Run<'_>) {
-        self.end_word(run);
+        if run.word.chars != 0 {
+            self.end_word(run);
+        }
         if self.rules.strip_accents && matches!(u32::from(c), 0xF900..=0xFAFF | 0x2F800..=0x2FA1F) {
             decompose_canonical(c, |part| run.word.push(part));
             self.end_word(run);
