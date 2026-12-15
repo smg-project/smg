@@ -1990,6 +1990,65 @@ async fn a_model_type_from_a_label_update_that_marks_another_table_is_warned_abo
     assert!(!logs.contain("conflicting parser overrides"));
 }
 
+/// A parser name a label update changes compares the worker's mark with its peers' too: the
+/// update moves the worker last, and a peer's other mark may now be the one requests read.
+#[tokio::test]
+async fn a_parser_name_from_a_label_update_is_checked_against_a_peers_other_mark() {
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
+    let peer = registered(
+        WorkerSpec::new("http://peer:8000"),
+        labels_of(&[("served_model_name", "m"), ("model_type", "deepseek_v41")]),
+    );
+    let worker = registered(
+        WorkerSpec::new("http://w:8000"),
+        labels_of(&[("served_model_name", "m"), ("model_type", "gpt_oss")]),
+    );
+    let app_ctx = make_app_context(&[Arc::clone(&peer), Arc::clone(&worker)]);
+    let mut ctx = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&worker),
+        labels_of(&[("tool_parser", "gpt_oss")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+    assert!(logs.contain("mark different tables"));
+    assert!(logs.contain("existing_worker=\"http://peer:8000\""));
+}
+
+/// An update of one rank of a data-parallel group compares its new mark with the ranks it
+/// leaves alone, which keep their cards.
+#[tokio::test]
+async fn a_model_type_from_a_label_update_of_one_rank_is_checked_against_the_others() {
+    use smg_worker::workflow::{build_model_card, resolve_model_id};
+
+    use crate::observability::logging::test_support::every_line;
+    let logs = every_line();
+    let rank = |rank: usize| -> Arc<dyn Worker> {
+        let spec = WorkerSpec::new("http://w:8000");
+        let labels = labels_of(&[("served_model_name", "m"), ("model_type", "gpt_oss")]);
+        let model_id = resolve_model_id(&spec, &labels).to_string();
+        let card = build_model_card(&model_id, &spec, &labels, &HashMap::new());
+        Arc::new(
+            BasicWorkerBuilder::new("http://w:8000")
+                .dp_config(rank, 2)
+                .model(card)
+                .labels(labels)
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    };
+    let (first, second) = (rank(0), rank(1));
+    let app_ctx = make_app_context(&[Arc::clone(&first), Arc::clone(&second)]);
+    let mut ctx = make_context(
+        Arc::clone(&app_ctx),
+        Arc::clone(&second),
+        labels_of(&[("model_type", "deepseek_v41")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut ctx).await);
+    assert!(logs.contain("mark different tables"));
+    assert!(logs.contain("existing_worker=\"http://w:8000@0\""));
+}
+
 /// A registration whose label carries an empty role registers no role (the
 /// empty value is none, as the refresh reads it), so the refresh that reads
 /// the engine's real role and connector fills both fields; a field holding

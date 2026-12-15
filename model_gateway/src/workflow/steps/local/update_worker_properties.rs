@@ -160,10 +160,12 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                     models_for_labels(worker.as_ref(), existing, &updated_labels);
                 // A parser override the labels now name is checked as at
                 // registration: it must be one the gateway reads with, and a
-                // peer of the model with another one is warned about. So is a
-                // model type or architectures that mark another table than a
-                // peer's card; the worker's other ranks, still holding the old
-                // card, are no peers.
+                // peer of the model with another one is warned about. A change
+                // to the names, the model type or the architectures also
+                // compares the card's mark with its peers', since the update
+                // moves the worker last in the order requests take the mark
+                // in; the workers this update rebuilds are no peers there, a
+                // rank it leaves alone is.
                 let names_changed = card_fields
                     .iter()
                     .any(|field| matches!(*field, "tool_parser" | "reasoning_parser"));
@@ -184,11 +186,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                             &app_context.worker_registry,
                         );
                     }
-                    if facts_changed {
+                    if names_changed || facts_changed {
                         warn_on_conflicting_marks(
                             card,
-                            worker.base_url(),
-                            |peer| peer.base_url() == worker.base_url(),
+                            worker.url(),
+                            |peer| {
+                                workers_to_update
+                                    .iter()
+                                    .any(|updated| updated.url() == peer.url())
+                            },
                             &app_context.worker_registry,
                         );
                     }
