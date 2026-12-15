@@ -2886,8 +2886,9 @@ mod tests {
     fn a_kept_grid_bfloat16_wire_writes_every_byte_value_and_edge_grid() {
         let writer = kept_bf16_writer(CLIP_MEAN, CLIP_STD)
             .expect("CLIP normalization reproduces every reference bfloat16 word");
-        // Every byte value 0..=255 in every channel, directly through the
-        // writer and through a 16x48 kept-grid image.
+        // Every byte value 0..=255 in every channel directly through the
+        // writer, then kept grids of hashed bytes (each past one patch holds
+        // every byte value in every channel) through the patch walk.
         let mut single = [0xAA_u8; 512];
         let ramp: [u8; 256] = std::array::from_fn(|i| i as u8);
         for channel in 0..3 {
@@ -2971,7 +2972,6 @@ mod tests {
         let kept_512 = lcg_rgb_image(512, 512, 10);
         let kept_640 = lcg_rgb_image(640, 480, 11);
         let kept_tall = lcg_rgb_image(480, 640, 12);
-        let kept_1k = lcg_rgb_image(1024, 768, 13);
         let off_w_lo = lcg_rgb_image(511, 512, 14);
         let off_h_lo = lcg_rgb_image(512, 511, 15);
         let off_w_hi = lcg_rgb_image(513, 512, 16);
@@ -2979,17 +2979,51 @@ mod tests {
         let resized_256 = lcg_rgb_image(256, 256, 18);
         let resized_small = lcg_rgb_image(16, 16, 19);
 
-        // Warm the pool with a larger non-zero wire so subsequent smaller wires
-        // reuse its storage (which debug builds fill with the pool sentinel).
-        let big = processor
-            .preprocess_wire(&[&kept_1k], EncoderDtype::BFloat16)
-            .unwrap()
-            .unwrap();
-        let big_bytes = big
-            .encoder_input
-            .into_bytes_as(EncoderDtype::BFloat16)
-            .unwrap();
-        buffer_pool::recycle(big_bytes);
+        // Recycle a 640x480 bfloat16 wire (1,843,200 bytes) into an isolated
+        // pool, then take a smaller 512x512 wire (1,572,864 bytes) from the
+        // same 2 MiB class and verify the allocation is reused and overwritten.
+        static REUSE_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&REUSE_POOL, || {
+            let larger = processor
+                .preprocess_wire(&[&kept_640], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            let recycled_ptr = larger.as_ptr();
+            let recycled_cap = larger.capacity();
+            buffer_pool::recycle(larger);
+            assert_eq!(
+                REUSE_POOL.held(),
+                recycled_cap,
+                "pool holds the recycled 640x480 wire"
+            );
+            let reused = processor
+                .preprocess_wire(&[&kept_512], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(
+                REUSE_POOL.held(),
+                0,
+                "smaller 512x512 wire took the pooled buffer"
+            );
+            assert_eq!(
+                reused.as_ptr(),
+                recycled_ptr,
+                "smaller 512x512 wire reused the recycled allocation"
+            );
+            let expected = processor
+                .preprocess(&[&kept_512])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert!(reused == expected, "reused 512x512 wire bytes");
+        });
 
         let cases: &[(&str, Vec<&DynamicImage>, usize)] = &[
             ("kept 512x512", vec![&kept_512], 32 * 32),
@@ -3192,14 +3226,47 @@ mod tests {
         let after = split_counts();
         assert_eq!(after.whole - before.whole, 0, "fallback skips split_rows");
         let floats = fallback.preprocess(&[&image]).unwrap();
+        let expected_bf16 = floats
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
         assert!(
             wire.encoder_input
                 .into_bytes_as(EncoderDtype::BFloat16)
                 .unwrap()
-                == floats
-                    .encoder_input
-                    .into_bytes_as(EncoderDtype::BFloat16)
-                    .unwrap()
+                == expected_bf16
+        );
+
+        // Table-only writer (as on a host without AVX2 or NEON): runs the
+        // direct kept-grid path (`whole == 32 * 32`) through `write_run`'s
+        // table lookup and writes the float path's exact `bfloat16` bytes.
+        let reference_table: [[f32; 256]; 3] = std::array::from_fn(|channel| {
+            std::array::from_fn(|value| {
+                (value as f32 / 255.0 - CLIP_MEAN[channel] as f32) / CLIP_STD[channel] as f32
+            })
+        });
+        let mut tables_only = NemotronOmniProcessor::new();
+        tables_only.kept_bf16 = Some(Arc::new(
+            WireWriter::of_table(&reference_table, EncoderDtype::BFloat16).unwrap(),
+        ));
+        let before = split_counts();
+        let table_wire = tables_only
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let after = split_counts();
+        assert_eq!(
+            after.whole - before.whole,
+            32 * 32,
+            "table-only writer runs the direct kept-grid path"
+        );
+        assert!(
+            table_wire
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+                == expected_bf16,
+            "table-only writer matches the float path"
         );
 
         // Reference layout holds no wire writer and keeps tiled grids (1 tile,
