@@ -1126,7 +1126,9 @@ fn first_bytes_map() -> Value {
 /// The character maps a normalization is compared under: the map of
 /// [`first_bytes_map`]; entries of every answer for the characters of
 /// `ALONE` (removed, one character, several, ASCII, a mark) and for bytes
-/// of ASCII, a carriage return among them; and no entry at all.
+/// of ASCII, a carriage return among them; two that remove or change a
+/// line feed, each with an entry for a carriage return and a line feed
+/// together; and no entry at all.
 fn compared_maps() -> Vec<(&'static str, Value)> {
     let answers: &[(&str, &str)] = &[
         ("\u{3001}", ""),
