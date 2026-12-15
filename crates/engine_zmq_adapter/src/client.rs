@@ -1748,9 +1748,10 @@ impl ZmqEngineClient {
                 }
                 (Some(_), Some(_)) if !self.meta.ranks_take_dispatch_notices => {
                     return Err(tonic::Status::failed_precondition(
-                        "this worker's SGLang release has no encode-dispatch failure notice \
-                         (EncoderDispatchErrorReq): a request whose media is encoded on encoder \
-                         workers needs SGLang 0.5.20 or later",
+                        "a scheduler plugin of this worker does not declare the encode-dispatch \
+                         failure notice (EncoderDispatchErrorReq): a request whose media is \
+                         encoded on encoder workers needs SGLang 0.5.20 or later and a plugin \
+                         that declares it",
                     ));
                 }
                 (Some(media), Some(dispatcher)) => {

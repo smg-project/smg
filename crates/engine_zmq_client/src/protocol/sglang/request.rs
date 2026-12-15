@@ -16,6 +16,7 @@ use serde::{
 use crate::{
     codec::tensor::{TensorFields, WireArrayData},
     protocol::{
+        handshake::EngineCoreReadyResponse,
         positional::{drain_trailing, expect_tag, next_field},
         sglang::{multimodal::SglangWireMmInputs, sampling::SamplingParams},
     },
@@ -161,9 +162,31 @@ impl GenerateLayout {
         }
     }
 
+    /// The layout of the scheduler behind a ready response: the one whose
+    /// slots open the order its plugin declares, else the one its reported
+    /// release has. A source build reports `0.0.0.dev0` or `unknown`, so the
+    /// declared order decides. One that declares an order fitting neither
+    /// layout is sent the current layout, and the handshake check names the
+    /// field that differs.
+    pub fn of(ready: &EngineCoreReadyResponse) -> crate::error::Result<Self> {
+        if let Some(layout) = Self::declared(&ready.positional_layouts) {
+            return Ok(layout);
+        }
+        match Self::for_release(&ready.vllm_version) {
+            Err(_)
+                if ready
+                    .positional_layouts
+                    .contains_key(TOKENIZED_GENERATE_REQ_INPUT_TAG) =>
+            {
+                Ok(Self::default())
+            }
+            placed => placed,
+        }
+    }
+
     /// The layout whose slots open the generate request's field order the
     /// plugin declared, if one does.
-    pub fn declared(layouts: &BTreeMap<String, Vec<String>>) -> Option<Self> {
+    fn declared(layouts: &BTreeMap<String, Vec<String>>) -> Option<Self> {
         let declared = layouts.get(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
         [Self::From0_5_21, Self::Before0_5_21]
             .into_iter()

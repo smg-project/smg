@@ -158,7 +158,7 @@ impl EngineProtocol for SglangProtocol {
         // structs this wire encodes (a tagged struct's tag, element 0, is not
         // a field); the prefixes are the slots the encoders fill. The
         // generate request's depends on the release.
-        let generate = GenerateLayout::for_release(&ready.vllm_version)?;
+        let generate = GenerateLayout::of(ready)?;
         check_prefix(
             TOKENIZED_GENERATE_REQ_INPUT_TAG,
             generate.fields(),
@@ -199,12 +199,8 @@ impl EngineProtocol for SglangProtocol {
     fn read_layout(ready: &EngineCoreReadyResponse) -> SglangLayout {
         SglangLayout {
             tensor_aux_frames: ready.tensor_aux_frames,
-            // `check_layouts` refuses a version it cannot place; a client
-            // built without it is sent the order the plugin declares.
-            generate: GenerateLayout::for_release(&ready.vllm_version)
-                .ok()
-                .or_else(|| GenerateLayout::declared(&ready.positional_layouts))
-                .unwrap_or_default(),
+            // `check_layouts` refuses a scheduler it cannot place.
+            generate: GenerateLayout::of(ready).unwrap_or_default(),
         }
     }
 
@@ -802,6 +798,37 @@ mod tests {
         }
     }
 
+    /// Declares what a plugin of SGLang 0.5.19 or later declares besides the
+    /// generate request, so the handshake compares every struct this wire
+    /// sends. Each is the part of 0.5.21's order that 0.5.19 and 0.5.20 share:
+    /// 26 sampling slots, 15 embedding slots, 9 processor output slots and the
+    /// whole data item.
+    fn declare_the_other_structs(ready: &mut EngineCoreReadyResponse) {
+        use crate::protocol::sglang::{
+            multimodal::recorded as multimodal, request::recorded as request,
+            sampling::recorded as sampling,
+        };
+        let names = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        ready.positional_layouts.extend([
+            (
+                SAMPLING_PARAMS_NAME.to_string(),
+                names(&sampling::SAMPLING_FIELDS_0_5_21[..26]),
+            ),
+            (
+                TOKENIZED_EMBEDDING_REQ_INPUT_TAG.to_string(),
+                names(&request::EMBEDDING_FIELDS_0_5_21[..15]),
+            ),
+            (
+                MULTIMODAL_PROCESSOR_OUTPUT_NAME.to_string(),
+                names(&multimodal::PROCESSOR_OUTPUT_FIELDS_0_5_22[..9]),
+            ),
+            (
+                MULTIMODAL_DATA_ITEM_NAME.to_string(),
+                names(&multimodal::DATA_ITEM_FIELDS_0_5_22),
+            ),
+        ]);
+    }
+
     /// SMG's array equals the release's own through `cache_salt`, element by
     /// element: the token ids (element 4) are the release's array extension
     /// there, and the sampling params (element 8) are compared through the
@@ -874,7 +901,8 @@ mod tests {
                 GOLDEN_0_5_21,
             ),
         ] {
-            let ready = release_ready(version, fields);
+            let mut ready = release_ready(version, fields);
+            declare_the_other_structs(&mut ready);
             assert!(SglangProtocol::check_layouts(&ready).is_ok(), "{version}");
             let (payload, _) = SglangProtocol::encode_add(
                 &SglangRequest::Generate(partitioned_request()),
@@ -947,40 +975,55 @@ mod tests {
                 SglangProtocol::read_layout(&ready).generate,
                 GenerateLayout::From0_5_21
             );
-            let error = SglangProtocol::check_layouts(&release_ready(
-                version,
-                &recorded::GENERATE_FIELDS_0_5_19,
-            ))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains("token_indices_to_pool"), "{error}");
+            let mut moved = recorded::GENERATE_FIELDS_0_5_23.to_vec();
+            moved.swap(21, 22);
+            let error = SglangProtocol::check_layouts(&release_ready(version, &moved))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("`TokenizedGenerateReqInput` field 21"),
+                "{error}"
+            );
         }
     }
 
     /// A version that cannot be placed (`sglang-unknown`, the plugin's word
-    /// when the release has no version module) is refused by
-    /// `check_layouts`; a client built without that check is still sent the
-    /// order the plugin declares, so a 0.5.20 scheduler reads its salt.
+    /// when the release has no version module; `0.0.0.dev0`, a source build's)
+    /// connects by the order the plugin declares, so a 0.5.20 scheduler reads
+    /// its salt. With no order declared it is refused; an order that fits
+    /// neither layout is refused by name.
     #[test]
-    fn an_unplaced_version_is_sent_the_declared_order() {
+    fn an_unplaced_version_is_placed_by_the_declared_order() {
         use crate::protocol::sglang::request::recorded;
-        for (declared, layout) in [
-            (
-                &recorded::GENERATE_FIELDS_0_5_19[..],
-                GenerateLayout::Before0_5_21,
-            ),
-            (
-                &recorded::GENERATE_FIELDS_0_5_21[..],
-                GenerateLayout::From0_5_21,
-            ),
-            (
-                &recorded::GENERATE_FIELDS_0_5_23[..],
-                GenerateLayout::From0_5_21,
-            ),
-        ] {
-            let ready = release_ready("unknown", declared);
-            assert!(SglangProtocol::check_layouts(&ready).is_err());
-            assert_eq!(SglangProtocol::read_layout(&ready).generate, layout);
+        for version in ["unknown", "0.0.0.dev0"] {
+            for (declared, layout) in [
+                (
+                    &recorded::GENERATE_FIELDS_0_5_19[..],
+                    GenerateLayout::Before0_5_21,
+                ),
+                (
+                    &recorded::GENERATE_FIELDS_0_5_21[..],
+                    GenerateLayout::From0_5_21,
+                ),
+                (
+                    &recorded::GENERATE_FIELDS_0_5_23[..],
+                    GenerateLayout::From0_5_21,
+                ),
+            ] {
+                let ready = release_ready(version, declared);
+                assert!(SglangProtocol::check_layouts(&ready).is_ok(), "{version}");
+                assert_eq!(SglangProtocol::read_layout(&ready).generate, layout);
+            }
+            assert!(SglangProtocol::check_layouts(&release_ready(version, &[])).is_err());
+            let mut moved = recorded::GENERATE_FIELDS_0_5_23.to_vec();
+            moved.swap(21, 22);
+            let error = SglangProtocol::check_layouts(&release_ready(version, &moved))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("`TokenizedGenerateReqInput` field 21"),
+                "{error}"
+            );
         }
     }
 
