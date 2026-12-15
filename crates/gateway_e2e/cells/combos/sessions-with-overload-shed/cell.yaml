@@ -1,0 +1,57 @@
+shows: A key keeps its worker under the thresholds, moves once that worker is over them, and is refused 503 worker_overload_protection_shed once both are.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests, so the key's first request finds a alone.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: pinned, headers: { x-session-id: talk-1 } }
+  # Both under the thresholds: round-robin would take b in turn, the key keeps a.
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, waiting: 0 }
+  - send: { as: kept, count: 3, headers: { x-session-id: talk-1 } }
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  # A pinned request still meets the profile's filters.
+  - send: { as: moved, count: 3, headers: { x-session-id: talk-1 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: shed, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers:
+      of: pinned
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: kept
+      status: 200
+      worker: { a: 3 }
+  - answers:
+      of: moved
+      status: 200
+      worker: { b: 3 }
+  - answers:
+      of: shed
+      status: 503
+      code: worker_overload_protection_shed
+      headers:
+        # The load-poll interval, 100 ms under the harness, in whole seconds.
+        retry-after: "1"
+  - received: { a: 4, b: 3 }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 8
+  # One key, one row of the session table.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 1
