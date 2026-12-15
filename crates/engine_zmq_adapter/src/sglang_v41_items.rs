@@ -796,7 +796,7 @@ mod tests {
         let declared = EngineCoreReadyResponse {
             vision_patch_size: Some(2),
             vision_downsample_ratio: Some(2),
-            ..default_ready_response()
+            ..engine_zmq_client::mock_engine::sglang_ready_response()
         };
         let (client, _first, second) = tokio::join!(
             ZmqEngineClient::connect(
@@ -813,7 +813,7 @@ mod tests {
             connect_to_frontend(
                 &handshake,
                 EngineId::from_engine_index(1),
-                default_ready_response()
+                engine_zmq_client::mock_engine::sglang_ready_response()
             ),
         );
         let client = client.expect("adapter connect");

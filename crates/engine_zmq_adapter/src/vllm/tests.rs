@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use engine_zmq_client::{
-    mock_engine::{default_ready_response, EngineInbound, MockEngine},
+    mock_engine::{default_ready_response, sglang_ready_response, EngineInbound, MockEngine},
     protocol::{
         handshake::EngineCoreReadyResponse,
         vllm::{
@@ -2627,11 +2627,12 @@ fn a_request_is_held_to_the_cap_of_every_rank_it_may_be_sent_to() {
 /// no vLLM release.
 #[tokio::test]
 async fn only_a_vllm_connection_is_held_to_the_stop_id_cap() {
-    for (runtime, version, capped) in [
-        (RuntimeType::Vllm, "dev", true),
-        (RuntimeType::Sglang, "sglang-0.5.0", false),
+    for (runtime, ready, capped) in [
+        (RuntimeType::Vllm, ready_of("dev"), true),
+        (RuntimeType::Sglang, sglang_ready_response(), false),
     ] {
-        let (client, _engine, _dir) = connected_pair_declaring(runtime, ready_of(version)).await;
+        let version = ready.vllm_version.clone();
+        let (client, _engine, _dir) = connected_pair_declaring(runtime, ready).await;
         assert_eq!(client.stop_token_ids_capped(), capped, "{version}");
     }
 }
