@@ -142,8 +142,10 @@ const HOT_SIDE: u32 = 1 << HOT_SIDE_BITS;
 /// The window base of a table without the grid: past every 32-bit id, so
 /// that no pair reaches the window (the base is 64 bits for it).
 const NO_HOT_BASE: u64 = 1 << 32;
-/// The first merges of a list that [`MergeTable::merges_build_up`] reads
-/// before the walk is asked for: a list of fewer is not walked.
+/// The first merges of a byte-level list that [`MergeTable::merges_build_up`]
+/// reads before the walk is asked for, and the minimum merge count that starts
+/// the walk on the sentencepiece path (where nothing is sampled): a list of
+/// fewer merges is not walked on either path.
 pub(super) const WHOLE_SAMPLE: usize = 32;
 /// The merges of the sample that must build on bytes and on each other
 /// for the walk to start: a list in learned order builds nearly all of its
@@ -319,7 +321,7 @@ pub(super) struct MergeTable {
 pub(super) struct WholeTokens(Box<[u64]>);
 
 impl WholeTokens {
-    /// Whether `id` merges whole from its own bytes.
+    /// Whether `id` merges whole from its own leaves.
     #[inline]
     pub(super) fn holds(&self, id: u32) -> bool {
         self.0
@@ -895,12 +897,12 @@ impl MergeTable {
             .collect()
     }
 
-    /// The tokens of `0..tokens` whose own bytes merge to them whole under
+    /// The tokens of `0..tokens` whose own leaves merge to them whole under
     /// the table, as far as a walk of `merges` (the merges the table was made
     /// of, in rank order: the file's read of them) proves it: the
     /// vocabulary seed takes a proven token's id as its ids without merging
-    /// its bytes (`NativeEncoder::vocabulary_seed_proven`), and merges the
-    /// bytes of every token the walk does not prove. The set may miss tokens
+    /// its symbols (`NativeEncoder::vocabulary_seed_proven`), and merges the
+    /// symbols of every token the walk does not prove. The set may miss tokens
     /// that merge whole; it holds none that does not.
     ///
     /// The proof is the one [`Self::from_ranks`] runs. A merge `(a, b)` of
@@ -914,7 +916,7 @@ impl MergeTable {
     /// last (the higher rank; of one token formed on both sides, the right
     /// one, as the leftmost of a tie merges first) and checks that the pair
     /// across the cut before that step did not merge first, down to the two
-    /// halves' bytes.
+    /// halves' leaves.
     ///
     /// The table keeps a pair listed twice at its later rank, so a merge
     /// proves only at the rank the table holds its pair at.
@@ -945,13 +947,13 @@ impl MergeTable {
         // that proved it (zero for unset, so that the list is a zeroed
         // allocation rather than a fill).
         const UNSET: u32 = 0;
-        const BYTE: u32 = 1;
+        const LEAF: u32 = 1;
         #[cfg(test)]
         self.walks.fetch_add(1, super::Ordering::Relaxed);
         let mut formed = vec![UNSET; tokens];
         for id in leaves {
             if let Some(state) = formed.get_mut(id as usize) {
-                *state = BYTE;
+                *state = LEAF;
             }
         }
         let mut whole = WholeTokens(vec![0; tokens.div_ceil(64)].into_boxed_slice());
@@ -966,7 +968,7 @@ impl MergeTable {
                 // Ranks stay under `MAX_RANKS`: they fit a rank.
                 let rank = at as u32;
                 at += 1;
-                // Each half formed (a byte, or proven at a lower rank: the
+                // Each half formed (a leaf, or proven at a lower rank: the
                 // walk runs in rank order), the product not formed yet, and
                 // the table holding the pair at this rank (a pair listed
                 // again it keeps at its later listing).
@@ -982,10 +984,10 @@ impl MergeTable {
                 }
                 let (mut x, mut y, mut of_x, mut of_y) = (a, b, of_a, of_b);
                 let proven_here = loop {
-                    if of_x == BYTE && of_y == BYTE {
+                    if of_x == LEAF && of_y == LEAF {
                         break true;
                     }
-                    if of_y == BYTE || (of_x != BYTE && of_x > of_y) {
+                    if of_y == LEAF || (of_x != LEAF && of_x > of_y) {
                         // The left half's last symbol formed last: before it,
                         // its right half stood beside `y`, and that pair must
                         // not merge first (an equal rank is the same pair, to

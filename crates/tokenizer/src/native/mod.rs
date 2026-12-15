@@ -2578,13 +2578,13 @@ impl NativeEncoder {
     }
 
     /// Whether the vocabulary seed walks the merges for the entries they
-    /// prove whole (see `MergeTable::tokens_merged_whole`): on the
-    /// byte-level path, not under `ignore_merges` (where the seed takes
-    /// every entry's own id without a merge), for a file whose read resolved
-    /// the merges to ids, and where its first merges are in learned order
-    /// (`MergeTable::merges_build_up`). Asked while the read is at hand,
-    /// before the model is built; holds nothing. (A model with merge dropout
-    /// has no merge table here, so it is not walked.)
+    /// prove whole (see `MergeTable::tokens_merged_whole`): asked while the
+    /// read is at hand, before the model is built, for a file whose read
+    /// resolved the merges to ids (a model with merge dropout has no merge
+    /// table here, so it is not walked). On the byte-level path it runs when
+    /// `ignore_merges` is off (under `ignore_merges` the seed takes every
+    /// entry's own id without a merge) and the first merges are in learned
+    /// order (`MergeTable::merges_build_up`); the sentencepiece rule is below.
     ///
     /// Only a dense vocabulary walks: one spelling an id and every id below
     /// its length (`ReadBpe::dense`). The walk proves ids, each the product
@@ -3007,6 +3007,7 @@ impl NativeEncoder {
     ) -> (ShortPieceTable, bool, Option<LongEntryFilter>) {
         // One body, compiled once for each path: the byte-level one holds
         // none of the sentencepiece path's code.
+        debug_assert_eq!(SENTENCEPIECE, chars.is_some());
         let chars = if SENTENCEPIECE { chars } else { None };
         let ModelWrapper::BPE(bpe) = model else {
             return (ShortPieceTable::for_entries(0), false, None);
