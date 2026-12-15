@@ -405,7 +405,9 @@ def test_a_reader_scan_that_git_does_not_finish_exits_2(
     assert mod.main(["-C", str(tree.root), tree.base, head]) == 2
 
 
-def test_a_reader_two_modules_name_alike_is_reported_the_same_way_in_every_run(tree: Tree) -> None:
+def test_a_name_two_modules_give_to_different_readers_is_refused_with_both_named(
+    tree: Tree,
+) -> None:
     files = {
         "src/a.rs": "pub use clap::Parser as Options;\n",
         "src/b.rs": "pub use schemars::JsonSchema as Options;\n",
@@ -414,8 +416,33 @@ def test_a_reader_two_modules_name_alike_is_reported_the_same_way_in_every_run(t
     tree.base = tree.head(files)
     doc_edit = files["src/cli.rs"].replace("/// The port to listen on.", "/// The port.")
     head = tree.head({"src/cli.rs": doc_edit})
-    reports = {run(tree, tree.base, head, PYTHONHASHSEED=str(seed)).stdout for seed in range(8)}
-    assert len(reports) == 1, reports
+    reports = {}
+    for seed in range(8):
+        done = run(tree, tree.base, head, PYTHONHASHSEED=str(seed))
+        assert done.returncode == 1, done.stdout
+        reports[seed] = done.stdout
+    assert len(set(reports.values())) == 1, reports
+    assert (
+        "where Options reads it (clap: the --help text or schemars: the JSON schema's descriptions)"
+        in reports[0]
+    )
+
+
+def test_a_changed_file_is_read_once_however_many_passes_judge_it(
+    mod, tree: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head = tree.head(edited("src/lib.rs", "/// Says hello.", "/// Greets."))
+    reads = []
+    real = mod.git
+
+    def counting(repository, *args, **kwargs):
+        reads.append(args[:2])
+        return real(repository, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "git", counting)
+    assert verdict(mod, tree, head).comment_only
+    assert ("ls-tree", "-r") in reads, "the doc edit must reach the scan, the second pass"
+    assert reads.count(("cat-file", "blob")) == 2, reads
 
 
 def test_a_doc_edit_is_judged_by_the_cheap_rules_before_the_scan_of_every_file(

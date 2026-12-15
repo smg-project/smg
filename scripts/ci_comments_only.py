@@ -277,7 +277,9 @@ def decoded(data: bytes) -> str:
         raise Unlexed("not UTF-8") from error
 
 
+@functools.cache
 def source(repository: Path, blob: str) -> Code:
+    """The code of a blob, read once however many passes judge its file."""
     return read(decoded(git(repository, "cat-file", "blob", blob)))
 
 
@@ -300,14 +302,16 @@ def doc_readers(repository: Path, head: str) -> dict[str, str]:
             renames |= read(decoded(content)).renames
         except Unlexed as error:
             raise Unlexed(f"{path} is not readable as Rust: {error}") from error
-    readers = dict(DOC_READERS)
-    # in sorted order, so a name two files give to different readers always means the same one
+    # a name two files give to different readers keeps both, so the reason names each
+    readers = {name: {what} for name, what in DOC_READERS.items()}
     while new := [
-        (name, to) for name, to in sorted(renames) if name in readers and to not in readers
+        (name, to)
+        for name, to in sorted(renames)
+        if name in readers and not readers[name] <= readers.get(to, set())
     ]:
         for name, to in new:
-            readers.setdefault(to, readers[name])
-    return readers
+            readers.setdefault(to, set()).update(readers[name])
+    return {name: " or ".join(sorted(readings)) for name, readings in readers.items()}
 
 
 def file_reason(
