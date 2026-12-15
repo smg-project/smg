@@ -315,9 +315,9 @@ impl Scorer for ReadsTheCounts {
 
 /// A stage of a host's own is the one reader of the two counts of sessions
 /// in its document: no stage of the crate's reads either there. A single
-/// request's decision shows it both counts as each worker object keeps
-/// them, over a list that stands, whose counts of requests in flight are
-/// read of the kept states, and over one read object by object.
+/// request's decision shows it both counts, read of the kept states over a
+/// list that stands, and of each worker object over one read object by
+/// object.
 #[test]
 fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either_read() {
     let mut catalog = StageRegistry::builtin();
@@ -356,9 +356,10 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
         SHOWN.take()
     };
     let _ = SHOWN.take();
+    // The first worker's keys were raised on its object's new state.
     assert_eq!(
         shown(),
-        [(0, 0, 2, 1), (1, 1, 0, 0), (2, 0, 1, 2)],
+        [(0, 0, 0, 0), (1, 1, 0, 0), (2, 0, 1, 2)],
         "the list stands"
     );
     word_moved_by(&workers[1]);
@@ -369,4 +370,104 @@ fn a_hosts_own_stage_that_alone_reads_the_session_counts_is_shown_them_by_either
         "each object is read"
     );
     drop(claim);
+}
+
+/// The next value of a xorshift stream: a case's seeded draws.
+fn next(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// A count of sessions as a record carries it.
+fn saturated(count: usize) -> u16 {
+    u16::try_from(count).unwrap_or(u16::MAX)
+}
+
+/// Seed for seed, over lists of 1 to 600 workers that hold random session
+/// keys, a list that stands writes each record's two counts of sessions as
+/// its worker object states them, with a request's key and with none,
+/// under a snapshot and under none. A profile that places on the fewest
+/// sessions picks the worker it picks over the same list read object by
+/// object, and that worker holds the fewest keys.
+#[test]
+fn a_list_that_stands_writes_the_session_counts_its_objects_state_seed_for_seed() {
+    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
+    for profile in document.profiles.values_mut() {
+        profile.score = vec!["fewest-sessions".into()];
+        profile.pick = PickSpec::from("best");
+    }
+    let spec = applied_of(document);
+    assert!(spec.engine().needs().active_sessions);
+    let clock = DecisionClock::new();
+    let cx = Constraints::default();
+    for seed in 0..64_u64 {
+        let mut state = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let size = match seed {
+            0 => 1,
+            1 => 600,
+            _ => 1 + next(&mut state) % 600,
+        };
+        let workers = fleet(usize::try_from(size).expect("a small size"));
+        // Up to five keys a worker, of eight names: counts tie and differ,
+        // and a key raised twice on one worker counts two in flight.
+        for worker in &workers {
+            for _ in 0..next(&mut state) % 6 {
+                worker.increment_routing_key_load(&format!("key-{}", next(&mut state) % 8));
+            }
+        }
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        assert!(pool.counted(&workers).is_some(), "the list stands");
+        let (loads, _) = reports(&vec![0; workers.len()], Duration::from_millis(5));
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        for counted_key in [None, Some("key-0")] {
+            // The second write under the snapshot copies the list's rows.
+            for loads in [None, Some(&loads), Some(&loads)] {
+                let live = Live {
+                    loads,
+                    counted_key,
+                    ..live
+                };
+                let mut rows = Vec::new();
+                let (written, _) = pool.write(&workers, &live, &mut rows);
+                assert_eq!(written.len(), workers.len());
+                for row in &*written {
+                    let worker = &workers[row.position as usize];
+                    let in_flight = counted_key.map_or(0, |key| worker.routing_key_inflight(key));
+                    assert_eq!(
+                        (row.session_in_flight, row.active_sessions),
+                        (saturated(in_flight), saturated(worker.routing_key_load())),
+                        "seed {seed}, place {}",
+                        row.position
+                    );
+                }
+            }
+        }
+        let request = RequestFacts {
+            seed: next(&mut state) | 1,
+            ..single()
+        };
+        let pick = || {
+            let mut facts = request;
+            picked(&decide(
+                spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut facts,
+                &cx,
+            ))
+        };
+        let by_state = pick();
+        word_moved_by(&workers[0]);
+        let claim = pool.asking.lock();
+        assert!(pool.counted(&workers).is_none(), "each object is read");
+        let by_object = pick();
+        drop(claim);
+        assert_eq!(by_state, by_object, "seed {seed}");
+        let fewest = workers.iter().map(|worker| worker.routing_key_load()).min();
+        let winner = workers[by_state.0 as usize].routing_key_load();
+        assert_eq!(Some(winner), fewest, "seed {seed}");
+    }
 }
