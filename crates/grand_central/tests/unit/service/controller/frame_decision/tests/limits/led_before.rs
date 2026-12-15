@@ -101,7 +101,7 @@ fn a_replica_keeps_its_counter_through_a_generation_it_followed() {
 }
 
 /// A standby that never led starts its counter full at its first lead,
-/// though it laid its leader's whole cut, the spent counter with it.
+/// though it laid the whole cut of a leader that had spent its counter.
 #[test]
 fn a_replica_that_never_led_starts_its_counter_full() {
     let now = Instant::now();
