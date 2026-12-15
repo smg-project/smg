@@ -3,6 +3,7 @@
 //! the host's ID, reading its named header only if sampling is enabled and the host
 //! left `explain_id` unset. An empty result neither advances the count nor creates a record.
 //! A lone pick uses the caller's timestamp if supplied, otherwise the time it was kept.
+//! With the round-robin preset alone, plain and route-filtered picks take no lease ID.
 
 use std::{
     cell::Cell,
@@ -111,7 +112,6 @@ fn a_sample_changes_no_answer() {
     }
 }
 
-/// Here no lease ID is needed for either the plain or the route-filtered pick.
 #[test]
 fn a_kept_place_is_the_pick_as_it_was_taken() {
     let engine = hosted(&sampling("round_robin", 2));
