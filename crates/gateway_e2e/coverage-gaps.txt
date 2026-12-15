@@ -139,22 +139,12 @@ profiles.{}.score[].warmup-slice.miss_share
 profiles.{}.score[].warmup-slice.secs
 profiles.{}.score[].warmup-slice.share
 profiles.{}.score[].warmup-slice.thin_ratio
-sessions.{}.assignment = delegate
-sessions.{}.assignment = min_load
-sessions.{}.assignment = random
-sessions.{}.headers
-sessions.{}.issue_session_id
-sessions.{}.recovery
-sessions.{}.recovery = latest
-sessions.{}.recovery = original
 sessions.{}.rule_placed
 sessions.{}.rule_placed = told
 sessions.{}.rule_placed = untold
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill
-sessions.{}.sweep_s
-sessions.{}.ttl_s
 signals.{}.across_ranks
 signals.{}.across_ranks = max
 signals.{}.across_ranks = mean
