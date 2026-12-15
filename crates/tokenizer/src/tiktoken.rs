@@ -1342,7 +1342,9 @@ fn byte_level_table<B: AsRef<[u8]>>(
     bytes_of: impl Fn(TokenIdType) -> Option<B>,
 ) -> Arc<ByteLevelTable> {
     // An id is asked of the set only where the set has ids and the id lies
-    // between the least and the greatest of them: no other id is in it.
+    // between the least and the greatest of them: no other id is in it. The
+    // emptiness is a test of its own, read once: an empty set's range holds
+    // no id either, but each id would still be held against that range.
     let (least, greatest) = skip_token_ids.iter().fold(
         (TokenIdType::MAX, TokenIdType::MIN),
         |(least, greatest), &id| (least.min(id), greatest.max(id)),
