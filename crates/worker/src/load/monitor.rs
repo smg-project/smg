@@ -662,7 +662,7 @@ impl WidthAnchor {
     }
 
     fn confirm_members(&mut self, current: u64, asked: Instant) {
-        let mut added = self.additions(current);
+        let added = self.additions(current);
         self.omitted_mask = 0;
         // Even a temporary unverified expansion dates the readings
         // that a verified shrink must retire on surviving ranks.
@@ -670,15 +670,21 @@ impl WidthAnchor {
         self.confirmed_mask = current;
         if previous & !current != 0 {
             self.retire_before(asked);
-        } else if added != 0 {
-            // A pure expansion preserves the previous ranks and the dates
-            // of earlier additions. Date new and rejoining IDs at this poll.
+        } else {
+            self.date_ranks(added, asked);
+        }
+    }
+
+    /// A per-rank cutoff leaves unrelated voters and their dates intact.
+    fn date_ranks(&mut self, mut added: u64, asked: Instant) {
+        if added != 0 {
             let joined = self
                 .joined_at
                 .get_or_insert_with(|| Arc::new([None; value_bounds::MAX_RANKS]));
             let dates = Arc::make_mut(joined);
             while added != 0 {
-                dates[added.trailing_zeros() as usize] = Some(asked);
+                let date = &mut dates[added.trailing_zeros() as usize];
+                *date = (*date).max(Some(asked));
                 added &= added - 1;
             }
         }
@@ -2469,23 +2475,30 @@ impl<G: Generation> WorkerMonitor<G> {
         // then be retired when the width evidence is applied.
         // A racing omission may prevent membership confirmation even
         // though the poll still clears a listed row's wider push floor.
-        let dropped_legacy_floor = clear_floor
-            && !width.pinned
-            && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
-                width.mask & rank_bit(row.dp_rank) != 0
+        let mut dropped_floors = 0;
+        if clear_floor && !width.pinned {
+            for (row, s) in file.report.loads.iter().zip(&file.samples) {
+                if width.mask & rank_bit(row.dp_rank) != 0
                     && matches!(s.width, RowWidth::Unknown(n) if n > poll_target)
                     && s.pushed_sample_at.is_some_and(|at| at < asked)
                     && s.keeps_rank(version, status(&row.dp_rank, s).0)
                     && !s
                         .explicit_width
                         .is_some_and(|(n, at)| at >= asked && n >= s.width.pushed_floor())
-            });
-        let remapped = dropped_legacy_floor
-            || (confirming && (replaces_member || (omitted != 0 && anchor.conflict.is_some())));
-        let added = if confirming {
-            anchor.additions(width.mask)
+                {
+                    dropped_floors |= rank_bit(row.dp_rank);
+                }
+            }
+        }
+        let dated = if !confirming {
+            dropped_floors
+        } else if dropped_floors != 0
+            || replaces_member
+            || (omitted != 0 && anchor.conflict.is_some())
+        {
+            width.mask
         } else {
-            0
+            anchor.additions(width.mask)
         };
         let partial = !load.lists_every_rank();
         let listed = load.loads.len();
@@ -2516,7 +2529,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         && sample.pushed_sample_at.is_none_or(|at| at < received))
                         || sample.pushed_sample_at.is_some_and(|at| {
                             anchor.retired(*rank, at)
-                                || (at < asked && (remapped || added & rank_bit(*rank) != 0))
+                                || (at < asked && dated & rank_bit(*rank) != 0)
                         })
                 });
             if !sample.keeps_rank(version, newer && !obsolete) {
@@ -2620,8 +2633,12 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         self.unqueue(file);
         file.queued = false;
-        if dropped_legacy_floor {
-            file.width.retire_before(asked);
+        if dropped_floors != 0 {
+            if confirming {
+                file.width.retire_before(asked);
+            } else {
+                file.width.date_ranks(dropped_floors, asked);
+            }
         }
         let same_members = load.loads.len() == listed;
         let ranks = if same_members {
