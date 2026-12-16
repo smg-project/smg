@@ -112,14 +112,25 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
-        // A versioned writer counts clear readings. No surviving row
-        // or a replay of idle placeholders supplies no new reading.
-        if version.is_some()
-            && (reading.loads.is_empty()
-                || (merged.pushed == report.loads.len()
-                    && reading.loads.iter().all(|row| row.is_placeholder)))
-        {
-            return None;
+        // A surviving idle placeholder can cast its first clear once a
+        // busy sibling leaves. Retiring an abstaining sibling cannot
+        // turn an already counted clear into another reading.
+        if version.is_some() {
+            if reading.loads.is_empty() {
+                return None;
+            }
+            if merged.pushed == report.loads.len()
+                && file.is_some_and(|f| {
+                    f.samples.iter().all(|s| {
+                        !s.counts_for_verdict(version)
+                            || s.clear_counted
+                            || s.pushed_sample_at.is_none()
+                    })
+                })
+                && overload_vote(worker.metadata().overload, &reading) == Some(false)
+            {
+                return None;
+            }
         }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version)
     }

@@ -1028,12 +1028,15 @@ impl PushedFile {
             .flatten()
     }
 
-    fn note_clear(&mut self, version: Option<(u64, u64)>) {
-        if version.is_some() {
-            for sample in &mut self.samples {
-                if sample.counts_for_verdict(version) {
-                    sample.clear_counted = true;
-                }
+    fn note_vote(&mut self, version: Option<(u64, u64)>, vote: Option<bool>) {
+        // A veto resets the writer's consecutive clears. Abstentions do
+        // not, even when the next poll removes the abstaining row.
+        let (Some(_), Some(veto)) = (version, vote) else {
+            return;
+        };
+        for sample in &mut self.samples {
+            if sample.belongs_to(version) && (veto || !sample.verdict_excluded) {
+                sample.clear_counted = !veto;
             }
         }
     }
@@ -1390,6 +1393,9 @@ struct RankSample {
     /// Monotonic high-water pushed sample instant, preserved across poll-laid
     /// rows so delayed older pushes stay caught by the out-of-order guard.
     last_pushed_at: Option<Instant>,
+    /// Verdict ordering starts over on a policy or term change. Width
+    /// history in last_pushed_at still spans those changes.
+    verdict_push_at: Option<Instant>,
     /// Most recent positive width by sample time. The floor may still be
     /// higher until a profiled poll retires the older evidence.
     explicit_width: Option<(usize, Instant)>,
@@ -1441,6 +1447,11 @@ impl RankSample {
             received: None,
             pushed_sample_at: None,
             last_pushed_at: self.last_pushed_at,
+            verdict_push_at: if self.belongs_to(version) {
+                self.verdict_push_at
+            } else {
+                None
+            },
             explicit_width: None,
             advertised: if clear_floor { None } else { self.advertised },
             unpublished: false,
@@ -1463,6 +1474,7 @@ impl RankSample {
         self.version = version;
         self.received = Some(received);
         self.pushed_sample_at = Some(at);
+        self.verdict_push_at = Some(at);
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
@@ -1911,9 +1923,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let superseded = slot.is_ok_and(|i| {
             let sample = &file.samples[i];
             let latest = if record.dp_rank_count() == Some(0) {
-                report.loads[i].sampled_at.max(sample.last_pushed_at)
+                report.loads[i].sampled_at.max(sample.verdict_push_at)
             } else {
-                sample.last_pushed_at
+                sample.verdict_push_at
             };
             sample.belongs_to(version) && latest.is_some_and(|at| sampled_at < at)
         });
@@ -2021,10 +2033,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 } else {
                     Cow::Borrowed(&file.report)
                 };
-                if classic.record_at(worker, dp_rank, &reading, received_at, version) == Some(false)
-                {
-                    file.note_clear(version);
-                }
+                let vote = classic.record_at(worker, dp_rank, &reading, received_at, version);
+                file.note_vote(version, vote);
             }
         } else {
             self.sink
@@ -2421,6 +2431,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let prior_verdict = (version.is_some() && !stale && thresholds.is_enabled()).then(|| {
             classic_sink::overload_vote(thresholds, &file.for_verdict(&file.report, version))
         });
+        let mut dropped_legacy_floor = false;
         let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -2488,6 +2499,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     .explicit_width
                     .filter(|&(_, at)| at >= asked)
                     .map_or(0, |(n, _)| n);
+                // Even before the first complete listing, dropping a
+                // wider floor cannot make an old legacy reading current.
+                dropped_legacy_floor |= sample.pushed_sample_at.is_some_and(|at| at < asked)
+                    && sample.width.pushed_floor() > poll_target.max(retained);
                 sample.width = RowWidth::Unknown(retained);
             }
             load.dp_rank_count_unverified |= slot.is_none()
@@ -2508,6 +2523,9 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         self.unqueue(file);
         file.queued = false;
+        if dropped_legacy_floor {
+            file.width.retire_before(asked);
+        }
         let same_members = load.loads.len() == listed;
         let ranks = if same_members {
             width.mask
@@ -2564,17 +2582,8 @@ impl<G: Generation> WorkerMonitor<G> {
             (retired_voter || departed)
                 && pushed == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
-                    let after =
-                        classic_sink::overload_vote(thresholds, &file.for_verdict(load, version));
-                    // Retiring an abstaining row can expose a clear that
-                    // the surviving pushes already supplied to the writer.
-                    before != after
-                        && (after != Some(false)
-                            || file.samples.iter().any(|s| {
-                                s.counts_for_verdict(version)
-                                    && !s.clear_counted
-                                    && s.pushed_sample_at.is_some()
-                            }))
+                    before
+                        != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
                 })
         };
         file.refresh_verification();
@@ -2920,8 +2929,8 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
                     let vote = classic.judge_poll(worker, load, file.as_deref(), &merged, version);
-                    if let Some(file) = file.filter(|_| vote == Some(false) && merged.pushed > 0) {
-                        file.note_clear(version);
+                    if let Some(file) = file.filter(|_| vote == Some(true) || merged.pushed > 0) {
+                        file.note_vote(version, vote);
                     }
                 }
             }
