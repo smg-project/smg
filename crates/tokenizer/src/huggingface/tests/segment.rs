@@ -710,90 +710,41 @@ fn budget_written(tok: &HuggingFaceTokenizer, effort: Value) -> u8 {
         .expect("a budget")
 }
 
-/// `medium`, which no V4.1 encoder maps, renders the budget the active chat
-/// template writes for it, read again when the template is replaced, on the
-/// rescaled table whose numbers the templates carry; every other name keeps
-/// the effort table's budget. The template's budget is read from its render
-/// of a thinking turn, whatever else it writes there. A template that writes
-/// no budget or one that is not a whole number, or no template, leaves the
-/// table's.
+/// The V4.1 encoder renders every effort name as DeepSeek's API reads it,
+/// whatever the active chat template writes: replacing the template with one
+/// whose map gives `medium` its own budget (62 as DeepSeek-V4.1-Flash's does,
+/// 75 as its 1017 and 1214 releases' do) changes nothing, and `medium` is
+/// `high`'s budget under either effort table.
 #[test]
-fn medium_renders_the_budget_the_active_v41_template_writes() {
+fn the_v41_encoder_renders_efforts_without_reading_the_chat_template() {
     let mut tok = v41_like(&ADDED);
-    assert_eq!(budget_written(&tok, json!("medium")), 62, "no template");
-    tok.set_chat_template(effort_template(
-        r#"{"low": 50, "medium": 75, "high": 75, "max": 100}"#,
-    ))
-    .unwrap();
-    assert_eq!(budget_written(&tok, json!("medium")), 75, "1214's map");
-    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        9,
-        "a one-digit budget"
-    );
-    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Original);
-    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        50,
-        "the original table keeps high's"
-    );
-    assert_eq!(budget_written(&tok, json!("low")), 25);
-    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
-    let messages = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
-    for (template, case) in [
-        (
-            format!("{{%- set budget = {{'medium': 75}}[reasoning_effort] -%}}{EFFORT_LINE}{messages}"),
-            "a map of names alone",
-        ),
-        (
-            // Chat by default, unlike the released templates, and strict about
-            // the mode, as they are.
-            format!(
-                "{{%- set mode = thinking_mode if thinking_mode is defined else 'chat' -%}}\
-                 {{%- if mode not in ['chat', 'thinking'] -%}}{{{{ raise_exception('mode') }}}}{{%- endif -%}}\
-                 {{%- set budget = 75 -%}}{{%- if mode == 'thinking' -%}}{EFFORT_LINE}{{%- endif -%}}{messages}"
-            ),
-            "a budget line in thinking mode alone",
-        ),
-        (
-            format!("{{{{ strftime_now('%s.%f') }}}}{{%- set budget = 75 -%}}{EFFORT_LINE}{messages}"),
-            "a template that writes the time",
-        ),
-        (
-            format!("{{%- set budget = 75 -%}}Reasoning Effort: {{{{ budget }}}} (range 1-100)\n{messages}"),
-            "a short effort line",
-        ),
+    for map in [
+        None,
+        Some(r#"{"low": 50, "medium": 62, "high": 75, "max": 100}"#),
+        Some(r#"{"low": 50, "medium": 75, "high": 75, "max": 100}"#),
+        Some(r#"{"low": 50, "medium": 9, "high": 75}"#),
     ] {
-        tok.set_chat_template(template).unwrap();
-        assert_eq!(budget_written(&tok, json!("medium")), 75, "{case}");
+        if let Some(map) = map {
+            tok.set_chat_template(effort_template(map)).unwrap();
+        }
+        for (table, low, high) in [
+            (deepseek_v41::EffortTable::Rescaled, 50, 75),
+            (deepseek_v41::EffortTable::Original, 25, 50),
+        ] {
+            tok.renderer = Renderer::DeepseekV41(table);
+            assert_eq!(
+                budget_written(&tok, json!("medium")),
+                high,
+                "{map:?} {table:?}"
+            );
+            assert_eq!(
+                budget_written(&tok, json!("minimal")),
+                low,
+                "{map:?} {table:?}"
+            );
+            assert_eq!(budget_written(&tok, json!("low")), low, "{map:?} {table:?}");
+        }
     }
-    tok.set_chat_template("{%- for m in messages -%}{{ m.content }}{%- endfor -%}".to_string())
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        62,
-        "no budget written"
-    );
-    tok.set_chat_template(effort_template(r#"{"low": 50, "high": 75}"#))
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        62,
-        "no medium in the map"
-    );
-    tok.set_chat_template(effort_template(
-        r#"{"low": 50, "medium": 100.5, "high": 75}"#,
-    ))
-    .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        62,
-        "a budget that is not a whole number"
-    );
 }
 
 /// The effort table a recorded tier map is, by the rule
@@ -882,6 +833,17 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
             _ => &fixtures.effort_tiers,
         };
         tok.renderer = Renderer::DeepseekV41(effort_table_of(tiers));
+        // DeepSeek's API takes effort names alone, so the renderer refuses a
+        // case recorded with the encoder's integer budget (the render
+        // fixture test checks the refusal and the case's recorded ids).
+        if case.reasoning_effort.as_ref().is_some_and(Value::is_number) {
+            assert!(
+                tok.render_marked(&case.messages, params).is_err(),
+                "case {}",
+                case.name
+            );
+            continue;
+        }
         // Three cases were recorded with the recording script's
         // developer-to-system rewrite, which the engine's renderer does
         // not make (it hands the role to its encoder as written; the

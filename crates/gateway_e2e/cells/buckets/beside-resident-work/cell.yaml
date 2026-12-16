@@ -1,0 +1,43 @@
+shows: Beside resident-work, a bucket stage orders no request of a whole-request worker, so short and long prompts alike go to the lighter worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Until the load limit counts the workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_resident_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_resident_tokens: 1000 } }
+  # Placement reads the engine's stored copy of the reports, and the engine
+  # sets this gauge just before it stores them. A prime open at a poll counts
+  # 1 and no resident tokens: only both stated loads sum to 5 of 2 * 64.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0390625 }
+  # So the gauge at a later load proves 5 stored: only 3 and 3 sum to 6,
+  # and `b` stays the lighter.
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_resident_tokens: 1000 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.046875 }
+  # A stage that sized these would part them: the even split before a
+  # first cut gives each worker its own range of sizes.
+  - send: { as: short, count: 8, prompt_tokens: 256 }
+  # Past the interval, so a stage that booked these would cut by now.
+  - wait: { ms: 1500 }
+  - send: { as: long, count: 8, prompt_tokens: 3072 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: short
+      status: 200
+      worker: { b: 8 }
+  - answers:
+      of: long
+      status: 200
+      worker: { b: 8 }
+  - received: { a: 1, b: 17 }
