@@ -11,13 +11,18 @@
 //! `tokenizers` decode materializes every token string and runs the chain.
 //! The streaming step keeps its algorithm and gets its window decodes here.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
+use anyhow::Result;
+use rustc_hash::FxHashMap;
 use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::{
     byte_level::max_token_id,
-    traits::TokenIdType,
+    traits::{IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
     word_cache::{decode_entries, Listing},
 };
 
@@ -550,6 +555,339 @@ fn close_run(out: &mut String, run: &mut Vec<u8>) {
         Err(_) => out.extend(std::iter::repeat_n('\u{FFFD}', run.len())),
     }
     run.clear();
+}
+
+const STREAM_EMPTY: u8 = 0;
+const STREAM_FAST: u8 = 1;
+const STREAM_WINDOW: u8 = 2;
+
+/// Upper bound for `flag.wrapping_sub(TEXT_PLAIN) < limit` on settled plain
+/// entries: `1` matches `TEXT_PLAIN` alone (`skip = true`), `2` matches
+/// `TEXT_PLAIN` and `SPECIAL_PLAIN` (`skip = false`).
+#[inline(always)]
+const fn active_plain_limit(skip_special_tokens: bool) -> u8 {
+    if skip_special_tokens {
+        1
+    } else {
+        2
+    }
+}
+
+const _: () = assert!(SPECIAL_PLAIN == TEXT_PLAIN + 1);
+
+/// Count of live [`ByteFallbackStream`] instances with a non-zero
+/// `prefix_mismatches` count; keeps [`stream_mismatches`] lock-free on the
+/// normal path where no recovery occurred.
+static LIVE_STREAM_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
+static STREAM_MISMATCH_MAP: Mutex<Option<FxHashMap<usize, u32>>> = Mutex::new(None);
+
+#[cold]
+#[inline(never)]
+fn record_stream_mismatch(addr: usize, count: u32) {
+    let mut guard = STREAM_MISMATCH_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(FxHashMap::default);
+    if map.insert(addr, count).is_none() {
+        LIVE_STREAM_MISMATCHES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_stream_mismatch(addr: usize) {
+    let mut guard = STREAM_MISMATCH_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        if map.remove(&addr).is_some() {
+            LIVE_STREAM_MISMATCHES.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Recovery count recorded for the [`ByteFallbackStream`] boxed at `addr`.
+#[inline]
+pub(crate) fn stream_mismatches(addr: usize) -> u32 {
+    if LIVE_STREAM_MISMATCHES.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let guard = STREAM_MISMATCH_MAP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|map| map.get(&addr).copied())
+        .unwrap_or(0)
+}
+
+/// Lazily allocated sliding-window buffers for slow tokens (seeds, byte runs,
+/// lost runs, U+FFFD pieces, overflow spans); kept allocated across
+/// `STREAM_WINDOW -> STREAM_FAST` transitions so steady-state alternating byte
+/// runs perform zero heap allocations.
+struct BfWindow {
+    token_ids: Vec<TokenIdType>,
+    cached_prefix: String,
+    prefix_index: usize,
+}
+
+impl BfWindow {
+    fn new() -> Self {
+        Self {
+            token_ids: Vec::new(),
+            cached_prefix: String::new(),
+            prefix_index: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.token_ids.clear();
+        self.cached_prefix.clear();
+        self.prefix_index = 0;
+    }
+}
+
+/// Per-stream [`IncrementalDecoder`] for [`PieceTable`]-backed byte-fallback
+/// tokenizers.
+///
+/// Settled plain tokens stream straight from [`PieceTable::entries`] with zero
+/// per-token heap allocation and no window decode. Slow tokens (non-plain first
+/// tokens, byte runs, lost runs, U+FFFD pieces, overflow spans, and non-empty
+/// seeds) materialize a minimal non-byte anchor into `window` and delegate to
+/// `Decoder::decode_step_into` / `finish_decode` / `finish_unseeded_decode`,
+/// returning to `STREAM_FAST` once a packed plain token settles the window.
+pub(crate) struct ByteFallbackStream {
+    table: Arc<PieceTable>,
+    tokenizer: Arc<dyn TokenizerTrait>,
+    window: Option<Box<BfWindow>>,
+    last_id: TokenIdType,
+    mismatches: u32,
+    state: u8,
+    fast_limit: u8,
+    skip_special_tokens: bool,
+    eager_stop_matching: bool,
+    seeded: bool,
+}
+
+const _: () = assert!(size_of::<ByteFallbackStream>() == 48);
+
+impl Drop for ByteFallbackStream {
+    fn drop(&mut self) {
+        if self.mismatches != 0 {
+            clear_stream_mismatch(std::ptr::from_ref(self) as usize);
+        }
+    }
+}
+
+impl ByteFallbackStream {
+    pub(crate) fn new(
+        table: Arc<PieceTable>,
+        tokenizer: Arc<dyn TokenizerTrait>,
+        skip_special_tokens: bool,
+        eager_stop_matching: bool,
+    ) -> Self {
+        Self {
+            table,
+            tokenizer,
+            window: None,
+            last_id: 0,
+            mismatches: 0,
+            state: STREAM_EMPTY,
+            fast_limit: 0,
+            skip_special_tokens,
+            eager_stop_matching,
+            seeded: false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_slow_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+        let skip = self.skip_special_tokens;
+        match self.state {
+            STREAM_EMPTY => {
+                let limit = active_plain_limit(skip);
+                let entry = self.table.entry(token_id);
+                if entry.flag().wrapping_sub(TEXT_PLAIN) < limit {
+                    let text = self.table.at_window_start(self.table.packed_text_of(entry));
+                    if !text.is_empty() {
+                        out.push_str(text);
+                        self.last_id = token_id;
+                        self.state = STREAM_FAST;
+                        self.fast_limit = limit;
+                        return Ok(true);
+                    }
+                    // Lone `" "` under `Strip(" ", 1, 0)` holds `[token_id]`
+                    // with an empty prefix without a render.
+                    let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+                    w.clear();
+                    w.token_ids.push(token_id);
+                    self.state = STREAM_WINDOW;
+                    self.fast_limit = 0;
+                    return Ok(false);
+                }
+                if self.table.skips(token_id, skip) {
+                    return Ok(false);
+                }
+                let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+                w.clear();
+                self.state = STREAM_WINDOW;
+                self.fast_limit = 0;
+            }
+            STREAM_FAST => {
+                if self.table.skips(token_id, skip) {
+                    return Ok(false);
+                }
+                let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+                w.clear();
+                let last_entry = self.table.entry(self.last_id);
+                let last_text = self.table.packed_text_of(last_entry);
+                let first = self.table.at_window_start(last_text);
+                if first.is_empty() {
+                    // `last_id` is a lone `" "` under `Strip(" ", 1, 0)`: two
+                    // copies render `"  "` -> stripped to `" "`, giving a
+                    // non-empty non-byte anchor so the next token is not
+                    // leading-space stripped.
+                    w.token_ids.push(self.last_id);
+                    w.token_ids.push(self.last_id);
+                    w.cached_prefix.push_str(last_text);
+                    w.prefix_index = 2;
+                } else {
+                    w.token_ids.push(self.last_id);
+                    w.cached_prefix.push_str(first);
+                    w.prefix_index = 1;
+                }
+                self.state = STREAM_WINDOW;
+                self.fast_limit = 0;
+            }
+            _ => {}
+        }
+
+        let addr = std::ptr::from_ref(self) as usize;
+        let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+        let step = self.tokenizer.decode_step_into(
+            token_id,
+            &mut w.token_ids,
+            &mut w.cached_prefix,
+            &mut w.prefix_index,
+            skip,
+            self.eager_stop_matching,
+            out,
+        )?;
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+            record_stream_mismatch(addr, self.mismatches);
+        }
+        if w.prefix_index == w.token_ids.len()
+            && !w.cached_prefix.is_empty()
+            && !w.cached_prefix.ends_with('\u{FFFD}')
+        {
+            if let Some(&last_id) = w.token_ids.last() {
+                let limit = active_plain_limit(skip);
+                if self.table.entry(last_id).flag().wrapping_sub(TEXT_PLAIN) < limit {
+                    self.last_id = last_id;
+                    self.state = STREAM_FAST;
+                    self.fast_limit = limit;
+                    w.clear();
+                }
+            }
+        }
+        Ok(step.appended)
+    }
+}
+
+impl IncrementalDecoder for ByteFallbackStream {
+    #[inline]
+    fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+        let entry = self.table.entry(token_id);
+        if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
+            self.last_id = token_id;
+            return Ok(self.table.packed_text_of(entry).to_owned());
+        }
+        let mut out = String::new();
+        self.step_slow_into(token_id, &mut out)?;
+        Ok(out)
+    }
+
+    #[inline]
+    fn step_into(&mut self, token_id: TokenIdType, out: &mut String) -> Result<bool> {
+        let entry = self.table.entry(token_id);
+        if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
+            self.last_id = token_id;
+            out.push_str(self.table.packed_text_of(entry));
+            return Ok(true);
+        }
+        self.step_slow_into(token_id, out)
+    }
+
+    fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+        if self.state != STREAM_WINDOW {
+            self.state = STREAM_EMPTY;
+            self.fast_limit = 0;
+            self.seeded = false;
+            return Ok(false);
+        }
+        let addr = std::ptr::from_ref(self) as usize;
+        let seeded = self.seeded;
+        self.state = STREAM_EMPTY;
+        self.fast_limit = 0;
+        self.seeded = false;
+        let Some(w) = self.window.as_mut() else {
+            return Ok(false);
+        };
+        let step = if seeded {
+            self.tokenizer.finish_decode(
+                &mut w.token_ids,
+                &mut w.cached_prefix,
+                &mut w.prefix_index,
+                self.skip_special_tokens,
+            )?
+        } else {
+            self.tokenizer.finish_unseeded_decode(
+                &mut w.token_ids,
+                &mut w.cached_prefix,
+                &mut w.prefix_index,
+                self.skip_special_tokens,
+            )?
+        };
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+            record_stream_mismatch(addr, self.mismatches);
+        }
+        let text = step.into_text();
+        if text.is_empty() {
+            return Ok(false);
+        }
+        out.push_str(&text);
+        Ok(true)
+    }
+
+    fn reset(&mut self) {
+        self.state = STREAM_EMPTY;
+        self.fast_limit = 0;
+        self.seeded = false;
+        if let Some(w) = self.window.as_mut() {
+            w.clear();
+        }
+        if self.mismatches != 0 {
+            self.mismatches = 0;
+            clear_stream_mismatch(std::ptr::from_ref(self) as usize);
+        }
+    }
+
+    fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
+        self.reset();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+        w.token_ids.extend_from_slice(ids);
+        w.prefix_index = ids.len();
+        self.state = STREAM_WINDOW;
+        self.fast_limit = 0;
+        self.seeded = true;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

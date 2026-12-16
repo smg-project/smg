@@ -2,7 +2,43 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
-use crate::traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait};
+use crate::{
+    byte_fallback::{stream_mismatches, ByteFallbackStream, PieceTable},
+    cache::CachedTokenizer,
+    huggingface::HuggingFaceTokenizer,
+    traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
+};
+
+/// Peels any [`CachedTokenizer`] layers via `as_any()` and constructs a
+/// [`ByteFallbackStream`] when `tokenizer` is a [`PieceTable`]-backed
+/// [`HuggingFaceTokenizer`]. Marked `#[cold]` + `#[inline(never)]` so the 13
+/// families whose `sequence_decoder` already returns `Some` never enter it.
+#[cold]
+#[inline(never)]
+fn byte_fallback_stream(
+    tokenizer: &Arc<dyn TokenizerTrait>,
+    skip_special_tokens: bool,
+    eager_stop_matching: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    let mut current: &dyn TokenizerTrait = tokenizer.as_ref();
+    let table: &Arc<PieceTable> = loop {
+        let any = current.as_any();
+        if let Some(hf) = any.downcast_ref::<HuggingFaceTokenizer>() {
+            break hf.byte_fallback_pieces()?;
+        }
+        if let Some(cached) = any.downcast_ref::<CachedTokenizer>() {
+            current = cached.inner().as_ref();
+            continue;
+        }
+        return None;
+    };
+    Some(Box::new(ByteFallbackStream::new(
+        Arc::clone(table),
+        Arc::clone(tokenizer),
+        skip_special_tokens,
+        eager_stop_matching,
+    )))
+}
 
 /// Maintains state for an ongoing sequence of tokens and their decoded text.
 ///
@@ -83,7 +119,9 @@ impl Sequence {
     /// Create a new empty sequence with skip_special_tokens option
     pub fn new_with_options(tokenizer: Arc<dyn TokenizerTrait>, skip_special_tokens: bool) -> Self {
         Self {
-            incremental: tokenizer.sequence_decoder(skip_special_tokens),
+            incremental: tokenizer
+                .sequence_decoder(skip_special_tokens)
+                .or_else(|| byte_fallback_stream(&tokenizer, skip_special_tokens, false)),
             eager_stop_matching: false,
             seeded: false,
             prefix_mismatches: 0,
@@ -100,9 +138,20 @@ impl Sequence {
         tokenizer: Arc<dyn TokenizerTrait>,
         skip_special_tokens: bool,
     ) -> Self {
-        let mut sequence = Self::new_with_options(tokenizer, skip_special_tokens);
-        sequence.eager_stop_matching = true;
-        sequence
+        Self {
+            incremental: tokenizer
+                .sequence_decoder(skip_special_tokens)
+                .or_else(|| byte_fallback_stream(&tokenizer, skip_special_tokens, true)),
+            eager_stop_matching: true,
+            seeded: false,
+            prefix_mismatches: 0,
+            tokenizer,
+            token_ids: Vec::new(),
+            total_tokens: 0,
+            prefix_index: 0,
+            cached_prefix: String::new(),
+            skip_special_tokens,
+        }
     }
 
     /// Create a sequence with initial tokens
@@ -117,7 +166,9 @@ impl Sequence {
         skip_special_tokens: bool,
     ) -> Self {
         let len = token_ids.len();
-        let mut incremental = tokenizer.sequence_decoder(skip_special_tokens);
+        let mut incremental = tokenizer
+            .sequence_decoder(skip_special_tokens)
+            .or_else(|| byte_fallback_stream(&tokenizer, skip_special_tokens, false));
         // Position the decoder after non-empty seed tokens; their text is not
         // emitted. Testing `len != 0` first keeps an empty seed off the seeded
         // road without duplicating construction and losing caller inlining.
@@ -295,6 +346,13 @@ impl Sequence {
     /// remainder because the decoder had rewritten text already emitted.
     #[inline]
     pub fn prefix_mismatches(&self) -> u32 {
+        if self.prefix_mismatches == 0 {
+            if let Some(decoder) = self.incremental.as_deref() {
+                return stream_mismatches(
+                    decoder as *const dyn IncrementalDecoder as *const () as usize,
+                );
+            }
+        }
         self.prefix_mismatches
     }
 

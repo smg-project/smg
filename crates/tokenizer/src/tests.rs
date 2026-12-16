@@ -2174,15 +2174,30 @@ fn assert_run_render_budget(
         huggingface::rendered_ids, token_text::tests::ForwardingTokenizer, SequenceDecoderOutput,
         StopSequenceConfig, StopSequenceDecoder,
     };
+    let has_direct_stream = tokenizer.sequence_decoder(skip).is_some()
+        || tokenizer
+            .as_any()
+            .downcast_ref::<crate::huggingface::HuggingFaceTokenizer>()
+            .is_some_and(|hf| hf.byte_fallback_pieces().is_some());
     if expect_direct {
         assert!(
-            tokenizer.sequence_decoder(skip).is_some(),
-            "{case}: expected direct sequence_decoder for this fixture"
+            has_direct_stream,
+            "{case}: expected direct stream for this fixture"
         );
-        assert_eq!(
-            rendered, 0,
-            "{case}: direct stream should perform no window renders"
-        );
+        if tokenizer.sequence_decoder(skip).is_some() {
+            assert_eq!(
+                rendered, 0,
+                "{case}: direct stream should perform no window renders"
+            );
+        } else {
+            // `ByteFallbackFast` skips plain/skipped/unknown runs with 0
+            // window renders and delegates U+FFFD runs to the bounded window.
+            assert!(
+                rendered <= 8 * ids.len() as u64,
+                "{case}: byte-fallback stream read {rendered} ids for {} tokens",
+                ids.len()
+            );
+        }
         let window_tok = ForwardingTokenizer::window_only(tokenizer.clone());
         let config = StopSequenceConfig::default();
         let mut win_decoder = if stop_matching {
@@ -2209,7 +2224,7 @@ fn assert_run_render_budget(
         );
     } else {
         assert!(
-            tokenizer.sequence_decoder(skip).is_none(),
+            !has_direct_stream,
             "{case}: expected window fallback for this fixture"
         );
         assert!(
@@ -2239,7 +2254,7 @@ fn skipped_special_run_costs_each_token_no_render() {
             byte_fallback_full_tokenizer(vec![]),
             1,
             258,
-            false,
+            true,
         ),
     ];
     for (name, tokenizer, text, special, expect_direct) in vocabularies {
@@ -2494,7 +2509,7 @@ fn unknown_id_run_costs_each_token_no_render() {
             byte_fallback_full_with(vec![], &[("far", 300)]),
             280,
             100_000,
-            false,
+            true,
         ),
     ];
     let mut roads = Vec::new();
@@ -2778,7 +2793,7 @@ fn replacement_token_run_costs_each_token_no_render() {
             byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]),
             1,
             259,
-            false,
+            true,
         ),
         (
             "byte fallback, a byte token special",
@@ -2787,7 +2802,7 @@ fn replacement_token_run_costs_each_token_no_render() {
             )) as Arc<dyn crate::TokenizerTrait>,
             1,
             259,
-            false,
+            true,
         ),
     ];
     for (name, tokenizer, text, replacement, expect_direct) in vocabularies {

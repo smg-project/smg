@@ -2001,6 +2001,12 @@ impl HuggingFaceTokenizer {
             .map_err(|error| Error::msg(format!("Decoding failed: {error}")))
     }
 
+    /// The packed byte-fallback piece table (see `byte_fallback`); `None` when
+    /// the decoder chain is not the one `PieceTable` serves.
+    pub(crate) fn byte_fallback_pieces(&self) -> Option<&Arc<PieceTable>> {
+        self.pieces.as_ref()
+    }
+
     /// The token-text table (see `token_text`); `None` for a decoder it does
     /// not read.
     fn token_texts(&self) -> Option<&Arc<TokenTextTable>> {
