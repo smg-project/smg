@@ -2099,10 +2099,19 @@ impl TokenizerTrait for TiktokenTokenizer {
     /// load picked is accepted and the other refused. Kimi-K2.5's tools
     /// encoder and Kimi-K3's XTML encoder stay; a checkpoint that renders
     /// through its chat template (Kimi-K2, a Mistral `tekken.json`) has no
-    /// encoder, and [`ChatRenderer::Template`] needs it to have a template
-    /// for a request without tools.
+    /// encoder. A choice of a renderer that renders through the template
+    /// ([`ChatRenderer::Template`] there, [`ChatRenderer::Encoder`] for
+    /// Kimi-K2.5's tools encoder) needs a template for a request without
+    /// tools.
     fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
         let refusal = match (renderer, self.renderer) {
+            (ChatRenderer::Encoder, Renderer::KimiK25Tools)
+                if !self.chat_template.renders_without_tools() =>
+            {
+                "chat renderer `encoder`: Kimi-K2.5's tools encoder renders through the \
+                 checkpoint's chat template, and it has none for a request without tools and \
+                 none was given (--chat-template)"
+            }
             (ChatRenderer::Auto, _)
             | (ChatRenderer::Encoder, Renderer::KimiK25Tools | Renderer::KimiXtml(_)) => {
                 return Ok(());
@@ -2524,6 +2533,28 @@ mod tests {
                 .contains("no chat template for a request without tools"),
             "{err}"
         );
+
+        // Kimi-K2.5's tools encoder renders through the chat template, so
+        // `encoder` refuses a K2.5 checkpoint with none for a request without
+        // tools, as `template` refuses a checkpoint the template renders.
+        let k25 = r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#;
+        for tokenizer_config in ["{}", tool_use_only] {
+            let dir = write_minimal_tiktoken_dir(tokenizer_config, Some(k25));
+            let mut tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
+            let err = tokenizer
+                .select_chat_renderer(ChatRenderer::Encoder)
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "chat renderer `encoder`: Kimi-K2.5's tools encoder renders through the \
+                 checkpoint's chat template, and it has none for a request without tools and \
+                 none was given (--chat-template)",
+                "{tokenizer_config}"
+            );
+            assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
+            tokenizer.select_chat_renderer(ChatRenderer::Auto).unwrap();
+        }
     }
 
     /// The tiktoken loader reads a configuration's named templates the same

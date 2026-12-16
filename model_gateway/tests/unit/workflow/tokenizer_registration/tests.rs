@@ -873,6 +873,38 @@ async fn the_chat_renderer_choice_refuses_to_switch_a_tiktoken_checkpoint() {
             "{architecture}"
         );
     }
+
+    // Kimi-K2.5's tools encoder renders through the chat template: `encoder`
+    // refuses a K2.5 checkpoint with none, as a configuration error too.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
+    std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
+    )
+    .unwrap();
+    let error = load_from_source(
+        dir.path().to_str().unwrap(),
+        None,
+        None,
+        ChatRenderer::Encoder,
+    )
+    .await
+    .err()
+    .expect("no template for the K2.5 encoder to render through");
+    assert!(error.is::<ChatRendererRefused>(), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.starts_with("--chat-renderer encoder: "),
+        "{message}"
+    );
+    assert!(message.contains("Kimi-K2.5's tools encoder"), "{message}");
+    let step_failure = WorkflowError::StepFailed {
+        step_id: StepId::new("load_tokenizer"),
+        message,
+    };
+    assert!(!LoadTokenizerStep.is_retryable(&step_failure));
 }
 
 /// Loads of one checkpoint under two `--chat-renderer` choices hold two

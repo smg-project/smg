@@ -220,8 +220,9 @@ the selection once, right after the load, and the gateway calls it with `--chat-
 
 The tiktoken tokenizer (Kimi, and Mistral's `tekken.json`) switches no renderer: it accepts the
 choice that names the renderer its load picked and refuses the other. Kimi K2.5 and K3 keep their
-encoders, so `template` is refused for them; Kimi-K2 and the Mistral checkpoints render through
-their template, so `encoder` is refused for them. A Kimi checkpoint that ships `tokenizer.json`
+encoders, so `template` is refused for them, and `encoder` refuses a K2.5 checkpoint with no template
+for a request without tools, which its encoder renders through; Kimi-K2 and the Mistral checkpoints
+render through their template, so `encoder` is refused for them. A Kimi checkpoint that ships `tokenizer.json`
 loads through the Hugging Face tokenizer, which has no Kimi encoder, and renders through its template.
 
 A DeepSeek V4-architecture checkpoint that ships a template of its own (`HuggingFaceTB/nanowhale-100m`
