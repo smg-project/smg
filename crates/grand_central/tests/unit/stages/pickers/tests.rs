@@ -1146,3 +1146,121 @@ fn a_tempered_pick_within_the_band_takes_the_rows_the_keys_rank_first() {
         }
     }
 }
+
+/// [`CountFirst`]'s `narrow` as it was when each pass read every count twice.
+fn narrow_reading_twice(
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    kept: &mut [u32],
+) -> Shortlist {
+    let count = |row: u32| facts.in_flight(&candidates[row as usize]);
+    let Some(fewest) = kept.iter().map(|&row| count(row)).min() else {
+        return Shortlist::all(0);
+    };
+    let mut compared = 0usize;
+    for i in 0..kept.len() {
+        if count(kept[i]) == fewest {
+            kept.swap(compared, i);
+            compared += 1;
+        }
+    }
+    let alternates = MAX_TARGETS
+        .saturating_sub(compared)
+        .min(kept.len() - compared);
+    let mut draw = Draw::new(facts.seed ^ ALTERNATES_STREAM);
+    for slot in compared..compared + alternates {
+        let mut next = slot;
+        let mut tied = 1usize;
+        for i in slot + 1..kept.len() {
+            match count(kept[i]).cmp(&count(kept[next])) {
+                std::cmp::Ordering::Less => {
+                    next = i;
+                    tied = 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    tied += 1;
+                    if draw.below(tied) == 0 {
+                        next = i;
+                    }
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        kept.swap(slot, next);
+    }
+    Shortlist {
+        compared,
+        alternates,
+    }
+}
+
+/// [`CountFirst`]'s `pick` as it was when it read two counts a row to find a tie.
+fn pick_reading_twice(
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    kept: &[u32],
+    scores: &[f32],
+    band: TieBand,
+    out: &mut Targets,
+) {
+    let count = |row: u32| facts.in_flight(&candidates[row as usize]);
+    let mut draw = Draw::new(facts.seed);
+    if kept.windows(2).all(|pair| count(pair[0]) == count(pair[1])) {
+        return Best.pick(facts, candidates, kept, scores, band, out);
+    }
+    let mut taken = [usize::MAX; MAX_TARGETS];
+    for slot in 0..MAX_TARGETS.min(kept.len()) {
+        let left = |i: usize| !taken[..slot].contains(&i);
+        let rows = kept.iter().enumerate();
+        let fewest = rows
+            .filter(|&(i, _)| left(i))
+            .map(|(_, &row)| count(row))
+            .min();
+        let open = |i: usize| left(i) && Some(count(kept[i])) == fewest;
+        let Some(b) = draw_in_band(scores, band, &mut draw, open) else {
+            break;
+        };
+        taken[slot] = b;
+        out.push(target_of(&candidates[kept[b] as usize]));
+    }
+}
+
+#[test]
+fn count_first_shortlists_and_picks_as_it_did_when_it_read_each_count_twice() {
+    let positions = |out: &Targets| out.iter().map(|t| t.position).collect::<Vec<_>>();
+    for rows in (1..=9u32).chain([31, 64, 65, 255, 512, 600]) {
+        let scores: Vec<f32> = (0..rows)
+            .map(|row| 0.5 + 0.025 * (row % 3) as f32)
+            .collect();
+        for seed in 0..64u64 {
+            let facts = RequestFacts {
+                seed,
+                ..RequestFacts::default()
+            };
+            let mut drawn = Draw::new(seed ^ u64::from(rows));
+            let pools: [(&str, Vec<u32>); 3] = [
+                ("level", vec![2; rows as usize]),
+                (
+                    "distinct",
+                    (0..rows).map(|i| (i + rows / 2) % rows).collect(),
+                ),
+                ("drawn", (0..rows).map(|_| drawn.below(4) as u32).collect()),
+            ];
+            for (name, counts) in pools {
+                let pool: Vec<Candidate> = (0..rows)
+                    .map(|i| candidate(i, counts[i as usize]))
+                    .collect();
+                let case = format!("{rows} rows {name}, seed {seed}");
+                let (mut got, mut want) = (kept(rows), kept(rows));
+                let shortlist = CountFirst.narrow(&facts, &pool, &mut got);
+                let reference = narrow_reading_twice(&facts, &pool, &mut want);
+                assert_eq!((shortlist, &got), (reference, &want), "{case}");
+                let (mut got, mut want) = (Targets::new(), Targets::new());
+                let band = TieBand(0.1);
+                CountFirst.pick(&facts, &pool, &kept(rows), &scores, band, &mut got);
+                pick_reading_twice(&facts, &pool, &kept(rows), &scores, band, &mut want);
+                assert_eq!(positions(&got), positions(&want), "{case}");
+            }
+        }
+    }
+}
