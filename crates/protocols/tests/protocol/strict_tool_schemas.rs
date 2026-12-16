@@ -53,7 +53,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 51] {
+fn endless_schemas() -> [(&'static str, Value); 56] {
     let link = endless_link();
     [
         (
@@ -376,7 +376,48 @@ fn endless_schemas() -> [(&'static str, Value); 51] {
                    "required": ["next"], "properties": {"next": {"$ref": "#"}},
                    "minItems": 1, "items": {"$ref": "#"}}),
         ),
+        (
+            "a oneOf whose looser size bounds leave a name that needs the empty object",
+            json!({"type": "object", "minProperties": 3, "properties": {"next": {"$ref": "#"}},
+                   "dependentSchemas": {"x": {"$ref": "#/oneOf/0"}},
+                   "oneOf": [{"const": {}}, {"maxProperties": 1}, {"maxProperties": 2},
+                             {"required": ["x"]}, {"required": ["next"]}]}),
+        ),
+        (
+            "tied size bounds, the empty object first, beside a name that needs it",
+            empty_beside_tied_caps([0, 1, 2]),
+        ),
+        (
+            "tied size bounds, the empty object last, beside a name that needs it",
+            empty_beside_tied_caps([1, 2, 0]),
+        ),
+        (
+            "a oneOf whose tightest size caps tie, beside a recursive branch",
+            json!({"type": "object", "minProperties": 2, "properties": {"next": {"$ref": "#"}},
+                   "oneOf": [{"maxProperties": 1}, {"maxProperties": 2}, {"maxProperties": 3},
+                             {"not": {"minProperties": 4}}, {"required": ["next"]}]}),
+        ),
+        (
+            "a oneOf whose tightest size floors tie, beside a recursive branch",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "oneOf": [{"minProperties": 5}, {"minProperties": 4}, {"minProperties": 3},
+                             {"not": {"maxProperties": 2}}, {"required": ["next"]}]}),
+        ),
     ]
+}
+
+/// Three `oneOf` members that each admit only the empty object, in the given order.
+fn empty_beside_tied_caps(order: [usize; 3]) -> Value {
+    let caps = [
+        json!({"$ref": "#/$defs/Empty"}),
+        json!({"maxProperties": 0}),
+        json!({"additionalProperties": false}),
+    ];
+    let mut one_of: Vec<_> = order.iter().map(|&at| caps[at].clone()).collect();
+    one_of.extend([json!({"required": ["x"]}), json!({"required": ["next"]})]);
+    json!({"type": "object", "minProperties": 3, "properties": {"next": {"$ref": "#"}},
+           "dependentSchemas": {"x": {"$ref": "#/$defs/Empty"}},
+           "$defs": {"Empty": {"const": {}}}, "oneOf": one_of})
 }
 
 #[test]

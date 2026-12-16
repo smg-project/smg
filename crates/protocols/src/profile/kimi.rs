@@ -554,6 +554,15 @@ fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
     }
 }
 
+/// A container's size interval past a settled cap or below a settled floor.
+fn narrowed((minimum, maximum): (u64, u64), bound: Option<Miss<'_>>) -> (u64, u64) {
+    match bound {
+        Some(Miss::Above(cap)) => (minimum.max(cap.saturating_add(1)), maximum),
+        Some(Miss::Below(floor)) => (minimum, maximum.min(floor - 1)),
+        _ => (minimum, maximum),
+    }
+}
+
 /// The items of the two least keys, in no order.
 fn two_least<K: Ord, T>(mut entries: Vec<(K, T)>) -> impl Iterator<Item = T> {
     if entries.len() > 2 {
@@ -1118,7 +1127,7 @@ impl<'a> SchemaGraph<'a> {
             negated.insert(self.index_literal(target)?);
         }
         if !negated.is_empty() {
-            for schema in held_schemas {
+            for &schema in &held_schemas {
                 if negated.contains(&self.index_literal(schema)?) {
                     self.nodes[index].impossible = true;
                     return Ok(());
@@ -1126,12 +1135,8 @@ impl<'a> SchemaGraph<'a> {
             }
             forbidden.extend(negated);
         }
-        let Some(lists) = self.record_forced_branches(&next, lists, &forbidden)? else {
-            return Ok(());
-        };
-        let mut minimum = u64::from(next.nonempty & named != 0);
-        let mut maximum = u64::MAX;
-        let (mut missed_properties, mut absent) = (Vec::new(), Vec::new());
+        let mut size = (u64::from(next.nonempty & named != 0), u64::MAX);
+        let (mut missed_properties, mut absent, mut unsettled) = (Vec::new(), Vec::new(), false);
         // A value misses the schema of its `not` as it misses an excluded one.
         let negated = parts.iter().filter_map(|&part| part.get("not"));
         for schema in next.excluded.iter().copied().chain(negated) {
@@ -1140,23 +1145,39 @@ impl<'a> SchemaGraph<'a> {
                 continue;
             }
             match self.settled_miss(schema, named)? {
-                Some(Miss::Above(cap)) => minimum = minimum.max(cap.saturating_add(1)),
-                Some(Miss::Below(floor)) => maximum = maximum.min(floor - 1),
+                bound @ Some(Miss::Above(_) | Miss::Below(_)) => size = narrowed(size, bound),
                 Some(Miss::Property(name, missed)) => missed_properties.push((name, missed)),
                 Some(Miss::Absent(name)) => absent.push(name),
                 Some(Miss::Nonempty) => {
-                    minimum = minimum.max(1);
-                    self.nodes[index].unsettled_miss = true;
+                    size.0 = size.0.max(1);
+                    unsettled = true;
                 }
-                None => self.nodes[index].unsettled_miss = true,
+                None => unsettled = true,
             }
+        }
+        // Missed sizes are read by their bounds, not by which sibling stands
+        // for them, so a held size bound is read against them too.
+        if size != (0, u64::MAX) {
+            for &schema in &held_schemas {
+                size = narrowed(size, self.settled_hold(schema, named)?);
+            }
+            if size.0 > size.1 {
+                self.nodes[index].impossible = true;
+                return Ok(());
+            }
+        }
+        let Some(lists) = self.record_forced_branches(&next, lists, &forbidden, size)? else {
+            return Ok(());
+        };
+        if unsettled {
+            self.nodes[index].unsettled_miss = true;
         }
         match named {
             OBJECT => {
                 let missed = (missed_properties.as_slice(), absent.as_slice());
-                self.properties(index, &parts, (minimum, maximum), missed)?;
+                self.properties(index, &parts, size, missed)?;
             }
-            ARRAY => self.array(index, &parts, (minimum, maximum))?,
+            ARRAY => self.array(index, &parts, size)?,
             _ => {}
         }
         if !lists.is_empty() {
@@ -1227,18 +1248,10 @@ impl<'a> SchemaGraph<'a> {
             (OBJECT | ARRAY, "not", _) => self.settled_hold(value, kind)?,
             // Missing only the empty container of this kind leaves larger ones.
             (OBJECT | ARRAY, "const" | "enum", _) => {
-                let literals = match value {
-                    Value::Array(list) if word == "enum" => list.as_slice(),
-                    _ => std::slice::from_ref(value),
-                };
-                self.spend(literals.len())?;
-                let of_kind = literals.iter().filter(|&literal| kind_of(literal) == kind);
-                let (empty, others): (Vec<_>, Vec<_>) =
-                    of_kind.partition(|&l| is_empty_container(l));
-                match (empty.is_empty(), others.is_empty()) {
-                    (false, true) => Some(Miss::Above(0)),
-                    (false, false) => Some(Miss::Nonempty),
-                    (true, _) => None,
+                match self.literal_sizes(word, value, kind)? {
+                    (true, false) => Some(Miss::Above(0)),
+                    (true, true) => Some(Miss::Nonempty),
+                    (false, _) => None,
                 }
             }
             _ => None,
@@ -1246,7 +1259,8 @@ impl<'a> SchemaGraph<'a> {
     }
 
     /// Missing a `not` is holding the schema it negates, so a size bound held
-    /// alone is a miss of that bound's other side. No other hold is settled.
+    /// alone, or literals only the empty container of this kind meets, is a
+    /// miss of that bound's other side. No other hold is settled.
     fn settled_hold(&mut self, held: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
         let target = self.resolved(held)?;
         let (_, Some(keywords)) = self.reference_and_keywords(target)? else {
@@ -1256,7 +1270,7 @@ impl<'a> SchemaGraph<'a> {
         let mut asked = keywords.iter().filter(|&(word, value)| {
             word != "type" && !annotation(word) && !holds_for_every_value(word, value)
         });
-        let (Some((word, _)), None) = (asked.next(), asked.next()) else {
+        let (Some((word, value)), None) = (asked.next(), asked.next()) else {
             return Ok(None);
         };
         Ok(match (kind, word.as_str()) {
@@ -1266,19 +1280,49 @@ impl<'a> SchemaGraph<'a> {
             (OBJECT, "maxProperties") | (ARRAY, "maxItems") => limit(keywords, word, u64::MAX)
                 .checked_add(1)
                 .map(Miss::Below),
+            (OBJECT | ARRAY, "const" | "enum") => {
+                let only_empty = self.literal_sizes(word, value, kind)? == (true, false);
+                only_empty.then_some(Miss::Below(1))
+            }
             _ => None,
         })
     }
 
+    /// Whether a `const` or `enum` admits the empty container of this kind,
+    /// and whether it admits a larger one.
+    fn literal_sizes(
+        &mut self,
+        word: &str,
+        value: &Value,
+        kind: Kinds,
+    ) -> WalkResult<(bool, bool)> {
+        let literals = match value {
+            Value::Array(list) if word == "enum" => list.as_slice(),
+            _ => std::slice::from_ref(value),
+        };
+        self.spend(literals.len())?;
+        let (mut empty, mut larger) = (false, false);
+        for literal in literals.iter().filter(|&literal| kind_of(literal) == kind) {
+            if is_empty_container(literal) {
+                empty = true;
+            } else {
+                larger = true;
+            }
+        }
+        Ok((empty, larger))
+    }
+
     /// A list the value already meets asks nothing more, and one with no branch
-    /// or a single branch of the value's kinds, beside those it must miss, is no
-    /// choice. Single branches make one child that reads the value in its place;
-    /// else the rest are choices.
+    /// or a single branch of the value's kinds, beside those it must miss and
+    /// those whose size bound its size misses, is no choice. Single branches
+    /// make one child that reads the value in its place; else the rest are
+    /// choices.
     fn record_forced_branches(
         &mut self,
         node: &NodeToRead<'a>,
         lists: Vec<Rc<Branches<'a>>>,
         forbidden: &HashSet<Literal>,
+        size: (u64, u64),
     ) -> WalkResult<Option<Vec<Rc<Branches<'a>>>>> {
         let mut choices = Vec::with_capacity(lists.len());
         let (mut forced, mut excluded) = (node.schemas.clone(), node.excluded.clone());
@@ -1312,6 +1356,12 @@ impl<'a> SchemaGraph<'a> {
                 if !forbidden.is_empty() {
                     let target = self.resolved(branch)?;
                     if forbidden.contains(&self.index_literal(target)?) {
+                        continue;
+                    }
+                }
+                if size != (0, u64::MAX) {
+                    let (minimum, maximum) = narrowed(size, self.settled_hold(branch, node.named)?);
+                    if minimum > maximum {
                         continue;
                     }
                 }

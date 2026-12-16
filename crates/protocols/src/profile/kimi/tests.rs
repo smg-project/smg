@@ -1277,6 +1277,7 @@ fn finite_schemas_are_served_on_the_work_they_need() {
     let endless_list = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
     let choices = vec![json!({"anyOf": [{}, {}]}); 12];
     let twice_negated_roots = vec![json!({"not": {"not": {"$ref": "#"}}}); 512];
+    let empty_or_three = vec![json!({"anyOf": [{"minProperties": 3}, {"maxProperties": 0}]}); 16];
     let negated_caps: Vec<_> = (0..300)
         .map(|cap| json!({"not": {"maxProperties": cap}}))
         .collect();
@@ -1439,6 +1440,12 @@ fn finite_schemas_are_served_on_the_work_they_need() {
             "an optional cycle beside a oneOf of many negated size caps",
             json!({"type": "object", "properties": {"next": {"$ref": "#"}},
                    "oneOf": negated_caps}),
+        ),
+        (
+            "choices whose one fitting branch the size its oneOf siblings leave forces",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "oneOf": [{"minProperties": 1}, {"minProperties": 2}, {"minProperties": 3},
+                             {"allOf": empty_or_three}]}),
         ),
         (
             "many positions that miss a clause reached through a reference ring",
