@@ -1,0 +1,36 @@
+shows: Under a controller a key whose worker holds its cap of one request in flight is placed again by round-robin, so its second request takes the other worker.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # Slow engines: a request stays open for the cell's whole length.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "10000"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "10000"]
+
+script:
+  # The first request pins the key and is still in flight when the second
+  # comes, which under a cap of 2 would follow the pin.
+  - send:
+      as: first
+      open: true
+      headers: { x-session-id: talk-1 }
+  - send:
+      as: second
+      open: true
+      headers: { x-session-id: talk-1 }
+
+expect:
+  - received: { a: 1, b: 1 }
+  # Both placements are the controller's answers.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 2

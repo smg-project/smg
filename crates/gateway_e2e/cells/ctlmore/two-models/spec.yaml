@@ -1,0 +1,13 @@
+# Each model has a binding and a round-robin profile of its own: the
+# request's model decides its binding and which workers are its candidates.
+apiVersion: smg.policy/v1
+profiles:
+  plain-rr:
+    pick: round-robin
+  code-rr:
+    pick: round-robin
+bindings:
+  - match: { model: mock-model }
+    profile: plain-rr
+  - match: { model: code-model }
+    profile: code-rr

@@ -1,0 +1,35 @@
+shows: Under a controller each of two models' requests reaches only the worker that serves it, through the model's own binding.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: plain
+  - name: code
+    args: [--model, code-model]
+
+script:
+  - send: { as: plain-model, count: 4 }
+  - send:
+      as: code-model
+      count: 4
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Round-robin over both workers would split each send two and two.
+  - answers: { of: plain-model, status: 200, worker: { plain: 4 } }
+  - answers: { of: code-model, status: 200, worker: { code: 4 } }
+  - received: { plain: 4, code: 4 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: mock-model, policy: controller }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { model: code-model, policy: controller }
+      is: 4
