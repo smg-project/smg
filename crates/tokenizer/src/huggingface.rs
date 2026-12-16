@@ -521,10 +521,12 @@ impl DirectEncoders {
     /// opt-in v1 pipeline (behind its feature), the direct byte-level
     /// encoder, the direct WordPiece encoder, the direct Unigram encoder,
     /// else none and `tokenizers` encodes. Returns an error when a Unigram
-    /// tokenizer carries a corrupt precompiled character map rather than
-    /// falling back to `tokenizers`. The choice is logged once, with
-    /// the reasons the paths before it declined, and counted per path
-    /// ([`encode_path::encode_path_loads`]).
+    /// tokenizer's precompiled character map is corrupt on its header or on
+    /// an ASCII lookup ([`UnigramLoadError::CorruptCharsmap`]) rather than
+    /// falling back to `tokenizers`; a map corrupt only on a non-ASCII
+    /// candidate declines like an unsupported configuration. The choice is
+    /// logged once, with the reasons the paths before it declined, and
+    /// counted per path ([`encode_path::encode_path_loads`]).
     fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Result<Self> {
         #[cfg(feature = "tokenizers-v1")]
         let v1_declined = match V1Encoder::from_tokenizer(
