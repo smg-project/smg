@@ -120,6 +120,10 @@ impl EngineProtocol for TokenSpeedProtocol {
                 .is_none_or(|interval| interval <= 1)
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.rid)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.rid
     }
@@ -130,6 +134,10 @@ impl EngineProtocol for TokenSpeedProtocol {
         // dispatcher would (a disaggregated request by its room's residue, a
         // pinned one by its pin); `None` is the least-loaded selection.
         request.data_parallel_rank
+    }
+
+    fn stats_count_finishing() -> bool {
+        true
     }
 
     fn validate(_request: &Self::Request) -> Result<()> {
@@ -223,6 +231,7 @@ impl EngineProtocol for TokenSpeedProtocol {
             num_running: batch.num_running,
             num_waiting: batch.num_waiting,
             kv_cache_usage: batch.kv_active_pages as f64 / batch.kv_total_pages as f64,
+            active_kv_usage: None,
             num_resident_tokens: batch.num_resident_tokens,
             num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
         });
