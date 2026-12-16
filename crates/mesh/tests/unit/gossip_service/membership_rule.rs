@@ -1928,3 +1928,80 @@ fn a_reply_as_this_node_dialed_before_a_pods_end_retires_no_discovery() {
     GossipController::record_in_table(&state, "m", &pending, &own);
     assert_eq!(state.read()["r1"], target);
 }
+
+/// The restart probe of the member the waiting pod's discovery answered as.
+fn restart_probe_of(state: &ClusterState, member: &str) -> NodeState {
+    use NodeStatus::{Alive, Leaving};
+
+    let leave = NodeState {
+        version: 6,
+        ..entry(member, ELSEWHERE, Leaving, None)
+    };
+    gossip(state, "m").merge_state(vec![leave]);
+    gossip(state, "m").merge_state(vec![entry(member, MOVED, Alive, None)]);
+    restart_targets(&state.read(), "m")
+        .find(|(held, _)| held.name == member)
+        .map(|(held, address)| NodeState {
+            address: address.to_string(),
+            ..held.clone()
+        })
+        .expect("a peer's report of a restart")
+}
+
+/// A waiting pod's end voids the probes of the member its discovery answered as, also
+/// those sent while it terminated, so a late reply cannot restore it.
+#[test]
+fn a_waiting_pods_end_voids_a_restart_probe_of_the_member_its_discovery_answered_as() {
+    for terminated_first in [false, true] {
+        let (state, members, _) = watched_pod();
+        let waiting = NodeState {
+            version: 9,
+            ..entry("r1", ANOTHER_POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![waiting.clone()]);
+        confirm(&state, &waiting, "Mesh_g", ELSEWHERE);
+        if terminated_first {
+            members.namesake_terminating("r1", vec![ANOTHER_POD.into()]);
+        }
+        let target = restart_probe_of(&state, "Mesh_g");
+        let pending = Probe::start(&target, &state.read(), "m");
+        members.namesake_ended("r1", vec![ANOTHER_POD.into()]);
+        let late = answer("Mesh_g", MOVED, NodeStatus::Alive);
+        let restored = GossipController::record_in_table(&state, "m", &pending, &late);
+        assert!(restored.is_none(), "terminated first: {terminated_first}");
+    }
+}
+
+/// A not-ready pod with no IP leaves a peer's discovery away from every socket its watch saw.
+#[test]
+fn a_pod_not_ready_with_no_ip_leaves_a_peers_discovery_elsewhere() {
+    let (state, members, _) = watched_pod();
+    let discovery = NodeState {
+        version: 9,
+        ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+    };
+    gossip(&state, "m").merge_state(vec![discovery.clone()]);
+    members.pod_not_ready_at("r1", None);
+    assert_eq!(state.read()["r1"], discovery);
+}
+
+/// A pod that answered as a member already leaving ends with that member's probes too.
+#[test]
+fn a_pods_end_voids_the_probes_of_a_leaving_member_it_answered_as() {
+    let (state, members, pod) = watched_pod();
+    let leave = NodeState {
+        version: 6,
+        ..entry("Mesh_a", ELSEWHERE, NodeStatus::Leaving, None)
+    };
+    gossip(&state, "m").merge_state(vec![leave.clone()]);
+    let probe = Probe::start(&pod, &state.read(), "m");
+    let reply = answer("Mesh_a", ELSEWHERE, NodeStatus::Leaving);
+    GossipController::record_in_table(&state, "m", &probe, &reply);
+    assert_eq!(state.read()["Mesh_a"], leave, "a leave already held");
+    let target = restart_probe_of(&state, "Mesh_a");
+    let pending = Probe::start(&target, &state.read(), "m");
+    members.pod_deleted("r1");
+    let late = answer("Mesh_a", MOVED, NodeStatus::Alive);
+    let restored = GossipController::record_in_table(&state, "m", &pending, &late);
+    assert!(restored.is_none());
+}

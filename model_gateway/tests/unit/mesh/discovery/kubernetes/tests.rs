@@ -1922,3 +1922,80 @@ fn a_waiting_pod_a_relist_has_not_listed_ends_only_when_the_list_completes() {
         assert_eq!(seen, (status as i32, address, version), "{case}");
     }
 }
+
+/// A holder replaced by a pod at this gateway's own socket is gone with its UID, so its
+/// late delete leaves the member standing.
+#[test]
+fn a_late_delete_of_a_holder_replaced_at_this_gateways_socket_ends_nothing() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, _) = router_namesakes();
+    let mut replacement = blue.clone();
+    replacement.metadata.uid = Some("uid-blue-after".into());
+    replacement.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+    let member = NodeState {
+        name: "r1".into(),
+        address: "10.1.0.1:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 9,
+        ..NodeState::default()
+    };
+    state.write().insert(member.name.clone(), member.clone());
+    for event in [Apply(replacement), Delete(blue)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    assert_eq!(state.read()["r1"], member);
+}
+
+/// A namesake's late delete after its namespace's pod moved to this gateway's own socket
+/// leaves a newer discovery at its old socket standing.
+#[test]
+fn a_late_delete_of_a_pod_replaced_at_this_gateways_socket_ends_nothing_under_a_namesake() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut replacement = blue.clone();
+    replacement.metadata.uid = Some("uid-blue-after".into());
+    replacement.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(blue.clone()), Apply(green), Apply(replacement)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let newer = NodeState {
+        name: "r1".into(),
+        address: "10.1.0.1:7100".into(),
+        status: NodeStatus::Alive as i32,
+        version: 9,
+        metadata: HashMap::from([("discovered".to_owned(), Vec::new())]),
+    };
+    state.write().insert(newer.name.clone(), newer.clone());
+    routers.apply_router_event(&Delete(blue), &config, &table, 7000);
+    assert_eq!(state.read()["r1"], newer);
+}
+
+/// This gateway's own pod, seen later with no IP, still takes no name from a namesake.
+#[test]
+fn this_gateways_pod_seen_with_no_ip_leaves_the_name_to_a_namesake() {
+    use Event::Apply;
+
+    let (config, blue, green) = router_namesakes();
+    let mut socketless = blue.clone();
+    socketless.status.as_mut().expect("pod status").pod_ip = None;
+    let state = table_with_this_gateway_at("10.1.0.1:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [Apply(blue), Apply(socketless), Apply(green)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let held = state
+        .read()
+        .get("r1")
+        .map(|held| (status_of(held), held.address.clone()));
+    assert_eq!(held, Some((NodeStatus::Alive, "10.1.0.2:7100".to_owned())));
+}

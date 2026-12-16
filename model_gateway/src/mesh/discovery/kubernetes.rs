@@ -167,7 +167,7 @@ impl WatchedPod {
             .filter_map(|seen| pod_socket(seen, name, config, default_mesh_port))
             .collect();
         sockets.extend(carried.filter(|socket| !sockets.contains(socket)));
-        self.end_namesake_at(sockets, name, members);
+        self.end_namesake_at(sockets, false, name, members);
     }
 
     /// Moves the holder's pod to `socket`. A waiting pod seen there has left it, so it ends
@@ -190,10 +190,12 @@ impl WatchedPod {
         self.socket = socket.or(self.socket);
     }
 
-    /// Ends a waiting pod at `sockets`, but for the one the holder's pod has since taken.
+    /// Ends a waiting pod, `terminating` or gone, at `sockets`, but for the one the
+    /// holder's pod has since taken.
     fn end_namesake_at(
         &self,
         sockets: impl IntoIterator<Item = SocketAddr>,
+        terminating: bool,
         name: &str,
         members: &MemberTable,
     ) {
@@ -202,9 +204,15 @@ impl WatchedPod {
             .filter(|socket| Some(*socket) != self.socket)
             .map(|socket| socket.to_string())
             .collect();
-        if !sockets.is_empty() {
-            log_pod_change(name, members.namesake_ended(name, sockets));
+        if sockets.is_empty() {
+            return;
         }
+        let written = if terminating {
+            members.namesake_terminating(name, sockets)
+        } else {
+            members.namesake_ended(name, sockets)
+        };
+        log_pod_change(name, written);
     }
 }
 
@@ -214,6 +222,9 @@ struct RouterPods {
     /// Pods waiting for a name no pod holds, in the order they came, until a relist under
     /// way lists them or completes without them.
     unlisted_waiting: HashMap<String, Vec<Pod>>,
+    /// The namespace and UID of the pod of each name last seen at this gateway's own
+    /// socket, which holds no name: a delete of an earlier pod there ends nothing.
+    pods_at_this_gateway: HashMap<String, (Option<String>, String)>,
     ready: HashSet<String>,
     listed: bool,
     stated: Option<NonZeroU32>,
@@ -325,9 +336,15 @@ impl RouterPods {
             return;
         };
         let socket = pod_socket(pod, name, config, default_mesh_port);
-        let at_this_gateway =
-            socket.is_some_and(|socket| members.is_own_address(&socket.to_string()));
         let namespace = &pod.metadata.namespace;
+        let deleted = matches!(event, Event::Delete(_));
+        let replaced_here = self.replaced_at_this_gateway(name, namespace.as_deref(), uid);
+        let at_this_gateway =
+            self.at_this_gateway(name, namespace.as_deref(), uid, socket, members);
+        if at_this_gateway && !deleted {
+            let seen = (namespace.clone(), uid.clone());
+            self.pods_at_this_gateway.insert(name.to_owned(), seen);
+        }
         // A sight of a pod while unlisted pods wait for its name ends its earlier sight's
         // socket if it moved or replaced that UID, and ends there a waiting pod seen at its
         // socket. It takes the name if it can, and the others wait behind it.
@@ -379,12 +396,10 @@ impl RouterPods {
             .filter(|held| held.namespace != *namespace)
         {
             let waits = |seen: &Pod| seen.metadata.namespace == *namespace;
-            let replaced = holder
-                .namesakes
-                .iter()
-                .rfind(|seen| waits(seen))
-                .is_some_and(|seen| seen.metadata.uid.as_ref() != Some(uid));
-            let deleted = matches!(event, Event::Delete(_));
+            let replaced = match holder.namesakes.iter().rfind(|seen| waits(seen)) {
+                Some(seen) => seen.metadata.uid.as_ref() != Some(uid),
+                None => replaced_here,
+            };
             // A late delete of a pod already replaced ends nothing.
             if replaced && deleted {
                 return;
@@ -429,7 +444,8 @@ impl RouterPods {
             let left = seen_at.filter(|&at| socket != Some(at));
             let ending = pod.metadata.deletion_timestamp.is_some();
             let ends_here = socket.filter(|&at| ending && (seen_at != Some(at) || !was_ending));
-            holder.end_namesake_at(left.into_iter().chain(ends_here), name, members);
+            holder.end_namesake_at(left, false, name, members);
+            holder.end_namesake_at(ends_here, true, name, members);
             match seen {
                 Some(at) => holder.namesakes[at].clone_from(pod),
                 None => holder.namesakes.push(pod.clone()),
@@ -442,8 +458,7 @@ impl RouterPods {
         // no name and waits for none. It hands on a name it took before it had a socket,
         // as does a pod it replaced. A pod seen first at another socket is followed there.
         if at_this_gateway && !held.is_some_and(|held| !replaced && held.socket.is_some()) {
-            let late_delete = replaced && matches!(event, Event::Delete(_));
-            if held.is_some() && !late_delete {
+            if held.is_some() && !(replaced && deleted) {
                 members.pod_replaced(name);
                 self.hand_on(name, config, members, default_mesh_port);
             }
@@ -453,8 +468,8 @@ impl RouterPods {
         // socket seen while it terminates, and when a delete or a complete list
         // confirms it gone. Each report voids the probes sent before it, so the
         // mesh ends a terminating pod at a socket once, however often it is seen there.
-        if matches!(event, Event::Delete(_)) {
-            if !replaced {
+        if deleted {
+            if !replaced && !(held.is_none() && replaced_here) {
                 // A socket first seen at the delete is reported too, so the end reaches it.
                 let unseen = socket.filter(|&at| held.is_none_or(|held| held.socket != Some(at)));
                 if let Some(socket) = unseen {
@@ -512,6 +527,33 @@ impl RouterPods {
             None => members.pod_not_ready_at(name, socket.map(|socket| socket.to_string())),
         };
         log_pod_change(name, written);
+    }
+
+    /// Whether the pod is at this gateway's own socket or, with no socket, its UID was
+    /// last seen there: this gateway's own pod keeps no name while its IP is unknown.
+    fn at_this_gateway(
+        &self,
+        name: &str,
+        namespace: Option<&str>,
+        uid: &str,
+        socket: Option<SocketAddr>,
+        members: &MemberTable,
+    ) -> bool {
+        match socket {
+            Some(socket) => members.is_own_address(&socket.to_string()),
+            None => self
+                .pods_at_this_gateway
+                .get(name)
+                .is_some_and(|(seen_in, seen)| seen_in.as_deref() == namespace && seen == uid),
+        }
+    }
+
+    /// Whether another UID of the pod `name` in `namespace` was seen at this gateway's
+    /// socket since: a late delete of this one ends nothing.
+    fn replaced_at_this_gateway(&self, name: &str, namespace: Option<&str>, uid: &str) -> bool {
+        self.pods_at_this_gateway
+            .get(name)
+            .is_some_and(|(seen_in, seen)| seen_in.as_deref() == namespace && seen != uid)
     }
 
     /// Ends the deleted pod that holds `name` and hands the name on.
