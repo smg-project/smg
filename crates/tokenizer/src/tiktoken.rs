@@ -2112,20 +2112,20 @@ impl TokenizerTrait for TiktokenTokenizer {
                          checkpoint (its config.json names no architecture it has one for)",
                     ));
                 }
-                Renderer::KimiK25Tools if !self.chat_template.has_jinja() => {
+                Renderer::KimiK25Tools if !self.chat_template.renders_without_tools() => {
                     return Err(Error::msg(
                         "chat renderer `encoder`: Kimi-K2.5's prompt encoder renders through \
-                         the checkpoint's chat template, and the checkpoint has none and none \
-                         was given (--chat-template)",
+                         the checkpoint's chat template, and the checkpoint has none for a \
+                         request without tools and none was given (--chat-template)",
                     ));
                 }
                 Renderer::KimiK25Tools | Renderer::KimiXtml(_) => {}
             },
             ChatRenderer::Template => {
-                if !self.chat_template.has_jinja() {
+                if !self.chat_template.renders_without_tools() {
                     return Err(Error::msg(
-                        "chat renderer `template`: the checkpoint has no chat template and \
-                         none was given (--chat-template)",
+                        "chat renderer `template`: the checkpoint has no chat template for a \
+                         request without tools and none was given (--chat-template)",
                     ));
                 }
                 if !matches!(self.renderer, Renderer::Jinja) {
@@ -2473,6 +2473,24 @@ mod tests {
                 .unwrap(),
             "[user]Hi"
         );
+
+        // A configuration that names only a `tool_use` template has none for
+        // a request without tools: `encoder` refuses the K2.5 checkpoint, and
+        // `template` a checkpoint of any architecture.
+        let tool_use_only =
+            r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools | length }}"}]}"#;
+        for (model_config, choice) in [
+            (Some(k25), ChatRenderer::Encoder),
+            (None, ChatRenderer::Template),
+        ] {
+            let dir = write_minimal_tiktoken_dir(tool_use_only, model_config);
+            let mut tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            let err = tokenizer.select_chat_renderer(choice).unwrap_err();
+            assert!(
+                err.to_string().contains("for a request without tools"),
+                "{choice}: {err}"
+            );
+        }
     }
 
     /// The tiktoken loader reads a configuration's named templates the same

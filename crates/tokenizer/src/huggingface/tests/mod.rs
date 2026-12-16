@@ -992,6 +992,42 @@ fn a_glm53_replacement_template_follows_the_chat_renderer_choice() {
     assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
 }
 
+/// `template` refuses at load a checkpoint whose configuration names only a
+/// `tool_use` template: a request without tools would have no template to
+/// render through. With a default template beside it, the choice stands.
+#[test]
+fn the_template_choice_refuses_a_checkpoint_with_only_a_tool_use_template() {
+    for (templates, refused) in [
+        (json!([{"name": "tool_use", "template": "tools"}]), true),
+        (
+            json!([
+                {"name": "default", "template": "plain"},
+                {"name": "tool_use", "template": "tools"}
+            ]),
+            false,
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let tokenizer_path = temp.path().join("tokenizer.json");
+        fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+        fs::write(
+            temp.path().join("tokenizer_config.json"),
+            json!({"chat_template": templates}).to_string(),
+        )
+        .unwrap();
+        let mut tokenizer =
+            HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+        let chosen = tokenizer.select_chat_renderer(ChatRenderer::Template);
+        assert_eq!(chosen.is_err(), refused, "{templates}: {chosen:?}");
+        if let Err(err) = chosen {
+            assert!(
+                err.to_string().contains("for a request without tools"),
+                "{err}"
+            );
+        }
+    }
+}
+
 /// The loader reads a configuration's named templates: `default` renders
 /// a plain request, `tool_use` one that declares tools; a template file
 /// beside the checkpoint (or the operator's) stands alone for both.

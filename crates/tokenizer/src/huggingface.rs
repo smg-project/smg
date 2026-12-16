@@ -4415,10 +4415,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 }
             }
             ChatRenderer::Template => {
-                if !self.chat_template.has_jinja() {
+                if !self.chat_template.renders_without_tools() {
                     return Err(Error::msg(
-                        "chat renderer `template`: the checkpoint has no chat template and \
-                         none was given (--chat-template)",
+                        "chat renderer `template`: the checkpoint has no chat template for a \
+                         request without tools and none was given (--chat-template)",
                     ));
                 }
                 self.renderer = Renderer::Jinja;

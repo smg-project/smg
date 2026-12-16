@@ -4922,6 +4922,13 @@ impl ChatTemplateState {
         self.env.is_some() || self.tool_use.is_some() || self.processor.is_some()
     }
 
+    /// Whether a request that declares no tools has a Jinja template to
+    /// render through: the default one, or the processor's. A configuration
+    /// that names only a `tool_use` template has neither.
+    pub(crate) fn renders_without_tools(&self) -> bool {
+        self.template_for_tools(false).env.is_some()
+    }
+
     pub(crate) fn set_python_fallback(
         &self,
         result: Result<PythonChatRenderer, PythonChatFailure>,
