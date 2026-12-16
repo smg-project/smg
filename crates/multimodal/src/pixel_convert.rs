@@ -1854,6 +1854,32 @@ mod avx2 {
     }
 
     impl Bf16Rgb {
+        /// Constants of the formula for one scale, per-channel offset, and
+        /// per-channel reciprocal.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn new(scale: f32, offset: [f32; 3], reciprocal: [f32; 3]) -> Self {
+            let [red, green, blue] = offset;
+            let offset = [
+                _mm256_set1_ps(red),
+                _mm256_set1_ps(green),
+                _mm256_set1_ps(blue),
+            ];
+            let [red, green, blue] = reciprocal;
+            let reciprocal = [
+                _mm256_set1_ps(red),
+                _mm256_set1_ps(green),
+                _mm256_set1_ps(blue),
+            ];
+            Self {
+                masks: bytemuck::must_cast(GATHER),
+                scale: _mm256_set1_ps(scale),
+                offset,
+                reciprocal,
+                bias: _mm256_set1_epi32(0x8000),
+            }
+        }
+
         /// The three channels' words for sixteen interleaved pixels.
         #[inline]
         #[target_feature(enable = "avx2")]
@@ -1922,25 +1948,7 @@ mod avx2 {
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
-        let [red, green, blue] = offset;
-        let offset = [
-            _mm256_set1_ps(red),
-            _mm256_set1_ps(green),
-            _mm256_set1_ps(blue),
-        ];
-        let [red, green, blue] = reciprocal;
-        let reciprocal = [
-            _mm256_set1_ps(red),
-            _mm256_set1_ps(green),
-            _mm256_set1_ps(blue),
-        ];
-        let formula = Bf16Rgb {
-            masks: bytemuck::must_cast(GATHER),
-            scale: _mm256_set1_ps(scale),
-            offset,
-            reciprocal,
-            bias: _mm256_set1_epi32(0x8000),
-        };
+        let formula = Bf16Rgb::new(scale, offset, reciprocal);
         layout.rows(dst, rgb, pad, |cells, pixels| {
             write_bf16_gathered(cells, pixels, &formula);
         });
@@ -1963,25 +1971,7 @@ mod avx2 {
         if dst.is_empty() {
             return;
         }
-        let [red, green, blue] = offset;
-        let offset = [
-            _mm256_set1_ps(red),
-            _mm256_set1_ps(green),
-            _mm256_set1_ps(blue),
-        ];
-        let [red, green, blue] = reciprocal;
-        let reciprocal = [
-            _mm256_set1_ps(red),
-            _mm256_set1_ps(green),
-            _mm256_set1_ps(blue),
-        ];
-        let formula = Bf16Rgb {
-            masks: bytemuck::must_cast(GATHER),
-            scale: _mm256_set1_ps(scale),
-            offset,
-            reciprocal,
-            bias: _mm256_set1_epi32(0x8000),
-        };
+        let formula = Bf16Rgb::new(scale, offset, reciprocal);
         let (red, rest) = dst.split_at_mut(plane_bytes);
         let (green, blue) = rest.split_at_mut(plane_bytes);
         write_bf16_gathered([red, green, blue], rgb, &formula);
