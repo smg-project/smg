@@ -664,6 +664,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             // ranks, not which worker they came from.
             worker: None,
             worker_type: None,
+            is_placeholder: load.is_placeholder,
             dp_rank: load.dp_rank,
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
@@ -723,6 +724,7 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             loads: resp.loads.into_iter().map(Into::into).collect(),
             aggregate,
             sampled_at: None,
+            dp_rank_count_unverified: !resp.dp_rank_count_verified,
         }
     }
 }
@@ -1334,5 +1336,36 @@ mod tests {
         use crate::sglang_managed::Limits;
 
         assert!(GENERATE_MAX_DECODING_MESSAGE_SIZE > Limits::default().manifest_bytes);
+    }
+
+    #[test]
+    fn get_loads_response_fails_closed_without_verified_bit() {
+        let legacy = proto::GetLoadsResponse {
+            dp_rank_count: 1,
+            loads: vec![proto::SchedulerLoad {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            }],
+            dp_rank_count_verified: false,
+            ..Default::default()
+        };
+        let legacy_converted = openai_protocol::worker::WorkerLoadResponse::from(legacy);
+        assert!(legacy_converted.dp_rank_count_unverified);
+        assert_eq!(legacy_converted.verified_dp_rank_count(), None);
+
+        let verified = proto::GetLoadsResponse {
+            dp_rank_count: 1,
+            loads: vec![proto::SchedulerLoad {
+                dp_rank: 0,
+                max_total_num_tokens: 4_000,
+                ..Default::default()
+            }],
+            dp_rank_count_verified: true,
+            ..Default::default()
+        };
+        let verified_converted = openai_protocol::worker::WorkerLoadResponse::from(verified);
+        assert!(!verified_converted.dp_rank_count_unverified);
+        assert_eq!(verified_converted.verified_dp_rank_count(), Some(1));
     }
 }
