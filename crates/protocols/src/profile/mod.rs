@@ -442,7 +442,8 @@ impl ProviderProfile {
     /// Only message-level extension structs
     /// are covered; see the module docs. Dropped extensions are logged once
     /// per request. The profile then applies its contract defaults to fields
-    /// the client omitted.
+    /// the client omitted. Under DeepSeek it also rewrites the request as
+    /// DeepSeek's API reads it (see `deepseek::normalize_chat`).
     pub fn normalize_chat(self, req: &mut ChatCompletionRequest) {
         match self {
             ProviderProfile::Minimax => minimax::normalize_chat(req),

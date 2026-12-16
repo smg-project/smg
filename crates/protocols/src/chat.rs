@@ -1265,8 +1265,9 @@ impl Normalizable for ChatCompletionRequest {
     /// Normalize the request:
     /// 1. Apply the profile's rewrites to the request as the client sent it,
     ///    before any migration: drop message extensions that belong to another
-    ///    provider's profile and merge MiniMax `root` messages into one
-    ///    leading root (see [`ProviderProfile::normalize_chat`])
+    ///    provider's profile, merge MiniMax `root` messages into one leading
+    ///    root, and under DeepSeek rewrite the request as DeepSeek's API reads
+    ///    it (see [`ProviderProfile::normalize_chat`])
     /// 2. Migrate deprecated fields to their replacements
     /// 3. Clear deprecated fields and log warnings
     /// 4. Apply OpenAI defaults for tool_choice

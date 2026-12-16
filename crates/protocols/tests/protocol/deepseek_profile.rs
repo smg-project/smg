@@ -596,46 +596,60 @@ fn deepseek_sampling_and_length_fields_leave_the_profile_as_the_client_wrote_the
 /// deepseek-v4-pro counts the parts `["Hello\n ", "world"]` one prompt token
 /// above a single newline's join: 8 instead of 7 in a user message, measured
 /// 2026-12-15, and the same step in a system, an assistant and a tool
-/// message, measured 2026-12-16. Before, the parts reached the V4 prompt
-/// joined by a single newline.
+/// message, measured 2026-12-16. An empty list reads as the empty text, an
+/// empty part keeps its place between blank lines, and a list that holds a
+/// part of an unknown type stays as sent.
 #[test]
 fn deepseek_joins_a_messages_text_parts_with_a_blank_line_in_every_role() {
     let text = |text: &str| json!({"type": "text", "text": text});
     let parts = |first: &str, second: &str| json!([text(first), text(second)]);
     let call = json!([{"id": "call_1", "type": "function",
         "function": {"name": "get_time", "arguments": "{}"}}]);
-    // Each role in a request of its own, the parts at a known place.
+    let with_unknown = json!([text("a"), {"type": "file", "file": {"file_id": "file-1"}}]);
+    // Each role in a request of its own, the parts at a known place, with
+    // the content the message reads as.
     let cases = [
         (
             json!([{"role": "system", "content": parts("S1", "S2")},
                 {"role": "user", "content": "q"}]),
             0,
-            "S1\n\nS2",
+            json!("S1\n\nS2"),
         ),
         (
             json!([{"role": "developer", "content": parts("D1", "D2")},
                 {"role": "user", "content": "q"}]),
             0,
-            "D1\n\nD2",
+            json!("D1\n\nD2"),
         ),
         (
             json!([{"role": "user", "content": parts("Hello\n ", "world")}]),
             0,
-            "Hello\n \n\nworld",
+            json!("Hello\n \n\nworld"),
         ),
         (
             json!([{"role": "user", "content": "q"},
                 {"role": "assistant", "content": parts("A1", "A2")},
                 {"role": "user", "content": "q2"}]),
             1,
-            "A1\n\nA2",
+            json!("A1\n\nA2"),
         ),
         (
             json!([{"role": "user", "content": "q"},
                 {"role": "assistant", "content": "", "tool_calls": call},
                 {"role": "tool", "tool_call_id": "call_1", "content": parts("T1", "T2")}]),
             2,
-            "T1\n\nT2",
+            json!("T1\n\nT2"),
+        ),
+        (json!([{"role": "user", "content": []}]), 0, json!("")),
+        (
+            json!([{"role": "user", "content": parts("", "a")}]),
+            0,
+            json!("\n\na"),
+        ),
+        (
+            json!([{"role": "user", "content": with_unknown}]),
+            0,
+            with_unknown.clone(),
         ),
     ];
     for model in [
@@ -645,14 +659,13 @@ fn deepseek_joins_a_messages_text_parts_with_a_blank_line_in_every_role() {
         "deepseek-flash",
         "deepseek-v4.1-flash",
     ] {
-        for (messages, index, joined) in &cases {
+        for (messages, index, reads_as) in &cases {
             let mut req = request(json!({"model": model, "messages": messages}));
             assert!(req.validate().is_ok(), "{model} {messages}");
             let body = serde_json::to_value(&req).unwrap();
             assert_eq!(
-                body["messages"][index]["content"],
-                json!(joined),
-                "{model}: the parts read as one text joined by a blank line, {messages}"
+                &body["messages"][index]["content"], reads_as,
+                "{model}: the content as DeepSeek's API reads it, {messages}"
             );
             req.normalize();
             assert_eq!(
