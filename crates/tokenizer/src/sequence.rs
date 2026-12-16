@@ -17,6 +17,7 @@ use crate::{
 #[inline(never)]
 fn byte_fallback_stream(
     tokenizer: &Arc<dyn TokenizerTrait>,
+    seed: &[TokenIdType],
     skip_special_tokens: bool,
     eager_stop_matching: bool,
 ) -> Option<Box<dyn IncrementalDecoder>> {
@@ -32,11 +33,17 @@ fn byte_fallback_stream(
         }
         return None;
     };
+    let tail = if seed.is_empty() {
+        None
+    } else {
+        Some(table.seeded_plain_tail(seed, skip_special_tokens)?)
+    };
     Some(Box::new(ByteFallbackStream::new(
         Arc::clone(table),
         Arc::clone(tokenizer),
         skip_special_tokens,
         eager_stop_matching,
+        tail,
     )))
 }
 
@@ -121,7 +128,7 @@ impl Sequence {
         Self {
             incremental: tokenizer
                 .sequence_decoder(skip_special_tokens)
-                .or_else(|| byte_fallback_stream(&tokenizer, skip_special_tokens, false)),
+                .or_else(|| byte_fallback_stream(&tokenizer, &[], skip_special_tokens, false)),
             eager_stop_matching: false,
             seeded: false,
             prefix_mismatches: 0,
@@ -141,7 +148,7 @@ impl Sequence {
         Self {
             incremental: tokenizer
                 .sequence_decoder(skip_special_tokens)
-                .or_else(|| byte_fallback_stream(&tokenizer, skip_special_tokens, true)),
+                .or_else(|| byte_fallback_stream(&tokenizer, &[], skip_special_tokens, true)),
             eager_stop_matching: true,
             seeded: false,
             prefix_mismatches: 0,
@@ -166,18 +173,16 @@ impl Sequence {
         skip_special_tokens: bool,
     ) -> Self {
         let len = token_ids.len();
-        let mut incremental = tokenizer
-            .sequence_decoder(skip_special_tokens)
-            .or_else(|| byte_fallback_stream(&tokenizer, skip_special_tokens, false));
+        let mut incremental = tokenizer.sequence_decoder(skip_special_tokens);
         // Position the decoder after non-empty seed tokens; their text is not
-        // emitted. Testing `len != 0` first keeps an empty seed off the seeded
-        // road without duplicating construction and losing caller inlining.
-        if len != 0
-            && incremental
-                .as_mut()
-                .is_some_and(|decoder| decoder.seed(&token_ids).is_err())
-        {
-            incremental = None;
+        // emitted. Branching on `incremental` once keeps non-byte-fallback
+        // families from re-testing `Option` on seeded construction (`len != 0`).
+        if let Some(decoder) = incremental.as_mut() {
+            if len != 0 && decoder.seed(&token_ids).is_err() {
+                incremental = None;
+            }
+        } else {
+            incremental = byte_fallback_stream(&tokenizer, &token_ids, skip_special_tokens, false);
         }
         Self {
             incremental,
@@ -347,10 +352,8 @@ impl Sequence {
     #[inline]
     pub fn prefix_mismatches(&self) -> u32 {
         if self.prefix_mismatches == 0 {
-            if let Some(decoder) = self.incremental.as_deref() {
-                return stream_mismatches(
-                    decoder as *const dyn IncrementalDecoder as *const () as usize,
-                );
+            if let Some(d) = self.incremental.as_deref() {
+                return stream_mismatches(std::ptr::from_ref(d).cast::<()>() as usize);
             }
         }
         self.prefix_mismatches

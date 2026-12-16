@@ -489,6 +489,29 @@ impl PieceTable {
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
     }
 
+    /// Maximum trailing skipped tokens [`Self::seeded_plain_tail`] walks past
+    /// to locate a plain anchor; deeper skipped tails stay on `Sequence`'s
+    /// window in O(1).
+    const MAX_SEED_SKIP: usize = 16;
+
+    /// Last non-skipped token in `ids` when it is a packed plain piece within
+    /// [`Self::MAX_SEED_SKIP`] skipped tokens of the end; `None` for a byte,
+    /// `*_ODD`, overflow, or deeper/all-skipped tail so `Sequence` keeps its
+    /// own window with zero copy and zero extra memory.
+    pub(crate) fn seeded_plain_tail(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+    ) -> Option<TokenIdType> {
+        let limit = active_plain_limit(skip_special_tokens);
+        for &id in ids.iter().rev().take(Self::MAX_SEED_SKIP + 1) {
+            if !self.skips(id, skip_special_tokens) {
+                return (self.entry(id).flag().wrapping_sub(TEXT_PLAIN) < limit).then_some(id);
+            }
+        }
+        None
+    }
+
     /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
     /// among the ids: a special token the decode strips under
     /// `skip_special_tokens`, or an id the vocabulary has no token for.
@@ -566,11 +589,7 @@ const STREAM_WINDOW: u8 = 2;
 /// `TEXT_PLAIN` and `SPECIAL_PLAIN` (`skip = false`).
 #[inline(always)]
 const fn active_plain_limit(skip_special_tokens: bool) -> u8 {
-    if skip_special_tokens {
-        1
-    } else {
-        2
-    }
+    2 - (skip_special_tokens as u8)
 }
 
 const _: () = assert!(SPECIAL_PLAIN == TEXT_PLAIN + 1);
@@ -586,7 +605,7 @@ static STREAM_MISMATCH_MAP: Mutex<Option<FxHashMap<usize, u32>>> = Mutex::new(No
 fn record_stream_mismatch(addr: usize, count: u32) {
     let mut guard = STREAM_MISMATCH_MAP
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let map = guard.get_or_insert_with(FxHashMap::default);
     if map.insert(addr, count).is_none() {
         LIVE_STREAM_MISMATCHES.fetch_add(1, Ordering::Relaxed);
@@ -598,11 +617,9 @@ fn record_stream_mismatch(addr: usize, count: u32) {
 fn clear_stream_mismatch(addr: usize) {
     let mut guard = STREAM_MISMATCH_MAP
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        if map.remove(&addr).is_some() {
-            LIVE_STREAM_MISMATCHES.fetch_sub(1, Ordering::Relaxed);
-        }
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_mut().and_then(|map| map.remove(&addr)).is_some() {
+        LIVE_STREAM_MISMATCHES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -612,10 +629,9 @@ pub(crate) fn stream_mismatches(addr: usize) -> u32 {
     if LIVE_STREAM_MISMATCHES.load(Ordering::Relaxed) == 0 {
         return 0;
     }
-    let guard = STREAM_MISMATCH_MAP
+    STREAM_MISMATCH_MAP
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .and_then(|map| map.get(&addr).copied())
         .unwrap_or(0)
@@ -625,6 +641,7 @@ pub(crate) fn stream_mismatches(addr: usize) -> u32 {
 /// lost runs, U+FFFD pieces, overflow spans); kept allocated across
 /// `STREAM_WINDOW -> STREAM_FAST` transitions so steady-state alternating byte
 /// runs perform zero heap allocations.
+#[derive(Default)]
 struct BfWindow {
     token_ids: Vec<TokenIdType>,
     cached_prefix: String,
@@ -632,14 +649,6 @@ struct BfWindow {
 }
 
 impl BfWindow {
-    fn new() -> Self {
-        Self {
-            token_ids: Vec::new(),
-            cached_prefix: String::new(),
-            prefix_index: 0,
-        }
-    }
-
     fn clear(&mut self) {
         self.token_ids.clear();
         self.cached_prefix.clear();
@@ -685,18 +694,28 @@ impl ByteFallbackStream {
         tokenizer: Arc<dyn TokenizerTrait>,
         skip_special_tokens: bool,
         eager_stop_matching: bool,
+        seeded_tail: Option<TokenIdType>,
     ) -> Self {
+        let (state, fast_limit, last_id, seeded) =
+            seeded_tail.map_or((STREAM_EMPTY, 0, 0, false), |id| {
+                (
+                    STREAM_FAST,
+                    active_plain_limit(skip_special_tokens),
+                    id,
+                    true,
+                )
+            });
         Self {
             table,
             tokenizer,
             window: None,
-            last_id: 0,
+            last_id,
             mismatches: 0,
-            state: STREAM_EMPTY,
-            fast_limit: 0,
+            state,
+            fast_limit,
             skip_special_tokens,
             eager_stop_matching,
-            seeded: false,
+            seeded,
         }
     }
 
@@ -719,7 +738,9 @@ impl ByteFallbackStream {
                     }
                     // Lone `" "` under `Strip(" ", 1, 0)` holds `[token_id]`
                     // with an empty prefix without a render.
-                    let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+                    let w = self
+                        .window
+                        .get_or_insert_with(|| Box::new(BfWindow::default()));
                     w.clear();
                     w.token_ids.push(token_id);
                     self.state = STREAM_WINDOW;
@@ -729,7 +750,9 @@ impl ByteFallbackStream {
                 if self.table.skips(token_id, skip) {
                     return Ok(false);
                 }
-                let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+                let w = self
+                    .window
+                    .get_or_insert_with(|| Box::new(BfWindow::default()));
                 w.clear();
                 self.state = STREAM_WINDOW;
                 self.fast_limit = 0;
@@ -738,7 +761,9 @@ impl ByteFallbackStream {
                 if self.table.skips(token_id, skip) {
                     return Ok(false);
                 }
-                let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+                let w = self
+                    .window
+                    .get_or_insert_with(|| Box::new(BfWindow::default()));
                 w.clear();
                 let last_entry = self.table.entry(self.last_id);
                 let last_text = self.table.packed_text_of(last_entry);
@@ -764,7 +789,9 @@ impl ByteFallbackStream {
         }
 
         let addr = std::ptr::from_ref(self) as usize;
-        let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
+        let w = self
+            .window
+            .get_or_insert_with(|| Box::new(BfWindow::default()));
         let step = self.tokenizer.decode_step_into(
             token_id,
             &mut w.token_ids,
@@ -877,15 +904,15 @@ impl IncrementalDecoder for ByteFallbackStream {
 
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         self.reset();
-        if ids.is_empty() {
-            return Ok(());
+        if !ids.is_empty() {
+            let Some(tail_id) = self.table.seeded_plain_tail(ids, self.skip_special_tokens) else {
+                anyhow::bail!("byte-fallback seed tail requires window decode");
+            };
+            self.last_id = tail_id;
+            self.state = STREAM_FAST;
+            self.fast_limit = active_plain_limit(self.skip_special_tokens);
+            self.seeded = true;
         }
-        let w = self.window.get_or_insert_with(|| Box::new(BfWindow::new()));
-        w.token_ids.extend_from_slice(ids);
-        w.prefix_index = ids.len();
-        self.state = STREAM_WINDOW;
-        self.fast_limit = 0;
-        self.seeded = true;
         Ok(())
     }
 }
