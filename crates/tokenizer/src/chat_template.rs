@@ -169,25 +169,25 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
 }
 
 /// The boolean thinking switch the template's text names, and its default:
-/// `enable_thinking` where the template mentions it and reads it from its
-/// context (`reads`, see [`ContextNames`]), else `thinking` where it reads
-/// that (`set enable_thinking = thinking | default(true)` reads `thinking`
-/// alone); none where the text names neither, or the template reads neither
-/// from its context.
+/// `enable_thinking` where the template mentions it, else a `thinking`
+/// variable it reads; none where it names neither, or reads neither from its
+/// context (`reads`, see [`ContextNames`]).
 fn boolean_thinking_switch(
     template: &str,
     reads: &dyn Fn(&str) -> bool,
 ) -> (ThinkingToggle, Option<ThinkingKeyName>) {
-    let names_enable_thinking = template.contains("enable_thinking");
-    if !names_enable_thinking && !mentions_thinking_variable(template) {
+    let has_enable_thinking = template.contains("enable_thinking") && reads("enable_thinking");
+    let has_thinking_var = mentions_thinking_variable(template) && reads("thinking");
+
+    if !has_enable_thinking && !has_thinking_var {
         return (ThinkingToggle::None, None);
     }
-    let key_name = if names_enable_thinking && reads("enable_thinking") {
+
+    // At least one must be true — both false returned ThinkingToggle::None above.
+    let key_name = if has_enable_thinking {
         ThinkingKeyName::EnableThinking
-    } else if reads("thinking") {
-        ThinkingKeyName::Thinking
     } else {
-        return (ThinkingToggle::None, None);
+        ThinkingKeyName::Thinking
     };
 
     // Check if the template explicitly defaults thinking to false/off.
