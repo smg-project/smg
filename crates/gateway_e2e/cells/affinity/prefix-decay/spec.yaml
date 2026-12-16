@@ -1,0 +1,26 @@
+# Two gRPC workers publish KV cache events: `a` holds 10 blocks (160 tokens)
+# and `b` holds 5 blocks (80 tokens). With decay 4.0 and heavy waiting uncached
+# tokens on `a`, `a`'s decayed standing drops below `b`'s so `b` wins despite
+# holding fewer blocks.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=65536, max_context_length=49152]
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { decay: 4.0, source: index }
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=49152]
+    profile: pinned
+  - match: { model: "*" }
+    profile: cache

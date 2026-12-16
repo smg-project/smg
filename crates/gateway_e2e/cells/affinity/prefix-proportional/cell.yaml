@@ -1,0 +1,49 @@
+shows: Under prefix-affinity with proportional scoring, a runner-up KV-cache holder with light load beats a cold idle worker where collapsing runner-ups to 0.5 would pick the cold worker.
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "49152", --engine, realistic]
+  - name: c
+    wire: grpc
+    args: [--context-length, "32768", --engine, realistic]
+
+script:
+  # Prime `a` with 10 blocks (160 tokens) and `b` with the first 8 blocks (128 tokens).
+  - send:
+      as: warm-a
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
+  - send:
+      as: warm-b
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 8 }
+  # `a` is heavily loaded (least-load ~ 0), `b` lightly loaded (~ 0.9), `c` idle (1.0).
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8, num_waiting_uncached_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 10000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: b, waiting: 1 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  # `a`: 1.0 + 0.0 = 1.0. `c`: 0.5 + 1.0 = 1.5.
+  # `b`: proportional gives 0.9 + ~0.9 = 1.8 (> c); flat gives 0.5 + ~0.9 = 1.4 (< c).
+  - send:
+      as: probe
+      count: 4
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+
+expect:
+  - answers: { of: warm-a, status: 200, worker: { a: 1 } }
+  - answers: { of: warm-b, status: 200, worker: { b: 1 } }
+  - answers: { of: probe, status: 200, worker: { b: 4 } }
+  - received: { a: 1, b: 5, c: 0 }

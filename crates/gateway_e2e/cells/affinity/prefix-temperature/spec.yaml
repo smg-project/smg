@@ -1,0 +1,25 @@
+# Two gRPC workers hold different prefix depths: `a` holds 10 blocks and `b`
+# holds 5 blocks. At temperature 10.0 prefix-affinity draws between both
+# holders instead of sending every request to the deepest holder `a`.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=65536, max_context_length=49152]
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { temperature: 10.0, source: index }
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=49152]
+    profile: pinned
+  - match: { model: "*" }
+    profile: cache
