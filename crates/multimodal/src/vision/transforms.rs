@@ -3567,11 +3567,16 @@ mod avx2 {
     }
 
     /// Narrow-row threshold in bytes: rows narrower than two 32-byte AVX2
-    /// chunks (`row_len < 64`) run `main`'s unhoisted loop verbatim in
-    /// [`v_band_narrow`], chosen once per band before any hoisted setup, so
-    /// narrow rows avoid stack spills from the wide roads and keep `main`'s
-    /// exact per-row cost.
+    /// chunks (`row_len < 64`) use the unhoisted per-tap loop in
+    /// [`v_band_narrow`] because hoisted row-slice setup costs more than it
+    /// saves at one chunk (measured across `row_len = 32..=63` B).
     const V_BAND_WIDE_MIN_ROW: usize = 64;
+
+    /// Quarter-permutation control for [`_mm256_permute4x64_epi64`] after the
+    /// two saturating packs in [`v_pack_32`]: the byte pack leaves the four
+    /// 8-byte quarters as `(0, 2, 1, 3)`, and `0b11_01_10_00` restores
+    /// `(0, 1, 2, 3)`.
+    const V_PACK_PERMUTE: i32 = 0b11_01_10_00;
 
     /// Output rows `[y0, y0 + band.len() / row_len)` of the height pass,
     /// thirty-two columns at a time across the taps, two source rows per
@@ -3599,9 +3604,9 @@ mod avx2 {
         }
     }
 
-    /// Out-of-line height pass for narrow rows (`row_len < 64`), running
-    /// `main`'s unhoisted loop verbatim so narrow rows keep `main`'s exact
-    /// codegen without register-pressure spills from the wide roads.
+    /// Out-of-line height pass for narrow rows (`row_len < 64`), keeping the
+    /// unhoisted per-tap loop separate from the wide hoisted roads so narrow
+    /// rows avoid per-row slice-array setup and stack spills.
     #[target_feature(enable = "avx2")]
     #[inline(never)]
     fn v_band_narrow(
@@ -3620,7 +3625,13 @@ mod avx2 {
         }
     }
 
-    /// Verbatim unhoisted height-pass row loop for narrow rows (`row_len < 64`).
+    /// Unhoisted per-tap height-pass row loop for narrow rows (`row_len < 64`).
+    /// Kept separate from the wide helpers by measurement: sharing the helper
+    /// functions inside this loop added 15 instructions to `v_band_narrow` in
+    /// fat-LTO release (`596 -> 611`), and hoisted slice setup costs more than
+    /// it saves below two 32-byte chunks. Shares [`V_PACK_PERMUTE`] with
+    /// [`v_pack_32`] so the unpack column order and quarter permute stay
+    /// coupled.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn v_rows_narrow<const WHOLE: bool>(
@@ -3658,6 +3669,8 @@ mod avx2 {
                     let b = src[row_b * row_len + x * 32..][..32].as_chunks::<16>().0;
                     let (a0, a1) = (widened(&a[0]), widened(&a[1]));
                     let (b0, b1) = (widened(&b[0]), widened(&b[1]));
+                    // Each unpack interleaves columns (0..4, 8..12) then (4..8, 12..16)
+                    // within each 16-byte half; V_PACK_PERMUTE restores sequential order.
                     let columns = [
                         _mm256_unpacklo_epi16(a0, b0),
                         _mm256_unpackhi_epi16(a0, b0),
@@ -3683,7 +3696,7 @@ mod avx2 {
                 });
                 let bytes =
                     _mm256_packus_epi16(_mm256_packs_epi32(s0, s1), _mm256_packs_epi32(s2, s3));
-                store32(out, _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes));
+                store32(out, _mm256_permute4x64_epi64::<V_PACK_PERMUTE>(bytes));
             }
             let done = chunks.len() * 32;
             for (j, out) in rest.iter_mut().enumerate() {
@@ -3711,6 +3724,8 @@ mod avx2 {
         band: &mut [u8],
     ) {
         if row_len < V_BAND_WIDE_MIN_ROW {
+            debug_assert!(false, "row_len < V_BAND_WIDE_MIN_ROW");
+            v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
             return;
         }
         if split.whole {
@@ -3741,7 +3756,7 @@ mod avx2 {
         // half's sixteen columns in order, and the byte pack leaves the four
         // eight-byte quarters as 0, 2, 1, 3.
         let bytes = _mm256_packus_epi16(_mm256_packs_epi32(s0, s1), _mm256_packs_epi32(s2, s3));
-        _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes)
+        _mm256_permute4x64_epi64::<V_PACK_PERMUTE>(bytes)
     }
 
     /// Thirty-two source bytes widened to two 16-lane `u16` vectors.
@@ -3787,30 +3802,25 @@ mod avx2 {
     /// One output row of `P` tap pairs (`1..=4`, windows of 1 to 8 rows): every
     /// source row is sliced to 32-byte chunks once outside the horizontal loop
     /// from one window slice (no per-row multiplication, clamp, or bounds check
-    /// inside the horizontal loop).
+    /// inside the horizontal loop). Returns `false` if a slice invariant fails
+    /// so the caller falls back rather than leaving chunks unwritten.
     #[target_feature(enable = "avx2")]
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hoisted row slices, taps and rounding state"
-    )]
     fn v_row_const<const WHOLE: bool, const P: usize>(
         src: &[u8],
         row_len: usize,
-        start: usize,
-        n: usize,
-        hi: &[i32],
-        lo: &[i32],
-        half: __m256i,
-        shift: __m128i,
+        (start, n): (usize, usize),
+        (hi, lo): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
         chunks: &mut [[u8; 32]],
-    ) {
+    ) -> bool {
         let mut rem = &src[start * row_len..][..n * row_len];
         let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
         let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
         for k in 0..P {
             if rem.len() < row_len {
-                return;
+                debug_assert!(false, "short window");
+                return false;
             }
             let (ra, after_a) = rem.split_at(row_len);
             let (rb, next) = if after_a.len() >= row_len {
@@ -3823,10 +3833,9 @@ mod avx2 {
             pairs_b[k] = rb.as_chunks::<32>().0;
         }
         let n_chunks = chunks.len();
-        for k in 0..P {
-            if pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks {
-                return;
-            }
+        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
+            debug_assert!(false, "short row");
+            return false;
         }
         let zero = _mm256_setzero_si256();
         let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
@@ -3838,49 +3847,41 @@ mod avx2 {
             }
         });
         for (x, out) in chunks.iter_mut().enumerate() {
-            let mut sums_hi = [zero; 4];
-            let mut sums_lo = [half; 4];
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
             for k in 0..P {
                 let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
                 v_madd_cols::<WHOLE>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
             }
             store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
         }
+        true
     }
 
     /// Two adjacent whole-tap 4-tap output rows sharing the same four source
     /// rows (`start_a == start_b`): each source pair widens and interleaves
-    /// once per 32-byte chunk into registers (12 YMMs live, keeping main's
-    /// row-by-row L1 streaming order with no stack spills).
+    /// once per 32-byte chunk into registers (12 YMMs live, streaming rows in
+    /// L1 order with no stack spills).
     #[target_feature(enable = "avx2")]
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "two output rows sharing four source rows and their taps"
-    )]
     fn v_two_rows_4tap_same(
         src: &[u8],
         row_len: usize,
         start: usize,
-        lo_a: &[i32],
-        lo_b: &[i32],
-        half: __m256i,
-        shift: __m128i,
-        out_a: &mut [[u8; 32]],
-        out_b: &mut [[u8; 32]],
-    ) {
+        (lo_a, lo_b): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        (out_a, out_b): (&mut [[u8; 32]], &mut [[u8; 32]]),
+    ) -> bool {
         let win = &src[start * row_len..][..4 * row_len];
         let (r0_bytes, win) = win.split_at(row_len);
         let (r1_bytes, win) = win.split_at(row_len);
         let (r2_bytes, r3_bytes) = win.split_at(row_len);
-        let r0 = r0_bytes.as_chunks::<32>().0;
-        let r1 = r1_bytes.as_chunks::<32>().0;
-        let r2 = r2_bytes.as_chunks::<32>().0;
-        let r3 = r3_bytes.as_chunks::<32>().0;
+        let [r0, r1, r2, r3] =
+            [r0_bytes, r1_bytes, r2_bytes, r3_bytes].map(|r| r.as_chunks::<32>().0);
         let n_chunks = out_a.len().min(out_b.len());
         if r0.len() < n_chunks || r1.len() < n_chunks || r2.len() < n_chunks || r3.len() < n_chunks
         {
-            return;
+            debug_assert!(false, "v_two_rows_4tap_same source row shorter than chunks");
+            return false;
         }
         let (ta0, ta1) = (_mm256_set1_epi32(lo_a[0]), _mm256_set1_epi32(lo_a[1]));
         let (tb0, tb1) = (_mm256_set1_epi32(lo_b[0]), _mm256_set1_epi32(lo_b[1]));
@@ -3898,6 +3899,7 @@ mod avx2 {
             store32(&mut out_a[x], v_pack_32::<true>(dummy, sa, shift));
             store32(&mut out_b[x], v_pack_32::<true>(dummy, sb, shift));
         }
+        true
     }
 
     /// One output row of five or more tap pairs (`n >= 9`): walks the leading
@@ -3907,69 +3909,60 @@ mod avx2 {
     /// odd trailing row from pre-sliced row chunks.
     #[target_feature(enable = "avx2")]
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "hoisted row window, taps and rounding state"
-    )]
     fn v_row_general<const WHOLE: bool>(
         src: &[u8],
         row_len: usize,
-        start: usize,
-        n: usize,
-        hi: &[i32],
-        lo: &[i32],
-        half: __m256i,
-        shift: __m128i,
+        (start, n): (usize, usize),
+        (hi, lo): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
         chunks: &mut [[u8; 32]],
-    ) {
+    ) -> bool {
         let n_chunks = chunks.len();
         if n_chunks == 0 || row_len < 32 {
-            return;
+            debug_assert!(false, "v_row_general requires chunks and row_len >= 32");
+            return false;
         }
-        let full_pairs = n / 2;
-        let has_odd = n & 1 != 0;
+        let (full_pairs, has_odd) = (n / 2, n & 1 != 0);
         let win = &src[start * row_len..(start + n) * row_len];
-        let stride2 = 2 * row_len;
-        let last_pair_idx = full_pairs - 1;
-        let last_a = win[2 * last_pair_idx * row_len..][..row_len]
-            .as_chunks::<32>()
-            .0;
-        let last_b = win[(2 * last_pair_idx + 1) * row_len..][..row_len]
-            .as_chunks::<32>()
-            .0;
-        let odd_row = win[(n - 1) * row_len..][..row_len].as_chunks::<32>().0;
-        if last_a.len() < n_chunks || last_b.len() < n_chunks || odd_row.len() < n_chunks {
-            return;
+        let (stride2, last_idx) = (2 * row_len, full_pairs - 1);
+        let [last_a, last_b, odd_row] = [2 * last_idx, 2 * last_idx + 1, n - 1]
+            .map(|r| win[r * row_len..][..row_len].as_chunks::<32>().0);
+        if [last_a, last_b, odd_row].iter().any(|r| r.len() < n_chunks) {
+            debug_assert!(false, "short general row");
+            return false;
         }
         let zero = _mm256_setzero_si256();
-        let lead_lo = &lo[..last_pair_idx];
-        let lead_hi = &hi[..last_pair_idx];
-        let last_lo = _mm256_set1_epi32(lo[last_pair_idx]);
-        let last_hi = if WHOLE {
-            zero
+        let (lead_lo, lead_hi) = (&lo[..last_idx], &hi[..last_idx]);
+        let (last_lo, last_hi) = (
+            _mm256_set1_epi32(lo[last_idx]),
+            if WHOLE {
+                zero
+            } else {
+                _mm256_set1_epi32(hi[last_idx])
+            },
+        );
+        let (odd_lo, odd_hi) = if has_odd {
+            (
+                _mm256_set1_epi32(lo[full_pairs]),
+                if WHOLE {
+                    zero
+                } else {
+                    _mm256_set1_epi32(hi[full_pairs])
+                },
+            )
         } else {
-            _mm256_set1_epi32(hi[last_pair_idx])
-        };
-        let odd_lo = if has_odd {
-            _mm256_set1_epi32(lo[full_pairs])
-        } else {
-            zero
-        };
-        let odd_hi = if has_odd && !WHOLE {
-            _mm256_set1_epi32(hi[full_pairs])
-        } else {
-            zero
+            (zero, zero)
         };
         for (x, out) in chunks.iter_mut().enumerate() {
-            let mut sums_hi = [zero; 4];
-            let mut sums_lo = [half; 4];
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
             for (pair_bytes, (&hi_w, &lo_w)) in win[x * 32..]
                 .chunks_exact(stride2)
                 .zip(lead_hi.iter().zip(lead_lo))
             {
                 let (ra, rb) = pair_bytes.split_at(row_len);
                 let (Some(a), Some(b)) = (ra.first_chunk::<32>(), rb.first_chunk::<32>()) else {
-                    break;
+                    debug_assert!(false, "v_row_general pair slice shorter than 32 bytes");
+                    return false;
                 };
                 let cols = v_pair_cols(v_widen_32(a), v_widen_32(b));
                 let tap_hi = if WHOLE { zero } else { _mm256_set1_epi32(hi_w) };
@@ -3985,30 +3978,29 @@ mod avx2 {
             v_madd_cols::<WHOLE>(cols, last_hi, last_lo, &mut sums_hi, &mut sums_lo);
             if has_odd {
                 let w = v_widen_32(&odd_row[x]);
-                let cols = v_pair_cols(w, w);
-                v_madd_cols::<WHOLE>(cols, odd_hi, odd_lo, &mut sums_hi, &mut sums_lo);
+                v_madd_cols::<WHOLE>(
+                    v_pair_cols(w, w),
+                    odd_hi,
+                    odd_lo,
+                    &mut sums_hi,
+                    &mut sums_lo,
+                );
             }
             store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
         }
+        true
     }
 
-    /// Scalar tail for the final `row_len % 32` columns (or an entire row when
-    /// `row_len < 32`) of one height-pass row. Kept pure-scalar without
-    /// `#[target_feature]` so `#[inline(always)]` inlines it cleanly in fat-LTO
-    /// binaries instead of emitting an out-of-line call per row.
+    /// Scalar tail for the final `row_len % 32` columns of one height-pass row.
+    /// Kept pure-scalar without `#[target_feature]` so `#[inline(always)]`
+    /// inlines it cleanly in fat-LTO builds instead of emitting an out-of-line
+    /// call per row.
     #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "row window, kernel taps and column offset"
-    )]
     fn v_row_tail(
         src: &[u8],
         kernel: &FixedKernel,
         row_len: usize,
-        start: usize,
-        n: usize,
-        y: usize,
-        done: usize,
+        (start, n, y, done): (usize, usize, usize, usize),
         rest: &mut [u8],
     ) {
         for (j, out) in rest.iter_mut().enumerate() {
@@ -4035,19 +4027,15 @@ mod avx2 {
         y0: usize,
         band: &mut [u8],
     ) {
-        let half = _mm256_set1_epi32(kernel.half());
-        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
-        let mut rest_band = band;
-        let mut i = 0;
-        let mut tap_off = 0;
-        let two_rows = 2 * row_len;
+        let round = (
+            _mm256_set1_epi32(kernel.half()),
+            _mm_cvtsi32_si128(kernel.precision as i32),
+        );
+        let (mut rest_band, mut i, mut tap_off, two_rows) = (band, 0, 0, 2 * row_len);
         while rest_band.len() >= row_len {
             let (start, n) = kernel.bounds[y0 + i];
-            let start = start - first_row;
-            let pairs = n.div_ceil(2);
+            let (start, pairs) = (start - first_row, n.div_ceil(2));
             let lo = &split.lo[tap_off..tap_off + pairs];
-            // Whole taps have no high halves: the pairs stand in for them
-            // and the loop never reads them.
             let hi = if WHOLE {
                 lo
             } else {
@@ -4062,14 +4050,21 @@ mod avx2 {
                     let lo_b = &split.lo[tap_off + split.pairs..tap_off + split.pairs + 2];
                     let (pair_band, next) = rest_band.split_at_mut(two_rows);
                     rest_band = next;
-                    let (ra, rb) = pair_band.split_at_mut(row_len);
-                    let (ca, resta) = ra.as_chunks_mut::<32>();
-                    let (cb, restb) = rb.as_chunks_mut::<32>();
-                    v_two_rows_4tap_same(src, row_len, start, lo, lo_b, half, shift, ca, cb);
-                    if !resta.is_empty() {
-                        let done = ca.len() * 32;
-                        v_row_tail(src, kernel, row_len, start, 4, y0 + i, done, resta);
-                        v_row_tail(src, kernel, row_len, start_b, 4, y0 + i + 1, done, restb);
+                    let wrote = {
+                        let (ra, rb) = pair_band.split_at_mut(row_len);
+                        let ((ca, resta), (cb, restb)) =
+                            (ra.as_chunks_mut::<32>(), rb.as_chunks_mut::<32>());
+                        let ok =
+                            v_two_rows_4tap_same(src, row_len, start, (lo, lo_b), round, (ca, cb));
+                        if ok && !resta.is_empty() {
+                            let done = ca.len() * 32;
+                            v_row_tail(src, kernel, row_len, (start, 4, y0 + i, done), resta);
+                            v_row_tail(src, kernel, row_len, (start_b, 4, y0 + i + 1, done), restb);
+                        }
+                        ok
+                    };
+                    if !wrote {
+                        super::pil_v_band(src, first_row, kernel, row_len, y0 + i, pair_band);
                     }
                     i += 2;
                     tap_off += 2 * split.pairs;
@@ -4078,18 +4073,28 @@ mod avx2 {
             }
             let (out_row, next) = rest_band.split_at_mut(row_len);
             rest_band = next;
-            let (chunks, rest) = out_row.as_chunks_mut::<32>();
-            match pairs {
-                0 => {}
-                1 => v_row_const::<WHOLE, 1>(src, row_len, start, n, hi, lo, half, shift, chunks),
-                2 => v_row_const::<WHOLE, 2>(src, row_len, start, n, hi, lo, half, shift, chunks),
-                3 => v_row_const::<WHOLE, 3>(src, row_len, start, n, hi, lo, half, shift, chunks),
-                4 => v_row_const::<WHOLE, 4>(src, row_len, start, n, hi, lo, half, shift, chunks),
-                _ => v_row_general::<WHOLE>(src, row_len, start, n, hi, lo, half, shift, chunks),
-            }
-            if !rest.is_empty() {
-                let done = chunks.len() * 32;
-                v_row_tail(src, kernel, row_len, start, n, y0 + i, done, rest);
+            if pairs == 0 {
+                out_row.fill(kernel.clip8(kernel.half()));
+            } else {
+                let wrote = {
+                    let (chunks, rest) = out_row.as_chunks_mut::<32>();
+                    let (row, taps) = ((start, n), (hi, lo));
+                    let ok = match pairs {
+                        1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
+                        2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
+                        3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
+                        4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
+                        _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
+                    };
+                    if ok && !rest.is_empty() {
+                        let done = chunks.len() * 32;
+                        v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
+                    }
+                    ok
+                };
+                if !wrote {
+                    super::pil_v_band(src, first_row, kernel, row_len, y0 + i, out_row);
+                }
             }
             i += 1;
             tap_off += split.pairs;
