@@ -34,6 +34,7 @@ use crate::{
         replication::{Log, NotLeading},
     },
     store::MemoryStore,
+    tracking::lease::LeaseId,
 };
 
 /// After this many failed attempts at shutdown, let the lease expire.
@@ -850,10 +851,13 @@ enum Streak {
 
 /// Call [`MemoryStore::lead_taken`] before raising the term so any rows present at the first
 /// take must belong to earlier leaders. Raise the term before stamping the fence so the log
-/// rejects the old leader's snapshots and events.
+/// rejects the old leader's snapshots and events. Let go of the engine's tickets before the
+/// rise too, so no ticket asked under the new term is let go; a decision of an older term
+/// files none after it.
 /// Return false if the log already followed this term or higher.
-pub(super) fn taken(store: &MemoryStore, term: u64) -> bool {
+pub(crate) fn taken(store: &MemoryStore, term: u64) -> bool {
     store.lead_taken();
+    store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
     store.set_term(term);
     store.followed().is_none()
 }
