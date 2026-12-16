@@ -6,7 +6,7 @@
 //! registration cards with `include_external=true` requires a recognized gateway key. This
 //! option makes no upstream request, adds no external aliases and affects only the list.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -246,7 +246,7 @@ pub(crate) async fn retrieve_model_with(
         answer(registry, fleet.routing().served_cards(), model_id);
     let shape = ModelShape::from_headers(headers);
     match card {
-        Some(card) => shape.single(card),
+        Some(card) => shape.single(card.into_owned()),
         None => shape.not_found(model_id, request_id).await,
     }
 }
@@ -306,41 +306,40 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// What a name retrieves, and so the card the list shows it with.
-enum Answer {
+enum Answer<'a> {
     /// An alias of `model`, with its card while a self-hosted worker serves it in the live index.
     Alias {
         model: Arc<str>,
-        card: Option<ModelCard>,
+        card: Option<Cow<'a, ModelCard>>,
     },
     /// The name's own card: the published one, else the live index's.
-    Model(Option<ModelCard>),
+    Model(Option<Cow<'a, ModelCard>>),
 }
 
 /// A batch writes the alias table and the model index before it publishes the fleet, so the
 /// published cards and the live tables can disagree. Both endpoints resolve a name here only, so
 /// the list shows a name as it retrieves.
-fn answer(registry: &WorkerRegistry, served: &ServedCards, name: &str) -> Answer {
+fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) -> Answer<'a> {
     match registry.resolve_model_alias(name) {
         Some(model) => {
-            let card = indexed_card(registry, &model)
-                .map(|live| served.card(&model).cloned().unwrap_or(live));
+            let generation = registry.model_generation(&model);
+            let live = generation.as_ref().map(|generation| generation.routing());
+            let card = match served.card(&model) {
+                Some(card) => live
+                    .is_some_and(|live| live.serves_self_hosted(&model))
+                    .then_some(Cow::Borrowed(card)),
+                None => live.and_then(|live| live.self_hosted_card(&model).map(Cow::Owned)),
+            };
             Answer::Alias { model, card }
         }
-        None => Answer::Model(
-            served
-                .card(name)
-                .cloned()
-                .or_else(|| indexed_card(registry, name)),
-        ),
+        None => Answer::Model(served.card(name).map(Cow::Borrowed).or_else(|| {
+            registry
+                .model_generation(name)?
+                .routing()
+                .self_hosted_card(name)
+                .map(Cow::Owned)
+        })),
     }
-}
-
-/// The self-hosted card of model `id` in the live model index.
-fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
-    registry
-        .model_generation(id)?
-        .routing()
-        .self_hosted_card(id)
 }
 
 /// List cards first, then their routable aliases so clients can discover each name they can use.
@@ -348,28 +347,39 @@ fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
 /// List an alias only under the model it resolves to. This excludes registered ids, losing
 /// claims to a contested alias and the reserved wildcard.
 /// An alias a batch has registered as a model is listed among the cards, with that model's card,
-/// before the batch publishes it, where it stands after.
+/// before the batch publishes it, where it stands after. An id the live tables have since made an
+/// alias is listed among the aliases.
 fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<ModelCard> {
     let served = fleet.served_cards();
     let mut cards = Vec::with_capacity(served.cards().len());
+    let mut aliases = Vec::new();
     for published in served.cards() {
-        if let Answer::Model(card) = answer(registry, served, &published.id) {
-            cards.extend(card);
+        match answer(registry, served, &published.id) {
+            Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
+            Answer::Alias {
+                card: Some(card), ..
+            } => aliases.push(ModelCard {
+                id: published.id.clone(),
+                aliases: Vec::new(),
+                ..card.into_owned()
+            }),
+            Answer::Alias { card: None, .. } => {}
         }
     }
-    let mut aliases = Vec::new();
     for (id, alias) in served.aliases() {
         match answer(registry, served, &alias.id) {
             Answer::Alias {
                 model,
                 card: Some(_),
             } if *model == *id => aliases.push(alias.clone()),
-            Answer::Model(card) => cards.extend(card),
+            Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
             Answer::Alias { .. } => {}
         }
     }
     cards.sort_by(|a, b| a.id.cmp(&b.id));
     cards.dedup_by(|a, b| a.id == b.id);
+    aliases.sort_by(|a, b| a.id.cmp(&b.id));
+    aliases.dedup_by(|a, b| a.id == b.id);
     cards.extend(aliases);
     cards
 }

@@ -325,6 +325,17 @@ impl RoutingSnapshot {
     /// one. It reads only the self-hosted members with a card.
     pub fn self_hosted_card(&self, model_id: &str) -> Option<ModelCard> {
         let mut card = None;
+        self.find_self_hosted_card(model_id, &mut |found| card = Some(found.clone()));
+        card
+    }
+
+    /// Whether a self-hosted member has a card of id `model_id`, without
+    /// copying it.
+    pub fn serves_self_hosted(&self, model_id: &str) -> bool {
+        self.find_self_hosted_card(model_id, &mut |_| {})
+    }
+
+    fn find_self_hosted_card(&self, model_id: &str, found: &mut dyn FnMut(&ModelCard)) -> bool {
         self.carded_self_hosted
             .iter()
             .filter_map(|&at| self.members.get(at))
@@ -332,12 +343,11 @@ impl RoutingSnapshot {
                 worker.any_model(&mut |candidate| {
                     let hit = candidate.id == model_id;
                     if hit {
-                        card = Some(candidate.clone());
+                        found(candidate);
                     }
                     hit
                 })
-            });
-        card
+            })
     }
 
     /// The members that serve `model_id`, in member order: those with a card
@@ -586,21 +596,34 @@ impl ServedCards {
         cards.dedup();
         // Every card's aliases, before the duplicates of an id go: two
         // members may give one id different aliases.
+        let mut declared: Vec<(String, String)> = cards
+            .iter()
+            .flat_map(|card| {
+                card.aliases
+                    .iter()
+                    .map(|alias| (card.id.clone(), alias.clone()))
+            })
+            .collect();
+        declared.sort_unstable();
+        declared.dedup();
+        cards.dedup_by(|a, b| a.id == b.id);
+        // An alias's card is the one its id answers with.
+        let mut declared = declared.into_iter().peekable();
         let mut aliases = Vec::<(String, ModelCard)>::new();
         for card in &mut cards {
-            let declared = std::mem::take(&mut card.aliases);
-            for alias in &declared {
-                let named = ModelCard {
-                    id: alias.clone(),
-                    ..card.clone()
-                };
-                aliases.push((card.id.clone(), named));
+            let own = std::mem::take(&mut card.aliases);
+            while let Some((id, alias)) = declared.next_if(|(id, _)| *id == card.id) {
+                aliases.push((
+                    id,
+                    ModelCard {
+                        id: alias,
+                        ..card.clone()
+                    },
+                ));
             }
-            card.aliases = declared;
+            card.aliases = own;
         }
         aliases.sort_by(|(a_id, a), (b_id, b)| a.id.cmp(&b.id).then_with(|| a_id.cmp(b_id)));
-        aliases.dedup_by(|(a_id, a), (b_id, b)| a.id == b.id && a_id == b_id);
-        cards.dedup_by(|a, b| a.id == b.id);
         external.sort_by(|a, b| a.id.cmp(&b.id));
         external.dedup_by(|a, b| a.id == b.id);
         let by_id = cards

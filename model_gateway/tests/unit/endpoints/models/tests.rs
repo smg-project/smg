@@ -984,7 +984,10 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
     assert!(renamed.refresh_models(&worker, vec![ModelCard::new("llama")]));
     let replicas = WorkerRegistry::new();
     for replica in 1..=8u32 {
-        let card = ModelCard::new("m").with_context_length(1_024 * replica);
+        let mut card = ModelCard::new("m").with_context_length(1_024 * replica);
+        if replica == 2 {
+            card = card.with_alias("x");
+        }
         register_worker(
             &replicas,
             &format!("http://replica-{replica}.invalid:8000"),
@@ -1001,10 +1004,39 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
         let listed = json_of(listed).await;
         for entry in listed["data"].as_array().expect("a list") {
             let id = entry["id"].as_str().expect("an id");
-            let found = retrieve_model_with(&registry, &messages, id, rid()).await;
-            assert_eq!(json_of(found).await, *entry, "{case}: {id}");
+            let mut found =
+                json_of(retrieve_model_with(&registry, &messages, id, rid()).await).await;
+            // An alias retrieves its model's card under the model's id.
+            if found["id"] != *id {
+                found["id"] = Value::from(id);
+                found["display_name"] = Value::from(id);
+            }
+            assert_eq!(found, *entry, "{case}: {id}");
         }
     }
+}
+
+/// A list read from a fleet captured before a replacement made its only model id another
+/// model's alias still lists that id, as retrieval still answers it.
+#[tokio::test]
+async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() {
+    let registry = registry_with(vec![ModelCard::new("x")]);
+    let captured = registry.global_generation();
+    registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://internal.invalid:8000")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("b").with_alias("x")])
+            .health_config(no_health_check())
+            .build(),
+    ));
+
+    let found = retrieve_model_with(&registry, &HeaderMap::new(), "x", rid()).await;
+    assert_eq!(json_of(found).await["id"], "b");
+    let listed: Vec<String> = listed_cards(&registry, captured.routing())
+        .into_iter()
+        .map(|card| card.id)
+        .collect();
+    assert_eq!(listed, ["x"]);
 }
 
 /// An alias the registry dropped when a model took its name stays dropped once that model goes.

@@ -3,7 +3,6 @@
 //! Single public API: [`WorkerSelector::select_worker`].
 
 use std::{
-    collections::HashSet,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -324,8 +323,8 @@ impl<'a> WorkerSelector<'a> {
 /// The caller's key is read and sent as the worker's URL's provider takes it
 /// (e.g. Anthropic's `x-api-key`), else the worker's own key is sent. A page
 /// with `has_more` is followed from its `last_id`. Where a later page cannot
-/// be read, the worker keeps the cards it has beside those read, as the
-/// unread page may hold any of them.
+/// be read, the cards read are only added, as the unread page may hold any
+/// card the worker has.
 async fn refresh_worker_models(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -380,26 +379,22 @@ async fn refresh_worker_models(
             }
         }
     };
-    if !read_every_page {
-        if model_cards.is_empty() {
-            return Err(());
-        }
-        let read: HashSet<String> = model_cards.iter().map(|card| card.id.clone()).collect();
-        model_cards.extend(
-            worker
-                .models()
-                .into_iter()
-                .filter(|card| !read.contains(&card.id)),
-        );
+    if model_cards.is_empty() {
+        return if read_every_page && complete {
+            Ok(())
+        } else {
+            Err(())
+        };
     }
-
-    if !model_cards.is_empty() {
-        tracing::info!(
-            "Model refresh: found {} models from {}",
-            model_cards.len(),
-            Endpoint::redacted_str(&url)
-        );
+    tracing::info!(
+        "Model refresh: found {} models from {}",
+        model_cards.len(),
+        Endpoint::redacted_str(&url)
+    );
+    if read_every_page {
         registry.refresh_models(worker, model_cards);
+    } else {
+        registry.add_models(worker, model_cards);
     }
     if read_every_page && complete {
         Ok(())
@@ -769,11 +764,58 @@ mod tests {
                     ..Default::default()
                 })
                 .await;
-            let held: Vec<String> = worker.models().into_iter().map(|card| card.id).collect();
+            let mut held: Vec<String> = worker.models().into_iter().map(|card| card.id).collect();
+            held.sort();
             assert_eq!(
                 (picked.is_ok(), held),
                 (true, cards.map(str::to_owned).to_vec()),
                 "query {query:?}, second page fails: {second_fails}"
+            );
+        }
+    }
+
+    /// A read of every page replaces the worker's cards. A read of part of them only adds the
+    /// cards of ids the worker holds none of, and a worker holding no card serves any model still.
+    #[tokio::test]
+    async fn a_refresh_that_reads_part_of_the_pages_adds_cards_and_removes_none() {
+        let held = || ModelCard::new("claude-a").with_alias("x");
+        let old = || ModelCard::new("claude-old");
+        let none = Vec::<&str>::new;
+        for (second_fails, holds, wanted) in [
+            (
+                false,
+                vec![held()],
+                vec![("claude-a", none()), ("claude-b", none())],
+            ),
+            (true, vec![held()], vec![("claude-a", vec!["x"])]),
+            (
+                true,
+                vec![old()],
+                vec![("claude-old", none()), ("claude-a", none())],
+            ),
+            (true, vec![], vec![]),
+        ] {
+            let (url, _) = two_page_provider(second_fails).await;
+            let registry = WorkerRegistry::new();
+            let worker = provider_worker(&url, "anthropic", "claude-old");
+            registry.register_or_replace(Arc::clone(&worker));
+            registry.refresh_models(&worker, holds.clone());
+
+            let read = refresh_worker_models(&registry, &worker, None).await;
+            let cards = worker.models();
+            let cards: Vec<(&str, Vec<&str>)> = cards
+                .iter()
+                .map(|card| {
+                    (
+                        card.id.as_str(),
+                        card.aliases.iter().map(String::as_str).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                (read.is_ok(), cards),
+                (!second_fails, wanted),
+                "holds {holds:?}, second page fails: {second_fails}"
             );
         }
     }

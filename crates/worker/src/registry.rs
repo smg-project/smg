@@ -2229,6 +2229,35 @@ impl<G: Generation> WorkerRegistry<G> {
     ///
     /// Returns whether the cards changed. Emits no events.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
+        self.write_models(worker, |_| models)
+    }
+
+    /// Add to `worker`'s cards those of `models` whose id it holds none of,
+    /// for a read of part of its inventory, as [`Self::refresh_models`]
+    /// writes. No card it holds goes or changes, and a worker holding no
+    /// card, which serves any model, keeps none.
+    ///
+    /// Returns whether the cards changed. Emits no events.
+    pub fn add_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
+        self.write_models(worker, |held| {
+            if held.is_empty() {
+                return Vec::new();
+            }
+            let ids: FxHashSet<&str> = held.iter().map(|card| card.id.as_str()).collect();
+            let added = models
+                .into_iter()
+                .filter(|card| !ids.contains(card.id.as_str()));
+            held.iter().cloned().chain(added).collect()
+        })
+    }
+
+    /// Writes the cards `models` makes of the ones `worker` holds, read
+    /// under the publication lock, so a concurrent write is not lost.
+    fn write_models(
+        &self,
+        worker: &Arc<dyn Worker>,
+        models: impl FnOnce(&[ModelCard]) -> Vec<ModelCard>,
+    ) -> bool {
         let empty = {
             let mut edge = self.hold_overload_edge();
             // A fleet build reads the cards twice, for its count and its
@@ -2236,7 +2265,12 @@ impl<G: Generation> WorkerRegistry<G> {
             // The fleet is published before it is released, so a refresh
             // that finds these cards written finds them published.
             let publication = self.global_routing_update.lock();
-            if worker.models() == models || !self.is_current_handle(worker) {
+            if !self.is_current_handle(worker) {
+                return false;
+            }
+            let held = worker.models();
+            let models = models(&held);
+            if held == models {
                 return false;
             }
             worker.set_models(models);
