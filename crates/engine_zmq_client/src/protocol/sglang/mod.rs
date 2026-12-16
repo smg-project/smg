@@ -118,17 +118,8 @@ impl EngineProtocol for SglangProtocol {
         }
     }
 
-    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
-        Some(match request {
-            // The media encoder already has this id for its out-of-band reply.
-            SglangRequest::Generate(request) if request.need_wait_for_mm_inputs == Some(true) => {
-                return None
-            }
-            SglangRequest::Generate(request) => &mut request.rid,
-            SglangRequest::Embed(request) => &mut request.rid,
-        })
-    }
-
+    // Keep the default immutable wire id. SGLang aborts by prefix and
+    // managed cancellation and external encoders also address the original id.
     fn request_id(request: &Self::Request) -> &str {
         request.rid()
     }
