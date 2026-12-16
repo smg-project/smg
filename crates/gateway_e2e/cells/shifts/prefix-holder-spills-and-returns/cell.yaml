@@ -57,6 +57,11 @@ script:
   - until:
       report_read: { worker: a, running: 0, waiting: 4 }
       within_ms: 15000
+  # Wait for the gateway's own hold guards to drop: the spill gate reads
+  # in-flight guards rather than the worker's reported running count.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 0 }
+      within_ms: 15000
   - send:
       as: walk-back
       count: 3
