@@ -1128,7 +1128,10 @@ fn first_bytes_map() -> Value {
 /// `ALONE` (removed, one character, several, ASCII, a mark) and for bytes
 /// of ASCII, a carriage return among them; two that remove or change a
 /// line feed, each with an entry for a carriage return and a line feed
-/// together; and no entry at all.
+/// together; no entry at all; and one that changes only `U+9FFF`, the last
+/// ideograph the walk behind `Admitted::cjk_ideographs_unchanged` visits,
+/// into itself and a letter, beside an entry of two ideographs that no
+/// cluster reaches: the walk must not admit it.
 fn compared_maps() -> Vec<(&'static str, Value)> {
     let answers: &[(&str, &str)] = &[
         ("\u{3001}", ""),
