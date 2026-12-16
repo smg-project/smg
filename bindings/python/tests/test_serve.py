@@ -646,11 +646,8 @@ class TestParseServeArgs:
             os.close(read_end)
         assert (router_args.api_key, router_args.api_key_file) == ("a", None)
 
-    @pytest.mark.parametrize(("key_at_start", "accepted"), [("a", True), ("b", True), ("c", False)])
-    def test_vllm_http_gateway_keeps_a_regular_key_file_for_reload(
-        self, key_at_start, accepted, tmp_path
-    ):
-        """A regular key file stays the gateway's, read again at start for a key the workers accept."""
+    def test_vllm_http_gateway_starts_with_the_checked_key_beside_its_key_file(self, tmp_path):
+        """The gateway gets the key checked against the workers, its regular key file beside it."""
         key_file = tmp_path / "key"
         key_file.write_text("a\n", encoding="utf-8")
         argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
@@ -661,15 +658,12 @@ class TestParseServeArgs:
             patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
         ):
             _, args, _ = parse_serve_args(argv)
-        key_file.write_text(f"{key_at_start}\n", encoding="utf-8")
+        # Rotated after the check: the binding, not serve, refuses the file's new key.
+        key_file.write_text("c\n", encoding="utf-8")
         orch = ServeOrchestrator("vllm", args, [])
         orch.workers = [(MagicMock(), 31000)]
-        if accepted:
-            router_args = orch._build_router_args()
-            assert (router_args.api_key, router_args.api_key_file) == (None, str(key_file))
-        else:
-            with pytest.raises(ValueError, match="no longer holds a key the workers accept"):
-                orch._build_router_args()
+        router_args = orch._build_router_args()
+        assert (router_args.api_key, router_args.api_key_file) == ("a", str(key_file))
 
     def test_sglang_http_ignores_vllm_api_key(self, monkeypatch):
         """VLLM_API_KEY is vLLM's; an SGLang worker does not read it."""

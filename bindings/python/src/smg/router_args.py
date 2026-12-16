@@ -402,7 +402,7 @@ class RouterArgs:
     admin_port: int | None = None
     api_key: str | None = None
     # The file the shared API key comes from, when a file is its source: the
-    # binding reads it and the key reload watches it (a key beside it is refused)
+    # binding reads it and the key reload watches it (a key beside it must be the one it holds)
     api_key_file: str | None = None
     # Routing-key assignment; defaults: random (manual policy), delegate (override)
     assignment_mode: str | None = None
@@ -3656,8 +3656,8 @@ class RouterArgs:
     @staticmethod
     def read_api_key_file(path: str, use_router_prefix: bool = False) -> str:
         """The gateway's key from its key file, read as the binding reads it and
-        refused as a key given as a value is, for a launcher that hands the
-        gateway the value it checked in the file's place."""
+        refused as a key given as a value is, for a launcher that checks the
+        key the gateway starts with."""
         prefix = "router_" if use_router_prefix else ""
         flag = _prefixed_flag(_API_KEY_SOURCES.file_flag, prefix)
         key = _read_secret_file(path, flag)
