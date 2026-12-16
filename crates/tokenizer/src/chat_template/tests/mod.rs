@@ -845,7 +845,6 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
         ChatTemplateState::from_checkpoint(tool_use_only(), Some(processor_plain.to_string()))
             .unwrap();
     assert!(format!("{without_default:?}").contains("has_processor: false"));
-    assert!(without_default.renders_without_tools());
     assert_eq!(
         without_default
             .apply(&messages, ChatTemplateParams::default())
@@ -867,16 +866,19 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
         .is_err());
     let broken_without_default =
         ChatTemplateState::from_checkpoint(tool_use_only(), Some("{{".to_string())).unwrap();
-    assert!(!broken_without_default.renders_without_tools());
+    assert!(broken_without_default
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
     assert_eq!(
         broken_without_default
             .apply(&messages, with_tools())
             .unwrap(),
         "tool_use:1"
     );
-    assert!(!ChatTemplateState::from_checkpoint(tool_use_only(), None)
+    assert!(ChatTemplateState::from_checkpoint(tool_use_only(), None)
         .unwrap()
-        .renders_without_tools());
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
 
     // Taken as the default, the processor's template prepares every
     // request, so it is taken only when it agrees with `tool_use` on how a
@@ -889,7 +891,9 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
     let disagreeing_on_thinking =
         ChatTemplateState::from_checkpoint(tool_use_only(), Some(thinking_processor.to_string()))
             .unwrap();
-    assert!(!disagreeing_on_thinking.renders_without_tools());
+    assert!(disagreeing_on_thinking
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
     assert_eq!(
         disagreeing_on_thinking
             .apply(&messages, with_tools())
@@ -912,14 +916,18 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
     )
     .unwrap();
     assert!(quoting.raw_tool_call_arguments());
-    assert!(!quoting.renders_without_tools());
+    assert!(quoting
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
     let concatenating_too = ChatTemplateState::from_checkpoint(
         concatenating_tool_use(),
         Some(format!("processor:{arguments_concatenated}")),
     )
     .unwrap();
     assert!(concatenating_too.raw_tool_call_arguments());
-    assert!(concatenating_too.renders_without_tools());
+    assert!(concatenating_too
+        .apply(&messages, ChatTemplateParams::default())
+        .is_ok());
 
     // One that agrees prepares requests of both shapes by its answers,
     // where the configuration alone answered none (no toggle): a request
