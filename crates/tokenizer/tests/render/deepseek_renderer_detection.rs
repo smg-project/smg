@@ -917,6 +917,35 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert!(out.contains("From blocks.<｜User｜>hi"), "{out}");
     }
 
+    /// A function tool named `name`.
+    fn named_tool(name: &str) -> serde_json::Value {
+        json!({"type": "function", "function": {"name": name, "description": "d", "parameters": {}}})
+    }
+
+    /// Under V4 a system message kept as it is (its content not text) keeps
+    /// its own tools, and the system messages joined ahead of it do not
+    /// take them too: each tool renders once. Before, the joined message
+    /// collected them as well and they rendered twice.
+    #[test]
+    fn v4_a_kept_system_messages_tools_render_once() {
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = v4
+            .apply_chat_template(
+                &[
+                    json!({"role": "system", "content": "A."}),
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "system", "content": [{"type": "text", "text": "B."}], "tools": [named_tool("ping")]}),
+                ],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out.matches(r#""name": "ping""#).count(), 1, "{out}");
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder

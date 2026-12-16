@@ -4615,8 +4615,8 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// tools they declare kept with them; user turns that end up adjacent
 /// merge, joined by a blank line (an empty one adding nothing, and no line
 /// after an empty one). A message whose content is not text (content parts,
-/// or content blocks) is kept as it is, unmerged, an empty list of parts
-/// dropped as an empty text is.
+/// or content blocks) is kept as it is, unmerged, its tools with it, an
+/// empty list of parts dropped as an empty text is.
 fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -4647,9 +4647,6 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
     for message in messages {
         match ApiRole::of(message) {
             role if role.is_system() => {
-                if let Some(tools) = message.get("tools").and_then(serde_json::Value::as_array) {
-                    system_tools.extend(tools.iter().cloned());
-                }
                 // The message's text where the join takes it, `None` where it
                 // is kept as it is: content parts, or content blocks (text the
                 // join would lose).
@@ -4661,9 +4658,16 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                     Some(_) => None,
                 };
                 match text {
+                    // A joined message's tools go with the join; a kept one
+                    // keeps its own.
                     Some(text) => {
                         if !text.is_empty() {
                             system_text.push(text);
+                        }
+                        if let Some(tools) =
+                            message.get("tools").and_then(serde_json::Value::as_array)
+                        {
+                            system_tools.extend(tools.iter().cloned());
                         }
                     }
                     None => {
