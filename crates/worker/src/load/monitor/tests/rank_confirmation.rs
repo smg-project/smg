@@ -1599,7 +1599,11 @@ async fn rank_width_a_spliced_follow_up_cannot_end_required_fallback() {
             &monitor,
             &w,
             (tick, tick + Duration::from_millis(40)),
-            poll_with_slots(&[(rank, if rank == 0 { 1000 } else { 0 })], 2, 4),
+            poll_with_slots(
+                &[(rank, if rank == 0 { 1000 } else { 0 })],
+                2,
+                if rank == 0 { 4 } else { 0 },
+            ),
         );
     }
     let tick = t + Duration::from_secs(3);
@@ -1609,6 +1613,7 @@ async fn rank_width_a_spliced_follow_up_cannot_end_required_fallback() {
         monitor.poll_mode_for(&w, tick, Duration::from_secs(1)),
         PollMode::Fallback
     );
+    assert_eq!(w.max_running_requests(), Some(16));
     polled_at(
         &monitor,
         &w,
@@ -1646,4 +1651,116 @@ async fn rank_width_a_spliced_first_poll_still_needs_confirmation() {
         poll_response(&[(0, 1000), (1, 1000)], 2, false),
     );
     assert_eq!(mode(300), PollMode::Suppressed);
+}
+
+#[tokio::test]
+async fn rank_width_mixed_rows_on_file_cannot_complete_a_partial_reply() {
+    let (monitor, w) = rank_monitor("grpc://mixed-follow-up:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let push = |ms| {
+        monitor.apply_pushed_load(&w, 0, &rank_push(0, 0), at(ms));
+        monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(ms));
+    };
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    push(1030);
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_response(&[(1, 1000)], 2, false),
+    );
+    polled_at(
+        &monitor,
+        &w,
+        at(2000),
+        poll_response(&[(0, 1000)], 2, false),
+    );
+    push(2100);
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2200), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_complete_reply_ends_fallback_after_lag_stalls() {
+    let (monitor, w) = rank_monitor("grpc://staggered-after-lag:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    let live = rank_push(2, 4);
+    let mut late = live.clone();
+    late.age = Duration::from_millis(2500);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, t);
+    }
+    polled_at(
+        &monitor,
+        &w,
+        at(3000),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &late, at(4030));
+    }
+    polled_between(
+        &monitor,
+        &w,
+        (at(4000), at(4040)),
+        poll_with_slots(&[(1, 1000)], 2, 8),
+    );
+    assert_eq!(mode(4500), PollMode::Suppressed);
+    for i in 0..8 {
+        let tick = 4500 + i * 500;
+        monitor.apply_pushed_load(&w, 1 - (i % 2) as i32, &live, at(tick + 100));
+        monitor.flush_pushed();
+        if mode(tick + 500) == PollMode::Fallback {
+            polled_at(
+                &monitor,
+                &w,
+                at(tick + 500),
+                poll_response(&[(0, 0), (1, 0)], 2, true),
+            );
+        }
+    }
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
+    let (monitor, w) = rank_monitor("grpc://queued-window:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8);
+    full.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, full);
+    let partial = poll_response(&[(0, 0)], 2, true);
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &live, at(1030));
+    polled_between(&monitor, &w, (at(1000), at(1040)), partial.clone());
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(1995));
+    }
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2000), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+    polled_between(&monitor, &w, (at(2000), at(2005)), partial);
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        None
+    );
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2100), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
 }

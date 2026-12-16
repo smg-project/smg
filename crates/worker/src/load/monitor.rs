@@ -549,17 +549,20 @@ pub trait LoadConsumer: Send + Sync {
 /// A partial merge can require a follow-up even when the next push
 /// no longer conflicts with the other rows on file.
 #[derive(Default)]
-enum Confirmation {
-    #[default]
-    Idle,
-    Required,
-    Waiting {
-        checked_at: Instant,
-        deferred: bool,
-        surplus: Duration,
-        oldest: Instant,
-        last_receipt: Instant,
-    },
+struct Confirmation {
+    required: bool,
+    progress: Option<SampleProgress>,
+}
+
+/// A full legacy listing discharges the pending poll without proving
+/// that lagging pushes have caught up.
+#[derive(Clone, Copy)]
+struct SampleProgress {
+    checked_at: Instant,
+    deferred: bool,
+    surplus: Duration,
+    oldest: Instant,
+    last_receipt: Instant,
 }
 
 /// Only the registered worker can start a file, including while `Pending`.
@@ -1082,7 +1085,7 @@ impl PushedFile {
             samples: Vec::new(),
             series_held: false,
             queued: false,
-            confirmation: Confirmation::Idle,
+            confirmation: Confirmation::default(),
         }
     }
 
@@ -1182,13 +1185,13 @@ impl PushedFile {
         let now = now.max(latest_receipt);
         let mut defer = true;
         let mut surplus = Duration::ZERO;
-        if let Confirmation::Waiting {
+        if let Some(SampleProgress {
             checked_at,
             deferred,
             surplus: previous_surplus,
             oldest: previous,
             last_receipt,
-        } = self.confirmation
+        }) = self.confirmation.progress
         {
             let Some(elapsed) = now.checked_duration_since(checked_at) else {
                 return false;
@@ -1211,13 +1214,16 @@ impl PushedFile {
             }
             oldest = oldest.max(previous);
         }
-        self.confirmation = Confirmation::Waiting {
+        // A deferral moves the check to a later tick. A changed
+        // advertisement alone cannot discharge it.
+        self.confirmation.required = true;
+        self.confirmation.progress = Some(SampleProgress {
             checked_at: now,
             deferred: defer,
             surplus,
             oldest,
             last_receipt: latest_receipt,
-        };
+        });
         defer
     }
 
@@ -1300,14 +1306,14 @@ impl PushedFile {
             };
         self.report.dp_rank_count_unverified = !ok;
         if ok {
-            if unanimous && !pinned {
-                // The last unverified poll may already list these IDs. Compare
-                // against the confirmed set before retiring earlier samples.
-                if let Some(first) = self.oldest_push() {
+            // Poll coverage is decided after merging. Rows retained on
+            // file cannot stand in for a missing row in a partial reply.
+            if let Some(first) = self.oldest_push() {
+                if unanimous && !pinned {
                     self.width.confirm_members(rank_mask(&self.report), first);
                 }
+                self.confirmation = Confirmation::default();
             }
-            self.confirmation = Confirmation::Idle;
         }
     }
 
@@ -2188,7 +2194,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // that can reconcile ranks outside the last complete listing.
         if mode == PollMode::Suppressed
             && file.report.dp_rank_count_unverified
-            && (!matches!(file.confirmation, Confirmation::Idle)
+            && (file.confirmation.required
                 || excess_ids
                 || file.outside_polled_set()
                 || file.exceeds_conflict_width(observed.max(file.report.loads.len()))
@@ -2501,6 +2507,24 @@ impl<G: Generation> WorkerMonitor<G> {
             anchor.additions(width.mask)
         };
         let partial = !load.lists_every_rank();
+        // The poll consumes the pending flush. Let a complete push
+        // batch supply the outgoing window when a partial reply has
+        // none. Do not turn the pushed slots into a new poll reading.
+        let queued_window = partial
+            && !stale
+            && file.queued
+            && file.report.lists_every_rank()
+            && width.mask & !rank_mask(&file.report) == 0
+            && file
+                .samples
+                .iter()
+                .all(|s| s.unpublished && !s.rejected && s.belongs_to(version))
+            && file
+                .report
+                .loads
+                .iter()
+                .all(|r| r.max_running_requests > 0 && !r.is_placeholder)
+            && load.loads.iter().all(|r| r.max_running_requests == 0);
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut replaced_push = false;
@@ -2558,8 +2582,12 @@ impl<G: Generation> WorkerMonitor<G> {
                         polled_row.token_usage = row.token_usage;
                         polled_row.active_token_usage = row.active_token_usage;
                     }
+                    let slots = row.max_running_requests;
                     row.clone_from(polled_row);
                     row.sampled_at = Some(received);
+                    if queued_window {
+                        polled_row.max_running_requests = slots;
+                    }
                     replaced_push |= newer || sample.rejected;
                     // Replacing obsolete telemetry cannot erase a different
                     // width sampled after this poll started.
@@ -2672,7 +2700,7 @@ impl<G: Generation> WorkerMonitor<G> {
             // A complete retraction leaves no partial membership to
             // confirm. A later push starts its own confirmation history.
             if width.retraction && file.samples.is_empty() {
-                file.confirmation = Confirmation::Idle;
+                file.confirmation = Confirmation::default();
             }
             let ctx = (departed, ranks, floor_before);
             file.width.observe_poll(
@@ -3013,18 +3041,13 @@ impl<G: Generation> WorkerMonitor<G> {
                             let complete = listed_all
                                 && load.loads.len() == polled_rows
                                 && load.lists_every_rank();
-                            if complete
-                                && (load.verified_dp_rank_count().is_some()
-                                    || matches!(file.confirmation, Confirmation::Required))
-                            {
-                                file.confirmation = Confirmation::Idle;
-                            } else if !complete
-                                && (merged.pushed > 0 || merged.replaced_push)
-                                && matches!(file.confirmation, Confirmation::Idle)
-                            {
-                                // A rejected merge does not grant a replayed
-                                // sample another tick of suppression.
-                                file.confirmation = Confirmation::Required;
+                            if complete {
+                                file.confirmation.required = false;
+                                if load.verified_dp_rank_count().is_some() {
+                                    file.confirmation.progress = None;
+                                }
+                            } else if merged.pushed > 0 || merged.replaced_push {
+                                file.confirmation.required = true;
                             }
                         }
                     }
