@@ -65,15 +65,22 @@ pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 /// CLIP normalization std values used by LLaVA models.
 pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
+/// Minimum per-image pixel count for non-square or non-multiple-of-16
+/// `bfloat16` images to use the flat 16-pixel AVX2 plane formula
+/// (`PatchFormula::write_planes`): one full vector step beats both per-pixel
+/// scalar rounding and a stack table walk on time and instruction count.
+const FORMULA_PLANES_MIN_PIXELS: usize = 16;
+
 /// Maximum batch pixel count written directly from `LlavaTransforms::table`
-/// for `bfloat16` (above this, converting the 768-entry stack table once in a
-/// vectorizable loop beats per-pixel scalar rounding).
+/// for `bfloat16` when the vector formula is unavailable or the image is
+/// smaller than [`FORMULA_PLANES_MIN_PIXELS`].
 const DIRECT_BF16_MAX_PIXELS: usize = 64;
 
 /// Maximum batch pixel count written directly from `LlavaTransforms::table`
-/// for `float16`: at 256 pixels (768 channels) or fewer, per-pixel conversion
-/// does no more conversions than populating a 768-entry stack table.
-const DIRECT_F16_MAX_PIXELS: usize = 256;
+/// for `float16`: up to 320 pixels, per-pixel conversion beats building and
+/// reading back a 768-entry stack table on both instruction count and wall
+/// time.
+const DIRECT_F16_MAX_PIXELS: usize = 320;
 
 /// The reference processor's default grid pinpoints, `[[336, 672], [672, 336],
 /// [672, 672], [1008, 336], [336, 1008]]` as `[height, width]`, here as
@@ -769,10 +776,52 @@ impl LlavaProcessor {
         Ok(())
     }
 
+    /// Writes each image's `[3, h, w]` `bfloat16` planes directly into `wire`
+    /// through `formula` for non-square or non-multiple-of-16 shapes of at
+    /// least [`FORMULA_PLANES_MIN_PIXELS`] pixels, using 16-pixel vector steps
+    /// across the image's contiguous RGB bytes with at most one tail step per
+    /// image. Out of line so [`Self::write_wire_images_by_formula`] stays
+    /// unchanged.
+    #[inline(never)]
+    fn write_wire_images_by_formula_planes(
+        &self,
+        images: &[&DynamicImage],
+        first: Cow<'_, DynamicImage>,
+        (w, h): (u32, u32),
+        wire: &mut [u8],
+        image_bytes: usize,
+        formula: &PatchFormula,
+    ) -> Result<(), TransformError> {
+        let mut first = Some(first);
+        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+        for image in images {
+            let prepared = match first.take() {
+                Some(prepared) => prepared,
+                None => self.prepared_image(image)?,
+            };
+            let (pw, ph) = prepared.dimensions();
+            if (pw, ph) != (w, h) {
+                return Err(TransformError::InvalidShape {
+                    expected: format!("[3, {h}, {w}]"),
+                    actual: vec![3, ph as usize, pw as usize],
+                });
+            }
+            if image_bytes > 0 {
+                if let Some(slot) = slots.next() {
+                    let (_, _, raw) = rgb_bytes(&prepared);
+                    formula.write_planes(slot, &raw);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Writes each image's `[3, h, w]` planes into `wire` in one pass over its
-    /// RGB bytes. `Float32` and small `bfloat16`/`float16` batches convert per
-    /// pixel directly from `self.transforms.table`; larger 16-bit batches
-    /// populate a 1,536-byte stack table once with no heap allocation.
+    /// RGB bytes. Non-formula `bfloat16` images of at least
+    /// [`FORMULA_PLANES_MIN_PIXELS`] pixels use the vector plane formula when
+    /// available; `Float32` and small `bfloat16`/`float16` batches convert per
+    /// pixel directly from `self.transforms.table`; larger 16-bit table batches
+    /// populate a 1,536-byte stack table in place with no heap allocation.
     #[inline(never)]
     fn write_wire_images_by_table(
         &self,
@@ -783,10 +832,20 @@ impl LlavaProcessor {
         image_bytes: usize,
         dtype: EncoderDtype,
     ) -> Result<(), TransformError> {
-        let total_pixels = images
-            .len()
-            .saturating_mul(w as usize)
-            .saturating_mul(h as usize);
+        let image_pixels = (w as usize).saturating_mul(h as usize);
+        if dtype == EncoderDtype::BFloat16 && image_pixels >= FORMULA_PLANES_MIN_PIXELS {
+            if let Some(formula) = &self.transforms.patch_formula {
+                return self.write_wire_images_by_formula_planes(
+                    images,
+                    first,
+                    (w, h),
+                    wire,
+                    image_bytes,
+                    formula,
+                );
+            }
+        }
+        let total_pixels = images.len().saturating_mul(image_pixels);
         let direct = match dtype {
             EncoderDtype::Float32 => true,
             EncoderDtype::BFloat16 => total_pixels <= DIRECT_BF16_MAX_PIXELS,
@@ -796,11 +855,12 @@ impl LlavaProcessor {
         if direct {
             return self.write_wire_images_direct(images, first, (w, h), wire, image_bytes, dtype);
         }
-        let Some(tables) = WireWriter::u16_table(&self.transforms.table, dtype) else {
+        let mut tables = [[0u16; 256]; 3];
+        if !WireWriter::fill_u16_table(&mut tables, &self.transforms.table, dtype) {
             return Err(TransformError::ShapeError(format!(
                 "unsupported LLaVA wire dtype {dtype}"
             )));
-        };
+        }
         let mut first = Some(first);
         let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
         for image in images {

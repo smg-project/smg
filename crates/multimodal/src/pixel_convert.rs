@@ -109,15 +109,15 @@ pub(crate) fn write_f32(
     write_u32(dst, src, block, tables);
 }
 
-/// Converts one 256-entry `f32` channel table into little-endian `bfloat16`
-/// bytes, vectorized on x86-64 AVX2.
+/// Converts one 256-entry `f32` channel table into `bfloat16` bits, vectorized
+/// on x86-64 AVX2.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
-fn write_bf16_table_channel(dst: &mut [[u8; 2]; 256], src: &[f32; 256]) {
+fn write_bf16_table_channel(dst: &mut [u16; 256], src: &[f32; 256]) {
     for (d, &v) in dst.iter_mut().zip(src) {
-        *d = f32_to_bf16_bits(v).to_le_bytes();
+        *d = f32_to_bf16_bits(v);
     }
 }
 
@@ -260,14 +260,15 @@ impl WireWriter {
         }
     }
 
-    /// Converts an `f32` channel `table` into a stack-resident little-endian
-    /// 16-bit wire table for `BFloat16` or `Float16`, avoiding heap
-    /// allocation. Returns `None` for any other dtype.
-    pub(crate) fn u16_table(
+    /// Populates a caller-owned 16-bit wire table in place from an `f32`
+    /// channel `table` for `BFloat16` or `Float16`, avoiding heap allocation
+    /// and a by-value stack copy. Returns `false` for any other dtype.
+    #[inline]
+    pub(crate) fn fill_u16_table(
+        out: &mut [[u16; 256]; 3],
         table: &[[f32; 256]; 3],
         dtype: EncoderDtype,
-    ) -> Option<[[[u8; 2]; 256]; 3]> {
-        let mut out = [[[0u8; 2]; 256]; 3];
+    ) -> bool {
         match dtype {
             EncoderDtype::BFloat16 => {
                 for (dst_ch, src_ch) in out.iter_mut().zip(table) {
@@ -277,34 +278,51 @@ impl WireWriter {
             EncoderDtype::Float16 => {
                 for (dst_ch, src_ch) in out.iter_mut().zip(table) {
                     for (d, &v) in dst_ch.iter_mut().zip(src_ch) {
-                        *d = f32_to_f16_bits(v).to_le_bytes();
+                        *d = f32_to_f16_bits(v);
                     }
                 }
             }
-            EncoderDtype::Float32 | EncoderDtype::Uint8 => return None,
+            EncoderDtype::Float32 | EncoderDtype::Uint8 => return false,
         }
-        Some(out)
+        true
     }
 
     /// Writes all three channels of interleaved RGB `pixels` as three
     /// contiguous 16-bit planes into `dst` through `tables`.
-    pub(crate) fn write_u16_planes(
-        dst: &mut [u8],
-        pixels: &[[u8; 3]],
-        tables: &[[[u8; 2]; 256]; 3],
-    ) {
+    pub(crate) fn write_u16_planes(dst: &mut [u8], pixels: &[[u8; 3]], tables: &[[u16; 256]; 3]) {
         let plane_bytes = pixels.len() * 2;
         debug_assert_eq!(dst.len(), 3 * plane_bytes);
         let (r_dst, rest) = dst.split_at_mut(plane_bytes);
         let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
         let [red, green, blue] = tables;
-        let (r_words, _) = r_dst.as_chunks_mut::<2>();
-        let (g_words, _) = g_dst.as_chunks_mut::<2>();
-        let (b_words, _) = b_dst.as_chunks_mut::<2>();
-        for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
-            *r = red[usize::from(pixel[0])];
-            *g = green[usize::from(pixel[1])];
-            *b = blue[usize::from(pixel[2])];
+        let (p_quads, p_tail) = pixels.as_chunks::<4>();
+        let (r_quads, r_tail) = r_dst.as_chunks_mut::<8>();
+        let (g_quads, g_tail) = g_dst.as_chunks_mut::<8>();
+        let (b_quads, b_tail) = b_dst.as_chunks_mut::<8>();
+        for (((p, r), g), b) in p_quads.iter().zip(r_quads).zip(g_quads).zip(b_quads) {
+            let rv = u64::from(red[usize::from(p[0][0])])
+                | (u64::from(red[usize::from(p[1][0])]) << 16)
+                | (u64::from(red[usize::from(p[2][0])]) << 32)
+                | (u64::from(red[usize::from(p[3][0])]) << 48);
+            *r = rv.to_le_bytes();
+            let gv = u64::from(green[usize::from(p[0][1])])
+                | (u64::from(green[usize::from(p[1][1])]) << 16)
+                | (u64::from(green[usize::from(p[2][1])]) << 32)
+                | (u64::from(green[usize::from(p[3][1])]) << 48);
+            *g = gv.to_le_bytes();
+            let bv = u64::from(blue[usize::from(p[0][2])])
+                | (u64::from(blue[usize::from(p[1][2])]) << 16)
+                | (u64::from(blue[usize::from(p[2][2])]) << 32)
+                | (u64::from(blue[usize::from(p[3][2])]) << 48);
+            *b = bv.to_le_bytes();
+        }
+        let (r_words, _) = r_tail.as_chunks_mut::<2>();
+        let (g_words, _) = g_tail.as_chunks_mut::<2>();
+        let (b_words, _) = b_tail.as_chunks_mut::<2>();
+        for (((pixel, r), g), b) in p_tail.iter().zip(r_words).zip(g_words).zip(b_words) {
+            *r = red[usize::from(pixel[0])].to_le_bytes();
+            *g = green[usize::from(pixel[1])].to_le_bytes();
+            *b = blue[usize::from(pixel[2])].to_le_bytes();
         }
     }
 
@@ -463,6 +481,20 @@ impl PatchFormula {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (dst, rgb, layout);
+            match *self {}
+        }
+    }
+
+    /// Writes all three channels of interleaved RGB `rgb` as three contiguous
+    /// `bfloat16` planes into `dst`, two bytes per pixel per channel.
+    pub(crate) fn write_planes(&self, dst: &mut [u8], rgb: &[u8]) {
+        debug_assert_eq!(rgb.len() % 3, 0);
+        debug_assert_eq!(dst.len(), rgb.len() * 2);
+        #[cfg(target_arch = "x86_64")]
+        self.formula.write_planes(dst, rgb);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, rgb);
             match *self {}
         }
     }
@@ -935,6 +967,18 @@ mod formula {
         pub(crate) fn uses_affine(&self) -> bool {
             matches!(self.kind, Bf16Kind::Affine(..))
         }
+
+        /// Writes all three channels of interleaved RGB `rgb` as three
+        /// contiguous `bfloat16` planes into `dst` through the vector formula.
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn write_planes(&self, dst: &mut [u8], rgb: &[u8]) {
+            match &self.kind {
+                Bf16Kind::Affine(s, i) => vector::write_bf16_planes_affine(dst, rgb, (*s, *i)),
+                Bf16Kind::ThreeOp(s, o, r) => {
+                    vector::write_bf16_planes(dst, rgb, *s, *o, *r);
+                }
+            }
+        }
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
@@ -1397,37 +1441,135 @@ mod avx2 {
         }};
     }
 
-    /// Walks `layout`'s rows with `patch_words_eo!` and inline tail loads/stores.
-    macro_rules! write_bf16_patches_body {
-        ($dst:expr, $rgb:expr, $layout:expr, $pad:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
-            let slope = $slope.map(|v| _mm256_set1_ps(v));
-            let intercept = $intercept.map(|v| _mm256_set1_ps(v));
-            let bias = _mm256_set1_epi32(0x8000);
-            $layout.rows($dst, $rgb, $pad, |[red, green, blue], pixels| {
+    /// Writes three equal-length `bfloat16` channel runs from interleaved RGB
+    /// `pixels` via `patch_words_eo!` and `$mul_add`, shared by both the patch
+    /// grid writer and the flat three-plane writer.
+    macro_rules! write_bf16_gathered_affine {
+        ($cells:expr, $pixels:expr, $slope:expr, $intercept:expr, $bias:expr, $mul_add:ident) => {{
+            'done: {
+                let [red, green, blue]: [&mut [u8]; 3] = $cells;
                 let (red_steps, red_tail) = red.as_chunks_mut::<32>();
                 let (green_steps, green_tail) = green.as_chunks_mut::<32>();
                 let (blue_steps, blue_tail) = blue.as_chunks_mut::<32>();
-                let mut rest = pixels;
+                let mut rest = $pixels;
                 for ((r, g), b) in red_steps.iter_mut().zip(green_steps).zip(blue_steps) {
                     let Some((window, after)) = rest.split_first_chunk::<48>() else {
-                        return;
+                        break 'done;
                     };
-                    [*r, *g, *b] = patch_words_eo!(*window, slope, intercept, bias, $mul_add);
+                    [*r, *g, *b] = patch_words_eo!(*window, $slope, $intercept, $bias, $mul_add);
                     rest = after;
                 }
                 if red_tail.is_empty() {
-                    return;
+                    break 'done;
                 }
                 let window = match rest.first_chunk::<48>() {
                     Some(window) => *window,
                     None => load_head::<48>(rest),
                 };
-                let [r, g, b] = patch_words_eo!(window, slope, intercept, bias, $mul_add);
+                let [r, g, b] = patch_words_eo!(window, $slope, $intercept, $bias, $mul_add);
                 store_head(red_tail, &r);
                 store_head(green_tail, &g);
                 store_head(blue_tail, &b);
+            }
+        }};
+    }
+
+    /// Walks `layout`'s rows with `write_bf16_gathered_affine!`.
+    macro_rules! write_bf16_patches_body {
+        ($dst:expr, $rgb:expr, $layout:expr, $pad:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let slope = $slope.map(|v| _mm256_set1_ps(v));
+            let intercept = $intercept.map(|v| _mm256_set1_ps(v));
+            let bias = _mm256_set1_epi32(0x8000);
+            $layout.rows($dst, $rgb, $pad, |cells, pixels| {
+                write_bf16_gathered_affine!(cells, pixels, slope, intercept, bias, $mul_add);
             });
         }};
+    }
+
+    /// Writes three contiguous `bfloat16` planes from interleaved RGB `rgb`
+    /// through `write_bf16_gathered_affine!`.
+    macro_rules! write_bf16_planes_affine_body {
+        ($dst:expr, $rgb:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let pixels = $rgb.len() / 3;
+            let plane_bytes = pixels * 2;
+            assert!(
+                $rgb.len() == pixels * 3 && $dst.len() == 3 * plane_bytes,
+                "bfloat16 plane slices disagree with interleaved RGB length"
+            );
+            if $dst.is_empty() {
+                return;
+            }
+            let slope = $slope.map(|v| _mm256_set1_ps(v));
+            let intercept = $intercept.map(|v| _mm256_set1_ps(v));
+            let bias = _mm256_set1_epi32(0x8000);
+            let (red, rest) = $dst.split_at_mut(plane_bytes);
+            let (green, blue) = rest.split_at_mut(plane_bytes);
+            write_bf16_gathered_affine!([red, green, blue], $rgb, slope, intercept, bias, $mul_add);
+        }};
+    }
+
+    /// All three channels of interleaved RGB `rgb` as three contiguous
+    /// `bfloat16` planes in `dst` through `byte * slope[ch] + intercept[ch]`.
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
+    pub(super) fn write_bf16_planes_affine(
+        dst: &mut [u8],
+        rgb: &[u8],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        affine_dispatch!(
+            write_bf16_planes_fma(dst, rgb, affine),
+            write_bf16_planes_avx2_affine(dst, rgb, affine),
+            write_bf16_planes_affine_scalar(dst, rgb, affine)
+        );
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn write_bf16_planes_fma(dst: &mut [u8], rgb: &[u8], (slope, intercept): ([f32; 3], [f32; 3])) {
+        write_bf16_planes_affine_body!(dst, rgb, slope, intercept, fma_op);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_planes_avx2_affine(
+        dst: &mut [u8],
+        rgb: &[u8],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        write_bf16_planes_affine_body!(dst, rgb, slope, intercept, mul_add_op);
+    }
+
+    #[cfg(test)]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_planes_nofma_for_test(
+        dst: &mut [u8],
+        rgb: &[u8],
+        affine: ([f32; 3], [f32; 3]),
+    ) {
+        kernel_or_plain!(
+            write_bf16_planes_avx2_affine(dst, rgb, affine),
+            write_bf16_planes_affine_scalar(dst, rgb, affine)
+        );
+    }
+
+    pub(super) fn write_bf16_planes_affine_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        (slope, intercept): ([f32; 3], [f32; 3]),
+    ) {
+        let (pixels, rem) = rgb.as_chunks::<3>();
+        let plane_bytes = pixels.len() * 2;
+        assert!(
+            rem.is_empty() && dst.len() == 3 * plane_bytes,
+            "bfloat16 plane slices disagree with interleaved RGB length"
+        );
+        let (red, rest) = dst.split_at_mut(plane_bytes);
+        let (green, blue) = rest.split_at_mut(plane_bytes);
+        for (channel, plane) in [red, green, blue].into_iter().enumerate() {
+            let (s, i) = (slope[channel], intercept[channel]);
+            for (out, pixel) in plane.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                let bits = (f32::from(pixel[channel]) * s + i).to_bits();
+                *out = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+            }
+        }
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -1524,6 +1666,23 @@ mod avx2 {
         kernel_or_plain!(
             write_bf16_patches_avx2(dst, rgb, layout, pad, scale, offset, reciprocal),
             write_bf16_patches_scalar(dst, rgb, layout, pad, scale, offset, reciprocal)
+        );
+    }
+
+    /// All three channels of interleaved RGB `rgb` as three contiguous
+    /// `bfloat16` planes in `dst`, gathered in 16-pixel vector steps with a
+    /// single tail step for the image's remaining `< 16` pixels.
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_planes(
+        dst: &mut [u8],
+        rgb: &[u8],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        kernel_or_plain!(
+            write_bf16_planes_avx2(dst, rgb, scale, offset, reciprocal),
+            write_bf16_planes_scalar(dst, rgb, scale, offset, reciprocal)
         );
     }
 
@@ -1787,6 +1946,47 @@ mod avx2 {
         });
     }
 
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_planes_avx2(
+        dst: &mut [u8],
+        rgb: &[u8],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        let pixels = rgb.len() / 3;
+        let plane_bytes = pixels * 2;
+        assert!(
+            rgb.len() == pixels * 3 && dst.len() == 3 * plane_bytes,
+            "bfloat16 plane slices disagree with interleaved RGB length"
+        );
+        if dst.is_empty() {
+            return;
+        }
+        let [red, green, blue] = offset;
+        let offset = [
+            _mm256_set1_ps(red),
+            _mm256_set1_ps(green),
+            _mm256_set1_ps(blue),
+        ];
+        let [red, green, blue] = reciprocal;
+        let reciprocal = [
+            _mm256_set1_ps(red),
+            _mm256_set1_ps(green),
+            _mm256_set1_ps(blue),
+        ];
+        let formula = Bf16Rgb {
+            masks: bytemuck::must_cast(GATHER),
+            scale: _mm256_set1_ps(scale),
+            offset,
+            reciprocal,
+            bias: _mm256_set1_epi32(0x8000),
+        };
+        let (red, rest) = dst.split_at_mut(plane_bytes);
+        let (green, blue) = rest.split_at_mut(plane_bytes);
+        write_bf16_gathered([red, green, blue], rgb, &formula);
+    }
+
     /// One byte through the formula, in the same `f32` operations and the
     /// same rounding as the vector step.
     #[inline]
@@ -1822,6 +2022,29 @@ mod avx2 {
                 }
             }
         });
+    }
+
+    fn write_bf16_planes_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        let (pixels, rem) = rgb.as_chunks::<3>();
+        let plane_bytes = pixels.len() * 2;
+        assert!(
+            rem.is_empty() && dst.len() == 3 * plane_bytes,
+            "bfloat16 plane slices disagree with interleaved RGB length"
+        );
+        let (red, rest) = dst.split_at_mut(plane_bytes);
+        let (green, blue) = rest.split_at_mut(plane_bytes);
+        for (channel, plane) in [red, green, blue].into_iter().enumerate() {
+            let (offset, reciprocal) = (offset[channel], reciprocal[channel]);
+            for (out, pixel) in plane.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                *out = bf16_scalar(pixel[channel], scale, offset, reciprocal);
+            }
+        }
     }
 
     fn write_f32_scalar(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
