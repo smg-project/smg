@@ -144,6 +144,9 @@ impl Later {
                 side_index <= u32::MAX as usize,
                 "token-text overflow list exceeds u32 index"
             );
+            // Unreachable: `u32::try_from` failed so the assert above always
+            // panics; this return is not a fallback and only satisfies the
+            // crate's `-D clippy::panic` / `unreachable` lints.
             return Self::ABSENT;
         };
         let flag = match kind {
