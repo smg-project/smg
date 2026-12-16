@@ -940,6 +940,29 @@ impl ByteLevelIncremental {
         Err(anyhow!("unknown token id {token_id}"))
     }
 
+    /// Handles an `OVERFLOW_*` entry out of line: whole overflow text with
+    /// nothing pending appends straight to `out` without copying into
+    /// `pending` or revalidating UTF-8, so a stream retains no token-sized
+    /// scratch buffer.
+    #[cold]
+    #[inline(never)]
+    fn step_overflow(&mut self, entry: Entry, out: &mut String) -> bool {
+        debug_assert!(!entry.is_absent());
+        if self.pending.bytes.is_empty() && entry.is_text() {
+            let span = self.table.overflow_span(entry);
+            out.push_str(&self.table.text[span]);
+            return true;
+        }
+        let bytes = self.table.overflow_bytes(entry);
+        let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
+        if emitted {
+            self.fast_limit = active_limit(self.skip_special_tokens);
+        } else if !self.pending.bytes.is_empty() {
+            self.fast_limit = 0;
+        }
+        emitted
+    }
+
     /// Handles byte pieces and tokens arriving while bytes are withheld.
     /// Absent ids and skipped special tokens are filtered in the caller so
     /// this road receives only active entries and stays hot for multi-token
@@ -952,8 +975,15 @@ impl ByteLevelIncremental {
         );
         let bytes = if entry.flag() == BYTES {
             &self.table.bytes[entry.span()]
+        } else if entry.flag().wrapping_sub(BYTES) < 4 {
+            let store = if entry.flag().wrapping_sub(TEXT) < 2 {
+                self.table.text.as_bytes()
+            } else {
+                self.table.bytes.as_slice()
+            };
+            &store[entry.span()]
         } else {
-            self.table.bytes_at(entry)
+            return self.step_overflow(entry, out);
         };
         let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
         if emitted {
