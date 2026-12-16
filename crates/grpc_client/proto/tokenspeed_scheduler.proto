@@ -136,6 +136,18 @@ message GenerateRequest {
   // the prefill KV source. Older engines without PD pin support ignore this
   // field in disaggregation mode and dispatch by the room residue instead.
   optional int32 data_parallel_rank = 12;
+
+  // Per-position token id lists for prompt logprobs on the direct wire.
+  // A present, empty message requests no scored positions.
+  TokenIdRows token_ids_logprob_rows = 13;
+}
+
+message TokenIdRows {
+  repeated TokenIdRow rows = 1;
+}
+
+message TokenIdRow {
+  repeated uint32 token_ids = 1;
 }
 
 // EPD encode->prefill pairing handed to a prefill worker. Each multimodal item

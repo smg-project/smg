@@ -149,6 +149,7 @@ impl TokenSpeedSchedulerClient {
             logprob_start_len: Some(body.logprob_start_len.unwrap_or(-1)),
             top_logprobs_num: body.top_logprobs_num.unwrap_or(0),
             token_ids_logprob: body.token_ids_logprob.clone().unwrap_or_default(),
+            token_ids_logprob_rows: None,
             stream: body.stream,
             mm_inputs: None,
             // EPD bootstrap info injected later by the EPD pipeline, if applicable:
