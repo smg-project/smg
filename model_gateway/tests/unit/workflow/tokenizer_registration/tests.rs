@@ -677,8 +677,9 @@ async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
     .expect("no encoder for this checkpoint");
     assert!(error.to_string().contains("no prompt encoder"), "{error}");
     // A refusal is a configuration error: typed, so the load can tell it
-    // from other failures (it stands when no worker's bundle installs), and
-    // its message is what the step's retry rule refuses to retry.
+    // from other failures (it stands when no worker serves the model or
+    // every worker's bundle is refused as well), and its message is what
+    // the step's retry rule refuses to retry.
     assert!(error.is::<ChatRendererRefused>(), "{error:?}");
     assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
 }
@@ -734,15 +735,6 @@ async fn a_refused_workers_bundle_leaves_the_next_worker_to_try() {
     let dir = test_support::tokenizer_dir();
     let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
     let bare = || bundle_of([("tokenizer.json", tokenizer.clone())]);
-    let templated = || {
-        bundle_of([
-            ("tokenizer.json", tokenizer.clone()),
-            (
-                "tokenizer_config.json",
-                serde_json::json!({"chat_template": "[{{ messages[0]['content'] }}]"}).to_string(),
-            ),
-        ])
-    };
     let app_context = app_context_for_tests(
         RouterConfig::builder()
             .round_robin_policy()
@@ -765,9 +757,14 @@ async fn a_refused_workers_bundle_leaves_the_next_worker_to_try() {
     };
     let local = anyhow::anyhow!("no tokenizer at the source");
 
-    let tokenizer = first_installed("m", vec![bare(), templated()], name, install)
-        .await
-        .expect("the second worker's bundle carries the template");
+    let tokenizer = first_installed(
+        "m",
+        vec![bare(), templated_bundle(&tokenizer)],
+        name,
+        install,
+    )
+    .await
+    .expect("the second worker's bundle carries the template");
     let entry_render = tokenizer
         .apply_chat_template(
             &[serde_json::json!({"role": "user", "content": "hi"})],
