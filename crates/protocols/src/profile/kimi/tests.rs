@@ -1278,6 +1278,9 @@ fn finite_schemas_are_served_on_the_work_they_need() {
     let choices = vec![json!({"anyOf": [{}, {}]}); 12];
     let twice_negated_roots = vec![json!({"not": {"not": {"$ref": "#"}}}); 512];
     let empty_or_three = vec![json!({"anyOf": [{"minProperties": 3}, {"maxProperties": 0}]}); 16];
+    let held_literals: Vec<_> = std::iter::once(json!({"x": 0}))
+        .chain((0..512).map(|number| json!(number)))
+        .collect();
     let negated_caps: Vec<_> = (0..300)
         .map(|cap| json!({"not": {"maxProperties": cap}}))
         .collect();
@@ -1446,6 +1449,13 @@ fn finite_schemas_are_served_on_the_work_they_need() {
             json!({"type": "object", "properties": {"next": {"$ref": "#"}},
                    "oneOf": [{"minProperties": 1}, {"minProperties": 2}, {"minProperties": 3},
                              {"allOf": empty_or_three}]}),
+        ),
+        (
+            "many references to one enum a dependent schema holds",
+            json!({"type": "object", "required": ["x"], "not": {"maxProperties": 0},
+                   "properties": {"next": {"$ref": "#"}},
+                   "dependentSchemas": {"x": {"allOf": vec![json!({"$ref": "#/$defs/Held"}); 512]}},
+                   "$defs": {"Held": {"enum": held_literals}}}),
         ),
         (
             "many positions that miss a clause reached through a reference ring",
@@ -1737,6 +1747,26 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"type": "object", "additionalProperties": false,
+                   "properties": {"a": {}, "c": {}, "b": {"type": "object", "required": ["tail"],
+                                  "properties": {"tail": {"$ref": "#/properties/b"}}}},
+                   "anyOf": [{}, {"anyOf": [{}, {"minProperties": 2, "maxProperties": 2}]}]}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 2, "maxProperties": 2,
+                   "additionalProperties": false, "dependentSchemas": {"b": {"maxProperties": 1}},
+                   "properties": {"a": {}, "c": {}, "b": {"type": "object", "required": ["tail"],
+                                  "properties": {"tail": {"$ref": "#/properties/b"}}}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "$defs": {"Link": link},
+                   "dependentSchemas": {"head": {"propertyNames": false,
+                                                 "properties": {"head": {"$ref": "#/$defs/Link"}}}}}),
+            false,
+        ),
+        (
             json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
                    "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
             true,
@@ -1885,6 +1915,12 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
+                   "not": {"minProperties": 2},
+                   "anyOf": [{}, {"anyOf": [{}, {"minProperties": 3}]}], "$defs": {"Link": link}}),
+            true,
+        ),
+        (
             json!({"type": "object", "minProperties": 1, "additionalProperties": false,
                    "properties": {"xs": {"type": "array", "items": {"$ref": "#/$defs/Link"}}},
                    "anyOf": [{"properties": {"xs": {"maxItems": 0}}},
@@ -1958,6 +1994,16 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             json!({"type": "array", "not": {"not": {"maxItems": 0}},
                    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
             false,
+        ),
+        (
+            json!({"type": "array", "not": {"not": {"minItems": 1, "maxItems": 1}},
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "not": {"not": {"required": ["next"]}}}),
+            true,
         ),
     ] {
         let mut graph = read(&schema);

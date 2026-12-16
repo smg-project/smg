@@ -403,6 +403,23 @@ impl Dialect {
         matches!(self, Self::Draft4 | Self::Draft6Or7)
     }
 
+    /// Draft-04 predates these keywords, so there they assert nothing.
+    fn defines(self, keyword: &str) -> bool {
+        let later = matches!(keyword, "const" | "contains" | "propertyNames")
+            || matches!(keyword, "if" | "then" | "else");
+        self != Self::Draft4 || !later
+    }
+
+    /// The keywords that ask something of a value beyond its type.
+    fn asserted(self, schema: &Keywords) -> impl Iterator<Item = (&String, &Value)> + '_ {
+        schema.iter().filter(move |&(word, value)| {
+            word != "type"
+                && !annotation(word)
+                && self.defines(word)
+                && !holds_for_every_value(word, value)
+        })
+    }
+
     /// Ignored siblings cannot introduce resources or constrain a value.
     fn local_keywords(self, schema: &Keywords) -> Option<&Keywords> {
         let ignore =
@@ -446,7 +463,7 @@ impl Dialect {
                     pending.extend(child.as_array().into_iter().flatten());
                 }
                 "additionalProperties" | "not" => pending.push(child),
-                "contains" | "propertyNames" | "if" | "then" | "else" if self != Self::Draft4 => {
+                "contains" | "propertyNames" | "if" | "then" | "else" if self.defines(keyword) => {
                     pending.push(child);
                 }
                 "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" if modern => {
@@ -537,6 +554,22 @@ fn reference_or_annotation(key: &str) -> bool {
     reference(key) || annotation(key)
 }
 
+/// The schema a `not` of nothing but another `not` holds, when that schema
+/// applies no subschema: a negation drops only the annotations subschemas make.
+fn twice_negated(negation: &Value) -> Option<&Value> {
+    let inner = negation
+        .as_object()
+        .filter(|map| map.len() == 1)?
+        .get("not")?;
+    let plain = |key: &String| {
+        (key != "$id" && annotation(key))
+            || matches!(key.as_str(), "type" | "const" | "enum" | "required")
+            || matches!(key.as_str(), "minProperties" | "maxProperties")
+            || matches!(key.as_str(), "minItems" | "maxItems")
+    };
+    inner.as_object()?.keys().all(plain).then_some(inner)
+}
+
 /// The one member of a join beside which a schema asserts nothing, and which
 /// therefore means the same as the schema, whichever join holds it.
 fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
@@ -594,7 +627,8 @@ struct SchemaGraph<'a> {
     named: HashMap<*const Value, ValueBounds>,
     /// Negations of one literal table, keyed by the table it keeps alive.
     negations: HashMap<(*const LiteralBounds, KindBounds), (Rc<LiteralBounds>, ValueBounds)>,
-    settled_misses: HashMap<(*const Value, Kinds), Option<Miss<'a>>>,
+    /// Settled readings by resolved schema, kind, and whether the value holds the schema.
+    settled: HashMap<(*const Value, Kinds, bool), Option<Miss<'a>>>,
     unchecked: HashMap<*const Keywords, Kinds>,
     /// The kinds a `not` among a schema's conjuncts may exclude in part.
     negatable: HashMap<*const Value, Kinds>,
@@ -721,9 +755,25 @@ struct SchemaNode {
     filling: Option<(u64, Vec<usize>)>,
     /// Each choice reads this same value with one more branch or a single kind.
     branches: Vec<Requirement>,
+    /// The child that reads this same value with the branches it must take.
+    in_place: Option<usize>,
     /// A miss its kinds or `settled_miss` do not settle may rule out every optional child.
     unsettled_miss: bool,
     name_counts: Vec<NameCount>,
+}
+
+impl SchemaNode {
+    /// The optional children this node declares: its optional names, and the
+    /// filling names enough finite others meet the size minimum beside.
+    fn declarable<'n>(&'n self, gates: &'n [Gate]) -> impl Iterator<Item = usize> + 'n {
+        let finite = move |id: usize| gates[id].outcome() == Some(true);
+        let filled = self.filling.iter().flat_map(move |(minimum, names)| {
+            let count = names.iter().filter(|&&id| finite(id)).count() as u64;
+            let fills = move |id: usize| count - u64::from(finite(id)) + 1 >= *minimum;
+            names.iter().copied().filter(move |&id| fills(id))
+        });
+        self.optional.iter().copied().chain(filled)
+    }
 }
 
 /// Names every value of a node holds, and the dependency rules waiting on
@@ -782,6 +832,8 @@ struct ObjectFields<'a> {
     /// The node a name's count read, reused while the rules add nothing to it.
     counted_nodes: HashMap<Property, usize>,
     rules: Vec<&'a Keywords>,
+    /// Triggers whose dependent schema may rule them out, so they declare nothing.
+    maybe_forbidden: HashSet<usize>,
     minimum: u64,
     maximum: u64,
     counted: bool,
@@ -797,7 +849,7 @@ fn patterns(part: &Keywords) -> Option<&Keywords> {
 fn limits_names(part: &Keywords, dialect: Dialect) -> bool {
     let rule = part
         .get("propertyNames")
-        .filter(|_| dialect != Dialect::Draft4);
+        .filter(|_| dialect.defines("propertyNames"));
     rule.is_some_and(|rule| match rule {
         Value::Bool(accepted) => !accepted,
         Value::Object(map) => !map.is_empty(),
@@ -1119,6 +1171,7 @@ impl<'a> SchemaGraph<'a> {
                 self.spend(list.len())?;
                 pending.extend(list);
             }
+            pending.extend(part.get("not").and_then(twice_negated));
         }
         // No value holds a schema its own `not` names, and no branch equal to one is chosen.
         let mut negated = HashSet::new();
@@ -1137,8 +1190,12 @@ impl<'a> SchemaGraph<'a> {
         }
         let mut size = (u64::from(next.nonempty & named != 0), u64::MAX);
         let (mut missed_properties, mut absent, mut unsettled) = (Vec::new(), Vec::new(), false);
-        // A value misses the schema of its `not` as it misses an excluded one.
-        let negated = parts.iter().filter_map(|&part| part.get("not"));
+        // A value misses the schema of its `not` as it misses an excluded one,
+        // save one that negates a schema the value then holds.
+        let negated = parts
+            .iter()
+            .filter_map(|&part| part.get("not"))
+            .filter(|&negation| twice_negated(negation).is_none());
         for schema in next.excluded.iter().copied().chain(negated) {
             let kinds = self.named_bounds(schema)?.kinds;
             if kinds.possible & named & !kinds.guaranteed == 0 {
@@ -1191,12 +1248,26 @@ impl<'a> SchemaGraph<'a> {
     /// Read once per resolved schema and kind, however many positions or
     /// references miss it.
     fn settled_miss(&mut self, schema: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
+        self.settled(schema, kind, false)
+    }
+
+    fn settled(
+        &mut self,
+        schema: &'a Value,
+        kind: Kinds,
+        held: bool,
+    ) -> WalkResult<Option<Miss<'a>>> {
         let target = self.resolved(schema)?;
-        if let Some(&miss) = self.settled_misses.get(&(from_ref(target), kind)) {
+        let key = (from_ref(target), kind, held);
+        if let Some(&miss) = self.settled.get(&key) {
             return Ok(miss);
         }
-        let miss = self.read_settled_miss(target, kind)?;
-        self.settled_misses.insert((from_ref(target), kind), miss);
+        let miss = if held {
+            self.read_settled_hold(target, kind)?
+        } else {
+            self.read_settled_miss(target, kind)?
+        };
+        self.settled.insert(key, miss);
         Ok(miss)
     }
 
@@ -1211,9 +1282,7 @@ impl<'a> SchemaGraph<'a> {
                 return Ok(None);
             };
             self.spend(keywords.len())?;
-            let mut asked = keywords.iter().filter(|&(word, value)| {
-                word != "type" && !annotation(word) && !holds_for_every_value(word, value)
-            });
+            let mut asked = self.dialect.asserted(keywords);
             let (Some((word, value)), None) = (asked.next(), asked.next()) else {
                 return Ok(None);
             };
@@ -1260,16 +1329,22 @@ impl<'a> SchemaGraph<'a> {
 
     /// Missing a `not` is holding the schema it negates, so a size bound held
     /// alone, or literals only the empty container of this kind meets, is a
-    /// miss of that bound's other side. No other hold is settled.
+    /// miss of that bound's other side. No other hold is settled. Read once
+    /// per resolved schema and kind, as a miss is.
     fn settled_hold(&mut self, held: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
-        let target = self.resolved(held)?;
+        self.settled(held, kind, true)
+    }
+
+    fn read_settled_hold(
+        &mut self,
+        target: &'a Value,
+        kind: Kinds,
+    ) -> WalkResult<Option<Miss<'a>>> {
         let (_, Some(keywords)) = self.reference_and_keywords(target)? else {
             return Ok(None);
         };
         self.spend(1)?;
-        let mut asked = keywords.iter().filter(|&(word, value)| {
-            word != "type" && !annotation(word) && !holds_for_every_value(word, value)
-        });
+        let mut asked = self.dialect.asserted(keywords);
         let (Some((word, value)), None) = (asked.next(), asked.next()) else {
             return Ok(None);
         };
@@ -1387,6 +1462,7 @@ impl<'a> SchemaGraph<'a> {
         if forced.len() > node.schemas.len() || excluded.len() > node.excluded.len() {
             let child = self.id(&forced, node.named, &excluded)?;
             self.nodes[node.index].needs.push(child);
+            self.nodes[node.index].in_place = Some(child);
             return Ok(None);
         }
         Ok(Some(choices))
@@ -2056,7 +2132,13 @@ impl<'a> SchemaGraph<'a> {
                         let field = Property::Named(id);
                         let declared = rule.get("properties").and_then(|named| named.get(trigger));
                         let mut own: Vec<_> = declared.into_iter().collect();
-                        self.apply_rules(&field, &mut own, &[rule])?;
+                        // Name rules the walk cannot read, or size limits on the
+                        // whole object, may rule out the trigger itself.
+                        let sized = rule.contains_key("minProperties")
+                            || rule.contains_key("maxProperties");
+                        if !self.apply_rules(&field, &mut own, &[rule])? || sized {
+                            object.maybe_forbidden.insert(id);
+                        }
                         object.fields.entry(field).or_default().extend(own);
                     }
                 }
@@ -2309,7 +2391,7 @@ impl<'a> SchemaGraph<'a> {
                     None => self.id(&schemas, ANY, &[])?,
                 };
                 let (required, rules) = (&object.required, &object.dependencies);
-                if !read {
+                if !read || object.maybe_forbidden.contains(&id) {
                     unread.insert(id);
                 } else if declared && rules.contains_key(&id) {
                     bringing.push(id);
@@ -2882,7 +2964,7 @@ impl<'a> SchemaGraph<'a> {
         if kinds != KindBounds::EVERY {
             all.push(kinds.into());
         }
-        if let Some(value) = map.get("const").filter(|_| self.dialect != Dialect::Draft4) {
+        if let Some(value) = map.get("const").filter(|_| self.dialect.defines("const")) {
             all.push(self.literal_bounds(std::slice::from_ref(value))?);
         }
         if let Some(list) = map.get("enum").and_then(Value::as_array) {
@@ -3285,19 +3367,8 @@ impl<'a> SchemaGraph<'a> {
             let declares = declares && !node.unsettled_miss;
             let kept = |id: &usize| declares && held.as_ref().is_none_or(|held| held.contains(id));
             declared.extend(node.needs.iter().map(|id| (*id, kept(id))));
-            declared.extend(
-                node.optional
-                    .iter()
-                    .filter(|id| kept(id))
-                    .map(|&id| (id, true)),
-            );
-            if let Some((minimum, names)) = &node.filling {
-                let finite = |id: usize| gates[id].outcome() == Some(true);
-                let count = names.iter().filter(|&&id| finite(id)).count() as u64;
-                let fills = |id: usize| count - u64::from(finite(id)) + 1 >= *minimum;
-                let filled = names.iter().filter(|&&id| kept(&id) && fills(id));
-                declared.extend(filled.map(|&id| (id, true)));
-            }
+            let optional = node.declarable(&gates).filter(|id| kept(id));
+            declared.extend(optional.map(|id| (id, true)));
             // A choice is indispensable when the others cannot meet the minimum
             // without it, wherever it stands among them.
             let children = node.alternatives.iter().map(|choices| (choices, false));
@@ -3380,6 +3451,13 @@ impl<'a> SchemaGraph<'a> {
                 .filter(|&id| gates[id].outcome() == Some(true))
                 .collect();
             self.spend(branches.len())?;
+            // A branch read in its place declares what its reader declares.
+            for id in &mut branches {
+                while let Some(reader) = self.nodes[*id].in_place {
+                    self.spend(1)?;
+                    *id = reader;
+                }
+            }
             branches.sort_unstable();
             branches.dedup();
             // A branch that leads back here holds its optional children unnarrowed.
@@ -3398,13 +3476,13 @@ impl<'a> SchemaGraph<'a> {
                     held = Some(HashSet::new());
                     break;
                 }
-                self.spend(branch.needs.len() + branch.optional.len())?;
+                let filling = branch.filling.as_ref().map_or(0, |(_, names)| names.len());
+                self.spend(branch.needs.len() + branch.optional.len() + filling)?;
                 let branch = &self.nodes[id];
                 let narrowed = self.held.get(&id).and_then(Option::as_ref);
                 // A branch's own choices may narrow a required child as well.
-                let children = (branch.needs.iter().chain(&branch.optional))
-                    .filter(|child| narrowed.is_none_or(|narrowed| narrowed.contains(*child)))
-                    .copied();
+                let children = (branch.needs.iter().copied().chain(branch.declarable(gates)))
+                    .filter(|child| narrowed.is_none_or(|narrowed| narrowed.contains(child)));
                 held = Some(match held {
                     None => children.collect(),
                     Some(held) => children.filter(|id| held.contains(id)).collect(),

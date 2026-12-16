@@ -807,6 +807,26 @@ fn strict_tool_array_positions_follow_the_declared_dialect() {
 }
 
 #[test]
+fn strict_tool_a_keyword_its_dialect_lacks_bounds_no_size() {
+    let held = json!({"type": "array", "not": {"maxItems": 0}, "items": {"$ref": "#"},
+                      "allOf": [{"const": []}]});
+    let missed = json!({"type": "array", "items": {"$ref": "#"}, "not": {"const": []}});
+    for (draft, held_refused, missed_refused) in [
+        ("draft-04", true, false),
+        ("draft-07", false, true),
+        ("draft/2020-12", false, true),
+    ] {
+        for (mut schema, refusal) in [
+            (held.clone(), held_refused),
+            (missed.clone(), missed_refused),
+        ] {
+            schema["$schema"] = json!(format!("https://json-schema.org/{draft}/schema"));
+            assert_strict_tool_verdict(&schema, refusal);
+        }
+    }
+}
+
+#[test]
 fn strict_tool_required_names_use_each_parts_property_rules() {
     let recursive = json!({"$ref": "#"});
     for (part, refusal) in [
