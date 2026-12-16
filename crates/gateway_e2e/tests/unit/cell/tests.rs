@@ -1725,3 +1725,48 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
         }
     }
 }
+
+#[test]
+fn a_cell_file_reads_mutants_and_refuses_misused_ones() {
+    let with_mutants = format!(
+        "{CELL}\nmutants:\n  - name: pick-round-robin\n    spec:\n      profiles:\n        default:\n          score: null\n          pick: round-robin\n"
+    );
+    let cell = parse(&with_mutants).unwrap();
+    assert_eq!(cell.mutants().len(), 1);
+    assert_eq!(cell.mutants()[0].name, "pick-round-robin");
+    assert_eq!(
+        cell.mutants()[0].spec["profiles"]["default"]["pick"],
+        json!("round-robin")
+    );
+    assert!(cell.mutants()[0].spec["profiles"]["default"]["score"].is_null());
+
+    let cases = [
+        ("mutants: null", "`mutants` is null"),
+        ("mutants: []", "`mutants` names no mutant"),
+        (
+            "mutants: [{ name: Bad_Name, spec: { pick: a } }]",
+            "the mutant name `Bad_Name` is not small letters, digits and dashes",
+        ),
+        (
+            "mutants: [{ name: same, spec: { a: 1 } }, { name: same, spec: { a: 2 } }]",
+            "two mutants are named `same`",
+        ),
+        (
+            "mutants: [{ name: empty, spec: {} }]",
+            "the mutant `empty`: `spec` changes nothing",
+        ),
+        (
+            "mutants: [{ name: dup, spec: { pick: a, pick: b } }]",
+            "the key `pick` is written twice",
+        ),
+        (
+            "mutants: [{ name: extra, spec: { a: 1 }, bogus: true }]",
+            "unknown field `bogus`",
+        ),
+        ("mutants: [{ name: no-spec }]", "missing field `spec`"),
+    ];
+    for (tail, expected) in cases {
+        let got = refusal(&format!("{CELL}\n{tail}\n"));
+        assert!(got.contains(expected), "{tail}: {got}");
+    }
+}

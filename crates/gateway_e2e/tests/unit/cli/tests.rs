@@ -66,3 +66,42 @@ fn a_run_looks_for_the_controller_only_where_a_cell_it_runs_states_one() {
         }
     }
 }
+
+#[test]
+fn a_mutant_run_looks_for_the_controller_only_when_a_mutated_cell_states_one() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let loaded = [
+        cell_at(
+            &cells,
+            "plans/mutated",
+            "mutants: [{ name: break-v, spec: { apiVersion: v2 } }]",
+        ),
+        cell_at(
+            &cells,
+            "controller/unmutated",
+            "controller: { replicas: [lead] }",
+        ),
+    ];
+    let stand_in = root.path().join("stand-in");
+    fs::write(&stand_in, "").unwrap();
+    let absent = root.path().join("absent");
+    let (stand_in, absent) = (stand_in.to_str().unwrap(), absent.to_str().unwrap());
+    let line = [
+        "gateway-e2e",
+        "mutants",
+        "--gateway-bin",
+        stand_in,
+        "--mock-worker-bin",
+        stand_in,
+        "--controller-bin",
+        absent,
+    ];
+    let Cmd::Mutants(args) = Cli::parse_from(line).command else {
+        panic!("not a mutants command");
+    };
+    let plan = mutants::plan(&loaded, &args.names).unwrap();
+    assert!(!plan.states_controller());
+    let found = programs_for(&args, plan.states_controller()).unwrap();
+    assert_eq!(found.controller, None);
+}

@@ -49,3 +49,13 @@ expect:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
       is: 7
+
+mutants:
+  - name: drop-shadow
+    spec:
+      bindings:
+        - match: { model: "*" }
+          profile: stable
+          canary:
+            profile: next
+            header: { name: x-canary, values: ["on"] }

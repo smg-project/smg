@@ -23,6 +23,7 @@
 mod axes;
 mod bound;
 mod expectations;
+mod mutants;
 mod step;
 mod topology;
 mod worker;
@@ -47,6 +48,7 @@ pub use self::{
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    mutants::Mutant,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
         Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
@@ -153,6 +155,9 @@ pub struct Cell {
     pub script: Vec<Step>,
     /// The expected answers.
     pub expect: Vec<Entry>,
+    /// Deliberate breaks under which the cell must fail.
+    #[serde(default, deserialize_with = "key_written")]
+    pub mutants: Written<Vec<Mutant>>,
 }
 
 /// The gateway of a cell that names none.
@@ -402,6 +407,14 @@ impl Cell {
         self.controller.is_some()
     }
 
+    /// The deliberate breaks the cell names.
+    pub fn mutants(&self) -> &[Mutant] {
+        self.mutants
+            .as_ref()
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
     /// The replica that leads at the start: the first the cell names.
     pub(crate) fn leader(&self) -> Option<&str> {
         let controller = self.controller.as_ref()?.as_ref()?;
@@ -452,6 +465,7 @@ impl Cell {
             self.gateways != Some(None),
             "`gateways` is null: name the gateways, or leave the key out"
         );
+        mutants::check(self.mutants.as_ref().map(Option::as_deref))?;
         let unsupported = first_written([
             (replicas > 1, "`controller.replicas` beyond one"),
             (

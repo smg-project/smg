@@ -34,6 +34,7 @@ mod files;
 pub mod http;
 pub mod invariants;
 pub mod metrics;
+pub mod mutants;
 pub mod script;
 pub mod suite;
 mod written;

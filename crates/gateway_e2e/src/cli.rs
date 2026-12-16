@@ -20,7 +20,8 @@ use gateway_e2e::{
     cell::{self, Loaded},
     coverage::Coverage,
     documents,
-    suite::{self, Outcome, Settings},
+    mutants::{self, Report},
+    suite::{self, Outcome, RunFolder, Settings},
 };
 use tokio::runtime::Builder;
 
@@ -44,6 +45,8 @@ struct Cli {
 enum Cmd {
     /// Run cells, each on a gateway and mock workers of its own
     Run(RunCmd),
+    /// Run each cell under each of its mutants and fail where a cell still passes
+    Mutants(RunCmd),
     /// Check policy documents and routing flags without starting workers
     Documents {
         /// Gateway binary (defaults to `smg` beside this program)
@@ -133,6 +136,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Run(args) => run_cells(args),
+        Cmd::Mutants(args) => run_mutants(args),
         Cmd::Coverage(args) => coverage(args),
         Cmd::Documents {
             gateway_bin,
@@ -193,22 +197,8 @@ fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
 fn run_cells(args: RunCmd) -> Result<ExitCode> {
     let cells = load(&args.cells.cells, &args.names)?;
     let programs = programs(&args, &cells)?;
-    let (out, made) = match args.out {
-        Some(out) => (out, None),
-        None => {
-            let (out, folder) = suite::new_run_folder()?;
-            (out, Some(folder))
-        }
-    };
-    // The run folder as the run writes to it. The path given may go through
-    // a folder that does not stand: no reader of the first line could follow
-    // that path to the cells' logs.
-    let out = suite::whole(&out)?;
-    suite::apart(&out, &args.cells.cells)?;
-    let jobs = args.jobs.unwrap_or_else(|| {
-        let cores = thread::available_parallelism().map_or(1, usize::from);
-        (cores / 2).clamp(1, 8)
-    });
+    let (out, made) = open_run(args.out, &args.cells.cells)?;
+    let jobs = default_jobs(args.jobs);
     let named = |cell: &&Loaded| suite::named(cell, &args.names);
     println!(
         "{}, {jobs} at once; the run folder: {}",
@@ -226,13 +216,72 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .context("building the async runtime")?;
     let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
     let code = report(&outcomes);
-    // A folder that could not be removed leaves the cells' verdict as it is.
-    match suite::close_run_folder(&out, made, &outcomes) {
+    finish_run(suite::close_run_folder(&out, made, &outcomes));
+    Ok(code)
+}
+
+fn run_mutants(args: RunCmd) -> Result<ExitCode> {
+    let cells = load(&args.cells.cells, &args.names)?;
+    let plan = mutants::plan(&cells, &args.names)?;
+    if plan.is_empty() {
+        return Ok(report_mutants(&Report {
+            outcomes: Vec::new(),
+            unmutated: plan.unmutated,
+            cells: plan.cells,
+        }));
+    }
+    let programs = programs_for(&args, plan.states_controller())?;
+    let (out, made) = open_run(args.out, &args.cells.cells)?;
+    let jobs = default_jobs(args.jobs);
+    println!(
+        "{} across {}, {jobs} at once; the run folder: {}",
+        counted_mutants(plan.len()),
+        counted(plan.mutated_cells),
+        out.display()
+    );
+    let settings = Settings {
+        programs,
+        out: out.clone(),
+        jobs,
+    };
+    let runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building the async runtime")?;
+    let report = runtime.block_on(mutants::run_plan(cells, plan, settings))?;
+    let code = report_mutants(&report);
+    finish_run(report.close_run_folder(&out, made));
+    Ok(code)
+}
+
+fn open_run(out: Option<PathBuf>, cells: &Path) -> Result<(PathBuf, Option<RunFolder>)> {
+    let (out, made) = match out {
+        Some(out) => (out, None),
+        None => {
+            let (out, folder) = suite::new_run_folder()?;
+            (out, Some(folder))
+        }
+    };
+    // The run folder as the run writes to it: follow links before printing.
+    let out = suite::whole(&out)?;
+    suite::apart(&out, cells)?;
+    Ok((out, made))
+}
+
+// A folder that could not be removed leaves the run's verdict as it is.
+fn finish_run(closed: Result<Option<String>>) {
+    match closed {
         Ok(Some(line)) => println!("{line}"),
         Ok(None) => {}
         Err(error) => eprintln!("gateway-e2e: {error:#}"),
     }
-    Ok(code)
+}
+
+fn default_jobs(jobs: Option<usize>) -> usize {
+    jobs.unwrap_or_else(|| {
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        (cores / 2).clamp(1, 8)
+    })
 }
 
 /// The programs a run of `cells` starts. A run of no cell under a controller
@@ -240,6 +289,10 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
 fn programs(args: &RunCmd, cells: &[Loaded]) -> Result<Programs> {
     let controlled =
         (cells.iter()).any(|cell| suite::named(cell, &args.names) && cell.cell.states_controller());
+    programs_for(args, controlled)
+}
+
+fn programs_for(args: &RunCmd, controlled: bool) -> Result<Programs> {
     let controller = || program(args.controller_bin.as_deref(), "smg-grand-central");
     Ok(Programs {
         gateway: program(args.gateway_bin.as_deref(), "smg")?,
@@ -286,12 +339,67 @@ fn report(outcomes: &[Outcome]) -> ExitCode {
     ExitCode::from(suite::exit_code(outcomes))
 }
 
+/// Prints unmutated cells, one line per mutant outcome, and the summary.
+fn report_mutants(report: &Report) -> ExitCode {
+    if !report.unmutated.is_empty() {
+        println!(
+            "cells without a mutant ({} of {}):",
+            report.unmutated.len(),
+            report.cells
+        );
+        for name in &report.unmutated {
+            println!("  {name}");
+        }
+    }
+    for entry in &report.outcomes {
+        let outcome = &entry.outcome;
+        let word = if outcome.passed() { "ok  " } else { "FAIL" };
+        println!(
+            "{word} {} ({:.1} s)",
+            outcome.name,
+            outcome.took.as_secs_f64()
+        );
+        if let Some(reason) = &entry.killed_by {
+            let line = reason.lines().next().unwrap_or("");
+            println!("     killed by: {line}");
+        }
+        for finding in &outcome.findings {
+            println!("     - {finding}");
+        }
+        if !outcome.passed() {
+            println!("     its logs and what it saw: {}", outcome.dir.display());
+        }
+    }
+    let failed = report
+        .outcomes
+        .iter()
+        .filter(|entry| !entry.passed())
+        .count();
+    let killed = report.outcomes.len() - failed;
+    println!(
+        "{}: {killed} killed, {failed} failed; {} of {} without a mutant",
+        counted_mutants(report.outcomes.len()),
+        report.unmutated.len(),
+        counted(report.cells)
+    );
+    ExitCode::from(report.exit_code())
+}
+
 /// A count of cells, in words.
 fn counted(cells: usize) -> String {
     if cells == 1 {
         "1 cell".to_string()
     } else {
         format!("{cells} cells")
+    }
+}
+
+/// A count of mutants, in words.
+fn counted_mutants(mutants: usize) -> String {
+    if mutants == 1 {
+        "1 mutant".to_string()
+    } else {
+        format!("{mutants} mutants")
     }
 }
 

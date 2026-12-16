@@ -26,9 +26,9 @@ use crate::{
 };
 
 /// How long one cell may take, from the start of its bed to its last check.
-const CELL_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
-const SEEN_FILE: &str = "seen.json";
+pub(crate) const SEEN_FILE: &str = "seen.json";
 /// How many links the way to a cell's file may hold: a system the harness
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
@@ -197,7 +197,7 @@ fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
 /// cell's run would remove what another cell's file leads to as well.
 /// `out` is the run folder made whole: a path through a folder that does
 /// not stand yet names nothing to hold a file against.
-fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
+pub(crate) fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     for cell in cells {
         for file in [cell.dir.join(CELL_FILE), cell.spec()] {
             let reading = || format!("reading {}", file.display());
@@ -330,6 +330,30 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Checks each cell to run and its path inside `out`, and creates or claims
+/// each run folder ahead of the run. Shallower folders go first so a folder
+/// holding another's is empty when checked.
+pub(crate) fn claim_folders<'a>(
+    cells: impl IntoIterator<Item = &'a Loaded>,
+    out: &Path,
+) -> Result<()> {
+    let mut by_depth: Vec<&Loaded> = cells.into_iter().collect();
+    for cell in &by_depth {
+        let of = || format!("the cell {}", cell.name);
+        inside(&cell.name, out).with_context(of)?;
+        cell.cell.check().with_context(of)?;
+    }
+    let mut made = Vec::with_capacity(by_depth.len());
+    by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
+    for cell in by_depth {
+        let dir = out.join(&cell.name);
+        bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
+        made.push((cell.name.as_str(), dir));
+    }
+    unshared(&made)?;
+    Ok(())
+}
+
 /// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
 /// stand in the cells' order. `cells` are all the cells of their folder:
 /// every one is read for a link into the run folder, not the named ones
@@ -350,25 +374,7 @@ pub async fn run(
     outside(&cells, &settings.out)?;
     cells.retain(|cell| named(cell, names));
     ensure!(!cells.is_empty(), "no cell to run");
-    for cell in &cells {
-        let of = || format!("the cell {}", cell.name);
-        inside(&cell.name, &settings.out).with_context(of)?;
-        cell.cell.check().with_context(of)?;
-    }
-    // Each named cell's run folder is made, or taken as the harness's own,
-    // here, ahead of every cell: two names are one where the file system of
-    // the run folder knows them as one folder, and only the folders that
-    // stand say so. None is made where a link refuses a cell: such a run
-    // writes nothing. Shallower first: a folder holding another's is empty then.
-    let mut made = Vec::with_capacity(cells.len());
-    let mut by_depth: Vec<&Loaded> = cells.iter().collect();
-    by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
-    for cell in by_depth {
-        let dir = settings.out.join(&cell.name);
-        bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
-        made.push((cell.name.as_str(), dir));
-    }
-    unshared(&made)?;
+    claim_folders(&cells, &settings.out)?;
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
