@@ -1110,6 +1110,37 @@ def test_a_refused_restore_holds_no_contract_while_its_exception_lives(tmp_path:
     assert refused.tb is not None
 
 
+class _WithDraft(Tokenizer):
+    """A tokenizer that loads a draft model's tokenizer of its own."""
+
+    draft_source: str = ""
+
+    def __init__(self, source: str | os.PathLike[str], **kwargs: Any) -> None:
+        super().__init__(source, **kwargs)
+        self.draft = Tokenizer(self.draft_source, model="opaque-name-of-a-v4.1-draft")
+
+
+def test_a_tokenizer_a_restored_one_constructs_holds_its_contract(tmp_path: Path) -> None:
+    # Only the tokenizer `_restore` verifies waits for the verification: a
+    # V4.1 draft its subclass's `__init__` loads holds its own id's contract
+    # as any tokenizer does, after an in-process round trip with no earlier
+    # holder of the draft's id. Ids unique to this test: the record is the
+    # process's.
+    _WithDraft.draft_source = str(
+        write_checkpoint(tmp_path / "draft", chat_template=None, config=V4_1_CONFIG)
+    )
+    original = _WithDraft(
+        write_checkpoint(tmp_path / "target"), model="opaque-name-of-a-draft-target"
+    )
+    pickled = pickle.dumps(original)
+    del original
+    gc.collect()
+    restored = pickle.loads(pickled)
+    assert isinstance(restored, _WithDraft)
+    assert restored.draft.provider_profile == "deepseek"
+    assert restored.draft.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
+
+
 # --- processes and threads -----------------------------------------------------
 
 

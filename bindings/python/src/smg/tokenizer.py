@@ -213,11 +213,24 @@ def _rendered(
     )
 
 
-# False while `_restore` loads a tokenizer: the loads it may refuse hold no
-# contract for their model id; the one it returns holds it once verified.
-_HOLDS_ON_LOAD: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "smg_tokenizer_holds_on_load", default=True
+# The class of the tokenizer `_restore` is constructing, while it does: that
+# tokenizer holds no contract for its model id until `_restore` has verified
+# it. Its own `__init__` takes the mark off (see `Tokenizer.__init__`), so a
+# tokenizer of another class it constructs holds as usual.
+_UNVERIFIED: contextvars.ContextVar[type[Tokenizer] | None] = contextvars.ContextVar(
+    "smg_tokenizer_unverified", default=None
 )
+
+
+def _candidate(
+    cls: type[Tokenizer], source: str, chat_template: str | None, model: str | None
+) -> Tokenizer:
+    """A tokenizer `_restore` may refuse, constructed holding no contract."""
+    unverified = _UNVERIFIED.set(cls)
+    try:
+        return cls(source, chat_template=chat_template, model=model)
+    finally:
+        _UNVERIFIED.reset(unverified)
 
 
 def _restore(
@@ -235,13 +248,7 @@ def _restore(
     not what was pickled. A load it refuses takes no part in the model id's
     contract; the tokenizer it returns holds it once its files are
     verified."""
-    loading = _HOLDS_ON_LOAD.set(False)
-    try:
-        tokenizer = _verified(
-            cls, source, chat_template, model, hub_snapshot, smg_build, fingerprint
-        )
-    finally:
-        _HOLDS_ON_LOAD.reset(loading)
+    tokenizer = _verified(cls, source, chat_template, model, hub_snapshot, smg_build, fingerprint)
     tokenizer._inner._hold_contract()
     return tokenizer
 
@@ -268,7 +275,7 @@ def _verified(
         # Another host: the snapshot's files from the Hub, and the source's
         # path in them.
         hub_id, inside = hub_snapshot
-        downloaded = cls(hub_id, chat_template=chat_template, model=model)
+        downloaded = _candidate(cls, hub_id, chat_template, model)
         missing = (
             f"this tokenizer was pickled from {source}, which is not here; {hub_id} "
             f"downloaded from the Hub (revision main) to {downloaded.source}"
@@ -277,7 +284,7 @@ def _verified(
             tokenizer = downloaded
         elif os.path.exists(os.path.join(downloaded.source, inside)):
             location = os.path.join(downloaded.source, inside)
-            tokenizer = cls(location, chat_template=chat_template, model=model)
+            tokenizer = _candidate(cls, location, chat_template, model)
         else:
             raise RuntimeError(
                 f"{missing}, without {inside}: make the pickled snapshot available here"
@@ -287,7 +294,7 @@ def _verified(
                 f"{missing}, whose files differ: make the pickled snapshot available here"
             )
         return tokenizer
-    tokenizer = cls(source, chat_template=chat_template, model=model)
+    tokenizer = _candidate(cls, source, chat_template, model)
     if tokenizer.fingerprint != fingerprint:
         if hub_snapshot is not None:
             raise RuntimeError(
@@ -334,11 +341,17 @@ class Tokenizer:
         chat_template: str | os.PathLike[str] | None = None,
         model: str | None = None,
     ) -> None:
+        # A tokenizer `_restore` constructs holds no contract until verified;
+        # the mark is taken off here, so one constructed by this `__init__`
+        # (a subclass's) holds as usual.
+        unverified = _UNVERIFIED.get() is type(self)
+        if unverified:
+            _UNVERIFIED.set(None)
         self._inner = _Tokenizer(
             os.fspath(source),
             None if chat_template is None else os.fspath(chat_template),
             model,
-            _HOLDS_ON_LOAD.get(),
+            not unverified,
         )
         # Read once: they never change, and each read from Rust sorts them anew.
         special: dict[str, Any] = self._inner.special_tokens()
