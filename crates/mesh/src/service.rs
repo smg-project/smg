@@ -602,6 +602,20 @@ impl PodSight {
         own.metadata.insert(format!("{POD_SEEN}{name}"), seen);
     }
 
+    /// Records the watch's sight of the pod. One seen back at a socket it left takes the
+    /// claims no followed pod made there.
+    fn see(own: &mut NodeState, name: &str, phase: PodPhase, socket: Option<&str>) {
+        let before = Self::read(own, name);
+        let sight = Self::seen(own, name, phase, socket);
+        let returned = before.is_some_and(|before| {
+            before.socket() != sight.socket() && before.has_socket(sight.socket())
+        });
+        sight.write(own, name);
+        if returned {
+            NameClaim::adopt(own, name, sight.socket());
+        }
+    }
+
     /// Sees the pod again. A sight with no socket keeps the one seen last.
     fn seen(own: &NodeState, name: &str, phase: PodPhase, socket: Option<&str>) -> Self {
         let mut sight = Self::read(own, name).unwrap_or_else(|| Self {
@@ -732,8 +746,17 @@ impl NameClaim {
         own.metadata.insert(key, bytes);
     }
 
-    /// Gives the namesake that takes the name `name` at `socket` the claims no followed pod
-    /// made there: its own, made while it waited.
+    /// Records that `pods` at `socket` answered as `member`. A socket answers for one pod at
+    /// a time, so the reply ends the claims no followed pod made there before it.
+    fn answered(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
+        for earlier in Self::unfollowed_at(own, &[socket.to_owned()]) {
+            Self::forget(own, &earlier);
+        }
+        Self::confirm(own, member, socket, pods);
+    }
+
+    /// Gives the pod `name` that takes the name, or comes back, at `socket` the claims no
+    /// followed pod made there: its own, made while it waited or was away.
     fn adopt(own: &mut NodeState, name: &str, socket: &str) {
         for member in Self::unfollowed_at(own, &[socket.to_owned()]) {
             Self::confirm(own, &member, socket, vec![name.to_owned()]);
@@ -752,7 +775,7 @@ impl NameClaim {
         if pods.is_empty() && !left {
             pods.push(pod.to_owned());
         }
-        Self::confirm(own, member, socket, pods);
+        Self::answered(own, member, socket, pods);
     }
 
     /// The members the pod `name` confirmed last at one of `sockets`.
@@ -777,16 +800,17 @@ impl NameClaim {
         Self::drop_pods(own, &[name.to_owned()], sockets);
     }
 
-    /// Leaves the claims the pod `name` was only credited with at `socket`, as its watch
-    /// never saw it there, to no pod: a namesake that takes the name there, or one's end
-    /// there, takes them.
-    fn unfollow(own: &mut NodeState, name: &str, socket: &str) {
-        let guessed: Vec<String> = Self::each(own)
-            .filter(|(_, claim)| claim.holds(name, &[socket.to_owned()]))
-            .map(|(member, _)| member.to_owned())
+    /// Leaves the claims the ended pod `name` was only credited with, at sockets its watch
+    /// never saw it at, to no pod: a namesake that takes the name there, or one's end there,
+    /// takes them, and a successor of that name does not.
+    fn unfollow(own: &mut NodeState, name: &str) {
+        let guessed: Vec<(String, Self)> = Self::each(own)
+            .filter(|(_, claim)| claim.pods.iter().any(|pod| pod == name))
+            .map(|(member, claim)| (member.to_owned(), claim))
             .collect();
-        for member in guessed {
-            Self::confirm(own, &member, socket, Vec::new());
+        for (member, mut claim) in guessed {
+            claim.pods.retain(|pod| pod != name);
+            Self::confirm(own, &member, &claim.socket, claim.pods);
         }
     }
 
@@ -941,7 +965,7 @@ fn note_probe_address(
     match write {
         Write::Ready { address, .. } if *address != own.address => {
             SocketReports::record(own, format!("{POD_PROBE}{name}"), address, check_while_live);
-            PodSight::seen(own, name, PodPhase::Ready, Some(address)).write(own, name);
+            PodSight::see(own, name, PodPhase::Ready, Some(address));
         }
         Write::Peer(member)
             if unconfirmed
@@ -961,7 +985,7 @@ fn note_probe_address(
             if rebinds {
                 NameClaim::bind(own, probe, &answer.name);
             } else if !pods.is_empty() {
-                NameClaim::confirm(own, &answer.name, &probe.target.address, pods);
+                NameClaim::answered(own, &answer.name, &probe.target.address, pods);
             }
         }
         Write::Retire {
@@ -982,8 +1006,7 @@ fn note_probe_address(
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             let was_ready =
                 PodSight::read(own, name).is_some_and(|sight| sight.phase == PodPhase::Ready);
-            let phase = PodPhase::NotReady;
-            PodSight::seen(own, name, phase, socket.as_deref()).write(own, name);
+            PodSight::see(own, name, PodPhase::NotReady, socket.as_deref());
             if was_ready {
                 SocketReports::restart(own, format!("{PEER_PROBE}{name}"));
             }
@@ -999,8 +1022,7 @@ fn note_probe_address(
         Write::Terminating { .. } | Write::Deleted(_) | Write::Replaced(_) => {
             let again = PodSight::terminated_again(Some(&*own), write);
             if let Write::Terminating { socket, .. } = write {
-                let phase = PodPhase::Terminating;
-                PodSight::seen(own, name, phase, socket.as_deref()).write(own, name);
+                PodSight::see(own, name, PodPhase::Terminating, socket.as_deref());
             }
             let ended = match again {
                 Some(socket) => {
@@ -1015,17 +1037,11 @@ fn note_probe_address(
             if !matches!(write, Write::Terminating { .. }) {
                 own.metadata.remove(&format!("{POD_SEEN}{name}"));
                 NameClaim::release(own, name, &ended.sockets);
-                if let Some(address) = held_address
-                    .as_ref()
-                    .filter(|_| ended.sockets.iter().all(String::is_empty))
-                {
-                    NameClaim::unfollow(own, name, address);
-                }
+                NameClaim::unfollow(own, name);
             }
         }
         Write::SeenTerminating { socket, .. } => {
-            let phase = PodPhase::Terminating;
-            PodSight::seen(own, name, phase, socket.as_deref()).write(own, name);
+            PodSight::see(own, name, PodPhase::Terminating, socket.as_deref());
         }
         Write::TookName { socket, .. } => NameClaim::adopt(own, name, socket),
         // Under the members confirmed at its sockets alone: the name and the members its

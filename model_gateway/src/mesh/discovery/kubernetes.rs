@@ -376,7 +376,14 @@ impl RouterPods {
             if let Some(seen) = ended_waiting {
                 self.promote(name, seen.clone(), config, members, default_mesh_port);
             }
+            let waited_here = own.iter().any(|seen| {
+                seen.metadata.uid.as_ref() == Some(uid)
+                    && pod_socket(seen, name, config, default_mesh_port) == socket
+            });
             self.apply_router_event(event, config, members, default_mesh_port);
+            if waited_here {
+                self.took_name(name, Some(uid.as_str()), socket, members);
+            }
             match self.by_name.get_mut(name) {
                 Some(holder) => {
                     holder.unlisted_namesakes = others
@@ -596,11 +603,22 @@ impl RouterPods {
             }
             _ => self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port),
         }
-        let took_name = self
+        self.took_name(name, pod_uid.as_deref(), socket, members);
+    }
+
+    /// Tells the mesh that the waiting pod `uid` took `name` at `socket`, if it holds it now.
+    fn took_name(
+        &self,
+        name: &str,
+        uid: Option<&str>,
+        socket: Option<SocketAddr>,
+        members: &MemberTable,
+    ) {
+        let holds = self
             .by_name
             .get(name)
-            .is_some_and(|held| pod_uid.as_ref() == Some(&held.uid));
-        if let Some(socket) = socket.filter(|_| took_name) {
+            .is_some_and(|held| uid == Some(held.uid.as_str()));
+        if let Some(socket) = socket.filter(|_| holds) {
             members.pod_took_name(name, socket.to_string());
         }
     }

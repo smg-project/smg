@@ -1340,25 +1340,47 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
     };
     let alias_a_socketless_pod_was_credited_counts_past_a_new_answer: Row = || {
-        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
-        let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready_at("r1", None);
-        let discovery = NodeState {
-            version: 9,
-            ..entry("r1", POD, NodeStatus::Alive, Some(""))
-        };
-        gossip(&state, "m").merge_state(vec![discovery.clone()]);
-        confirm(&state, &discovery, "old", ELSEWHERE);
-        members.pod_deleted("r1");
-        let Some((_, pod)) = members.pod_ready("r1", POD.into()) else {
+        let Some((state, members)) = old_then_new_at_pod(None) else {
             return false;
         };
-        confirm(&state, &pod, "new", MOVED);
         let old = state.read()["old"].clone();
         let pending = Probe::start(&old, &state.read(), "m");
         members.pod_deleted("r1");
         let reply = answer("old", ELSEWHERE, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_credited_away_from_the_sight_counts_past_a_new_answer: Row = || {
+        let Some((state, members)) = old_then_new_at_pod(Some(ANOTHER_POD)) else {
+            return false;
+        };
+        let old = state.read()["old"].clone();
+        let pending = Probe::start(&old, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("old", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_past_a_new_answer_counts_past_another_namesakes_end_there: Row = || {
+        let Some((state, members)) = old_then_new_at_pod(None) else {
+            return false;
+        };
+        members.pod_deleted("r1");
+        let old = state.read()["old"].clone();
+        let pending = Probe::start(&old, &state.read(), "m");
+        members.namesake_ended("r2", vec![POD.into()]);
+        let reply = answer("old", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_at_a_socket_it_comes_back_to_ends_with_it: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
+        let left = state.read()["r1"].clone();
+        confirm(&state, &left, "g", ELSEWHERE);
+        members.pod_ready("r1", POD.into());
+        let target = restart_probe_of(&state, "g");
+        let pending = Probe::start(&target, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("g", MOVED, NodeStatus::Alive);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
     };
     let alias_a_namesake_confirmed_ends_with_it_past_another_pod_there: Row = || {
         let (state, members, _) = watched_pod();
@@ -1762,6 +1784,18 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         (
             "an alias credited to a socketless pod, past a new pod's answer there",
             alias_a_socketless_pod_was_credited_counts_past_a_new_answer,
+        ),
+        (
+            "an alias credited away from the pod's sight, past a new pod's answer there",
+            alias_credited_away_from_the_sight_counts_past_a_new_answer,
+        ),
+        (
+            "an alias past a new pod's answer, at another namesake's end there",
+            alias_past_a_new_answer_counts_past_another_namesakes_end_there,
+        ),
+        (
+            "an alias at a socket the pod left, once it comes back there",
+            alias_at_a_socket_it_comes_back_to_ends_with_it,
         ),
         (
             "an alias a waiting namesake confirmed, past another pod seen there",
@@ -2409,6 +2443,24 @@ fn a_reply_as_this_node_dialed_before_a_pods_end_retires_no_discovery() {
     let own = answer("m", OWN, NodeStatus::Alive);
     GossipController::record_in_table(&state, "m", &pending, &own);
     assert_eq!(state.read()["r1"], target);
+}
+
+/// A peer's discovery of `r1` at `POD` answers as `old` while the watch sees `r1` at
+/// `first_sight`; that pod goes, and a new `r1` at `POD` answers as `new`.
+fn old_then_new_at_pod(first_sight: Option<&str>) -> Option<(ClusterState, MemberTable)> {
+    let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+    let members = MemberTable::new(Arc::clone(&state), "m");
+    members.pod_not_ready_at("r1", first_sight.map(str::to_owned));
+    let discovery = NodeState {
+        version: 9,
+        ..entry("r1", POD, NodeStatus::Alive, Some(""))
+    };
+    gossip(&state, "m").merge_state(vec![discovery.clone()]);
+    confirm(&state, &discovery, "old", ELSEWHERE);
+    members.pod_deleted("r1");
+    let (_, pod) = members.pod_ready("r1", POD.into())?;
+    confirm(&state, &pod, "new", MOVED);
+    Some((state, members))
 }
 
 /// The restart probe of the member the waiting pod's discovery answered as.

@@ -1666,6 +1666,50 @@ fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
     }
 }
 
+/// A waiting pod that a relist hands the name to takes what it answered as at its socket
+/// while it waited, so its end ends that too.
+#[test]
+fn a_waiting_pod_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = blue;
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
+    routers.apply_router_event(&Apply(green.clone()), &config, &table, 7000);
+    // The mesh's record of `g` answering at green's socket for no pod it follows.
+    let socket = "10.1.0.2:7100";
+    let claim = [
+        &1usize.to_le_bytes()[..],
+        &socket.len().to_le_bytes()[..],
+        socket.as_bytes(),
+    ]
+    .concat();
+    state
+        .write()
+        .get_mut("this-gateway")
+        .expect("this gateway's entry")
+        .metadata
+        .insert("name-of:g".into(), claim);
+    let relist = [
+        Init,
+        InitApply(at_this_gateway),
+        InitApply(green.clone()),
+        InitDone,
+        Delete(green),
+    ];
+    for event in relist {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let own = state.read()["this-gateway"].clone();
+    assert!(!own.metadata.contains_key("name-of:g"));
+}
+
 fn table_with_this_gateway_at(address: &str) -> ClusterState {
     let state = ClusterState::default();
     let this_gateway = NodeState {
