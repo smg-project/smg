@@ -4661,9 +4661,9 @@ pub struct ChatTemplateState {
     /// its renders show.
     thinking_mode_words: bool,
     /// The word that switches the template's tri-state `thinking_mode` off,
-    /// where MiniMax M3's `disabled` does not close its think block but a word
-    /// it compares `thinking_mode` with does (Kanana 2's `no_think`; see
-    /// `rendered_thinking_mode_off`). `None` keeps `disabled`.
+    /// where the template does not name `disabled` and a word it compares
+    /// `thinking_mode` with writes an empty thought (Kanana 2's `no_think`;
+    /// see `rendered_thinking_mode_off`). `None` keeps `disabled`.
     thinking_mode_off: Option<String>,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
@@ -5785,6 +5785,12 @@ impl ChatTemplateState {
         self.thinking_key_name
     }
 
+    /// The word that switches the template's `thinking_mode` off where it is
+    /// not `disabled` (Kanana 2's `no_think`).
+    pub fn thinking_mode_off(&self) -> Option<&str> {
+        self.thinking_mode_off.as_deref()
+    }
+
     /// Whether the template takes `enable_thinking` as the alias of the
     /// `thinking` switch it is keyed on: its render follows `enable_thinking`
     /// where `thinking` is not given, and `thinking` where both are
@@ -6088,13 +6094,24 @@ impl ChatTemplateState {
     }
 
     /// The word that switches a tri-state `thinking_mode` off, where the
-    /// template's renders show it: `None` where MiniMax M3's `disabled` closes
-    /// the think block of one bare turn's generation prompt, else the first
-    /// word the template compares `thinking_mode` with (`thinking_mode ==
-    /// '…'`) whose render closes it. Kanana 2's template writes an empty
-    /// thought for its own `no_think` and opens one for any other word,
-    /// `disabled` included.
+    /// template's renders show it: `None` where the template names `disabled`
+    /// among the words it compares `thinking_mode` with (`thinking_mode ==
+    /// '…'`), as MiniMax M3's does, or where `disabled` ends one bare turn's
+    /// prompt in an empty thought (`</think>`); else the first compared word
+    /// that does. Kanana 2's template writes an empty thought for its own
+    /// `no_think` and opens one for any other word, `disabled` included.
     fn rendered_thinking_mode_off(&self) -> Option<String> {
+        let source = self
+            .env
+            .as_ref()?
+            .get_template("chat")
+            .ok()?
+            .source()
+            .to_owned();
+        let words = compared_thinking_mode_words(&source);
+        if words.iter().any(|word| word == "disabled") {
+            return None;
+        }
         let messages = [serde_json::json!({"role": "user", "content": "probe"})];
         // One instant for every render, as in `rendered_thinking_default`.
         let now = render_instant();
@@ -6109,30 +6126,14 @@ impl ChatTemplateState {
                 now: Some(now),
                 ..Default::default()
             };
-            self.apply(&messages, params).ok().is_some_and(|prompt| {
-                let generation = prompt
-                    .rfind("probe")
-                    .map_or("", |at| &prompt[at + "probe".len()..]);
-                match (generation.rfind("<think>"), generation.rfind("</think>")) {
-                    (Some(open), Some(close)) => close > open,
-                    (None, Some(_)) => true,
-                    _ => false,
-                }
-            })
+            self.apply(&messages, params)
+                .ok()
+                .is_some_and(|prompt| prompt.trim_end().ends_with("</think>"))
         };
         if closes("disabled") {
             return None;
         }
-        let source = self
-            .env
-            .as_ref()?
-            .get_template("chat")
-            .ok()?
-            .source()
-            .to_owned();
-        compared_thinking_mode_words(&source)
-            .into_iter()
-            .find(|word| closes(word))
+        words.into_iter().find(|word| closes(word))
     }
 }
 

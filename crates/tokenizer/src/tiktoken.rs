@@ -2044,6 +2044,10 @@ impl TokenizerTrait for TiktokenTokenizer {
         self.template_answers().thinking_key_name()
     }
 
+    fn thinking_mode_off(&self) -> Option<&str> {
+        self.template_answers().thinking_mode_off()
+    }
+
     fn native_reasoning_effort_values(&self) -> &'static [&'static str] {
         self.template_answers().native_reasoning_effort_values()
     }

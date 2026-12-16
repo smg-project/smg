@@ -628,6 +628,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.thinking_key_name()
     }
 
+    fn thinking_mode_off(&self) -> Option<&str> {
+        self.inner.thinking_mode_off()
+    }
+
     fn native_reasoning_effort_values(&self) -> &'static [&'static str] {
         self.inner.native_reasoning_effort_values()
     }

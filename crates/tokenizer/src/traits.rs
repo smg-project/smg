@@ -1107,6 +1107,12 @@ pub trait Tokenizer: Encoder + Decoder {
         None
     }
 
+    /// The word that switches the template's `thinking_mode` off where it is
+    /// not `disabled` (Kanana 2's `no_think`). `None` keeps `disabled`.
+    fn thinking_mode_off(&self) -> Option<&str> {
+        None
+    }
+
     /// `chat_template_kwargs.reasoning_effort` values that switch this
     /// tokenizer's renderer into thinking mode. Empty for renderers that
     /// don't interpret the kwarg natively.

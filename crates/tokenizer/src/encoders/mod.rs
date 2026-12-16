@@ -149,7 +149,7 @@ pub(crate) struct TemplateAnswers<'a> {
     pub(crate) template: &'a ChatTemplateState,
 }
 
-impl TemplateAnswers<'_> {
+impl<'a> TemplateAnswers<'a> {
     pub(crate) fn content_format(&self) -> ChatTemplateContentFormat {
         self.profile
             .and_then(|profile| profile.content_format)
@@ -179,6 +179,16 @@ impl TemplateAnswers<'_> {
             || self.template.thinking_key_name(),
             |profile| profile.thinking_key_name,
         )
+    }
+
+    /// The word that switches a Jinja template's `thinking_mode` off where it
+    /// is not `disabled` (Kanana 2's `no_think`). A native or Python renderer
+    /// keeps `disabled`.
+    pub(crate) fn thinking_mode_off(&self) -> Option<&'a str> {
+        if self.profile.is_some() || self.template.python_chat_renderer().is_some() {
+            return None;
+        }
+        self.template.thinking_mode_off()
     }
 
     pub(crate) fn native_reasoning_effort_values(&self) -> &'static [&'static str] {

@@ -43,6 +43,7 @@ fn minimax_thinking_mode_matches_template_precedence() {
             &request,
             ProviderProfile::Minimax,
             Some(ThinkingKeyName::ThinkingMode),
+            None,
         )
         .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap());
         assert_eq!(actual, expected.map(|mode| json!({"thinking_mode": mode})));
@@ -53,10 +54,33 @@ fn minimax_thinking_mode_matches_template_precedence() {
             Some(ThinkingKeyName::ReasoningEffort),
         ] {
             assert_eq!(
-                thinking_mode_kwargs(&request, ProviderProfile::Minimax, key),
+                thinking_mode_kwargs(&request, ProviderProfile::Minimax, key, None),
                 None
             );
         }
+    }
+}
+
+/// A template with its own off word (Kanana 2's `no_think`) has the engine
+/// told that word for thinking off, the word its prompt was rendered with.
+#[test]
+fn a_template_s_own_off_word_is_the_engine_s_too() {
+    let model = "kakaocorp/kanana-2-3b-instruct";
+    for (mut body, expected) in [
+        (json!({"thinking": {"type": "disabled"}}), "no_think"),
+        (json!({"thinking": {"type": "enabled"}}), "enabled"),
+    ] {
+        body["model"] = json!(model);
+        body["messages"] = json!([]);
+        let request = RequestType::Chat(Arc::new(serde_json::from_value(body).unwrap()));
+        let actual = thinking_mode_kwargs(
+            &request,
+            ProviderProfile::for_model(model),
+            Some(ThinkingKeyName::ThinkingMode),
+            Some("no_think"),
+        )
+        .map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap());
+        assert_eq!(actual, Some(json!({"thinking_mode": expected})));
     }
 }
 
