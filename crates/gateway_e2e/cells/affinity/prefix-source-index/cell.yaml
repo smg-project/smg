@@ -14,15 +14,17 @@ script:
   - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
-  # `b` is busy: the first prompt goes to `a` by load. The engine restates
-  # the load limit as it takes a report. Its workers less its use,
-  # 2 - 3/128, holds only once both reports are read.
+  # `b` has a queue: the first prompt goes to `a` by load. The engine
+  # restates the load limit as it takes a report, and counts a worker with
+  # none as idle. Its workers less its use, 2 - 6/128, holds only once both
+  # reports are read.
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - state_load: { worker: b, load: { num_running_reqs: 3, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.9765625
+        is: 1.953125
   - send:
       as: first
       count: 1
