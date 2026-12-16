@@ -582,12 +582,19 @@ fn declared_dp_ranks(worker: &Arc<dyn Worker>) -> Option<usize> {
 #[derive(Clone, Default)]
 struct WidthAnchor {
     coverage: RankCoverage,
+    /// Accepted width, poll start, and receipt of that response.
     polled: Option<(usize, Instant, Instant)>,
+    /// Latest start and latest receipt contributing to the lower bound.
+    /// Overlapping polls can supply different halves of this pair.
     floor_at: Option<(Instant, Instant)>,
+    /// Last complete listing. A legacy reply can update these IDs
+    /// without certifying a width in `polled`.
     polled_mask: u64,
     /// A contradiction revoked verification. Keep the last announced
     /// width (zero if unknown) solely to reject overfull unions.
     conflict: Option<usize>,
+    /// Ignore older push samples and polls started before this change
+    /// when deciding whether a width is current.
     barrier: Option<Instant>,
     /// Retractions and confirmed remaps retire every earlier reading.
     /// A contradictory poll can invalidate verification alone.
@@ -1853,10 +1860,12 @@ impl<G: Generation> WorkerMonitor<G> {
             .map(RankSample::advertised_width)
             .max()
             .unwrap_or(0);
-        if advertised > 0
+        let excess_ids = advertised > 0
             && file.report.loads.len() >= advertised
-            && file.width.coverage.observed.count_ones() as usize > advertised
-        {
+            && file.width.coverage.observed.count_ones() as usize > advertised;
+        // Legacy records cannot advertise a wider group. A new listing
+        // is the only way to reconcile ranks outside the last poll.
+        if file.outside_polled_set() || excess_ids {
             return PollMode::Fallback;
         }
         mode

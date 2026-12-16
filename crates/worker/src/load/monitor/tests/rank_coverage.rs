@@ -911,3 +911,25 @@ async fn rank_width_legacy_poll_cannot_count_a_pre_swap_push() {
     assert!(!report.lists_every_rank());
     assert_eq!(w.max_running_requests(), Some(4));
 }
+
+#[tokio::test]
+async fn rank_width_a_legacy_listing_must_reconcile_unlisted_pushes() {
+    let (monitor, w) = rank_monitor("grpc://unlisted-legacy:9000");
+    let t = Instant::now();
+    let at = |seconds| t + Duration::from_secs(seconds);
+    let mut small = poll_with_slots(&[(0, 1000)], 1, 4);
+    small.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, small);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1));
+    }
+    monitor.flush_pushed();
+    let mode = |s| monitor.poll_mode_for(&w, at(s), Duration::from_secs(10));
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert_eq!(mode(2), PollMode::Fallback);
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    full.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(3), full);
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(mode(4), PollMode::Suppressed);
+}
