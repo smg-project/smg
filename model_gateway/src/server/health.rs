@@ -1000,8 +1000,6 @@ fn epd_capacity(
     shed: bool,
     check_media: bool,
 ) -> EpdCapacity {
-    use std::collections::HashSet;
-
     use openai_protocol::worker::RuntimeType;
 
     use crate::{
@@ -1016,11 +1014,6 @@ fn epd_capacity(
     };
 
     let pairs = workers.pd_pairs(PdWire::Grpc, mode);
-    let served = if check_media {
-        WorkerSelectionStage::reference_candidates(workers, &pairs, config.engine_decides(), shed)
-    } else {
-        HashSet::new()
-    };
     let cache_aware = matches!(
         config.mode.get_prefill_policy(&config.policy),
         PolicyConfig::CacheAware { .. }
@@ -1048,12 +1041,14 @@ fn epd_capacity(
                 || (runtime == RuntimeType::Sglang && prepared_input::pd_pair_fits(p, d)))
     };
 
-    for capacity in [EpdCapacity::Full, EpdCapacity::TextOnly] {
-        let media = capacity == EpdCapacity::Full;
-        if media && served.is_empty() {
-            continue;
-        }
-        let eligible = |w: &Arc<dyn Worker>| !media || served.contains(w.url());
+    let mut media_engine = check_media.then(|| config.engine_decides());
+    loop {
+        let media = media_engine.is_some();
+        let served = media_engine.map(|engine| {
+            WorkerSelectionStage::reference_candidates(workers, &pairs, engine, shed)
+        });
+        let eligible =
+            |w: &Arc<dyn Worker>| served.as_ref().is_none_or(|pool| pool.contains(w.url()));
         let lift = |pool: &[Arc<dyn Worker>]| {
             !shed && !pool.iter().any(|w| eligible(w) && w.is_available())
         };
@@ -1074,13 +1069,23 @@ fn epd_capacity(
                 {
                     open = true;
                     if fits(p.as_ref(), d.as_ref(), media) {
-                        return capacity;
+                        return if media {
+                            EpdCapacity::Full
+                        } else {
+                            EpdCapacity::TextOnly
+                        };
                     }
                 }
             }
         }
+        // Grand Central retries with Classic eligibility only on a placement
+        // miss. A selected pair that fails dispatch is final.
+        media_engine = match media_engine {
+            None => return EpdCapacity::Unavailable,
+            Some(true) if !open && pairs.prefill.iter().any(eligible) => Some(false),
+            _ => None,
+        };
     }
-    EpdCapacity::Unavailable
 }
 
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill

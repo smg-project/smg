@@ -890,6 +890,9 @@ async fn image_and_text_admit_different_revisions() {
     config.policy = PolicyConfig::RoundRobin;
     recompute(&state, &registry, &config);
     assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    config.grand_central = true;
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
     // A late encoder loss must not borrow the media-only overload lift.
     other.set_status(WorkerStatus::NotReady);
     let workers = registry.get_routing_snapshot(PREPARED_MODEL);
@@ -987,8 +990,10 @@ async fn overload_uses_eligible_encoder_classes_and_handoffs() {
     // Grand Central admits a decode served by any registered encoder.
     // The open but incompatible decode then prevents overload relief.
     config.grand_central = true;
-    registry.remove_by_url("grpc://127.0.0.1:9603").unwrap();
     registry.remove_by_url("grpc://127.0.0.1:9601").unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    registry.remove_by_url("grpc://127.0.0.1:9603").unwrap();
     encoder.set_overloaded(true);
     for (port, role, status) in [
         (9604, WorkerType::Encode, WorkerStatus::NotReady),

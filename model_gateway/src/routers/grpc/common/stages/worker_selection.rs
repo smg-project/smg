@@ -286,11 +286,13 @@ impl WorkerSelectionStage {
                 .chain(pairs.decode_pool.iter())
                 .filter(|worker| {
                     let w = worker.as_ref();
+                    if vision && !decode_vision(w) {
+                        return false;
+                    }
                     if engine && w.worker_type() == &WorkerType::Decode {
                         states_runtime(w) && prepared_decode_is_served(serving, w)
                     } else {
-                        (!vision || decode_vision(w))
-                            && encoders.iter().any(|e| encoder_feeds(*e, w))
+                        encoders.iter().any(|e| encoder_feeds(*e, w))
                     }
                 })
                 .map(|w| w.url())
@@ -302,11 +304,10 @@ impl WorkerSelectionStage {
         if open.is_empty() {
             return std::collections::HashSet::new();
         }
-        let prefer_vision =
-            !engine && pairs.decode_pool.iter().any(|d| !decode_vision(d.as_ref())) && {
-                let all = candidates(&registered, true);
-                pair_admitted_by(pairs, None, &|w| all.contains(w.url()))
-            };
+        let prefer_vision = pairs.decode_pool.iter().any(|d| !decode_vision(d.as_ref())) && {
+            let all = candidates(&registered, true);
+            pair_admitted_by(pairs, None, &|w| all.contains(w.url()))
+        };
         let mut served = candidates(&open, prefer_vision);
         if !engine
             && !overloaded.is_empty()
