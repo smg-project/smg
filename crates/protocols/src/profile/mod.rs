@@ -380,7 +380,7 @@ impl ProviderProfile {
     ///
     /// The name ranks above the checkpoint, and so do the configured
     /// aliases: a served model id whose own name selects a vendor contract
-    /// keeps it, as does one a vendor-named alias gave a contract
+    /// or OpenAI's profile keeps it, as does one a vendor-named alias gave a contract
     /// ([`Self::register_model_aliases`]), and an alias's own name is never
     /// recorded. Among holders, the first to arrive decides, as among
     /// aliases: a later holder whose checkpoint carries another contract is
@@ -395,7 +395,7 @@ impl ProviderProfile {
         contract: Option<ProviderProfile>,
     ) -> bool {
         let own = Self::from_model_segments(model);
-        if own.is_vendor_contract() {
+        if own.is_vendor_contract() || own == ProviderProfile::OpenAi {
             return false;
         }
         let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
@@ -1090,6 +1090,16 @@ mod tests {
         assert_eq!(
             ProviderProfile::for_model("kimi-k3-name-over-a-deepseek-checkpoint"),
             ProviderProfile::Kimi
+        );
+        // So does one an OpenAI model name selects.
+        assert!(!ProviderProfile::register_checkpoint_contract(
+            "gpt-4o",
+            HOLDER,
+            Some(ProviderProfile::DeepSeek)
+        ));
+        assert_eq!(
+            ProviderProfile::for_model("gpt-4o"),
+            ProviderProfile::OpenAi
         );
 
         // A contract a vendor-named alias gave the served model stays, and an
