@@ -80,9 +80,9 @@ impl<G: Generation> ClassicLoadSink<G> {
         report: &WorkerLoadResponse,
         received_at: Instant,
         version: Option<(u64, u64)>,
-    ) {
+    ) -> Option<bool> {
         self.record_receipt(worker.url(), rank, received_at);
-        self.apply_overload_verdict(worker, Some(report), "pushed record", version);
+        self.apply_overload_verdict(worker, Some(report), "pushed record", version)
     }
 
     // A retired reading still proves that the rank's stream works.
@@ -104,9 +104,9 @@ impl<G: Generation> ClassicLoadSink<G> {
         file: Option<&PushedFile>,
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
-    ) {
+    ) -> Option<bool> {
         if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
-            return;
+            return None;
         }
         let reading = match file {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
@@ -119,34 +119,33 @@ impl<G: Generation> ClassicLoadSink<G> {
                 || (merged.pushed == report.loads.len()
                     && reading.loads.iter().all(|row| row.is_placeholder)))
         {
-            return;
+            return None;
         }
-        self.apply_overload_verdict(worker, Some(&reading), "poll", version);
+        self.apply_overload_verdict(worker, Some(&reading), "poll", version)
     }
 
     /// A missing report clears the default sink's veto. A host that writes
     /// its own verdicts needs a reading to change one.
+    /// Return the vote even when the writer's published state did not
+    /// change. A single clear may only advance the writer's counter.
     fn apply_overload_verdict(
         &self,
         worker: &Arc<dyn Worker>,
         load: Option<&WorkerLoadResponse>,
         source: &'static str,
         version: Option<(u64, u64)>,
-    ) {
+    ) -> Option<bool> {
         let overload = worker.metadata().overload;
         if !overload.is_enabled() {
-            return;
+            return None;
         }
-        let Some(verdict) = load.map_or(Some(false), |report| overload_vote(overload, report))
-        else {
-            return;
-        };
+        let verdict = load.map_or(Some(false), |report| overload_vote(overload, report))?;
         let changed = match self.load_consumer.overload_writer() {
             Some(writer) => version.is_some_and(|v| writer.write(worker, verdict, v)),
             None => self.worker_registry.set_worker_overloaded(worker, verdict),
         };
         if !changed {
-            return;
+            return Some(verdict);
         }
         let reading = OverloadReading {
             waiting_requests: load.map_or(0, WorkerLoadResponse::total_waiting_reqs),
@@ -154,6 +153,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             thresholds: overload,
         };
         log_overload_edge(worker.as_ref(), verdict, &reading, source);
+        Some(verdict)
     }
 
     /// The poll decision for `url` at `now` from the receipt times of its
@@ -266,7 +266,9 @@ impl<G: Generation> ClassicLoadSink<G> {
                     self.worker_load_manager.remove_worker(url);
                 }
             }
-            None => self.apply_overload_verdict(worker, None, "poll", None),
+            None => {
+                self.apply_overload_verdict(worker, None, "poll", None);
+            }
         }
     }
 }
