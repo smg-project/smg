@@ -556,6 +556,7 @@ enum Confirmation {
     Waiting {
         since: Instant,
         oldest: Instant,
+        last_receipt: Instant,
     },
 }
 
@@ -701,7 +702,10 @@ impl WidthAnchor {
                 let prior = self.conflict.filter(|&n| n > 0).unwrap_or(known);
                 self.conflict = Some(if prior > 0 {
                     prior.min(limit)
-                } else if w.complete {
+                } else if w.complete || (w.verified.is_some() && self.retired_before.is_some()) {
+                    // After a remap, a full attestation also limits delayed
+                    // rows before KV profiling. A legacy stream with no
+                    // retirement evidence can still be wider than that poll.
                     limit
                 } else {
                     0
@@ -1037,16 +1041,17 @@ impl PushedFile {
         if let Confirmation::Waiting {
             since,
             oldest: previous,
+            last_receipt,
         } = self.confirmation
         {
             // Groups observing the same batch share one decision for at
             // most a tick. A new receipt must advance the oldest sample.
-            if latest_receipt <= since && now.saturating_duration_since(since) < interval {
+            if latest_receipt == last_receipt && now.saturating_duration_since(since) < interval {
                 return true;
             }
-            // Advancing by a millisecond per tick still leaves the
-            // sample further behind. Allow for one-way timing jitter.
-            let elapsed = now.saturating_duration_since(since);
+            // Compare the stream's progress with its own receipt spacing.
+            // Groups can make their poll decisions at different offsets.
+            let elapsed = latest_receipt.saturating_duration_since(last_receipt);
             if oldest <= previous
                 || oldest.saturating_duration_since(previous)
                     < elapsed.saturating_sub(PUSHED_ONE_WAY_MARGIN)
@@ -1054,7 +1059,11 @@ impl PushedFile {
                 return false;
             }
         }
-        self.confirmation = Confirmation::Waiting { since: now, oldest };
+        self.confirmation = Confirmation::Waiting {
+            since: now,
+            oldest,
+            last_receipt: latest_receipt,
+        };
         true
     }
 
@@ -2577,7 +2586,11 @@ impl<G: Generation> WorkerMonitor<G> {
                         if let Some(file) = file.as_deref_mut() {
                             if load.lists_every_rank() {
                                 file.confirmation = Confirmation::Idle;
-                            } else if merged.pushed > 0 {
+                            } else if merged.pushed > 0
+                                && matches!(file.confirmation, Confirmation::Idle)
+                            {
+                                // A rejected merge does not grant a replayed
+                                // sample another tick of suppression.
                                 file.confirmation = Confirmation::Required;
                             }
                         }
