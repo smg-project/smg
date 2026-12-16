@@ -1666,7 +1666,10 @@ fn the_typed_response_format_overrides_a_chat_template_kwargs_entry() {
     let typed = serde_json::to_value(request.response_format.as_ref().unwrap()).unwrap();
     let kwargs = kwargs_for(&request);
     assert_eq!(kwargs[RESPONSE_FORMAT_KEY], typed);
-    assert!(!kwargs.contains_key(RESPONSE_SCHEMA_KEY), "{kwargs:?}");
+    assert_eq!(
+        kwargs[RESPONSE_SCHEMA_KEY],
+        json!({"type": "object", "properties": {"city": {"type": "string"}}})
+    );
     assert_eq!(kwargs.get("custom"), Some(&json!(true)));
 
     let unread = build_chat_template_kwargs(
@@ -1792,11 +1795,49 @@ fn a_system_message_after_the_final_assistant_turn_opens_a_new_turn() {
     }
 }
 
+/// A renderer that takes a `response_schema` keyword (a custom Python
+/// renderer may require it) still receives the client's key under the typed
+/// `response_format`, set to the schema decoding holds the answer to: the
+/// typed format's schema, any object for `json_object`, null for a format
+/// with no JSON schema. A request with no `response_schema` gains none.
+#[test]
+fn a_client_response_schema_reaches_the_renderer_as_the_enforced_schema() {
+    let render = |format: Value, kwargs: Value| {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": format,
+            "chat_template_kwargs": kwargs
+        }))
+        .expect("the request");
+        render_with(RendererCapabilities::default(), &request)["template_kwargs"].clone()
+    };
+    let client = json!({"response_schema": {"type": "array"}});
+    for (format, schema) in [
+        (
+            json!({"type": "json_schema", "json_schema": {
+                "name": "r", "schema": {"type": "object", "required": ["a"]}
+            }}),
+            json!({"type": "object", "required": ["a"]}),
+        ),
+        (json!({"type": "json_object"}), json!({"type": "object"})),
+        (json!({"type": "text"}), Value::Null),
+    ] {
+        let kwargs = render(format.clone(), client.clone());
+        assert_eq!(kwargs.get(RESPONSE_SCHEMA_KEY), Some(&schema), "{format}");
+        let kwargs = render(format.clone(), json!({}));
+        assert!(
+            kwargs.get(RESPONSE_SCHEMA_KEY).is_none(),
+            "{format}: {kwargs}"
+        );
+    }
+}
+
 /// Kimi K3's renderer writes the schema of a `json_schema` format from a
 /// `response_schema` kwarg where one is given, else from the format's own
 /// schema. Under the typed `response_format` the client's `response_schema`
-/// goes too, so the prompt names the schema decoding enforces (the typed
-/// format's) and not the client's. A kwarg format alone keeps it.
+/// is the typed format's schema, so the prompt names the schema decoding
+/// enforces and not the client's. A kwarg format alone keeps the client's.
 #[test]
 fn k3_renders_the_typed_schema_over_a_client_response_schema() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};

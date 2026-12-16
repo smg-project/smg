@@ -762,6 +762,19 @@ const RESPONSE_FORMAT_KEY: &str = "response_format";
 /// ahead of the format's own (`kimi_k3_xtml::push_response_format`).
 const RESPONSE_SCHEMA_KEY: &str = "response_schema";
 
+/// The JSON schema decoding holds the answer to under `format`, as the
+/// request builders hand the constraint to the engine
+/// (`request_fields::response_format_constraint`): the format's own schema
+/// for `json_schema`, any object for `json_object`, and none (null) for
+/// text and for a structural tag, a grammar rather than a schema.
+fn enforced_response_schema(format: &ResponseFormat) -> Value {
+    match format {
+        ResponseFormat::JsonSchema { json_schema } => json_schema.schema.clone(),
+        ResponseFormat::JsonObject => json!({"type": "object"}),
+        ResponseFormat::Text | ResponseFormat::StructuralTag { .. } => Value::Null,
+    }
+}
+
 /// The template kwarg both prompt paths tell the tool choice through: the
 /// chat value as sent, so a renderer reads one shape under
 /// `/v1/chat/completions`, `/v1/messages` and `count_tokens`.
@@ -782,8 +795,9 @@ pub(crate) fn insert_tool_choice_kwarg(
 /// written over an entry, so the prompt names the format the decoding
 /// constraint enforces (an entry alone still reaches the template); a
 /// `response_schema` entry, which a renderer would read ahead of the typed
-/// format's schema, goes with it. The
-/// request-level effort (`thinking.effort`, else the top-level field) owns
+/// format's schema, stays (a renderer may take the keyword) and holds the
+/// schema decoding enforces ([`enforced_response_schema`]). The request-level
+/// effort (`thinking.effort`, else the top-level field) owns
 /// `reasoning_effort`, as the engine's own server renders it, written over an
 /// entry as the request's provider profile hands it to the template
 /// (`ProviderProfile::template_reasoning_effort`, given the thinking
@@ -845,7 +859,9 @@ fn build_chat_template_kwargs(
     if let Some(response_format) = response_format {
         if let Ok(value) = serde_json::to_value(response_format) {
             combined.insert(RESPONSE_FORMAT_KEY.to_string(), value);
-            combined.remove(RESPONSE_SCHEMA_KEY);
+            if let Some(schema) = combined.get_mut(RESPONSE_SCHEMA_KEY) {
+                *schema = enforced_response_schema(response_format);
+            }
         }
     }
     if request.effective_reasoning_effort().is_some() {
