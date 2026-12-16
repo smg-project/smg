@@ -2254,33 +2254,25 @@ def test_publish_plan_leaves_pypi_and_crates_io_out_of_a_candidate(repo: Sandbox
     assert plan_items(out) == [1, 2, 3, 4]
 
 
-GO_MODULE = "github.com/smg-project/smg/bindings/golang"  # what bindings/golang/go.mod declares on a line that has it
-
-
-@pytest.mark.parametrize(
-    ("module", "bindings_tag"),
-    [(GO_MODULE, True), ("github.com/lightseek/smg/go-grpc-sdk", False)],
-)
-def test_publish_plan_keeps_the_go_items_on_a_line_that_still_carries_release_go(
-    repo: Sandbox, module: str, bindings_tag: bool
+@pytest.mark.parametrize("version", ["1.14.1-rc.1", "1.14.1"])
+def test_publish_plan_of_an_older_line_dispatches_only_workflows_this_branch_holds(
+    repo: Sandbox, version: str
 ) -> None:
-    """A patch of a line cut before the Go modules were removed: its ref holds release-go.yml, so the plan dispatches
-    it, prints the bindings tag only where go.mod declares the module path, and numbers the items without a gap.
-    A ref without release-go.yml, the line the removal landed on, lists no Go item."""
+    """A line cut before the Go modules were removed gets no Go item, as a candidate and as a final."""
     finished_release(repo)
-    plain = repo.tool("publish-plan", "1.14.0").stdout
-    assert "release-go" not in plain and "Go module" not in plain
-    repo.tool("bump", "1.14.1")
+    repo.tool("bump", version)
     repo.put(".github/workflows/release-go.yml", "name: Release Go\n")
-    repo.put("bindings/golang/go.mod", f"module {module}\n\ngo 1.24.0\n")
+    repo.put(
+        "bindings/golang/go.mod", "module github.com/smg-project/smg/bindings/golang\n\ngo 1.24.0\n"
+    )
     repo.git("add", "-A")
     repo.git("commit", "--quiet", "-m", "chore: the older line keeps its Go modules")
     repo.land_on_release()
-    out = repo.tool("publish-plan", "1.14.1").stdout
-    assert "gh workflow run release-go.yml --ref v1.14.1 -f version=1.14.1" in out
-    assert ("git tag bindings/golang/v1.14.1" in out) is bindings_tag
-    assert ("no Go bindings module tag" in out) is not bindings_tag
-    assert plan_items(out) == list(range(1, 10 if bindings_tag else 9))
+    out = repo.tool("publish-plan", version).stdout
+    dispatched = set(re.findall(r"gh workflow run (\S+)", out))
+    held = {path.name for path in (ROOT / ".github" / "workflows").iterdir()}
+    assert dispatched and dispatched <= held, sorted(dispatched - held)
+    assert "Go module" not in out and "bindings/golang" not in out
 
 
 def test_publish_plan_prints_one_engine_dispatch_per_release_base(repo: Sandbox) -> None:
