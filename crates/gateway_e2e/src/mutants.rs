@@ -1,17 +1,19 @@
 //! Runs each cell under each of its mutants and fails when a cell still passes.
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
 use crate::{
-    bed::{self, Bed},
-    cell::Loaded,
-    expect, files, http, invariants,
-    script::{self, Seen},
-    suite::{self, Outcome, RunFolder, Settings},
+    cell::{Cell, Loaded},
+    http,
+    suite::{self, CellRun, Checks, Outcome, RunFolder, Settings},
 };
 
 /// The mutated cells to run and the selected cells that carry no mutant yet.
@@ -34,9 +36,7 @@ impl Plan {
 
     /// Whether any mutated cell in this plan states `controller`.
     pub fn states_controller(&self) -> bool {
-        self.cases
-            .iter()
-            .any(|case| case.cell.cell.states_controller())
+        self.cases.iter().any(|case| case.cell.states_controller())
     }
 }
 
@@ -44,7 +44,11 @@ impl Plan {
 struct MutantCase {
     cell_name: String,
     mutant: String,
-    cell: Loaded,
+    run_name: String,
+    dir: PathBuf,
+    // Shared across siblings with `mutants` cleared so planning avoids quadratic copies.
+    cell: Arc<Cell>,
+    spec_text: Vec<u8>,
 }
 
 /// How one mutant of one cell ended.
@@ -106,17 +110,18 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
             continue;
         }
         mutated_cells += 1;
+        let mut base_cell = cell.cell.clone();
+        base_cell.mutants = None;
+        let shared_cell = Arc::new(base_cell);
         for mutant in mutants {
             let spec_text = mutant.patch_spec(&cell.spec_text).with_context(of)?;
             cases.push(MutantCase {
                 cell_name: cell.name.clone(),
                 mutant: mutant.name.clone(),
-                cell: Loaded {
-                    name: format!("{}/{}", cell.name, mutant.name),
-                    dir: cell.dir.clone(),
-                    cell: cell.cell.clone(),
-                    spec_text,
-                },
+                run_name: format!("{}/{}", cell.name, mutant.name),
+                dir: cell.dir.clone(),
+                cell: Arc::clone(&shared_cell),
+                spec_text,
             });
         }
     }
@@ -145,7 +150,13 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
     }
     settings.out = suite::whole(&settings.out)?;
     suite::outside(&cells, &settings.out)?;
-    suite::claim_folders(plan.cases.iter().map(|case| &case.cell), &settings.out)?;
+    drop(cells);
+    suite::claim_folders(
+        plan.cases
+            .iter()
+            .map(|case| (case.run_name.as_str(), case.cell.as_ref())),
+        &settings.out,
+    )?;
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, plan.cases.len())));
@@ -154,7 +165,7 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
         let (client, settings, slots) = (client.clone(), settings.clone(), slots.clone());
         running.spawn(async move {
             let _slot = slots.acquire().await;
-            (index, one(&case, &settings, &client).await)
+            (index, one(case, &settings, &client).await)
         });
     }
     let mut outcomes = Vec::new();
@@ -169,34 +180,37 @@ pub async fn run_plan(cells: Vec<Loaded>, plan: Plan, mut settings: Settings) ->
     })
 }
 
-async fn one(case: &MutantCase, settings: &Settings, client: &Client) -> MutantOutcome {
+async fn one(case: MutantCase, settings: &Settings, client: &Client) -> MutantOutcome {
     let start = Instant::now();
-    let dir = settings.out.join(&case.cell.name);
-    let (findings, killed_by) =
-        match timeout(suite::CELL_TIMEOUT, evaluate(case, settings, &dir, client)).await {
-            Ok(Ok(Some(reason))) => (Vec::new(), Some(reason)),
-            Ok(Ok(None)) => (
-                vec![format!(
-                    "the cell still passed under mutant `{}`",
-                    case.mutant
-                )],
-                None,
-            ),
-            Ok(Err(error)) => (vec![format!("{error:#}")], None),
-            Err(_) => (
-                vec![format!(
-                    "the cell did not end within {} s under mutant `{}`",
-                    suite::CELL_TIMEOUT.as_secs(),
-                    case.mutant
-                )],
-                None,
-            ),
-        };
+    let dir = settings.out.join(&case.run_name);
+    let loaded = Loaded {
+        name: case.run_name,
+        dir: case.dir,
+        cell: (*case.cell).clone(),
+        spec_text: case.spec_text,
+    };
+    let (findings, killed_by) = match timeout(
+        suite::CELL_TIMEOUT,
+        suite::run_cell(&loaded, settings, &dir, client, Checks::UntilBroken),
+    )
+    .await
+    {
+        Ok(run) => verdict(&case.mutant, run),
+        Err(_) => (
+            vec![format!(
+                "the cell did not end within {} s under mutant `{}`",
+                suite::CELL_TIMEOUT.as_secs(),
+                case.mutant
+            )],
+            None,
+        ),
+    };
+    let name = format!("{} [{}]", case.cell_name, case.mutant);
     MutantOutcome {
-        cell: case.cell_name.clone(),
-        mutant: case.mutant.clone(),
+        cell: case.cell_name,
+        mutant: case.mutant,
         outcome: Outcome {
-            name: format!("{} [{}]", case.cell_name, case.mutant),
+            name,
             findings,
             took: start.elapsed(),
             dir,
@@ -205,50 +219,29 @@ async fn one(case: &MutantCase, settings: &Settings, client: &Client) -> MutantO
     }
 }
 
-async fn evaluate(
-    case: &MutantCase,
-    settings: &Settings,
-    dir: &Path,
-    client: &Client,
-) -> Result<Option<String>> {
-    bed::own_run_folder(dir)
-        .and_then(|()| files::make_way(&dir.join(suite::SEEN_FILE)))
-        .with_context(|| {
-            format!(
-                "the run folder was not ready under mutant `{}`",
-                case.mutant
-            )
-        })?;
-    // A bed that fails to start never ran the cell's checks, so it cannot kill a mutant.
-    let mut bed = Bed::start(&case.cell, &settings.programs, dir, client)
-        .await
-        .with_context(|| format!("the bed did not come up under mutant `{}`", case.mutant))?;
-    let seen = script::run(&case.cell.cell, &mut bed, client).await;
-    let result = match seen {
-        Err(error) => Ok(Some(format!("{error:#}"))),
-        Ok(seen) => match write_seen(dir, &seen) {
-            Err(error) => Err(error).with_context(|| {
-                format!(
-                    "writing {} failed under mutant `{}`",
-                    suite::SEEN_FILE,
-                    case.mutant
-                )
-            }),
-            Ok(()) => {
-                let fill = |text: &str| script::fill(text, None, &bed);
-                let mut findings = expect::check(&case.cell.cell.expect, &seen, &fill);
-                findings.extend(invariants::check(&case.cell, &seen, &bed, client).await);
-                Ok(findings.into_iter().next())
-            }
+fn verdict(mutant: &str, run: CellRun) -> (Vec<String>, Option<String>) {
+    match run {
+        CellRun::StartFailed(error) => (
+            vec![format!(
+                "the bed did not come up under mutant `{mutant}`: {error:#}"
+            )],
+            None,
+        ),
+        CellRun::HarnessError(error) => (
+            vec![format!(
+                "the harness could not observe mutant `{mutant}`: {error:#}"
+            )],
+            None,
+        ),
+        CellRun::ScriptFailed(error) => (Vec::new(), Some(format!("{error:#}"))),
+        CellRun::Checked(findings) => match findings.into_iter().next() {
+            Some(reason) => (Vec::new(), Some(reason)),
+            None => (
+                vec![format!("the cell still passed under mutant `{mutant}`")],
+                None,
+            ),
         },
-    };
-    bed.stop().await;
-    result
-}
-
-fn write_seen(dir: &Path, seen: &Seen) -> Result<()> {
-    let text = serde_json::to_string_pretty(seen).map_err(|error| anyhow!(error))?;
-    files::publish(&dir.join(suite::SEEN_FILE), text.as_bytes())
+    }
 }
 
 #[cfg(test)]

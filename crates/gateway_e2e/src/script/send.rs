@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use reqwest::{header::CONTENT_TYPE, Client, RequestBuilder};
 use serde_json::{json, Value};
 use tokio::{
@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use super::{
-    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Seen, CHAT, POLL,
+    beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Failure, Seen, CHAT, POLL,
 };
 use crate::{bed::Bed, cell::SendStep, http};
 
@@ -40,12 +40,12 @@ pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
+    open: &mut JoinSet<Result<(), Failure>>,
     own: &mut BTreeMap<&'a str, u64>,
     held: &mut Option<(f64, u64)>,
     seen: &mut Seen,
-) -> Result<()> {
-    let requests = requests(send, bed, client)?;
+) -> Result<(), Failure> {
+    let requests = requests(send, bed, client).map_err(Failure::Harness)?;
     // What the workers this send's requests go to have counted
     // so far: the worker a send names, or all of them together.
     // A read send to the gateway is held against no count, and
@@ -53,7 +53,7 @@ pub(super) async fn run<'a>(
     let to = send.to.as_deref();
     let before = match (to, send.open && !send.held) {
         (None, false) => 0,
-        _ => counted(bed, client, to).await?,
+        _ => counted(bed, client, to).await.map_err(Failure::Harness)?,
     };
     let sent = u64::from(send.count);
     if send.held {
@@ -61,8 +61,18 @@ pub(super) async fn run<'a>(
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {
+        let to_gateway = to.is_none();
         for (number, request) in requests.into_iter().enumerate() {
-            open.spawn(held_open(send.name.clone(), number, request));
+            let name = send.name.clone();
+            open.spawn(async move {
+                held_open(name, number, request).await.map_err(|error| {
+                    if to_gateway {
+                        Failure::Behavior(error)
+                    } else {
+                        Failure::Harness(error)
+                    }
+                })
+            });
         }
         // The requests are on their way: each is counted when it
         // arrives, and the step ends when all are. So nothing of
@@ -96,8 +106,8 @@ pub(super) async fn run<'a>(
         // generation route, as a body over its size limit, is
         // none of them, and its answer is still read against
         // the cell.
-        let now = counted(bed, client, to).await?;
-        let rise = own_rise(worker, before, now, sent)?;
+        let now = counted(bed, client, to).await.map_err(Failure::Harness)?;
+        let rise = own_rise(worker, before, now, sent).map_err(Failure::Harness)?;
         *own.entry(worker).or_default() += rise;
     }
     Ok(())
@@ -132,35 +142,46 @@ async fn counted(bed: &Bed, client: &Client, to: Option<&str>) -> Result<u64> {
 async fn until_counted(
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
+    open: &mut JoinSet<Result<(), Failure>>,
     to: Option<&str>,
     at_least: u64,
     sent: u64,
-) -> Result<()> {
+) -> Result<(), Failure> {
     let deadline = Instant::now() + COUNT_TIMEOUT;
+    let mut observed = false;
     let arrived = async {
         loop {
             // A failure read with the count fails the step, though the count was reached.
-            let count = beside_open(open, counted(bed, client, to)).await??;
+            let count = beside_open(open, counted(bed, client, to))
+                .await?
+                .map_err(Failure::Harness)?;
+            observed = true;
             while let Some(ended) = open.try_join_next() {
-                ended??;
+                ended.map_err(|error| Failure::Harness(error.into()))??;
             }
             // A count read after the step's time does not end the wait.
             if count >= at_least && Instant::now() < deadline {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), Failure>(());
             }
-            bed.all_alive()?;
+            bed.all_alive().map_err(Failure::Harness)?;
             beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(COUNT_TIMEOUT, arrived).await {
         Ok(arrived) => arrived,
-        Err(_) => bail!(
-            "within {} s {} did not count the {sent} open requests of the step: a worker counts \
-             generation requests alone, and one that the gateway holds back reaches none",
-            COUNT_TIMEOUT.as_secs(),
-            to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
-        ),
+        Err(_) => {
+            let error = anyhow!(
+                "within {} s {} did not count the {sent} open requests of the step: a worker counts \
+                 generation requests alone, and one that the gateway holds back reaches none",
+                COUNT_TIMEOUT.as_secs(),
+                to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
+            );
+            if to.is_none() && observed {
+                Err(Failure::Behavior(error))
+            } else {
+                Err(Failure::Harness(error))
+            }
+        }
     }
 }
 

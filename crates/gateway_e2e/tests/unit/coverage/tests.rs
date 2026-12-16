@@ -198,6 +198,15 @@ fn a_number_json_cannot_write_is_refused_and_a_wide_one_reads_as_a_fraction() {
 }
 
 #[test]
+fn a_spec_with_a_local_yaml_tag_is_refused() {
+    for spec in ["!mine mode: enforce", "mode: !mine enforce"] {
+        let cells = [cell_with("a", spec)];
+        let refusal = format!("{:#}", Coverage::of(&schema(), "", &cells).unwrap_err());
+        assert!(refusal.contains("the tag `!mine`"), "{spec}: {refusal}");
+    }
+}
+
+#[test]
 fn a_spec_that_repeats_a_key_is_refused() {
     for (spec, refused) in [
         (

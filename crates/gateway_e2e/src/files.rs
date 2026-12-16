@@ -17,7 +17,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 
 /// The most of a cell file or a spec read: the gateway's own bound.
-const DOCUMENT_BYTES: u64 = 128 * 1024;
+pub(crate) const DOCUMENT_BYTES: usize = 128 * 1024;
 /// The most of a program's log read at once.
 const LOG_PART: u64 = 64 * 1024;
 
@@ -52,11 +52,11 @@ pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
     let reading = || format!("reading {}", path.display());
     let file = open_file(path).with_context(reading)?;
     let mut text = Vec::new();
-    file.take(DOCUMENT_BYTES + 1)
+    file.take(DOCUMENT_BYTES as u64 + 1)
         .read_to_end(&mut text)
         .with_context(reading)?;
     ensure!(
-        text.len() as u64 <= DOCUMENT_BYTES,
+        text.len() <= DOCUMENT_BYTES,
         "{} is over {DOCUMENT_BYTES} bytes",
         path.display()
     );

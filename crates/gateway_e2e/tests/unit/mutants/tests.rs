@@ -310,8 +310,507 @@ async fn a_symlink_into_the_run_folder_refuses_a_mutant_run() {
     assert!(refused.contains("is a link"), "{refused}");
 }
 
+#[test]
+fn plan_does_not_retain_sibling_mutants_on_planned_cases() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let spec = "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: round-robin\n";
+    let loaded = cell_at(
+        &cells,
+        "plans/two",
+        spec,
+        "mutants:\n  - name: first\n    spec: { profiles: { rr: { pick: passthrough } } }\n  - name: second\n    spec: { profiles: { rr: { pick: random } } }",
+    );
+    let planned = plan(&[loaded], &[]).unwrap();
+    assert_eq!(planned.cases.len(), 2);
+    assert!(Arc::ptr_eq(&planned.cases[0].cell, &planned.cases[1].cell));
+    for case in &planned.cases {
+        assert!(
+            case.cell.mutants().is_empty(),
+            "planned case `{}` retained {} sibling mutants",
+            case.mutant,
+            case.cell.mutants().len()
+        );
+    }
+
+    // Many mutants sharing a YAML alias keep one shared `Cell` without sibling patches.
+    let mut many = String::from(
+        "mutants:\n  - name: m-0\n    spec: &shared { profiles: { rr: { pick: passthrough } } }\n",
+    );
+    for i in 1..64 {
+        many.push_str(&format!("  - name: m-{i}\n    spec: *shared\n"));
+    }
+    let aliased = cell_at(&cells, "plans/many", spec, &many);
+    let planned_many = plan(&[aliased], &[]).unwrap();
+    assert_eq!(planned_many.cases.len(), 64);
+    for case in &planned_many.cases {
+        assert!(Arc::ptr_eq(&planned_many.cases[0].cell, &case.cell));
+        assert!(case.cell.mutants().is_empty());
+    }
+}
+
+#[test]
+fn a_local_yaml_tag_on_a_mapping_key_is_refused() {
+    let tagged_patch = serde_yaml::from_str::<Mutant>(
+        "name: tagged\nspec:\n  profiles:\n    default:\n      !mine pick: passthrough\n",
+    );
+    let err = format!("{:#}", tagged_patch.unwrap_err());
+    assert!(err.contains("!mine"), "{err}");
+
+    let tagged_value = serde_yaml::from_str::<Mutant>(
+        "name: tagged-val\nspec:\n  profiles:\n    default:\n      pick: !mine passthrough\n",
+    );
+    let err = format!("{:#}", tagged_value.unwrap_err());
+    assert!(err.contains("!mine"), "{err}");
+
+    let tagged_cell = cell::parse(
+        "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: one } }]
+expect: [{ answers: { of: one, status: 200 } }]
+mutants:
+  - name: tagged
+    spec:
+      !mine pick: passthrough
+",
+    );
+    let err = format!("{:#}", tagged_cell.unwrap_err());
+    assert!(err.contains("!mine"), "{err}");
+
+    let base = b"apiVersion: smg.policy/v1\n!mine profiles:\n  default:\n    pick: best\n";
+    let patch = mutant("name: edit\nspec:\n  apiVersion: v2\n");
+    let err = format!("{:#}", patch.patch_spec(base).unwrap_err());
+    assert!(err.contains("!mine"), "{err}");
+}
+
+fn stand_in_http(port: u16, answer: impl Fn(usize, &str) -> String + Send + 'static) {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { break };
+            let mut request = [0_u8; 4096];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let head = String::from_utf8_lossy(&request[..read]);
+            let _ = stream.write_all(answer(number, &head).as_bytes());
+        }
+    });
+}
+
+fn http_response(status: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn port_after(words: &str, flag: &str) -> u16 {
+    let mut words = words.split_whitespace();
+    words.find(|word| *word == flag).unwrap();
+    words.next().unwrap().parse().unwrap()
+}
+
+async fn run_fake_mutant_bed(
+    admin_answer: impl Fn(usize, &str) -> String + Send + 'static,
+    gateway_chat_answer: impl Fn(usize, &str) -> String + Send + 'static,
+    metrics_answer: impl Fn(usize, &str) -> String + Send + 'static,
+) -> Report {
+    use std::{os::unix::fs::PermissionsExt, thread};
+
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let spec = "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: round-robin\n";
+    let loaded = cell_at(
+        &cells,
+        "plans/one",
+        spec,
+        "mutants:\n  - name: break-pick\n    spec: { profiles: { rr: { pick: passthrough } } }",
+    );
+
+    let fifo = root.path().join("started");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let script = root.path().join("stand-in");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 60\n",
+            fifo.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut admin_answer = Some(admin_answer);
+    let mut gateway_chat_answer = Some(gateway_chat_answer);
+    let mut metrics_answer = Some(metrics_answer);
+    let driver = thread::spawn(move || {
+        let mut lines = Vec::new();
+        while lines.len() < 2 {
+            for line in fs::read_to_string(&fifo).unwrap().lines() {
+                lines.push(line.to_string());
+                if lines.len() == 1 {
+                    let worker_port = port_after(line, "--http-base-port");
+                    let admin_port = port_after(line, "--admin-port");
+                    let listener_name = format!("http:{worker_port}");
+                    let admin = admin_answer.take().unwrap();
+                    stand_in_http(worker_port, |_, _| {
+                        http_response("200 OK", "application/json", "{}")
+                    });
+                    stand_in_http(admin_port, move |n, _| admin(n, &listener_name));
+                } else if lines.len() == 2 {
+                    let worker_port = port_after(&lines[0], "--http-base-port");
+                    let worker_url = format!("http://127.0.0.1:{worker_port}");
+                    let gw_port = port_after(line, "--port");
+                    let metrics_port = port_after(line, "--prometheus-port");
+                    let url_for_gw = worker_url.clone();
+                    let chat = gateway_chat_answer.take().unwrap();
+                    let metrics = metrics_answer.take().unwrap();
+                    stand_in_http(gw_port, move |n, req| {
+                        if req.starts_with("GET /workers ") {
+                            let body = json!({
+                                "workers": [{ "url": url_for_gw, "is_healthy": true }]
+                            })
+                            .to_string();
+                            http_response("200 OK", "application/json", &body)
+                        } else {
+                            chat(n, &url_for_gw)
+                        }
+                    });
+                    stand_in_http(metrics_port, move |n, _| metrics(n, &worker_url));
+                }
+            }
+        }
+    });
+
+    let settings = Settings {
+        programs: Programs {
+            gateway: script.clone(),
+            mock_worker: script.clone(),
+            controller: None,
+        },
+        out: root.path().join("out"),
+        jobs: 1,
+    };
+    let report = run(vec![loaded], &[], settings).await.unwrap();
+    driver.join().unwrap();
+    report
+}
+
 #[tokio::test]
-async fn a_cell_kills_a_breaking_mutant_and_fails_on_a_surviving_or_invalid_mutant() {
+async fn harness_observation_failures_fail_the_mutant_instead_of_killing_it() {
+    let ok_chat = |_n: usize, worker_url: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             x-smg-routed-worker-id: {worker_url}\r\ncontent-length: 2\r\n\
+             connection: close\r\n\r\n{{}}"
+        )
+    };
+    let ok_metrics = |worker_url: &str| {
+        let body = format!(
+            "smg_http_responses_total{{path=\"/v1/chat/completions\",status_code=\"200\"}} 1\n\
+             smg_worker_requests_active{{worker=\"{worker_url}\"}} 0\n"
+        );
+        http_response("200 OK", "text/plain", &body)
+    };
+    let ok_admin = |listener: &str| {
+        let body = json!({ "workers": [{ "worker": listener, "requests": 1 }] }).to_string();
+        http_response("200 OK", "application/json", &body)
+    };
+
+    // 1. Worker admin /admin/ops/all fails after startup (script.rs:126).
+    let report = run_fake_mutant_bed(
+        move |n, listener| {
+            if n == 0 {
+                ok_admin(listener)
+            } else {
+                http_response("500 Internal Server Error", "text/plain", "boom")
+            }
+        },
+        ok_chat,
+        move |_, worker_url| ok_metrics(worker_url),
+    )
+    .await;
+    assert!(
+        !report.outcomes[0].passed() && report.outcomes[0].killed_by.is_none(),
+        "worker count read failure falsely killed mutant: {:?}",
+        report.outcomes[0]
+    );
+
+    // 2. Gateway metrics fetch fails at end of script (script.rs:132).
+    let report = run_fake_mutant_bed(
+        move |_, listener| ok_admin(listener),
+        ok_chat,
+        |_, _| http_response("500 Internal Server Error", "text/plain", "boom"),
+    )
+    .await;
+    assert!(
+        !report.outcomes[0].passed() && report.outcomes[0].killed_by.is_none(),
+        "metrics fetch failure falsely killed mutant: {:?}",
+        report.outcomes[0]
+    );
+
+    // 3. Invariant at-rest metrics fetch fails after expectations pass (invariants.rs:75).
+    let report = run_fake_mutant_bed(
+        move |_, listener| ok_admin(listener),
+        ok_chat,
+        move |n, worker_url| {
+            if n == 0 {
+                ok_metrics(worker_url)
+            } else {
+                http_response("500 Internal Server Error", "text/plain", "boom")
+            }
+        },
+    )
+    .await;
+    assert!(
+        !report.outcomes[0].passed() && report.outcomes[0].killed_by.is_none(),
+        "invariant read failure falsely killed mutant: {:?}",
+        report.outcomes[0]
+    );
+    assert!(
+        report.outcomes[0].outcome.findings[0]
+            .starts_with("the harness could not observe mutant `break-pick`:"),
+        "{:?}",
+        report.outcomes[0].outcome.findings
+    );
+    let (tmp_out, folder) = suite::new_run_folder().unwrap();
+    let kept = report.close_run_folder(&tmp_out, Some(folder)).unwrap();
+    assert!(
+        kept.as_deref()
+            .is_some_and(|line| line.starts_with("the run folder is kept:")),
+        "{kept:?}"
+    );
+    assert!(tmp_out.exists());
+    let _ = fs::remove_dir_all(&tmp_out);
+}
+
+#[tokio::test]
+async fn unconditional_verdict_classification_covers_kills_survivors_and_short_circuit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ok_admin = |listener: &str| {
+        let body = json!({ "workers": [{ "worker": listener, "requests": 1 }] }).to_string();
+        http_response("200 OK", "application/json", &body)
+    };
+    let ok_chat = |_n: usize, worker_url: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+             x-smg-routed-worker-id: {worker_url}\r\ncontent-length: 2\r\n\
+             connection: close\r\n\r\n{{}}"
+        )
+    };
+    let ok_metrics = |worker_url: &str| {
+        let body = format!(
+            "smg_http_responses_total{{path=\"/v1/chat/completions\",status_code=\"200\"}} 1\n\
+             smg_worker_requests_active{{worker=\"{worker_url}\"}} 0\n"
+        );
+        http_response("200 OK", "text/plain", &body)
+    };
+
+    // 1. Expectation failure kills the mutant and skips at-rest invariant reads.
+    let scrapes = Arc::new(AtomicUsize::new(0));
+    let scrapes_seen = Arc::clone(&scrapes);
+    let report = run_fake_mutant_bed(
+        move |_, listener| ok_admin(listener),
+        |_, _| http_response("503 Service Unavailable", "application/json", "{}"),
+        move |_, worker_url| {
+            scrapes_seen.fetch_add(1, Ordering::SeqCst);
+            ok_metrics(worker_url)
+        },
+    )
+    .await;
+    assert_eq!(report.exit_code(), suite::ALL_PASSED);
+    assert!(report.outcomes[0].passed());
+    assert!(
+        report.outcomes[0]
+            .killed_by
+            .as_deref()
+            .is_some_and(|reason| reason.contains("503")),
+        "{:?}",
+        report.outcomes[0]
+    );
+    assert_eq!(
+        scrapes.load(Ordering::SeqCst),
+        1,
+        "at-rest invariants ran even after expectations already failed"
+    );
+
+    // 2. Passing expectations and invariants means the mutant survived and fails the run.
+    let report = run_fake_mutant_bed(
+        move |_, listener| ok_admin(listener),
+        ok_chat,
+        move |_, worker_url| ok_metrics(worker_url),
+    )
+    .await;
+    assert_eq!(report.exit_code(), suite::A_CELL_FAILED);
+    assert!(!report.outcomes[0].passed());
+    assert!(report.outcomes[0].killed_by.is_none());
+    assert!(
+        report.outcomes[0].outcome.findings[0]
+            .contains("the cell still passed under mutant `break-pick`"),
+        "{:?}",
+        report.outcomes[0].outcome.findings
+    );
+
+    // 3. A real invariant violation after expectations pass kills the mutant.
+    let report = run_fake_mutant_bed(
+        move |_, listener| ok_admin(listener),
+        ok_chat,
+        |_, worker_url| {
+            let body = format!(
+                "smg_http_responses_total{{path=\"/v1/chat/completions\",status_code=\"200\"}} 1\n\
+                 smg_worker_requests_active{{worker=\"{worker_url}\"}} 1\n"
+            );
+            http_response("200 OK", "text/plain", &body)
+        },
+    )
+    .await;
+    assert_eq!(report.exit_code(), suite::ALL_PASSED);
+    assert!(report.outcomes[0].passed());
+    assert!(
+        report.outcomes[0]
+            .killed_by
+            .as_deref()
+            .is_some_and(|reason| reason.contains("nothing held at rest")),
+        "{:?}",
+        report.outcomes[0]
+    );
+}
+
+#[tokio::test]
+async fn script_behavioral_failures_kill_while_direct_worker_open_errors_fail_mutant() {
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let client = http::client().unwrap();
+
+    // 1. An `until` metric that genuinely never holds kills the mutant.
+    let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    with_admin(
+        &mut bed,
+        "only",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| http_response("200 OK", "text/plain", "smg_held{admission=\"g\"} 0\n"))
+    );
+    let cell = cell::parse(
+        "
+shows: Wait for a metric.
+workers: [{ name: only }]
+script:
+  - until: { metric: { name: smg_held, labels: { admission: g }, is: 1 }, within_ms: 150 }
+expect:
+  - metric: { name: smg_held, is: 1 }
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "plans/wait".to_string(),
+        dir: root.path().to_path_buf(),
+        cell,
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+    let dir = root.path().join("out-wait");
+    fs::create_dir_all(&dir).unwrap();
+    let run = suite::evaluate_on_bed(&loaded, &mut bed, &dir, &client, Checks::UntilBroken).await;
+    let (findings, killed_by) = verdict("m", run);
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(
+        killed_by.as_deref().is_some_and(|s| s.contains("smg_held")),
+        "{killed_by:?}"
+    );
+
+    // 2. An open request to the gateway failing with 429 kills the mutant.
+    let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    with_admin(
+        &mut bed,
+        "only",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    *gateway_of(&mut bed) = writing(|_| http_response("429 Too Many Requests", "text/plain", ""));
+    let gw_open = cell::parse(
+        "
+shows: Open request to the gateway.
+workers: [{ name: only }]
+script:
+  - send: { as: bg, open: true }
+expect:
+  - received: { only: 0 }
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "plans/gw-open".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: gw_open,
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+    let dir = root.path().join("out-gw-open");
+    fs::create_dir_all(&dir).unwrap();
+    let run = suite::evaluate_on_bed(&loaded, &mut bed, &dir, &client, Checks::UntilBroken).await;
+    let (findings, killed_by) = verdict("m", run);
+    assert!(findings.is_empty(), "{findings:?}");
+    assert!(
+        killed_by.as_deref().is_some_and(|s| s.contains("429")),
+        "{killed_by:?}"
+    );
+
+    // 3. An open request sent directly to a mock worker failing is a harness error, not a kill.
+    let worker_server = writing(|_| http_response("500 Internal Server Error", "text/plain", ""));
+    let mut bed = bed_of(&[("only", &worker_server)]);
+    with_admin(
+        &mut bed,
+        "only",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    *gateway_of(&mut bed) = writing(|_| http_response("200 OK", "application/json", "{}"));
+    let direct_open = cell::parse(
+        "
+shows: Direct open request to a worker.
+workers: [{ name: only }]
+script:
+  - send: { as: bg, to: only, open: true }
+expect:
+  - received: { only: 0 }
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "plans/direct".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: direct_open,
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+    let dir = root.path().join("out-direct");
+    fs::create_dir_all(&dir).unwrap();
+    let run = suite::evaluate_on_bed(&loaded, &mut bed, &dir, &client, Checks::UntilBroken).await;
+    let (findings, killed_by) = verdict("m", run);
+    assert!(killed_by.is_none(), "{killed_by:?}");
+    assert!(
+        findings[0].starts_with("the harness could not observe mutant `m`:"),
+        "{findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cell_kills_a_breaking_mutant_and_fails_on_a_surviving_or_invalid_mutant_when_programs_are_built(
+) {
     let Some(programs) = built_programs() else {
         return;
     };

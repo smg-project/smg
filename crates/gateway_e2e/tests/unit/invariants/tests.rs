@@ -207,13 +207,21 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         }
     };
     let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-    let findings = settle(deadline.notified(), read, rules).await;
+    let findings = settle(deadline.notified(), read, rules).await.unwrap();
     assert_eq!(findings, nothing_held(&breaking, &[]));
     let never = || pending::<Result<Vec<Sample>>>();
-    let findings = settle(ready(()), never, rules).await;
-    assert_eq!(findings.len(), 1, "{findings:?}");
+    let error = format!("{:#}", settle(ready(()), never, rules).await.unwrap_err());
     assert!(
-        findings[0].starts_with("the rules finished no reading at rest"),
-        "{findings:?}"
+        error.starts_with("the rules finished no reading at rest"),
+        "{error}"
+    );
+    let broken_read = || ready(Err::<Vec<Sample>, _>(anyhow!("connection refused")));
+    let error = format!(
+        "{:#}",
+        settle(pending(), broken_read, rules).await.unwrap_err()
+    );
+    assert!(
+        error.starts_with("the rules could not read the gateway at rest: connection refused"),
+        "{error}"
     );
 }

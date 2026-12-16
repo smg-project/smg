@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{select, time::sleep};
@@ -16,6 +16,7 @@ use crate::{
     http,
     metrics::{self, Sample},
     script::Seen,
+    yaml,
 };
 
 /// The requests the gateway placed on a worker that have not ended, by
@@ -41,10 +42,22 @@ const POLL: Duration = Duration::from_millis(50);
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
-    let spec = match serde_yaml::from_slice::<Value>(&cell.spec_text) {
-        Ok(spec) => spec,
-        Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
-    };
+    match evaluate(cell, seen, bed, client).await {
+        Ok(findings) => findings,
+        Err(error) => vec![format!("{error:#}")],
+    }
+}
+
+/// Evaluates the rules on a cell's run, returning `Err` when the harness could
+/// not read the spec, a worker's count, or the gateway's metrics page at rest.
+pub(crate) async fn evaluate(
+    cell: &Loaded,
+    seen: &Seen,
+    bed: &Bed,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let spec = yaml::read_spec(&cell.spec_text)
+        .map_err(|error| anyhow!("the rules could not read the cell's spec: {error}"))?;
     let holds: Vec<Series> = holding(&spec).collect();
     let sent = sent_to_gateway(&cell.cell);
     settle(
@@ -61,25 +74,22 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
-/// last one read before `deadline`, the reads included.
+/// last one read before `deadline`. A failed read or a deadline reached before
+/// any reading completed returns `Err`.
 async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut last = None;
     let reads = async {
         loop {
-            let findings = match read().await {
-                Ok(page) => rules(&page),
-                Err(error) => {
-                    return vec![format!(
-                        "the rules could not read the gateway at rest: {error:#}"
-                    )]
-                }
-            };
+            let page = read().await.map_err(|error| {
+                anyhow!("the rules could not read the gateway at rest: {error:#}")
+            })?;
+            let findings = rules(&page);
             if findings.is_empty() {
-                return findings;
+                return Ok(findings);
             }
             last = Some(findings);
             sleep(POLL).await;
@@ -90,14 +100,15 @@ async fn settle<T, F: Future<Output = Result<T>>>(
         () = deadline => None,
         findings = reads => Some(findings),
     };
-    settled.unwrap_or_else(|| {
-        last.unwrap_or_else(|| {
-            vec![format!(
+    match settled {
+        Some(result) => result,
+        None => last.ok_or_else(|| {
+            anyhow!(
                 "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
                  count or the metrics page did not answer"
-            )]
-        })
-    })
+            )
+        }),
+    }
 }
 
 /// One reading at rest: the bookings the page must show, then the page. Each

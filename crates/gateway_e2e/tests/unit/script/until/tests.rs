@@ -105,7 +105,11 @@ async fn a_wait_for_a_metric_fails_at_once_where_an_open_request_failed() {
     *metrics_of(&mut bed) = format!("{}/metrics", writing(held_page));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
-    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    open.spawn(async {
+        Err(Failure::Behavior(anyhow!(
+            "`queued`: open request 1 ended with status 429"
+        )))
+    });
     let want: Metric = serde_yaml::from_str("{ name: smg_held, is: 9 }").unwrap();
     let failed = until_metric(&want, 5000, None, &mut bed, &client, &mut open).await;
     assert_eq!(
@@ -125,7 +129,11 @@ async fn a_wait_for_a_metric_names_a_failed_open_request_while_the_page_stalls()
     *metrics_of(&mut bed) = format!("{stalled}/metrics");
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
-    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    open.spawn(async {
+        Err(Failure::Behavior(anyhow!(
+            "`queued`: open request 1 ended with status 429"
+        )))
+    });
     let want: Metric = serde_yaml::from_str("{ name: smg_held, is: 9 }").unwrap();
     let failed = until_metric(&want, 1000, None, &mut bed, &client, &mut open).await;
     assert_eq!(
@@ -219,7 +227,11 @@ async fn a_wait_for_a_report_ends_at_once_where_an_open_request_failed() {
     *gateway_of(&mut bed) = serving(|_| json!({ "workers": [] }));
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
-    open.spawn(async { Err(anyhow!("`queued`: open request 1 ended with status 429")) });
+    open.spawn(async {
+        Err(Failure::Behavior(anyhow!(
+            "`queued`: open request 1 ended with status 429"
+        )))
+    });
     let want: LoadRead = serde_yaml::from_str("{ worker: busy, running: 1 }").unwrap();
     let failed = until_reads(&want, 5000, &mut bed, &client, &mut open).await;
     assert_eq!(

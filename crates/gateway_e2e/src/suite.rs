@@ -28,7 +28,7 @@ use crate::{
 /// How long one cell may take, from the start of its bed to its last check.
 pub(crate) const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The file of a cell's run folder that holds what the run saw.
-pub(crate) const SEEN_FILE: &str = "seen.json";
+const SEEN_FILE: &str = "seen.json";
 /// How many links the way to a cell's file may hold: a system the harness
 /// runs on follows no more on one path.
 const LINKS: usize = 40;
@@ -334,21 +334,21 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
 /// each run folder ahead of the run. Shallower folders go first so a folder
 /// holding another's is empty when checked.
 pub(crate) fn claim_folders<'a>(
-    cells: impl IntoIterator<Item = &'a Loaded>,
+    cells: impl IntoIterator<Item = (&'a str, &'a cell::Cell)>,
     out: &Path,
 ) -> Result<()> {
-    let mut by_depth: Vec<&Loaded> = cells.into_iter().collect();
-    for cell in &by_depth {
-        let of = || format!("the cell {}", cell.name);
-        inside(&cell.name, out).with_context(of)?;
-        cell.cell.check().with_context(of)?;
+    let mut by_depth: Vec<(&str, &cell::Cell)> = cells.into_iter().collect();
+    for &(name, cell) in &by_depth {
+        let of = || format!("the cell {name}");
+        inside(name, out).with_context(of)?;
+        cell.check().with_context(of)?;
     }
     let mut made = Vec::with_capacity(by_depth.len());
-    by_depth.sort_by_key(|cell| Path::new(&cell.name).components().count());
-    for cell in by_depth {
-        let dir = out.join(&cell.name);
-        bed::own_run_folder(&dir).with_context(|| format!("the cell {}", cell.name))?;
-        made.push((cell.name.as_str(), dir));
+    by_depth.sort_by_key(|&(name, _)| Path::new(name).components().count());
+    for (name, _) in by_depth {
+        let dir = out.join(name);
+        bed::own_run_folder(&dir).with_context(|| format!("the cell {name}"))?;
+        made.push((name, dir));
     }
     unshared(&made)?;
     Ok(())
@@ -374,7 +374,10 @@ pub async fn run(
     outside(&cells, &settings.out)?;
     cells.retain(|cell| named(cell, names));
     ensure!(!cells.is_empty(), "no cell to run");
-    claim_folders(&cells, &settings.out)?;
+    claim_folders(
+        cells.iter().map(|cell| (cell.name.as_str(), &cell.cell)),
+        &settings.out,
+    )?;
     let client = http::client()?;
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
@@ -419,6 +422,85 @@ async fn one(cell: &Loaded, settings: &Settings, client: &Client) -> Outcome {
     }
 }
 
+/// Whether to collect every finding or stop once expectations already failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Checks {
+    All,
+    UntilBroken,
+}
+
+/// How one cell's execution ended, keeping startup and harness errors apart
+/// from behavioral failures.
+#[derive(Debug)]
+pub(crate) enum CellRun {
+    StartFailed(anyhow::Error),
+    HarnessError(anyhow::Error),
+    ScriptFailed(anyhow::Error),
+    Checked(Vec<String>),
+}
+
+/// Runs one cell on a fresh bed and evaluates its script, expectations, and
+/// invariants, always stopping the bed before returning.
+pub(crate) async fn run_cell(
+    cell: &Loaded,
+    settings: &Settings,
+    dir: &Path,
+    client: &Client,
+    checks: Checks,
+) -> CellRun {
+    // What an earlier run of the cell saw goes first, so that a run that
+    // ends before its checks does not leave the older file as its own.
+    if let Err(error) =
+        bed::own_run_folder(dir).and_then(|()| files::make_way(&dir.join(SEEN_FILE)))
+    {
+        return CellRun::StartFailed(error);
+    }
+    let mut bed = match Bed::start(cell, &settings.programs, dir, client).await {
+        Ok(bed) => bed,
+        Err(error) => return CellRun::StartFailed(error),
+    };
+    let outcome = evaluate_on_bed(cell, &mut bed, dir, client, checks).await;
+    bed.stop().await;
+    outcome
+}
+
+/// Runs a cell's script and checks against an already-started bed.
+pub(crate) async fn evaluate_on_bed(
+    cell: &Loaded,
+    bed: &mut Bed,
+    dir: &Path,
+    client: &Client,
+    checks: Checks,
+) -> CellRun {
+    let seen = match script::execute(&cell.cell, bed, client).await {
+        Ok(seen) => seen,
+        Err(script::Failure::Behavior(error)) => return CellRun::ScriptFailed(error),
+        Err(script::Failure::Harness(error)) => return CellRun::HarnessError(error),
+    };
+    if let Err(error) = write_seen(dir, &seen) {
+        return CellRun::HarnessError(error);
+    }
+    let fill = |text: &str| script::fill(text, None, bed);
+    let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+    if checks == Checks::UntilBroken && !findings.is_empty() {
+        return CellRun::Checked(findings);
+    }
+    match invariants::evaluate(cell, &seen, bed, client).await {
+        Ok(invariant_findings) => {
+            findings.extend(invariant_findings);
+            CellRun::Checked(findings)
+        }
+        Err(error) => {
+            if checks == Checks::All {
+                findings.push(format!("{error:#}"));
+                CellRun::Checked(findings)
+            } else {
+                CellRun::HarnessError(error)
+            }
+        }
+    }
+}
+
 /// The findings of one cell's run. The run writes over the files an earlier
 /// run of the cell left in `dir`, a folder the harness owns, and removes
 /// nothing else there.
@@ -428,23 +510,12 @@ async fn findings(
     dir: &Path,
     client: &Client,
 ) -> Result<Vec<String>> {
-    // What an earlier run of the cell saw goes first, so that a run that
-    // ends before its checks does not leave the older file as its own.
-    bed::own_run_folder(dir)?;
-    files::make_way(&dir.join(SEEN_FILE))?;
-    let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
-    let seen = script::run(&cell.cell, &mut bed, client).await;
-    let findings = match seen.and_then(|seen| write_seen(dir, &seen).map(|()| seen)) {
-        Ok(seen) => {
-            let fill = |text: &str| script::fill(text, None, &bed);
-            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
-            findings.extend(invariants::check(cell, &seen, &bed, client).await);
-            Ok(findings)
-        }
-        Err(error) => Err(error),
-    };
-    bed.stop().await;
-    findings
+    match run_cell(cell, settings, dir, client, Checks::All).await {
+        CellRun::Checked(findings) => Ok(findings),
+        CellRun::StartFailed(error)
+        | CellRun::HarnessError(error)
+        | CellRun::ScriptFailed(error) => Err(error),
+    }
 }
 
 /// Writes what the run saw into the cell's run folder, for a reader of a

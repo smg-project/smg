@@ -3,14 +3,14 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::anyhow;
 use reqwest::Client;
 use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
 
-use super::{beside_open, fill, held_so_far, page_beside, EVER_HELD, POLL};
+use super::{beside_open, fill, held_so_far, page_beside, Failure, EVER_HELD, POLL};
 use crate::{
     bed::{Bed, Load},
     cell::{Condition, LoadRead, ReportRead, Until},
@@ -24,8 +24,8 @@ pub(super) async fn run(
     held: &mut Option<(f64, u64)>,
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
-) -> Result<()> {
+    open: &mut JoinSet<Result<(), Failure>>,
+) -> Result<(), Failure> {
     match &until.condition {
         Condition::ReportRead(ReportRead::Worker(want)) => {
             until_reads(want, until.within_ms, bed, client, open).await
@@ -34,10 +34,13 @@ pub(super) async fn run(
             let rise = held.take();
             until_metric(want, until.within_ms, rise, bed, client, open).await
         }
-        Condition::ReportRead(ReportRead::Every) => {
-            bail!("`report_read: every` is not supported yet")
-        }
-        unbuilt => bail!("`{}` is not supported yet", unbuilt.word()),
+        Condition::ReportRead(ReportRead::Every) => Err(Failure::Harness(anyhow!(
+            "`report_read: every` is not supported yet"
+        ))),
+        unbuilt => Err(Failure::Harness(anyhow!(
+            "`{}` is not supported yet",
+            unbuilt.word()
+        ))),
     }
 }
 
@@ -48,21 +51,25 @@ async fn until_reads(
     within_ms: u64,
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
-) -> Result<()> {
-    let worker = bed.worker(&want.worker)?.clone();
+    open: &mut JoinSet<Result<(), Failure>>,
+) -> Result<(), Failure> {
+    let worker = bed.worker(&want.worker).map_err(Failure::Harness)?.clone();
     let mut last = None;
+    let mut observed = false;
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     // The step's time bounds every read and every pause: a report read
     // after it does not end the wait.
     let reads = async {
         loop {
-            last = beside_open(open, bed.load_read(client, &worker)).await??;
+            last = beside_open(open, bed.load_read(client, &worker))
+                .await?
+                .map_err(Failure::Harness)?;
+            observed = true;
             if last.is_some_and(|load| holds(want, load)) && Instant::now() < deadline {
-                return Ok::<(), anyhow::Error>(());
+                return Ok::<(), Failure>(());
             }
-            bed.all_alive()?;
+            bed.all_alive().map_err(Failure::Harness)?;
             beside_open(open, sleep(POLL)).await?;
         }
     };
@@ -73,11 +80,16 @@ async fn until_reads(
                 || "no report".to_string(),
                 |load| format!("{} running and {} waiting", load.running, load.waiting),
             );
-            bail!(
+            let error = anyhow!(
                 "within {} ms the gateway did not read the report the step names of `{}`: it last read {last}",
                 within_ms,
                 want.worker
-            )
+            );
+            if observed {
+                Err(Failure::Behavior(error))
+            } else {
+                Err(Failure::Harness(error))
+            }
         }
     }
 }
@@ -93,8 +105,8 @@ async fn until_metric(
     mut rise: Option<(f64, u64)>,
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
-) -> Result<()> {
+    open: &mut JoinSet<Result<(), Failure>>,
+) -> Result<(), Failure> {
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     let mut last = None;
@@ -115,22 +127,25 @@ async fn until_metric(
                     "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
                      requests of the step before, and {now} now"
                 ));
-            } else {
-                last = metrics::series(want, &page, &|text| fill(text, None, bed));
-                if last.is_none() && Instant::now() < deadline {
-                    return Ok::<(), anyhow::Error>(());
-                }
+            } else if let Some(mismatch) =
+                metrics::series(want, &page, &|text| fill(text, None, bed))
+            {
+                last = Some(mismatch);
+            } else if Instant::now() < deadline {
+                return Ok::<(), Failure>(());
             }
-            bed.all_alive()?;
+            bed.all_alive().map_err(Failure::Harness)?;
             beside_open(open, sleep(POLL)).await?;
         }
     };
     match timeout(within, reads).await {
         Ok(read) => read,
-        Err(_) => bail!(
-            "within {within_ms} ms {}",
-            last.unwrap_or_else(|| "the series did not hold".to_string())
-        ),
+        Err(_) => match last {
+            Some(reason) => Err(Failure::Behavior(anyhow!("within {within_ms} ms {reason}"))),
+            None => Err(Failure::Harness(anyhow!(
+                "within {within_ms} ms the series did not hold"
+            ))),
+        },
     }
 }
 

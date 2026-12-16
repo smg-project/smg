@@ -102,6 +102,21 @@ fn a_mutant_run_looks_for_the_controller_only_when_a_mutated_cell_states_one() {
     };
     let plan = mutants::plan(&loaded, &args.names).unwrap();
     assert!(!plan.states_controller());
-    let found = programs_for(&args, plan.states_controller()).unwrap();
+    let found = programs_for(&args.bed, plan.states_controller()).unwrap();
     assert_eq!(found.controller, None);
+}
+
+#[test]
+fn mutants_help_describes_mutants_rather_than_cells() {
+    use clap::CommandFactory;
+
+    let mut command = Cli::command();
+    let sub = command.find_subcommand_mut("mutants").unwrap();
+    let help = sub.render_help().to_string();
+    assert!(help.contains("How many mutants run at once"), "{help}");
+    assert!(
+        help.contains("removed when every mutant was killed"),
+        "{help}"
+    );
+    assert!(help.contains("The cells whose mutants to run"), "{help}");
 }

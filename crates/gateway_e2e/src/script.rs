@@ -2,9 +2,9 @@
 //! the run saw: every answer, each worker's own count of the requests the
 //! gateway sent it, and the gateway's metrics page once the script has ended.
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{collections::BTreeMap, fmt, future::Future, time::Duration};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -93,8 +93,58 @@ pub struct Seen {
     pub metrics: Vec<Sample>,
 }
 
+/// How a script run failed: gateway behavior or harness observation.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// A gateway-side behavioral failure: an open request to the gateway
+    /// failed, or a waited condition never held despite observations.
+    Behavior(anyhow::Error),
+    /// A harness, bed, or observation error: a process died, a worker admin or
+    /// gateway metrics/workers read failed, or a direct-to-worker send failed.
+    Harness(anyhow::Error),
+}
+
+impl Failure {
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Behavior(error) | Self::Harness(error) => error,
+        }
+    }
+
+    pub(crate) fn context(self, msg: impl fmt::Display + Send + Sync + 'static) -> Self {
+        match self {
+            Self::Behavior(error) => Self::Behavior(error.context(msg)),
+            Self::Harness(error) => Self::Harness(error.context(msg)),
+        }
+    }
+
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Behavior(error) | Self::Harness(error) => error,
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            write!(f, "{:#}", self.error())
+        } else {
+            write!(f, "{}", self.error())
+        }
+    }
+}
+
 /// Runs the cell's script against its bed.
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
+    execute(cell, bed, client)
+        .await
+        .map_err(Failure::into_error)
+}
+
+/// Runs the cell's script against its bed, distinguishing behavioral failures
+/// from harness or observation errors.
+pub(crate) async fn execute(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen, Failure> {
     // The requests that stay open, and how many requests the script sent
     // each worker itself, each of them counted by that worker.
     let mut open = JoinSet::new();
@@ -105,33 +155,56 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let mut held: Option<(f64, u64)> = None;
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
-        match step {
+        let step_result = match step {
             Step::Send(send) => {
                 send::run(send, bed, client, &mut open, &mut own, &mut held, &mut seen)
                     .await
-                    .with_context(at)?;
+                    .map_err(|error| error.context(at()))
             }
-            Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
-            Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
-            Step::Until(until) => {
-                until::run(until, &mut held, bed, client, &mut open)
-                    .await
-                    .with_context(at)?;
+            Step::Wait(wait) => {
+                sleep(Duration::from_millis(wait.ms)).await;
+                Ok(())
             }
-            unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
-        }
-        bed.all_alive().with_context(at)?;
+            Step::StateLoad(state) => state_load::run(state, bed, client)
+                .await
+                .with_context(at)
+                .map_err(Failure::Harness),
+            Step::Until(until) => until::run(until, &mut held, bed, client, &mut open)
+                .await
+                .map_err(|error| error.context(at())),
+            unbuilt => Err(Failure::Harness(anyhow!(
+                "{}: `{}` is not supported yet",
+                at(),
+                unbuilt.word()
+            ))),
+        };
+        check_alive_on_behavior(bed, step_result)?;
+        bed.all_alive().with_context(at).map_err(Failure::Harness)?;
     }
     for worker in &bed.workers {
-        let all = bed.received(client, worker).await?;
+        let all = bed
+            .received(client, worker)
+            .await
+            .map_err(Failure::Harness)?;
         let own = own.get(worker.name.as_str()).copied().unwrap_or(0);
-        seen.received
-            .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
+        seen.received.insert(
+            worker.name.clone(),
+            gateways_share(&worker.name, all, own).map_err(Failure::Harness)?,
+        );
         seen.own.insert(worker.name.clone(), own);
     }
-    seen.metrics = page_beside(&mut open, client, bed).await?;
-    open::end_open(&mut open).await?;
+    seen.metrics = check_alive_on_behavior(bed, page_beside(&mut open, client, bed).await)?;
+    check_alive_on_behavior(bed, open::end_open(&mut open).await)?;
     Ok(seen)
+}
+
+/// If a bed process died, report that crash as a harness failure instead of a
+/// behavioral failure.
+fn check_alive_on_behavior<T>(bed: &mut Bed, result: Result<T, Failure>) -> Result<T, Failure> {
+    if matches!(result, Err(Failure::Behavior(_))) {
+        bed.all_alive().map_err(Failure::Harness)?;
+    }
+    result
 }
 
 /// The gateway's share of the requests a worker counted: all of them less
@@ -183,14 +256,16 @@ fn held_so_far(page: &[Sample]) -> f64 {
 /// that failed ends the wait with its error, and one that ended well
 /// neither stops nor restarts `work`.
 async fn beside_open<T>(
-    open: &mut JoinSet<Result<()>>,
+    open: &mut JoinSet<Result<(), Failure>>,
     work: impl Future<Output = T>,
-) -> Result<T> {
+) -> Result<T, Failure> {
     tokio::pin!(work);
     loop {
         select! {
             biased;
-            Some(ended) = open.join_next() => ended??,
+            Some(ended) = open.join_next() => {
+                ended.map_err(|error| Failure::Harness(error.into()))??;
+            }
             done = &mut work => return Ok(done),
         }
     }
@@ -198,11 +273,14 @@ async fn beside_open<T>(
 
 /// The gateway's metrics page, read beside the open requests.
 async fn page_beside(
-    open: &mut JoinSet<Result<()>>,
+    open: &mut JoinSet<Result<(), Failure>>,
     client: &Client,
     bed: &Bed,
-) -> Result<Vec<Sample>> {
-    let page = beside_open(open, http::get_text(client, bed.metrics_page(None)?)).await??;
+) -> Result<Vec<Sample>, Failure> {
+    let url = bed.metrics_page(None).map_err(Failure::Harness)?;
+    let page = beside_open(open, http::get_text(client, url))
+        .await?
+        .map_err(Failure::Harness)?;
     Ok(metrics::parse(&page))
 }
 

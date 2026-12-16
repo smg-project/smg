@@ -46,7 +46,7 @@ enum Cmd {
     /// Run cells, each on a gateway and mock workers of its own
     Run(RunCmd),
     /// Run each cell under each of its mutants and fail where a cell still passes
-    Mutants(RunCmd),
+    Mutants(MutantsCmd),
     /// Check policy documents and routing flags without starting workers
     Documents {
         /// Gateway binary (defaults to `smg` beside this program)
@@ -76,7 +76,7 @@ struct CellsArgs {
 }
 
 #[derive(Args, Debug)]
-struct RunCmd {
+struct BedArgs {
     #[command(flatten)]
     cells: CellsArgs,
 
@@ -91,6 +91,12 @@ struct RunCmd {
     /// The controller binary (default: `smg-grand-central` beside this program)
     #[arg(long)]
     controller_bin: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct RunCmd {
+    #[command(flatten)]
+    bed: BedArgs,
 
     /// The run folder, for each cell's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
@@ -103,6 +109,25 @@ struct RunCmd {
     jobs: Option<usize>,
 
     /// The cells to run, by name (default: every cell)
+    names: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct MutantsCmd {
+    #[command(flatten)]
+    bed: BedArgs,
+
+    /// The run folder, for each mutant's logs and what it saw (default: a new
+    /// private folder under the system's temporary folder, removed when every
+    /// mutant was killed)
+    #[arg(long)]
+    out: Option<PathBuf>,
+
+    /// How many mutants run at once (default: half the cores, 8 at the most)
+    #[arg(long)]
+    jobs: Option<usize>,
+
+    /// The cells whose mutants to run, by name (default: every cell)
     names: Vec<String>,
 }
 
@@ -195,9 +220,9 @@ fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
 }
 
 fn run_cells(args: RunCmd) -> Result<ExitCode> {
-    let cells = load(&args.cells.cells, &args.names)?;
+    let cells = load(&args.bed.cells.cells, &args.names)?;
     let programs = programs(&args, &cells)?;
-    let (out, made) = open_run(args.out, &args.cells.cells)?;
+    let (out, made) = open_run(args.out, &args.bed.cells.cells)?;
     let jobs = default_jobs(args.jobs);
     let named = |cell: &&Loaded| suite::named(cell, &args.names);
     println!(
@@ -220,8 +245,8 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     Ok(code)
 }
 
-fn run_mutants(args: RunCmd) -> Result<ExitCode> {
-    let cells = load(&args.cells.cells, &args.names)?;
+fn run_mutants(args: MutantsCmd) -> Result<ExitCode> {
+    let cells = load(&args.bed.cells.cells, &args.names)?;
     let plan = mutants::plan(&cells, &args.names)?;
     if plan.is_empty() {
         return Ok(report_mutants(&Report {
@@ -230,8 +255,8 @@ fn run_mutants(args: RunCmd) -> Result<ExitCode> {
             cells: plan.cells,
         }));
     }
-    let programs = programs_for(&args, plan.states_controller())?;
-    let (out, made) = open_run(args.out, &args.cells.cells)?;
+    let programs = programs_for(&args.bed, plan.states_controller())?;
+    let (out, made) = open_run(args.out, &args.bed.cells.cells)?;
     let jobs = default_jobs(args.jobs);
     println!(
         "{} across {}, {jobs} at once; the run folder: {}",
@@ -289,10 +314,10 @@ fn default_jobs(jobs: Option<usize>) -> usize {
 fn programs(args: &RunCmd, cells: &[Loaded]) -> Result<Programs> {
     let controlled =
         (cells.iter()).any(|cell| suite::named(cell, &args.names) && cell.cell.states_controller());
-    programs_for(args, controlled)
+    programs_for(&args.bed, controlled)
 }
 
-fn programs_for(args: &RunCmd, controlled: bool) -> Result<Programs> {
+fn programs_for(args: &BedArgs, controlled: bool) -> Result<Programs> {
     let controller = || program(args.controller_bin.as_deref(), "smg-grand-central");
     Ok(Programs {
         gateway: program(args.gateway_bin.as_deref(), "smg")?,

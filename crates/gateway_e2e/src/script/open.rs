@@ -8,7 +8,7 @@ use reqwest::{header::CONTENT_TYPE, Body, Request, RequestBuilder, Response};
 use serde_json::Value;
 use tokio::{task::JoinSet, time::timeout};
 
-use super::CHAT;
+use super::{Failure, CHAT};
 
 /// The most of one event's data that is kept. An event of a stream the
 /// harness asks for is far shorter.
@@ -268,12 +268,14 @@ fn is_of_type(response: &Response, kind: &str) -> bool {
 /// not stand open, as its cell counts on. A request that was answered to
 /// its end is none. Every request is read here, so none ends unseen behind
 /// the check. An answer that came within `END_GRACE` is read first.
-pub(super) async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
+pub(super) async fn end_open(open: &mut JoinSet<Result<(), Failure>>) -> Result<(), Failure> {
     let mut first = Ok(());
     let _ = timeout(END_GRACE, async {
         while let Some(ended) = open.join_next().await {
             if first.is_ok() {
-                first = ended.map_err(anyhow::Error::from).and_then(|ended| ended);
+                first = ended
+                    .map_err(|error| Failure::Harness(error.into()))
+                    .and_then(|ended| ended);
             }
         }
     })
@@ -284,7 +286,7 @@ pub(super) async fn end_open(open: &mut JoinSet<Result<()>>) -> Result<()> {
             Ok(ended) => ended,
             // A request that was still open: it was ended just above.
             Err(stopped) if stopped.is_cancelled() => continue,
-            Err(failed) => Err(failed.into()),
+            Err(failed) => Err(Failure::Harness(failed.into())),
         };
         first = first.and(ended);
     }

@@ -37,17 +37,19 @@ A mutant is refused before any program starts when:
 
 - `mutants` is `null` or an empty list `[]`;
 - a `name` is not small letters, digits and dashes, or stands twice;
-- `spec` is empty, has a duplicate key, merges an empty map into an existing map, sets `null` on a key absent from `spec.yaml`, leaves `spec.yaml` unchanged, or writes a spec over 128 KiB.
+- `spec` is empty, has a duplicate key or a local YAML tag, merges an empty map into an existing map, sets `null` on a key absent from `spec.yaml`, leaves `spec.yaml` unchanged, or writes a spec over 128 KiB.
 
 ## What counts as a kill
 
 For each mutant, the harness writes the patched `spec.yaml` into `<out>/<cell>/<mutant>/` and starts the cell's bed against it.
 
-- A mutant is **killed** when the bed comes up healthy and the cell then fails: a script step fails, an expectation does not hold, or an invariant finds a fault.
-- A mutant **fails** the run when the cell still passes, when the cell times out past 120 s, or when the bed fails to come up.
+- A mutant is **killed** when the bed comes up healthy and the cell then fails on gateway behavior: a waited condition never holds, an open request to the gateway fails, an expectation does not hold, or an invariant finds a fault.
+- A mutant **fails** the run when the cell still passes, when the cell times out past 120 s, when the bed fails to come up, or when the harness fails to observe the bed (a program dies mid-script, or a worker count, metrics page, or at-rest rule read fails).
 
 Refusing a bed that did not come up catches an invalid mutated spec.
 A spec the gateway rejects at startup never exercises the cell's script or expectations, so it cannot prove the cell catches broken behavior.
+`gateway-e2e mutants` does not re-run the unmutated cell first; a kill proves a cell catches the break only once `gateway-e2e run` passes that cell.
+Use a separate `--out` folder for `mutants` and `run` (for example `--out "$out/mutants"`, as `documents` uses `--out "$out/documents"`): `mutants` writes under `<out>/<cell>/<mutant>/`, where `run` expects `<out>/<cell>/` to be empty or marked by an earlier `run`.
 
 ## Cells without a mutant
 
@@ -58,4 +60,4 @@ Every selected cell with no `mutants` key is listed before the mutant outcomes, 
 ```
 
 As follow-up pull requests add mutants group by group, that count goes down.
-Once wired into CI, `gateway-e2e mutants` can run beside `gateway-e2e run` in `scripts/ci_gateway_cells.sh`, paired with a checked-in list of cells without mutants (like `coverage-gaps.txt`) so the count may only shrink.
+Once wired into CI, `gateway-e2e mutants --out "$out/mutants"` can run beside `gateway-e2e run --out "$out"` in `scripts/ci_gateway_cells.sh`, paired with a checked-in list of cells without mutants (like `coverage-gaps.txt`) so the count may only shrink.

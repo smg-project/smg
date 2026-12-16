@@ -21,9 +21,17 @@ async fn an_open_request_that_ended_by_itself_short_of_a_whole_answer_fails_the_
         let held = client.post(&silent);
         async move {
             let mut open = JoinSet::new();
-            open.spawn(held_open("held".to_string(), 0, held));
+            open.spawn(async move {
+                held_open("held".to_string(), 0, held)
+                    .await
+                    .map_err(Failure::Behavior)
+            });
             for (number, request) in ended.into_iter().enumerate() {
-                let request = open.spawn(held_open("backlog".to_string(), number, request));
+                let request = open.spawn(async move {
+                    held_open("backlog".to_string(), number, request)
+                        .await
+                        .map_err(Failure::Behavior)
+                });
                 while !request.is_finished() {
                     sleep(POLL).await;
                 }
@@ -153,12 +161,19 @@ async fn an_open_request_whose_task_failed_fails_the_run_and_none_is_left_open()
     // A task that failed by itself, as a stopped one does not, beside a
     // request that is still open.
     let mut open = JoinSet::new();
-    open.spawn(held_open("held".to_string(), 0, client.post(&silent)));
+    let held_request = client.post(&silent);
+    open.spawn(async move {
+        held_open("held".to_string(), 0, held_request)
+            .await
+            .map_err(Failure::Behavior)
+    });
     let failed = open.spawn(async { panic!("the task failed") });
     while !failed.is_finished() {
         sleep(POLL).await;
     }
-    let ended = format!("{:#}", end_open(&mut open).await.unwrap_err());
+    let ended = end_open(&mut open).await.unwrap_err();
+    assert!(matches!(ended, Failure::Harness(_)), "{ended:?}");
+    let ended = format!("{ended:#}");
     assert!(ended.contains("panicked"), "{ended}");
     assert!(open.is_empty());
 }
@@ -218,7 +233,12 @@ async fn an_open_request_whose_error_came_before_the_end_fails_the_run() {
         let _ = wrote.send(());
     });
     let mut open = JoinSet::new();
-    open.spawn(held_open("backlog".to_string(), 0, client.post(&address)));
+    let request = client.post(&address);
+    open.spawn(async move {
+        held_open("backlog".to_string(), 0, request)
+            .await
+            .map_err(Failure::Behavior)
+    });
     written.await.unwrap();
     // The task must read the event within `END_GRACE`: loopback is far faster.
     let ended = format!("{:#}", end_open(&mut open).await.unwrap_err());

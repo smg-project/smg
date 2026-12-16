@@ -164,7 +164,12 @@ async fn an_open_request_that_was_refused_fails_its_step_at_once_and_by_its_name
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    open.spawn(held_open("backlog".to_string(), 1, client.post(&refusing)));
+    let request = client.post(&refusing);
+    open.spawn(async move {
+        held_open("backlog".to_string(), 1, request)
+            .await
+            .map_err(Failure::Behavior)
+    });
     let refused = until_counted(&mut bed, &client, &mut open, Some("busy"), 1, 1)
         .await
         .unwrap_err();
@@ -206,7 +211,12 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
     let client = http::client().unwrap();
     let refusing = hanging_up("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
     let mut open = JoinSet::new();
-    let failed = open.spawn(held_open("backlog".to_string(), 0, client.post(&refusing)));
+    let request = client.post(&refusing);
+    let failed = open.spawn(async move {
+        held_open("backlog".to_string(), 0, request)
+            .await
+            .map_err(Failure::Behavior)
+    });
     let finished = async {
         while !failed.is_finished() {
             sleep(POLL).await;
