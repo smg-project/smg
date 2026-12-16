@@ -301,11 +301,11 @@ class Sandbox:
         env.update(extra)
         return env
 
-    def git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
+    def git(self, *args: str, cwd: Path | None = None, check: bool = True, **env: str) -> str:
         done = subprocess.run(
             ["git", *args],
             cwd=cwd or self.work,
-            env=self.env(),
+            env=self.env(**env),
             check=check,
             capture_output=True,
             text=True,
@@ -2673,19 +2673,227 @@ def test_the_registry_ignores_only_version_changes_in_a_lock(repo: Sandbox) -> N
     missed = "1 commit(s) after its bump; the registry gave no publish time"
     assert f"smg-symphony 0.6.0 ({missed})" in moved.stdout
 
+    # a merge whose lock neither parent has: its combined diff carries the change
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("switch", "--quiet", "-c", "side")
+    repo.put("docs/side.md", "a side change\n")
+    repo.git("add", "docs/side.md")
+    repo.git("commit", "--quiet", "-m", "docs: a side change")
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("merge", "--quiet", "--no-ff", "--no-commit", "side")
+    serde_json = '\n[[package]]\nname = "serde_json"\nversion = "1.0.0"\n'
+    repo.put(lock, repo.read(lock) + serde_json + registry)
+    repo.git("commit", "--quiet", "-am", "Merge side: the bench takes serde_json")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    merged = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    missed = "2 commit(s) after its bump; the registry gave no publish time"
+    assert f"smg-symphony 0.6.0 ({missed})" in merged.stdout
+
+
+SYMPHONY_MANIFEST = "crates/symphony/Cargo.toml"
+SYMPHONY_README = "crates/symphony/README.md"
+SYMPHONY_LIB = "crates/symphony/src/lib.rs"
+
 
 @pytest.mark.parametrize(
-    "tool,pattern,status",
+    "tag,changes,published,held,missed",
     [
-        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128),
-        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128),
-        ("git", "rev-list *:(glob)crates/symphony/*", 128),
-        ("git", "show *:(glob)crates/symphony/*", 128),
-        ("awk", "*version*", 1),
-        ("awk", "*version*", 2),
+        # the version line and the README's install line move away and back: the files are the tag's again
+        (
+            "1.14.0",
+            [
+                {SYMPHONY_MANIFEST: "0.7.0", SYMPHONY_README: 'smg-symphony = "0.7"\n'},
+                {SYMPHONY_MANIFEST: "0.6.0", SYMPHONY_README: 'smg-symphony = "0.6"\n'},
+            ],
+            0,
+            "0.6.0",
+            None,
+        ),
+        # a source change after the tag stays when a later commit puts the version line back
+        (
+            "1.14.0",
+            [
+                {SYMPHONY_MANIFEST: "0.7.0", SYMPHONY_LIB: "pub fn later() {}\n"},
+                {SYMPHONY_MANIFEST: "0.6.0"},
+            ],
+            0,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # no tag reads the held version: the commits after its publish time
+        (
+            "1.14.0",
+            [
+                {SYMPHONY_MANIFEST: "0.6.1", SYMPHONY_LIB: "pub fn later() {}\n"},
+                {SYMPHONY_LIB: "pub fn latest() {}\n"},
+            ],
+            1,
+            "0.6.1",
+            "1 commit(s) after it was published ({published})",
+        ),
+        # a candidate's tag publishes nothing: a change and its revert after it still count
+        (
+            "1.14.0-rc.1",
+            [{SYMPHONY_LIB: "pub fn later() {}\n"}, {SYMPHONY_LIB: None}],
+            0,
+            "0.6.0",
+            "2 commit(s) after it was published ({published})",
+        ),
+        # published before the tag was committed (on main, the older way): the tag's dispatch skipped it
+        (
+            "1.14.0",
+            [],
+            "2000-01-01T00:00:00Z",
+            "0.6.0",
+            "{since} commit(s) after it was published ({published})",
+        ),
+        # a tag that is not a release's, on the published head, is no baseline
+        (
+            "1.14.0",
+            [{SYMPHONY_LIB: "pub fn later() {}\n"}, "v1"],
+            2,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # an older line's patch that reads the version but was committed after its publish time published nothing
+        (
+            "1.14.0",
+            [{SYMPHONY_README: 'smg-symphony = "0.6" # later\n'}, "v1.13.1"],
+            0,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # an older line's tag carries the version only as a dependency's requirement: it published another version
+        (
+            "1.14.0",
+            [
+                {
+                    SYMPHONY_MANIFEST: '[package]\nname = "smg-symphony"\n'
+                    'version = "0.5.0" # older\n\n[dependencies.serde]\nversion = "0.6.0"\n'
+                },
+                "v1.13.1",
+                {SYMPHONY_MANIFEST: None},
+            ],
+            3,
+            "0.6.0",
+            None,
+        ),
+        # an older line's crate takes the workspace's version, which the version checker reads as no version at all
+        (
+            "1.14.0",
+            [
+                {
+                    SYMPHONY_MANIFEST: '[package]\nname = "smg-symphony"\n'
+                    'version.workspace = true\n\n[dependencies.serde]\nversion = "0.6.0"\n'
+                },
+                "v1.13.1",
+                {SYMPHONY_MANIFEST: None},
+            ],
+            3,
+            "0.6.0",
+            None,
+        ),
+    ],
+    ids=[
+        "back-to-the-tag",
+        "source-then-version-back",
+        "no-tag",
+        "candidate-tag",
+        "published-before-the-tag",
+        "alias-tag",
+        "older-line-tagged-after-publishing",
+        "dependency-requirement-on-an-older-tag",
+        "workspace-version-on-an-older-tag",
     ],
 )
-def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, status: int) -> None:
+def test_a_version_a_final_tag_published_is_compared_with_that_tag(
+    repo: Sandbox,
+    tag: str,
+    changes: list[dict[str, str | None] | str],
+    published: int | str,
+    held: str,
+    missed: str | None,
+) -> None:
+    """A manifest value is a version (a whole text when it holds a newline), other values a file's text, None the file
+    as tagged; a str tags the branch head; an int publishes the held version after that many steps."""
+    repo.cut()  # smg-symphony 0.6.0
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put(SYMPHONY_README, 'smg-symphony = "0.6"\n')
+    repo.git("add", SYMPHONY_README)
+    repo.git("commit", "--quiet", "-m", "docs(symphony): install line")
+    repo.land_on_release()
+    if tag == "1.14.0":
+        repo.tool("bump", tag)
+        repo.land_on_release()
+    repo.tool("tag", tag, PUSH="1")
+    tagged = {path: repo.read(path) for path in (SYMPHONY_MANIFEST, SYMPHONY_README, SYMPHONY_LIB)}
+    later: dict[str, str] = {}
+    for count, change in enumerate([*changes, None]):
+        if count == published:
+            published = utc_second_after(
+                repo.git("log", "-1", "--format=%cI", "origin/release/1.14")
+            )
+            # `--before` takes a commit dated at the publish time, so every later commit is dated after it
+            stamp = utc_second_after(published)
+            later = {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        if change is None:
+            break
+        if isinstance(change, str):
+            repo.git("tag", change, "origin/release/1.14")
+            continue
+        repo.git("switch", "--quiet", "release/1.14")
+        repo.git("pull", "--quiet", "--ff-only", "origin", "release/1.14")
+        for path, value in change.items():
+            if value is None:
+                value = tagged[path]
+            elif path == SYMPHONY_MANIFEST and "\n" not in value:
+                value = re.sub(
+                    r'^version = ".*"$', f'version = "{value}"', tagged[path], count=1, flags=re.M
+                )
+            repo.put(path, value)
+        repo.git("commit", "--quiet", "-am", f"chore(symphony): change {count + 1}", **later)
+        repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    done = repo.tool("check", tag, check=False, CRATES_STUB=f"smg-symphony={held}@{published}")
+    if missed is None:
+        assert "[ok]   registry:" in done.stdout
+        assert f"smg-symphony {held}" in done.stdout.split("[note] registry:")[-1]
+    else:
+        window = (f"--after={published}", "origin/release/1.14", "--", "crates/symphony")
+        since = repo.git("rev-list", "--count", *window)
+        after = missed.format(published=published, since=since)
+        assert f"smg-symphony {held} ({after})" in done.stdout
+
+
+HISTORY_UNREAD = "the commits on crates/symphony could not be read"
+TAGS_UNREAD = "the release tags could not be read"
+TAG_UNCOMPARED = "crates/symphony could not be compared with v1.14.0"
+
+
+@pytest.mark.parametrize(
+    "tool,pattern,status,error",
+    [
+        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128, HISTORY_UNREAD),
+        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("git", "rev-list *:(glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("git", "show *:(glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("awk", "*version*", 1, HISTORY_UNREAD),
+        ("awk", "*version*", 2, HISTORY_UNREAD),
+        ("git", "tag --list *--sort=version:refname", 128, TAGS_UNREAD),
+        ("git", "rev-list --no-walk --before=* v1.14.0", 128, TAGS_UNREAD),
+        ("git", "ls-tree --name-only v1.14.0 -- crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("git", "cat-file blob v1.14.0:crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("python3", "- crate crates/symphony/Cargo.toml 0.6.0 *", 1, TAGS_UNREAD),
+        ("git", "diff --name-only * v1.14.0 *", 128, TAG_UNCOMPARED),
+        ("git", "diff * -U0 v1.14.0 *", 128, TAG_UNCOMPARED),
+        ("awk", "*version*", 2, TAG_UNCOMPARED),
+    ],
+)
+def test_history_errors_block_dispatch(
+    repo: Sandbox, tool: str, pattern: str, status: int, error: str
+) -> None:
+    """Without a publish time the commits after the bump are read; with one, the tag that published it."""
     repo.cut("1.14.0")
     repo.git("switch", "--quiet", "release/1.14")
     repo.put("crates/symphony/bench/Cargo.lock", harness_lock("0.6.0"))
@@ -2697,11 +2905,13 @@ def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, s
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f'[[ "$*" == $FAIL_ARGS ]] && exit {status}\n'
-        f'exec {shutil.which(tool)} "$@"\n'
+        f'exec {sys.executable if tool == "python3" else shutil.which(tool)} "$@"\n'
     )
     stub.chmod(0o755)
-    env = {"FAIL_ARGS": pattern, "CRATES_STUB": "smg-symphony=0.6.0"}
-    error = "the commits on crates/symphony could not be read"
+    held = "smg-symphony=0.6.0"
+    if error != HISTORY_UNREAD:
+        held += "@" + utc_second_after(repo.git("log", "-1", "--format=%cI", "v1.14.0"))
+    env = {"FAIL_ARGS": pattern, "CRATES_STUB": held}
     gate = repo.tool("check", "1.14.0", check=False, **env)
     assert gate.returncode == 1 and error in gate.stderr
     assert "[FAIL] registry:" in gate.stdout and "the report is short" in gate.stdout
@@ -2764,6 +2974,18 @@ def test_publish_plan_marks_the_versions_the_registries_hold(repo: Sandbox) -> N
         "     smg-symphony 0.6.0\n" in plain
         and "(the registries were not read: REGISTRY=0)" in plain
     )
+    # the next patch's plan, read at the branch head before its tag: v1.14.0's dispatch published 0.6.0
+    tagged = repo.git("log", "-1", "--format=%cI", "v1.14.0")
+    held = f"smg-symphony=0.6.0@{utc_second_after(tagged)}"
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("pull", "--quiet", "--ff-only", "origin", "release/1.14")
+    repo.put("model_gateway/Cargo.toml", versioned("smg", "1.14.1"))
+    repo.put(SYMPHONY_LIB, "pub fn later() {}\n")
+    repo.git("commit", "--quiet", "-am", "fix(symphony): later")
+    repo.land_on_release()
+    patch = repo.tool("publish-plan", "1.14.1", CRATES_STUB=held).stdout
+    mark = "(on crates.io already: the dispatch skips it; 1 file(s) changed since v1.14.0)"
+    assert f"     smg-symphony 0.6.0 {mark}\n" in patch
 
 
 def test_check_without_gh_names_the_branch_page(repo: Sandbox) -> None:

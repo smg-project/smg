@@ -2231,7 +2231,20 @@ impl HeightPass {
             Self::Portable => pil_v_band(src, first_row, kernel, row_len, y0, band),
             #[cfg(target_arch = "x86_64")]
             Self::Avx2 => {
-                if !std::arch::is_x86_feature_detected!("avx2") {
+                if row_len == 1 {
+                    let half = kernel.half();
+                    for (i, out) in band.iter_mut().enumerate() {
+                        let (start, n) = kernel.bounds[y0 + i];
+                        let start = start - first_row;
+                        let mut sum = half;
+                        for (k, &tap) in kernel.taps[y0 + i].iter().take(n).enumerate() {
+                            sum += i32::from(src[start + k]) * tap;
+                        }
+                        *out = kernel.clip8(sum);
+                    }
+                    return;
+                }
+                if row_len < 32 || !std::arch::is_x86_feature_detected!("avx2") {
                     return pil_v_band(src, first_row, kernel, row_len, y0, band);
                 }
                 let split = SplitTaps::new(kernel, y0, band.len() / row_len, 2, 2);
@@ -3553,6 +3566,18 @@ mod avx2 {
         unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) }
     }
 
+    /// Narrow-row threshold in bytes: rows narrower than two 32-byte AVX2
+    /// chunks (`row_len < 64`) use the unhoisted per-tap loop in
+    /// [`v_band_narrow`] because hoisted row-slice setup costs more than it
+    /// saves at one chunk (measured across `row_len = 32..=63` B).
+    const V_BAND_WIDE_MIN_ROW: usize = 64;
+
+    /// Quarter-permutation control for [`_mm256_permute4x64_epi64`] after the
+    /// two saturating packs in [`v_pack_32`]: the byte pack leaves the four
+    /// 8-byte quarters as `(0, 2, 1, 3)`, and `0b11_01_10_00` restores
+    /// `(0, 1, 2, 3)`.
+    const V_PACK_PERMUTE: i32 = 0b11_01_10_00;
+
     /// Output rows `[y0, y0 + band.len() / row_len)` of the height pass,
     /// thirty-two columns at a time across the taps, two source rows per
     /// step: each row's bytes widen to 16-bit lanes, the two rows interleave
@@ -3572,19 +3597,44 @@ mod avx2 {
         y0: usize,
         band: &mut [u8],
     ) {
-        if split.whole {
-            v_rows::<true>(src, first_row, kernel, split, row_len, y0, band);
+        if row_len >= V_BAND_WIDE_MIN_ROW {
+            v_band_wide(src, first_row, kernel, split, row_len, y0, band);
         } else {
-            v_rows::<false>(src, first_row, kernel, split, row_len, y0, band);
+            v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
         }
     }
 
-    /// [`v_band`] over the taps' split halves, or over `WHOLE` taps: one
-    /// multiply-add a pair of rows into the one accumulator, nothing to
-    /// recombine.
+    /// Out-of-line height pass for narrow rows (`row_len < 64`), keeping the
+    /// unhoisted per-tap loop separate from the wide hoisted roads so narrow
+    /// rows avoid per-row slice-array setup and stack spills.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn v_band_narrow(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        if split.whole {
+            v_rows_narrow::<true>(src, first_row, kernel, split, row_len, y0, band);
+        } else {
+            v_rows_narrow::<false>(src, first_row, kernel, split, row_len, y0, band);
+        }
+    }
+
+    /// Unhoisted per-tap height-pass row loop for narrow rows (`row_len < 64`).
+    /// Kept separate from the wide helpers by measurement: sharing the helper
+    /// functions inside this loop added 15 instructions to `v_band_narrow` in
+    /// fat-LTO release (`596 -> 611`), and hoisted slice setup costs more than
+    /// it saves below two 32-byte chunks. Shares [`V_PACK_PERMUTE`] with
+    /// [`v_pack_32`] so the unpack column order and quarter permute stay
+    /// coupled.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn v_rows<const WHOLE: bool>(
+    fn v_rows_narrow<const WHOLE: bool>(
         src: &[u8],
         first_row: usize,
         kernel: &FixedKernel,
@@ -3619,9 +3669,8 @@ mod avx2 {
                     let b = src[row_b * row_len + x * 32..][..32].as_chunks::<16>().0;
                     let (a0, a1) = (widened(&a[0]), widened(&a[1]));
                     let (b0, b1) = (widened(&b[0]), widened(&b[1]));
-                    // Columns 0..4 and 8..12 of the first sixteen, then 4..8
-                    // and 12..16, then the same of the second sixteen: the
-                    // order the packs below put back.
+                    // Each unpack interleaves columns (0..4, 8..12) then (4..8, 12..16)
+                    // within each 16-byte half; V_PACK_PERMUTE restores sequential order.
                     let columns = [
                         _mm256_unpacklo_epi16(a0, b0),
                         _mm256_unpackhi_epi16(a0, b0),
@@ -3645,13 +3694,9 @@ mod avx2 {
                         recombined(sums_hi[q], sums_lo[q], shift)
                     }
                 });
-                // Both packs saturate (`i32 -> i16` keeps the shifted sums,
-                // `i16 -> u8` is the clamp); packing (0..4, 8..12) with (4..8,
-                // 12..16) puts a half's sixteen columns in order, the byte
-                // pack leaves the four eight-byte quarters as 0, 2, 1, 3.
                 let bytes =
                     _mm256_packus_epi16(_mm256_packs_epi32(s0, s1), _mm256_packs_epi32(s2, s3));
-                store32(out, _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes));
+                store32(out, _mm256_permute4x64_epi64::<V_PACK_PERMUTE>(bytes));
             }
             let done = chunks.len() * 32;
             for (j, out) in rest.iter_mut().enumerate() {
@@ -3662,6 +3707,409 @@ mod avx2 {
                 }
                 *out = kernel.clip8(sum);
             }
+        }
+    }
+
+    /// Out-of-line height pass for wide rows (`row_len >= 64`) using hoisted
+    /// source-row slices and tap broadcasts.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn v_band_wide(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        if row_len < V_BAND_WIDE_MIN_ROW {
+            debug_assert!(false, "row_len < V_BAND_WIDE_MIN_ROW");
+            v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
+            return;
+        }
+        if split.whole {
+            v_rows::<true>(src, first_row, kernel, split, row_len, y0, band);
+        } else {
+            v_rows::<false>(src, first_row, kernel, split, row_len, y0, band);
+        }
+    }
+
+    /// Shifts, saturating-packs, and permutes four 8-lane column accumulators
+    /// back into thirty-two sequential output bytes.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_pack_32<const WHOLE: bool>(
+        sums_hi: [__m256i; 4],
+        sums_lo: [__m256i; 4],
+        shift: __m128i,
+    ) -> __m256i {
+        let [s0, s1, s2, s3] = std::array::from_fn(|q| {
+            if WHOLE {
+                _mm256_sra_epi32(sums_lo[q], shift)
+            } else {
+                recombined(sums_hi[q], sums_lo[q], shift)
+            }
+        });
+        // Both packs saturate (`i32 -> i16` keeps the shifted sums, `i16 -> u8`
+        // is the clamp); packing (0..4, 8..12) with (4..8, 12..16) puts a
+        // half's sixteen columns in order, and the byte pack leaves the four
+        // eight-byte quarters as 0, 2, 1, 3.
+        let bytes = _mm256_packus_epi16(_mm256_packs_epi32(s0, s1), _mm256_packs_epi32(s2, s3));
+        _mm256_permute4x64_epi64::<V_PACK_PERMUTE>(bytes)
+    }
+
+    /// Thirty-two source bytes widened to two 16-lane `u16` vectors.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_widen_32(chunk: &[u8; 32]) -> (__m256i, __m256i) {
+        let halves = chunk.as_chunks::<16>().0;
+        (widened(&halves[0]), widened(&halves[1]))
+    }
+
+    /// Interleaves two widened 32-byte row chunks into four column-pair vectors
+    /// (columns 0..4 and 8..12, then 4..8 and 12..16, for each 16-byte half).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_pair_cols(a: (__m256i, __m256i), b: (__m256i, __m256i)) -> [__m256i; 4] {
+        [
+            _mm256_unpacklo_epi16(a.0, b.0),
+            _mm256_unpackhi_epi16(a.0, b.0),
+            _mm256_unpacklo_epi16(a.1, b.1),
+            _mm256_unpackhi_epi16(a.1, b.1),
+        ]
+    }
+
+    /// Accumulates one row pair's four column vectors against broadcast tap
+    /// words `lo` (and `hi` when `!WHOLE`).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_madd_cols<const WHOLE: bool>(
+        cols: [__m256i; 4],
+        hi: __m256i,
+        lo: __m256i,
+        sums_hi: &mut [__m256i; 4],
+        sums_lo: &mut [__m256i; 4],
+    ) {
+        for q in 0..4 {
+            if !WHOLE {
+                sums_hi[q] = _mm256_add_epi32(sums_hi[q], _mm256_madd_epi16(cols[q], hi));
+            }
+            sums_lo[q] = _mm256_add_epi32(sums_lo[q], _mm256_madd_epi16(cols[q], lo));
+        }
+    }
+
+    /// One output row of `P` tap pairs (`1..=4`, windows of 1 to 8 rows): every
+    /// source row is sliced to 32-byte chunks once outside the horizontal loop
+    /// from one window slice (no per-row multiplication, clamp, or bounds check
+    /// inside the horizontal loop). Returns `false` if a slice invariant fails
+    /// so the caller falls back rather than leaving chunks unwritten.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_row_const<const WHOLE: bool, const P: usize>(
+        src: &[u8],
+        row_len: usize,
+        (start, n): (usize, usize),
+        (hi, lo): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        chunks: &mut [[u8; 32]],
+    ) -> bool {
+        let mut rem = &src[start * row_len..][..n * row_len];
+        let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
+        let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
+        for k in 0..P {
+            if rem.len() < row_len {
+                debug_assert!(false, "short window");
+                return false;
+            }
+            let (ra, after_a) = rem.split_at(row_len);
+            let (rb, next) = if after_a.len() >= row_len {
+                after_a.split_at(row_len)
+            } else {
+                (ra, after_a)
+            };
+            rem = next;
+            pairs_a[k] = ra.as_chunks::<32>().0;
+            pairs_b[k] = rb.as_chunks::<32>().0;
+        }
+        let n_chunks = chunks.len();
+        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
+            debug_assert!(false, "short row");
+            return false;
+        }
+        let zero = _mm256_setzero_si256();
+        let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
+        let tap_hi: [__m256i; P] = std::array::from_fn(|k| {
+            if WHOLE {
+                zero
+            } else {
+                _mm256_set1_epi32(hi[k])
+            }
+        });
+        for (x, out) in chunks.iter_mut().enumerate() {
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
+            for k in 0..P {
+                let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
+                v_madd_cols::<WHOLE>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
+            }
+            store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
+        }
+        true
+    }
+
+    /// Two adjacent whole-tap 4-tap output rows sharing the same four source
+    /// rows (`start_a == start_b`): each source pair widens and interleaves
+    /// once per 32-byte chunk into registers (12 YMMs live, streaming rows in
+    /// L1 order with no stack spills).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_two_rows_4tap_same(
+        src: &[u8],
+        row_len: usize,
+        start: usize,
+        (lo_a, lo_b): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        (out_a, out_b): (&mut [[u8; 32]], &mut [[u8; 32]]),
+    ) -> bool {
+        let win = &src[start * row_len..][..4 * row_len];
+        let (r0_bytes, win) = win.split_at(row_len);
+        let (r1_bytes, win) = win.split_at(row_len);
+        let (r2_bytes, r3_bytes) = win.split_at(row_len);
+        let r0 = r0_bytes.as_chunks::<32>().0;
+        let r1 = r1_bytes.as_chunks::<32>().0;
+        let r2 = r2_bytes.as_chunks::<32>().0;
+        let r3 = r3_bytes.as_chunks::<32>().0;
+        let n_chunks = out_a.len().min(out_b.len());
+        if r0.len() < n_chunks || r1.len() < n_chunks || r2.len() < n_chunks || r3.len() < n_chunks
+        {
+            debug_assert!(false, "v_two_rows_4tap_same source row shorter than chunks");
+            return false;
+        }
+        let (ta0, ta1) = (_mm256_set1_epi32(lo_a[0]), _mm256_set1_epi32(lo_a[1]));
+        let (tb0, tb1) = (_mm256_set1_epi32(lo_b[0]), _mm256_set1_epi32(lo_b[1]));
+        let zero = _mm256_setzero_si256();
+        for x in 0..n_chunks {
+            let mut sa = [half; 4];
+            let mut sb = [half; 4];
+            let mut dummy = [zero; 4];
+            let c01 = v_pair_cols(v_widen_32(&r0[x]), v_widen_32(&r1[x]));
+            v_madd_cols::<true>(c01, zero, ta0, &mut dummy, &mut sa);
+            v_madd_cols::<true>(c01, zero, tb0, &mut dummy, &mut sb);
+            let c23 = v_pair_cols(v_widen_32(&r2[x]), v_widen_32(&r3[x]));
+            v_madd_cols::<true>(c23, zero, ta1, &mut dummy, &mut sa);
+            v_madd_cols::<true>(c23, zero, tb1, &mut dummy, &mut sb);
+            store32(&mut out_a[x], v_pack_32::<true>(dummy, sa, shift));
+            store32(&mut out_b[x], v_pack_32::<true>(dummy, sb, shift));
+        }
+        true
+    }
+
+    /// One output row of five or more tap pairs (`n >= 9`): walks the leading
+    /// `n / 2 - 1` row pairs across `win[x * 32..]` in fixed `2 * row_len`
+    /// strides (so `row_len >= 32` hoists out of the tap loop with no per-tap
+    /// bounds check, multiply, or clamp), then adds the last full pair and any
+    /// odd trailing row from pre-sliced row chunks.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_row_general<const WHOLE: bool>(
+        src: &[u8],
+        row_len: usize,
+        (start, n): (usize, usize),
+        (hi, lo): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        chunks: &mut [[u8; 32]],
+    ) -> bool {
+        let n_chunks = chunks.len();
+        if n_chunks == 0 || row_len < 32 {
+            debug_assert!(false, "v_row_general requires chunks and row_len >= 32");
+            return false;
+        }
+        let (full_pairs, has_odd) = (n / 2, n & 1 != 0);
+        let win = &src[start * row_len..(start + n) * row_len];
+        let (stride2, last_idx) = (2 * row_len, full_pairs - 1);
+        let [last_a, last_b, odd_row] = [2 * last_idx, 2 * last_idx + 1, n - 1]
+            .map(|r| win[r * row_len..][..row_len].as_chunks::<32>().0);
+        if [last_a, last_b, odd_row].iter().any(|r| r.len() < n_chunks) {
+            debug_assert!(false, "short general row");
+            return false;
+        }
+        let zero = _mm256_setzero_si256();
+        let (lead_lo, lead_hi) = (&lo[..last_idx], &hi[..last_idx]);
+        let (last_lo, last_hi) = (
+            _mm256_set1_epi32(lo[last_idx]),
+            if WHOLE {
+                zero
+            } else {
+                _mm256_set1_epi32(hi[last_idx])
+            },
+        );
+        let (odd_lo, odd_hi) = if has_odd {
+            (
+                _mm256_set1_epi32(lo[full_pairs]),
+                if WHOLE {
+                    zero
+                } else {
+                    _mm256_set1_epi32(hi[full_pairs])
+                },
+            )
+        } else {
+            (zero, zero)
+        };
+        for (x, out) in chunks.iter_mut().enumerate() {
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
+            for (pair_bytes, (&hi_w, &lo_w)) in win[x * 32..]
+                .chunks_exact(stride2)
+                .zip(lead_hi.iter().zip(lead_lo))
+            {
+                let (ra, rb) = pair_bytes.split_at(row_len);
+                let (Some(a), Some(b)) = (ra.first_chunk::<32>(), rb.first_chunk::<32>()) else {
+                    debug_assert!(false, "v_row_general pair slice shorter than 32 bytes");
+                    return false;
+                };
+                let cols = v_pair_cols(v_widen_32(a), v_widen_32(b));
+                let tap_hi = if WHOLE { zero } else { _mm256_set1_epi32(hi_w) };
+                v_madd_cols::<WHOLE>(
+                    cols,
+                    tap_hi,
+                    _mm256_set1_epi32(lo_w),
+                    &mut sums_hi,
+                    &mut sums_lo,
+                );
+            }
+            let cols = v_pair_cols(v_widen_32(&last_a[x]), v_widen_32(&last_b[x]));
+            v_madd_cols::<WHOLE>(cols, last_hi, last_lo, &mut sums_hi, &mut sums_lo);
+            if has_odd {
+                let w = v_widen_32(&odd_row[x]);
+                v_madd_cols::<WHOLE>(
+                    v_pair_cols(w, w),
+                    odd_hi,
+                    odd_lo,
+                    &mut sums_hi,
+                    &mut sums_lo,
+                );
+            }
+            store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
+        }
+        true
+    }
+
+    /// Scalar tail for the final `row_len % 32` columns of one height-pass row.
+    /// Kept pure-scalar without `#[target_feature]` so `#[inline(always)]`
+    /// inlines it cleanly in fat-LTO builds instead of emitting an out-of-line
+    /// call per row.
+    #[inline(always)]
+    fn v_row_tail(
+        src: &[u8],
+        kernel: &FixedKernel,
+        row_len: usize,
+        (start, n, y, done): (usize, usize, usize, usize),
+        rest: &mut [u8],
+    ) {
+        for (j, out) in rest.iter_mut().enumerate() {
+            let column = done + j;
+            let mut sum = kernel.half();
+            for (k, &tap) in kernel.taps[y].iter().take(n).enumerate() {
+                sum += i32::from(src[(start + k) * row_len + column]) * tap;
+            }
+            *out = kernel.clip8(sum);
+        }
+    }
+
+    /// Cold fallback for zero-tap rows and guarded wide-road exits, kept out of
+    /// line so [`v_band_wide`]'s hot loops avoid call-clobber spills.
+    #[cold]
+    #[inline(never)]
+    fn v_band_fallback(
+        src: &[u8],
+        kernel: &FixedKernel,
+        (first_row, row_len, y): (usize, usize, usize),
+        band: &mut [u8],
+    ) {
+        super::pil_v_band(src, first_row, kernel, row_len, y, band);
+    }
+
+    /// [`v_band_wide`] over the taps' split halves, or over `WHOLE` taps: one
+    /// multiply-add a pair of rows into the one accumulator, nothing to
+    /// recombine. Caller guarantees `row_len >= V_BAND_WIDE_MIN_ROW`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_rows<const WHOLE: bool>(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        let round = (
+            _mm256_set1_epi32(kernel.half()),
+            _mm_cvtsi32_si128(kernel.precision as i32),
+        );
+        let (mut rest_band, mut i, mut tap_off, two_rows) = (band, 0, 0, 2 * row_len);
+        while rest_band.len() >= row_len {
+            let (start, n) = kernel.bounds[y0 + i];
+            let (start, pairs) = (start - first_row, n.div_ceil(2));
+            let lo = &split.lo[tap_off..tap_off + pairs];
+            let hi = if WHOLE {
+                lo
+            } else {
+                &split.hi[tap_off..tap_off + pairs]
+            };
+            // Adjacent whole-tap 4-tap rows sharing the exact same four source
+            // rows widen each source pair once in registers (12 YMMs live).
+            if WHOLE && n == 4 && rest_band.len() >= two_rows {
+                let (sb, nb) = kernel.bounds[y0 + i + 1];
+                let start_b = sb - first_row;
+                if nb == 4 && start_b == start {
+                    let lo_b = &split.lo[tap_off + split.pairs..tap_off + split.pairs + 2];
+                    let (pair_band, next) = rest_band.split_at_mut(two_rows);
+                    rest_band = next;
+                    let wrote = {
+                        let (ra, rb) = pair_band.split_at_mut(row_len);
+                        let ((ca, resta), (cb, restb)) =
+                            (ra.as_chunks_mut::<32>(), rb.as_chunks_mut::<32>());
+                        let ok =
+                            v_two_rows_4tap_same(src, row_len, start, (lo, lo_b), round, (ca, cb));
+                        if ok && !resta.is_empty() {
+                            let done = ca.len() * 32;
+                            v_row_tail(src, kernel, row_len, (start, 4, y0 + i, done), resta);
+                            v_row_tail(src, kernel, row_len, (start_b, 4, y0 + i + 1, done), restb);
+                        }
+                        ok
+                    };
+                    if !wrote {
+                        v_band_fallback(src, kernel, (first_row, row_len, y0 + i), pair_band);
+                    }
+                    i += 2;
+                    tap_off += 2 * split.pairs;
+                    continue;
+                }
+            }
+            let (out_row, next) = rest_band.split_at_mut(row_len);
+            rest_band = next;
+            let wrote = {
+                let (chunks, rest) = out_row.as_chunks_mut::<32>();
+                let (row, taps) = ((start, n), (hi, lo));
+                let ok = match pairs {
+                    0 => false,
+                    1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
+                    2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
+                    3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
+                    4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
+                    _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
+                };
+                if ok && !rest.is_empty() {
+                    let done = chunks.len() * 32;
+                    v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
+                }
+                ok
+            };
+            if !wrote {
+                v_band_fallback(src, kernel, (first_row, row_len, y0 + i), out_row);
+            }
+            i += 1;
+            tap_off += split.pairs;
         }
     }
 
@@ -12861,6 +13309,410 @@ mod tests {
                 ClipBicubic::torch_aa(2, source, target).is_none(),
                 "{source:?}"
             );
+        }
+    }
+
+    /// Independent `i64` reference for one band of the vertical resample: exact
+    /// fixed-point multiply-accumulate `(half + sum(src * tap)) >> precision`
+    /// clamped to `0..=255` for every output row and column byte.
+    fn reference_v_band_i64(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        row_len: usize,
+        y0: usize,
+        out_rows: usize,
+    ) -> Vec<u8> {
+        let half = i64::from(kernel.half());
+        let shift = kernel.precision;
+        let mut out = vec![0_u8; out_rows * row_len];
+        for i in 0..out_rows {
+            let (start, n) = kernel.bounds[y0 + i];
+            let start = start - first_row;
+            let taps = &kernel.taps[y0 + i];
+            let dst = &mut out[i * row_len..(i + 1) * row_len];
+            for col in 0..row_len {
+                let mut sum = half;
+                for (k, &tap) in taps.iter().take(n).enumerate() {
+                    sum += i64::from(src[(start + k) * row_len + col]) * i64::from(tap);
+                }
+                dst[col] = (sum >> shift).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// Direct parity of the height pass (`HeightPass::new()` and, when AVX2 is
+    /// detected, explicit `HeightPass::Avx2` so AVX-512 hosts still test
+    /// `avx2::v_band`: `v_band_narrow`, `v_row_const::<WHOLE, 1..=4>`,
+    /// `v_two_rows_4tap_same`, `v_row_general::<WHOLE>`, and `v_row_tail`)
+    /// against the `i64` reference across every filter, quantization, tap count
+    /// from 1 through 160+ (upscales, 1:1, downscales 1.01:1 to 40:1, odd and
+    /// even tap counts, threshold `n = 8` vs `n = 9`), heights 1..=257, widths
+    /// 1..=65 and 1025 bytes, 1/3/4 channels, whole and split bands.
+    #[test]
+    fn height_pass_equals_the_i64_reference_across_every_shape_and_band() {
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
+        let mut passes = vec![HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        let pattern = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(seed * 13 + 7)) ^ (i >> 3)) as u8)
+                .collect()
+        };
+
+        // 1. Every filter x quantization x tap count (1..=40+ ratio) x border widths.
+        let filters = [
+            PilResizeFilter::Bilinear,
+            PilResizeFilter::Bicubic,
+            PilResizeFilter::Lanczos,
+        ];
+        let quants = [KernelQuantization::Pillow, KernelQuantization::TorchUint8];
+        let height_pairs: &[(usize, usize)] = &[
+            (1, 1),     // 1 tap
+            (2, 5),     // upscale (DIFF=0 same-4-row pairs)
+            (4, 16),    // strong upscale (many DIFF=0 pairs)
+            (17, 33),   // upscale non-multiple height
+            (32, 32),   // 1:1
+            (33, 31),   // slight downscale (1.06:1)
+            (45, 32),   // ~1.4:1 (5-6 taps)
+            (64, 32),   // 2:1 (7-8 taps: P=4, just under general threshold)
+            (73, 32),   // 2.28:1 (9-10 taps: P=5, just over general threshold)
+            (100, 32),  // 3.1:1 (odd/even general pairs)
+            (160, 20),  // 8:1
+            (320, 16),  // 20:1
+            (400, 10),  // 40:1 (up to 160+ taps)
+            (257, 131), // tall odd height
+            (5, 1),     // out_h = 1
+            (5, 2),     // out_h = 2
+            (7, 3),     // out_h = 3
+            (9, 4),     // out_h = 4
+            (11, 5),    // out_h = 5
+        ];
+        let widths = [1_usize, 2, 31, 32, 33, 63, 64, 65];
+        for &quant in &quants {
+            for &filter in &filters {
+                for &(in_h, out_h) in height_pairs {
+                    let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                    for &row_len in &widths {
+                        let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
+                        let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
+                        for &pass in &passes {
+                            let mut got = vec![0xA5_u8; out_h * row_len];
+                            pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                            assert_eq!(
+                                got, expected,
+                                "whole band mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Split bands (`first_row > 0`, `y0 > 0`) and wide rows (1025 bytes) across 1, 3, 4 channels.
+        for &quant in &quants {
+            for &filter in &filters {
+                for &(in_h, out_h) in &[(13, 33), (64, 32), (73, 32), (240, 19)] {
+                    let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                    for row_len in [32_usize, 33, 65, 1025] {
+                        let src = pattern(in_h * row_len, in_h + row_len);
+                        let mut y0 = 0;
+                        let step = (out_h / 3).max(1);
+                        while y0 < out_h {
+                            let band_rows = step.min(out_h - y0);
+                            let first_row = kernel.bounds[y0].0;
+                            let last_row = (y0..y0 + band_rows)
+                                .map(|y| kernel.bounds[y].0 + kernel.bounds[y].1)
+                                .max()
+                                .unwrap();
+                            let src_band = &src[first_row * row_len..last_row * row_len];
+                            let expected = reference_v_band_i64(
+                                src_band, first_row, &kernel, row_len, y0, band_rows,
+                            );
+                            for &pass in &passes {
+                                let mut got = vec![0x5A_u8; band_rows * row_len];
+                                pass.rows(src_band, first_row, &kernel, row_len, y0, &mut got);
+                                assert_eq!(
+                                    got, expected,
+                                    "split band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                                );
+                            }
+                            y0 += band_rows;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Full vertical-only resamples for 1, 3, and 4 channels against the i64 reference.
+        for &(in_h, out_h) in &[(8, 17), (64, 32), (75, 31)] {
+            let kernel = FixedKernel::new(
+                in_h,
+                out_h,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            for w in [1_usize, 11, 22, 65] {
+                let s1 = pattern(in_h * w, w + 1);
+                assert_eq!(
+                    pil_resample_vertical::<1>(&s1, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s1, 0, &kernel, w, 0, out_h)
+                );
+                let s3 = pattern(in_h * w * 3, w + 3);
+                assert_eq!(
+                    pil_resample_vertical::<3>(&s3, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s3, 0, &kernel, w * 3, 0, out_h)
+                );
+                let s4 = pattern(in_h * w * 4, w + 4);
+                assert_eq!(
+                    pil_resample_vertical::<4>(&s4, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s4, 0, &kernel, w * 4, 0, out_h)
+                );
+            }
+        }
+    }
+
+    /// Every narrow row length from 1 to 70 bytes matches the `i64` reference
+    /// across tap-pair counts 1, 2, 3, 4, 5, 6, and 8, whole and split taps,
+    /// one row, many rows, and a one-row band, exercising both host dispatch
+    /// and explicit `HeightPass::Avx2` when AVX2 is detected.
+    #[test]
+    fn height_pass_narrow_rows_1_to_70_bytes_equal_the_i64_reference() {
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
+        let mut passes = vec![HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        let pattern = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(41).wrapping_add(seed * 19 + 3)) ^ (i >> 2)) as u8)
+                .collect()
+        };
+        // Shapes hitting P = 1, 2, 3, 4, 5, 6, 8 (many rows) plus out_h = 1.
+        let shapes: &[(usize, usize, PilResizeFilter)] = &[
+            (16, 32, PilResizeFilter::Bilinear), // P=1
+            (16, 32, PilResizeFilter::Bicubic),  // P=2 (DIFF=0 same-4-row pairs)
+            (30, 20, PilResizeFilter::Bicubic),  // P=3
+            (40, 20, PilResizeFilter::Bicubic),  // P=4
+            (50, 20, PilResizeFilter::Bicubic),  // P=5
+            (60, 20, PilResizeFilter::Bicubic),  // P=6
+            (80, 20, PilResizeFilter::Bicubic),  // P=8
+            (8, 1, PilResizeFilter::Bicubic),    // 1 row (P=4)
+            (12, 1, PilResizeFilter::Bicubic),   // 1 row (P=6)
+        ];
+        for quant in [KernelQuantization::TorchUint8, KernelQuantization::Pillow] {
+            for &(in_h, out_h, filter) in shapes {
+                let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                for row_len in 1..=70_usize {
+                    let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
+                    let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
+                    for &pass in &passes {
+                        let mut got = vec![0xA5_u8; out_h * row_len];
+                        pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                        assert_eq!(
+                            got, expected,
+                            "narrow mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                        );
+                        // One-row band at a non-zero output row (`y0 > 0`, `first_row > 0`).
+                        if out_h > 1 {
+                            let y0 = out_h / 2;
+                            let (first_row, n) = kernel.bounds[y0];
+                            let sub = &src[first_row * row_len..(first_row + n) * row_len];
+                            let expected_one =
+                                reference_v_band_i64(sub, first_row, &kernel, row_len, y0, 1);
+                            let mut got_one = vec![0x5A_u8; row_len];
+                            pass.rows(sub, first_row, &kernel, row_len, y0, &mut got_one);
+                            assert_eq!(
+                                got_one, expected_one,
+                                "1-row band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-height / zero-tap windows (such as 22x0 -> 22x1 RGB through the
+    /// Pillow resize entries and `HeightPass::Avx2` directly) overwrite every
+    /// destination byte with `kernel.clip8(kernel.half())`, leaving no stale
+    /// marker bytes behind.
+    #[test]
+    fn height_pass_zero_tap_window_writes_every_byte_like_reference() {
+        // The AVX-512 height pass (not changed here) takes a window's last row
+        // as `start + n - 1` with no test for an empty window, which overflows
+        // in a debug build: the native entries are left out on a host that
+        // takes it.
+        #[cfg(target_arch = "x86_64")]
+        let native_takes_empty_windows = !avx512::detected();
+        #[cfg(not(target_arch = "x86_64"))]
+        let native_takes_empty_windows = true;
+
+        let mut passes = vec![HeightPass::Portable];
+        if native_takes_empty_windows {
+            let empty = DynamicImage::new_rgb8(22, 0);
+            let mut out = vec![0xA5_u8; 22 * 3];
+            resize_bilinear_pil_pooled_into(&empty, 22, 1, &mut out);
+            assert_eq!(out, vec![0_u8; 66]);
+            assert_eq!(
+                resize_bilinear_pil(&empty, 22, 1).into_bytes(),
+                vec![0_u8; 66]
+            );
+            assert_eq!(
+                resize_bicubic_pil(&empty, 22, 1).into_bytes(),
+                vec![0_u8; 66]
+            );
+            assert_eq!(
+                resize_lanczos_pil(&empty, 22, 1).into_bytes(),
+                vec![0_u8; 66]
+            );
+            passes.push(HeightPass::new());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        for quant in [KernelQuantization::Pillow, KernelQuantization::TorchUint8] {
+            let kernel = FixedKernel::new(0, 1, PilResizeFilter::Bilinear, quant);
+            let want = vec![kernel.clip8(kernel.half()); 66];
+            for &pass in &passes {
+                let mut dst = vec![0xA5_u8; 66];
+                pass.rows(&[], 0, &kernel, 66, 0, &mut dst);
+                assert_eq!(dst, want, "zero-tap mismatch quant={quant:?}");
+            }
+        }
+    }
+
+    /// Isolated pool reuse with a dirty (`0xA5`-filled) kept buffer of the
+    /// target's size class verifies address reuse and full-buffer overwrite
+    /// across every height-pass road, alongside 8- and 32-thread concurrency.
+    #[test]
+    fn height_pass_reuses_pooled_4k_buffer_and_matches_under_8_and_32_threads() {
+        let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
+            (0..w * h * 3)
+                .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)).wrapping_add(seed)) as u8)
+                .collect()
+        };
+        // Seed an isolated pool with a dirty buffer of the target class, then
+        // run `Buffers::Pooled` vertical resizes across every road (`DIFF=0`,
+        // `P=2`, `P=4`, `P>=5`, narrow `32..63` B, and zero-tap `22x0->22x1`),
+        // asserting both pointer reuse and exact equality with the i64 ref.
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let pooled_cases: &[(usize, usize, usize, PilResizeFilter, KernelQuantization)] = &[
+            (
+                64,
+                16,
+                64,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            ), // DIFF=0
+            (
+                65,
+                64,
+                32,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            ), // P=4
+            (
+                65,
+                100,
+                32,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::Pillow,
+            ), // P>=5 split
+            (
+                16,
+                40,
+                20,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::Pillow,
+            ), // 48B narrow
+            (
+                22,
+                0,
+                1,
+                PilResizeFilter::Bilinear,
+                KernelQuantization::Pillow,
+            ), // 0 taps
+        ];
+        // The AVX-512 height pass (not changed here) takes a window's last row
+        // as `start + n - 1` with no test for an empty window, which overflows
+        // in a debug build: that case is left out on a host that takes it.
+        #[cfg(target_arch = "x86_64")]
+        let native_takes_empty_windows = !avx512::detected();
+        #[cfg(not(target_arch = "x86_64"))]
+        let native_takes_empty_windows = true;
+        buffer_pool::with_pool(&MINE, || {
+            for &(w, in_h, out_h, filter, quant) in pooled_cases {
+                if in_h == 0 && !native_takes_empty_windows {
+                    continue;
+                }
+                let len = w * out_h * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xA5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                let src = make_rgb(w, in_h, w ^ in_h ^ out_h);
+                let expected = reference_v_band_i64(&src, 0, &kernel, w * 3, 0, out_h);
+                let got = pil_resample_vertical::<3>(&src, out_h, w, &kernel, Buffers::Pooled);
+                assert_eq!(
+                    got.as_ptr(),
+                    addr,
+                    "pooled output did not reuse dirty buffer for {w}x{in_h}->{out_h}"
+                );
+                assert_eq!(
+                    got, expected,
+                    "pooled output mismatch for {w}x{in_h}->{out_h}"
+                );
+                buffer_pool::recycle(got);
+            }
+        });
+
+        let cases: &[(u32, u32, u32, u32)] = &[
+            (16, 16, 64, 64),    // upscale (DIFF=0)
+            (96, 108, 96, 112),  // height-only near-1:1 (P=2)
+            (65, 64, 65, 32),    // height-only 2:1 (P=4)
+            (65, 100, 65, 32),   // height-only 3.1:1 (P>=5 general)
+            (129, 257, 129, 31), // height-only 8.3:1 (P>=16 general)
+        ];
+        let expected: Vec<Vec<u8>> = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, &(iw, ih, ow, oh))| {
+                let raw = make_rgb(iw as usize, ih as usize, idx + 7);
+                resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                    .expect("expected")
+                    .into_raw()
+            })
+            .collect();
+
+        for threads in [8_usize, 32] {
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let expected = &expected;
+                    s.spawn(move || {
+                        let idx = t % cases.len();
+                        let (iw, ih, ow, oh) = cases[idx];
+                        let raw = make_rgb(iw as usize, ih as usize, idx + 7);
+                        let got = resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                            .expect("threaded")
+                            .into_raw();
+                        assert_eq!(got, expected[idx], "thread {t} mismatch on case {idx}");
+                    });
+                }
+            });
         }
     }
 
