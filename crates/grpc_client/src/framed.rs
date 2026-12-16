@@ -147,6 +147,7 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
         kv_bootstrap_info,
         data_parallel_rank,
         peer_prefix_hint,
+        token_ids_logprob_rows,
     } = req;
     // Fields 1-8, in prost's order, moved.
     ts::GenerateRequest {
@@ -169,12 +170,13 @@ pub(crate) fn tokenspeed_frames(req: ts::GenerateRequest) -> Result<Vec<Bytes>, 
     for item in items {
         item_frames(item, &mut out);
     }
-    // Fields 10-13.
+    // Fields 10-14.
     ts::GenerateRequest {
         encode_bootstrap_info,
         kv_bootstrap_info,
         data_parallel_rank,
         peer_prefix_hint,
+        token_ids_logprob_rows,
         ..Default::default()
     }
     .encode_raw(&mut out.scratch);
@@ -727,6 +729,14 @@ mod tests {
             peer_prefix_hint: Some(ts::PeerPrefixHint {
                 holder: "10.0.0.2:7100/1".into(),
                 expected_tokens: 4096,
+            }),
+            token_ids_logprob_rows: Some(ts::TokenIdRows {
+                rows: vec![
+                    ts::TokenIdRow {
+                        token_ids: vec![11, 5],
+                    },
+                    ts::TokenIdRow::default(),
+                ],
             }),
         }
     }

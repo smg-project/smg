@@ -20,6 +20,7 @@ fn completes(k: usize) -> [ProtoGenerateComplete; 3] {
                 .map(|&value| vllm::InputTokenLogProb { value })
                 .collect(),
             token_ids: IDS.to_vec(),
+            token_ids_logprobs: vec![],
             top_logprobs: IDS
                 .iter()
                 .map(|_| vllm::TopLogProbs {

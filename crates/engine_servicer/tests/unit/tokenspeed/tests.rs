@@ -1284,6 +1284,19 @@ async fn logprobs_pass_through_and_the_unsupported_kinds_are_refused() {
     request.top_logprobs_num = 2;
     let status = h.client.generate(request).await.expect_err("top logprobs");
     assert_eq!(status.code(), Code::InvalidArgument);
+
+    let mut request = generate_request("lp3", false, Vec::new());
+    request.token_ids_logprob_rows = Some(ts::TokenIdRows::default());
+    let status = h
+        .client
+        .generate(request)
+        .await
+        .expect_err("prompt logprobs");
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "token_ids_logprob_rows requires a direct TokenSpeed ZMQ worker with prompt row support."
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
