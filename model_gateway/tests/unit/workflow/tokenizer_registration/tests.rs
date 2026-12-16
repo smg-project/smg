@@ -804,6 +804,122 @@ async fn a_refused_workers_bundle_leaves_the_next_worker_to_try() {
     assert!(LoadTokenizerStep.is_retryable(&step_failure(fallback_failure(&local, failed))));
 }
 
+/// A local checkpoint `--chat-renderer` refuses does not stop the load
+/// while workers serve the model: a worker's bundle holds the files it has,
+/// so under `template` a local directory without a chat template gives way
+/// to a worker's bundle that carries one. When every worker's bundle is
+/// refused too, or no worker serves the model, the refusal comes back typed
+/// and the step does not retry it; beside a worker that failed otherwise
+/// the failure is retried, as a retry may reach that worker.
+#[tokio::test]
+async fn a_local_refusal_leaves_the_workers_bundles_to_try() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let bare = || bundle_of([("tokenizer.json", tokenizer.clone())]);
+    let templated = || {
+        bundle_of([
+            ("tokenizer.json", tokenizer.clone()),
+            (
+                "tokenizer_config.json",
+                serde_json::json!({"chat_template": "[{{ messages[0]['content'] }}]"}).to_string(),
+            ),
+        ])
+    };
+    let app_context = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .chat_renderer(ChatRenderer::Template)
+            .build_unchecked(),
+        Arc::new(WorkerRegistry::new()),
+    );
+    let install = |bundle: StreamBundle| {
+        let app_context = &app_context;
+        async move {
+            install_bundle(app_context, "t", "m", bundle, None)
+                .await
+                .map_err(WorkerFailure::Install)
+        }
+    };
+    let name = |_: &StreamBundle| "worker".to_string();
+    let local = || load_from_source(source, None, None, ChatRenderer::Template);
+    let retried = |message: &str| {
+        LoadTokenizerStep.is_retryable(&WorkflowError::StepFailed {
+            step_id: StepId::new("load_tokenizer"),
+            message: message.to_string(),
+        })
+    };
+    assert!(local()
+        .await
+        .err()
+        .expect("no template in the local directory")
+        .is::<ChatRendererRefused>());
+
+    let tokenizer = local_else_workers(
+        source,
+        local().await,
+        true,
+        first_installed("m", vec![templated()], name, install),
+    )
+    .await
+    .expect("the worker's bundle carries the template");
+    let rendered = tokenizer
+        .apply_chat_template(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            llm_tokenizer::chat_template::ChatTemplateParams::default(),
+        )
+        .unwrap();
+    assert_eq!(rendered, "[hi]");
+
+    let refused = local_else_workers(
+        source,
+        local().await,
+        true,
+        first_installed("m", vec![bare(), bare()], name, install),
+    )
+    .await
+    .err()
+    .expect("no bundle carries a template");
+    assert!(
+        refused.starts_with(ChatRendererRefused::PREFIX),
+        "{refused}"
+    );
+    assert!(!retried(&refused), "{refused}");
+
+    // A fetch that ran would fail as no worker serving the model does: a
+    // retried failure.
+    let alone = local_else_workers(source, local().await, false, async {
+        Err(anyhow::anyhow!("No ready or pending gRPC worker available"))
+    })
+    .await
+    .err()
+    .expect("no worker serves the model");
+    assert!(alone.starts_with(ChatRendererRefused::PREFIX), "{alone}");
+    assert!(!retried(&alone), "{alone}");
+
+    let mut reached = false;
+    let failed = local_else_workers(
+        source,
+        local().await,
+        true,
+        first_installed("m", vec![bare(), bare()], name, |bundle| {
+            let unreachable = std::mem::replace(&mut reached, true);
+            async move {
+                if unreachable {
+                    return Err(WorkerFailure::Fetch(
+                        "worker w get_tokenizer failed".to_string(),
+                    ));
+                }
+                install(bundle).await
+            }
+        }),
+    )
+    .await
+    .err()
+    .expect("no worker's bundle installs");
+    assert!(retried(&failed), "{failed}");
+}
+
 /// `--chat-renderer encoder` refuses a Kimi-K2.5 checkpoint without a chat
 /// template at registration, as a configuration error: its encoder renders
 /// through the template.
