@@ -441,7 +441,7 @@ impl LoadConsumer for CountedWriter {
     }
 }
 
-/// A poll that drops a rank from the verdict judges again; a writer needs a polled row.
+/// A writer needs a polled row or a membership change that alters the verdict.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
     let now = time::Instant::now().into_std();
@@ -476,7 +476,10 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
         ),
         (0, pushed(0), before, of(full, 2), true, true),
         (1, saturated(), now, of(answer_of(1, 0), 2), true, false),
-        (1, saturated(), now, of(alone, 1), true, false),
+        // The departure raises mean pressure from 0.6 to 1.0. Only a
+        // changed verdict warrants a write when every survivor pushed.
+        (1, saturated(), now, of(alone.clone(), 1), true, true),
+        (1, pushed(0), now, of(alone, 1), false, false),
     ];
     for (writer, flushed) in [(false, false), (false, true), (true, false), (true, true)] {
         for (rank, record, received, answer, vetoed, reading) in &cases {

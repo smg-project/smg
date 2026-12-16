@@ -2206,6 +2206,11 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut replaced_push = false;
         let mut excluded = false;
+        // A versioned writer must not count the same pushes twice. Keep
+        // the previous decision across pruning so we can detect a change.
+        let thresholds = file.pusher.metadata().overload;
+        let prior_verdict = (version.is_some() && !stale && thresholds.is_enabled())
+            .then(|| thresholds.is_overloaded(&file.for_verdict(&file.report, version)));
         let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -2221,6 +2226,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
+            // A delayed receipt cannot add a retired rank back into a
+            // verified listing. A newer push can still contradict the poll.
+            if slot.is_none()
+                && !stale
+                && (width.complete || can_remap)
+                && polled_verified.is_some()
+                && sample
+                    .pushed_sample_at
+                    .is_some_and(|at| anchor.retired(*rank, at))
+                && sample.last_pushed_at.is_none_or(|at| at < asked)
+            {
+                return false;
+            }
             // A receipt can race the poll even though the reading belongs
             // to the old set. Prefer a current poll row when it has one.
             let newer =
@@ -2334,16 +2352,25 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // An ordinary replay is not another reading for a versioned
         // writer. A poll retiring a push that just voted changes its verdict.
-        let mut rejudge = version.is_none() && (excluded || departed);
+        let mut retired_voter = false;
         for (row, sample) in file.report.loads.iter().zip(&mut file.samples) {
             if sample
                 .pushed_sample_at
                 .is_some_and(|at| file.width.retired(row.dp_rank, at))
             {
-                rejudge |= !stale && !sample.verdict_excluded && sample.belongs_to(version);
+                retired_voter |= sample.counts_for_verdict(version);
                 sample.verdict_excluded = true;
             }
         }
+        let rejudge = if version.is_none() {
+            excluded || retired_voter || departed
+        } else {
+            (retired_voter || departed)
+                && pushed == load.loads.len()
+                && prior_verdict.is_some_and(|before| {
+                    before != thresholds.is_overloaded(&file.for_verdict(load, version))
+                })
+        };
         file.refresh_verification();
         let report = &file.report;
         if departed {

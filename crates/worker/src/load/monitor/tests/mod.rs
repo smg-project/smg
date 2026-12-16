@@ -6525,7 +6525,8 @@ async fn rank_width_delayed_retired_rank_cannot_grow_the_window() {
         Some(2)
     );
 
-    // The delayed row can also be published by a poll instead of a flush.
+    // A confirming poll can discard the retired row even if the
+    // delayed receipt arrives while that poll is in flight.
     record.age = Duration::from_secs(6);
     monitor.apply_pushed_load(&w, 2, &record, at(5));
     let mut poll = poll_response(&[(0, 1000), (1, 1000)], 2, false);
@@ -6533,9 +6534,9 @@ async fn rank_width_delayed_retired_rank_cannot_grow_the_window() {
         row.max_running_requests = 4;
     }
     polled_at(&monitor, &w, at(4), poll.clone());
-    let mixed = published_report(&monitor, w.url());
-    assert_eq!(mixed.loads.len(), 3);
-    assert!(!mixed.lists_every_rank());
+    let confirmed = published_report(&monitor, w.url());
+    assert_eq!(confirmed.loads.len(), 2);
+    assert_eq!(confirmed.verified_dp_rank_count(), Some(2));
     assert_eq!(w.max_running_requests(), Some(8));
     polled_at(&monitor, &w, at(6), poll);
     assert_eq!(
@@ -7497,6 +7498,59 @@ async fn rank_width_versioned_remap_replaces_the_vote_from_retired_pushes() {
     assert!(w.is_overloaded());
     poll(at(1000), 2);
     assert!(!w.is_overloaded());
+
+    // A later poll removes the only hot voter. Both surviving pushes
+    // were sampled after the poll began and must stay eligible.
+    monitor.apply_pushed_load(&w, 2, &hot, at(1500));
+    monitor.flush_pushed();
+    assert!(w.is_overloaded());
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &idle, at(2050));
+    }
+    assert!(w.is_overloaded());
+    poll(at(2000), 1);
+    assert!(!w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_confirming_poll_skips_only_retired_omissions() {
+    for retired in [true, false] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://retired-omission:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(
+            &monitor,
+            &w,
+            t,
+            poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        );
+        let mut current = poll_response(&[(0, 1000), (2, 1000)], 2, false);
+        for row in &mut current.loads {
+            row.max_running_requests = 8;
+        }
+        polled_at(&monitor, &w, at(1000), current.clone());
+        assert_eq!(w.max_running_requests(), Some(16));
+        let mut extra = pushed(1).dp_rank_count(3);
+        if retired {
+            extra.age = Duration::from_secs(2);
+        }
+        monitor.apply_pushed_load(&w, 1, &extra, at(2050));
+        for row in &mut current.loads {
+            row.max_running_requests = 4;
+        }
+        polled_between(&monitor, &w, (at(2000), at(2060)), current);
+        let report = published_report(&monitor, w.url());
+        if retired {
+            assert_eq!(w.max_running_requests(), Some(8));
+            assert_eq!(report.verified_dp_rank_count(), Some(2));
+        } else {
+            assert_eq!(report.loads.len(), 3);
+            assert!(!report.lists_every_rank());
+            assert_eq!(w.max_running_requests(), Some(16));
+        }
+    }
 }
 
 #[tokio::test]
