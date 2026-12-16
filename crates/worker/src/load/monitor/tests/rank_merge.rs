@@ -770,3 +770,54 @@ async fn rank_width_keeps_a_barrier_before_the_first_push() {
         "pre-push [0]->[1] membership swap must reject delayed rank-0 push"
     );
 }
+
+#[tokio::test]
+async fn rank_width_a_surviving_omission_blocks_the_remap_cutoff() {
+    for delay in [10, 50] {
+        let (registry, monitor) = build_monitor();
+        let w = overload_worker("http://unconfirmed-remap:9000");
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        polled_at(
+            &monitor,
+            &w,
+            t,
+            poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        );
+        let asked = t + Duration::from_secs(1);
+        let hot = pushed(1).with_requests(1, 8).dp_rank_count(2);
+        monitor.apply_pushed_load(&w, 0, &hot, asked + Duration::from_millis(10));
+        let idle = PushedRecord::default().dp_rank_count(2);
+        monitor.apply_pushed_load(&w, 1, &idle, asked + Duration::from_millis(delay));
+        assert!(w.is_overloaded());
+        polled_between(
+            &monitor,
+            &w,
+            (asked, asked + Duration::from_millis(60)),
+            poll_response(&[(0, 1000), (2, 1000)], 2, false),
+        );
+        assert_eq!(w.is_overloaded(), delay == 50);
+        assert_eq!(
+            published_report(&monitor, w.url()).lists_every_rank(),
+            delay == 10
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_removing_a_queued_placeholder_allows_a_clear() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 8).dp_rank_count(1), t);
+    monitor.flush_pushed();
+    let mut cold = poll_response(&[(0, 1000)], 1, false);
+    cold.loads[0].is_placeholder = true;
+    cold.loads[0].num_waiting_uncached_tokens = 12;
+    versioned_poll(&monitor, &w, t + Duration::from_secs(1), cold);
+    let asked = t + Duration::from_secs(2);
+    let idle = PushedRecord::default().dp_rank_count(1);
+    monitor.apply_pushed_load(&w, 1, &idle, asked + Duration::from_millis(50));
+    assert!(w.is_overloaded());
+    versioned_poll(&monitor, &w, asked, poll_response(&[(1, 1000)], 1, false));
+    assert!(!w.is_overloaded());
+}

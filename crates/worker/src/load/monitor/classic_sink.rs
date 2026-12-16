@@ -17,12 +17,32 @@ use tracing::warn;
 
 use super::{dp_rank_token_loads, LoadConsumer, MergedPoll, PushedFile, WorkerLoadManager};
 use crate::{
-    health::overload::{log_overload_edge, OverloadReading},
+    health::overload::{log_overload_edge, OverloadReading, OverloadThresholds},
     identity::basic::Worker,
     load::port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks},
     registry::{Generation, WorkerRegistry},
     worker::WorkerLoadResponse,
 };
+
+/// Use the same three outcomes for writes and membership changes. A
+/// scheduler awaiting its first batch is idle unless work has already
+/// been queued. Idle ranks count toward mean KV pressure and allow a
+/// restarted worker to clear an earlier veto.
+pub(super) fn overload_vote(
+    thresholds: OverloadThresholds,
+    report: &WorkerLoadResponse,
+) -> Option<bool> {
+    let veto = thresholds.is_overloaded(report);
+    if !veto
+        && report
+            .loads
+            .iter()
+            .any(|row| row.is_placeholder && row.num_waiting_uncached_tokens > 0)
+    {
+        return None;
+    }
+    Some(veto)
+}
 
 pub(super) struct ClassicLoadSink<G> {
     worker_registry: Arc<WorkerRegistry<G>>,
@@ -117,20 +137,10 @@ impl<G: Generation> ClassicLoadSink<G> {
         if !overload.is_enabled() {
             return;
         }
-        let verdict = load.is_some_and(|load| overload.is_overloaded(load));
-        // Before the first batch, a connected scheduler is idle unless
-        // the servicer has already queued work for it. Idle ranks count
-        // toward mean KV pressure and let a restarted worker recover.
-        if !verdict
-            && load.is_some_and(|report| {
-                report
-                    .loads
-                    .iter()
-                    .any(|row| row.is_placeholder && row.num_waiting_uncached_tokens > 0)
-            })
-        {
+        let Some(verdict) = load.map_or(Some(false), |report| overload_vote(overload, report))
+        else {
             return;
-        }
+        };
         let changed = match self.load_consumer.overload_writer() {
             Some(writer) => version.is_some_and(|v| writer.write(worker, verdict, v)),
             None => self.worker_registry.set_worker_overloaded(worker, verdict),

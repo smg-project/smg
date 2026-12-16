@@ -892,3 +892,28 @@ async fn rank_width_keeps_a_stale_placeholder_partial() {
     );
     assert_eq!(stale_ph_rep.verified_dp_rank_count(), None);
 }
+
+#[tokio::test]
+async fn rank_width_legacy_poll_cannot_count_a_pre_swap_push() {
+    let (monitor, w) = rank_monitor("grpc://legacy-stale-fallback:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    for (i, rank, slots) in [(0, 2, 16), (1, 0, 4)] {
+        let mut poll = poll_with_slots(&[(rank, 1000)], 1, slots);
+        poll.dp_rank_count_unverified = true;
+        polled_at(&monitor, &w, at(i), poll);
+    }
+    assert_eq!(w.max_running_requests(), Some(4));
+    let mut late = pushed(1);
+    late.snapshot.max_running_requests = 16;
+    late.age = Duration::from_secs(2);
+    let received = at(2) + Duration::from_millis(30);
+    monitor.apply_pushed_load(&w, 2, &late, received);
+    let mut poll = poll_with_slots(&[(0, 1000)], 2, 4);
+    poll.dp_rank_count_unverified = true;
+    polled_between(&monitor, &w, (at(2), received), poll);
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.loads.len(), 2);
+    assert!(!report.lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(4));
+}
