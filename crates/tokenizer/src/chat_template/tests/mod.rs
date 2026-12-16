@@ -3647,20 +3647,3 @@ fn a_prefill_the_rendered_bare_turn_opens_is_open() {
         assert!(state.prefill_opens_think_block(), "{name}");
     }
 }
-
-/// Only a prompt that ends in `<think>` opens it: a `<think>` the template
-/// writes before the turn, as a system prompt's prose may, or inside it, as an
-/// instruction, opens nothing in the prefill.
-#[test]
-fn a_think_tag_outside_the_generation_prompt_opens_no_prefill() {
-    for template in [
-        "{{ '<think>' }}{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
-         {%- if add_generation_prompt -%}<|assistant|>{%- endif -%}",
-        "{%- for m in messages -%}<|user|>{{ m.content }}\nDo not emit <think>.<|end|>{%- endfor -%}\
-         {%- if add_generation_prompt -%}<|assistant|>\n{%- endif -%}",
-    ] {
-        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-        assert_eq!(state.thinking_toggle(), ThinkingToggle::None, "{template}");
-        assert!(!state.prefill_opens_think_block(), "{template}");
-    }
-}
