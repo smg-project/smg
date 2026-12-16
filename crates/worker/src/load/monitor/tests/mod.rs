@@ -5879,7 +5879,12 @@ async fn rank_width_fresh_pushes_retire_a_union_floor() {
         let w = grpc_worker("grpc://union-floor:9000", None);
         registry.register(Arc::clone(&w)).unwrap();
         let t = Instant::now();
-        monitor.apply_pushed_load(&w, 1, &pushed(0).dp_rank_count(0), t);
+        let record = if unverified {
+            pushed(0).dp_rank_count(0)
+        } else {
+            pushed(1)
+        };
+        monitor.apply_pushed_load(&w, 1, &record, t);
         monitor.flush_pushed();
         let asked = t + Duration::from_secs(1);
         monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0)], 1, unverified), asked);
@@ -5973,5 +5978,28 @@ async fn rank_width_profiled_legacy_polls_shrink_before_and_after_pushes() {
             assert!(report.lists_every_rank());
             assert_eq!(report.verified_dp_rank_count(), None);
         }
+    }
+}
+
+/// A legacy row cannot borrow another rank's poll, even at the same width.
+#[tokio::test]
+async fn rank_width_matches_the_polled_members_before_legacy_verification() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://legacy-members:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 1000)], 1, false), t);
+    for (delay, record, expected) in [
+        (1, pushed(1), None),
+        (2, pushed(1).dp_rank_count(1), None),
+        (3, pushed(1).dp_rank_count(1), Some(1)),
+    ] {
+        monitor.apply_pushed_load(&w, 1, &record, t + PUSHED_ONE_WAY_MARGIN * delay);
+        monitor.flush_pushed();
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            expected,
+            "delay={delay}"
+        );
     }
 }

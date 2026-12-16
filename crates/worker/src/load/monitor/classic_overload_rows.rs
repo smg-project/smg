@@ -101,11 +101,8 @@ const fn rank_active(waiting: u32, usage: f64, active: f64) -> Option<Figures> {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// A poll's answer: a row a rank, in rank order, `null` where the answer
-    /// omits the rank. An answer with no row at all uses `dp_rank_count: 0`
-    /// (the legacy/no-rank shape), which the monitor takes for a poll that
-    /// brought no report, and the engine's own word that the ranks it pushed
-    /// for before are gone.
+    /// One slot per rank. The recorded all-null vector means zero ranks.
+    /// An empty vector models a managed engine still awaiting its first row.
     Poll(Vec<Option<Figures>>),
     /// A poll that brought no report.
     NoReport,
@@ -171,10 +168,7 @@ fn count(n: u32) -> i32 {
     i32::try_from(n).expect("a row's count fits the report's field")
 }
 
-/// A poll's answer as an engine sends it: one entry for each rank it names.
-/// An answer that names no rank sets `dp_rank_count: 0` (the legacy/no-rank
-/// shape) so `classic_sink` treats it as rank removal rather than an
-/// unpopulated managed-width poll.
+/// A poll omitting every rank can still advertise its managed width.
 fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     let loads: Vec<SchedulerLoadSnapshot> = figures
         .iter()
@@ -190,7 +184,7 @@ fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
         })
         .collect();
     WorkerLoadResponse {
-        dp_rank_count: if loads.is_empty() {
+        dp_rank_count: if !figures.is_empty() && loads.is_empty() {
             0
         } else {
             i32::try_from(ranks).expect("a row's ranks fit the report's field")
@@ -204,10 +198,8 @@ fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
 /// verdict after each step. Each step enters the monitor as the gateway's
 /// own loop hands it over: a poll's answer goes to the reports on file and
 /// then to the verdict, an answer with no row and a failed poll go to the
-/// verdict as no report, the answer with no row then takes the ranks that
-/// pushed before it off the worker's pushed report, a pushed record goes
-/// through the record's own entry, and the eviction through the monitor's
-/// own.
+/// verdict as no report. Only a zero-width empty answer retracts ranks.
+/// Records and evictions use the monitor's own entry points.
 fn run(gateway: Thresholds, own: Thresholds, ranks: usize, steps: &[Step]) -> Vec<bool> {
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
@@ -253,10 +245,8 @@ fn run(gateway: Thresholds, own: Thresholds, ranks: usize, steps: &[Step]) -> Ve
                     // The engine's answer as the loop hands it over: to the
                     // sink and the reports on file under one hold, then to
                     // the tick's end, where an answer with rows is judged.
-                    // An answer with no row is the engine's own word that it
-                    // has no rank: the verdict reads no report, and the
-                    // ranks that pushed before the poll leave the worker's
-                    // pushed report.
+                    // Both empty shapes give the verdict no reading. Only
+                    // the zero-width answer retracts the previous ranks.
                     let mut engine = vec![(Arc::clone(&worker), Some(load))];
                     let carries_rank_capacity = monitor.reconcile_engine(&mut engine, now);
                     let reports: Vec<_> = engine
@@ -317,6 +307,15 @@ fn row(
         steps,
         outcome: Outcome { verdicts },
     }
+}
+
+/// A scheduler can report its managed width before it has readings.
+#[tokio::test]
+async fn an_empty_managed_poll_gives_no_overload_reading() {
+    let busy = Step::Poll(vec![rank(9, 0.125), rank(0, 0.125)]);
+    let steps = [busy.clone(), Step::Poll(vec![]), busy];
+    assert_eq!(answer(2, &[]).dp_rank_count, 2);
+    assert_eq!(run(thresholds(8, 0.8), OFF, 2, &steps), [true, false, true]);
 }
 
 fn rows() -> Vec<Row> {

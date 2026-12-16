@@ -2208,29 +2208,22 @@ pub struct WorkerLoadResponse {
 }
 
 impl WorkerLoadResponse {
-    /// Whether the rows carried by this response are untrusted (for example,
-    /// synthetic `/metrics` aggregates or placeholder rows) rather than merely
-    /// a partial subset of a larger managed rank count.
-    pub(crate) fn rows_are_untrusted(&self) -> bool {
-        self.dp_rank_count_unverified
-            && usize::try_from(self.dp_rank_count).ok() == Some(self.loads.len())
-    }
-
     /// Scope a backend response to one virtual DP worker. A missing rank is
     /// unavailable; it must never inherit another rank or an aggregate. A
     /// gateway fleet rollup cannot be projected because its rank IDs repeat
-    /// independently under each annotated worker.
+    /// independently under each annotated worker. An unpinned empty answer
+    /// keeps a positive managed width so it cannot retract ranks. Scoping
+    /// never upgrades an unverified answer, even if other ranks are absent.
     pub fn for_dp_rank(mut self, rank: Option<usize>) -> Option<Self> {
         if rank.is_some() && !self.ranks_are_dp_ranks() {
             return None;
         }
         if let Some(rank) = rank {
-            let rows_untrusted = self.rows_are_untrusted();
             let rank = i32::try_from(rank).ok()?;
             self.loads.retain(|load| load.dp_rank == rank);
             self.aggregate = None;
             self.dp_rank_count = 1;
-            self.dp_rank_count_unverified = rows_untrusted || self.loads.len() != 1;
+            self.dp_rank_count_unverified |= self.loads.len() != 1;
         }
         if self.loads.is_empty() && (rank.is_some() || self.dp_rank_count <= 0) {
             return None;
@@ -3464,9 +3457,15 @@ mod active_kv_and_rank_coverage_tests {
         assert!(empty_managed.for_dp_rank(Some(0)).is_none());
         assert!(WorkerLoadResponse::default().for_dp_rank(None).is_none());
 
-        // Scoping an unverified full-count answer (e.g., placeholder rows)
-        // keeps it unverified, whereas scoping a genuine reported row out of
-        // a partial-by-missing-rows answer verifies that pinned rank.
+        // Only an attested answer can verify its unique row for a pinned worker.
+        assert_eq!(
+            partial
+                .clone()
+                .for_dp_rank(Some(1))
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(1)
+        );
         assert_eq!(
             unverified
                 .for_dp_rank(Some(1))
@@ -3481,7 +3480,7 @@ mod active_kv_and_rank_coverage_tests {
                 .for_dp_rank(Some(1))
                 .expect("reported row")
                 .verified_dp_rank_count(),
-            Some(1)
+            None
         );
     }
 }
