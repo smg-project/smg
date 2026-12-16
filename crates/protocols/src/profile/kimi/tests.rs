@@ -1451,6 +1451,16 @@ fn finite_schemas_are_served_on_the_work_they_need() {
                              {"allOf": empty_or_three}]}),
         ),
         (
+            "choices a twice negated size cap of the value forces",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "not": {"not": {"maxProperties": 0}}, "allOf": empty_or_three}),
+        ),
+        (
+            "choices the value's own size cap forces",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "maxProperties": 0, "allOf": empty_or_three}),
+        ),
+        (
             "many references to one enum a dependent schema holds",
             json!({"type": "object", "required": ["x"], "not": {"maxProperties": 0},
                    "properties": {"next": {"$ref": "#"}},
@@ -2004,6 +2014,32 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             json!({"type": "object", "properties": {"next": {"$ref": "#"}},
                    "not": {"not": {"required": ["next"]}}}),
             true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 2, "maxProperties": 2,
+                   "additionalProperties": false,
+                   "dependentSchemas": {"a": {"maxProperties": 1}, "b": {"maxProperties": 2}},
+                   "properties": {"a": {}, "c": {}, "b": {"type": "object", "required": ["tail"],
+                                  "properties": {"tail": {"$ref": "#/properties/b"}}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 2, "maxProperties": 2,
+                   "additionalProperties": false, "anyOf": [{}, {}],
+                   "dependentSchemas": {"b": {"properties": {"a": false, "c": false}}},
+                   "properties": {"a": {}, "c": {}, "b": {"type": "object", "required": ["tail"],
+                                  "properties": {"tail": {"$ref": "#/properties/b"}}}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["x"], "properties": {"head": {"$ref": "#"}},
+                   "dependentSchemas": {"x": {"not": {"not": {"const": {"x": 0}}}}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["x"], "properties": {"head": {"$ref": "#"}},
+                   "dependentSchemas": {"x": {"const": {"x": 0}}}}),
+            false,
         ),
     ] {
         let mut graph = read(&schema);

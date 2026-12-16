@@ -834,6 +834,8 @@ struct ObjectFields<'a> {
     rules: Vec<&'a Keywords>,
     /// Triggers whose dependent schema may rule them out, so they declare nothing.
     maybe_forbidden: HashSet<usize>,
+    /// A required trigger's dependent schema asks what the walk does not read.
+    unread_dependent: bool,
     minimum: u64,
     maximum: u64,
     counted: bool,
@@ -1212,9 +1214,12 @@ impl<'a> SchemaGraph<'a> {
                 None => unsettled = true,
             }
         }
-        // Missed sizes are read by their bounds, not by which sibling stands
-        // for them, so a held size bound is read against them too.
-        if size != (0, u64::MAX) {
+        // Branches are pruned against every size the value holds, its own
+        // limits and those of literals it holds as much as those it misses.
+        if let Some((least, most)) = size_keywords(named) {
+            for part in &parts {
+                size = overlap(size, (limit(part, least, 0), limit(part, most, u64::MAX)));
+            }
             for &schema in &held_schemas {
                 size = narrowed(size, self.settled_hold(schema, named)?);
             }
@@ -2082,12 +2087,15 @@ impl<'a> SchemaGraph<'a> {
         &mut self,
         parts: &[&'a Keywords],
         required: IndexSet<usize>,
+        (minimum, maximum): (u64, u64),
     ) -> WalkResult<ObjectFields<'a>> {
         let mut object = ObjectFields {
             required,
-            maximum: u64::MAX,
+            minimum,
+            maximum,
             ..ObjectFields::default()
         };
+        let mut dependent_sizes = Vec::new();
         for part in parts {
             object.minimum = object.minimum.max(limit(part, "minProperties", 0));
             object.maximum = object.maximum.min(limit(part, "maxProperties", u64::MAX));
@@ -2132,13 +2140,28 @@ impl<'a> SchemaGraph<'a> {
                         let field = Property::Named(id);
                         let declared = rule.get("properties").and_then(|named| named.get(trigger));
                         let mut own: Vec<_> = declared.into_iter().collect();
-                        // Name rules the walk cannot read, or size limits on the
-                        // whole object, may rule out the trigger itself.
-                        let sized = rule.contains_key("minProperties")
-                            || rule.contains_key("maxProperties");
-                        if !self.apply_rules(&field, &mut own, &[rule])? || sized {
+                        let read = self.apply_rules(&field, &mut own, &[rule])?;
+                        // A dependent schema asking more of the object than its
+                        // required names, its size and the trigger's own value
+                        // may rule the trigger out beside the names it needs.
+                        let sizes = (
+                            limit(rule, "minProperties", 0),
+                            limit(rule, "maxProperties", u64::MAX),
+                        );
+                        let asks_more =
+                            (self.dialect.asserted(rule)).any(|(word, value)| {
+                                match word.as_str() {
+                                    "required" | "minProperties" | "maxProperties" => false,
+                                    "properties" => !(value.as_object()).is_some_and(|named| {
+                                        named.keys().all(|name| name == trigger)
+                                    }),
+                                    _ => true,
+                                }
+                            });
+                        if !read || asks_more || sizes != (0, u64::MAX) {
                             object.maybe_forbidden.insert(id);
                         }
+                        dependent_sizes.push((id, sizes, asks_more));
                         object.fields.entry(field).or_default().extend(own);
                     }
                 }
@@ -2155,6 +2178,19 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         self.expand_names(&mut object.required, &object.dependencies)?;
+        // A trigger's dependent schema holds of every object with the trigger,
+        // so its size limits rule the trigger out or, once required, bound the object.
+        self.spend(dependent_sizes.len())?;
+        for (id, sizes, asks_more) in dependent_sizes {
+            let (least, most) = overlap((object.minimum, object.maximum), sizes);
+            if least > most {
+                let field = object.fields.entry(Property::Named(id)).or_default();
+                field.push(&NEVER);
+            } else if object.required.contains(&id) {
+                (object.minimum, object.maximum) = (least, most);
+                object.unread_dependent |= asks_more;
+            }
+        }
         Ok(object)
     }
 
@@ -2210,9 +2246,11 @@ impl<'a> SchemaGraph<'a> {
                 .or_default()
                 .push(schema);
         }
-        let mut object = self.object_fields(parts, misses.keys().copied().collect())?;
-        object.minimum = object.minimum.max(minimum);
-        object.maximum = object.maximum.min(maximum);
+        let required = misses.keys().copied().collect();
+        let mut object = self.object_fields(parts, required, (minimum, maximum))?;
+        if object.unread_dependent {
+            self.nodes[owner].unsettled_miss = true;
+        }
         for &name in absent {
             let field = Property::Named(self.property_id(name));
             object.fields.entry(field).or_default().push(&NEVER);
@@ -3079,7 +3117,7 @@ impl<'a> SchemaGraph<'a> {
                 Value::Object(map) => {
                     self.spend(map.len())?;
                     let names = map.keys().map(|name| self.property_id(name)).collect();
-                    let mut object = self.object_fields(&[part], names)?;
+                    let mut object = self.object_fields(&[part], names, (0, u64::MAX))?;
                     for (name, child) in map {
                         let field = Property::Named(self.property_id(name));
                         let mut schemas = object.fields.swap_remove(&field).unwrap_or_default();
@@ -3729,6 +3767,15 @@ fn list<'a>(part: &'a Keywords, key: &str) -> &'a [Value] {
 
 fn size_allowed(part: &Keywords, min: &str, max: &str, size: usize) -> bool {
     (limit(part, min, 0)..=limit(part, max, u64::MAX)).contains(&(size as u64))
+}
+
+/// The keywords bounding a container's size, for a value read as one.
+fn size_keywords(kind: Kinds) -> Option<(&'static str, &'static str)> {
+    match kind {
+        OBJECT => Some(("minProperties", "maxProperties")),
+        ARRAY => Some(("minItems", "maxItems")),
+        _ => None,
+    }
 }
 
 fn overlap((least, most): (u64, u64), (floor, cap): (u64, u64)) -> (u64, u64) {
