@@ -37,7 +37,7 @@ use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
-    common::{invalid, ToolChoice, ToolChoiceValue},
+    common::{invalid, FunctionCall, ToolChoice, ToolChoiceValue},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -99,43 +99,62 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     }
 }
 
-/// DeepSeek's API reads a forced `tool_choice` (`required` or a named
-/// function) as `auto` on a request that declares no tools: there is no tool
-/// to call, and it renders the prompt without the choice. The choice is
-/// dropped here, so the request validates and renders that prompt. With
-/// `required`, `[user "q"]` counts 5 prompt tokens on deepseek-flash and
-/// deepseek-v4-pro, the count of the prompt without it (measured 2026-12-15).
-/// With a named function it counts 5 too, and 31 on deepseek-flash with
-/// thinking on, again the count without the choice (measured 2026-12-16).
-/// The vendor's own request conversion resolves a choice over no tools to
-/// `auto` (deepseek-recipe 0.2.3, `convert_tools`).
+/// DeepSeek's API reads a forced tool choice as `auto` on a request without
+/// tools: there is no tool to call, and it renders the prompt without the
+/// choice. The choice is dropped here, so the request validates and renders
+/// that prompt. With thinking off, `tool_choice: "required"` on `[user "q"]`
+/// counts 5 prompt tokens on deepseek-flash and deepseek-v4-pro, the count of
+/// the prompt without it (measured 2026-12-15). A named function counts 5 as
+/// well with thinking off, and 31 on deepseek-flash with thinking on, again
+/// the count without the choice (measured 2026-12-16). The vendor's own
+/// request conversion resolves a choice over no tools to `auto`
+/// (deepseek-recipe 0.2.3, `convert_tools`).
 ///
-/// An empty `tools` list declares none: `required` beside one counts 5 on
-/// deepseek-flash as well. The deprecated `functions` do declare tools,
-/// because the request takes them as its `tools` after the profile's
-/// rewrites. `none` and `auto` stay as sent. So does an allowed-tools choice,
-/// which core validation refuses without tools: the API has no such choice
-/// and refuses one (a 422 on deepseek-flash, measured 2026-12-16). Under
-/// every other profile, core validation refuses a forced choice without
-/// tools (`tool_choice_requires_tools`).
+/// A forced choice is `required` or a named choice of type `function`. Where
+/// `tool_choice` is absent, the deprecated `function_call` naming a function
+/// is one too: `normalize` moves it into `tool_choice` after the profile's
+/// rewrites. The API has no such field and serves the plain prompt (5 tokens
+/// on deepseek-flash with thinking off, measured 2026-12-16). Both fields are
+/// cleared together, so a `function_call` that a dropped `tool_choice`
+/// shadowed does not take its place. `none` and `auto` stay as sent. A choice
+/// of another type stays too, and validation refuses it without tools: an
+/// allowed-tools choice, which the API does not have either (a 422 on
+/// deepseek-flash, measured 2026-12-16), or an allowed-tools object carrying a
+/// `function` member, which reads as a named choice of type `allowed_tools`.
+///
+/// An empty `tools` list lists no tool: with thinking off, `required` beside
+/// one counts 5 on deepseek-flash as well. Where `tools` is absent, the
+/// deprecated `functions` are the request's tools, because `normalize` moves
+/// them into `tools` after the profile's rewrites. Under every other profile,
+/// core validation refuses a forced choice without tools
+/// (`tool_choice_requires_tools`).
+#[expect(
+    deprecated,
+    reason = "the deprecated fields become `tools` and `tool_choice` after the profile's rewrites"
+)]
 fn drop_forced_choice_without_tools(req: &mut ChatCompletionRequest) {
-    if !matches!(
-        req.tool_choice,
-        Some(ToolChoice::Value(ToolChoiceValue::Required) | ToolChoice::Function { .. })
-    ) {
+    let forced = match &req.tool_choice {
+        Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
+        Some(ToolChoice::Function { tool_type, .. }) => tool_type == "function",
+        Some(
+            ToolChoice::Value(ToolChoiceValue::None | ToolChoiceValue::Auto)
+            | ToolChoice::AllowedTools { .. },
+        ) => false,
+        None => matches!(req.function_call, Some(FunctionCall::Function { .. })),
+    };
+    if !forced {
         return;
     }
-    #[expect(
-        deprecated,
-        reason = "the request takes `functions` as its `tools` after the profile's rewrites"
-    )]
-    let functions = req.functions.as_deref();
-    let declares_tools = match req.tools.as_deref() {
+    let has_tools = match req.tools.as_deref() {
         Some(tools) => !tools.is_empty(),
-        None => functions.is_some_and(|functions| !functions.is_empty()),
+        None => req
+            .functions
+            .as_deref()
+            .is_some_and(|functions| !functions.is_empty()),
     };
-    if !declares_tools {
+    if !has_tools {
         req.tool_choice = None;
+        req.function_call = None;
     }
 }
 

@@ -5,6 +5,8 @@ use openai_protocol::{
 use serde_json::{json, Value};
 use validator::Validate;
 
+use super::error_codes;
+
 #[expect(clippy::expect_used, reason = "test helper")]
 fn request(extra: Value) -> ChatCompletionRequest {
     let mut body =
@@ -216,26 +218,18 @@ fn deepseek_required_allowed_tools_validate_in_either_thinking_mode() {
     }
 }
 
-/// The codes validation refuses a request with; empty when it passes.
-fn refusal_codes(req: &ChatCompletionRequest) -> Vec<String> {
-    req.validate().err().map_or_else(Vec::new, |errors| {
-        errors
-            .field_errors()
-            .values()
-            .flat_map(|errors| errors.iter().map(|error| error.code.to_string()))
-            .collect()
-    })
-}
-
 /// DeepSeek's API reads a forced tool choice (`required` or a named function)
-/// on a request that declares no tools as `auto`: `[user "q"]` with either
-/// counts 5 prompt tokens on deepseek-flash and deepseek-v4-pro, the count of
-/// the prompt without the choice (measured 2026-12-15 and 2026-12-16). Such a
-/// request validates and normalizes to the request without the choice, in
-/// either thinking mode, with no tool list or an empty one. Before, it was
-/// refused with `tool_choice_requires_tools`.
+/// on a request without tools as `auto`: with thinking off, `[user "q"]` with
+/// either counts 5 prompt tokens on deepseek-flash and deepseek-v4-pro, the
+/// count of the prompt without the choice (measured 2026-12-15 and
+/// 2026-12-16). Such a request validates and normalizes to the request
+/// without the choice, in either thinking mode, with no tool list or an empty
+/// one. A `tools` list, an empty one too, outranks the deprecated `functions`,
+/// as `normalize` reads them. Before, the request was refused with
+/// `tool_choice_requires_tools`.
 #[test]
 fn deepseek_reads_a_forced_choice_without_tools_as_auto_as_its_api_does() {
+    let get_time = json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
     for model in [
         "deepseek-flash",
         "deepseek-v4-pro",
@@ -252,19 +246,64 @@ fn deepseek_reads_a_forced_choice_without_tools_as_auto_as_its_api_does() {
                 json!({"thinking": {"type": "disabled"}}),
                 json!({"tools": []}),
                 json!({"functions": []}),
+                json!({"tools": [], "functions": [get_time]}),
             ] {
                 let mut without = extra;
                 without["model"] = json!(model);
                 let mut with = without.clone();
                 with["tool_choice"] = choice.clone();
                 let req = request(with.clone());
-                assert_eq!(refusal_codes(&req), Vec::<String>::new(), "{with}");
+                assert_eq!(error_codes(&req), Vec::<String>::new(), "{with}");
                 assert_eq!(
                     serde_json::to_value(&req).unwrap(),
                     serde_json::to_value(request(without)).unwrap(),
                     "{with} normalizes to the request without its choice"
                 );
             }
+        }
+    }
+}
+
+/// The deprecated `function_call` goes with the choice it would become.
+/// Alone, `{"name": ...}` is a forced named choice, and DeepSeek's API, whose
+/// request has no such field, serves the plain prompt: with thinking off,
+/// `[user "q"]` counts 5 prompt tokens on deepseek-flash, alone or beside
+/// `tool_choice: "required"` (measured 2026-12-16). Beside a forced
+/// `tool_choice` it is shadowed, and it does not take the dropped choice's
+/// place. One normalization yields the request without either field, which
+/// validates, and a second leaves it unchanged. Before, `normalize` moved it
+/// into `tool_choice` after the profile's rewrites, and validation refused it.
+#[test]
+fn deepseek_drops_a_forced_function_call_without_tools_in_one_normalization() {
+    let named = json!({"type": "function", "function": {"name": "get_time"}});
+    for model in ["deepseek-flash", "deepseek-v4-pro"] {
+        for extra in [
+            json!({"function_call": {"name": "get_time"}}),
+            json!({"tools": [], "function_call": {"name": "get_time"}}),
+            json!({"tool_choice": "required", "function_call": {"name": "get_time"}}),
+            json!({"tool_choice": named, "function_call": {"name": "get_time"}}),
+            json!({"tool_choice": "required", "function_call": "auto"}),
+        ] {
+            let mut body = extra;
+            body["model"] = json!(model);
+            let mut plain = body.clone();
+            let fields = plain.as_object_mut().unwrap();
+            fields.remove("tool_choice");
+            fields.remove("function_call");
+            let mut req = request(body.clone());
+            assert_eq!(error_codes(&req), Vec::<String>::new(), "{body}");
+            let once = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                once,
+                serde_json::to_value(request(plain)).unwrap(),
+                "{body} normalizes to the request without either field"
+            );
+            req.normalize();
+            assert_eq!(
+                serde_json::to_value(&req).unwrap(),
+                once,
+                "{body}: a second normalization changes nothing"
+            );
         }
     }
 }
@@ -280,7 +319,7 @@ fn other_models_still_refuse_a_forced_choice_without_tools() {
         ] {
             let req = request(json!({"model": model, "tool_choice": choice}));
             assert_eq!(
-                refusal_codes(&req),
+                error_codes(&req),
                 ["tool_choice_requires_tools"],
                 "{model} {choice}"
             );
@@ -289,56 +328,66 @@ fn other_models_still_refuse_a_forced_choice_without_tools() {
 }
 
 /// A DeepSeek request keeps every other tool choice as sent. A forced choice
-/// stays over tools declared in `tools` or in the deprecated `functions`.
-/// `none` and `auto` stay without tools. An allowed-tools choice, which
-/// DeepSeek's API does not have (it refuses one with a 422), is still refused
-/// without tools.
+/// stays over tools listed in `tools` or in the deprecated `functions`,
+/// whether `tool_choice` or the deprecated `function_call` spells it. `none`
+/// and `auto` stay without tools. A choice of another type than `function` is
+/// still refused without tools: an allowed-tools choice, which DeepSeek's API
+/// does not have (it refuses one with a 422), and an allowed-tools object
+/// carrying a `function` member, which reads as a named choice of type
+/// `allowed_tools`.
 #[test]
 fn deepseek_keeps_every_other_tool_choice_as_sent() {
     let get_time = json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
+    let named = json!({"type": "function", "function": {"name": "get_time"}});
+    let allowed = |mode: &str| json!({"mode": mode, "tools": [{"type": "function", "function": {"name": "get_time"}}]});
     for model in ["deepseek-flash", "deepseek-v4-pro"] {
-        for choice in [
-            json!("required"),
-            json!({"type": "function", "function": {"name": "get_time"}}),
+        for (field, choice) in [
+            ("tool_choice", json!("required")),
+            ("tool_choice", named.clone()),
+            ("function_call", json!({"name": "get_time"})),
         ] {
+            // `normalize` moves a `function_call` into `tool_choice`.
+            let kept = if field == "function_call" {
+                &named
+            } else {
+                &choice
+            };
             for declared in [
                 json!({"tools": [{"type": "function", "function": get_time}]}),
                 json!({"functions": [get_time]}),
             ] {
                 let mut body = declared;
                 body["model"] = json!(model);
-                body["tool_choice"] = choice.clone();
+                body[field] = choice.clone();
                 let req = request(body.clone());
-                assert_eq!(refusal_codes(&req), Vec::<String>::new(), "{body}");
+                assert_eq!(error_codes(&req), Vec::<String>::new(), "{body}");
                 assert_eq!(
-                    serde_json::to_value(&req.tool_choice).unwrap(),
-                    choice,
+                    &serde_json::to_value(&req.tool_choice).unwrap(),
+                    kept,
                     "{body} keeps its choice"
                 );
             }
         }
         for choice in ["none", "auto"] {
             let req = request(json!({"model": model, "tool_choice": choice}));
-            assert_eq!(
-                refusal_codes(&req),
-                Vec::<String>::new(),
-                "{model} {choice}"
-            );
+            assert_eq!(error_codes(&req), Vec::<String>::new(), "{model} {choice}");
             assert_eq!(
                 serde_json::to_value(&req.tool_choice).unwrap(),
                 json!(choice),
                 "{model} keeps {choice}"
             );
         }
-        for mode in ["required", "auto"] {
-            let allowed = json!({"mode": mode, "tools": [{"type": "function",
-                "function": {"name": "get_time"}}]});
-            let req = request(json!({"model": model,
-                "tool_choice": {"type": "allowed_tools", "allowed_tools": allowed}}));
+        for choice in [
+            json!({"type": "allowed_tools", "allowed_tools": allowed("required")}),
+            json!({"type": "allowed_tools", "allowed_tools": allowed("auto")}),
+            json!({"type": "allowed_tools", "function": {"name": "get_time"},
+                "allowed_tools": {"mode": "required", "tools": []}}),
+        ] {
+            let req = request(json!({"model": model, "tool_choice": choice}));
             assert_eq!(
-                refusal_codes(&req),
+                error_codes(&req),
                 ["tool_choice_requires_tools"],
-                "{model} allowed tools in {mode} mode"
+                "{model} {choice}"
             );
         }
     }

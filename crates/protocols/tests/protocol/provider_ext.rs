@@ -12,6 +12,8 @@ use openai_protocol::{
 use serde_json::{json, Value};
 use validator::Validate;
 
+use super::error_codes;
+
 #[expect(clippy::expect_used, reason = "test helper")]
 fn roundtrip(value: Value) -> Value {
     let req: ChatCompletionRequest = serde_json::from_value(value).expect("request deserializes");
@@ -205,18 +207,6 @@ fn request_with_tools_on_role(model: &str, role: &str) -> ChatCompletionRequest 
         ]
     }))
     .expect("request deserializes")
-}
-
-/// Every validation error code the request produced, schema-level ones included.
-fn error_codes(req: &ChatCompletionRequest) -> Vec<String> {
-    match req.validate() {
-        Ok(()) => Vec::new(),
-        Err(errors) => errors
-            .field_errors()
-            .values()
-            .flat_map(|errs| errs.iter().map(|e| e.code.to_string()))
-            .collect(),
-    }
 }
 
 #[test]
