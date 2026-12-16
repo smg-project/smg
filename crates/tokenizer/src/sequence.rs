@@ -118,12 +118,15 @@ impl Sequence {
     ) -> Self {
         let len = token_ids.len();
         let mut incremental = tokenizer.sequence_decoder(skip_special_tokens);
-        if let Some(decoder) = incremental.as_mut() {
-            // Position the decoder after the seed tokens; their text is not
-            // emitted. Fall back to the generic path if the backend objects.
-            if !token_ids.is_empty() && decoder.seed(&token_ids).is_err() {
-                incremental = None;
-            }
+        // Position the decoder after non-empty seed tokens; their text is not
+        // emitted. Testing `len != 0` first keeps an empty seed off the seeded
+        // road without duplicating construction and losing caller inlining.
+        if len != 0
+            && incremental
+                .as_mut()
+                .is_some_and(|decoder| decoder.seed(&token_ids).is_err())
+        {
+            incremental = None;
         }
         Self {
             incremental,

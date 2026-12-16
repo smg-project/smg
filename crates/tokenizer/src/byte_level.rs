@@ -784,6 +784,7 @@ pub(crate) enum UnknownId {
 }
 
 /// The bytes a stream withholds, with how far they were read.
+#[repr(C)]
 #[derive(Default)]
 struct Withheld {
     bytes: Vec<u8>,
@@ -795,6 +796,15 @@ struct Withheld {
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
     ends_replaced: bool,
+    /// Explicit zeroed padding between `ends_replaced` and `seed_fed` so
+    /// `Default::default` zeroes all eight tail bytes (`0x20..0x27`) in one
+    /// store.
+    _pad: [u8; 3],
+    /// `fed` count recorded when `seed` left bytes withheld (`0` when none or
+    /// when `fed` exceeded `u32::MAX`). Kept in `Withheld`'s tail padding so
+    /// [`ByteLevelIncremental`] stays 64 bytes with unchanged step offsets and
+    /// `new` zeroes `ends_replaced` and `seed_fed` together.
+    seed_fed: u32,
 }
 
 impl Withheld {
@@ -862,11 +872,6 @@ pub(crate) struct ByteLevelIncremental {
     fed: usize,
     /// Whether this stream's invalid bytes were reported already.
     reported: bool,
-    /// `fed` count recorded when `seed` left bytes withheld (`0` when none).
-    /// Because every `step` / `step_into` advances `fed`, `finish_into` sees
-    /// `self.fed == self.seed_fed` iff no token was stepped after `seed`,
-    /// without touching any step fast or withheld path.
-    seed_fed: usize,
 }
 
 impl ByteLevelIncremental {
@@ -883,7 +888,6 @@ impl ByteLevelIncremental {
             unknown,
             fed: 0,
             reported: false,
-            seed_fed: 0,
         }
     }
 
@@ -1158,7 +1162,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         if self.pending.bytes.is_empty() {
             return Ok(false);
         }
-        if self.fed == self.seed_fed {
+        if self.fed == self.pending.seed_fed as usize {
             self.reset();
             return Ok(false);
         }
@@ -1173,10 +1177,10 @@ impl IncrementalDecoder for ByteLevelIncremental {
 
     fn reset(&mut self) {
         self.pending.clear();
+        self.pending.seed_fed = 0;
         self.fast_limit = active_limit(self.skip_special_tokens);
         self.fed = 0;
         self.reported = false;
-        self.seed_fed = 0;
     }
 
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
@@ -1211,10 +1215,10 @@ impl IncrementalDecoder for ByteLevelIncremental {
             self.seed_entry(entry, base_fed + offset);
         }
         self.fed = base_fed + ids.len();
-        self.seed_fed = if self.pending.bytes.is_empty() {
+        self.pending.seed_fed = if self.pending.bytes.is_empty() {
             0
         } else {
-            self.fed
+            u32::try_from(self.fed).unwrap_or(0)
         };
         Ok(())
     }
