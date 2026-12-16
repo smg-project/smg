@@ -43,14 +43,14 @@ if smg_prepared_env_matches vllm "${VIRTUAL_ENV:-}"; then
 else
     # Pinned to the release-matrix default so the CI lane tests the same engine
     # version the images ship (and stays deterministic like the sglang/trtllm
-    # installs). 0.31.0 keeps the properties the lane depends on: torchcodec is
+    # installs). 0.35.0 keeps the properties the lane depends on: torchcodec is
     # guaranteed (the import canary below deliberately validates it) and fastapi
     # is capped <0.137 (0.137 breaks the prometheus-fastapi-instrumentator health
-    # route; verified in 0.31.0's dependency constraints).
+    # route; verified in 0.35.0's dependency constraints).
     # --torch-backend=auto matches the torch CUDA variant to the pod's driver;
     # a CPU builder supplies the same driver through UV_CUDA_DRIVER_VERSION.
     echo "Installing vLLM..."
-    $RETRY 3 10 uv pip install "vllm==0.31.0" --torch-backend=auto
+    $RETRY 3 10 uv pip install "vllm==0.35.0" --torch-backend=auto
 
     # vLLM >=0.25 eagerly imports torchcodec, which dlopens the FFmpeg shared
     # libraries (libavutil/libavcodec/libavformat/...) at import time. The runner

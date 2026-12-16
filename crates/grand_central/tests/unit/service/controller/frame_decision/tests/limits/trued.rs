@@ -387,6 +387,105 @@ fn a_tickets_turn_gives_back_only_under_the_term_that_charged_it() {
     }
 }
 
+/// Decides `frame` under the term the store stands at, as a gateway's ask after a take of the
+/// lead does.
+fn decided_now(bed: &Bed, frame: proto::DecideRequest) -> Decision {
+    let (store, objects) = bed;
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let mut call = taken_at(&request, GATEWAY, (now, now), None);
+    call.term = store.term();
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &call, &mut frames, &loads, &own));
+    let (decision, _) = decided.expect("the engine decides");
+    let _unfiled = take_unfiled();
+    decision
+}
+
+/// The value of the first row of `page` that starts with `row`; a row not on the page is zero.
+fn row_value(page: &str, row: &str) -> u64 {
+    let line = page.lines().find(|line| line.starts_with(row));
+    line.and_then(|line| line.rsplit_once(' '))
+        .map_or(0, |(_, count)| count.parse().expect("a count"))
+}
+
+/// A request is charged when it queues. Its ticket goes at the next take of the lead, and asked
+/// again with its number it stays held, charged no second time and counted held once.
+#[test]
+fn a_held_request_asked_again_after_a_take_of_the_lead_is_charged_no_second_time() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    let _fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let Decision::Queue(queue) = &waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+    about(spent_of(store, 0), 40.0);
+    let held = r#"smg_policy_admission_held{admission="batch"}"#;
+    let counted =
+        r#"smg_policy_admission_requests_total{admission="batch",band="-100",result="held"}"#;
+    let page = series_of(store);
+    assert_eq!([row_value(&page, held), row_value(&page, counted)], [1, 1]);
+
+    assert!(taken(store, 3), "the log follows no term yet");
+    assert_eq!(
+        row_value(&series_of(store), held),
+        0,
+        "the take dropped its ticket"
+    );
+    let again = decided_now(&bed, held_frame(3, 40, Some(queue.ticket)));
+    assert!(
+        matches!(&again, Decision::Queue(held) if held.ticket == queue.ticket),
+        "held under its number, not shed by its own charge: {again:?}"
+    );
+    about(spent_of(store, 0), 40.0);
+    let page = series_of(store);
+    assert_eq!(
+        [row_value(&page, held), row_value(&page, counted)],
+        [1, 1],
+        "held again, counted held once:\n{page}"
+    );
+}
+
+/// A held request asked again after a take, once the load limit has room, passes: its pass is
+/// not counted, as the ticket's turn is not.
+#[test]
+fn a_held_request_that_fits_after_a_take_of_the_lead_is_counted_held_alone() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let Decision::Queue(queue) = &waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+    let result = |page: &str, result: &str| {
+        let row = format!(
+            r#"smg_policy_admission_requests_total{{admission="batch",band="-100",result="{result}"}}"#
+        );
+        row_value(page, &row)
+    };
+    let before = series_of(store);
+    assert!(taken(store, 3), "the log follows no term yet");
+    for lease in &fitted {
+        say_given_up(store, &hand, lease);
+    }
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+
+    let again = decided_now(&bed, held_frame(3, 40, Some(queue.ticket)));
+    assert!(matches!(again, Decision::Pick(_)), "it fits: {again:?}");
+    let after = series_of(store);
+    for kind in ["held", "passed"] {
+        assert_eq!(
+            result(&after, kind),
+            result(&before, kind),
+            "its first answer was counted, not this one:\n{after}"
+        );
+    }
+}
+
 #[test]
 fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);

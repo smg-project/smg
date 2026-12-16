@@ -11,7 +11,10 @@ use super::{
 use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
-        controller::decision_slots::tests::{holder, ready},
+        controller::{
+            decision_slots::tests::{holder, ready},
+            replication::election::taken,
+        },
         proto::{self, completed::Class},
     },
     store::{Hand, MemoryStore},
@@ -26,10 +29,9 @@ fn replica() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     (store, objects)
 }
 
-/// Takes the lead under `term`, as the election's take does.
+/// Takes the lead under `term` through the election's take.
 fn leads(store: &MemoryStore, term: u64) {
-    store.lead_taken();
-    store.set_term(term);
+    assert!(taken(store, term), "the log follows no term yet");
 }
 
 /// Whether the breaker of `worker`'s object lets a request pass.

@@ -454,3 +454,49 @@ fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree()
         }
     }
 }
+
+/// A list makes its rows at its first table read, not when it is published: a list no affinity
+/// stage reads allocates nothing for them.
+#[test]
+fn a_list_makes_its_rows_at_its_first_table_read() {
+    let (affinity, _tree) = lending_by(BLOCK as usize, false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    assert!(bed.pool.rows.get().is_none(), "no table read, no rows made");
+    let asked = tokens(1_000, 8);
+    let hashes = hashed(&asked);
+    let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+    bed.decide_keyed(&request(&hashes, 7, NOW), Some(key), Some(1));
+    assert!(
+        bed.pool.rows.get().is_some(),
+        "the first table read made them"
+    );
+}
+
+/// A table read again over an unchanged list builds neither of the list's indexes again: it
+/// shares the rows by address and by id the first table built.
+#[test]
+fn a_table_read_again_over_one_list_shares_its_indexes() {
+    let (affinity, _tree) = lending_by(BLOCK as usize, false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    let asked = tokens(1_000, 8);
+    let hashes = hashed(&asked);
+    let read_at = |now: u64| {
+        let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+        bed.decide_keyed(&request(&hashes, 7, now), Some(key), Some(1));
+        bed.pool.table.load_full().expect("the list's table")
+    };
+    let first = read_at(NOW);
+    let again = read_at(NOW + 2 * SECOND);
+    assert!(!Arc::ptr_eq(&first, &again), "the table is read again");
+    assert!(
+        first.by_address.is(&again.by_address),
+        "one index by address"
+    );
+    assert!(first.by_id.is(&again.by_id), "one index by id");
+    let mut rows = Vec::new();
+    let address = bed.workers[1].url();
+    again
+        .by_address
+        .rows_at(&bed.workers, address, |row| rows.push(row));
+    assert_eq!(rows, [1], "the index finds the worker it names");
+}
