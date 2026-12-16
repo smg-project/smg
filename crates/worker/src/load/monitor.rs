@@ -1027,6 +1027,14 @@ impl PushedFile {
                 let Some(at) = s.pushed_sample_at else {
                     return mask;
                 };
+                // An unverified listing can rule out counting an old
+                // capacity without retiring the rank's overload vote.
+                if w.polled_mask != 0
+                    && w.polled_mask & bit == 0
+                    && w.barrier.is_some_and(|barrier| at < barrier)
+                {
+                    return mask | bit;
+                }
                 // The newer advertisement still supports remaps. Its
                 // timestamp cannot make a superseded reading current.
                 let superseded = s.last_pushed_at.is_some_and(|latest| at < latest);
