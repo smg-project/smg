@@ -4563,18 +4563,40 @@ fn developer_to_system(message: &mut serde_json::Value) {
     }
 }
 
-/// Whether a system message has no text (empty or absent content, or no
-/// parts, and no content blocks) and declares no tools and no response
-/// format: DeepSeek's API drops it, as deepseek-recipe's normalization does.
+/// Whether a system message has no text (empty or absent content, or parts
+/// that flatten to no text, and no content blocks) and declares no tools and
+/// no response format: DeepSeek's API drops it, as deepseek-recipe's
+/// normalization does.
 fn system_message_is_empty(message: &serde_json::Value) -> bool {
     message.get("content").is_none_or(|content| match content {
         serde_json::Value::Null => true,
         serde_json::Value::String(text) => text.is_empty(),
-        serde_json::Value::Array(parts) => parts.is_empty(),
+        serde_json::Value::Array(parts) => parts_flatten_to_no_text(parts),
         _ => false,
     }) && !has_content_blocks(message)
         && message.get("tools").is_none()
         && message.get("response_format").is_none()
+}
+
+/// Whether content parts flatten to no text as the V4.1 encoder flattens
+/// them (`flatten_content_parts`, which joins the parts with a blank line):
+/// none, or a single text part with no text. An image part is content, and
+/// so is a part of a type the encoder does not take, so the message reaches
+/// the encoder's own refusal of it.
+fn parts_flatten_to_no_text(parts: &[serde_json::Value]) -> bool {
+    match parts {
+        [] => true,
+        [part] => {
+            matches!(
+                part.get("type").and_then(serde_json::Value::as_str),
+                Some("text" | "input_text" | "output_text")
+            ) && part
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
+        }
+        _ => false,
+    }
 }
 
 /// Whether a message carries no `task`: a user turn the V4 encoder's own
@@ -4620,8 +4642,8 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// (an empty one adding nothing, and no line after an empty one), except
 /// into one that carries a task, which the encoder keeps apart. A message
 /// whose content is not text (content parts, or content blocks with no text
-/// beside them) is kept as it is, unmerged, its tools with it, an empty list
-/// of parts dropped as an empty text is.
+/// beside them) is kept as it is, unmerged, its tools with it, parts that
+/// flatten to no text dropped as an empty text is.
 fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -4666,7 +4688,9 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                     _ if has_content_blocks(message) => None,
                     None | Some(serde_json::Value::Null) => Some(""),
                     Some(serde_json::Value::String(text)) => Some(text.as_str()),
-                    Some(serde_json::Value::Array(parts)) if parts.is_empty() => Some(""),
+                    Some(serde_json::Value::Array(parts)) if parts_flatten_to_no_text(parts) => {
+                        Some("")
+                    }
                     Some(_) => None,
                 };
                 match text {

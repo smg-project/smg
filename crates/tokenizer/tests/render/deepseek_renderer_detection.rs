@@ -917,6 +917,49 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert!(out.contains("From blocks.<｜User｜>hi"), "{out}");
     }
 
+    /// Under V4.1 a system message reads as empty by the encoder's own
+    /// reading of its content parts: parts that flatten to no text are no
+    /// content, and the message is dropped as an empty text is; a part with
+    /// text, an image part, or parts the flattening joins with a blank line
+    /// keep it; a part of a type the encoder does not take still reaches the
+    /// encoder's refusal. Before, only an empty list of parts was empty.
+    #[test]
+    fn v41_a_system_message_whose_parts_flatten_to_no_text_is_empty() {
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let v41 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let render = |system: Option<serde_json::Value>| {
+            let mut messages = vec![
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": "Hello!"}),
+                json!({"role": "user", "content": "bye"}),
+            ];
+            if let Some(system) = system {
+                messages.insert(2, system);
+            }
+            v41.apply_chat_template(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let without = render(None).unwrap();
+        let system = |parts: serde_json::Value| Some(json!({"role": "system", "content": parts}));
+        assert_eq!(
+            render(system(json!([{"type": "text", "text": ""}]))).unwrap(),
+            without
+        );
+        for parts in [
+            json!([{"type": "text", "text": "Be brief."}]),
+            json!([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]),
+            json!([{"type": "text", "text": ""}, {"type": "text", "text": ""}]),
+        ] {
+            assert_ne!(render(system(parts.clone())).unwrap(), without, "{parts}");
+        }
+        assert!(render(system(json!([{"type": "video", "video": "v"}]))).is_err());
+    }
+
     /// Under V4 the system and developer instructions keep their order
     /// beside a system message that also carries content blocks. One with
     /// text joins where it stands, as any other does (this encoder reads a
