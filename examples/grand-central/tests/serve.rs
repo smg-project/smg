@@ -226,11 +226,18 @@ fn the_built_binary_runs_its_document_from_a_spec_file() {
     );
 }
 
-/// The value of an unlabelled counter in a scrape.
-fn counter(scrape: &str, name: &str) -> Option<u64> {
-    scrape
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok())
+/// The value of the series `name` of the worker at `engine` in a scrape,
+/// the first whose labels hold every one of `labels`.
+fn of_worker(scrape: &str, name: &str, engine: SocketAddr, labels: &[&str]) -> Option<f64> {
+    let worker = format!("worker=\"http://{engine}\"");
+    scrape.lines().find_map(|line| {
+        let (series, value) = line
+            .strip_prefix(name)?
+            .strip_prefix('{')?
+            .rsplit_once(' ')?;
+        let held = series.contains(&worker) && labels.iter().all(|label| series.contains(label));
+        held.then(|| value.parse().ok())?
+    })
 }
 
 /// A mock engine of one rank, served in the case's process until the
@@ -323,13 +330,12 @@ async fn through_the_door(
 }
 
 /// The started example takes a worker through its door, as an operator's
-/// registration hands it one, and its own load driver polls the engine
-/// behind the worker's address: what a decision reads reaches the store of
-/// the binary a user starts.
+/// registration hands it one, and its own load monitor reads the records
+/// the engine behind the worker's address pushes: what a decision reads
+/// reaches the store of the binary a user starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_started_binary_takes_a_worker_through_its_door_and_polls_its_engine() {
-    // The control listener is one its operator named, and the driver polls
-    // an engine once a second.
+async fn the_started_binary_takes_a_worker_through_its_door_and_reads_its_engines_load() {
+    // The control listener is one its operator named.
     let started = start(&[
         "--spec-file",
         POLICY,
@@ -349,17 +355,17 @@ async fn the_started_binary_takes_a_worker_through_its_door_and_polls_its_engine
     through_the_door(&mut door, engine)
         .await
         .expect("the door takes the worker");
-    // The leader's own driver polls the engine it was handed.
+    // The leader's own monitor publishes the load the engine pushed.
     let deadline = Instant::now() + BOUND;
     loop {
         let scrape = tokio::task::block_in_place(|| ok_body(&started.admin, "/metrics"))
             .expect("it renders its metrics");
-        if counter(&scrape, "smg_grand_central_load_rows_total").is_some_and(|rows| rows > 0) {
+        if of_worker(&scrape, "smg_engine_waiting_requests", engine, &[]).is_some() {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "no load row of the engine within the bound: {scrape}"
+            "no load of the engine within the bound: {scrape}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -412,8 +418,7 @@ const ASKS: u8 = 8;
 /// next, where the stock scorers open the idle one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_handed() {
-    // The gateway and control listeners are ones their operator named, and
-    // the driver polls an engine once a second.
+    // The gateway and control listeners are ones their operator named.
     let started = start(&[
         "--spec-file",
         POLICY,
@@ -440,16 +445,25 @@ async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_
     let idle = through_the_door(&mut door, idle_engine)
         .await
         .expect("the door takes the idle worker");
-    // The store holds an engine's report once the driver has asked it
-    // twice: the first answer is written before the second ask.
+    // The store holds an engine's report once its stream has brought two
+    // records: the first is applied before the second is counted.
     let deadline = Instant::now() + BOUND;
-    while [filled_engine, idle_engine]
-        .iter()
-        .any(|engine| mock_worker::overrides::for_port(engine.port()).loads_polls() < 2)
-    {
+    loop {
+        let scrape = tokio::task::block_in_place(|| ok_body(&started.admin, "/metrics"))
+            .expect("it renders its metrics");
+        let records = |engine| {
+            let disposition = ["disposition=\"load_only\""];
+            of_worker(&scrape, "smg_kv_event_batches_total", engine, &disposition)
+        };
+        if [filled_engine, idle_engine]
+            .into_iter()
+            .all(|engine| records(engine).is_some_and(|count| count >= 2.0))
+        {
+            break;
+        }
         assert!(
             Instant::now() < deadline,
-            "the driver did not ask both engines twice within the bound"
+            "both engines did not push two load records within the bound: {scrape}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

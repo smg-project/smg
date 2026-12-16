@@ -75,7 +75,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use engines::{eventually, mock_engine};
+use engines::mock_engine;
 use openai_protocol::worker::RuntimeType;
 use replicas::{Lease, Replica, ROOM};
 use smg_grand_central::service::{
@@ -786,20 +786,31 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             tokio::time::sleep(PACE).await;
         }
 
-        // The promoted standby polls the engines itself: no other
-        // controller is left to.
+        // The promoted standby reads each engine's load itself, from the
+        // engine's stream: no other controller is left to, and none polls.
         let before: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
-        let polled = eventually(ROOM, || {
-            engines
-                .iter()
-                .zip(&before)
-                .all(|(engine, before)| polls(*engine) >= before + 2)
-        })
-        .await;
-        assert!(
-            polled,
-            "a promoted standby's own load monitor polls every engine"
-        );
+        let reading = Instant::now();
+        loop {
+            let (_, page) = net::http_get(standby.admin, "/metrics")
+                .await
+                .expect("the promoted standby's metrics page");
+            let read = engines.iter().all(|engine| {
+                let worker = format!("worker=\"http://{engine}\"");
+                page.lines().any(|line| {
+                    line.starts_with("smg_engine_waiting_requests{") && line.contains(&worker)
+                })
+            });
+            if read {
+                break;
+            }
+            assert!(
+                reading.elapsed() < ROOM,
+                "a promoted standby's own load monitor reads every engine: {page}"
+            );
+            tokio::time::sleep(PACE).await;
+        }
+        let after: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
+        assert_eq!(after, before, "a promoted standby polls no gRPC engine");
 
         // The watch opened at the standby ended once that standby's sync
         // with its killed leader had lapsed: a standby cut off from its

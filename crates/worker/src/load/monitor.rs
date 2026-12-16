@@ -563,8 +563,11 @@ struct PushedFile {
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
-    /// Pushes taken, which order the ranks' last pushes.
-    pushes: u64,
+    /// Starts of a set of ranks the pushes name: a new stream or a new
+    /// advertised width starts one.
+    set: u64,
+    /// The width the current set's pushes advertise (`0` before its first).
+    set_width: usize,
 }
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
@@ -748,7 +751,8 @@ impl PushedFile {
             samples: Vec::new(),
             series_held: false,
             queued: false,
-            pushes: 0,
+            set: 0,
+            set_width: 0,
         }
     }
 
@@ -762,30 +766,40 @@ impl PushedFile {
             .unwrap_or(0)
     }
 
-    /// Retires the rows a remap left behind: once the `width` latest pushes all
-    /// advertised `width`, they name the frontend's whole set, and each older
-    /// row is from a frontend the stream left. Returns whether a row left.
-    fn retire_ranks_left_behind(&mut self, width: usize) -> bool {
-        if width == 0 || self.report.loads.len() <= width || self.pusher.dp_rank().is_some() {
+    /// Starts a new set of ranks named at `width`.
+    fn start_set(&mut self, width: usize) {
+        self.set += 1;
+        self.set_width = width;
+    }
+
+    /// Names the rank at `at` in the set of `width` ranks the stream pushes
+    /// now. Once that set is whole, each row it does not name is from a
+    /// frontend the stream left or an engine its frontend dropped, and
+    /// leaves. Returns whether a row left.
+    fn name_rank(&mut self, at: usize, width: usize) -> bool {
+        if width == 0 || self.pusher.dp_rank().is_some() {
             return false;
         }
-        let mut orders: Vec<u64> = self
+        if width != self.set_width {
+            self.start_set(width);
+        }
+        let set = self.set;
+        if let Some(sample) = self.samples.get_mut(at) {
+            sample.set = set;
+        }
+        let rows = self.report.loads.len();
+        if rows <= width {
+            return false;
+        }
+        let named = self
             .samples
             .iter()
-            .map(|sample| sample.push_order)
-            .collect();
-        orders.sort_unstable_by(|a, b| b.cmp(a));
-        let oldest_named = orders.get(width - 1).copied().unwrap_or(0);
-        let names_whole_set = oldest_named > 0
-            && self
-                .samples
-                .iter()
-                .filter(|sample| sample.push_order >= oldest_named)
-                .all(|sample| sample.pushed_width == width);
-        if !names_whole_set {
+            .filter(|sample| sample.set == set)
+            .count();
+        if named < width || named == rows {
             return false;
         }
-        self.retain_rows(|_, sample| sample.push_order >= oldest_named);
+        self.retain_rows(|_, sample| sample.set == set);
         self.coverage = RankCoverage {
             expected: pushed_expected_dp_ranks(&self.pusher).max(width),
             observed: rank_mask(&self.report),
@@ -950,8 +964,9 @@ struct RankSample {
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
-    /// The file's `pushes` at this rank's last push (`0` on a row a poll laid).
-    push_order: u64,
+    /// The file's `set` at this rank's last push with a width (`0` on a row
+    /// a poll laid).
+    set: u64,
 }
 
 impl RankSample {
@@ -978,7 +993,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             pushed_width,
-            push_order: 0,
+            set: 0,
         }
     }
 
@@ -1452,8 +1467,6 @@ impl<G: Generation> WorkerMonitor<G> {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
-                file.pushes += 1;
-                stated.push_order = file.pushes;
                 if let Some(width) = record.dp_rank_count() {
                     report.loads[at].is_placeholder = width == 0;
                     if width > 0 {
@@ -1463,8 +1476,8 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         let width = record.dp_rank_count().map_or(0, |width| width as usize);
-        if file.retire_ranks_left_behind(width) {
-            // This push is the latest, so its rank stays.
+        if file.name_rank(at, width) {
+            // This push named its rank in the set, so the rank stays.
             at = file
                 .report
                 .loads
@@ -1535,6 +1548,18 @@ impl<G: Generation> WorkerMonitor<G> {
         drop(reports);
         self.start_pushed_flusher();
         self.pushed_notify.notify_one();
+    }
+
+    /// A new stream of `worker` opened, possibly on another frontend: its
+    /// pushes name the ranks they serve afresh.
+    pub fn note_stream_opened(&self, worker: &Arc<dyn Worker>) {
+        let mut reports = self.pushed_reports.lock();
+        if let Some(file) = reports
+            .get_mut(worker.url())
+            .filter(|file| file.pushed_by(worker))
+        {
+            file.start_set(0);
+        }
     }
 
     /// Whether `workers`, the members of one group, are to have live load
@@ -8489,7 +8514,7 @@ mod native_loads_tests {
         monitor: &Arc<WorkerMonitor>,
         w: &Arc<dyn Worker>,
         ranks: &[i32],
-        rec: &PushedRecord,
+        rec: &impl LoadRecord,
         at: Instant,
     ) -> WorkerLoadResponse {
         for &r in ranks {
@@ -9205,23 +9230,28 @@ mod native_loads_tests {
         }
     }
 
-    /// Ranks a remap left behind leave once the new frontend's pushes name its whole set.
+    /// A row leaves once the pushes of a new stream or width name a whole set without it.
     #[tokio::test]
-    async fn pushes_naming_a_whole_frontend_retire_the_ranks_left_behind() {
+    async fn a_whole_set_of_pushed_ranks_retires_the_rows_outside_it() {
         let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
         let at = Instant::now();
-        // (ranks pushed before, their width, ranks pushed after at `width`, ranks left)
-        let cases: [(&[i32], Option<u32>, &[i32], u32, &[i32]); 8] = [
-            (&[2, 3], Some(2), &[0, 1], 2, &[0, 1]),
-            (&[2, 3], Some(0), &[0, 1], 2, &[0, 1]),
-            (&[2, 3], None, &[0, 1], 2, &[0, 1]),
-            (&[0, 1, 2, 3], Some(4), &[0, 1], 2, &[0, 1]),
-            (&[1, 2], Some(2), &[2, 3], 2, &[2, 3]),
-            (&[2, 3], Some(2), &[0, 1, 2, 3], 4, &[0, 1, 2, 3]),
-            (&[0, 1], Some(2), &[1, 0], 2, &[0, 1]),
-            (&[0, 1, 2, 3], Some(4), &[0], 2, &[0, 1, 2, 3]),
+        // (ranks pushed, their width, new stream, ranks pushed then at `width`, ranks left)
+        let cases: [(&[i32], Option<u32>, bool, &[i32], u32, &[i32]); 11] = [
+            (&[2, 3], Some(2), true, &[0, 1], 2, &[0, 1]),
+            (&[2, 3], Some(0), false, &[0, 1], 2, &[0, 1]),
+            (&[2, 3], None, false, &[0, 1], 2, &[0, 1]),
+            (&[0, 1, 2, 3], Some(4), false, &[0, 1], 2, &[0, 1]),
+            (&[1, 2], Some(2), true, &[2, 3], 2, &[2, 3]),
+            (&[2, 3], Some(2), true, &[0, 1, 2, 3], 4, &[0, 1, 2, 3]),
+            (&[0, 1], Some(2), true, &[1, 0], 2, &[0, 1]),
+            (&[0, 1, 2, 3], Some(4), false, &[0], 2, &[0, 1, 2, 3]),
+            (&[2, 3], Some(2), true, &[1], 2, &[1, 2, 3]),
+            (&[2, 3], Some(2), true, &[1, 2], 2, &[1, 2]),
+            (&[2, 3], Some(2), false, &[0], 2, &[0, 2, 3]),
         ];
-        for (case, (before, old_width, after, width, left)) in cases.into_iter().enumerate() {
+        for (case, (before, old_width, reopened, after, width, left)) in
+            cases.into_iter().enumerate()
+        {
             let w = reg_worker(&reg, &format!("grpc://remap-{case}.invalid:50051"), |b| {
                 b.connection_mode(ConnectionMode::Grpc)
                     .runtime_type(RuntimeType::Vllm)
@@ -9234,6 +9264,9 @@ mod native_loads_tests {
                 mon.apply_pushed_load(&w, rank, &record(old_width), at);
             }
             mon.flush_pushed();
+            if reopened {
+                mon.note_stream_opened(&w);
+            }
             let report = push_snap(&mon, &w, after, &record(Some(width)), at);
             let ranks: Vec<i32> = report.loads.iter().map(|row| row.dp_rank).collect();
             assert_eq!(ranks, left, "case {case}");

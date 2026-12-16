@@ -61,6 +61,10 @@ pub trait PushedLoadSink: Send + Sync {
         record: &EngineLoad,
         received_at: Instant,
     );
+
+    /// A new stream of `worker` opened: the records before it may be from
+    /// another frontend ([`WorkerMonitor::note_stream_opened`]).
+    fn stream_opened(self: Arc<Self>, worker: &Arc<dyn Worker>);
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -72,6 +76,10 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         received_at: Instant,
     ) {
         self.apply_pushed_load(worker, dp_rank, record, received_at);
+    }
+
+    fn stream_opened(self: Arc<Self>, worker: &Arc<dyn Worker>) {
+        self.note_stream_opened(worker);
     }
 }
 
@@ -563,6 +571,9 @@ impl Rounds {
                 // reset once the stream has delivered a batch.
                 if let Role::Index { sink, id } = sub.role {
                     sink.reconnected(id);
+                }
+                if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
+                    sink.stream_opened(sub.worker);
                 }
                 liveness::on_contact(sub.worker);
                 stream
