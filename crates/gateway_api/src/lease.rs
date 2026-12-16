@@ -1,30 +1,9 @@
-//! Kubernetes `coordination.k8s.io/v1` `Lease`-based leader election.
+//! Every replica watches, compiles and serves Gateway API routes. Only the leader writes
+//! `.status`. [`LeaseElector`] uses a namespaced `coordination.k8s.io/v1` Lease and optimistic
+//! concurrency (`create` or `replace` with `resourceVersion`).
 //!
-//! Every SMG replica watches, compiles, and serves Gateway API routes, while
-//! only the elected leader writes `.status` updates. [`LeaseElector`] acquires
-//! and renews a namespaced `Lease` via optimistic concurrency (`create` /
-//! `replace` with `resourceVersion`) and publishes its leadership bit through
-//! [`LeaseLeadership`], which implements [`Leadership`].
-//!
-//! Safety invariants:
-//! - [`LeaseLeadership`] is time-bounded: it holds a local monotonic deadline
-//!   and reports leadership only while `now < deadline`, so it starts `false`
-//!   (fail-closed) and lapses on its own even if the election task is
-//!   starved, dropped, aborted, or panics. The task also clears it eagerly on
-//!   any conflict (`409`), API error, timeout, missed renewal deadline, or
-//!   shutdown, and a drop guard clears it when [`LeaseElector::run`] exits.
-//! - The local deadline is anchored to the monotonic instant *before* each
-//!   `create`/`replace` request starts (`attempt_started + lease_duration`),
-//!   so network latency can never extend local leadership past the moment a
-//!   contender may take over.
-//! - Takeover never compares wall clocks across replicas. A contender times a
-//!   foreign lease from the local monotonic instant it first observed the
-//!   record unchanged (see [`LeaseObserver`]), like client-go, so clock skew
-//!   between nodes cannot cause early takeover or delay failover.
-//! - On graceful shutdown, leadership is cleared first and the held `Lease` is
-//!   released best-effort (clearing `holderIdentity` and setting
-//!   `leaseDurationSeconds = 1`, the smallest value the API server accepts) so
-//!   standby replicas fail over promptly.
+//! [`LeaseLeadership`] bounds local leadership even if [`LeaseElector::run`] stalls.
+//! [`LeaseObserver`] times takeover independently of wall clock skew between replicas.
 
 use std::{
     future::Future,
@@ -53,34 +32,27 @@ use crate::snapshot::Leadership;
 
 /// Default lease TTL (matches Kubernetes `client-go` leader election).
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(15);
-/// Default renewal cadence while leading.
 pub const DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(5);
-/// Default retry delay while waiting to acquire leadership.
 pub const DEFAULT_RETRY_PERIOD: Duration = Duration::from_secs(2);
 /// Upper bound on best-effort lease release during graceful shutdown.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Configuration for [`LeaseElector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseElectorConfig {
-    /// Namespace holding the `Lease` object.
     pub namespace: String,
-    /// Name of the `Lease` object.
     pub lease_name: String,
     /// Unique identifier for this replica (typically pod name + UID).
     pub holder_identity: String,
-    /// Duration other replicas wait before considering a non-renewed lease
-    /// expired (whole seconds, `>= 1s`).
+    /// Standbys use the whole seconds advertised in `leaseDurationSeconds` (`1..=i32::MAX`).
     pub lease_duration: Duration,
-    /// Interval between renewal writes while leading (`0 < renew_interval < lease_duration`).
+    /// Leaders must renew at a positive interval below the advertised whole-second duration.
     pub renew_interval: Duration,
     /// Interval between acquisition attempts while standby (`> 0`).
     pub retry_period: Duration,
 }
 
 impl LeaseElectorConfig {
-    /// Create a configuration with standard Kubernetes defaults (`15s` lease,
-    /// `5s` renew, `2s` retry).
+    /// Defaults to a 15s lease, 5s renewal interval and 2s standby retry period.
     pub fn new(
         namespace: impl Into<String>,
         lease_name: impl Into<String>,
@@ -96,7 +68,6 @@ impl LeaseElectorConfig {
         }
     }
 
-    /// Validate configuration invariants fail-closed.
     pub fn validate(&self) -> Result<(), LeaseConfigError> {
         if self.namespace.trim().is_empty() {
             return Err(LeaseConfigError::EmptyField("namespace"));
@@ -111,8 +82,6 @@ impl LeaseElectorConfig {
         if secs < 1 || i32::try_from(secs).is_err() {
             return Err(LeaseConfigError::InvalidLeaseDuration(self.lease_duration));
         }
-        // Kubernetes Lease.spec.leaseDurationSeconds has whole-second precision;
-        // enforce renew_interval < advertised whole-second duration.
         let advertised = Duration::from_secs(secs);
         if self.renew_interval.is_zero() || self.renew_interval >= advertised {
             return Err(LeaseConfigError::InvalidRenewInterval {
@@ -135,7 +104,6 @@ impl LeaseElectorConfig {
     }
 }
 
-/// Validation failure for [`LeaseElectorConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum LeaseConfigError {
     #[error("lease elector `{0}` must not be empty")]
@@ -153,22 +121,15 @@ pub enum LeaseConfigError {
     InvalidRetryPeriod,
 }
 
-/// Shared state behind [`LeaseLeadership`].
 #[derive(Debug)]
 struct LeadershipState {
-    /// Monotonic origin that `deadline_nanos` is measured from.
     origin: Instant,
-    /// Leadership deadline as nanoseconds since `origin`; `0` means not
-    /// leading.
+    /// Nanoseconds since the monotonic `origin`. Zero means no leadership.
     deadline_nanos: AtomicU64,
 }
 
-/// Cheaply cloneable leadership handle driven by [`LeaseElector`].
-///
-/// The handle stores a local monotonic deadline rather than a flag and
-/// reports leadership only while `now < deadline`. It defaults to `false`
-/// (fail-closed) and lapses on its own once the deadline passes, even when
-/// the election task is starved, dropped, aborted, or panics.
+/// Clones share a local monotonic deadline. [`Leadership::is_leader`] starts false and can
+/// return true only while `now < deadline`, even if the election task stops being polled.
 #[derive(Clone, Debug)]
 pub struct LeaseLeadership {
     state: Arc<LeadershipState>,
@@ -181,7 +142,6 @@ impl Default for LeaseLeadership {
 }
 
 impl LeaseLeadership {
-    /// Create a handle initialized to `false` (not leading).
     pub fn new() -> Self {
         Self {
             state: Arc::new(LeadershipState {
@@ -191,7 +151,6 @@ impl LeaseLeadership {
         }
     }
 
-    /// Lead until the local monotonic `deadline`.
     fn set_deadline(&self, deadline: Instant) {
         let nanos = deadline
             .saturating_duration_since(self.state.origin)
@@ -200,12 +159,10 @@ impl LeaseLeadership {
         self.state.deadline_nanos.store(nanos, Ordering::Release);
     }
 
-    /// Stop leading immediately.
     fn clear(&self) {
         self.state.deadline_nanos.store(0, Ordering::Release);
     }
 
-    /// Whether this handle reports leadership at the monotonic instant `now`.
     fn is_leader_at(&self, now: Instant) -> bool {
         let deadline = self.state.deadline_nanos.load(Ordering::Acquire);
         let elapsed = now.saturating_duration_since(self.state.origin).as_nanos();
@@ -219,8 +176,7 @@ impl Leadership for LeaseLeadership {
     }
 }
 
-/// Clears a [`LeaseLeadership`] handle when dropped, so cancelling or
-/// panicking out of [`LeaseElector::run`] never leaves leadership set.
+/// Clear leadership even if `LeaseElector::run` is cancelled or panics.
 struct ClearOnDrop(LeaseLeadership);
 
 impl Drop for ClearOnDrop {
@@ -229,7 +185,7 @@ impl Drop for ClearOnDrop {
     }
 }
 
-/// Whether `lease` is currently held by `holder_identity`.
+/// Checks for a matching nonempty holder identity without testing expiry.
 pub fn is_held_by(lease: &Lease, holder_identity: &str) -> bool {
     !holder_identity.is_empty()
         && lease
@@ -239,7 +195,6 @@ pub fn is_held_by(lease: &Lease, holder_identity: &str) -> bool {
             == Some(holder_identity)
 }
 
-/// The parts of a `Lease` whose change proves the holder is still alive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LeaseRecord {
     holder_identity: Option<String>,
@@ -261,8 +216,6 @@ impl LeaseRecord {
         }
     }
 
-    /// Whether the record, first seen unchanged at `observed_at`, may be
-    /// acquired at `now`.
     fn is_acquirable(&self, observed_at: Instant, now: Instant) -> bool {
         if self.holder_identity.as_deref().is_none_or(str::is_empty) {
             return true;
@@ -275,33 +228,23 @@ impl LeaseRecord {
     }
 }
 
-/// Local monotonic view of a remote `Lease`, deciding when a foreign lease
-/// may be taken over without comparing wall clocks across replicas.
-///
-/// Like client-go, the holder-written `renewTime` is never compared with the
-/// local wall clock. The observer remembers the last record it saw (holder,
-/// `renewTime`, `leaseDurationSeconds`, `leaseTransitions`, and
-/// `resourceVersion`) together with the local monotonic instant it first saw
-/// that record, and treats a held lease as expired only once the record has
-/// stayed unchanged for longer than its `leaseDurationSeconds`.
-///
-/// A missing or empty `holderIdentity` (such as a gracefully released lease)
-/// and a missing or non-positive `leaseDurationSeconds` are acquirable
-/// immediately.
+/// Like client-go, time a foreign Lease from the first local monotonic observation of the
+/// unchanged record. Never compare `renewTime` to the local wall clock. Changes to the holder,
+/// renewal time, duration, transition count or `resourceVersion` restart the timer.
+/// A missing or empty holder or a missing or nonpositive duration allows immediate acquisition.
+/// Otherwise takeover requires the record to stay unchanged for longer than `leaseDurationSeconds`,
+/// even without `renewTime`.
 #[derive(Debug, Clone, Default)]
 pub struct LeaseObserver {
     last: Option<(LeaseRecord, Instant)>,
 }
 
 impl LeaseObserver {
-    /// Create an observer that has not seen any lease yet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record `lease` as observed at the monotonic instant `now` and report
-    /// whether it is expired or unclaimed and therefore eligible for
-    /// acquisition.
+    /// Record the Lease at monotonic `now` and report whether it can be acquired.
     pub fn observe(&mut self, lease: &Lease, now: Instant) -> bool {
         let record = LeaseRecord::of(lease);
         let observed_at = match &self.last {
@@ -319,10 +262,9 @@ impl LeaseObserver {
     }
 }
 
-/// Local monotonic leadership deadline for a write that started at
-/// `attempt_started` and finished at `finished`, or `None` when the write
-/// finished on or after that deadline (or it overflows) and leadership must
-/// be refused.
+/// Anchor expiry to the start of the attempt, before `create` or `replace`, so network delay
+/// cannot extend leadership past possible takeover. Refuse leadership on overflow or if the
+/// write finishes at or after expiry.
 fn leadership_deadline(
     attempt_started: Instant,
     finished: Instant,
@@ -333,15 +275,12 @@ fn leadership_deadline(
         .filter(|deadline| finished < *deadline)
 }
 
-/// Time left before `deadline` at `now`, or `None` once it has passed and the
-/// leader must step down.
 fn time_left(deadline: Instant, now: Instant) -> Option<Duration> {
     let left = deadline.saturating_duration_since(now);
     (!left.is_zero()).then_some(left)
 }
 
-/// Coarse class of a Kubernetes API failure, used to pick a log level and to
-/// rate-limit repeated warnings.
+/// Group acquisition failures to rate-limit warnings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApiFailure {
     /// Lost an optimistic-concurrency race (`409 Conflict` / `AlreadyExists`).
@@ -366,16 +305,14 @@ impl ApiFailure {
     }
 }
 
-/// Rate limiter for acquisition warnings: warns only when the failure class
-/// changes, so a standby retrying every `retry_period` does not flood logs.
+/// Warn once per failure class until it changes or a clean round trip resets it.
+/// Expected contention neither warns nor changes the remembered class.
 #[derive(Debug, Default)]
 struct WarnOnChange {
     last: Option<ApiFailure>,
 }
 
 impl WarnOnChange {
-    /// Whether `failure` should be logged at `warn!` (otherwise `debug!`).
-    /// Expected contention never warns.
     fn should_warn(&mut self, failure: ApiFailure) -> bool {
         if failure == ApiFailure::Contention {
             return false;
@@ -383,23 +320,20 @@ impl WarnOnChange {
         self.last.replace(failure) != Some(failure)
     }
 
-    /// Forget the last failure after a clean round trip.
     fn reset(&mut self) {
         self.last = None;
     }
 }
 
-/// State carried across acquisition attempts while standby.
 #[derive(Debug, Default)]
 struct AcquireState {
     observer: LeaseObserver,
     warnings: WarnOnChange,
 }
 
-/// Build a `Lease` payload to acquire leadership — either creating a fresh
-/// `Lease` (`existing = None`) or taking over an expired/released one
-/// (`existing = Some(...)`), preserving `resourceVersion` for optimistic
-/// concurrency and incrementing `leaseTransitions` on takeover.
+/// Pass `None` for creation. Preserve `resourceVersion` on replacement for optimistic concurrency.
+/// Taking over an expired or released Lease increments `leaseTransitions` up to `i32::MAX`.
+/// Reacquiring as the same holder keeps any `acquireTime` without incrementing the count.
 pub fn build_acquire_lease(
     existing: Option<&Lease>,
     config: &LeaseElectorConfig,
@@ -448,9 +382,7 @@ pub fn build_acquire_lease(
     }
 }
 
-/// Build a `Lease` payload renewing our existing leadership, extending
-/// `renewTime` while preserving `acquireTime`, `leaseTransitions`, and
-/// `resourceVersion`.
+/// Build a renewal for our Lease. Keep `resourceVersion`, `leaseTransitions` and any `acquireTime`.
 pub fn build_renew_lease(current: &Lease, config: &LeaseElectorConfig, now: Timestamp) -> Lease {
     let mut next = current.clone();
     next.metadata.name = Some(config.lease_name.clone());
@@ -466,12 +398,9 @@ pub fn build_renew_lease(current: &Lease, config: &LeaseElectorConfig, now: Time
     next
 }
 
-/// Build a graceful-shutdown release payload clearing `holderIdentity` and
-/// setting `leaseDurationSeconds = 1` so standby replicas can take over
-/// immediately. Kubernetes rejects `leaseDurationSeconds <= 0` (`422`), so
-/// like client-go this writes the smallest valid value; the cleared holder
-/// alone makes the lease acquirable. Returns `None` if `current` is not held
-/// by `holder_identity`.
+/// Return `None` unless `holder_identity` holds `current`. Clearing the holder permits immediate
+/// takeover. Like client-go, set `leaseDurationSeconds` to 1 because Kubernetes rejects
+/// nonpositive values (HTTP 422).
 pub fn build_release_lease(
     current: &Lease,
     holder_identity: &str,
@@ -488,7 +417,6 @@ pub fn build_release_lease(
     Some(next)
 }
 
-/// Kubernetes `Lease` leader election loop.
 #[derive(Debug)]
 pub struct LeaseElector {
     config: LeaseElectorConfig,
@@ -496,8 +424,6 @@ pub struct LeaseElector {
 }
 
 impl LeaseElector {
-    /// Validate `config` and construct an elector paired with its fail-closed
-    /// [`LeaseLeadership`] handle.
     pub fn new(config: LeaseElectorConfig) -> Result<(Self, LeaseLeadership), LeaseConfigError> {
         config.validate()?;
         let leadership = LeaseLeadership::new();
@@ -518,18 +444,14 @@ impl LeaseElector {
         self.leadership.clone()
     }
 
-    /// Run leader election until `shutdown` completes.
-    ///
-    /// Always clears [`LeaseLeadership`] when it stops, including when the
-    /// future is dropped, aborted, or panics, and attempts a best-effort
-    /// lease release when stepping down on `shutdown`. Independently, the
-    /// handle lapses on its own at the local lease deadline if this future
-    /// stops being polled.
+    /// Run until `shutdown` completes. Clear leadership on conflicts (409), API errors, timeouts,
+    /// missed renewal deadlines and exit, including drop, abort or panic. On graceful shutdown,
+    /// clear leadership before trying to release the held Lease for prompt takeover.
+    /// See [`LeaseLeadership`] for expiry if polling stops.
     pub async fn run(self, client: Client, shutdown: impl Future<Output = ()>) {
         let _clear_on_exit = ClearOnDrop(self.leadership.clone());
         let api: Api<Lease> = Api::namespaced(client, &self.config.namespace);
         let lease_ttl = self.config.effective_lease_duration();
-        // The held lease and the local monotonic deadline it is valid until.
         let mut held: Option<(Lease, Instant)> = None;
         let mut acquire = AcquireState::default();
         tokio::pin!(shutdown);
@@ -537,8 +459,7 @@ impl LeaseElector {
         loop {
             let Some((current, deadline)) = held.take() else {
                 self.leadership.clear();
-                // Bound the whole attempt: the shared client may have no read
-                // timeout, and a hung connection must not delay failover.
+                // The shared client may lack a read timeout. Bound the whole attempt for failover.
                 let acquired = tokio::select! {
                     biased;
                     () = &mut shutdown => return,
@@ -655,8 +576,7 @@ impl LeaseElector {
         }
     }
 
-    /// One acquisition attempt. Returns the acquired lease and the local
-    /// monotonic deadline its leadership is valid until.
+    /// On success the instant is the local monotonic leadership deadline.
     async fn try_acquire(
         &self,
         api: &Api<Lease>,
@@ -682,7 +602,6 @@ impl LeaseElector {
             Some(ref current) => {
                 let acquirable = state.observer.observe(current, observed_at);
                 if !acquirable && !is_held_by(current, &self.config.holder_identity) {
-                    // Healthy foreign leader: the API round trip succeeded.
                     state.warnings.reset();
                     return None;
                 }
@@ -714,8 +633,6 @@ impl LeaseElector {
         }
     }
 
-    /// Log an acquisition failure: expected contention and repeats of the
-    /// previous failure at `debug!`, anything new at `warn!`.
     fn report_acquire_error(&self, warnings: &mut WarnOnChange, op: &str, err: &kube::Error) {
         if warnings.should_warn(ApiFailure::of(err)) {
             warn!(
@@ -753,12 +670,9 @@ impl LeaseElector {
         }
     }
 
-    /// Release `current` if we still hold it. Returns whether a release was
-    /// written.
-    ///
-    /// A renewal racing shutdown may already have bumped `resourceVersion`
-    /// server-side, so on `409 Conflict` the lease is re-read and, if still
-    /// held by us, released once more against the fresh object.
+    /// Report whether release was written. A renewal racing shutdown may have advanced
+    /// `resourceVersion` on the server. On a 409 conflict, reread and retry once against
+    /// the fresh Lease only if we still hold it.
     async fn release(&self, api: &Api<Lease>, current: &Lease) -> Result<bool, kube::Error> {
         let holder = self.config.holder_identity.as_str();
         let pp = PostParams::default();
@@ -846,7 +760,6 @@ mod tests {
             Err(LeaseConfigError::InvalidRenewInterval { .. })
         ));
 
-        // The error reports the whole-second duration actually compared.
         let mut c = cfg();
         c.lease_duration = Duration::from_millis(1500);
         c.renew_interval = Duration::from_millis(1200);
@@ -889,7 +802,6 @@ mod tests {
         assert!(!handle.is_leader_at(deadline));
         assert!(!handle.is_leader_at(deadline + secs(60)));
 
-        // A deadline at or before the handle's origin never reports leadership.
         handle.set_deadline(start - secs(1));
         assert!(!handle.is_leader_at(start));
     }
@@ -916,8 +828,6 @@ mod tests {
         assert!(futures::poll!(leading.as_mut()).is_pending());
         assert!(handle.is_leader());
 
-        // Dropping the pending future (as `select!` or `JoinHandle::abort`
-        // would) runs the guard and clears leadership.
         drop(leading);
         assert!(!handle.is_leader());
     }
@@ -926,17 +836,13 @@ mod tests {
     fn observer_times_takeover_from_local_observation_not_holder_clock() {
         let start = Instant::now();
 
-        // Holder's clock is an hour behind: its renewTime looks long expired
-        // to a wall-clock comparison, but the record was only just observed.
+        // Simulate a holder clock an hour behind, then an hour ahead.
         let behind = build_acquire_lease(None, &cfg(), ts(1_000));
         let mut observer = LeaseObserver::new();
         assert!(!observer.observe(&behind, start));
         assert!(!observer.observe(&behind, start + secs(15)));
         assert!(observer.observe(&behind, start + secs(16)));
 
-        // Holder's clock is an hour ahead: its renewTime looks far in the
-        // future, but failover still happens one lease duration after the
-        // record stops changing.
         let ahead = build_acquire_lease(None, &cfg(), ts(1_000 + 7_200));
         let mut observer = LeaseObserver::new();
         assert!(!observer.observe(&ahead, start));
@@ -951,19 +857,16 @@ mod tests {
         let mut observer = LeaseObserver::new();
         assert!(!observer.observe(&lease, start));
 
-        // A renewal (new renewTime + resourceVersion) restarts the clock.
         let mut renewed = build_renew_lease(&lease, &cfg(), ts(1_010));
         renewed.metadata.resource_version = Some("2".to_string());
         assert!(!observer.observe(&renewed, start + secs(10)));
         assert!(!observer.observe(&renewed, start + secs(25)));
         assert!(observer.observe(&renewed, start + secs(26)));
 
-        // A write that only bumps resourceVersion also counts as a change.
         let mut touched = renewed.clone();
         touched.metadata.resource_version = Some("3".to_string());
         assert!(!observer.observe(&touched, start + secs(27)));
 
-        // Reset forgets the observation entirely.
         observer.reset();
         assert!(!observer.observe(&touched, start + secs(100)));
     }
@@ -987,7 +890,6 @@ mod tests {
         missing.spec.as_mut().unwrap().lease_duration_seconds = None;
         assert!(observer.observe(&missing, now));
 
-        // A held lease without renewTime is still timed by observation.
         let mut no_renew = held;
         no_renew.spec.as_mut().unwrap().renew_time = None;
         let mut observer = LeaseObserver::new();
@@ -1000,12 +902,10 @@ mod tests {
         let start = Instant::now();
         let ttl = secs(15);
 
-        // A write finishing before attempt_started + ttl leads until then.
         assert_eq!(
             leadership_deadline(start, start + secs(3), ttl),
             Some(start + ttl)
         );
-        // A write finishing at or after that deadline is refused.
         assert_eq!(leadership_deadline(start, start + ttl, ttl), None);
         assert_eq!(leadership_deadline(start, start + secs(20), ttl), None);
 
@@ -1062,7 +962,6 @@ mod tests {
         assert_eq!(spec_a.acquire_time, Some(MicroTime(ts(1_000))));
         assert_eq!(spec_a.renew_time, Some(MicroTime(ts(1_000))));
 
-        // Takeover by pod-b increments lease_transitions and keeps resourceVersion.
         let cfg_b = LeaseElectorConfig::new("smg-system", "smg-gateway-api", "smg-pod-b");
         let lease_b = build_acquire_lease(Some(&lease_a), &cfg_b, ts(1_020));
         assert_eq!(lease_b.metadata.resource_version.as_deref(), Some("42"));
@@ -1072,7 +971,6 @@ mod tests {
         assert_eq!(spec_b.acquire_time, Some(MicroTime(ts(1_020))));
         assert_eq!(spec_b.renew_time, Some(MicroTime(ts(1_020))));
 
-        // Re-acquiring by the same holder keeps lease_transitions and acquire_time.
         let reacquired_b = build_acquire_lease(Some(&lease_b), &cfg_b, ts(1_025));
         let spec_b2 = reacquired_b.spec.as_ref().unwrap();
         assert_eq!(spec_b2.lease_transitions, Some(1));
@@ -1101,18 +999,15 @@ mod tests {
         let mut held = build_acquire_lease(None, &cfg(), ts(1_000));
         held.metadata.resource_version = Some("99".to_string());
 
-        // Another replica cannot build a release payload for pod-a's lease.
         assert!(build_release_lease(&held, "smg-pod-b", ts(1_005)).is_none());
 
         let released = build_release_lease(&held, "smg-pod-a", ts(1_005)).unwrap();
         assert_eq!(released.metadata.resource_version.as_deref(), Some("99"));
         let spec = released.spec.as_ref().unwrap();
         assert_eq!(spec.holder_identity, None);
-        // Kubernetes rejects leaseDurationSeconds <= 0; release with 1 like client-go.
         assert_eq!(spec.lease_duration_seconds, Some(1));
         assert!(LeaseObserver::new().observe(&released, Instant::now()));
 
-        // Standby replica taking over the released lease increments transitions.
         let cfg_b = LeaseElectorConfig::new("smg-system", "smg-gateway-api", "smg-pod-b");
         let taken = build_acquire_lease(Some(&released), &cfg_b, ts(1_006));
         assert_eq!(taken.spec.as_ref().unwrap().lease_transitions, Some(1));
