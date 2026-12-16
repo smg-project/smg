@@ -208,6 +208,18 @@ impl<O> Default for RequestRegistry<O> {
 }
 
 impl<O: EngineOutput> RequestRegistry<O> {
+    /// Keep pre-enqueue shutdown distinct from a stream lost after admission.
+    fn ensure_open(&self) -> Result<()> {
+        let Some(cause) = &self.closed else {
+            return Ok(());
+        };
+        let message = match cause.as_ref() {
+            Error::ClientClosed { message } => message.clone(),
+            other => other.to_string(),
+        };
+        Err(Error::ClientClosed { message })
+    }
+
     /// Register a new request of `prompt_tokens`, reported by the engine on
     /// every step or at intervals (`every_step`), returning the receiver for
     /// its output stream. The busy period and the every-step count start
@@ -219,11 +231,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         prompt_tokens: u64,
         every_step: bool,
     ) -> Result<OutputReceiver<O>> {
-        if self.closed.is_some() {
-            return Err(Error::ClientClosed {
-                message: "client is shutting down".to_string(),
-            });
-        }
+        self.ensure_open()?;
         if self.requests.contains_key(&request_id) || self.retry_ids.contains_key(&request_id) {
             return Err(Error::DuplicateRequestId { request_id });
         }
@@ -423,13 +431,6 @@ impl<O: EngineOutput> RequestRegistry<O> {
         let _ = entry.sender.send(Ok(output));
     }
 
-    fn progress(&self, id: &str) -> RequestProgress {
-        self.requests
-            .get(id)
-            .map(|entry| entry.progress)
-            .unwrap_or_default()
-    }
-
     /// Attempt id of the currently registered request, if any.
     fn attempt_of(&self, request_id: &str) -> u64 {
         self.requests
@@ -467,13 +468,6 @@ impl<O: EngineOutput> RequestRegistry<O> {
             if self.is_queued_for_engine(request_id, received_at) {
                 self.retire(request_id);
             }
-        }
-    }
-
-    /// Remove finished/aborted request ids unconditionally (local abort/rollback).
-    fn remove_all<'a>(&mut self, request_ids: impl IntoIterator<Item = &'a str>) {
-        for request_id in request_ids {
-            self.retire(request_id);
         }
     }
 
@@ -530,11 +524,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
 
     /// Register a utility call, returning the receiver its reply resolves.
     fn register_utility(&mut self, call_id: i64) -> Result<oneshot::Receiver<Result<OpaqueValue>>> {
-        if self.closed.is_some() {
-            return Err(Error::ClientClosed {
-                message: "client is shutting down".to_string(),
-            });
-        }
+        self.ensure_open()?;
         let (sender, receiver) = oneshot::channel();
         self.utility_calls.insert(call_id, sender);
         Ok(receiver)
@@ -619,6 +609,14 @@ struct PendingAbort {
     admitted_at: Option<Instant>,
 }
 
+/// Only explicit cancels name a caller id. Internal events own a particular
+/// wire attempt and must not retire a later use of the same id.
+enum Cancellation {
+    Explicit,
+    StreamDropped(u64),
+    Rollback { attempt: u64, abort: bool },
+}
+
 /// Where a local cancellation recorded its pending-abort state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AbortRecorded {
@@ -673,6 +671,16 @@ impl IdFilter {
     }
 }
 
+/// A reservation can delay publishing an idle report until the Add is
+/// either admitted (discard the report) or withdrawn (publish it).
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Idle {
+    #[default]
+    Unknown,
+    AwaitingReservation,
+    Confirmed,
+}
+
 /// Per-rank in-flight, abort, and idle-KV accounting inside `RoutingState`.
 #[derive(Default)]
 struct RankAccounting {
@@ -722,14 +730,7 @@ struct RankAccounting {
     /// Preserves measured `kv_cache_usage` while idle until the engine reports
     /// `kv_cache_usage == 0.0` or resets.
     kv_pinned_by_transfer: bool,
-    /// Whether all handed requests retired with no pending aborts or transfer
-    /// pin; read on demand by `Client::engine_load` to surface
-    /// `active_kv_usage = Some(0.0)`.
-    confirmed_idle: bool,
-    /// Deferred idle confirmation recorded while only unhanded reservations
-    /// remain in `inflight`; promoted to `confirmed_idle` if those reservations
-    /// roll back pre-enqueue, or cleared once any request is handed or active.
-    pending_idle_confirm: bool,
+    idle: Idle,
     /// Receipt instant and zero-KV flag of the last clean `(0, 0)` report while
     /// no handed work remained; re-checked if the input writer publishes
     /// `admitted_at` after the engine's idle reply arrived.
@@ -786,8 +787,7 @@ impl RankAccounting {
         progress: RequestProgress,
         now: Instant,
     ) -> AbortRecorded {
-        self.confirmed_idle = false;
-        self.pending_idle_confirm = false;
+        self.idle = Idle::Unknown;
         self.next_abort_gen = self.next_abort_gen.saturating_add(1);
         let abort_gen = self.next_abort_gen;
         // While a live Add is running it blocks reconciliation. Only need its
@@ -985,7 +985,7 @@ impl RankAccounting {
 
     /// Re-run reconciliation against a stats-only `(0, 0)` snapshot that
     /// arrived while the writer was publishing `admitted_at`.
-    /// Returns `true` when `confirmed_idle` transitions to `true`.
+    /// Returns `true` if the rank becomes idle.
     fn reconcile_cached_idle(&mut self, cache_window: Duration) -> bool {
         let Some((idle_at, zero_kv)) = self.last_idle_report else {
             return false;
@@ -1001,16 +1001,25 @@ impl RankAccounting {
         if zero_kv {
             self.release_leases();
         }
-        if self.is_pending_aborts_empty() && !self.kv_pinned_by_transfer {
-            if self.inflight.is_empty() {
-                let changed = !self.confirmed_idle;
-                self.confirmed_idle = true;
-                self.pending_idle_confirm = false;
-                return changed;
-            }
-            self.pending_idle_confirm = true;
+        self.confirm_idle()
+    }
+
+    /// Apply idle evidence from a completion, a fresh or cached idle report,
+    /// or the rollback of the last reservation. Return whether loads changed.
+    fn confirm_idle(&mut self) -> bool {
+        if self.idle == Idle::Confirmed
+            || !self.is_pending_aborts_empty()
+            || self.kv_pinned_by_transfer
+        {
+            return false;
         }
-        false
+        if self.inflight.is_empty() {
+            self.idle = Idle::Confirmed;
+            true
+        } else {
+            self.idle = Idle::AwaitingReservation;
+            false
+        }
     }
 
     /// Whether no locally aborted request awaits engine acknowledgement or
@@ -1552,21 +1561,10 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
         if retains_kv {
             rank.kv_pinned_by_transfer = true;
-            rank.confirmed_idle = false;
-            rank.pending_idle_confirm = false;
+            rank.idle = Idle::Unknown;
         }
-        let mark_idle = handed_empty
-            && !live_aborted
-            && (matched_finish || raw_counts == Some((0, 0)))
-            && rank.is_pending_aborts_empty()
-            && !rank.kv_pinned_by_transfer;
-        if mark_idle {
-            if inflight_empty {
-                rank.confirmed_idle = true;
-                rank.pending_idle_confirm = false;
-            } else {
-                rank.pending_idle_confirm = true;
-            }
+        if handed_empty && !live_aborted && (matched_finish || raw_counts == Some((0, 0))) {
+            rank.confirm_idle();
         }
         if inflight_empty && matched_finish {
             if let Some(load) = routing.load.get_mut(&engine_index) {
@@ -1575,12 +1573,8 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
-    /// Retire one locally cancelled or failed request from the rank named by
-    /// `engine_id`, if it has one. When `progress` is supplied and the
-    /// request was still in flight, clear `confirmed_idle` and record the id in
-    /// bounded `pending_aborts` (plus `transfer_backed_aborts` if transfer-backed);
-    /// on pre-enqueue failure, preserve any
-    /// `confirmed_idle` established by earlier completions.
+    /// Record a pending abort when the engine may hold the Add. A local
+    /// rollback instead preserves idle evidence from earlier completions.
     fn release_one(
         &self,
         engine_id: &EngineId,
@@ -1601,12 +1595,8 @@ impl<P: EngineProtocol> ClientInner<P> {
             }
         }
         if rank.inflight.is_empty() {
-            if progress.is_none()
-                && std::mem::take(&mut rank.pending_idle_confirm)
-                && rank.is_pending_aborts_empty()
-                && !rank.kv_pinned_by_transfer
-            {
-                rank.confirmed_idle = true;
+            if progress.is_none() && rank.idle == Idle::AwaitingReservation {
+                rank.confirm_idle();
             }
             if let Some(load) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
@@ -1680,8 +1670,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                     if let Some(entry) = rank.inflight.get_mut(request_id) {
                         if entry.seq == seq {
                             entry.admitted_at = Some(at);
-                            cleared_idle = std::mem::replace(&mut rank.confirmed_idle, false);
-                            rank.pending_idle_confirm = false;
+                            cleared_idle = rank.idle == Idle::Confirmed;
+                            rank.idle = Idle::Unknown;
                             rank.last_idle_report = None;
                         }
                     }
@@ -1760,12 +1750,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             // An explicit abort may retire this attempt during encoding. Order
             // the ownership check and enqueue together against that abort.
             let mut registry = self.registry.lock();
-            if let Some(cause) = &registry.closed {
-                // Managed owners can release unsubmitted work on ClientClosed.
-                return Err(Error::ClientClosed {
-                    message: cause.to_string(),
-                });
-            }
+            registry.ensure_open()?;
             let Some(entry) = registry
                 .requests
                 .get_mut(&request_id)
@@ -2192,6 +2177,72 @@ impl<P: EngineProtocol> ClientInner<P> {
         }
     }
 
+    /// Retire the registration and its rank reservation together. Keep the
+    /// registry locked until any Abort is queued so a retry cannot overtake it.
+    fn cancel_request(
+        &self,
+        engine_id: &EngineId,
+        id: &str,
+        cause: Cancellation,
+    ) -> Result<Option<oneshot::Receiver<Result<()>>>> {
+        let mut registry = self.registry.lock();
+        let wire = match cause {
+            Cancellation::Explicit => registry.retry_ids.get(id).cloned(),
+            _ => None,
+        };
+        let id = wire.as_deref().unwrap_or(id);
+        let entry = registry.requests.get(id);
+        let progress = entry.map(|e| e.progress).unwrap_or_default();
+        let abort = match cause {
+            Cancellation::Explicit => {
+                // A delayed abort for a different connected rank is stale.
+                // An unknown peer is a transport error even for a live id.
+                let target = self
+                    .engines
+                    .iter()
+                    .position(|e| e.engine_id == *engine_id)
+                    .ok_or(zeromq::ZmqError::Other("abort target is not connected"))?;
+                if entry
+                    .and_then(|e| e.engine_position)
+                    .is_some_and(|pos| pos != target)
+                {
+                    return Ok(None);
+                }
+                // An unregistered id may still need a wire abort. An Add
+                // still being encoded can be withdrawn entirely locally.
+                entry.is_none_or(|e| e.enqueued)
+            }
+            Cancellation::StreamDropped(attempt) => {
+                if entry.is_none_or(|e| e.attempt != attempt) {
+                    return Ok(None);
+                }
+                true
+            }
+            Cancellation::Rollback { attempt, abort } => {
+                // Shutdown may drain a parked submit whose Add is still queued.
+                if entry.is_none_or(|e| e.attempt != attempt)
+                    && !registry.drained_attempts.remove(&attempt)
+                {
+                    return Ok(None);
+                }
+                abort
+            }
+        };
+        let recorded = self.release_one(engine_id, id, abort.then_some(progress));
+        let (tx, done) = (abort && matches!(cause, Cancellation::Explicit))
+            .then(oneshot::channel)
+            .unzip();
+        let queued = if abort {
+            self.queue_abort(engine_id, id, recorded, tx)
+        } else {
+            Ok(())
+        };
+        registry.retire(id);
+        drop(registry);
+        self.loads_moved();
+        queued.map(|()| done)
+    }
+
     /// Serialize abort enqueue and its sequence stamp with rank reservations.
     /// A later Add must see the abort's sequence even if the caller stops polling.
     fn queue_abort(
@@ -2536,7 +2587,7 @@ impl<P: EngineProtocol> Client<P> {
         if routing
             .ranks
             .get(&engine_index)
-            .is_some_and(|rank| rank.confirmed_idle)
+            .is_some_and(|rank| rank.idle == Idle::Confirmed)
         {
             load.active_kv_usage = Some(0.0);
         }
@@ -2823,7 +2874,7 @@ impl<P: EngineProtocol> Client<P> {
             ) {
                 Ok(selected) => selected,
                 Err(error) => {
-                    registry.remove_all([request_id.as_str()]);
+                    registry.retire(&request_id);
                     return Err(error);
                 }
             };
@@ -2914,41 +2965,17 @@ impl<P: EngineProtocol> Client<P> {
         })
     }
 
-    /// Explicitly abort an in-flight request.
+    /// Explicitly abort an in-flight request on its selected engine.
+    /// A different connected engine is a no-op so a delayed abort cannot
+    /// cancel a retry on another rank. An unknown engine returns an error.
     pub async fn abort(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
-        let (tx, done) = oneshot::channel();
-        let queued = {
-            let mut registry = self.inner.registry.lock();
-            let wire = registry.retry_ids.get(request_id).cloned();
-            let request_id = wire.as_deref().unwrap_or(request_id);
-            let entry = registry.requests.get(request_id);
-            if let Some(position) = entry.and_then(|e| e.engine_position) {
-                // A repeated abort for the original rank must not retire a
-                // same-id retry that is now running on a different engine.
-                if self.inner.engines[position].engine_id != *engine_id {
-                    return Ok(());
-                }
-            }
-            if entry.is_some_and(|e| !e.enqueued) {
-                // Nothing to abort on the engine or reconcile on a later batch.
-                self.inner.release_one(engine_id, request_id, None);
-                registry.remove_all([request_id]);
-                drop(registry);
-                self.inner.loads_moved();
-                return Ok(());
-            }
-            let recorded =
-                self.inner
-                    .release_one(engine_id, request_id, Some(registry.progress(request_id)));
-            let queued = self
-                .inner
-                .queue_abort(engine_id, request_id, recorded, Some(tx));
-            registry.remove_all([request_id]);
-            queued
-        };
-        self.inner.loads_moved();
-        queued?;
-        self.inner.await_writes([done]).await
+        if let Some(done) =
+            self.inner
+                .cancel_request(engine_id, request_id, Cancellation::Explicit)?
+        {
+            self.inner.await_writes([done]).await?;
+        }
+        Ok(())
     }
 
     /// Hand one engine a notice under the protocol's add frame: a message of
@@ -3345,8 +3372,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 if let Some(load) = batch.load {
                     if let Some(rank) = routing.ranks.get_mut(&batch.engine_index) {
                         if load.num_running > 0 || load.num_waiting > 0 {
-                            rank.confirmed_idle = false;
-                            rank.pending_idle_confirm = false;
+                            rank.idle = Idle::Unknown;
                             rank.last_idle_report = None;
                         }
                     }
@@ -3465,28 +3491,13 @@ impl<P: EngineProtocol> Dispatcher<P> {
     /// routing the output of every rank. The input writer reports a write
     /// that failed.
     fn forward_abort(&self, engine_id: EngineId, request_id: String, attempt: u64) {
-        let mut registry = self.inner.registry.lock();
-        if registry
-            .requests
-            .get(&request_id)
-            .is_none_or(|entry| entry.attempt != attempt)
-        {
-            return;
-        }
-        let recorded = self.inner.release_one(
+        if let Err(error) = self.inner.cancel_request(
             &engine_id,
             &request_id,
-            Some(registry.progress(&request_id)),
-        );
-        if let Err(error) = self
-            .inner
-            .queue_abort(&engine_id, &request_id, recorded, None)
-        {
+            Cancellation::StreamDropped(attempt),
+        ) {
             warn!(%error, %request_id, "failed to queue abort");
         }
-        registry.remove_all([request_id.as_str()]);
-        drop(registry);
-        self.inner.loads_moved();
     }
 
     /// The watchdog's tick. The engine's unexplained silence is its in-flight
@@ -3732,30 +3743,16 @@ impl<P: EngineProtocol> SubmitGuard<'_, P> {
     /// later read the add frame.
     fn take_back(&mut self, abort: bool) {
         self.armed = false;
-        let mut registry = self.inner.registry.lock();
-        // A fast terminal can retire this attempt before submit resumes.
-        // After shutdown the writer may still deliver an Add that was in flight.
-        if registry.attempt_of(&self.request_id) != self.attempt
-            && !registry.drained_attempts.remove(&self.attempt)
-        {
-            return;
-        }
-        let recorded = self.inner.release_one(
+        if let Err(error) = self.inner.cancel_request(
             &self.engine_id,
             &self.request_id,
-            abort.then(|| registry.progress(&self.request_id)),
-        );
-        if abort {
-            if let Err(error) =
-                self.inner
-                    .queue_abort(&self.engine_id, &self.request_id, recorded, None)
-            {
-                warn!(%error, request_id = %self.request_id, "failed to queue rollback abort");
-            }
+            Cancellation::Rollback {
+                attempt: self.attempt,
+                abort,
+            },
+        ) {
+            warn!(%error, request_id = %self.request_id, "failed to queue rollback abort");
         }
-        registry.remove_all([self.request_id.as_str()]);
-        drop(registry);
-        self.inner.loads_moved();
     }
 
     /// The submit completed: the stream takes the request over.

@@ -762,6 +762,20 @@ async fn retiring_one_request_twice_frees_only_its_own_slot() {
     engines[0].recv().await.unwrap();
     engines[0].recv().await.unwrap();
 
+    // A missing engine is an error. A stale cancel for a connected peer
+    // is harmless. Neither can consume the real registration.
+    assert!(matches!(
+        client
+            .abort(&EngineId::from_engine_index(99), "doomed")
+            .await,
+        Err(Error::Transport(_))
+    ));
+    client
+        .abort(&engines_id(&client, 1), "doomed")
+        .await
+        .unwrap();
+    assert!(client.inner.routing.lock().has_inflight("doomed"));
+
     // Drop races the explicit abort. Only the first retirement sends a frame.
     client
         .abort(&engines_id(&client, 0), "doomed")
@@ -801,6 +815,53 @@ fn pd_request(id: &str, rank: u32, receive: bool) -> EngineCoreRequest {
     )]));
     req.sampling_params = Some(sp);
     req
+}
+
+async fn send_finish_with_kv(
+    engine: &mut MockEngine,
+    id: impl Into<FrameStr>,
+    token: u32,
+    num_running_reqs: u64,
+    kv_cache_usage: f64,
+) {
+    let batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        outputs: vec![EngineCoreOutput {
+            request_id: id.into(),
+            new_token_ids: vec![token],
+            finish_reason: Some(EngineCoreFinishReason::Stop),
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs,
+            kv_cache_usage,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&batch).unwrap())])
+        .await
+        .unwrap();
+}
+
+async fn send_idle_kv(
+    engine: &mut MockEngine,
+    client: &EngineCoreClient,
+    kv_cache_usage: f64,
+) -> EngineLoad {
+    send_batch_and_wait_kv(
+        engine,
+        client,
+        RequestBatchOutputs {
+            scheduler_stats: Some(SchedulerStats {
+                kv_cache_usage,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        kv_cache_usage,
+    )
+    .await
 }
 
 async fn send_batch_and_wait_kv(
@@ -1064,22 +1125,7 @@ async fn an_emptied_rank_sheds_its_stale_queue_counts() {
 
     // A stats-only batch arriving while the rank is confirmed idle must
     // preserve active_kv_usage == Some(0.0) instead of reverting to resident KV.
-    let after_stats = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.61,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.61,
-    )
-    .await;
+    let after_stats = send_idle_kv(&mut engines[0], &client, 0.61).await;
     assert_eq!(
         after_stats.active_kv_usage,
         Some(0.0),
@@ -1163,27 +1209,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
         .await
         .unwrap();
     engines[0].recv_request().await.unwrap();
-    let busy_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "after-abort-busy".into(),
-            new_token_ids: vec![12],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 1,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.49,
-            ..Default::default()
-        }),
-        finished_requests: None,
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&busy_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "after-abort-busy", 12, 1, 0.49).await;
     while still_busy.next().await.is_some() {}
     assert_eq!(
         client
@@ -1242,22 +1268,7 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
 
     // An explicit post-commit `(0, 0)` stats-only batch reconciles pending
     // aborts on vLLM DP=1 and zeroes active KV while preserving cached KV.
-    let reconciled = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.48,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.48,
-    )
-    .await;
+    let reconciled = send_idle_kv(&mut engines[0], &client, 0.48).await;
     assert_eq!(
         (reconciled.kv_cache_usage, reconciled.active_kv_usage),
         (0.48, Some(0.0)),
@@ -1416,22 +1427,7 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
 
     // Once the engine reports zero KV occupancy after transfer completes, the
     // pin clears and idle active KV returns `Some(0.0)`.
-    let unpinned = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.0,
-    )
-    .await;
+    let unpinned = send_idle_kv(&mut engines[0], &client, 0.0).await;
     assert_eq!(
         (unpinned.kv_cache_usage, unpinned.active_kv_usage),
         (0.0, Some(0.0)),
@@ -1509,26 +1505,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     // Reusing the unreconciled aborted prefill's ID for an ordinary unhanded
     // reservation must not let A's racing Mooncake completion lose its pin.
     client.inner.select_engine(Some(0), "pd-a", PLAIN).unwrap();
-    let b_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "older-b".into(),
-            new_token_ids: vec![1],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.0,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&b_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "older-b", 1, 0, 0.0).await;
     while b.next().await.is_some() {}
     // Roll back the unhanded ordinary retry before checking A's completion:
     // the older `(0, 0)` batch must not have deferred idle confirmation.
@@ -1589,22 +1566,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
 
     // Clear the pin via zero occupancy, then test ID reuse after a `(0, 0)`
     // idle report leaves a stale transfer_backed_aborts entry behind.
-    let _ = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.0,
-    )
-    .await;
+    let _ = send_idle_kv(&mut engines[0], &client, 0.0).await;
     let cancelled = client
         .submit(pd_prefill_request("reused-id", 0))
         .await
@@ -1613,48 +1575,14 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     observe_request(&client, "reused-id", true);
     drop(cancelled);
     engines[0].recv().await.unwrap();
-    let _ = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.35,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.35,
-    )
-    .await;
+    let _ = send_idle_kv(&mut engines[0], &client, 0.35).await;
     // Submit an ordinary (non-transfer) request reusing the same request ID.
     let mut reused = client.submit(request_for("reused-id", 0)).await.unwrap();
     let EngineInbound::Add(retry) = engines[0].recv().await.unwrap() else {
         panic!("expected retry")
     };
     assert_ne!(retry.request_id, "reused-id");
-    let reused_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: retry.request_id.into(),
-            new_token_ids: vec![5],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.36,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&reused_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], retry.request_id, 5, 0, 0.36).await;
     while reused.next().await.is_some() {}
     assert_eq!(
         client
@@ -1679,26 +1607,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         .await
         .unwrap();
     engines[0].recv_request().await.unwrap();
-    let newer_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "newer-after-pd".into(),
-            new_token_ids: vec![8],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.34,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&newer_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "newer-after-pd", 8, 0, 0.34).await;
     while newer.next().await.is_some() {}
     assert!(
         client
@@ -1726,26 +1635,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     let mut a = client.submit(request_for("req-a", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
     client.inner.select_engine(Some(0), "req-b", PLAIN).unwrap();
-    let a_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "req-a".into(),
-            new_token_ids: vec![7],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.55,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&a_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "req-a", 7, 0, 0.55).await;
     while a.next().await.is_some() {}
     assert_eq!(
         client
@@ -1781,22 +1671,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         .send_output(vec![Bytes::from(encode_msgpack(&stranger).unwrap())])
         .await
         .unwrap();
-    let _ = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.54,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.54,
-    )
-    .await;
+    let _ = send_idle_kv(&mut engines[0], &client, 0.54).await;
     assert!(
         !client.inner.routing.lock().ranks.contains_key(&99),
         "unconnected engine indices must not grow routing.ranks"
@@ -1829,22 +1704,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     // finite `abort_seq` onto `pending_aborts_overflow`.
     client.abort(&engine_id, "already-done").await.unwrap();
     let _ = engines[0].recv_request().await.unwrap();
-    let still_unqueued = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.53,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.53,
-    )
-    .await;
+    let still_unqueued = send_idle_kv(&mut engines[0], &client, 0.53).await;
     assert_eq!(
         still_unqueued.active_kv_usage, None,
         "unrelated late abort must not stamp pending_aborts_overflow"
@@ -1859,22 +1719,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     client
         .inner
         .mark_abort_admitted(&engine_id, "ovf-a", rec_a, now);
-    let one_still_unqueued = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.525,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.525,
-    )
-    .await;
+    let one_still_unqueued = send_idle_kv(&mut engines[0], &client, 0.525).await;
     assert_eq!(
         one_still_unqueued.active_kv_usage, None,
         "first of two concurrent overflow aborts must not stamp overflow while second is unqueued"
@@ -1889,22 +1734,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     client
         .inner
         .mark_abort_admitted(&engine_id, "ovf-b", rec_b, now);
-    let after_ovf = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.52,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.52,
-    )
-    .await;
+    let after_ovf = send_idle_kv(&mut engines[0], &client, 0.52).await;
     assert_eq!(
         after_ovf.active_kv_usage,
         Some(0.0),
@@ -1941,22 +1771,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     );
     let _ = engines[0].recv_request().await.unwrap();
     drop(stalled);
-    let after_timeout_abort = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.44,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.44,
-    )
-    .await;
+    let after_timeout_abort = send_idle_kv(&mut engines[0], &client, 0.44).await;
     assert_eq!(
         after_timeout_abort.active_kv_usage,
         Some(0.0),
@@ -1982,26 +1797,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         EngineInbound::Add(req) => assert_eq!(req.request_id, "fast-race"),
         other => panic!("expected Add for fast-race, got {other:?}"),
     }
-    let fast_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "fast-race".into(),
-            new_token_ids: vec![42],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.41,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engine
-        .send_output(vec![Bytes::from(encode_msgpack(&fast_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(engine, "fast-race", 42, 0, 0.41).await;
     tokio::time::timeout(TIMEOUT, async {
         loop {
             if client
@@ -2239,6 +2035,17 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
     );
 }
 
+#[test]
+fn a_closed_registry_preserves_the_original_shutdown_message() {
+    let mut registry = RequestRegistry::<EngineCoreOutput>::default();
+    registry.fail_all(Arc::new(Error::ClientClosed {
+        message: "output ended".into(),
+    }));
+    registry.fail_all(Arc::new(Error::EngineCoreDead));
+    assert!(matches!(registry.register_utility(1),
+        Err(Error::ClientClosed { message }) if message == "output ended"));
+}
+
 #[tokio::test]
 async fn explicit_abort_during_encoding_prevents_enqueue() {
     use futures::FutureExt;
@@ -2363,26 +2170,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         "retry must keep its registry entry"
     );
     // The retry's own terminal output now delivers cleanly.
-    let retry_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "retry-fence".into(),
-            new_token_ids: vec![88],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.32,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&retry_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "retry-fence", 88, 0, 0.32).await;
     let delivered = tokio::time::timeout(TIMEOUT, retry_rx.recv())
         .await
         .expect("retry output")
@@ -2418,51 +2206,13 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
     // Newer request completes with `(0, 0)` while `reuse-plain` is still encoding.
     let mut reconciler = client.submit(request_for("reconciler", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
-    let reconcile_batch = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "reconciler".into(),
-            new_token_ids: vec![1],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.35,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&reconcile_batch).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "reconciler", 1, 0, 0.35).await;
     while reconciler.next().await.is_some() {}
     // Now hand and finish the ordinary retry: KV must NOT be pinned.
     client
         .inner
         .mark_admitted(&engine_id, "reuse-plain", plain_seq, plain_attempt);
-    let plain_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "reuse-plain".into(),
-            new_token_ids: vec![2],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.36,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&plain_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "reuse-plain", 2, 0, 0.36).await;
     let _ = tokio::time::timeout(TIMEOUT, plain_rx.recv())
         .await
         .unwrap();
@@ -2498,47 +2248,9 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         EngineInbound::Add(req) => assert_eq!(req.request_id, "ooo-c"),
         other => panic!("expected Add for ooo-c, got {other:?}"),
     }
-    let c_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "ooo-c".into(),
-            new_token_ids: vec![3],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 1,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.40,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&c_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "ooo-c", 3, 1, 0.40).await;
     while req_c.next().await.is_some() {}
-    let b_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "ooo-b".into(),
-            new_token_ids: vec![4],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.39,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&b_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "ooo-b", 4, 0, 0.39).await;
     while req_b.next().await.is_some() {}
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
@@ -2568,22 +2280,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
     tokio::pin!(abort_fut);
     assert!(abort_fut.as_mut().now_or_never().is_none());
     tokio::time::timeout(TIMEOUT, gate.wait()).await.unwrap();
-    let pre_admit = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.45,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.45,
-    )
-    .await;
+    let pre_admit = send_idle_kv(&mut engines[0], &client, 0.45).await;
     assert_eq!(
         pre_admit.active_kv_usage, None,
         "stats-only (0, 0) must not reconcile an abort still blocked in the writer"
@@ -2604,22 +2301,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         other => panic!("expected Abort for writer-blocked, got {other:?}"),
     }
     drop(blocked_req);
-    let post_admit = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.46,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.46,
-    )
-    .await;
+    let post_admit = send_idle_kv(&mut engines[0], &client, 0.46).await;
     assert_eq!(
         post_admit.active_kv_usage,
         Some(0.0),
@@ -2755,22 +2437,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     // `(0, 0)` snapshot even if a control-only batch (no load/outputs, e.g.
     // utility reply or wave notice) arrives before `mark_abort_admitted`.
     let admitted_at = Instant::now();
-    let racing_idle = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.22,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.22,
-    )
-    .await;
+    let racing_idle = send_idle_kv(&mut engines[0], &client, 0.22).await;
     assert_eq!(racing_idle.active_kv_usage, None);
     client.inner.release_finished(
         BatchAccounting {
@@ -2820,46 +2487,8 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
 
     let retry_id = client.inner.registry.lock().retry_ids["seq-x"].clone();
     // Original X finishes before the blocked writer admits A or retry X2.
-    let x1_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "seq-x".into(),
-            new_token_ids: vec![5],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 1,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.30,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&x1_done).unwrap())])
-        .await
-        .unwrap();
-    let b_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "seq-b".into(),
-            new_token_ids: vec![6],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.29,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&b_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "seq-x", 5, 1, 0.30).await;
+    send_finish_with_kv(&mut engines[0], "seq-b", 6, 0, 0.29).await;
     while req_b.next().await.is_some() {}
     {
         let routing = client.inner.routing.lock();
@@ -2897,26 +2526,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     })
     .await
     .unwrap();
-    let x2_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: retry_id.into(),
-            new_token_ids: vec![9],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.28,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&x2_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], retry_id, 9, 0, 0.28).await;
     while x2_stream.next().await.is_some() {}
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
@@ -2932,22 +2542,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     client.abort(&engine_id, "ovf-z").await.unwrap();
     engines[0].recv_request().await.unwrap();
     drop(prefill_z);
-    let reconciled_z = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.33,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.33,
-    )
-    .await;
+    let reconciled_z = send_idle_kv(&mut engines[0], &client, 0.33).await;
     assert_eq!(reconciled_z.active_kv_usage, Some(0.0));
     // Submit ordinary `ovf-z`, then overflow `pending_aborts` with unrelated ids.
     let mut plain_z = client.submit(request_for("ovf-z", 0)).await.unwrap();
@@ -2964,26 +2559,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         client.inner.mark_abort_queued(&engine_id, &id, rec, now);
         client.inner.mark_abort_admitted(&engine_id, &id, rec, now);
     }
-    let plain_z_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: retry.request_id.into(),
-            new_token_ids: vec![11],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.32,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&plain_z_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], retry.request_id, 11, 0, 0.32).await;
     while plain_z.next().await.is_some() {}
     assert!(
         !client
@@ -2999,22 +2575,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
 
     // Clear overflow via stats-only `(0, 0)` before testing retry
     // completion and stale `(seq, attempt)` admission rejection.
-    let cleared_ovf = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.31,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.31,
-    )
-    .await;
+    let cleared_ovf = send_idle_kv(&mut engines[0], &client, 0.31).await;
     assert_eq!(cleared_ovf.active_kv_usage, Some(0.0));
 
     // 5. A retry completes after a delayed terminal for its predecessor.
@@ -3039,26 +2600,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         .send_output(finished_output("lb-x"))
         .await
         .unwrap();
-    let lb_x2_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: retry.request_id.into(),
-            new_token_ids: vec![12],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 0,
-            num_waiting_reqs: 0,
-            kv_cache_usage: 0.30,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&lb_x2_done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], retry.request_id, 12, 0, 0.30).await;
     let output = req_lb_x2.next().await.unwrap().unwrap();
     assert_eq!(output.request_id(), "lb-x");
     assert_eq!(output.new_token_ids, [12]);
@@ -3117,7 +2659,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         .admitted_at
         .is_some());
     client.inner.release_one(&engine_id, "stale-add", None);
-    client.inner.registry.lock().remove_all(["stale-add"]);
+    client.inner.registry.lock().retire("stale-add");
 }
 
 #[tokio::test]
@@ -3127,25 +2669,7 @@ async fn clear_confirmed_idle_ignores_a_request_that_already_finished() {
 
     let mut fast = client.submit(request_for("fast", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
-    let done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
-        engine_index: 0,
-        outputs: vec![EngineCoreOutput {
-            request_id: "fast".into(),
-            new_token_ids: vec![7],
-            finish_reason: Some(EngineCoreFinishReason::Stop),
-            ..Default::default()
-        }],
-        scheduler_stats: Some(SchedulerStats {
-            num_running_reqs: 1,
-            kv_cache_usage: 0.65,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    engines[0]
-        .send_output(vec![Bytes::from(encode_msgpack(&done).unwrap())])
-        .await
-        .unwrap();
+    send_finish_with_kv(&mut engines[0], "fast", 7, 1, 0.65).await;
     while fast.next().await.is_some() {}
     assert_eq!(
         client
