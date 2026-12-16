@@ -441,6 +441,37 @@ impl LoadConsumer for CountedWriter {
     }
 }
 
+#[tokio::test]
+async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let writer = Arc::new(CountedWriter::default());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        writer.clone(),
+        1,
+        false,
+        false,
+    ));
+    let worker = overload_worker("http://no-voters:9000");
+    registry.register(Arc::clone(&worker)).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), Instant::now());
+    let mut reports = monitor.pushed_reports.lock();
+    let file = reports.get_mut(worker.url()).unwrap();
+    file.samples[0].verdict_excluded = true;
+    let merged = MergedPoll {
+        pushed: 1,
+        dropped_from_verdict: true,
+        ..Default::default()
+    };
+    let sink = monitor.classic.as_ref().unwrap();
+    let writes = writer.0.load(Ordering::Relaxed);
+    sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
+    assert_eq!(writer.0.load(Ordering::Relaxed), writes);
+    file.samples[0].verdict_excluded = false;
+    sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
+    assert_eq!(writer.0.load(Ordering::Relaxed), writes + 1);
+}
+
 /// A writer needs a polled row or a membership change that alters the verdict.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {

@@ -557,7 +557,6 @@ enum Confirmation {
         since: Option<Instant>,
         oldest: Instant,
         last_receipt: Instant,
-        max_age: Duration,
     },
 }
 
@@ -595,7 +594,7 @@ fn declared_dp_ranks(worker: &Arc<dyn Worker>) -> Option<usize> {
 }
 
 /// Polled-width and monotonic invalidation state shared by pre-push tracking and `PushedFile`.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct WidthAnchor {
     coverage: RankCoverage,
     polled: Option<(usize, Instant, Instant)>,
@@ -611,6 +610,8 @@ struct WidthAnchor {
     /// Retractions and confirmed remaps retire every earlier reading.
     /// A contradictory poll can invalidate verification alone.
     retired_before: Option<Instant>,
+    /// Only an expansion needs distinct cutoffs for its new ranks.
+    joined_at: Option<Arc<[Option<Instant>; value_bounds::MAX_RANKS]>>,
 }
 
 impl WidthAnchor {
@@ -622,8 +623,37 @@ impl WidthAnchor {
         a
     }
 
+    fn retire_before(&mut self, at: Instant) {
+        self.retired_before = self.retired_before.max(Some(at));
+        self.joined_at = None;
+    }
+
+    fn confirm_members(&mut self, previous: u64, current: u64, asked: Instant) {
+        if previous & !current != 0 {
+            self.retire_before(asked);
+        } else if previous != 0 && previous != current {
+            // A pure expansion preserves the previous ranks and the dates
+            // of earlier additions. Only the new IDs start at this poll.
+            let joined = self
+                .joined_at
+                .get_or_insert_with(|| Arc::new([None; value_bounds::MAX_RANKS]));
+            let mut added = current & !previous;
+            let dates = Arc::make_mut(joined);
+            while added != 0 {
+                dates[added.trailing_zeros() as usize] = Some(asked);
+                added &= added - 1;
+            }
+        }
+        self.pushed_mask = 0;
+    }
+
     fn retired(&self, rank: i32, at: Instant) -> bool {
         self.retired_before.is_some_and(|r| at < r)
+            || self.joined_at.as_ref().is_some_and(|dates| {
+                dates
+                    .get(rank as usize)
+                    .is_some_and(|start| start.is_some_and(|t| at < t))
+            })
             || (self.polled_mask != 0
                 && self.polled_mask & rank_bit(rank) == 0
                 && self.barrier.is_some_and(|b| at < b))
@@ -668,7 +698,7 @@ impl WidthAnchor {
         (departed, ranks, floor_before): (bool, u64, usize),
     ) {
         if w.retraction {
-            self.retired_before = self.retired_before.max(Some(asked));
+            self.retire_before(asked);
             self.pushed_mask = 0;
             self.coverage = RankCoverage {
                 expected: w.declared,
@@ -724,10 +754,7 @@ impl WidthAnchor {
             let prev = std::mem::replace(&mut self.polled_mask, w.mask);
             let remapped = prev != 0 && prev != w.mask;
             if full_listing {
-                if (prev | self.pushed_mask) & !w.mask != 0 {
-                    self.retired_before = self.retired_before.max(Some(asked));
-                }
-                self.pushed_mask = 0;
+                self.confirm_members(prev | self.pushed_mask, w.mask, asked);
             }
             self.conflict.take().is_some() || remapped
         };
@@ -1032,8 +1059,8 @@ impl PushedFile {
         };
         let rows = self.samples.len();
         let mut oldest = now;
+        let mut falling_behind = false;
         let mut latest_receipt = asked;
-        let mut max_age = Duration::ZERO;
         for s in &self.samples {
             let (Some(at), Some(receipt)) = (s.pushed_sample_at, s.received) else {
                 return false;
@@ -1045,10 +1072,18 @@ impl PushedFile {
             {
                 return false;
             }
-            // Measure each rank against its own receipt, even when
-            // another rank is the last to arrive on this tick.
-            max_age = max_age.max(receipt.saturating_duration_since(at));
-            oldest = oldest.min(at);
+            // Only the oldest sample limits verification. A different
+            // rank can arrive later and report a larger age while ahead.
+            if at < oldest {
+                oldest = at;
+                falling_behind = false;
+            }
+            if at == oldest {
+                let age = receipt.saturating_duration_since(at);
+                falling_behind |= s
+                    .checked_age
+                    .is_some_and(|prev| age.saturating_sub(prev) > PUSHED_ONE_WAY_MARGIN);
+            }
             latest_receipt = latest_receipt.max(receipt);
         }
         if rows == 0 || oldest.saturating_duration_since(received) > PUSHED_ONE_WAY_MARGIN {
@@ -1059,24 +1094,27 @@ impl PushedFile {
             since,
             oldest: previous,
             last_receipt,
-            max_age: previous_age,
         } = self.confirmation
         {
             // Model groups may share a deferral for the same batch.
             if latest_receipt == last_receipt {
                 return since.is_some_and(|at| now.saturating_duration_since(at) < interval);
             }
-            defer =
-                oldest > previous && max_age.saturating_sub(previous_age) <= PUSHED_ONE_WAY_MARGIN;
+            defer = oldest > previous && !falling_behind;
             oldest = oldest.max(previous);
         }
         // Even a stalled batch establishes the lag to compare against
         // when the stream recovers. Replays cannot earn a deferral.
+        for s in &mut self.samples {
+            s.checked_age = s
+                .received
+                .zip(s.pushed_sample_at)
+                .map(|(receipt, at)| receipt.saturating_duration_since(at));
+        }
         self.confirmation = Confirmation::Waiting {
             since: defer.then_some(now),
             oldest,
             last_receipt: latest_receipt,
-            max_age,
         };
         defer
     }
@@ -1121,7 +1159,7 @@ impl PushedFile {
                 // Keep overlapping polls eligible to reconcile membership.
                 // Earlier push readings cannot rejoin the new set.
                 w.bump(&mut [], at, false);
-                w.retired_before = Some(first);
+                w.retire_before(first);
                 w.coverage = RankCoverage {
                     expected: declared_dp_ranks(&self.pusher).unwrap_or(1).max(rows),
                     observed: rank_mask(&self.report),
@@ -1294,6 +1332,8 @@ struct RankSample {
     verdict_excluded: bool,
     /// A retired receipt left the live reading intact pending confirmation.
     rejected: bool,
+    /// This rank's sample age at the previous confirmation decision.
+    checked_age: Option<Duration>,
     width: RowWidth,
 }
 
@@ -1336,6 +1376,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             rejected: false,
+            checked_age: None,
             width,
         }
     }
@@ -1823,11 +1864,8 @@ impl<G: Generation> WorkerMonitor<G> {
             sample.width = RowWidth::Unverified(sample.width.pushed_floor());
         } else if let Some(s) = file.samples.get_mut(at) {
             let pinned = worker.dp_rank().is_some();
-            let stale = file
-                .width
-                .barrier
-                .max(file.width.retired_before)
-                .is_some_and(|b| sampled_at < b)
+            let stale = retired
+                || file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
             let stated = record.dp_rank_count().map(|n| {
                 if pinned {
@@ -2197,11 +2235,15 @@ impl<G: Generation> WorkerMonitor<G> {
             });
         // A replacement retires the old membership. A pure expansion
         // still needs to reconcile a narrower concurrent advertisement.
-        let remapped = !stale
-            && polled_verified.is_some()
-            && (width.complete || can_remap)
-            && (file.width.polled_mask | file.width.pushed_mask) & !width.mask != 0;
-        let anchor = file.width;
+        let anchor = file.width.clone();
+        let previous = anchor.polled_mask | anchor.pushed_mask;
+        let confirming = !stale && polled_verified.is_some() && (width.complete || can_remap);
+        let remapped = confirming && previous & !width.mask != 0;
+        let added = if confirming && previous != 0 {
+            width.mask & !previous
+        } else {
+            0
+        };
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut replaced_push = false;
@@ -2229,9 +2271,7 @@ impl<G: Generation> WorkerMonitor<G> {
             // A delayed receipt cannot add a retired rank back into a
             // verified listing. A newer push can still contradict the poll.
             if slot.is_none()
-                && !stale
-                && (width.complete || can_remap)
-                && polled_verified.is_some()
+                && confirming
                 && sample
                     .pushed_sample_at
                     .is_some_and(|at| anchor.retired(*rank, at))
@@ -2241,16 +2281,14 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             // A receipt can race the poll even though the reading belongs
             // to the old set. Prefer a current poll row when it has one.
+            replaced_push |= newer && sample.rejected;
             let newer =
                 newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked));
             let obsolete = !stale
-                && slot.is_some_and(|i| {
-                    sample.pushed_sample_at.is_some_and(|at| {
-                        anchor.retired(*rank, at)
-                            || (remapped
-                                && at < asked
-                                && (width.complete || load.loads[i].max_running_requests > 0))
-                    })
+                && slot.is_some()
+                && sample.pushed_sample_at.is_some_and(|at| {
+                    anchor.retired(*rank, at)
+                        || (at < asked && (remapped || added & rank_bit(*rank) != 0))
                 });
             if !sample.keeps_rank(version, newer && !obsolete) {
                 if let Some(i) = slot {
