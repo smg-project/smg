@@ -3068,9 +3068,11 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     }
 }
 
-/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8` and `17 x 17` RGB in every
-/// float dtype) allocate no per-batch 1,536-byte or 3,072-byte heap wire table: total
-/// allocated bytes on a cold pool stay strictly below `wire_bytes + 1_536`.
+/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8`, `17 x 17`, and `18 x 18` RGB in
+/// every float dtype, where `18 x 18 = 324` px exceeds `DIRECT_F16_MAX_PIXELS` so `float16`
+/// exercises `fill_u16_table` + `write_u16_planes`) allocate no per-batch 1,536-byte or
+/// 3,072-byte heap wire table: total allocated bytes on a cold pool stay strictly below
+/// `wire_bytes + 1_536`.
 #[test]
 fn small_llava_wires_allocate_no_heap_table() {
     use llm_multimodal::vision::processors::LlavaProcessor;
@@ -3088,7 +3090,7 @@ fn small_llava_wires_allocate_no_heap_table() {
     };
     let processor = LlavaProcessor::new().with_preprocessor_config(&config);
 
-    for side in [8u32, 17] {
+    for side in [8u32, 17, 18] {
         let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
         for dtype in [
             EncoderDtype::BFloat16,
