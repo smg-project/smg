@@ -6051,7 +6051,9 @@ impl ChatTemplateState {
     /// is in place: how it writes a history tool call's arguments, the
     /// thinking switch's key and its default where its renders say them
     /// (`boolean_toggle`: the default of the boolean switch the text names,
-    /// see [`Self::rendered_thinking_key`]).
+    /// see [`Self::rendered_thinking_key`]), and whether the prefill opens a
+    /// `<think>` block the source walk missed (see
+    /// [`Self::rendered_prefill_opens_think_block`]).
     fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
         self.enable_thinking_alias = false;
@@ -6067,7 +6069,9 @@ impl ChatTemplateState {
         if let Some(default) = self.rendered_thinking_default() {
             self.thinking_toggle = default;
         }
-        self.prefill_opens_think_block |= self.rendered_prefill_opens_think_block();
+        if !self.prefill_opens_think_block {
+            self.prefill_opens_think_block = self.rendered_prefill_opens_think_block();
+        }
     }
 
     /// Whether one bare user turn's generation prompt, as the template

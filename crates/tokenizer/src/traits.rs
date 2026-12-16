@@ -1128,11 +1128,12 @@ pub trait Tokenizer: Encoder + Decoder {
     }
 
     /// Whether the generation prompt opens a `<think>` block it does not
-    /// close, so a completion starts inside reasoning. Stricter than
-    /// `think_in_prefill`: a template that writes an empty, closed
-    /// `<think></think>` (a non-thinking template) injects the tag but opens
-    /// nothing. Arms the reasoning parser of a template without a thinking
-    /// switch.
+    /// close, so a completion starts inside reasoning. A template that writes
+    /// an empty, closed `<think></think>` (a non-thinking template) injects
+    /// the tag but opens nothing. A chat template also reads its rendered
+    /// prompt, which shows a `<think>` its source walk (`think_in_prefill`)
+    /// misses, such as MiniMax M2's, built by concatenation. Arms the
+    /// reasoning parser of a template without a thinking switch.
     fn prefill_opens_think_block(&self) -> bool {
         self.think_in_prefill()
     }

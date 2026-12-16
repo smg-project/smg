@@ -3632,12 +3632,29 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
 /// so a prefill the bare turn's render shows open is open.
 #[test]
 fn a_prefill_the_rendered_bare_turn_opens_is_open() {
-    for template in [
-        include_str!("../../../tests/fixtures/minimax_m2/chat_template.jinja"),
-        include_str!("../../../tests/fixtures/ernie45_thinking/chat_template.jinja"),
+    for (name, template) in [
+        (
+            "MiniMax M2",
+            include_str!("../../../tests/fixtures/minimax_m2/chat_template.jinja"),
+        ),
+        (
+            "ERNIE 4.5 21B A3B Thinking",
+            include_str!("../../../tests/fixtures/ernie45_thinking/chat_template.jinja"),
+        ),
     ] {
         let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-        assert_eq!(state.thinking_toggle(), ThinkingToggle::None);
-        assert!(state.prefill_opens_think_block());
+        assert_eq!(state.thinking_toggle(), ThinkingToggle::None, "{name}");
+        assert!(state.prefill_opens_think_block(), "{name}");
     }
+}
+
+/// The render is read after the turn: a `<think>` the template writes before
+/// it, as a system prompt's prose may, opens nothing in the prefill.
+#[test]
+fn a_think_tag_before_the_rendered_turn_opens_no_prefill() {
+    let before_the_turn = "{{ '<think>' }}{%- for m in messages -%}{{ m.content }}{%- endfor -%}\
+                           {%- if add_generation_prompt -%}<|assistant|>{%- endif -%}";
+    let state = ChatTemplateState::new(Some(before_the_turn.to_string())).unwrap();
+    assert_eq!(state.thinking_toggle(), ThinkingToggle::None);
+    assert!(!state.prefill_opens_think_block());
 }
