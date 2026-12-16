@@ -38,8 +38,9 @@ script:
       as: behind
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
   # Placed when the stream ahead ended, this one finds that answer counted.
-  # Placed half a second or more early, it ends first, and the count of
-  # whole answers stays at 2 past the wait.
+  # Placed half a second or more early, or refused at once instead of
+  # held, it ends first, and the count of whole answers stays at 2 past
+  # the wait.
   - until:
       metric:
         name: smg_http_responses_total
