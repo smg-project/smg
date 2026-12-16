@@ -770,6 +770,7 @@ impl RunWriter for HalfTables<'_> {
 
     #[inline(always)]
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        debug_assert_eq!(dst.len(), src.len() * self.element_size());
         let table = &self.0[channel];
         for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
             *d = table[usize::from(v)].to_le_bytes();
@@ -2763,8 +2764,10 @@ mod tests {
                     .into_bytes_as(dtype)
                     .unwrap();
                 let ref_bytes = ref_out.encoder_input.clone().into_bytes_as(dtype).unwrap();
-                assert_eq!(
-                    wire_bytes, ref_bytes,
+                // `assert!` and not `assert_eq!`: a failure must not print two
+                // multi-megabyte wires.
+                assert!(
+                    wire_bytes == ref_bytes,
                     "patch={patch} t={temporal} {w}x{h} {dtype}"
                 );
                 // Pass exact-length `0xA5` buffers directly so release builds
@@ -2774,8 +2777,8 @@ mod tests {
                     let mut dirty = vec![0xA5_u8; ref_bytes.len()];
                     write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut dirty, tasks)
                         .unwrap();
-                    assert_eq!(
-                        dirty, ref_bytes,
+                    assert!(
+                        dirty == ref_bytes,
                         "dirty 0xA5 band write patch={patch} t={temporal} {w}x{h} {dtype} tasks={tasks}"
                     );
                 }
@@ -2821,8 +2824,8 @@ mod tests {
                 usize::from(splits_short_rows(patch)),
                 "patch={patch} {w}x{h} formula-less bf16 took={took}"
             );
-            assert_eq!(
-                wire_bytes, ref_bytes,
+            assert!(
+                wire_bytes == ref_bytes,
                 "patch={patch} {w}x{h} formula-less bf16 bytes differ"
             );
             let (params, geometry) = proc.image_geometry(w, h).unwrap();
@@ -2837,8 +2840,8 @@ mod tests {
                     usize::from(splits_short_rows(patch)),
                     "patch={patch} formula-less bf16 tasks={tasks}"
                 );
-                assert_eq!(
-                    dirty, ref_bytes,
+                assert!(
+                    dirty == ref_bytes,
                     "dirty 0xA5 patch={patch} {w}x{h} formula-less bf16 tasks={tasks}"
                 );
             }
