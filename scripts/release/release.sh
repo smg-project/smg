@@ -854,11 +854,11 @@ component_list() { # <ref> <file>: publishable's lines into <file>, or a failure
 # --- the registries ---------------------------------------------------------------------
 # crates.io and PyPI take a version once: a component whose version at the branch head is published already is skipped
 # by its publish dispatch, and when its code changed after that version was published the release ships none of those
-# changes while every repository-side check reads green. The commits a published version misses are counted from the
-# registry's own publish time of that version (the sparse index line's pubtime, PyPI's upload time): a version
-# published on main the older way, at its bump, counts every commit since, tag or no tag; a version a tag's dispatch
-# published counts only what landed after that dispatch. A held version whose line gives no time counts from its
-# bump. The reads run one at a time: crates.io through the sparse index cargo itself reads (one static file per
+# changes while every repository-side check reads green. When a final tag committed before the registry's publish time
+# of a held version (the sparse index line's pubtime, PyPI's upload time) reads that version, the first such tag's
+# dispatch published it, and it misses the files that differ from that tag. Any other held version misses the
+# commits since that publish time (one published on main the older way, at its bump, counts every commit since), or
+# since its bump when the registry gives no time. The reads run one at a time: crates.io through the sparse index cargo itself reads (one static file per
 # crate, no API call: the API asks its clients for one request a second), PyPI's JSON API at most once a second; 20 s
 # each. REGISTRY=0 skips them.
 
@@ -903,12 +903,65 @@ else:
     *) say unread ;;
   esac
 }
-after_text() { # <count> <bump|publish time>: the commits a published version misses, and from where they are counted
-  if [ "$2" = bump ]; then printf '%s commit(s) after its bump; the registry gave no publish time' "$1"; else printf '%s commit(s) after it was published (%s)' "$1" "$2"; fi
+after_text() { # <count> <bump|publish time|tag>: what a published version misses, and what it is measured from
+  case $2 in
+    bump) printf '%s commit(s) after its bump; the registry gave no publish time' "$1" ;;
+    v*) printf '%s file(s) changed since %s, whose dispatch published it' "$1" "$2" ;;
+    *) printf '%s commit(s) after it was published (%s)' "$1" "$2" ;;
+  esac
+}
+lock_changes() { # reads a -U0 diff of lock files, a merge's combined diff too: each lock file where a line other than
+  # a version line changed. A hunk header has one @ more than the diff has prefix columns (one column per parent).
+  awk '/^diff --(git|cc|combined) / { file = $NF; columns = 0; next }
+    /^@@/ { match($0, /^@+/); columns = RLENGTH - 1; next }
+    columns && substr($0, 1, columns) ~ /[-+]/ && substr($0, columns + 1) !~ /^[ \t]*version[ \t]*=/ &&
+      !seen[file]++ { print file }'
+}
+publishing_tag() { # <kind> <manifest> <version> <publish time>: the release tag whose dispatch published <version>, if one did
+  # The first final tag vX.Y.Z, in version order, committed by <publish time>, whose <manifest> the version checker
+  # reads as <version>. A failed read fails the search: an unread tag must not pass for one that reads another version.
+  PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$@" <<'PYEOF'
+import subprocess
+import sys
+
+from check_release_versions import FINAL_TAG, Fatal, read_version, version_kind
+
+component_kind, manifest, version, published = sys.argv[1:]
+kind = "cargo" if component_kind == "crate" else version_kind(manifest)
+
+
+def git(*args: str) -> str:
+    done = subprocess.run(["git", *args], stdout=subprocess.PIPE, text=True)
+    if done.returncode:
+        sys.exit(done.returncode)
+    return done.stdout
+
+
+for tag in git("tag", "--list", "v[0-9]*", "--sort=version:refname").split():
+    if not FINAL_TAG.match(tag) or not git("rev-list", "--no-walk", f"--before={published}", tag):
+        continue
+    if not git("ls-tree", "--name-only", tag, "--", manifest):
+        continue
+    try:
+        carried = read_version(kind, git("cat-file", "blob", f"{tag}:{manifest}"), manifest)
+    except Fatal:  # no version line the checker reads, so not <version>
+        continue
+    if carried == version:
+        print(tag, end="")
+        break
+PYEOF
+}
+files_changed_since() { # <tag> <ref> <path> <text diff options...>: how many files under <path> differ between <tag> and <ref>
+  local tag=$1 ref=$2 path=$3 sources locks
+  shift 3
+  sources=$(git diff --name-only "$@" "$tag" "$ref" -- "$path" ":(exclude,glob)$path/**/Cargo.lock") || return 1
+  locks=$(git diff "$@" -U0 "$tag" "$ref" -- ":(glob)$path/**/Cargo.lock") || return 1
+  locks=$(lock_changes <<< "$locks") || return 1
+  printf '%s\n%s\n' "$sources" "$locks" | sed '/^$/d' | wc -l | tr -d ' '
 }
 commits_changing() { # <ref> <path> <manifest> <publish time or empty> <text diff options...>
   # Skip commits that only refresh lock versions. A failed history read or diff filter invalidates the count.
-  local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" changed touched commit diff
+  local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" changed touched commit diff files
   shift 4
   local diff_options=("$@")
   if [ -n "$published" ]; then
@@ -922,15 +975,14 @@ commits_changing() { # <ref> <path> <manifest> <publish time or empty> <text dif
   touched=$(git rev-list "$@" -- "$locks") || return 1
   for commit in $touched; do
     diff=$(git show "${diff_options[@]}" --format= -U0 "$commit" -- "$locks") || return 1
-    changed+=$'\n'$(awk -v commit="$commit" '
-      /^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ { print commit; exit }
-    ' <<< "$diff") || return 1
+    files=$(lock_changes <<< "$diff") || return 1
+    [ -z "$files" ] || changed+=$'\n'$commit
   done
   sed '/^$/d' <<< "$changed" | sort -u | wc -l | tr -d ' '
 }
-registry_report() { # <ref> <list>: "name version held|free|unread <commits after> <bump|publish time>" per line of <list> (publishable's output), one registry read at a time
+registry_report() { # <ref> <list>: "name version held|free|unread <count missed> <bump|publish time|tag>" per line of <list> (publishable's output), one registry read at a time
   # Both the gate and the plan need a complete report, even under `if` where set -e is off.
-  local ref=$1 list=$2 kind name version manifest path published after state line when pypi=0 options
+  local ref=$1 list=$2 kind name version manifest path published after from tag state line when pypi=0 options
   local -a diff_options
   options=$(PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -c '
 from check_release_versions import TEXT_DIFF_OPTIONS
@@ -948,8 +1000,15 @@ print(" ".join(TEXT_DIFF_OPTIONS))') || { note "the release diff options could n
         [ "$line" = "$version" ] && { state=held; published=$when; }
       done < <(registry_versions "$kind" "$name")
     fi
-    after=$(commits_changing "$ref" "$path" "$manifest" "$published" "${diff_options[@]}") || die "the commits on $path could not be read"
-    printf '%s %s %s %s %s\n' "$name" "$version" "$state" "$after" "${published:-bump}"
+    from=${published:-bump}; tag=""
+    [ -z "$published" ] || tag=$(publishing_tag "$kind" "$manifest" "$version" "$published") || die "the release tags could not be read"
+    if [ -n "$tag" ]; then
+      after=$(files_changed_since "$tag" "$ref" "$path" "${diff_options[@]}") || die "$path could not be compared with $tag"
+      from=$tag
+    else
+      after=$(commits_changing "$ref" "$path" "$manifest" "$published" "${diff_options[@]}") || die "the commits on $path could not be read"
+    fi
+    printf '%s %s %s %s %s\n' "$name" "$version" "$state" "$after" "$from"
   done < "$list" | sort
 }
 
@@ -981,7 +1040,7 @@ PYEOF
 }
 
 registry_mark() { # <report file> <name> <registry>: the mark a plan line carries when the registry holds that version already
-  awk -v n="$2" -v r="$3" '$1 == n && $3 == "held" { printf " (on %s already: the dispatch skips it%s)", r, ($4 > 0 ? "; " $4 " commit(s) after " ($5 == "bump" ? "its bump" : "it was published, " $5) : "") }' "$1"
+  awk -v n="$2" -v r="$3" '$1 == n && $3 == "held" { printf " (on %s already: the dispatch skips it%s)", r, ($4 == 0 ? "" : $5 ~ /^v/ ? "; " $4 " file(s) changed since " $5 : "; " $4 " commit(s) after " ($5 == "bump" ? "its bump" : "it was published, " $5)) }' "$1"
 }
 
 cmd_publish_plan() {
