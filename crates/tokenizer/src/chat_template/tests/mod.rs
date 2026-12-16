@@ -3643,3 +3643,41 @@ fn a_switch_name_the_template_does_not_read_from_its_context_is_no_switch() {
         assert!(state.prefill_opens_think_block());
     }
 }
+
+/// A `set` binds a name only on the paths that run it: a branch of an `if`,
+/// a `for` loop's `else` body and a block bind nothing for what follows, so a
+/// read there is the request's switch. A switch the template reads through
+/// another name's assignment is that name.
+#[test]
+fn a_switch_set_on_some_paths_only_is_read_from_the_context_on_the_others() {
+    for (template, key) in [
+        (
+            "{%- if messages[0].content == '/no_think' -%}{%- set enable_thinking = false -%}{%- endif -%}\
+             {%- for m in messages -%}{{ m.content }}{%- endfor -%}\
+             {%- if add_generation_prompt -%}<|assistant|>\
+             {%- if enable_thinking is defined and enable_thinking is false -%}<think></think>\
+             {%- else -%}<think>\n{%- endif -%}{%- endif -%}",
+            ThinkingKeyName::EnableThinking,
+        ),
+        (
+            "{%- for m in messages -%}{{ m.content }}{%- else -%}{%- set enable_thinking = false -%}{%- endfor -%}\
+             {%- if add_generation_prompt and enable_thinking -%}<think>\n{%- endif -%}",
+            ThinkingKeyName::EnableThinking,
+        ),
+        (
+            "{%- block note -%}{%- set thinking = false -%}{%- endblock -%}\
+             {%- for m in messages -%}{{ m.content }}{%- endfor -%}\
+             {%- if add_generation_prompt and thinking -%}<think>\n{%- endif -%}",
+            ThinkingKeyName::Thinking,
+        ),
+        (
+            "{%- set enable_thinking = thinking | default(true) -%}\
+             {%- for m in messages -%}{{ m.content }}{%- endfor -%}\
+             {%- if add_generation_prompt and enable_thinking -%}<think>\n{%- endif -%}",
+            ThinkingKeyName::Thinking,
+        ),
+    ] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert_eq!(state.thinking_key_name(), Some(key), "{template}");
+    }
+}

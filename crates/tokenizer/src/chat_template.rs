@@ -141,7 +141,8 @@ pub enum ThinkingToggle {
 /// template's own renders where they say
 /// (`ChatTemplateState::rendered_thinking_key`,
 /// `ChatTemplateState::rendered_thinking_default`): this is the answer
-/// where they do not.
+/// where they do not, except that a state also drops a boolean key the
+/// template never reads from its context (see `ContextNames`).
 pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
     if template.contains("think_begin_token")
         && template.contains("no_think")
@@ -168,25 +169,25 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
 }
 
 /// The boolean thinking switch the template's text names, and its default:
-/// `enable_thinking` where the template mentions it, else a `thinking`
-/// variable it reads; none where it names neither, or reads neither from its
-/// context (`reads`, see [`ContextNames`]).
+/// `enable_thinking` where the template mentions it and reads it from its
+/// context (`reads`, see [`ContextNames`]), else `thinking` where it reads
+/// that (`set enable_thinking = thinking | default(true)` reads `thinking`
+/// alone); none where the text names neither, or the template reads neither
+/// from its context.
 fn boolean_thinking_switch(
     template: &str,
     reads: &dyn Fn(&str) -> bool,
 ) -> (ThinkingToggle, Option<ThinkingKeyName>) {
-    let has_enable_thinking = template.contains("enable_thinking") && reads("enable_thinking");
-    let has_thinking_var = mentions_thinking_variable(template) && reads("thinking");
-
-    if !has_enable_thinking && !has_thinking_var {
+    let names_enable_thinking = template.contains("enable_thinking");
+    if !names_enable_thinking && !mentions_thinking_variable(template) {
         return (ThinkingToggle::None, None);
     }
-
-    // At least one must be true — both false returned ThinkingToggle::None above.
-    let key_name = if has_enable_thinking {
+    let key_name = if names_enable_thinking && reads("enable_thinking") {
         ThinkingKeyName::EnableThinking
-    } else {
+    } else if reads("thinking") {
         ThinkingKeyName::Thinking
+    } else {
+        return (ThinkingToggle::None, None);
     };
 
     // Check if the template explicitly defaults thinking to false/off.
@@ -1081,6 +1082,13 @@ impl<'a> ContextNames<'a> {
         }
     }
 
+    /// The names `body` binds, walked in a scope of its own.
+    fn branch(&mut self, body: &'a [Stmt<'a>]) -> HashSet<&'a str> {
+        self.scopes.push(HashSet::new());
+        self.stmts(body);
+        self.scopes.pop().unwrap_or_default()
+    }
+
     fn stmt(&mut self, stmt: &'a Stmt<'a>) {
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children),
@@ -1095,12 +1103,18 @@ impl<'a> ContextNames<'a> {
                 }
                 self.stmts(&fl.body);
                 self.scopes.pop();
-                self.stmts(&fl.else_body);
+                // The `else` body runs only for an empty iterable.
+                self.branch(&fl.else_body);
             }
+            // An `if` opens no frame, but a branch's `set` runs only where the
+            // branch does: after the `if`, a name is bound where both bind it.
             Stmt::IfCond(ic) => {
                 self.expr(&ic.expr);
-                self.stmts(&ic.true_body);
-                self.stmts(&ic.false_body);
+                let if_true = self.branch(&ic.true_body);
+                let if_false = self.branch(&ic.false_body);
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.extend(if_true.intersection(&if_false).copied());
+                }
             }
             Stmt::WithBlock(w) => {
                 for (_, value) in &w.assignments {
@@ -1132,7 +1146,10 @@ impl<'a> ContextNames<'a> {
                 self.expr(&f.filter);
                 self.stmts(&f.body);
             }
-            Stmt::Block(b) => self.stmts(&b.body),
+            // A block runs among names of its own.
+            Stmt::Block(b) => {
+                self.branch(&b.body);
+            }
             Stmt::Import(i) => {
                 self.expr(&i.expr);
                 self.bind(&i.name);
