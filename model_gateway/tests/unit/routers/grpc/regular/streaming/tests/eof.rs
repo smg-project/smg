@@ -3757,6 +3757,175 @@ const TWO_JSON_CALLS: [&str; 2] = [
     ", {\"name\": \"lookup\", \"parameters\": {\"q\": 2}}]",
 ];
 
+fn single_glm_call_spec() -> ChatResponseSpec {
+    let request = serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+        "model": "glm", "messages": [], "stream": true, "tool_choice": "required",
+        "parallel_tool_calls": false, "stream_options": {"include_usage": true},
+        "tools": [{"type": "function", "function": {
+            "name": "lookup", "parameters": {"type": "object", "properties": {"q":{"type":"string"}}}
+        }}]
+    })).unwrap();
+    chat_with_format(&request, Some("glm"), None, "", false)
+}
+
+#[tokio::test]
+async fn single_tool_call_finishes_before_the_worker_sends_complete() {
+    use mock_worker::{admin_ops::AdminOps, config::SchedulerWire};
+    use smg_grpc_client::sglang_scheduler::{
+        proto as scheduler, AbortOnDropStream as SchedulerStream, SglangSchedulerClient,
+    };
+
+    use crate::routers::grpc::test_engine::mock_engine_on_wire;
+
+    let first = "<tool_call>lookup<arg_key>q</arg_key><arg_value>ra";
+    let last = "in</arg_value></tool_call>extra<tool_call>lookup<arg_key>";
+    let (url, server) = mock_engine_on_wire("glm", SchedulerWire::Sglang).await;
+    let client = SglangSchedulerClient::connect(&url).await.unwrap();
+    let port = url.rsplit_once(':').unwrap().1;
+    let ops = AdminOps::find(&format!("grpc:{port}")).unwrap();
+    let before = ops.status()["aborts"]["count"].as_u64().unwrap();
+    let mut generated = 0;
+    let frames = [first, last].map(|text| {
+        let token_ids: Vec<_> = text.chars().map(u32::from).collect();
+        generated += token_ids.len() as u32;
+        Ok(data_frame(&scheduler::GenerateResponse {
+            response: Some(scheduler::generate_response::Response::Chunk(
+                scheduler::GenerateStreamChunk {
+                    token_ids,
+                    completion_tokens: generated,
+                    prompt_tokens: 7,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }))
+    });
+    // The worker never sends Complete. Leave the stream armed so the mock
+    // receives the real Abort RPC when the gateway drops it.
+    let stream = ProtoStream::Sglang(SchedulerStream::new(
+        decoded_stream(stream::iter(frames).chain(stream::pending())),
+        dispatch().request_id,
+        client,
+    ));
+    let response = Arc::new(StreamingProcessor::new("sglang"))
+        .process_streaming_response(
+            context::ExecutionResult::Single {
+                stream,
+                dispatch_start: Instant::now(),
+            },
+            single_glm_call_spec(),
+            dispatch(),
+            Arc::new(CharacterTokenizer::default()),
+            false,
+            None,
+            None,
+            utils::StreamSource::new(None, &dispatch(), metrics_labels::ENDPOINT_CHAT),
+        )
+        .await;
+    let body = timeout(
+        Duration::from_secs(5),
+        http_body_util::BodyExt::collect(response.into_body()),
+    )
+    .await
+    .expect("the first closed call ends the stream")
+    .unwrap()
+    .to_bytes();
+    let text = std::str::from_utf8(&body).unwrap();
+    let data = text
+        .strip_suffix("data: [DONE]\n\n")
+        .expect("SSE terminator");
+    let events: Vec<Value> = data
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|json| serde_json::from_str(json).unwrap())
+        .collect();
+    timeout(Duration::from_secs(5), async {
+        while ops.status()["aborts"]["count"] == before {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the worker received Abort");
+    let aborts = &ops.status()["aborts"];
+    assert_eq!(aborts["count"], before + 1);
+    assert_eq!(
+        aborts["request_ids"].as_array().unwrap().last().unwrap(),
+        &dispatch().request_id
+    );
+    server.abort();
+    assert_eq!(chat_text(&events, 0, "content"), "");
+    let calls = delta_tool_calls(&events);
+    assert!(calls.iter().all(|call| call["index"] == 0));
+    let args: String = calls
+        .iter()
+        .filter_map(|call| call["function"]["arguments"].as_str())
+        .collect();
+    assert_eq!(
+        serde_json::from_str::<Value>(&args).unwrap(),
+        serde_json::json!({"q":"rain"})
+    );
+    assert_eq!(
+        events
+            .iter()
+            .find_map(|e| e["choices"][0]["finish_reason"].as_str()),
+        Some("tool_calls")
+    );
+    assert_eq!(
+        events.last().unwrap()["usage"]["completion_tokens"],
+        first.len() + last.len()
+    );
+}
+
+#[tokio::test]
+async fn single_tool_call_does_not_finish_on_a_cut_or_malformed_call() {
+    for end in ["", "</tool_call>"] {
+        let frames = vec![
+            chunk(0, "<tool_call>lookup<arg_key>q</arg_key><arg_value>rain"),
+            chunk(0, end),
+            complete(0, "length"),
+        ];
+        let (result, events) = chat_events_with_spec(frames, single_glm_call_spec(), "0").await;
+        result.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .find_map(|e| e["choices"][0]["finish_reason"].as_str()),
+            Some("length"),
+            "{events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_tool_call_stop_leaves_other_choices_and_optional_calls_alone() {
+    let mut batch = single_glm_call_spec();
+    batch.expected_choices = 2;
+    let mut parallel = single_glm_call_spec();
+    parallel.first_tool_call_only = false;
+    let mut auto = single_glm_call_spec();
+    auto.tool_choice = None;
+    for spec in [batch, parallel, auto] {
+        let mut frames = vec![
+            chunk(
+                0,
+                "<tool_call>lookup<arg_key>q</arg_key><arg_value>rain</arg_value></tool_call>",
+            ),
+            chunk(0, "tail"),
+            complete(0, "length"),
+        ];
+        let multiple = spec.expected_choices > 1;
+        if multiple {
+            frames.extend([chunk(1, "other"), complete(1, "stop")]);
+        }
+        let (result, events) = chat_events_with_spec(frames, spec, "0").await;
+        result.unwrap();
+        assert_eq!(chat_text(&events, 0, "content"), "tail");
+        if multiple {
+            assert_eq!(chat_text(&events, 1, "content"), "other");
+        }
+    }
+}
+
 /// `parallel_tool_calls: false` streams the first of the calls a model
 /// writes; unset or true, all of them.
 #[tokio::test]
