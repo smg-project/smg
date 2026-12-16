@@ -3757,15 +3757,77 @@ const TWO_JSON_CALLS: [&str; 2] = [
     ", {\"name\": \"lookup\", \"parameters\": {\"q\": 2}}]",
 ];
 
-fn single_glm_call_spec() -> ChatResponseSpec {
-    let request = serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
-        "model": "glm", "messages": [], "stream": true, "tool_choice": "required",
+fn single_call_request() -> ChatCompletionRequest {
+    serde_json::from_value(serde_json::json!({
+        "model": "eof-test", "messages": [], "stream": true, "tool_choice": "required",
         "parallel_tool_calls": false, "stream_options": {"include_usage": true},
         "tools": [{"type": "function", "function": {
-            "name": "lookup", "parameters": {"type": "object", "properties": {"q":{"type":"string"}}}
+            "name": "lookup", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
         }}]
-    })).unwrap();
-    chat_with_format(&request, Some("glm"), None, "", false)
+    })).expect("single-call request")
+}
+
+fn single_call_spec(format: &str) -> ChatResponseSpec {
+    chat_with_format(&single_call_request(), Some(format), None, "", false)
+}
+
+#[tokio::test]
+async fn single_tool_call_can_close_without_a_marker_under_a_named_json_schema() {
+    let mut request = single_call_request();
+    request.tool_choice = Some(
+        serde_json::from_value(serde_json::json!({
+            "type": "function", "function": {"name": "lookup"}
+        }))
+        .unwrap(),
+    );
+    let spec = chat_with_format(&request, Some("json"), None, "", true);
+    let frames = vec![chunk(0, r#"{"q":"rain"}"#), complete(0, "length")];
+    let (result, events) = chat_events_with_spec(frames, spec, "0").await;
+    result.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .find_map(|e| e["choices"][0]["finish_reason"].as_str()),
+        Some("tool_calls"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn single_tool_call_stops_at_the_first_closed_call_across_formats() {
+    for (format, output) in [
+        ("glm", "<tool_call>lookup<arg_key>q</arg_key><arg_value>rain</arg_value></tool_call>"),
+        ("qwen3", "<tool_call>\n{\"name\":\"lookup\",\"arguments\":{\"q\":\"rain\"}}\n</tool_call>"),
+        ("kimi_k2", concat!(
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.lookup:0",
+            "<|tool_call_argument_begin|>{\"q\":\"rain\"}<|tool_call_end|><|tool_calls_section_end|>",
+        )),
+        ("deepseek_v4", concat!(
+            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"lookup\">\n",
+            "<｜DSML｜parameter name=\"q\" string=\"true\">rain</｜DSML｜parameter>\n",
+            "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+        )),
+        ("json", r#"[{"name":"lookup","parameters":{"q":"rain"}}]"#),
+    ] {
+        // Split inside the argument. Reading through Complete would give
+        // "length" instead of the local tool-call finish.
+        let at = output.find("rain").unwrap() + 2;
+        let frames = vec![
+            chunk(0, &output[..at]),
+            chunk(0, &output[at..]),
+            complete(0, "length"),
+        ];
+        let (result, events) = chat_events_with_spec(frames, single_call_spec(format), "0").await;
+        assert!(result.is_ok(), "{format}: {result:?}");
+        let args: String = delta_tool_calls(&events).iter()
+            .filter_map(|call| call["function"]["arguments"].as_str())
+            .collect();
+        assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), serde_json::json!({"q":"rain"}), "{format}");
+        assert_eq!(
+            events.iter().find_map(|e| e["choices"][0]["finish_reason"].as_str()),
+            Some("tool_calls"), "{format}: {events:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3779,7 +3841,7 @@ async fn single_tool_call_finishes_before_the_worker_sends_complete() {
 
     let first = "<tool_call>lookup<arg_key>q</arg_key><arg_value>ra";
     let last = "in</arg_value></tool_call>extra<tool_call>lookup<arg_key>";
-    let (url, server) = mock_engine_on_wire("glm", SchedulerWire::Sglang).await;
+    let (url, server) = mock_engine_on_wire("eof-test", SchedulerWire::Sglang).await;
     let client = SglangSchedulerClient::connect(&url).await.unwrap();
     let port = url.rsplit_once(':').unwrap().1;
     let ops = AdminOps::find(&format!("grpc:{port}")).unwrap();
@@ -3813,7 +3875,7 @@ async fn single_tool_call_finishes_before_the_worker_sends_complete() {
                 stream,
                 dispatch_start: Instant::now(),
             },
-            single_glm_call_spec(),
+            single_call_spec("glm"),
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
             false,
@@ -3884,7 +3946,7 @@ async fn single_tool_call_does_not_finish_on_a_cut_or_malformed_call() {
             chunk(0, end),
             complete(0, "length"),
         ];
-        let (result, events) = chat_events_with_spec(frames, single_glm_call_spec(), "0").await;
+        let (result, events) = chat_events_with_spec(frames, single_call_spec("glm"), "0").await;
         result.unwrap();
         assert_eq!(
             events
@@ -3897,14 +3959,18 @@ async fn single_tool_call_does_not_finish_on_a_cut_or_malformed_call() {
 }
 
 #[tokio::test]
-async fn single_tool_call_stop_leaves_other_choices_and_optional_calls_alone() {
-    let mut batch = single_glm_call_spec();
+async fn single_tool_call_stop_leaves_ineligible_streams_unchanged() {
+    let mut batch = single_call_spec("glm");
     batch.expected_choices = 2;
-    let mut parallel = single_glm_call_spec();
+    let mut parallel = single_call_spec("glm");
     parallel.first_tool_call_only = false;
-    let mut auto = single_glm_call_spec();
+    let mut auto = single_call_spec("glm");
     auto.tool_choice = None;
-    for spec in [batch, parallel, auto] {
+    let mut scores = single_call_spec("glm");
+    scores.logprobs = true;
+    let mut minimum = single_call_spec("glm");
+    minimum.min_tokens = 512;
+    for spec in [batch, parallel, auto, scores, minimum] {
         let mut frames = vec![
             chunk(
                 0,

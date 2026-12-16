@@ -3400,8 +3400,8 @@ struct ChatStream<'a> {
     /// The first delta's shape: a forced tool call opens as the public API
     /// opens a tool-call stream; anything else as a text stream.
     opens_tool_call: bool,
-    /// Only a single required GLM call can end the whole RPC. A malformed
-    /// fragment disables this shortcut for the rest of the stream.
+    /// A clean close of the first accepted call can end this request.
+    /// A malformed fragment disables early stopping across chunks.
     stop_after_call: bool,
 
     /// The per-choice state, one entry per choice the request expects
@@ -3507,7 +3507,9 @@ impl<'a> ChatStream<'a> {
             stop_after_call: opens_tool_call
                 && spec.first_tool_call_only
                 && spec.expected_choices == 1
-                && spec.symphony.format.name() == symphony::formats::Table::Glm.name(),
+                && !spec.ignore_eos
+                // Logprobs cover the whole chunk, including any text after the call.
+                && !spec.logprobs,
             choices: std::iter::repeat_with(ChoiceState::default)
                 .take(spec.expected_choices as usize)
                 .collect(),
@@ -3844,9 +3846,8 @@ impl<'a> ChatStream<'a> {
         };
         let prior = stop_decoder.tokens_read();
         let should_stop = reader.read(stop_decoder, chunk.token_ids(), &mut delta, &mut events)?;
-        // Symphony reports malformed arguments before ToolCallEnd, possibly
-        // in an earlier chunk. An empty end can also mean the next call
-        // opened without a closing marker. Neither is a safe place to stop.
+        // The reader has filtered forbidden calls. Trust its close event:
+        // formats such as JSON may close a call without a separate marker.
         let mut visible = events.len();
         if self.stop_after_call && !should_stop {
             for (at, event) in events.iter().enumerate() {
@@ -3856,10 +3857,8 @@ impl<'a> ChatStream<'a> {
                         break;
                     }
                     Event::ToolCallEnd {
-                        index: 0,
-                        ended,
-                        source,
-                    } if ended.is_closed() && !source.text.is_empty() => {
+                        index: 0, ended, ..
+                    } if ended.is_closed() && counted >= self.spec.min_tokens => {
                         visible = at + 1;
                         self.engine_outlived = true;
                         break;
@@ -4051,13 +4050,15 @@ impl<'a> ChatStream<'a> {
             choice: index,
         };
         reader.end(finish, who, &mut events)?;
+        if self.engine_outlived {
+            // The call ended mid-chunk. Keep the reasoning count through
+            // that call and discard anything the reader flushed after it.
+            *has_tool_calls = true;
+            return Ok(());
+        }
         if let Some(finished) = finished(events.as_slice()) {
             *has_tool_calls = finished.tool_calls > 0;
             *parsed_reasoning_tokens = finished.reasoning_tokens;
-        }
-        // A call closed mid-chunk. The reader flushed only the discarded tail.
-        if self.engine_outlived {
-            return Ok(());
         }
         let mut remaining = stop_decoder
             .as_ref()
