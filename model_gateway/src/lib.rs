@@ -42,6 +42,11 @@ pub mod routers;
 pub mod secrets;
 pub mod server;
 pub mod tenant;
+/// Test-only TLS certificate generator for unit and integration tests
+/// (re-exported by `smg_test_harness::test_certs`).
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_certs;
 pub mod version;
 pub mod wasm;
 pub mod worker_tls_reload;
@@ -148,10 +153,11 @@ pub fn print_policy_spec(routing: config::ConfigResult<config::RouterConfig>) ->
 /// Answers `--check-policy-spec` for a host that builds its own
 /// configuration, as [`main_from_args`] answers it.
 ///
-/// Supply the configuration for [`server::startup_with`] with `policy_spec`
-/// loaded from a file or set directly. A passing check writes one line to
-/// stdout. Each warning from the check goes to stderr as a `WARNING:` line.
-/// A refusal returns the same error as startup. Nothing is built or started.
+/// Supply the configuration for [`server::startup_with`] with `policy_spec` loaded
+/// from a file or set directly. The check starts nothing and returns startup refusals
+/// unchanged. Warnings go to stderr as `WARNING:` lines. On success, stdout shows the
+/// pass line and each profile's stages and built-in picker settings. Closing the pipe
+/// early ends the report successfully. Other stdout errors return `Err`.
 pub fn check_policy_spec(
     config: &server::ServerConfig,
     extensions: server::Extensions,

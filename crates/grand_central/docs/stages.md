@@ -15,21 +15,42 @@ A *soft* filter steps aside when it would drop the last ones.
 | Name | Kind | What it reads | What it keeps |
 |---|---|---|---|
 | `healthy` | Hard | The ready, draining, breaker and stall flags, and the asking host's veto mask. | Ready workers clear of those vetoes. |
-| `not-overloaded` | Hard | The latched overload bit and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
-| `has-capacity` | Hard | The host's bit for a free prefill admission slot. | Workers whose bit is open. |
+| `not-overloaded` | Hard | The worker's overload verdict and the host's overload lift. | Workers that are not overloaded, and every worker under the host's lift. |
+| `has-capacity` | Hard | The same verdict and the host's prefill slot. | Workers that pass `not-overloaded` and have a slot where required. |
 | `has-room` | Soft | Written bare, the host's bit for a room in the decode running window. Written with a rule, the values the rule names. | Workers with room. |
 | `not-tried` | Soft | Earlier attempts and the host's exclusions. | Workers outside both lists, while any remain. |
 <!-- filters: end -->
 
 No filter takes a parameter under its bare name.
-`has-room` alone can be written with a rule.
+`has-room` can be written with a rule.
+`has-capacity` can be written as `{has-capacity: {refuse_when_all_overloaded: true}}`.
+
+### When every worker is overloaded
+
+- Where `has-capacity` or `not-overloaded` refuses every usable worker on overload alone, the profile's own scorers and picker choose among those workers.
+- A pair checks each side separately.
+  Even when every prefill is overloaded, the decode profile keeps its overload check if any eligible partner of the chosen prefill passes.
+- Under a steering policy with `has-capacity`, admission waits if every compatible prefill is overloaded and out of slots.
+  The prefill picker takes no turn while the request waits.
+- With `refuse_when_all_overloaded: true` on `has-capacity`, the request is refused instead: 503 `worker_overload_protection_shed`, with `Retry-After`.
+- The binding's older `overload.shed_when_all_vetoed: true` refuses the same way.
+  A profile that writes `false` conflicts with that setting.
+- The binding's own profiles, its canary and every profile a request can name share one rule.
+  A bare `has-capacity` inherits the rule, so one `true` makes the binding refuse.
+  Conflicting explicit values fail validation.
+- A [shadow](policy-spec.md#a-shadow-profile) uses the rule it would have if promoted.
+  Its setting never changes the live decision.
+  A former profile can still be an override if another binding keeps it.
+  An audit uses the overrides in the audited revision.
+- A request a sessions rule pins or places, or under a `manual` picker, goes to the worker with the fewest requests in flight, and the pick pins no key.
+- A profile that lists neither filter does no overload steering or refusal.
 
 ### `not-overloaded`
 
-- No policy spec names an overload threshold.
-  A worker's registration states the worker's thresholds.
+- If the binding's admission lists [load limits](admission.md#the-load-limits) for a role, any closed limit makes that worker overloaded.
+  Other roles use the worker's overload flag.
 
-- Without them a worker takes its program's default: 8 queued requests and 0.8 active KV usage, unless the program sets others.
+- For that flag, registered thresholds override the program defaults of 8 queued requests and 0.8 active KV usage.
 
 - A worker of the `external` runtime takes no default when it registers.
   A standalone controller judges it by its registration's thresholds alone.
@@ -51,7 +72,7 @@ No filter takes a parameter under its bare name.
 - On a pair's prefill side, a shed under `has-capacity` says a wait for room.
   Where the side's own run sheds, a picker's decline aside, it is named for a prefill with an open partner that stands but for its limit.
 
-- It is named too where the pair's default takes a prefill at its limit, under a profile that lists it as a hard filter.
+- It is named too where every prefill the pair's default may take is at its limit, under a profile that lists it as a hard filter.
 
 - Behind the pair's default and its question of saturation, where no prefill at the request's places stands but for the limit, the side's stage is read with it set aside.
 
@@ -191,7 +212,8 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 | `mean_prefill_tokens` | 1024 | Above zero. |
 | `default_throughput` | 2000 tokens a second | Finite, above zero. |
 
-`default_throughput` is used when no compared worker reports a live rate.
+`default_throughput` is always used for `single` and `decode` workers, whose reports do not contribute to the peer mean.
+Other roles without a live rate drain at the eligible compared peers' mean rate, falling back to `default_throughput` when none reports one.
 
 ### `prefix-affinity`
 
@@ -326,6 +348,7 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 | `temperature` | 0: no draw | Finite, 0 or above. |
 | `source` | `merged` | `index` reads cache events alone. `predictor` reads sent prefixes alone. |
 | `accounting_ttl_ms` | 0: no time | 0 to 18,446,744,073,709,551,615 milliseconds. The engine reads 1,073,741,823 at most, about 12.4 days. |
+| `proportional` | `false` | `true` scores non-leading holders proportionally by match ratio, or decayed standing ratio under `decay`, under their own spill margin. Refused when `temperature` is above zero. |
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
@@ -676,19 +699,19 @@ The gateway's `--selection-temperature` is therefore written on [`prefix-affinit
   So do `prefix-affinity` and `warmup-slice` while the KV gate is off.
   The scores are normalized over the drawn rows.
 
-- Under a `temperature` or a `decay` above zero `prefix-affinity` weighs every holder, and the host names every holder and every warming row.
+- Under `proportional: true`, a `temperature` or a `decay` above zero, `prefix-affinity` weighs every holder, and the host names every holder and every warming row.
   Where neither list is longer than the sample, both join the draw.
 
 - A longer list reads the whole pool: past the sample a holder costs less there than behind a draw.
 
-- Under neither a `temperature` nor a `decay`, the host names a sample of holders at most, the deepest first.
+- Without `proportional`, a `temperature`, or a `decay`, the host names a sample of holders at most, the deepest first.
   A sample full of holders that the profile's filters refuse is read past once: four more samples are asked.
   Those that pass are named, a sample at most.
 
 - A profile that names `session-affinity`, `bucket` or `consistent-hash` uses the full path.
 
 - The rows a profile is named follow its path.
-  On its sample it is named the sample's rows, and every holder under a `temperature` or a `decay`.
+  On its sample it is named the sample's rows, and every holder under `proportional`, a `temperature` or a `decay`.
   On the full path it is named every holder, or none where it holds a plugin stage.
 
 - A second binding of one model's requests, a canary and a shadow ask for the same rows as the profile beside them.

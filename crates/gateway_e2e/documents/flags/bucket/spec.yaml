@@ -1,0 +1,15 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  bucket:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - bucket:
+          weight: 1.0
+          abs_threshold: 16
+          rel_threshold: 2.0
+          adjust_interval_s: 30
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: bucket

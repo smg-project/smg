@@ -19,9 +19,12 @@ use smg_worker::{
     load::monitor::LEAST_POLL_INTERVAL,
 };
 
-use super::replication::election::{ElectionConfig, LeasePlace};
 #[cfg(feature = "discovery")]
 pub use super::workers::discovery::DiscoverySettings;
+use super::{
+    principal::id_formed,
+    replication::election::{ElectionConfig, LeasePlace},
+};
 use crate::service::elector::ElectError;
 
 /// Worker discovery's settings in a build without the `discovery` feature:
@@ -270,6 +273,26 @@ impl Config {
         }
     }
 
+    pub(super) fn replica_flags(&self) -> Vec<u8> {
+        #[cfg(feature = "discovery")]
+        let discovery = self
+            .discovery
+            .as_ref()
+            .map(DiscoverySettings::decision_flags);
+        #[cfg(not(feature = "discovery"))]
+        let discovery = serde_json::Value::Null;
+        // Wasm policies run only in a build with the feature; only replicas compare builds this way.
+        let mut flags = serde_json::json!([
+            cfg!(feature = "wasm"),
+            self.load_poll_interval,
+            self.worker_overload.waiting_requests,
+            self.worker_overload.token_usage.map(f64::to_bits),
+            discovery,
+        ]);
+        flags.sort_all_objects();
+        flags.to_string().into_bytes()
+    }
+
     /// Holds default overload thresholds to their bounds, each signal that
     /// states one: what [`Self::validate`] asks of
     /// [`Self::worker_overload`], and the command line of the value each of
@@ -405,9 +428,14 @@ impl ElectionConfig {
     /// to the dial; a loopback address is taken as written, right where a
     /// client shares the host.
     pub(crate) fn validate(&self, gateway: SocketAddr) -> Result<(), ConfigError> {
+        use crate::service::elector::term_said;
+
         if let Err(ElectError::Settings(why)) = self.settings.validate() {
             return Err(ConfigError::ElectionSettings(why));
         }
+        term_said(self.last_shared_term).map_err(|_| {
+            ConfigError::ElectionSettings("the last shared term must leave a 31-bit successor")
+        })?;
         match &self.advertise {
             // The port is a stand-in: the form alone is judged before the
             // bind names the real one.
@@ -535,16 +563,6 @@ fn ends_in_a_number(host: &str) -> bool {
         .or_else(|| last.strip_prefix("0X"))
         .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
     hexadecimal || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// Whether `id` has a controller id's form: its characters are letters,
-/// digits, `.`, `_` and `-`.
-///
-/// One rule is read in two places. [`Config::validate`] holds a replica's
-/// own id to it, and a `StepDown` holds the successor it names to it.
-pub(crate) fn id_formed(id: &str) -> bool {
-    id.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// A controller setting refused by name.

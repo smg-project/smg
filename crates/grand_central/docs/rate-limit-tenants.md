@@ -22,16 +22,16 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 ## A rate limit and a load limit
 
 A *load limit* is the admission's other tool, and its hold works by it.
-It reads how full a *pool* is, the workers that serve one model, and can make low-priority requests wait while that pool is full.
+It reads how full each worker of a *pool* is, the workers that serve one model, and can make low-priority requests wait while every one is full.
 The two differ like this:
 
 | | A load limit | A rate limit |
 |---|---|---|
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
-| Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
+| Whose number | Each worker's, against what that worker reports. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
 | What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back. |
-| Counted over | One model's pool. | Every model that the admission's bindings match. |
+| Counted over | Each worker of one model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
 
@@ -70,7 +70,7 @@ A binding that names the admission switches both on.
 The spec writes only the words that it needs: [Admissions](policy-spec.md#admissions) shows the block with every word.
 
 An older spec may write words that left this block: it is refused at the first of them, one word at a time.
-[The field reference](spec-field-reference.md#the-seven-words-of-the-old-layout) says where each went.
+[The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) says where each went.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
@@ -301,8 +301,8 @@ The gateway's access log names each request's tenant where `--access-log-fields`
 Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
 With no controller, each gateway counts alone.
 `share` is the part of each budget that one gateway may hand out: a number, or `auto`, the default.
-In this build a gateway states no count of gateways, so `auto` reads the whole.
-Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
+Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) hands out one part in as many as there are gateways.
+Any other gateway hands out the whole: set its admission's `share` to one over the number of gateways, or together they hand out that many budgets.
 
 A request can ask more than one gateway's part of a budget.
 Where it asks no more than the limit's amount, it passes on a full counter.
@@ -311,7 +311,7 @@ A request of the whole amount takes up to one over `share` minutes to pay: four 
 One that asks more than the limit's amount is refused, and no retry helps.
 
 Under a controller, the controller counts once for every gateway, and reads no `share`.
-A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`, its word that it decided nothing.
+A gateway still decides some requests itself, for example when the controller answers too late or replies `Busy` without deciding.
 It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
@@ -325,7 +325,7 @@ The rate does not rise: each such gateway then refuses until the refill has paid
 Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
 Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
-A request can be charged twice there: by the controller, and by its gateway where the controller's answer comes behind the gateway's 5 ms wait.
+If the answer arrives after `--grand-central-answer-wait-ms`, both the controller and the gateway can charge the request.
 A controller's validator refuses `enforce` where an amount times `share` is under 1 too, though it counts the whole amount.
 
 ## Try a limit first in `count-only`

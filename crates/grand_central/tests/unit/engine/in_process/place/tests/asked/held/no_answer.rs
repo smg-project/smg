@@ -1,8 +1,8 @@
-//! A request that the asked call hands to its host's own engine with no
-//! answer of its controller. No controller judged it, so the engine
-//! charges and judges it. It holds that request under no load limit that
-//! reads a report: under a controller the host hears none. Under load
-//! limits that count sends alone it judges the request by its own count.
+//! On local fallback the engine judges and charges an unanswered arrival once unless an engine
+//! ticket already booked its turn.
+//! Under a controller the host receives no load reports. For asked and direct placement, limits
+//! requiring reports count no workers, hold no requests and emit neither load-limit rows nor the
+//! zero-worker warning. Independent send limits still count local sends.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -12,14 +12,11 @@ use crate::{
     service::client::apply_pushes,
 };
 
-/// The load limits of one that reads a load report beside its sends.
 fn reading() -> serde_json::Value {
-    json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 64 }])
+    json!({ "single": [{ "limit": 64, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] })
 }
 
-/// The document of [`admitting`] under `mode`, whose admission states
-/// `load_limits` in the place of its own. A spec whose load limit reads a
-/// report states a report's oldest age, so this one does.
+/// A limit that reads reports requires a maximum report age.
 fn limited(mode: &str, load_limits: serde_json::Value) -> PolicySpec {
     let mut document = admitting(mode);
     let batch = document.admissions.get_mut("batch").expect("the admission");
@@ -28,8 +25,6 @@ fn limited(mode: &str, load_limits: serde_json::Value) -> PolicySpec {
     document
 }
 
-/// `document` with one request a minute as its admission's rate limit,
-/// enforced: the request that takes it shows the next arrival refused.
 fn charging(mut document: PolicySpec) -> PolicySpec {
     let rate = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     let batch = document.admissions.get_mut("batch").expect("the admission");
@@ -37,9 +32,7 @@ fn charging(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// `document` with a second binding of its model ahead of the first, for
-/// the bands above the admission's, which names none: the model's
-/// bindings then name the admission in part.
+/// Only some bindings name the admission, so the host cannot mint its own ticket.
 fn in_part(mut document: PolicySpec) -> PolicySpec {
     let mut above = document.bindings[0].clone();
     above.admission = None;
@@ -51,24 +44,21 @@ fn in_part(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// The answers the host's own engine counted for its admission, of every
-/// band and result together.
+/// Across all priorities and results.
 fn answers(host: &Host) -> u64 {
     let mut answers = 0;
     host.engine.admission_counts(|count| answers += count.count);
     answers
 }
 
-/// Whether the host's own rate limit has no room for an arrival: the one
-/// request a minute of [`charging`] was taken.
+/// A limit refusal on the next arrival shows that the request used [`charging`]'s quota.
 fn charged(host: &Host) -> bool {
     let arrival = host.engine.place(&host.request()).map(drop);
     let refusal = arrival.err().and_then(|refused| refused.refusal());
     matches!(refusal, Some(Refusal::Limit { .. }))
 }
 
-/// What the host's own engine answers `request` under a wait of zero:
-/// nothing is asked, and no later ask mends it.
+/// Zero wait sends no ask and rules out waiting for another attempt here.
 async fn unasked<'a>(host: &Host, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
     let ask = host
         .engine
@@ -76,11 +66,6 @@ async fn unasked<'a>(host: &Host, request: &PlaceRequest<'a>) -> Result<Placemen
     ask.await.place(request)
 }
 
-/// A first ask that no later ask would mend is the host's own engine's to
-/// decide. The host's own load limit reads a report and counts no worker,
-/// and the engine holds the request on no ticket by it. It counts no
-/// answer of the request. The host's own rate limit charges it, once: no
-/// controller did.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -96,10 +81,7 @@ async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_reads_a_rep
     drop(placement);
 }
 
-/// So is a request that states a ticket of its controller's, where no
-/// later ask would mend its ask: the ticket is given up by name, and the
-/// host's own engine places the request under a load limit that reads a
-/// report. Its rate limit charges the request as an arrival.
+/// The host charges the request as an arrival when it gives up the controller's ticket here.
 #[tokio::test(start_paused = true)]
 async fn a_ticket_no_later_ask_mends_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -121,11 +103,6 @@ async fn a_ticket_no_later_ask_mends_is_placed_under_a_load_limit_that_reads_a_r
     drop(placement);
 }
 
-/// A first ask with no answer, of a model whose bindings name the
-/// admission in part, is the host's own engine's to decide: the host keeps
-/// it on no ticket of its own. Under a load limit that reads a report the
-/// engine places it, with no ticket and no count, and its rate limit
-/// charges it once.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_of_bindings_in_part_is_placed_under_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -141,10 +118,8 @@ async fn a_first_ask_of_bindings_in_part_is_placed_under_a_load_limit_that_reads
     drop(placement);
 }
 
-/// What the two cases of a signal ask under `by_signal`, the load limits
-/// of one that names the declared signal `held`: a first ask that no
-/// later ask would mend is placed, counts no answer, and is charged once
-/// by the host's own rate limit.
+/// `by_signal` names `held`. A signal in the sum requires a report, as does a ceiling based on
+/// workers' signal values even when the sum counts only sends.
 async fn placed_under_a_signal(by_signal: serde_json::Value) {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
@@ -162,29 +137,19 @@ async fn placed_under_a_signal(by_signal: serde_json::Value) {
     drop(placement);
 }
 
-/// A load limit that names a signal in its sum reads a report as one
-/// that names a field of it does: a host under a controller hears no
-/// value of the signal, and the engine holds a request with no answer
-/// under no such load limit.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_that_names_a_signal() {
-    let in_sum =
-        json!([{ "used": { "sent.requests": 1, "signal.held": 1 }, "capacity_per_worker": 100 }]);
+    let in_sum = json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }] }] });
     placed_under_a_signal(in_sum).await;
 }
 
-/// So does a load limit whose capacity is a signal, under a sum of sends
-/// alone: its ceiling is its workers' values, and the host hears none.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_a_load_limit_whose_capacity_is_a_signal() {
     let as_capacity =
-        json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": "signal.held" }]);
+        json!({ "single": [{ "limit": "signal.held", "metrics": [{ "name": "sent.requests" }] }] });
     placed_under_a_signal(as_capacity).await;
 }
 
-/// Under `count-only` the engine counts no `would-hold` for a request with
-/// no answer, by a load limit that reads a report and counts no worker:
-/// the request is placed, and no answer of it is counted.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_with_no_answer_counts_no_would_hold_by_a_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -198,21 +163,19 @@ async fn a_first_ask_with_no_answer_counts_no_would_hold_by_a_load_limit_that_re
     drop(placement);
 }
 
-/// Under load limits that count sends alone the host's own engine judges
-/// a request with no answer by its own count, as it did: a first ask of a
-/// model whose bindings name the admission in part waits on a ticket of
-/// the engine's own where two arrivals filled the load limit, and counts
-/// as `held`.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let sends = json!({ "single": [
+        { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+        { "limit": 3, "metrics": [{ "name": "load.queued" }] }
+    ] });
     let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
-    let second = host.engine.place(&request).expect("the last room");
+    let second = unasked(&host, &request).await.expect("the last room");
+    assert!(!Arc::ptr_eq(&first.worker, &second.worker));
     let waits = unanswered(&host, &mut peer, &request).await.map(drop);
     let Err(Unplaced::Held(ticket)) = waits else {
         panic!("the engine's load limit is full: {waits:?}");
@@ -224,43 +187,31 @@ async fn a_first_ask_of_bindings_in_part_is_judged_by_a_load_limit_of_sends() {
     drop((first, second));
 }
 
-/// An admission with one load limit of each kind is passed whole. Every
-/// load limit of an admission judges every request of it, so the one that
-/// reads a report alone held such a request whatever the one of sends
-/// read: under a controller it counts no worker. The engine now places
-/// the request, with no ticket and no count.
 #[tokio::test(start_paused = true)]
 async fn an_ask_no_later_one_mends_is_placed_under_one_load_limit_of_each_kind() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let of_each = json!([
-        { "used": { "sent.requests": 1 }, "capacity_per_worker": 64 },
-        { "used": { "load.queued": 1 }, "capacity_per_worker": 64 }
-    ]);
+    let of_each = json!({
+        "single": [{ "limit": 64, "metrics": [{ "name": "sent.requests" }] }, { "limit": 64, "metrics": [{ "name": "load.queued" }] }],
+    });
     let document = charging(limited("enforce", of_each));
     let host = Host::of(holds(document), 2, &peer);
     let request = host.request();
     let placed = unasked(&host, &request).await;
     let placement = placed.expect("the host's own engine places it");
     assert!(host.decided_itself(&placement));
-    assert_eq!(answers(&host), 0, "no answer is counted");
+    assert_eq!(answers(&host), 1, "the limit on sends counts a pass");
     assert!(charged(&host), "the host's own limit charged it");
     drop(placement);
 }
 
-/// A ticket of the engine's own file is the engine's to take at its turn,
-/// where the ask at that turn gets no answer too. The request states the
-/// ticket to the engine and no word of an ask with no answer, so the
-/// engine takes it at the turn under a load limit that reads a report as
-/// under any other: the ticket ends as a `turn`, and none waits. Such a
-/// load limit comes here with a spec put in force behind the turn: under
-/// a controller no turn comes by one.
+/// The engine sees its ticket at its turn without any indication that the ask went unanswered.
 #[tokio::test(start_paused = true)]
 async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_engine() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let host = Host::of(holds(in_part(limited("enforce", sends))), 2, &peer);
     let request = host.request();
     let first = host.engine.place(&request).expect("room");
@@ -270,25 +221,19 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
         panic!("the engine's load limit is full: {waits:?}");
     };
 
-    // A room comes free, and the ticket's turn with it.
     drop(first);
     host.engine.upkeep(Instant::now());
     assert_eq!(host.engine.turn(engines).await, Turn::Now);
 
-    // A spec whose load limit reads a report beside its sends is put in
-    // force behind that turn.
-    let by_report =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    // Apply this limit after the turn. Under a controller it could never grant the turn itself.
+    let by_report = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = in_part(limited("enforce", by_report));
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
 
-    // The request comes back at that turn, and no later ask mends its ask.
     let again = PlaceRequest {
         ticket: Some(engines),
         ..host.request()
@@ -305,17 +250,14 @@ async fn an_ask_with_no_answer_at_its_turn_leaves_the_engines_own_ticket_to_the_
     drop((second, taken));
 }
 
-/// The two series of a load limit, by their names.
+/// These series are common to load limits. A third counts workers without a running window.
 const LOAD_LIMIT_SERIES: [&str; 2] = [
-    "smg_policy_admission_load_limit_use_ratio",
-    "smg_policy_admission_load_limit_workers",
+    "smg_policy_admission_load_limit_use_ratio{",
+    "smg_policy_admission_load_limit_workers{",
 ];
 
-/// No row of a load limit ([`load_limit_rows`]).
 const NO_ROW: [&str; 0] = [];
 
-/// The rows of the host's own page that tell a load limit: of the two
-/// series, each row whole.
 fn load_limit_rows(host: &Host) -> Vec<String> {
     let mut page = String::new();
     host.engine.render_series(&mut page);
@@ -327,8 +269,6 @@ fn load_limit_rows(host: &Host) -> Vec<String> {
     page.lines().filter(told).map(str::to_owned).collect()
 }
 
-/// The requests the host's own engine counted `would-hold` for its
-/// admission, of every band together.
 fn would_hold(host: &Host) -> u64 {
     let mut counted = 0;
     host.engine.admission_counts(|count| {
@@ -339,9 +279,7 @@ fn would_hold(host: &Host) -> u64 {
     counted
 }
 
-/// What the engine's own placing call answers `request`, with what the
-/// call and the upkeep's pass behind it write to the log: the call a route
-/// makes that asks no controller.
+/// Capture both placement and upkeep for a route that asks no controller.
 fn placed_and_said<'a>(
     host: &Host,
     request: &PlaceRequest<'a>,
@@ -354,11 +292,6 @@ fn placed_and_said<'a>(
     (placed.expect("the call ran"), said)
 }
 
-/// Under a controller a load limit that reads a report is shown and said
-/// nowhere. The host hears no report, so that load limit counts no worker
-/// for as long as its spec stands: its page writes neither series of it,
-/// and its log no warning. The request that no later ask mends is the
-/// host's own engine's to decide, as before.
 #[tokio::test(start_paused = true)]
 async fn a_load_limit_that_reads_a_report_is_shown_and_said_nowhere_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
@@ -383,18 +316,12 @@ async fn a_load_limit_that_reads_a_report_is_shown_and_said_nowhere_under_a_cont
     drop(placement);
 }
 
-/// Under a controller the host's own engine holds no request by a load
-/// limit that reads a report, whichever call brings the request. One that
-/// the engine's own placing call decides, as a route that asks no
-/// controller places it, takes no ticket and counts no answer. The page
-/// and the log stay as they were.
 #[tokio::test(start_paused = true)]
 async fn the_engines_own_call_is_held_by_no_load_limit_that_reads_a_report_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
     let request = host.request();
-    // The host asks its controller: an ask that no later one mends says so.
     let first = unasked(&host, &request).await;
     let first = first.expect("the host's own engine places it");
     let (own, said) = placed_and_said(&host, &request);
@@ -405,17 +332,12 @@ async fn the_engines_own_call_is_held_by_no_load_limit_that_reads_a_report_under
     drop((first, own));
 }
 
-/// Under `count-only` the same request counts no `would-hold`. The host
-/// hears no report, so its load limit that reads one counts nothing there.
-/// The engine's own call places the request, as that mode places each, and
-/// counts no answer of it.
 #[tokio::test(start_paused = true)]
 async fn the_engines_own_call_counts_no_would_hold_by_such_a_load_limit_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(limited("count-only", reading())), 2, &peer);
     let request = host.request();
-    // The host asks its controller: an ask that no later one mends says so.
     let first = unasked(&host, &request).await;
     let first = first.expect("the host's own engine places it");
     let (own, said) = placed_and_said(&host, &request);
@@ -427,21 +349,15 @@ async fn the_engines_own_call_counts_no_would_hold_by_such_a_load_limit_under_a_
     drop((first, own));
 }
 
-/// A host is under a controller from the moment its controller's pushed
-/// specs are read for its engine: no ask has to go unanswered first. The
-/// engine's own placing call is then held by no load limit that reads a
-/// report, and neither the page nor the log tells one.
+/// The first poll of the spec reader suffices, even before a push or an unanswered ask.
 #[tokio::test(start_paused = true)]
 async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_there() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
     let host = Host::of(holds(limited("enforce", reading())), 2, &peer);
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let put = |_: PolicySpec, spec: AppliedSpec| host.engine.apply(spec);
     let mut reads = pin!(apply_pushes(&host.link, host.engine, &catalog, &[], put));
-    // The pass's first poll: it reads no push yet, and waits for one.
     tokio::select! {
         biased;
         () = &mut reads => panic!("the pass ends with its future alone"),
@@ -456,10 +372,7 @@ async fn a_host_whose_controllers_specs_are_read_is_under_a_controller_from_ther
     drop(own);
 }
 
-/// The word that a host is under a controller is the engine's, and no
-/// spec's: a spec put in force behind it is read the same way. Its load
-/// limit that reads a report holds no request of the engine's own call,
-/// and is told nowhere.
+/// The engine tracks whether it is under a controller across spec changes.
 #[tokio::test(start_paused = true)]
 async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a_report() {
     let mut peer = Peer::speaking(8, 3);
@@ -469,13 +382,10 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     let first = unasked(&host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
-    let by_report =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 32 }]);
+    let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = host.engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
@@ -488,10 +398,7 @@ async fn a_spec_put_in_force_under_a_controller_tells_no_load_limit_that_reads_a
     drop(own);
 }
 
-/// A host that asks no controller keeps all of it. Its load limit that
-/// reads a report counts no worker while no report comes: the engine's own
-/// call takes a ticket, the log warns once, and the page reads no worker
-/// and a ratio of 1.
+/// Without a controller, a report-based limit still applies while it has no reports.
 #[tokio::test(start_paused = true)]
 async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker() {
     let mut peer = Peer::speaking(8, 3);
@@ -505,22 +412,18 @@ async fn a_host_that_asks_no_controller_keeps_a_load_limit_that_counts_no_worker
     };
     assert_eq!(said.matches("counts no worker").count(), 1, "{said}");
     let rows = load_limit_rows(&host);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",load_limit="0"}}"#);
+    let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 0")];
     assert_eq!(rows, shown, "the load limit as it stands");
     host.engine.give_up(ticket, ReleaseReason::ClientGone);
 }
 
-/// Under a controller a load limit of sends alone is the host's own count
-/// still. It needs no report, so it counts the list's workers: the page
-/// tells it, and it judges the engine's own call.
 #[tokio::test(start_paused = true)]
 async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // Two workers of one send each: the load limit's ceiling is two.
-    let sends = json!([{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }]);
+    let sends = json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let host = Host::of(holds(limited("enforce", sends)), 2, &peer);
     let request = host.request();
     let first = unasked(&host, &request).await;
@@ -533,7 +436,7 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     };
     assert!(!said.contains("counts no worker"), "it counts two: {said}");
     let rows = load_limit_rows(&host);
-    let labels = format!(r#"{{admission="batch",model="{MODEL}",load_limit="0"}}"#);
+    let labels = format!(r#"admission="batch",model="{MODEL}",role="single",load_limit="0"}}"#);
     let [ratio, workers] = LOAD_LIMIT_SERIES;
     let shown = [format!("{ratio}{labels} 1"), format!("{workers}{labels} 2")];
     assert_eq!(rows, shown, "the load limit as it stands");
@@ -541,11 +444,8 @@ async fn a_load_limit_of_sends_keeps_its_rows_and_its_judgment_under_a_controlle
     drop((first, second));
 }
 
-/// A spec put in force under a controller is told so ahead of its store.
-/// Behind that store, while the call that put the spec in force still
-/// runs, a thread that kept no document reads the new spec of the engine's
-/// cell. Its request, brought by the engine's own call, is held by no load
-/// limit that reads a report: it takes no ticket and counts no answer.
+/// Mark the spec as under a controller before publishing it. A thread with no cached spec can read
+/// it before `apply` returns.
 #[tokio::test(start_paused = true)]
 async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_controller() {
     let mut peer = Peer::speaking(8, 3);
@@ -557,13 +457,10 @@ async fn a_request_placed_behind_the_store_of_a_spec_takes_no_ticket_under_a_con
     let first = unasked(host, &request).await;
     drop(first.expect("the host's own engine places it"));
 
-    let by_report =
-        json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity_per_worker": 32 }]);
+    let by_report = json!({ "single": [{ "limit": 32, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
     let mut next = limited("enforce", by_report);
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
 
     let answered = Rc::new(Cell::new(None));

@@ -18,7 +18,7 @@
 //! the raw text, a space standing for the marker (the bridge table is built
 //! in that form), and a piece is keyed in the caches by its raw bytes, so a
 //! hit reads the text once and copies nothing; a piece met for the first
-//! time is written in the vocabulary's form for the merge alone.
+//! time is merged from its raw text too, a space read as the marker.
 
 use rustc_hash::FxHashMap;
 use tokenizers::{models::ModelWrapper, Model};
@@ -144,13 +144,17 @@ impl CharSymbols {
     /// Reads one vocabulary token: the pairs of bytes it holds adjacent, and
     /// the character it stands for when it is one.
     fn read_token(&mut self, token: &str, id: u32) -> Result<(), Declined> {
-        if token.contains("<0x") && !is_byte_token(token) {
+        // A token that holds `<0x` holds the pair `<0`: only such a token is
+        // searched for a byte token's spelling.
+        let mut spells = false;
+        for pair in token.as_bytes().array_windows() {
+            self.bridge[pair_entry(*pair)] = true;
+            spells |= *pair == *b"<0";
+        }
+        if spells && token.contains("<0x") && !is_byte_token(token) {
             return Err(Declined::from(format!(
                 "the token {token:?} spells a byte token inside it"
             )));
-        }
-        for pair in token.as_bytes().array_windows() {
-            self.bridge[pair_entry(*pair)] = true;
         }
         let mut chars = token.chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {
@@ -196,6 +200,19 @@ impl CharSymbols {
         } else {
             ShortPieceKey::of(entry.as_bytes())
         }
+    }
+
+    /// The merge table over the model's ids.
+    pub(super) fn table(&self) -> &MergeTable {
+        &self.merges
+    }
+
+    /// The tokens of the vocabulary's characters, the symbols a piece starts
+    /// from where it has them: the leaves of the walk that proves entries
+    /// whole (`MergeTable::tokens_merged_whole`).
+    pub(super) fn char_tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        let ascii = self.ascii.iter().copied().filter(|&id| id != NO_ID);
+        ascii.chain(self.beyond.values().copied())
     }
 
     /// Bytes the tables hold, for the load log.
@@ -259,19 +276,6 @@ impl CharSymbols {
         }
     }
 
-    /// `piece` (raw text) in the vocabulary's form, written into `out`: its
-    /// spaces as the word marker.
-    pub(super) fn normalized<'o>(piece: &str, out: &'o mut String) -> &'o str {
-        out.clear();
-        let mut parts = piece.split(' ');
-        out.push_str(parts.next().unwrap_or_default());
-        for part in parts {
-            out.push(WORD_MARKER);
-            out.push_str(part);
-        }
-        out
-    }
-
     /// Calls `f` with the start and end of each piece of the raw `text`:
     /// the text cut between two bytes it does not bridge (see the module
     /// documentation; a space reads as the marker). `f` is taken by value so
@@ -325,10 +329,41 @@ impl CharSymbols {
     /// Appends the ids `piece` (normalized text) merges to: its initial
     /// symbols as the model's `merge_word` makes them, a character's token,
     /// else its bytes' tokens, written into `symbols` (a scratch list of the
-    /// thread), then merged over the table.
+    /// thread), then merged over the table. Out of line: the load's seed
+    /// calls it from a closure that every family's load runs, and the body
+    /// is not compiled into that closure.
+    #[inline(never)]
     pub(super) fn merge(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        self.merge_chars(piece.chars(), symbols, ids);
+    }
+
+    /// [`Self::merge`] of a raw piece. A space is mapped to the word marker
+    /// here, as the merge reads each character, so the merge sees the piece
+    /// in the vocabulary's form and no copy of it is written. A space is the
+    /// only character mapped, as [`Self::bridge_raw_text`] maps only a space
+    /// for the cut, so the cut and the merge read one text: a marker already
+    /// in the text is read as itself by both; a token that holds a literal
+    /// space is never reached, since no space reaches the merge; and where
+    /// the vocabulary has no token for the bare marker, the marker falls
+    /// back to its bytes' tokens, as it does in the vocabulary's form.
+    pub(super) fn merge_raw(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
+        let chars = piece
+            .chars()
+            .map(|c| if c == ' ' { WORD_MARKER } else { c });
+        self.merge_chars(chars, symbols, ids);
+    }
+
+    /// The body of [`Self::merge`] and [`Self::merge_raw`], over the
+    /// characters of a piece in the vocabulary's form.
+    #[inline(always)]
+    fn merge_chars(
+        &self,
+        chars: impl Iterator<Item = char>,
+        symbols: &mut Vec<u32>,
+        ids: &mut Vec<u32>,
+    ) {
         symbols.clear();
-        for c in piece.chars() {
+        for c in chars {
             let id = self.char_id(c);
             if id != NO_ID {
                 symbols.push(id);
@@ -398,19 +433,98 @@ mod tests {
         assert!(CharSymbols::entry_key(&"\u{2581}".repeat(15)).is_some());
     }
 
+    /// `char_tokens` yields the exact ids of the vocabulary's single-character
+    /// tokens (ASCII and beyond, no byte tokens, no multi-character tokens, no
+    /// shifted ids), and the walk with those leaves proves whole multi-character
+    /// entries over both ASCII and non-ASCII characters without proving a
+    /// non-whole entry whose id sits right after a leaf's id.
     #[test]
-    fn a_raw_piece_is_written_in_the_vocabularys_form() {
-        let mut out = String::new();
-        assert_eq!(
-            CharSymbols::normalized(" the cat", &mut out),
-            "\u{2581}the\u{2581}cat"
+    fn char_tokens_are_the_exact_character_ids_and_shifted_ids_are_not_proven() {
+        use tokenizers::models::bpe::{Merges, Vocab, BPE};
+
+        let mut vocab = Vocab::default();
+        let mut add = |token: String| -> u32 {
+            let id = vocab.len() as u32;
+            vocab.entry(token).or_insert(id);
+            id
+        };
+        add("<unk>".to_owned());
+        for byte in 0..=255u8 {
+            add(format!("<0x{byte:02X}>"));
+        }
+        // Single-character tokens interleaved with non-whole multi-character
+        // entries placed at `leaf_id + 1` so shifting leaf ids by one would
+        // mark a non-whole entry as a leaf.
+        let a = add("a".to_owned());
+        let b = add("b".to_owned());
+        let c = add("c".to_owned());
+        let d = add("d".to_owned());
+        let abcd = add("abcd".to_owned());
+        assert_eq!(abcd, d + 1);
+        let e_acute = add("é".to_owned());
+        let bad_after_non_ascii = add("bad1".to_owned());
+        assert_eq!(bad_after_non_ascii, e_acute + 1);
+        let han = add("漢".to_owned());
+        let marker = add(WORD_MARKER.to_string());
+        let bc = add("bc".to_owned());
+        let _ab = add("ab".to_owned());
+        let _cd = add("cd".to_owned());
+        let a_e = add("aé".to_owned());
+        let e_han = add("é漢".to_owned());
+        let m_a = add(format!("{WORD_MARKER}a"));
+
+        // `(b, c)` ranks before `(a, b)` and `(c, d)`, so `"abcd"` merges to
+        // `a bc d` rather than whole; `"aé"`, `"é漢"` and `"\u{2581}a"` merge whole.
+        let merge_list = [
+            ("b", "c"),
+            ("a", "b"),
+            ("c", "d"),
+            ("ab", "cd"),
+            ("a", "é"),
+            ("é", "漢"),
+            ("\u{2581}", "a"),
+        ];
+        let pairs: Vec<[u32; 3]> = merge_list
+            .iter()
+            .map(|&(l, r)| [vocab[l], vocab[r], vocab[&format!("{l}{r}")]])
+            .collect();
+        let merges: Merges = merge_list
+            .iter()
+            .map(|&(l, r)| (l.to_owned(), r.to_owned()))
+            .collect();
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .byte_fallback(true)
+            .unk_token("<unk>".to_owned())
+            .build()
+            .expect("a byte-fallback BPE");
+        let size = bpe.get_vocab_size();
+        let model = ModelWrapper::BPE(bpe);
+        let chars =
+            CharSymbols::from_model(&model, Marker::Never, None).expect("the sentencepiece path");
+
+        let mut got: Vec<u32> = chars.char_tokens().collect();
+        got.sort_unstable();
+        let mut expected = vec![a, b, c, d, e_acute, han, marker];
+        expected.sort_unstable();
+        assert_eq!(got, expected, "exact set of single-character leaf ids");
+
+        let proven = chars
+            .table()
+            .tokens_merged_whole(&pairs, size, chars.char_tokens());
+        for (name, id) in [("bc", bc), ("aé", a_e), ("é漢", e_han), ("\u{2581}a", m_a)] {
+            assert!(proven.holds(id), "{name} should be proven whole");
+        }
+        assert!(
+            !proven.holds(abcd),
+            "non-whole entry at leaf_id + 1 must not be proven"
         );
-        assert_eq!(CharSymbols::normalized("x", &mut out), "x");
-        assert_eq!(CharSymbols::normalized("", &mut out), "");
-        assert_eq!(CharSymbols::normalized("  ", &mut out), "\u{2581}\u{2581}");
-        assert_eq!(
-            CharSymbols::normalized("\u{2581}y z", &mut out),
-            "\u{2581}y\u{2581}z"
+        assert!(
+            !proven.holds(bad_after_non_ascii),
+            "unmerged entry after non-ASCII leaf must not be proven"
         );
+        let (mut symbols, mut ids) = (Vec::new(), Vec::new());
+        chars.merge("abcd", &mut symbols, &mut ids);
+        assert_eq!(ids, [a, bc, d]);
     }
 }

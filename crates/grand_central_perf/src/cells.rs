@@ -35,9 +35,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     bars::{Bar, Bars},
     programs::{lock, Side},
-    report,
+    report::{self, FailingMetrics},
     run::{self, Counter, Memory, Ran},
-    table::{distinct, Cell, Table},
+    table::{distinct, Cell, Plan, Table},
 };
 
 /// What a run is asked.
@@ -71,6 +71,7 @@ pub struct Settings {
     pub counted_jobs: Option<usize>,
     /// The cpu list every run is pinned to.
     pub cores: Option<String>,
+    pub failing: FailingMetrics,
 }
 
 impl Settings {
@@ -566,23 +567,14 @@ fn bar_counted_short<'a>(
     bars.bars.iter().find(judged)
 }
 
-/// Each cell read beside its control: the differences of [`added`] join the cell's
-/// figures, on both sides by the head's table. A cell that the head's table reads
-/// beside none is read on the base beside the base's own (`lost`): its figures beside
-/// that control are then missing on the head, as a dropped cell's are.
-fn beside(
-    records: &mut [CellRecord],
-    controls: &BTreeMap<&str, &str>,
-    lost: &BTreeMap<&str, &str>,
-) {
+/// Compare each cell with the control scheduled for its side, pool and repeat.
+fn beside(records: &mut [CellRecord], plan: &Plan<'_>) {
     let found: Vec<Option<BTreeMap<String, f64>>> = records
         .iter()
         .map(|record| {
-            let cell = record.cell.as_str();
-            let own = lost.get(cell).filter(|_| record.side == "base");
-            let control = controls.get(cell).or(own)?;
+            let control = plan.control(&record.cell, record.side == "base")?;
             let other = records.iter().find(|other| {
-                other.cell == *control
+                other.cell == control
                     && other.side == record.side
                     && other.workers == record.workers
                     && other.repeat == record.repeat
@@ -636,6 +628,9 @@ pub const CELLS_FILE: &str = "cells.json";
 /// The file of a run's results, in the gateway perf crate's shape.
 pub const RESULTS_FILE: &str = "results.json";
 
+/// The file of a run's result lines.
+pub const RESULT_LINES_FILE: &str = "results.txt";
+
 /// The file a run holds its folder by: one run at a time writes a folder.
 pub const LOCK_FILE: &str = "run.lock";
 
@@ -680,15 +675,16 @@ pub fn warnings(records: &[CellRecord]) -> usize {
 /// The pages of a run's results and records, and how many of the records carry a
 /// warning. A run ends by it over what it measured, and `report` prints a run again by
 /// it over the folder's two files: the two give one text and one code under the same
-/// gates and bars.
+/// gates, bars and failing metrics.
 pub fn pages_of(
     results: &Results,
     records: &[CellRecord],
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let (order, turned) = (order_of(records), differing(records));
-    let pages = report::pages(results, &order, &turned, gates, bars)?;
+    let pages = report::pages(results, &order, &turned, gates, bars, failing)?;
     Ok((pages, warnings(records)))
 }
 
@@ -697,6 +693,7 @@ pub fn finished(
     out: &Path,
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let read = |name: &str| {
         let path = out.join(name);
@@ -706,15 +703,16 @@ pub fn finished(
         .with_context(|| format!("{RESULTS_FILE} of {}", out.display()))?;
     let records: Vec<CellRecord> = serde_json::from_str(&read(CELLS_FILE)?)
         .with_context(|| format!("{CELLS_FILE} of {}", out.display()))?;
-    pages_of(&results, &records, gates, bars)
+    pages_of(&results, &records, gates, bars, failing)
 }
 
 /// `run`: the matrix, the sides interleaved, and the run's files. Returns the exit
-/// code: 0, 1 where a gated id regressed or is missing or a bar is missed, 2 where a
-/// cell carries a warning.
+/// code: 0, 1 where a gated id of a metric the run fails on regressed or is missing or a
+/// bar is missed, 2 where a cell carries a warning.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
-    let named = head.selected(&settings.cells)?;
+    let plan = head.plan(base, &settings.cells)?;
+    let Plan { cells, gone, .. } = &plan;
     let sizes = if settings.sizes.is_empty() {
         head.sizes.clone()
     } else {
@@ -723,40 +721,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
     }
-    // A cell that is read brings the cell it is read beside, and that cell brings its
-    // own. Both sides read a cell beside the control that the head's table names. Where
-    // that table names none for the cell, or has no such cell, the base reads it beside
-    // its own table's. So a control that the head's table dropped from a cell it keeps
-    // is read on the base still, with what that control is read beside, and a control
-    // that the head's table put another in the place of is read by neither side.
-    let mut wanted: BTreeSet<&str> = named.iter().map(|cell| cell.name.as_str()).collect();
-    let mut walk: Vec<&str> = wanted.iter().copied().collect();
-    while let Some(name) = walk.pop() {
-        let mut tables = [head, base].into_iter();
-        let control = tables.find_map(|table| table.cell(name)?.control.as_deref());
-        walk.extend(control.filter(|&control| wanted.insert(control)));
-    }
-    let read = |cell: &&Cell| wanted.contains(cell.name.as_str());
-    let cells: Vec<&Cell> = head.cells.iter().filter(read).collect();
-    // The cells that the head's table dropped are read on the base alone: their ids are
-    // then missing on the head, and the gate fails a gated id that is. A whole run
-    // reads each of them, and a run of named cells the ones its cells are read beside.
-    let whole = settings.cells.is_empty();
-    let dropped = |cell: &&Cell| head.cell(&cell.name).is_none() && (whole || read(cell));
-    let gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
-    // A control that the head's table dropped from a cell it keeps is read on the base
-    // still: the cell's figures beside it are then missing on the head, and the gate
-    // fails a gated id that is.
-    let lost: BTreeMap<&str, &str> = cells
-        .iter()
-        .copied()
-        .filter(|cell| cell.control.is_none())
-        .filter_map(|cell| {
-            let own = base.cell(&cell.name)?.control.as_deref()?;
-            Some((cell.name.as_str(), own))
-        })
-        .collect();
-    for cell in &cells {
+    for cell in cells {
         if !settings.head.holds(&cell.program) {
             bail!(
                 "the head's folder {} holds no program `{}` (cell {})",
@@ -836,7 +801,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         };
         for (repeat, name) in interleaved_order(settings.repeats) {
             let side = settings.side(name);
-            for cell in &cells {
+            for cell in cells {
                 // A side runs a cell by its own table's line, and both sides by the head
                 // cell's lengths: the long run's memory is read on both. A base from
                 // before a cell has none: the cell is new.
@@ -847,7 +812,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
                 take(side, own, lengths_of(head, cell, settings), repeat)?;
             }
             for cell in gone.iter().filter(|_| name == "base") {
-                notes.insert(format!("pr has no cell {}: it is gone", cell.name));
+                notes.insert(format!("only the base runs cell {}", cell.name));
                 take(side, cell, lengths_of(base, cell, settings), repeat)?;
             }
         }
@@ -859,16 +824,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     for note in &notes {
         println!("{note}");
     }
-    // A cell is read beside its control by the head's table, on both sides. A cell the
-    // head's table dropped is read beside the base's: its figures beside its control
-    // are then missing on the head too. So are those of a cell whose control alone the
-    // head's table dropped (`lost`).
-    let controls: BTreeMap<&str, &str> = cells
-        .iter()
-        .chain(&gone)
-        .filter_map(|cell| Some((cell.name.as_str(), cell.control.as_deref()?)))
-        .collect();
-    beside(&mut records, &controls, &lost);
+    beside(&mut records, &plan);
     let results = results_of(settings, &records);
     let out = &settings.out;
     fs::write(
@@ -879,17 +835,17 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         out.join(RESULTS_FILE),
         serde_json::to_string_pretty(&results)? + "\n",
     )?;
-    let (pages, warned) = pages_of(&results, &records, gates, bars)?;
+    let (pages, warned) = pages_of(&results, &records, gates, bars, &settings.failing)?;
     fs::write(out.join("summary.md"), &pages.summary)?;
     fs::write(out.join("numbers.md"), &pages.numbers)?;
+    fs::write(out.join("scaling.md"), &pages.scaling)?;
     fs::write(out.join("gate.md"), &pages.gate)?;
     fs::write(out.join("bars.md"), &pages.bars)?;
+    fs::write(out.join("failures.md"), &pages.failures)?;
+    fs::write(out.join(RESULT_LINES_FILE), &pages.results)?;
+    println!("\n{}", pages.printed());
     println!(
-        "\n{}\n{}\n{}\n{}",
-        pages.numbers, pages.gate, pages.bars, pages.summary
-    );
-    println!(
-        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, summary.md, numbers.md, gate.md, bars.md)",
+        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
         out.display()
     );
     if warned > 0 {

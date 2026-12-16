@@ -9,7 +9,7 @@
 //! answered all the same.
 //!
 //! The controller keeps the order: it notifies a turn on the host's session,
-//! the link's reader notifies the waiter ([`Link::holds`]), and the host asks
+//! the link's reader notifies the waiter ([`Link::file_waiter`]), and the host asks
 //! again with a frame that states the ticket. A session that stands on the
 //! link notifies every waiter too: a controller that took the lead holds no
 //! ticket of the one before until it is asked so. The longest wait runs here,
@@ -308,14 +308,14 @@ impl InProcess {
                 held.follows_own |= follows_own;
                 if held.waiter.read().is_some() || held.waiter.deadline < held.until {
                     held.waiter = waiter_until(held.until, seed, terms);
-                    held.link.holds(id, &held.waiter);
+                    held.link.file_waiter(id, &held.waiter);
                 }
             }
             Entry::Vacant(free) => {
                 let left = Instant::now() + Duration::from_micros(queue.max_wait_micros.into());
                 let until = first.map_or(left, |first| first.min(left));
                 let waiter = waiter_until(until, seed, terms);
-                link.holds(id, &waiter);
+                link.file_waiter(id, &waiter);
                 let link = link.clone();
                 free.insert(Held {
                     waiter,
@@ -339,9 +339,9 @@ impl InProcess {
     /// That wait ends as a turn does where a session stands on the ticket's
     /// link, and as `again` says: behind the pause; at the next session, at
     /// once where one stands by now; or, for a ticket this file minted, as soon
-    /// as the link has room ([`Link::holds_for_room`]), the pause at the latest.
+    /// as the link has room ([`Link::file_waiter_for_credit`]), the pause at the latest.
     /// A turn the link kept for the ticket, notified since the wait before this
-    /// one ended, ends it at once too ([`Link::holds`]). `None` for a ticket no
+    /// one ended, ends it at once too ([`Link::file_waiter`]). `None` for a ticket no
     /// longer on file, one of the engine's own file, and behind the close: the
     /// host's engine decides such a request.
     pub(in crate::engine::in_process) fn asked_kept(
@@ -369,9 +369,9 @@ impl InProcess {
             let ends = paused.map_or(held.until, |paused| paused.min(held.until));
             held.waiter = waiter_until(ends, held.waiter.seed, held.waiter.terms);
             if room {
-                held.link.holds_for_room(id, &held.waiter);
+                held.link.file_waiter_for_credit(id, &held.waiter);
             } else {
-                held.link.holds(id, &held.waiter);
+                held.link.file_waiter(id, &held.waiter);
             }
             let left = held.until.saturating_duration_since(now);
             (Arc::clone(&held.waiter), held.link.clone(), left)
@@ -407,11 +407,10 @@ impl InProcess {
         first: Option<Box<KeptAsk>>,
     ) -> Option<Unplaced> {
         let document = self.in_force();
-        // The request in the band that the document's `tenants` cut it
-        // to: the ticket is held, counted and kept in that band.
+        // The request's band as the document makes it: the ticket is
+        // held, counted and kept in that band.
         let own = self.under(&document);
-        let cut = own.cuts_bands().then(|| own.cut_copy(request, false));
-        let (stated, request) = (request, cut.as_ref().unwrap_or(request));
+        let made = own.band_made(request, false);
         let (admission, longest) = Self::asked_holding(&document, request)?;
         let admitted = document.spec.engine().admitted()?;
         // The admission's own table gives all the ticket reads but its wait. Load
@@ -426,10 +425,10 @@ impl InProcess {
         // The scheduler's `refusal` block of that admission, in the cell
         // that the request lends: said where this mint holds the request,
         // and where it sheds it at a cap.
-        let told = move || super::super::refusal::told_scheduler(own, stated, name);
+        let told = move || super::super::refusal::told_scheduler(own, request, name);
         // The host answers the request itself from here: its first
         // decision of it, where a cut of its band is counted.
-        own.count_cut(stated, request.priority);
+        own.count_cut(made.as_ref());
         // The wait counts from the first ask's frame where there is one, and the
         // ticket holds that ask to the wait: the spec in force may hold a request
         // no longer than the frame stated. A ticket with nothing left keeps no ask.
@@ -447,7 +446,7 @@ impl InProcess {
         // A hold entry that names the band caps the minted tickets of its bands,
         // counted only once the admission's whole count reaches that cap; a band
         // no entry names has none. The admission's cap bounds every band.
-        let own = hold.entries.of_band(request.priority);
+        let own = hold.entries.of_band(request.band());
         let full_entry = own.is_some_and(|entry| {
             let cap = usize::from(entry.queue_size);
             let theirs = |mine: &&Own| entry.names(mine.band) && *mine.admission == *name;
@@ -467,7 +466,7 @@ impl InProcess {
         };
         if let Some((judged, reason, emptied_by)) = refused {
             drop(file);
-            admitted.judged(admission, request.priority, judged);
+            admitted.judged(admission, request.band(), judged);
             // The host refuses its own ticket here: the shed is its own
             // answer, and is counted as one.
             self.count_shed(reason, emptied_by);
@@ -497,7 +496,7 @@ impl InProcess {
             until,
             own: Some(Own {
                 admission: name,
-                band: request.priority,
+                band: request.band(),
                 since,
                 first,
             }),
@@ -505,7 +504,7 @@ impl InProcess {
         };
         file.held.insert(id, held);
         drop(file);
-        admitted.judged(admission, request.priority, Judged::Held);
+        admitted.judged(admission, request.band(), Judged::Held);
         // For the refusal that the ticket's wait may end in.
         told();
         let wait = longest.as_micros();
@@ -526,7 +525,7 @@ impl InProcess {
     fn asked_holding(document: &InForce, request: &PlaceRequest<'_>) -> Option<(usize, Duration)> {
         let engine = document.spec.engine();
         let asked = request.attempt != 0 || request.asked_again;
-        if asked || !engine.host_holds() || !document.holds_band(request.priority) {
+        if asked || !engine.host_holds() || !document.holds_band(request.band()) {
             return None;
         }
         let phase = match request.lists {
@@ -534,7 +533,7 @@ impl InProcess {
             _ => Phase::Prefill,
         };
         let (admission, every, _) = engine.admission_for(request.model, phase)?;
-        let wait = engine.admitted()?.held_wait(admission, request.priority)?;
+        let wait = engine.admitted()?.held_wait(admission, request.band())?;
         every.then_some((admission, wait))
     }
 
@@ -556,10 +555,10 @@ impl InProcess {
         request: &PlaceRequest<'_>,
     ) -> Option<Duration> {
         let document = self.in_force();
-        // The request's band as the document's `tenants` cut it.
+        // The request's band as the document makes it.
         let own = self.under(&document);
-        let cut = own.cuts_bands().then(|| own.cut_copy(request, false));
-        let (_, wait) = Self::asked_holding(&document, cut.as_ref().unwrap_or(request))?;
+        let _made = own.band_made(request, false);
+        let (_, wait) = Self::asked_holding(&document, request)?;
         Some(wait)
     }
 

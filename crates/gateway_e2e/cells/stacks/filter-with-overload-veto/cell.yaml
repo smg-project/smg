@@ -1,0 +1,32 @@
+shows: Beside the overload veto and has-room the one worker that passes both serves every request though its KV cache is the fullest of the three.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `a` waits eight, the default overload threshold. `b` runs four, over
+  # its room of one. `c` runs one and fills the most of its KV cache.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 8, token_usage: 0.1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, token_usage: 0.2 } }
+  - state_load: { worker: c, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.6 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 4, waiting: 0 }
+  - until:
+      report_read: { worker: c, running: 1, waiting: 0 }
+  - send: { as: burst, count: 6 }
+
+expect:
+  # The veto alone sends every request to `b`, and has-room alone to `a`.
+  - answers:
+      of: burst
+      status: 200
+      worker: { c: 6 }
+  - received: { a: 0, b: 0, c: 6 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 6

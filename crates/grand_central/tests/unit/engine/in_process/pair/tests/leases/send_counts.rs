@@ -1,14 +1,10 @@
-//! What a count of sends takes of a pair's side: a side by its own word,
-//! a kept side at its dispatch in the admissions' own count, a decode sent
-//! to another target at its dispatch, and a prefill send at what is left
-//! to prefill beside its decode send whole.
+//! Profile send counts treat each side independently. They include stage picks and `Told` rule
+//! picks, skip `Untold`, and count prefill at dispatch. A first decode counted at issue adds
+//! nothing at dispatch. The gateway policy counts its own placements and skips sticky map picks.
 
 use super::*;
 
-/// A pair's pick of one prefill (worker 1) with two decodes (workers
-/// 101 and 102), as the forming makes it of its two sides' lists: each
-/// side placed by its stages (`None`), or by the sessions rule alone
-/// under the rule's word.
+/// `None` means the stages placed that side. Otherwise the sessions rule alone placed it.
 fn placed(prefill: Option<RulePlaced>, decode: Option<RulePlaced>) -> Decision {
     let side = |kept: Option<RulePlaced>, ids: &[u64]| {
         let mut targets = Targets::new();
@@ -34,16 +30,7 @@ fn placed(prefill: Option<RulePlaced>, decode: Option<RulePlaced>) -> Decision {
     })
 }
 
-/// A count of sends takes a side by the side's own word: the prefill at
-/// its dispatch, and the decode where the pair's issue is told. It takes
-/// a side the stages placed, and one the rule placed and tells its
-/// profile of, whatever the other side states. It takes no side the rule
-/// keeps from the profile. The dispatch of a decode counted at its issue
-/// moves no count. At a dispatch the counts are read as the engine prints
-/// them, and no lease here states a session, so the session table stands.
-///
-/// A gateway's policy counts a request it placed, and none its sticky
-/// map placed (`model_gateway/src/policies/registry.rs:794-797`).
+/// These leases carry no session, so the session table stays unchanged across dispatch.
 #[test]
 fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
     let document = PolicySpec::pair_presets("least_load", "least_load");
@@ -51,7 +38,6 @@ fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine = spec.engine();
     let counts = || format!("{engine:?}");
-    // The sends each count holds of the first decode, worker 101.
     let decodes = || -> Vec<u32> {
         let row = Candidate {
             id: WorkerId(101),
@@ -90,27 +76,21 @@ fn a_count_of_sends_takes_a_side_by_the_sides_own_word() {
             let before = counts();
             tell(engine, &held, dispatched(side, 0));
             let counted = counts() != before;
-            // The decode's send was counted at its issue.
             let told = side == Side::Prefill && kept != Some(RulePlaced::Untold);
             assert_eq!(counted, told, "{prefill:?}, {decode:?}: {side:?}");
         }
     }
 }
 
-/// Under a document that turns an admission on beside a sessions rule that
-/// keeps its picks from the profile, the admissions' own count takes a
-/// side by the side's own word, where no count of sends takes it: a side
-/// the rule keeps, at its dispatch, the prefill in the prefills' count and
-/// the decode in the decodes'. No issue counts a kept decode. A side the
-/// stages hear of moves neither count of the admissions' own.
+/// Admission's own counts cover only `Untold` sides, each in its own pool at dispatch.
 #[test]
 fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
-    let lines = serde_json::json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity_per_worker": 8 },
-    ]);
+    let lines = serde_json::json!({
+        "prefill": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+        "decode": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }],
+    });
     let written = serde_json::json!({
         "load_limits": lines,
         "scheduler": {
@@ -126,12 +106,10 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document");
     let engine = spec.engine();
     let admitted = engine.admitted().expect("an admission that is on");
-    // The sends the admissions' own counts hold of the prefill, worker 1,
-    // and of the first decode, worker 101.
     let own = || {
         let row = |id: u64| Candidate {
             id: WorkerId(id),
@@ -173,17 +151,13 @@ fn the_admissions_own_count_takes_a_kept_side_at_its_dispatch() {
     }
 }
 
-/// A host that sends its decode to another target than the pick's first
-/// says so at the decode's dispatch, and the counts take that decode
-/// there. The first target's decode was counted at the pair's issue, and
-/// stays counted until its worker's next report.
+/// The host reports a switch at dispatch. The first decode stays counted until its worker reports.
 #[test]
 fn a_decode_sent_to_another_target_is_counted_at_its_dispatch() {
     let document = PolicySpec::pair_presets("least_load", "least_load");
     let document = document.expect("the pair presets");
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine = spec.engine();
-    // The sends each count holds of a decode worker.
     let sends = |worker: u64| -> Vec<u32> {
         let row = Candidate {
             id: WorkerId(worker),
@@ -220,14 +194,7 @@ fn a_decode_sent_to_another_target_is_counted_at_its_dispatch() {
     assert_eq!(sends(101), one, "until its worker's next report");
 }
 
-/// Under a prefill profile that writes the uncached credit, a count of
-/// sends takes a pair's prefill dispatch at what its worker has left to
-/// prefill: the tokens the lease states less the share of them the
-/// pair's decision says the worker holds. It takes the pair's decode
-/// whole where the pair's issue is told, as a decode worker prefills
-/// nothing, and once: the decode's dispatch adds nothing. The decode
-/// profile writes no such word, so its count is another one, and it
-/// takes both sends whole.
+/// Uncached credit deducts the held share of lease tokens only for prefill. Decodes do no prefill.
 #[test]
 fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole() {
     use crate::{
@@ -246,7 +213,6 @@ fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole
     }
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine = spec.engine();
-    // The pair's decision states that its prefill holds half the prompt.
     let mut decision = placed(None, None);
     let Decision::Pick(pick) = &mut decision else {
         panic!("the pair's pick");
@@ -280,8 +246,7 @@ fn a_pairs_prefill_send_counts_what_is_left_to_prefill_and_its_decode_send_whole
     };
     tell(engine, &held, dispatched(Side::Prefill, 0));
     tell(engine, &held, dispatched(Side::Decode, 0));
-    // The tokens each count reads of a worker: the count that credits a
-    // remainder first, then the count that counts every send whole.
+    // The decode profile omits the credit and counts both sends in full. Sort that count last.
     let counted = |worker: u64| {
         let row = Candidate {
             id: WorkerId(worker),

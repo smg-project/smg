@@ -1,23 +1,7 @@
-//! The one vocabulary a disaggregated side's failure reaches the client in,
-//! whichever transport carried the side.
-//!
-//! A prefill or decode side fails in one of three phases: it never started
-//! (the call to its worker failed below HTTP, or the worker answered a status
-//! before the side's first byte), it produced nothing within its liveness
-//! bound, or its stream ended with an error after it began. The client's
-//! `error.code` names the side and the phase; the status is the failure's own
-//! class (a status the worker answered is kept as it is, so the retry layer
-//! and a client's back-off read what the worker said; a call that failed
-//! below HTTP is a bad gateway); the message opens with the same words. The
-//! HTTP prefill-decode router and the gRPC prefill-decode executors build
-//! their answers here, so a client, an alert or a runbook that keys on the
-//! code reads one failure one way on an HTTP-mode and a gRPC-mode gateway
-//! behind the same front door, and the two routers cannot drift apart again.
-//!
-//! A stream that fails after the response began cannot change its status:
-//! both routers end it with the typed `stream_error` event (see the routers'
-//! `stream_failure` modules); the codes here are for the answers that are
-//! still whole.
+//! HTTP and gRPC share `error.code` and the message prefix for each failed side and phase.
+//! These codes apply while the router can still send a whole response. Once the response
+//! starts, its status is fixed. On worker failure both routers end the stream with a
+//! typed `stream_error` event (see their `stream_failure` modules).
 
 use std::fmt::Display;
 
@@ -25,18 +9,15 @@ use axum::{http::StatusCode, response::Response};
 
 use crate::{observability::metrics::metrics_labels, routers::error};
 
-/// Which side of a disaggregated pair a failure belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdSide {
     Prefill,
     Decode,
 }
 
-/// The phase a side failed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidePhase {
-    /// The side never started: the call to its worker failed below HTTP, or
-    /// the worker answered a status before the side's first byte.
+    /// The call failed below HTTP or the worker returned a status before the side's first byte.
     Start,
     /// The side produced nothing within its liveness bound.
     Silent,
@@ -53,7 +34,6 @@ impl PdSide {
         }
     }
 
-    /// The other side of the pair.
     pub(crate) fn partner(self) -> Self {
         match self {
             Self::Prefill => Self::Decode,
@@ -61,7 +41,6 @@ impl PdSide {
         }
     }
 
-    /// The client's `error.code` for a failure of this side in `phase`.
     pub(crate) fn code(self, phase: SidePhase) -> &'static str {
         match (self, phase) {
             (Self::Prefill, SidePhase::Start) => "prefill_worker_failed_to_start",
@@ -73,9 +52,6 @@ impl PdSide {
         }
     }
 
-    /// The words the message of a failure of this side in `phase` opens
-    /// with; the detail (the worker's own words, the transport's reason)
-    /// follows after a colon.
     pub(crate) fn description(self, phase: SidePhase) -> &'static str {
         match (self, phase) {
             (Self::Prefill, SidePhase::Start) => "Prefill worker failed to start",
@@ -87,9 +63,8 @@ impl PdSide {
         }
     }
 
-    /// The client's answer for a failure of this side in `phase` under
-    /// `status`: the envelope every router answers its errors in, with the
-    /// side's code, its words and `detail` after them.
+    /// Keep the worker's status for retries and client backoff. Use Bad Gateway for a call
+    /// that failed below HTTP. `detail` carries the worker's message or the transport error.
     pub(crate) fn answer(
         self,
         phase: SidePhase,

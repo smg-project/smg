@@ -13,6 +13,7 @@ mod backends;
 mod fence;
 mod lost_records;
 mod named_leave;
+mod restarts_on_file;
 mod synced_first;
 mod transitions;
 mod uncertain_writes;
@@ -49,6 +50,7 @@ fn held_by(holder: &str, term: u64, duration_ms: u64) -> LeaseRecord {
         acquired_at_micros: 1,
         renewed_at_micros: 1,
         duration_ms,
+        ..LeaseRecord::default()
     }
 }
 
@@ -89,7 +91,7 @@ impl Elector {
     /// What the sync read handed to this candidate says at `at`, or `None`
     /// where none was handed.
     #[cfg(feature = "controller")]
-    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<bool> {
+    pub(crate) fn reads_unsynced(&self, at: Instant) -> Option<Option<bool>> {
         self.unsynced.as_ref().map(|unsynced| unsynced(at))
     }
 }
@@ -193,6 +195,7 @@ fn a_record_serializes_as_one_json_object() {
         acquired_at_micros: 10,
         renewed_at_micros: 20,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     };
     let json = serde_json::to_string(&record).expect("serialize");
     assert_eq!(

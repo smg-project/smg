@@ -1,7 +1,6 @@
-//! The cases of a binding that asks a fact of the request beside its model
-//! and its phase: which binding takes a request, what a question asked of
-//! a model alone answers, and what a document that states no such field
-//! keeps.
+//! The first binding matching all fields wins regardless of specificity. Prompt size, uncached
+//! token and priority ranges are inclusive. Omitted bounds take the range limits. Matching by
+//! tenant needs host support. Priority matches need `in-process` but no host flag.
 
 use super::{
     super::{DecisionScope, Engine, Filter, HoldersNamed, InTheWay, NotAlone, Place},
@@ -27,9 +26,7 @@ mod shadows;
 #[cfg(feature = "in-process")]
 mod tenant_bands;
 
-/// A document of the three profiles `first`, `second` and `third`, in
-/// that order of their names, under `bindings`. `first` reads load
-/// reports, and the others read nothing a host feeds.
+/// Indices follow name order. `first` reads load reports. The other two need no host inputs.
 fn document(bindings: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","profiles":{{
@@ -54,25 +51,29 @@ fn engine_of(bindings: &str) -> Engine {
         .expect("the document validates")
 }
 
-/// The stock catalog of a host that states each request's tenant and its
-/// priority band: a binding matches by either one over it, and over no
-/// catalog that does not say so.
 fn stating() -> StageRegistry {
-    StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities()
+    StageRegistry::builtin().stating_tenants()
 }
 
-/// [`engine_of`] under a host that states a tenant and a band
-/// ([`stating`]).
 fn engine_stating(bindings: &str) -> Engine {
     let document = document(bindings);
     let engine = document.validate_in(&stating(), &[]);
     engine.expect("the document validates")
 }
 
-/// Long prompts of the `chat-` models under `first`, their other requests
-/// under `second`, and every other model under `third`.
+/// The default cap would hide higher priority bands in these tests.
+#[cfg(feature = "in-process")]
+fn uncapped(mut document: PolicySpec) -> PolicySpec {
+    use crate::document::spec::TenantSpec;
+
+    let highest = TenantSpec {
+        max_priority: Some(i32::MAX),
+        ..Default::default()
+    };
+    document.tenants.insert("*".to_owned(), highest);
+    document
+}
+
 const BY_SIZE: &str = r#"
     {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},"profile":"first"},
     {"match":{"model":"chat-*"},"profile":"second"},
@@ -102,8 +103,6 @@ fn decide(engine: &Engine, facts: &RequestFacts<'_>) -> Decision {
     )
 }
 
-/// The position of the profile that decided a request of `tokens` token
-/// ids for `model`, as [`profile_of`] says it.
 fn decided_by(engine: &Engine, model: &str, tokens: u32) -> Option<u16> {
     let facts = RequestFacts {
         model,
@@ -113,9 +112,7 @@ fn decided_by(engine: &Engine, model: &str, tokens: u32) -> Option<u16> {
     profile_of(engine, &facts)
 }
 
-/// The position of the profile that decided the request of `facts`:
-/// `None` where no binding took it, which the decision says by its decline
-/// under `binding`.
+/// `None` means no binding took the request.
 fn profile_of(engine: &Engine, facts: &RequestFacts<'_>) -> Option<u16> {
     match decide(engine, facts) {
         Decision::Pick(pick) => Some(pick.trace.profile),
@@ -130,11 +127,6 @@ fn profile_of(engine: &Engine, facts: &RequestFacts<'_>) -> Option<u16> {
     }
 }
 
-/// A binding that states `match.prompt_tokens` takes the requests of its
-/// model whose prompt size lies in its bounds, both ends among them, and
-/// no other: a request outside them falls to the next binding that takes
-/// it. A bound left out stands at the end of the range. A request of
-/// another model is the binding's of that model, whatever its size.
 #[test]
 fn a_binding_takes_the_requests_whose_prompt_size_lies_in_its_bounds() {
     let engine = engine_of(BY_SIZE);
@@ -165,9 +157,7 @@ fn a_binding_takes_the_requests_whose_prompt_size_lies_in_its_bounds() {
     }
 }
 
-/// The size a binding reads is the one every stage reads: the count of
-/// the request's token ids, and for a request of text alone its text's
-/// bytes over four. A request that states no prompt reads zero.
+/// Stages and matchers use token count, bytes / 4 for text alone or zero for no prompt.
 #[test]
 fn a_request_of_text_is_sized_by_its_bytes_over_four() {
     let engine = engine_of(BY_SIZE);
@@ -187,34 +177,17 @@ fn a_request_of_text_is_sized_by_its_bytes_over_four() {
     assert_eq!(by_bytes(0), Some(1));
 }
 
-/// The stock catalog of a host that takes the estimate of a request's
-/// uncached tokens: a binding matches by the estimate over it, and over no
-/// catalog that does not say so.
 fn estimating() -> StageRegistry {
     StageRegistry::builtin().estimating_uncached_tokens()
 }
 
-/// A binding that states `match.uncached_tokens` takes the requests of its
-/// model whose estimated uncached tokens lie in its bounds, both ends
-/// among them, and no other: a request outside them falls to the next
-/// binding that takes it. A bound left out stands at the end of the
-/// range. The estimate is a fact apart from the prompt's size: a long
-/// prompt that a worker holds most of reads as a short one, and a binding
-/// that states both fields takes a request both hold for. The field makes
-/// a host size a request and hash its prompt, of token ids and of text.
-///
-/// The facts state the estimate as what it takes off the prompt's size:
-/// the leading blocks a worker holds, by the size they were counted with.
-/// A request no block of which is held is estimated whole, and one held
-/// past its end at nothing.
+/// Subtract held prefix blocks at their counted block size from prompt size, flooring at zero.
 #[test]
 fn a_binding_takes_the_requests_whose_estimate_lies_in_its_bounds() {
     let by_estimate = |bindings: &str| {
         let engine = document(bindings).validate_in(&estimating(), &[]);
         engine.expect("the document validates")
     };
-    // A worker holds what the estimate leaves of the prompt, in blocks of
-    // one token.
     let decided = |engine: &Engine, model: &str, size: u32, uncached: u32| {
         let facts = RequestFacts {
             model,
@@ -282,9 +255,7 @@ fn a_binding_takes_the_requests_whose_estimate_lies_in_its_bounds() {
     }
 }
 
-/// The engine says whether a binding of its document matches by the
-/// estimate: a host in its own process takes one of each request under
-/// such a document, and of none under any other.
+/// The in-process host checks this flag before estimating uncached tokens for matching.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_engine_says_whether_a_binding_matches_by_the_estimate() {
@@ -303,18 +274,11 @@ fn the_engine_says_whether_a_binding_matches_by_the_estimate() {
     }
 }
 
-/// The path of the estimate's field on the binding at `at`.
 fn estimate_field(at: usize) -> String {
     format!("bindings[{at}].match.uncached_tokens")
 }
 
-/// A match by the estimate is refused by the field's own path where no
-/// estimate is taken: over a catalog that does not say so, the stock one
-/// among them. Over one that says so a binding of any plan takes the
-/// field: a pair's and an encode request's, as a single's does. A field so
-/// refused makes its document no matching one: the refusal read is the
-/// field's own, ahead of what an earlier binding states that this build
-/// lacks beside a match alone. Its bounds are held as a prompt size's are.
+/// On all plans, hosts supporting this matcher must size and hash token or text prompts.
 #[test]
 fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
@@ -329,13 +293,11 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
         Some("bindings[0].match.uncached_tokens: the uncached-tokens matcher is not in this build")
     );
     assert_eq!(lacks_in(&document(estimated), &estimating()), None);
-    // The second binding's field is refused by the second binding's path.
     let second = format!(r#"{{"match":{{"model":"other"}},"profile":"second"}},{estimated}"#);
     assert_eq!(
         lacks_in(&document(&second), &stock),
         Some((estimate_field(1), "the uncached-tokens matcher"))
     );
-    // A pair's binding takes the field, and so does an encode request's.
     let pair = r#""plan":"pd-pair","profile":{"prefill":"first","decode":"second"}"#;
     let epd = r#""plan":"epd","profile":{"encode":"first","prefill":"second","decode":"third"}"#;
     let sided =
@@ -343,10 +305,8 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     for plan in [pair, epd] {
         assert_eq!(lacks_in(&document(&sided(plan)), &estimating()), None);
     }
-    // A field that is refused is no match of its document. So an earlier
-    // binding's shadow that this build lacks beside a match is not asked,
-    // and the refusal read is the field's own. Beside the field where it
-    // is taken, that shadow is asked as beside any match.
+    // An unsupported estimate field does not enable request matching, so its error precedes
+    // the earlier binding's match-specific shadow error.
     let shadowed = r#"{"match":{"model":"other"},"profile":"second","shadow":"held"}"#;
     let mut behind = document(&format!("{shadowed},{estimated}"));
     behind.profiles.insert("held".to_owned(), aware());
@@ -361,8 +321,7 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
             "a shadow that reads who holds a prompt in a document that matches by a fact of the request"
         ))
     );
-    // Bounds that cross are refused as a prompt size's are, over either
-    // catalog: the field's own check stands ahead of the build's word.
+    // Check for crossed token bounds before checking host support for estimates.
     let crossed = |field: &str| {
         let binding = format!(r#"{{"match":{{"{field}":{{"min":2,"max":1}}}},"profile":"first"}}"#);
         document(&binding).validate_in(&estimating(), &[]).err()
@@ -376,32 +335,18 @@ fn a_match_by_the_estimate_is_refused_where_no_estimate_is_taken() {
     );
 }
 
-/// One estimate stands for a request, taken at its first statement. A
-/// binding that lets the request name its profile has the name looked up
-/// ahead of the decision, by a finding of the request's binding of its
-/// own: that lookup takes the estimate, and the decision states its
-/// number. So a match by the estimate stands beside such a binding: on the
-/// estimate's own binding, on any binding a request of it can take, and
-/// on one of a model the estimate's binding takes no request of.
-///
-/// An admission that may hold the request stands beside the match, under
-/// `enforce` as under `count-only`, on the estimate's own binding and on a
-/// later one of its model: the ask at a ticket's turn states the number
-/// its ticket keeps of the first. The two stand together too.
+/// Reuse the estimate from a named profile lookup at decision time and at a held ticket's turn.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
-    let catalog = estimating()
-        .naming_profiles()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = estimating().naming_profiles().holding_requests();
     let lacks = |mode: &str, bindings: &str| {
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}},
                     "second":{{"filter":["healthy"],"pick":"passthrough"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{{mode}"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{bindings}]}}"#
@@ -412,9 +357,7 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     let (enforce, count_only) = (r#""mode":"enforce","#, "");
     let estimated = r#"{"match":{"model":"m","uncached_tokens":{"min":1}},"profile":"first"}"#;
 
-    // An admission with a load limit, which holds requests under `enforce` and
-    // none under `count-only`: on a later binding of the model, and on the
-    // estimate's own.
+    // Only `enforce` may hold a request here. The default is `count-only`.
     let held = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","admission":"batch"}}"#
     );
@@ -425,8 +368,6 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
         assert_eq!(lacks(mode, own), None, "{mode}");
     }
 
-    // A binding that says `override: allowed`: on a later binding of the
-    // model, on the estimate's own, and on one of another model.
     let naming = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed"}}"#
     );
@@ -439,7 +380,6 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
            {{"match":{{"model":"other"}},"profile":"second","override":"allowed"}}"#
     );
     assert_eq!(lacks(count_only, &apart), None);
-    // The word stands beside an admission that holds requests too.
     let both = format!(
         r#"{estimated},{{"match":{{"model":"m"}},"profile":"second","override":"allowed",
            "admission":"batch"}}"#
@@ -447,16 +387,12 @@ fn a_match_by_the_estimate_stands_beside_a_hold_and_beside_a_named_profile() {
     assert_eq!(lacks(enforce, &both), None);
 }
 
-/// A binding that states `match.tenant` takes the requests of that tenant
-/// and no other: by the tenant's text where the request holds it, byte for
-/// byte, and by its fingerprint where the host holds that alone. A request
-/// of no tenant is no such binding's. Neither field makes a host size a
-/// request or read its headers.
+/// Match tenant text byte for byte when supplied. A fingerprint alone suffices without text.
 #[test]
 fn a_binding_takes_the_requests_of_its_tenant() {
     let engine = engine_stating(
         r#"{"match":{"model":"*","tenant":"acme"},"profile":"first"},
-           {"match":{"model":"*","priority":{"min":0}},"profile":"second"}"#,
+           {"match":{"model":"*"},"profile":"second"}"#,
     );
     let acme = fingerprint(b"acme");
     for (tenant, profile) in [
@@ -466,7 +402,6 @@ fn a_binding_takes_the_requests_of_its_tenant() {
         (Identity::plain("ACME"), 1),
         (Identity::hashed(acme ^ 1), 1),
         (Identity::NONE, 1),
-        // A text that is another's under the tenant's own fingerprint.
         (
             Identity {
                 hash: acme,
@@ -488,17 +423,15 @@ fn a_binding_takes_the_requests_of_its_tenant() {
     assert!(!engine.needs().prompt_size);
 }
 
-/// A binding that states `match.priority` takes the requests whose band
-/// lies in its bounds, both ends among them, and a bound left out stands
-/// at the end of the bands. A request that states no band is in band
-/// zero.
+/// An unstated priority defaults to zero here.
+#[cfg(feature = "in-process")]
 #[test]
 fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
-    let engine = engine_stating(
-        r#"{"match":{"priority":{"min":10}},"profile":"first"},
+    let bindings = r#"{"match":{"priority":{"min":10}},"profile":"first"},
            {"match":{"priority":{"min":-5,"max":-1}},"profile":"second"},
-           {"match":{"priority":{"max":-6}},"profile":"third"}"#,
-    );
+           {"match":{"priority":{"max":-6}},"profile":"third"}"#;
+    let engine = uncapped(document(bindings)).validate_in(&stating(), &[]);
+    let engine = engine.expect("the document validates");
     for (priority, profile) in [
         (i32::MAX, Some(0)),
         (10, Some(0)),
@@ -519,13 +452,7 @@ fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
     assert_eq!(profile_of(&engine, &RequestFacts::default()), None);
 }
 
-/// A host reads a request's caller only where a binding asks it: the
-/// engine says whether one matches by a tenant and whether one matches by
-/// a priority band, each apart, on any binding of the document. A document
-/// that states neither field says no twice, one that matches by a prompt
-/// size among them. A canary that names its requests by their tenants
-/// reads the tenant as a match by it does, and a canary by a share reads
-/// neither.
+/// Tenant canaries need tenant IDs. A percentage alone requires neither tenant nor priority.
 #[test]
 fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
     for (bindings, asks) in [
@@ -559,14 +486,15 @@ fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
             (true, true),
         ),
     ] {
+        if !cfg!(feature = "in-process") && bindings.contains("priority") {
+            continue;
+        }
         let engine = engine_stating(bindings);
         assert_eq!(engine.asks_of_callers(), asks, "{bindings}");
     }
 }
 
-/// An admission that is on judges a request by its band, so its document
-/// reads the band though no binding matches by one. The same admission
-/// that no binding names is off, and reads nothing of a caller.
+/// A bound admission with a load limit needs priority even without a priority matcher.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_engine_says_an_admission_that_is_on_reads_a_band() {
@@ -576,7 +504,7 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
             r#"{{"apiVersion":"smg.policy/v1",
                 "profiles":{{"first":{{"filter":["healthy"],"pick":"random"}}}},
                 "admissions":{{"batch":{{
-                    "load_limits":[{{"used":{{"sent.requests":1}},"capacity_per_worker":2}}],
+                    "load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}},
                     "scheduler":{{"retry_after_s":{{"min":1,"max":2}},
                         "queues":[{{"priority":-1,"size":8,"timeout_ms":1000}}]}}}}}},
                 "bindings":[{{"match":{{"model":"*"}},"profile":"first"{name}}}]}}"#
@@ -589,8 +517,6 @@ fn the_engine_says_an_admission_that_is_on_reads_a_band() {
     assert_eq!(asks(false), (false, false));
 }
 
-/// The headers `x-other` and `x-tier`, in that order, in the view of a
-/// document under `bindings`, validated over `catalog`.
 fn with_headers(bindings: &str, catalog: &StageRegistry) -> Engine {
     let mut document = document(bindings);
     document.view.headers = vec!["x-other".to_owned(), "x-tier".to_owned()];
@@ -598,14 +524,7 @@ fn with_headers(bindings: &str, catalog: &StageRegistry) -> Engine {
     engine.expect("the document validates")
 }
 
-/// A binding that states `match.header` takes the requests that carry the
-/// header: with one of its values, byte for byte, where it names any, and
-/// with any value where it names none. The header is the one the document
-/// names, found by its place in the view's list. A document that matches
-/// by a header has its host read a request's headers. The stock catalog
-/// takes the field: every host hands a request's headers. A value is found
-/// wherever the document wrote it: the first binding writes its two out
-/// of the order of their bytes.
+/// Hosts supply headers by view index. Match values byte for byte, or any if none are listed.
 #[test]
 fn a_binding_takes_the_requests_that_carry_its_header() {
     let engine = with_headers(
@@ -650,18 +569,17 @@ fn a_binding_takes_the_requests_that_carry_its_header() {
     assert!(engine.needs_for_phase(Phase::Single).headers);
 }
 
-/// A binding that states several fields takes a request for which every
-/// one of them holds: a request that fails one alone falls to the next
-/// binding.
+#[cfg(feature = "in-process")]
 #[test]
 fn every_field_a_binding_states_holds_for_a_request_it_takes() {
-    let engine = with_headers(
-        r#"{"match":{"model":"chat-*","tenant":"acme","priority":{"min":1,"max":3},
+    let bindings = r#"{"match":{"model":"chat-*","tenant":"acme","priority":{"min":1,"max":3},
                      "prompt_tokens":{"max":100},
                      "header":{"name":"x-tier","values":["gold"]}},"profile":"first"},
-           {"match":{"model":"*"},"profile":"second"}"#,
-        &stating(),
-    );
+           {"match":{"model":"*"},"profile":"second"}"#;
+    let mut document = uncapped(document(bindings));
+    document.view.headers = vec!["x-other".to_owned(), "x-tier".to_owned()];
+    let engine = document.validate_in(&stating(), &[]);
+    let engine = engine.expect("the document validates");
     let gold = [Header {
         name: 1,
         value: "gold",
@@ -720,10 +638,6 @@ fn every_field_a_binding_states_holds_for_a_request_it_takes() {
     }
 }
 
-/// Where two bindings take a request, the earlier one in the document's
-/// order decides it, and the later one is not asked: no binding is the
-/// more specific. A request that no binding takes is declined under
-/// `binding`, as a request of a model no binding names is.
 #[test]
 fn the_first_binding_that_takes_a_request_decides_it() {
     let wide_first = engine_of(
@@ -752,13 +666,7 @@ fn the_first_binding_that_takes_a_request_decides_it() {
     assert_eq!(decided_by(&alone, "other", 1000), None);
 }
 
-/// A question asked of a model alone is answered where one binding takes
-/// the model's every request, and as for a model no binding names where
-/// the first binding that names it asks a fact of the request. What a
-/// host feeds such a model is the union over the bindings its requests
-/// can take, with the prompt's size the field reads. The document's own
-/// summaries hold the size too, so a host that reads a prompt only where
-/// a document sizes requests reads it.
+/// The host must supply all inputs needed by reachable bindings, including matcher fields.
 #[test]
 fn a_question_of_a_model_alone_is_answered_where_one_binding_takes_its_every_request() {
     let engine = engine_of(BY_SIZE);
@@ -779,8 +687,6 @@ fn a_question_of_a_model_alone_is_answered_where_one_binding_takes_its_every_req
     assert!(engine.needs().prompt_size);
     assert!(engine.needs_for_phase(Phase::Single).prompt_size);
 
-    // The same three profiles under bindings that state no request field
-    // size no request.
     let plain = engine_of(
         r#"{"match":{"model":"chat-*"},"profile":"second"},
            {"match":{"model":"*"},"profile":"third"}"#,
@@ -789,11 +695,7 @@ fn a_question_of_a_model_alone_is_answered_where_one_binding_takes_its_every_req
     assert_eq!(plain.binding_position("chat-1", Phase::Single), Some(0));
 }
 
-/// No pick alone decides a place whose first binding asks a fact of the
-/// request: a pick reads no request. The place's answer names that
-/// binding's profile and the match, and the document's first such place
-/// is named the same way. A place of the same document whose one binding
-/// takes every request is still one pick's.
+/// A pick alone cannot test request facts, even if both bindings name the same profile.
 #[test]
 fn a_place_whose_binding_matches_by_the_request_is_not_one_picks() {
     let mut turns = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -831,11 +733,7 @@ fn a_place_whose_binding_matches_by_the_request_is_not_one_picks() {
     );
 }
 
-/// The engine of a document that states a request field holds a table
-/// with no place in it, and what each binding asks beside it. The engine
-/// of a document that states none holds what it held: no table where it
-/// walks its bindings, and a table that asks nothing where more of them
-/// name an id.
+/// With request matches, the model table holds predicates instead of binding positions.
 #[test]
 fn a_document_that_states_no_request_field_keeps_its_lookup() {
     let asking = engine_of(BY_SIZE);
@@ -863,12 +761,7 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
     assert_eq!(decided_by(&tabled, "z", 9), None);
 }
 
-/// The bindings a model's requests can take, by their places. Under a
-/// document that states a request field they run from the first binding
-/// that matches the model to the first that asks nothing. A document
-/// that states none has no taker, whether the engine walks its bindings
-/// or holds a table of them: the lookup's own binding takes every
-/// request there, and the takers' walk asks no binding.
+/// Takers stop after the first unconditional model match. Model-only specs use a walk or table.
 #[test]
 fn a_document_that_states_a_request_field_still_takes_its_bindings() {
     let places = |engine: &Engine, model: &str| -> Vec<usize> {
@@ -892,10 +785,7 @@ fn a_document_that_states_a_request_field_still_takes_its_bindings() {
     assert_eq!(tabled.binding_position("d", Phase::Single), Some(3));
 }
 
-/// One test stands ahead of a walk. A document's first binding of every
-/// model takes each request of a phase that its plan has a profile for,
-/// and no binding is passed for it. A phase that its plan has none for
-/// is walked, and so is a document whose first binding names an id.
+/// For a model-only spec, a leading `*` skips the walk for phases its plan covers.
 #[test]
 fn a_first_binding_of_every_model_takes_its_requests_with_no_walk() {
     let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
@@ -924,19 +814,6 @@ fn a_first_binding_of_every_model_takes_its_requests_with_no_walk() {
     assert_eq!(places, [Some(1), Some(0), Some(0), Some(1)]);
 }
 
-/// What this build lacks beside a binding that matches by a fact of the
-/// request is refused by its own path, on whichever binding states it. A
-/// profile that reads a hash ring has its own cases ([`rings`]). Each of the
-/// four request fields is such a match, a tenant and a band under a host
-/// that states them. A canary is taken beside such a match. A pair's
-/// canary must name its profiles by side.
-/// A pair's that names its sides is taken beside such a match over a
-/// catalog that says a later decode's word, and refused by the canary's
-/// own word over any other. A sessions rule is taken
-/// beside such a match over a catalog that says its host keys a request by
-/// the request's own binding, and refused by its path over any other. A
-/// routing key has its own cases below, a shadow its own ([`shadows`]),
-/// and so has a plan of several sides ([`pairs`]).
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -945,9 +822,6 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         other => panic!("validated as {other:?}"),
     };
     let beside = |binding: &str| refused(&format!("{sized},{binding}"));
-    // A canary is taken beside a request match, on a binding that asks
-    // nothing and on the one that asks: the engine asks it of a request
-    // where the decision finds the request's binding.
     let taken = |bindings: &str| document(bindings).validate().map(|_| ());
     let canary = r#"{"profile":"second","canary":{"profile":"third","percent":5}}"#;
     assert_eq!(taken(&format!("{sized},{canary}")), Ok(()));
@@ -956,9 +830,7 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         r#""canary":{"profile":"third","percent":5}},{"profile":"second"}"#
     );
     assert_eq!(taken(asking), Ok(()));
-    // A list keeps the second word of such a model, on whichever of its
-    // bindings the canary stands: each request of it asks the canary of
-    // its own binding.
+    // The list flags a canary on either binding. Each request checks its own binding's canary.
     #[cfg(feature = "in-process")]
     for bindings in [format!("{sized},{canary}"), asking.to_owned()] {
         let engine = document(&bindings).validate();
@@ -982,14 +854,7 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             }),
         })
     );
-    // A pair's canary that names its sides is taken under `pd-pair` over a
-    // catalog that says a later decode's word, and beside a pair's binding
-    // that asks the size too: a pair's first decision asks the canary of
-    // its request's own binding, and its later decode follows what the pair
-    // says. That other binding names no canary, so the canary there names
-    // a prefill profile alone ([`pairs`] holds that rule). Over a catalog
-    // that does not say the word it is refused by the canary's own word,
-    // there as elsewhere.
+    // A pair canary needs the host to pass the first decision to decode even for prefill alone.
     let sided = concat!(
         r#"{"plan":"pd-pair","profile":{"prefill":"second","decode":"second"},"#,
         r#""canary":{"profile":{"decode":"third"},"percent":5}}"#
@@ -1028,15 +893,8 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         document.sessions.insert("sticky".to_owned(), rule);
         document
     };
-    // A sessions rule beside a request match, on a binding that asks
-    // nothing and on the one that asks, where the other binding the
-    // model's requests can take states none. A host that does not say it
-    // keys a request by the request's own binding may key it by its model
-    // alone, and is answered no key where a model's bindings name two
-    // things. So the stock catalog refuses the two, by the later binding's
-    // rule and with the place of the earlier one, whichever of them states
-    // the rule, and a catalog that says the word takes it. The stock
-    // catalog takes the rule in a document that states no request field.
+    // Stock hosts may key by model alone. A session rule on just one reachable binding here
+    // would leave the model without a common key.
     let sessions = r#"{"profile":"second","sessions":"sticky"}"#;
     let asking = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
@@ -1067,15 +925,14 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     );
     assert!(ruled(sessions).validate().is_ok());
     assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
-    // By whichever of the four fields the document matches: here the same
-    // rule behind a tenant, a band and a header, over a catalog that
-    // states a tenant and a band and does not say that its host keys a
-    // request by the request's own binding.
     for matcher in [
         r#""tenant":"acme""#,
         r#""priority":{"max":-1}"#,
         r#""header":{"name":"x-session-id"}"#,
     ] {
+        if !cfg!(feature = "in-process") && matcher.contains("priority") {
+            continue;
+        }
         let asking = format!(r#"{{"match":{{{matcher}}},"profile":"first"}},{sessions}"#);
         assert_eq!(
             ruled(&asking).validate_in(&stating(), &[]).err(),
@@ -1089,8 +946,6 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     }
 }
 
-/// The document of `bindings` with each of `profiles` beside its three: a
-/// name, and the stock preset whose profile stands under it.
 fn with_presets(bindings: &str, profiles: &[(&str, &str)]) -> PolicySpec {
     let mut document = document(bindings);
     for (name, preset) in profiles {
@@ -1102,8 +957,6 @@ fn with_presets(bindings: &str, profiles: &[(&str, &str)]) -> PolicySpec {
     document
 }
 
-/// What this build lacks in `document`, with its path, over `catalog`:
-/// `None` where the document validates.
 fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &'static str)> {
     match document.validate_in(catalog, &[]) {
         Ok(_) => None,
@@ -1112,19 +965,7 @@ fn lacks_in(document: &PolicySpec, catalog: &StageRegistry) -> Option<(String, &
     }
 }
 
-/// Under a host that may key a request by its model alone, the bindings
-/// one request can be taken by name one key. The stock catalog says no
-/// word of keying by the binding, so it holds them to that. Two bindings
-/// of a model that state rules of one header are taken. Two that state
-/// rules of two headers are refused by the later binding's rule, with the
-/// place of the earlier binding, and so is a rule one of the two states
-/// alone: the earlier or the later. Behind a binding that asks
-/// nothing and names the model the two share no request, and the document
-/// stands. A rule on another model's binding is no second key. Two
-/// bindings that name no rule are taken, as before. A catalog that says
-/// the word takes each of these documents. An id a rule issues is one
-/// source more of its key: under a host that issues ids, two rules of one
-/// header are one key where both issue an id or neither does.
+/// Only bindings reachable for the same model must agree when the host may key by model alone.
 #[test]
 fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     const TWO_KEYS: &str = "a sessions key chosen by a fact of the request";
@@ -1158,7 +999,6 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     let other = binding(r#""model":"other""#, "third", Some("second"));
     let other = format!("{},{},{other}", long(Some("first")), rest(Some("first")));
     let none = format!("{},{}", long(None), rest(None));
-    // The later binding's rule, and the place of the earlier binding.
     let apart = || Some(("bindings[1].sessions".to_owned(), TWO_KEYS, 0));
     for (bindings, rules, lacks) in [
         (&one, a, None),
@@ -1176,9 +1016,7 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
         assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
     }
 
-    // A rule that issues an id names one source more. Under a host that
-    // issues ids, two rules of one header name one key where both issue
-    // an id or neither does, and two keys where one alone does.
+    // On hosts that issue IDs, rules sharing a header must also agree on whether to issue an ID.
     #[cfg(feature = "in-process")]
     {
         let issuing = StageRegistry::builtin().issuing_session_ids();
@@ -1209,9 +1047,7 @@ fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
     }
 }
 
-/// The view's routing key and its target source are taken under a match
-/// by prompt size and under a match by model alone. A host that keys by
-/// model reads the same block as one that keys by binding.
+/// Model and binding keying use the same routing key block.
 #[test]
 fn a_views_routing_key_is_taken_beside_a_request_match() {
     let stock = StageRegistry::builtin();
@@ -1238,23 +1074,7 @@ fn a_views_routing_key_is_taken_beside_a_request_match() {
     }
 }
 
-/// The view's target source beside a match by a request's estimated
-/// uncached tokens, over a catalog whose host takes the estimate. The
-/// number is read off the binding that a request's whole prompt finds,
-/// where that binding's profile is the hash ring keyed by no prefix, and
-/// a request that names its worker so takes no estimate. So the source
-/// stands where each binding that the estimate can give a request reads
-/// the number only if the binding that the whole prompt finds reads it.
-///
-/// The first binding matches by the estimate, and the second takes what it
-/// leaves. Under a lower end the whole prompt finds the first, and the
-/// estimate may go on to the second: a ring on the second alone is refused
-/// by the source's path. Under an upper end the estimate may give the
-/// first a request whose whole prompt goes on to the second: a ring on the
-/// first alone is refused. With both ends stated each of the two is
-/// refused so. Where no binding takes what the first leaves, a whole
-/// prompt over its upper end finds none: a ring there is refused too, and
-/// a profile that reads no number stands.
+/// If an estimate can select a binding that reads the target number, the whole prompt must too.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
@@ -1267,8 +1087,7 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
         path: "view.routing_key.sources[1].target".to_owned(),
         what: CHOSEN,
     };
-    // What refuses the document of `bindings` with the profile `ring`,
-    // the hash ring keyed by no prefix, under the view's key.
+    // Only the non-prefix ring reads the target number here. Naming a worker skips estimation.
     let checked = |bindings: &str| {
         let mut spec = document(bindings);
         let ring = serde_json::from_str(ring).expect("a profile");
@@ -1276,14 +1095,12 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
         spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
         spec.validate_in(&placing, &[]).err()
     };
-    // The first binding, within `bound`, under `profile`.
     let estimated = |bound: &str, profile: &str| {
         let asks = format!(r#"{{"model":"m","uncached_tokens":{{{bound}}}}}"#);
         format!(r#"{{"match":{asks},"profile":"{profile}"}}"#)
     };
     let (lower, upper, both) = (r#""min":8"#, r#""max":8"#, r#""min":4,"max":8"#);
     for (bound, first, second, lacks) in [
-        // Both read the number, or neither: whichever the estimate gives.
         (lower, "ring", "ring", false),
         (upper, "ring", "ring", false),
         (both, "ring", "ring", false),
@@ -1316,15 +1133,7 @@ fn a_target_source_beside_an_estimate_stands_where_the_whole_prompt_finds_it() {
     }
 }
 
-/// The estimate moves no request between two bindings that no one request
-/// can be taken by, so the view's target source stands over them. A
-/// binding of the prompts of sixteen tokens and more matches by the
-/// estimate under a profile that reads no number, and the hash ring takes
-/// the prompts of fifteen tokens at the most. The estimate changes no
-/// prompt's size, so no request of the first goes on to the ring. Where
-/// the ring takes a prompt of sixteen tokens too, such a request could:
-/// the source is refused by its path, as over two bindings that state no
-/// size.
+/// Estimates preserve prompt size. Sharing the endpoint at 16 can let a request reach `ring`.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_target_source_stands_over_two_bindings_that_share_no_request() {
@@ -1352,14 +1161,7 @@ fn a_target_source_stands_over_two_bindings_that_share_no_request() {
     }
 }
 
-/// Two matches are apart where no one request holds for both, by a fact
-/// that an estimate leaves as it is: two ranges of prompt sizes or of
-/// priority bands that share no number, two tenants, or two lists of
-/// values for one header that share none. Two ranges that meet at one
-/// number part no two matches. Neither does a match that states no such
-/// fact, a header asked for with no value, or two headers. Neither do two
-/// ranges of estimated uncached tokens: the estimate is what moves. Two
-/// lists of ten thousand values are told in one pass each.
+/// Only facts unchanged by estimation can prove two matches disjoint. Uncached ranges cannot.
 #[test]
 fn two_matches_are_apart_where_no_request_holds_for_both() {
     let sized = |least, most| RequestMatch {
@@ -1423,9 +1225,7 @@ fn two_matches_are_apart_where_no_request_holds_for_both() {
     };
     assert!(long(0).apart_from(&long(10_000)), "no value in common");
     assert!(!long(0).apart_from(&long(9_999)), "one value in common");
-    // The long list against a short one, each way round. A document
-    // writes its values in any order: `10` stands ahead of `9` by its
-    // bytes and behind it in the list as written.
+    // `9` precedes `10` numerically but follows it in byte order.
     let held = long(0);
     for (value, apart) in [
         ("0", false),
@@ -1439,8 +1239,6 @@ fn two_matches_are_apart_where_no_request_holds_for_both() {
         assert_eq!(held.apart_from(&short), apart, "the long list and {value}");
         assert_eq!(short.apart_from(&held), apart, "{value} and the long list");
     }
-    // A request's value is searched among the long list's too: found
-    // wherever the document wrote it, the last value as the first.
     let asked = held.header.as_ref().expect("the long list's header");
     for (value, carried) in [
         ("0", true),
@@ -1467,16 +1265,7 @@ fn aware() -> ProfileSpec {
     profiles.next().expect("its profile")
 }
 
-/// A list keeps the bindings its model's requests can take where each
-/// asks a size or a band alone: its own and the patterns', in the
-/// document's order, each with the sizes and the bands it takes. A
-/// request is found among them what the lookup of every binding finds
-/// it, at each bound of a size and of a band, and a request none takes
-/// is lent the place past the last binding. Nothing is kept of a model
-/// one of whose bindings asks a tenant, nor of one whose binding asks a
-/// band under a document that states a tenant's highest band: the band a
-/// match reads is cut there by the tenant. Nothing is kept under a
-/// document that states no request field.
+/// With tenant caps applied first, kept bindings must agree with full lookup even on a miss.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
@@ -1497,7 +1286,7 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
         {"match":{"model":"other"},"profile":"third"},
         {"match":{"model":"chat-*","prompt_tokens":{"min":8,"max":64}},"profile":"second"},
         {"match":{"model":"chat-a"},"profile":"third"}"#;
-    let kept = engine(KEPT, "");
+    let kept = engine(KEPT, r#","tenants":{"*":{"max_priority":9}}"#);
     let takers = kept.takers_of("chat-a", Phase::Single);
     let takers = takers.expect("sizes and bands alone");
     assert_eq!(takers.places(), [0, 2, 3], "its own and the pattern's");
@@ -1538,7 +1327,18 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
 
     let cut = engine(KEPT, r#","tenants":{"acme":{"max_priority":4}}"#);
     let banded = cut.takers_of("chat-a", Phase::Single);
-    assert_eq!(banded, None, "a band is read as its tenant cuts it");
+    let banded = banded.expect("sizes and bands alone");
+    assert_eq!(banded.places(), [0, 2, 3]);
+    for band in [-1, 0] {
+        let facts = RequestFacts {
+            model: "chat-a",
+            prompt_tokens: 16,
+            priority: band,
+            ..RequestFacts::default()
+        };
+        let looked = cut.drawn_profile_of(&facts);
+        assert_eq!(banded.found(&facts), looked, "band {band}");
+    }
     let pattern = cut.takers_of("chat-b", Phase::Single);
     assert_eq!(pattern.expect("sizes alone").places(), [2]);
 

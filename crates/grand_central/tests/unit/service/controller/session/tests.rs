@@ -68,17 +68,20 @@ use crate::{
             self, completed::Class, controller_frame, gateway_frame::Frame,
             grand_central_client::GrandCentralClient,
         },
-        protocol::{frame_ranges::VETOES_MAX, PAGE_NAMED},
+        protocol::{frame_ranges::VETOES_MAX, settings_digest, SpecState, PAGE_NAMED},
     },
     store::{identity, LeaseState, LookOutcome, MemoryStore},
+    tests::logs::CapturedLogs,
     tracking::lease::LeaseId,
 };
 
 mod counts;
 mod floors;
+mod gateway_failures;
 mod generations;
 mod named;
 mod pages;
+mod stopped_gateways;
 mod turns;
 mod vetoes;
 
@@ -188,6 +191,7 @@ impl Bed {
             holder: holder.to_owned(),
             term,
             looked: true,
+            takeovers: [0; 2],
         });
     }
 
@@ -866,6 +870,78 @@ impl Driven {
             other => panic!("run {run}: the deadline's word was not said: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_gateway_settings_mismatch_warns_once_and_leaves_with_its_session() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    let logs = CapturedLogs::start();
+    let metrics = bed.shared.metrics();
+    let breaker = Default::default();
+    let before = settings_digest(SpecState::Unapplied, &breaker, &[]);
+    applied(&bed, &spec(false));
+    let (generation, spec) = bed.shared.generations.standing();
+    let matching = settings_digest(SpecState::Running(spec), &breaker, &[]);
+    assert_ne!(generation, 0);
+    assert_ne!(before, matching);
+    // A gateway that accepted no push yet states no spec, and the push behind the Welcome
+    // settles it; a digest that is not 32 bytes long is skipped. One that refused a push runs
+    // its own spec, which matches where the controller came back to that spec.
+    let other = settings_digest(SpecState::Running(None), &breaker, &[]);
+    for (accepted, digest, count) in [
+        (generation, Vec::new(), 0),
+        (generation, matching.clone(), 0),
+        (0, before.clone(), 0),
+        (0, matching, 0),
+        (0, other, 1),
+        (generation, before[..31].to_vec(), 0),
+        (generation, before, 1),
+    ] {
+        let mut frame = hello(GATEWAY);
+        let Some(Frame::Hello(said)) = frame.frame.as_mut() else {
+            panic!("the first frame is a Hello");
+        };
+        said.generation = accepted;
+        said.settings_digest = digest;
+        let mut stream = Driven::over(&bed.shared);
+        stream.hand(&frame);
+        assert!(matches!(
+            stream.poll(),
+            Poll::Ready(Some(Ok(proto::ControllerFrame {
+                frame: Some(controller_frame::Frame::Welcome(welcome)),
+                ..
+            }))) if welcome.generation == generation
+        ));
+        assert_eq!(metrics.settings_mismatches(), count);
+        drop(stream);
+        assert_eq!(metrics.settings_mismatches(), 0);
+    }
+    let text = logs.text();
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("settings differ"))
+        .collect();
+    // One warning for each session that differs.
+    assert_eq!(warnings.len(), 2, "{text}");
+    assert!(warnings
+        .iter()
+        .all(|line| line.contains(GATEWAY) && line.contains("WARN")));
+}
+
+#[tokio::test]
+async fn a_standby_that_applied_nothing_is_compared_without_the_spec() {
+    let bed = bed(PATIENT).await;
+    applied(&bed, &spec(false));
+    let fresh = bed.shared.replica_digest(0);
+    let hello = |seq| proto::ReplicaHello {
+        replica_id: "standby-0".to_owned(),
+        last_applied_seq: seq,
+        settings_digest: fresh.clone(),
+        ..proto::ReplicaHello::default()
+    };
+    assert!(bed.shared.compare_replica(&hello(0)).is_none());
+    assert!(bed.shared.compare_replica(&hello(3)).is_some());
 }
 
 /// How many times a case of a late poll runs its sessions. A wait that

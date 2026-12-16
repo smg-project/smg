@@ -36,9 +36,11 @@
 #[cfg(feature = "controller")]
 use std::task::{Wake, Waker};
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     fmt,
     future::poll_fn,
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -48,6 +50,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use smg_worker::identity::basic::GuardKept;
 
 #[cfg(feature = "controller")]
 use super::Loaded;
@@ -61,17 +64,20 @@ use super::{
 use crate::engine::framework::admission::put_out::Mark;
 #[cfg(feature = "controller")]
 use crate::{
-    engine::framework::admission::put_out::OfLease, store::GatewayId,
-    tracking::lease::ReleaseReason,
+    engine::framework::admission::put_out::OfLease,
+    store::GatewayId,
+    tracking::lease::{Dispatch, ReleaseReason},
 };
 use crate::{
     engine::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
-        decision_engine::HeldDecision,
+        decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
-            put_out::{Carried, List, Listed},
-            Admitted, LoadLimits, Part,
+            put_out::{Carried, Handoff, List, Listed},
+            suppress_in_flight_decrement, Admitted, LoadLimits, Part,
         },
+        lease_events,
+        view::WorkerId,
     },
     tracking::{
         lease::{Said, Side, TransportClass},
@@ -244,6 +250,54 @@ impl Listings {
         taken
     }
 
+    /// Marks the listing of `lease`, where one stands, as dispatched on `side`
+    /// ahead of recording its dispatch credit.
+    pub(super) fn mark_sent(&self, lease: u64, side: Side) {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Some(shard) = self.of(lease) else {
+            return;
+        };
+        if let Some(listing) = shard.lock().get(&lease) {
+            listing.listed.mark_sent(side);
+        }
+    }
+
+    /// Records a live `WorkerLoadGuard` on the listed single request of
+    /// `lease` when its room reads `sent.in_flight`, returning the listing and
+    /// room so the guard can decrement the count ahead of load release and
+    /// restate or hand off on drop.
+    pub(super) fn guard_added(&self, lease: u64) -> Option<(Arc<LoadLimits>, Arc<Listed>)> {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let shard = self.of(lease)?;
+        let shard = shard.lock();
+        let listing = shard.get(&lease)?;
+        if !listing.room.reads_in_flight() {
+            return None;
+        }
+        listing.listed.guard_added();
+        Some((Arc::clone(&listing.room), Arc::clone(&listing.listed)))
+    }
+
+    /// The listing of `lease`, where one stands, was sent on `side`: `tokens` states the
+    /// send's tokens and what its worker holds of them ([`LoadLimits::sent_listed`]).
+    fn counted(&self, lease: u64, side: Side, tokens: impl FnOnce() -> (u32, u32)) {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Some(shard) = self.of(lease) else {
+            return;
+        };
+        if let Some(listing) = shard.lock().get(&lease) {
+            listing
+                .room
+                .sent_listed(&listing.listed, side, Some(tokens()));
+        }
+    }
+
     /// Drops each listing that owes its room: the upkeep's pass, behind
     /// the pass that offers every owed room again. A pair that is given up
     /// says its last word in the call that says its first, so a listing
@@ -346,6 +400,7 @@ pub(crate) fn take_offered() -> Option<OfLease> {
         part,
         pools,
         band,
+        ended: None,
     })
 }
 
@@ -393,17 +448,11 @@ pub(crate) fn sent_no_byte(said: &Said) -> bool {
 
 #[cfg(feature = "controller")]
 impl Loaded<'_, '_> {
-    /// A word of the lease `lease`, which `gateway` holds, under a spec whose admissions
-    /// may put a placed request out ([`OfLease`]). A send lists the lease as the newest of
-    /// its band (an arrival puts out the request whose send it heard last); a repeated send
-    /// leaves it as it stands. An end or release of a lease no arrival named leaves the
-    /// list. A named one counts as put out, by its band and the arrival's, where
-    /// [`sent_no_byte`] holds, and otherwise as a lost try, even where its gateway put the
-    /// request out just as its worker's answer ended. A put-out lease's room goes to its
-    /// order of tickets in this call, after the workers `went` states are restated (`went`
-    /// is called for no other lease); a room no ticket takes is owed to the upkeep's next
-    /// pass. A lease of an earlier spec keeps nothing here; one a new leader learned from a
-    /// gateway's hello was offered to no list.
+    /// A controller lists a lease once, on its first dispatch. Every dispatch
+    /// updates the listing's credit for the side that sent. On a named
+    /// lease, an end before the first byte counts as an eviction. Otherwise
+    /// the attempt is lost. Restate the evicted lease's workers before
+    /// offering the order a turn. An unused turn is owed at the next sweep.
     ///
     /// # Invariants
     /// - Called after the word's telling: the lease's booking has ended and
@@ -419,6 +468,7 @@ impl Loaded<'_, '_> {
         (gateway, lease): (GatewayId, u64),
         said: &Said,
         went: impl FnOnce() -> Target,
+        sent: impl FnOnce(Dispatch) -> (Side, Option<(u32, u32)>),
     ) {
         let Some(admitted) = self.document.spec.engine().admitted() else {
             return;
@@ -433,20 +483,30 @@ impl Loaded<'_, '_> {
                     part,
                     pools,
                     band,
+                    ended,
                 },
-                Said::Dispatched(..),
+                Said::Dispatched(dispatch, _),
             ) => {
                 let waker = Waker::from(Arc::new(Names { gateway, lease }));
-                let list = room.put_out_list();
-                let listed = list.and_then(|list| list.list_named(part, pools, band, waker));
+                let placed = went();
+                let first = |listed: &Listed| {
+                    if let Some(ended) = ended {
+                        room.sent_listed(listed, ended, None);
+                    }
+                    let (side, held) = sent(*dispatch);
+                    room.sent_listed(listed, side, held);
+                };
+                let listed = admitted.list_named(&room, (part, pools, band), &placed, waker, first);
                 if let Some(listed) = listed {
                     admitted.keep_out(lease, OfLease::Listed { room, listed });
                 }
             }
             // An end ahead of the send: the request stood on no list.
             (OfLease::Offered { .. }, _) => {}
-            (kept @ OfLease::Listed { .. }, Said::Dispatched(..)) => {
-                admitted.keep_out(lease, kept);
+            (OfLease::Listed { room, listed }, Said::Dispatched(dispatch, _)) => {
+                let (side, counted) = sent(*dispatch);
+                room.sent_listed(&listed, side, counted);
+                admitted.keep_out(lease, OfLease::Listed { room, listed });
             }
             (OfLease::Listed { room, listed }, _) => {
                 let Some(list) = room.put_out_list() else {
@@ -464,15 +524,20 @@ impl Loaded<'_, '_> {
                 if let Some(by) = listed.named_by() {
                     room.count_put_out(listed.band(), by);
                 }
-                // The request's own workers are restated first: the sums
+                // The request's own workers are restated first: their loads
                 // then read its ended sends no more.
                 let now = Instant::now();
-                admitted.restated_of(&went(), &self.object.clock, now);
+                let reopened = admitted.restated_of(&went(), &self.object.clock, now);
                 let order = (list.model(), listed.pools());
-                if !tickets.handed(&room, order, self.document, now) {
+                let (taken, deferred) = tickets.handed(&room, order, self.document, now);
+                if !taken {
                     // No ticket took the room in this call: the upkeep
                     // hands it on.
                     list.owe();
+                }
+                tickets.seek_deferred(deferred, now);
+                if reopened {
+                    tickets.reported(self.document, now);
                 }
             }
         }
@@ -773,11 +838,13 @@ impl InProcess {
         // The call's own request by its seed, and the lease it holds. A
         // request that the call did not place, or placed under no lease, is
         // listed nowhere: a listing ends at its lease's last word.
-        let own = placed.as_ref().ok().and_then(Placement::seed_and_lease);
-        let left = consent.left(own.map(|(seed, _)| seed));
-        let wait = left.zip(own).and_then(|(offer, (_, lease))| {
-            let list = offer.room.put_out_list()?;
-            let listed = list.list(offer.part, offer.pools, offer.band, offer.carried)?;
+        let own = placed.as_ref().ok().and_then(Placement::listed_as);
+        let left = consent.left(own.map(|(seed, ..)| seed));
+        let wait = left.zip(own).and_then(|(offer, (_, lease, on))| {
+            let rooms = self.in_force();
+            let admitted = rooms.spec.engine().admitted()?;
+            let stated = (offer.part, offer.pools, offer.band);
+            let listed = admitted.list_placed(&offer.room, stated, &on, offer.carried)?;
             // No lease's number is given twice: a listing that stood under
             // this one is of a lease that ended with no word.
             if let Some(before) = self.listings.keep(lease, &offer.room, &listed) {
@@ -801,6 +868,17 @@ impl InProcess {
             Some(Preemptible { held })
         });
         wait
+    }
+
+    /// A decode its stages hear is counted at its answer, by the prompt it was issued for.
+    pub(super) fn decode_listed(&self, answer: &DecideOutcome) {
+        if let Some(issued) = answer.lease {
+            if lease_events::stages_hear(&answer.decision, Side::Decode) {
+                self.listings.counted(issued.lease.id.0, Side::Decode, || {
+                    (issued.lease.prompt_size(), 0)
+                });
+            }
+        }
     }
 
     /// What the wait of `listed` ends with, where an arrival put the
@@ -906,7 +984,7 @@ impl InProcess {
 
     /// One word of the lease that `held` holds was told, under a spec that
     /// lists placed requests, or of a lease an earlier spec issued. A send
-    /// ends nothing; any other word ends the listing of the lease's request.
+    /// updates its side's credit. Any other word ends the listing.
     /// A pair's guard lends no state of its sides, so the first end of either
     /// side ends the pair's listing, and from there nobody puts it out.
     ///
@@ -930,10 +1008,16 @@ impl InProcess {
         said: Said,
         settling: Option<&Admitted>,
     ) -> bool {
-        if matches!(said, Said::Dispatched(..)) {
+        let lease = held.lease.id.0;
+        if let Said::Dispatched(dispatch, _) = said {
+            let side = dispatch.side;
+            if side != Side::Decode || !lease_events::stages_hear(held.decision, side) {
+                self.listings.counted(lease, side, || {
+                    lease_events::held_at_send(held, side, dispatch.target_index)
+                });
+            }
             return false;
         }
-        let lease = held.lease.id.0;
         let Some(mut listing) = self.listings.take(lease) else {
             return false;
         };
@@ -960,27 +1044,247 @@ impl InProcess {
             return false;
         };
         let listed = &listing.listed;
-        let hands = if listing.owes {
-            list.take_owed()
-        } else {
-            list.ended(listed)
+        if listing.owes {
+            // Pair's second side end: re-offer only if the owed turn still stands.
+            return self.hand_evicted_room(&listing.room, listed, went, true);
+        }
+        if !list.ended(listed) {
+            return false;
+        }
+        self.hand_evicted_room(&listing.room, listed, went, listed.live_guards() == 0)
+    }
+
+    /// Hands an evicted listing's room at most once across its placement end
+    /// and any live `WorkerLoadGuard` drops.
+    ///
+    /// When `owe_if_unhanded` is `false` (another guard of this listing is
+    /// still live), restates the worker and wakes a waiting ticket if the room
+    /// already fits without recording an owed turn prematurely. When
+    /// `owe_if_unhanded` is `true`, records at most one owed turn on `room`'s
+    /// list if no ticket takes the room and `room` is still in force.
+    fn hand_evicted_room(
+        &self,
+        room: &Arc<LoadLimits>,
+        listed: &Listed,
+        went: Option<&Target>,
+        owe_if_unhanded: bool,
+    ) -> bool {
+        let Some(list) = room.put_out_list() else {
+            return false;
         };
-        if !hands {
-            return false;
-        }
-        let order = (list.model(), listed.pools());
         let (rooms, now) = (self.in_force(), Instant::now());
-        // A sent request stands in its workers' parts until they are restated:
-        // restate `went` first. Nothing is booked in another part's place: the
-        // one booking is tried against every sum.
-        if let (Some(went), Some(admitted)) = (went, rooms.spec.engine().admitted()) {
-            admitted.restated_of(went, &self.clock, now);
+        // Every guard drop and end restates the worker, whatever became of
+        // the room's one turn: the worker's stated load includes the send
+        // until it is restated, and a later drop may reopen another order, or
+        // another admission sharing the worker, after the turn was handed. A
+        // restate that reopens the worker for waiting tickets wakes them
+        // behind the handoff, outside the handoff's lock.
+        let reopened = match (went, rooms.spec.engine().admitted()) {
+            (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
+            _ => false,
+        };
+        let (owes, deferred) = {
+            let mut state = listed.lock_handoff();
+            'hand: {
+                match *state {
+                    Handoff::Done => break 'hand (false, None),
+                    Handoff::Owed => {
+                        // Upkeep or another path may already have consumed or
+                        // forgiven the owed turn. Only re-offer if the owed turn
+                        // still stands.
+                        if !list.take_owed() {
+                            *state = Handoff::Done;
+                            break 'hand (false, None);
+                        }
+                    }
+                    Handoff::Pending => {}
+                }
+                let order = (list.model(), listed.pools());
+                let Some(current) = Rooms::room(&*rooms, room.name(), order.0, order.1) else {
+                    *state = Handoff::Done;
+                    break 'hand (false, None);
+                };
+                let same_room = current.number() == room.number();
+                let (taken, deferred) = self.tickets.handed(&current, order, &*rooms, now);
+                if taken {
+                    *state = Handoff::Done;
+                    break 'hand (false, deferred);
+                }
+                if !owe_if_unhanded || !same_room {
+                    // Either another guard still holds part of the room, or a
+                    // reload replaced `room` (do not record debt on the dead
+                    // room's list, and allow any remaining guard drop to retry
+                    // against the current room).
+                    *state = Handoff::Pending;
+                    break 'hand (false, deferred);
+                }
+                list.owe();
+                *state = Handoff::Owed;
+                (true, deferred)
+            }
+        };
+        // Run any deferred eviction only after releasing `listed.lock_handoff()`
+        // so a victim's synchronous waker dropping another guard of this batch
+        // cannot deadlock on the same handoff mutex.
+        self.tickets.seek_deferred(deferred, now);
+        if reopened {
+            self.tickets.reported(&*rooms, now);
         }
-        if self.tickets.handed(&listing.room, order, &*rooms, now) {
-            return false;
+        owes
+    }
+}
+
+/// What a guard the engine keeps on a worker's load tells it as the guard
+/// goes. The guard knows this and not the engine.
+pub(crate) trait LoadReleased: Sync {
+    /// An unlisted guard of `(worker, rank)` dropped.
+    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16);
+
+    /// A listed `sent.in_flight` guard of `went` dropped, on `listed` of
+    /// `room`. An evicted listing hands its room. Otherwise the worker is
+    /// restated so `Restated` stays in sync with `Listed::live_guards` for
+    /// subsequent preemption lookahead, and waiting tickets wake if this drop
+    /// reopened the worker.
+    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target);
+
+    /// The id of the engine's `sent.in_flight` wake, held off while a listed
+    /// guard's load falls.
+    fn in_flight_wake_id(&self) -> usize;
+}
+
+impl LoadReleased for InProcess {
+    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16) {
+        Self::in_flight_guard_dropped(self, worker, rank);
+    }
+
+    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
+        if listed.was_put_out() {
+            self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
+            return;
         }
-        list.owe();
-        true
+        let (rooms, now) = (self.in_force(), Instant::now());
+        if let Some(admitted) = rooms.spec.engine().admitted() {
+            if admitted.restated_of(went, &self.clock, now) {
+                self.tickets.reported(&*rooms, now);
+            }
+        }
+    }
+
+    fn in_flight_wake_id(&self) -> usize {
+        Self::in_flight_wake_id(self)
+    }
+}
+
+/// Drop-side release hook for an unlisted `WorkerLoadGuard` whose lifetime is
+/// tracked independently of its placement's end (standalone `Placement::guard`
+/// / `Placement::guard_ahead` guards, unpaired `Placed::ahead` guards, and
+/// extra guards 2..N on an unlisted placement): rejudges the worker's live
+/// `sent.in_flight` members and wakes owed tickets behind
+/// `worker.decrement_load()`. Where the placement's end also runs, the second
+/// rejudge is an idempotent no-op.
+pub(crate) struct InFlightDrop {
+    door: &'static dyn LoadReleased,
+    worker: WorkerId,
+    rank: u16,
+}
+
+impl InFlightDrop {
+    pub(crate) fn new(door: &'static dyn LoadReleased, worker: WorkerId, rank: u16) -> Self {
+        Self { door, worker, rank }
+    }
+
+    pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
+        ptr::addr_eq(self.door, door) && self.worker == worker && self.rank == rank
+    }
+}
+
+impl GuardKept for InFlightDrop {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+impl Drop for InFlightDrop {
+    fn drop(&mut self) {
+        self.door.in_flight_dropped(self.worker, self.rank);
+    }
+}
+
+/// Handle kept on every `WorkerLoadGuard` of a listed preemptible single
+/// request under `sent.in_flight` so `Listed::live_guards` decrements ahead of
+/// `worker.decrement_load()` and dropping an evicted request restates the
+/// worker and hands its room once to the current in-force room.
+pub(crate) struct GuardHold {
+    door: &'static dyn LoadReleased,
+    room: Arc<LoadLimits>,
+    listed: Arc<Listed>,
+    target: Target,
+    lease: u64,
+    released: bool,
+}
+
+impl GuardHold {
+    pub(super) fn new(
+        door: &'static dyn LoadReleased,
+        room: Arc<LoadLimits>,
+        listed: Arc<Listed>,
+        worker: WorkerId,
+        dp_rank: u16,
+        lease: u64,
+    ) -> Self {
+        Self {
+            door,
+            room,
+            listed,
+            target: Target {
+                id: worker,
+                dp_rank,
+                ..Target::default()
+            },
+            lease,
+            released: false,
+        }
+    }
+
+    /// The lease id this guard hold tracks.
+    pub(crate) const fn lease(&self) -> u64 {
+        self.lease
+    }
+
+    /// Decrements `Listed::live_guards` immediately before `WorkerLoadGuard`
+    /// decrements `worker.load()`, preserving `live_guards <= worker.load()`.
+    pub(crate) fn before_release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.listed.guard_removed();
+        }
+    }
+}
+
+impl GuardKept for GuardHold {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn before_release(&mut self) {
+        Self::before_release(self);
+    }
+
+    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
+        self.before_release();
+        // Suppress `WorkerRuntime`'s load-decrement observer for this engine
+        // while `worker.decrement_load()` runs so `GuardHold::drop` executes
+        // eviction handoff or restate cleanly without double-handing a slot.
+        let _suppress = suppress_in_flight_decrement(self.door.in_flight_wake_id());
+        decrement();
+    }
+}
+
+impl Drop for GuardHold {
+    fn drop(&mut self) {
+        self.before_release();
+        self.door
+            .listed_guard_dropped(&self.room, &self.listed, &self.target);
     }
 }
 

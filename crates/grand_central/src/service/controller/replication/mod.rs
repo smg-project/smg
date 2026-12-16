@@ -60,7 +60,9 @@ use self::election::LeasePlace;
 use super::{
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     policy::generations::Generations,
+    principal::ReplicaIdentity,
     service::{names_successor, not_leader},
+    settings::Mismatch,
     workers::{watch_workers, worker_wire},
 };
 use crate::{
@@ -318,12 +320,13 @@ impl Replication {
     /// is `FAILED_PRECONDITION`; a frame of no kind is `INVALID_ARGUMENT`.
     /// A hello that states a term above `term` is refused, and its term is
     /// said to the election through `floors` ([`said`]).
-    pub(crate) async fn replicate(
+    pub(super) async fn replicate(
         &self,
         floors: &Floors,
         term: u64,
-        standby: &str,
+        standby: &ReplicaIdentity,
         mut inbound: Streaming<proto::ReplicaFrame>,
+        compare: impl FnOnce(&proto::ReplicaHello) -> Option<Mismatch>,
     ) -> Result<Batches, Status> {
         self.serves(term)?;
         let hello = match inbound.message().await?.map(|first| first.frame) {
@@ -346,6 +349,7 @@ impl Replication {
         // wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         Ok(Batches {
+            mismatch: compare(&hello),
             feed,
             inbound,
             clock: Box::pin(tokio::time::sleep(BEAT)),
@@ -361,15 +365,16 @@ impl Replication {
         &self,
         floors: &Floors,
         term: u64,
-        standby: &str,
+        standby: &ReplicaIdentity,
         hello: &proto::ReplicaHello,
         now: Instant,
     ) -> Result<Feed, Status> {
-        if hello.replica_id != standby {
+        if !standby.matches(&hello.replica_id) {
             return Err(Status::unauthenticated(
                 "the hello's replica_id is not the principal the call is from",
             ));
         }
+        let standby = hello.replica_id.as_str();
         // The call was admitted before its hello was awaited: a replica
         // deposed inside that wait joins no feed and restores no standby.
         let take = leads(&self.fence, term, now)?;
@@ -891,7 +896,17 @@ fn said(floors: &Floors, standby: &str, seen: u64, term: u64) {
             reach = FLOOR_REACH,
             "the term a standby has seen is past the terms a word may move the lease to; it moves nothing, also after a restart"
         ),
-        Told::Kept | Told::Spent { first: false } | Told::Past { first: false } => {}
+        Told::Ahead { first: true, retry_second } => warn!(
+            standby,
+            seen,
+            term,
+            retry_second,
+            "the controller's clock has not passed the standby's term"
+        ),
+        Told::Kept
+        | Told::Spent { first: false }
+        | Told::Past { first: false }
+        | Told::Ahead { first: false, .. } => {}
     }
 }
 
@@ -1365,6 +1380,7 @@ fn fitting(
 /// store a part each, then the log from the cut's place, so no gap stands
 /// between a snapshot and what follows it ([`Feed::look`]).
 pub(crate) struct Batches {
+    mismatch: Option<Mismatch>,
     feed: Feed,
     inbound: Streaming<proto::ReplicaFrame>,
     clock: Pin<Box<Sleep>>,
@@ -1378,9 +1394,14 @@ pub(crate) struct Batches {
 type Item = Result<proto::ReplicationBatch, Status>;
 
 impl Batches {
+    fn finish(&mut self) {
+        self.closed = true;
+        self.mismatch = None;
+    }
+
     /// `status` now, and nothing after it.
     fn close(&mut self, status: Status) -> Poll<Option<Item>> {
-        self.closed = true;
+        self.finish();
         Poll::Ready(Some(Err(status)))
     }
 }
@@ -1416,7 +1437,7 @@ impl Stream for Batches {
                 Poll::Ready(Some(Err(status))) => return this.close(status),
                 // The standby closed its half.
                 Poll::Ready(None) => {
-                    this.closed = true;
+                    this.finish();
                     return Poll::Ready(None);
                 }
                 Poll::Pending => break,

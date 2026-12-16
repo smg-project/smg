@@ -146,6 +146,7 @@ fn a_take_the_rival_won_is_a_race_and_the_next_tick_follows() {
         acquired_at_micros: 7,
         renewed_at_micros: 7,
         duration_ms: 3_000,
+        ..LeaseRecord::default()
     };
     let backend = Interposed {
         lease: lease.clone(),
@@ -1251,7 +1252,7 @@ fn a_take_out_of_sync_that_landed_in_doubt_still_says_it_waited() {
         fails: Arc::clone(&fails),
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", settings()).expect("settings");
-    b.unsynced_at(|_| true);
+    b.unsynced_at(|_| Some(true));
     let t0 = Instant::now() + AHEAD;
     candidate(&lease, "a@host:1").lead_at(t0);
     let saw = t0 + S / 2;
@@ -1268,6 +1269,39 @@ fn a_take_out_of_sync_that_landed_in_doubt_still_says_it_waited() {
         TickOutcome::Acquired { term: 2 }
     );
     assert!(b.took_unsynced());
+}
+
+#[test]
+fn a_take_that_landed_late_keeps_its_own_sync_and_not_the_refused_retrys() {
+    let lease = MemoryLease::new();
+    let delay = Arc::new(AtomicBool::new(false));
+    let backend = LandsLate {
+        lease: lease.clone(),
+        delay: Arc::clone(&delay),
+        pending: None,
+    };
+    let mut b = Elector::new(Box::new(backend), "b@host:2", settings()).expect("settings");
+    let unsynced = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&unsynced);
+    b.unsynced_at(move |_| Some(read.load(Ordering::Relaxed)));
+    let t0 = Instant::now() + AHEAD;
+    candidate(&lease, "a@host:1").lead_at(t0);
+    let saw = t0 + S / 2;
+    assert!(matches!(
+        b.tick(saw).expect("a look"),
+        TickOutcome::Following { .. }
+    ));
+    // The leader is silent. A synced take lands late, at the next write;
+    // the retry, out of sync by then, is refused as moved.
+    delay.store(true, Ordering::Relaxed);
+    b.tick(saw + 4 * S).expect_err("the answer was lost");
+    unsynced.store(true, Ordering::Relaxed);
+    assert_eq!(b.tick(saw + 6 * S).expect("the retry"), TickOutcome::Raced);
+    assert_eq!(
+        b.tick(saw + 7 * S).expect("the landed take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    assert_eq!((b.took_unsynced(), b.took_over()), (false, Some(true)));
 }
 
 /// A take whose answer and record were both lost, unread, still stands under the next take's stamp.

@@ -1,12 +1,5 @@
-//! The cases of a publication's reader of one gateway's standing vetoes by
-//! worker id ([`StoreSnapshot::gateway_vetoes`]): what a veto written
-//! through the store's door reads as.
-//!
-//! The reader joins a gateway's run to a list of worker ids. Every case
-//! but the last reads it over a list of the run's own workers, and states
-//! the answer as a worker's id with whether the veto's hold stands: a
-//! gateway's vetoes whole, whatever their workers serve. The last case
-//! reads over lists that hold other workers too.
+//! `read_of` joins a gateway's vetoes to their own worker ids, regardless of model or role.
+//! The last test also includes workers outside the gateway's run.
 
 use std::time::{Duration, Instant};
 
@@ -16,21 +9,17 @@ use crate::{
     store::{GatewayId, MembershipChange, MemoryStore, Reachability, VetoWrite, WorkerFacts},
 };
 
-/// A gateway that asks beside [`ASKER`].
 const OTHER: GatewayId = GatewayId(2);
 
 const MS: Duration = Duration::from_millis(1);
 const S: Duration = Duration::from_secs(1);
 
-/// A standing veto as these cases state it: its worker's id, and whether
-/// its hold stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Read {
     id: WorkerId,
     held: bool,
 }
 
-/// A standing veto whose hold stands.
 fn hold(id: WorkerId) -> Read {
     Read { id, held: true }
 }
@@ -40,9 +29,6 @@ fn doubt(id: WorkerId) -> Read {
     Read { id, held: false }
 }
 
-/// What `world`'s reader hands `gateway` at `now` over a list of the
-/// workers its run names, each at its place in the run. It reads as a
-/// decision does, the run whole.
 fn read_of(world: &StoreSnapshot, gateway: GatewayId, now: Instant) -> Vec<Read> {
     let run = world.gateway_vetoes(gateway);
     let listed: Vec<(WorkerId, u32)> = run.vetoes().iter().map(|&(id, _)| id).zip(0..).collect();
@@ -56,7 +42,6 @@ fn read_of(world: &StoreSnapshot, gateway: GatewayId, now: Instant) -> Vec<Read>
     read
 }
 
-/// The reader's answer in the store's standing publication.
 fn read(store: &MemoryStore, gateway: GatewayId, now: Instant) -> Vec<Read> {
     store.with_snapshot(|world| read_of(world, gateway, now))
 }
@@ -67,9 +52,7 @@ fn doubted(store: &MemoryStore, gateway: GatewayId, id: WorkerId, until: Instant
     assert_eq!(written, VetoWrite::Written);
 }
 
-/// A veto written through today's door is read under its worker's id by
-/// the gateway that wrote it, and by no other. The ids ascend whatever the
-/// order of the writes.
+/// Results follow ascending worker id regardless of write order.
 #[test]
 fn a_veto_written_through_the_door_is_read_by_its_workers_id_for_its_gateway_alone() {
     let store = MemoryStore::new();
@@ -77,7 +60,6 @@ fn a_veto_written_through_the_door_is_read_by_its_workers_id_for_its_gateway_alo
     let mut ids =
         ["http://a:8000", "http://b:8000", "http://c:8000"].map(|key| member(&store, key));
     ids.sort_unstable();
-    // No veto stands in the store: nothing to read.
     assert_eq!(read(&store, ASKER, t0), []);
 
     let until = t0 + 10 * S;
@@ -92,10 +74,6 @@ fn a_veto_written_through_the_door_is_read_by_its_workers_id_for_its_gateway_alo
     assert_eq!(read(&store, ASKER, t0), own);
 }
 
-/// A veto is read until its end and as held until its hold's end: at its
-/// end's instant it stands no more, though the publication still holds its
-/// entry. A hold noted past the veto's end is cut to it, and a veto told
-/// with no kind holds whole.
 #[test]
 fn a_veto_is_read_until_its_end_and_held_until_its_holds_end() {
     let store = MemoryStore::new();
@@ -107,12 +85,10 @@ fn a_veto_is_read_until_its_end_and_held_until_its_holds_end() {
     assert_eq!(written, VetoWrite::Written);
     assert_eq!(at(t0), [hold(id)]);
     assert_eq!(at(hold_end - MS), [hold(id)]);
-    // From the hold's end to the veto's own the worker is doubted alone.
     assert_eq!(at(hold_end), [doubt(id)]);
     assert_eq!(at(until - MS), [doubt(id)]);
     assert_eq!(at(until), []);
 
-    // A hold past the veto's end holds to that end and no longer.
     let later = until + 5 * S;
     let written = store.gateway_veto_noted(ASKER, id, Some(later), Some(later + 60 * S), false, t0);
     assert_eq!(written, VetoWrite::Written);
@@ -129,12 +105,7 @@ fn a_veto_is_read_until_its_end_and_held_until_its_holds_end() {
     assert_eq!(at(t0), []);
 }
 
-/// A gateway that holds no veto reads none, wherever its
-/// id falls among the gateways that hold one: under the first, between two
-/// and above the last. It never reads another gateway's run, and a holder
-/// reads its own. The even ids hold a veto. Up to two holders are asked at
-/// the two ends alone, more are walked to from the nearer end by strides,
-/// and 161 are found by search.
+/// These sizes cover endpoint checks, strides from the nearer end and binary search at 161.
 #[test]
 fn a_gateway_with_no_veto_reads_none_wherever_its_id_falls_among_the_holders() {
     for holders in [1, 2, 3, 9, 24, 161] {
@@ -143,8 +114,7 @@ fn a_gateway_with_no_veto_reads_none_wherever_its_id_falls_among_the_holders() {
         let ids =
             ["http://a:8000", "http://b:8000", "http://c:8000"].map(|key| member(&store, key));
         let until = t0 + 10 * S;
-        // The holders veto three workers by turns: a holder's neighbours
-        // hold another worker's veto than its own.
+        // Adjacent holders veto different workers to expose a lookup in the wrong run.
         let vetoed = |holder: u64| ids[(holder / 2 % 3) as usize];
         for holder in (2..=2 * holders).step_by(2) {
             doubted(&store, GatewayId(holder), vetoed(holder), until, t0);
@@ -164,10 +134,7 @@ fn a_gateway_with_no_veto_reads_none_wherever_its_id_falls_among_the_holders() {
     }
 }
 
-/// A hold noted past its veto's end is kept as that end. A veto noted again
-/// with another hold past the same end changes neither end, so the store
-/// publishes no world for it. A hold short of the end is another hold than
-/// the one that stands, and its write is published.
+/// Clamping both holds to the same veto expiry leaves nothing new to publish.
 #[test]
 fn a_hold_noted_again_past_the_same_end_publishes_no_world() {
     let store = MemoryStore::new();
@@ -187,9 +154,6 @@ fn a_hold_noted_again_past_the_same_end_publishes_no_world() {
     assert_eq!(read(&store, ASKER, until - MS), [doubt(id)]);
 }
 
-/// A veto is read once by its gateway, whatever its worker serves: two
-/// models, a model listed twice, another role, or no model. A join beside
-/// the standing vetoes leaves each read once.
 #[test]
 fn a_veto_is_read_once_whatever_its_worker_serves() {
     let store = MemoryStore::new();
@@ -207,16 +171,11 @@ fn a_veto_is_read_once_whatever_its_worker_serves() {
         store.gateway_veto(ASKER, id, Some(until));
     }
     assert_eq!(read(&store, ASKER, t0), ids.map(hold));
-    // One more member joins: every veto stands on a member.
     admit(&store, facts("http://e:8000", Role::Single, &["two"]));
     assert_eq!(read(&store, ASKER, t0), ids.map(hold));
     assert_eq!(read(&store, OTHER, t0), []);
 }
 
-/// A veto that left is read no more: a departed worker's leaves with its
-/// row, and a dropped gateway's with the gateway. One past its end is read
-/// by no ask dated at that end or later. Its entry stays in the world
-/// through a join, and the next leave takes it out.
 #[test]
 fn a_veto_that_left_is_read_no_more() {
     let store = MemoryStore::new();
@@ -237,10 +196,7 @@ fn a_veto_that_left_is_read_no_more() {
     store.remove(leaving, revision).expect("removed");
     assert_eq!(read(&store, ASKER, t0), [doubt(ending), doubt(staying)]);
 
-    // The second veto is written again to end a millisecond on, and the
-    // clock passes that end: no ask dated at the end reads it. A join
-    // leaves its entry in the world, where an ask dated before the end
-    // still reads it. The next leave takes the entry out.
+    // A join retains the entry for reads dated before expiry. The next worker removal drops it.
     let ended = t0 + MS;
     doubted(&store, ASKER, ending, ended, t0);
     while Instant::now() <= ended {
@@ -258,10 +214,7 @@ fn a_veto_that_left_is_read_no_more() {
     assert_eq!(read(&store, OTHER, t0), [doubt(staying)]);
 }
 
-/// A listed worker written again under its id with one more model keeps
-/// the veto that stands on it, read as before: a veto names its worker,
-/// not a model. A decision in flight across the write holds the world it
-/// took before it, and reads the veto there too.
+/// Vetoes follow worker ids. Decisions in flight still read their earlier snapshot.
 #[test]
 fn a_write_in_place_that_adds_a_model_keeps_its_veto() {
     let store = MemoryStore::new();
@@ -294,9 +247,7 @@ fn a_write_in_place_that_adds_a_model_keeps_its_veto() {
     assert_eq!(read(&store, ASKER, t0), [hold(id)], "a veto behind it");
 }
 
-/// A gateway can veto a worker another gateway alone reaches. The reader
-/// hands the veto: its caller passes over a worker its own list does not
-/// hold.
+/// The caller must skip vetoes for workers absent from its own list.
 #[test]
 fn a_veto_on_a_worker_its_gateway_does_not_reach_is_read() {
     let store = MemoryStore::new();
@@ -320,12 +271,8 @@ fn a_veto_on_a_worker_its_gateway_does_not_reach_is_read() {
     assert_eq!(read(&store, ASKER, t0), vetoed);
 }
 
-/// The reader joins a run to a list by worker id. It hands the vetoes on
-/// the list's own workers, each by its place there, and passes over every
-/// other, wherever it falls among the list's ids. A veto a call and the
-/// run whole answer alike, and so do the whole read's two ways, a walk of
-/// the ids and a search for each veto: the rounds hold lists short of, and
-/// long past, the ids a veto where it turns to a search.
+/// Vary ids per veto across the switch from walking to searching. Both must agree with `next`
+/// on the positions and holds of listed workers.
 #[test]
 fn a_run_is_joined_to_a_list_by_worker_id_whatever_the_list_holds() {
     let store = MemoryStore::new();
@@ -338,8 +285,6 @@ fn a_run_is_joined_to_a_list_by_worker_id_whatever_the_list_holds() {
         })
         .collect();
     ids.sort_unstable();
-    // A round: a gateway of its own vetoes every `vetoed`-th worker in id
-    // order, and reads over every `listed`-th from the second on.
     let rounds = [(1, 1), (1, 7), (3, 2), (7, 1), (67, 1), (67, 3), (199, 1)];
     for (round, (vetoed, listed)) in (10..).zip(rounds) {
         let gateway = GatewayId(round);
@@ -382,8 +327,6 @@ fn a_run_is_joined_to_a_list_by_worker_id_whatever_the_list_holds() {
         let round = format!("every {vetoed} vetoed, every {listed} listed");
         assert_eq!(by_call, by_search, "a veto a call: {round}");
         assert_eq!(whole, by_search, "the run whole: {round}");
-        // Over no list, and for a gateway with no veto, nothing is handed
-        // either way.
         let none: Vec<StandingVeto> = store.with_snapshot(|world| {
             let (run, other) = (world.gateway_vetoes(gateway), world.gateway_vetoes(OTHER));
             let mut read = Vec::new();

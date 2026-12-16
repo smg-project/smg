@@ -1,0 +1,5 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+bindings:
+  - match: { model: "a*b" }
+    profile: main

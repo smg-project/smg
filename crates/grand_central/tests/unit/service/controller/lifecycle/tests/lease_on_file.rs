@@ -1,16 +1,7 @@
-//! What each word of a single's lease on file carries to the stages,
-//! written down whole: the lease, the target, the side and the outcome.
-//!
-//! A served controller tells a single's words by the rule a guard's lease
-//! is told by (`lease_events::single`), over the lease as the file lends
-//! it ([`Sides::with_held_single`]). A case runs one order of frames over
-//! a store that holds the controller's word, here with no worker object to
-//! ask ([`open`]), and reads what the stages were handed.
-//!
-//! Some orders are a host's that holds its decision: a dispatch and then
-//! an end, or a release before any dispatch. Others only a file of leases
-//! meets: an end with no dispatch, a release behind one, a dispatch that
-//! names no target of the pick.
+//! For a single, the controller applies `lease_events::single` to the lease lent by
+//! `Sides::with_held_single`. These tests use `open` without worker objects. A file can see
+//! completion without dispatch, release after dispatch or a dispatch outside the pick,
+//! cases a host holding its decision would not encounter.
 
 use std::{
     mem,
@@ -46,31 +37,23 @@ use crate::{
 };
 
 pub(super) const GATEWAY: GatewayId = GatewayId(11);
-/// The session every lease here was issued under.
 pub(super) const KEY: Session = Session::from_raw(41);
-/// The generation every lease here was issued under.
 pub(super) const GENERATION: u64 = 1;
-/// The instant every lease here was issued at, on the decision clock.
 pub(super) const ISSUED_MICROS: u64 = 1_000;
-/// The prompt size every lease here states.
 pub(super) const TOKENS: u32 = 100;
-/// The span every dispatch here names.
+/// Microseconds since the decision, as reported by each dispatch here.
 pub(super) const SINCE: u32 = 250;
-/// How long a lease here waits for its dispatch.
 pub(super) const DISPATCH_TTL: Duration = Duration::from_secs(5);
 
-/// One call of a stage about a lease, with all it was handed.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Event {
-    /// An issue, which a dispatch tells of a pair's decode side no call
-    /// issued: the pick is kept apart, where a word is not.
+    /// Dispatch can issue a chosen decode if no call issued it. Only `Issued` carries the pick.
     Issued(Lease, Box<Decision>),
     Dispatched(Lease, Target, Side, u32),
     Completed(Lease, Outcome),
     Released(Lease, ReleaseReason),
 }
 
-/// The `random` picker, keeping every word it is told of a lease.
 #[derive(Debug)]
 struct Records(Arc<Mutex<Vec<Event>>>);
 
@@ -116,8 +99,6 @@ impl Picker for Records {
     }
 }
 
-/// A store whose standing generation keeps every word its stages are told
-/// of a lease.
 pub(super) struct Bed {
     pub(super) store: MemoryStore,
     events: Arc<Mutex<Vec<Event>>>,
@@ -153,12 +134,10 @@ impl Bed {
         mem::take(&mut *self.events.lock())
     }
 
-    /// A `Dispatched` frame that names the target at `index`.
     fn dispatched(&self, lease: u64, index: u32) {
         self.dispatched_at(lease, index, self.now);
     }
 
-    /// [`Self::dispatched`] for a frame its session reads at `at`.
     fn dispatched_at(&self, lease: u64, index: u32, at: Instant) {
         let frame = proto::Dispatched {
             target_index: index,
@@ -168,10 +147,7 @@ impl Bed {
         dispatched(&self.store, &hand, &frame, at).expect("the frame reads");
     }
 
-    /// The sweep's pass one second behind the dispatch deadline of the
-    /// leases filed here: each that waits ends, and its stages are told.
-    /// The store holds the controller's word by then: a hand opened gives
-    /// it. The pass's instant.
+    /// Open a hand to ensure the sweep has a callback for releases.
     pub(super) fn deadline_passes(&self) -> Instant {
         let _ = open(&self.store, GATEWAY);
         let end = self.now + DISPATCH_TTL + Duration::from_secs(1);
@@ -179,8 +155,6 @@ impl Bed {
         end
     }
 
-    /// Tells the bed's stages the issue of `lease` under `decision`, as the
-    /// decider that files a lease tells it.
     pub(super) fn issue_told(&self, lease: &Lease, decision: &Decision) {
         let told = |world: &StoreSnapshot| {
             let stages = world.spec().engine();
@@ -189,32 +163,26 @@ impl Bed {
         self.store.deciding(told);
     }
 
-    /// A `Completed` frame, served by `served`.
     fn completed(&self, lease: u64, served: WorkerId) {
         let (hand, frame) = (open(&self.store, GATEWAY), a_completed(lease, served));
         completed(&self.store, &hand, &frame).expect("the frame reads");
     }
 
-    /// A `Released` frame that names no side. Its reason is
-    /// [`ReleaseReason::ClientGone`].
+    /// This release names no side and reports `ClientGone`.
     fn released(&self, lease: u64) {
         let hand = open(&self.store, GATEWAY);
         released(&self.store, &hand, &a_released(lease)).expect("the frame reads");
     }
 
-    /// Files the single's lease `id` ([`single`]) over its pick
-    /// ([`single_targets`]), as a decider files it for the request `id`.
     fn file_single(&self, id: u64) {
         self.file(id, false);
     }
 
-    /// [`Self::file_single`] for a request its sessions rule keeps from
-    /// the profile: the record says so ([`LeaseRecord::untold`]).
+    /// The sessions rule bypasses the profile. `untold` must survive in the lent pick.
     fn file_kept(&self, id: u64) {
         self.file(id, true);
     }
 
-    /// Files the single's lease `id` with `untold` as its record's word.
     fn file(&self, id: u64, untold: bool) {
         let lease = single(id);
         let record = LeaseRecord {
@@ -233,21 +201,16 @@ impl Bed {
         MemoryStore::issue(&self.store, record).expect("the key is free");
     }
 
-    /// The worker the session of every lease here is pinned on first, in
-    /// the table of the standing generation's engine.
     fn pinned(&self) -> Option<WorkerId> {
         let pins = |world: &StoreSnapshot| world.spec().engine().sessions().pins(KEY);
         self.store.deciding(pins).map(|pins| pins[0])
     }
 
-    /// Both parts of the lease `id` as the file holds them.
     fn sides(&self, id: u64) -> Sides {
         MemoryStore::sides(&self.store, GATEWAY, LeaseId(id)).expect("a lease on file")
     }
 }
 
-/// The single's lease `id` as it was issued: a pick of worker 7 and, behind
-/// it, worker 9 at its rank 2.
 fn single(id: u64) -> Lease {
     Lease {
         id: LeaseId(id),
@@ -265,8 +228,6 @@ fn single(id: u64) -> Lease {
     }
 }
 
-/// The pick of a single's lease: worker 7 and, behind it, worker 9 at its
-/// rank 2.
 fn single_targets() -> Targets {
     let mut targets = Targets::new();
     for (worker, dp_rank) in [(7, 0), (9, 2)] {
@@ -275,7 +236,6 @@ fn single_targets() -> Targets {
     targets
 }
 
-/// A target as a word names it: a worker and its rank, at no position.
 pub(super) fn target(id: WorkerId, dp_rank: u16) -> Target {
     Target {
         id,
@@ -284,30 +244,25 @@ pub(super) fn target(id: WorkerId, dp_rank: u16) -> Target {
     }
 }
 
-/// The outcome a `Completed` frame of `lease` served by `served` states,
-/// as the frame's own reader reads it and as a stage is handed it.
 fn ended(lease: u64, served: WorkerId) -> Outcome {
     let (_, stated) = outcome(&a_completed(lease, served)).expect("the frame reads");
     stated
 }
 
-/// Runs `frames` over a store and answers what the stages were handed.
 fn told_of(frames: impl FnOnce(&Bed)) -> Vec<Event> {
     let bed = Bed::new();
     frames(&bed);
     bed.told()
 }
 
-/// A single's dispatch is told under the lease as issued with the index
-/// the frame names, on the target at that index. Its end is told under the
-/// lease moved to that target.
+/// On a switch, dispatch uses the new index with the original booking. Completion uses
+/// the new booking.
 #[test]
 fn a_singles_dispatch_and_end_name_the_target_the_dispatch_took() {
     let told = told_of(|bed| {
         bed.file_single(1);
         bed.dispatched(1, 0);
         bed.completed(1, WorkerId(7));
-        // On the pick's second target.
         bed.file_single(2);
         bed.dispatched(2, 1);
         bed.completed(2, WorkerId(9));
@@ -326,17 +281,12 @@ fn a_singles_dispatch_and_end_name_the_target_the_dispatch_took() {
         [
             Event::Dispatched(issued, target(WorkerId(7), 0), Side::Single, SINCE),
             Event::Completed(issued, ended(1, WorkerId(7))),
-            // The dispatch still names the worker the issue booked, and
-            // the end names the worker it went to.
             Event::Dispatched(sent, target(WorkerId(9), 2), Side::Single, SINCE),
             Event::Completed(moved, ended(2, WorkerId(9))),
         ]
     );
 }
 
-/// A stage is handed the cached count a completion's frame states, beside
-/// the frame's two counts: a gateway's report reaches a served controller's
-/// stages with the cached part of its input.
 #[test]
 fn a_stage_is_handed_the_cached_count_a_completions_frame_states() {
     let told = told_of(|bed| {
@@ -355,9 +305,7 @@ fn a_stage_is_handed_the_cached_count_a_completions_frame_states() {
     assert_eq!((heard.tokens_in, heard.tokens_cached), (12, 5));
 }
 
-/// A release before any dispatch, and an end no dispatch came before, are
-/// told under the lease as issued. A dispatch that names no target of the
-/// pick tells nothing and moves nothing.
+/// An out-of-range dispatch must neither notify a stage nor move the booking.
 #[test]
 fn a_singles_words_with_no_dispatch_carry_the_lease_as_issued() {
     let told = told_of(|bed| {
@@ -379,12 +327,8 @@ fn a_singles_words_with_no_dispatch_carry_the_lease_as_issued() {
     );
 }
 
-/// A single's lease whose request its sessions rule keeps from the profile
-/// tells no stage its dispatch: the record says so
-/// ([`LeaseRecord::untold`]), the lease as lent carries a pick that says
-/// the same, and the rule reads that pick. The session table hears the
-/// dispatch, and the session's pin follows the worker it took. The end and
-/// the release are told as any lease's.
+/// `untold` suppresses dispatch notifications to stages. The session pin still follows the
+/// target, and stages still hear completion and release.
 #[test]
 fn a_kept_singles_dispatch_moves_its_pin_and_reaches_no_stage() {
     let told = told_of(|bed| {
@@ -411,8 +355,6 @@ fn a_kept_singles_dispatch_moves_its_pin_and_reaches_no_stage() {
     );
 }
 
-/// A release behind a dispatch is a word a file of leases alone meets: it
-/// names the index and the worker the dispatch took.
 #[test]
 fn a_singles_release_behind_its_dispatch_names_the_target_it_went_to() {
     let told = told_of(|bed| {
@@ -431,12 +373,8 @@ fn a_singles_release_behind_its_dispatch_names_the_target_it_went_to() {
     );
 }
 
-/// What a single's lease lends with a word, part by part, as it stood
-/// before the word: the record's own lease, the index and the target the
-/// word is about, a pick of no target, and a decode side that is a
-/// single's. A dispatch that names no target of the pick lends nothing.
-/// A lease that states its text's two lengths lends them with its decode
-/// side, as it lends its token count.
+/// The file lends the target separately from a pick with no targets. The decode fields carry
+/// the single's token count and, for text, its lengths in characters and bytes.
 #[test]
 fn a_singles_lease_is_lent_as_it_stood_before_the_word() {
     let bed = Bed::new();
@@ -469,8 +407,6 @@ fn a_singles_lease_is_lent_as_it_stood_before_the_word() {
     };
     let (first, second) = (target(WorkerId(7), 0), target(WorkerId(9), 2));
 
-    // As issued: a dispatch lends the target its index names, and an end
-    // the one the lease books.
     let issued = bed.sides(1);
     assert_eq!(
         lent(issued, dispatch(1)),
@@ -481,8 +417,6 @@ fn a_singles_lease_is_lent_as_it_stood_before_the_word() {
         assert_eq!(lent(issued, end), Some((single(1), 0, first, a_singles)));
     }
 
-    // Behind a dispatch on the second target: every word is lent the lease
-    // on that index and that worker.
     bed.dispatched(1, 1);
     let moved = Lease {
         target_index: 1,
@@ -494,7 +428,6 @@ fn a_singles_lease_is_lent_as_it_stood_before_the_word() {
         assert_eq!(lent(sent, end), Some((moved, 1, second, a_singles)));
     }
 
-    // A lease of a request of text: 400 characters in 800 bytes.
     let (chars, bytes) = (400, 800);
     let mut of_text = bed.sides(1);
     (of_text.record.lease.chars, of_text.record.lease.bytes) = (chars, bytes);
@@ -511,8 +444,6 @@ fn a_singles_lease_is_lent_as_it_stood_before_the_word() {
     assert_eq!(lent(of_text, ends[0]), Some((own, 1, second, stated)));
 }
 
-/// The decision that placed every single here, as its decider held it: its
-/// pick's two targets under a trace of its own, and the claim it made.
 fn decided() -> Decision {
     Decision::Pick(Pick {
         targets: single_targets(),
@@ -525,9 +456,8 @@ fn decided() -> Decision {
     })
 }
 
-/// The pick a file lends with the issue of a single it files again: the
-/// targets its record keeps, each by its worker and rank, under no trace
-/// beside the generation. `untold` is the record's word of who hears.
+/// A reissue reconstructs targets and `untold` from the record. Only the generation survives
+/// in the trace.
 fn single_on_file(untold: bool) -> Decision {
     let mut targets = if untold {
         Targets::untold()
@@ -547,12 +477,8 @@ fn single_on_file(untold: bool) -> Decision {
     })
 }
 
-/// A single whose dispatch is said behind the end its deadline gave is
-/// filed again, and its stages hear that in their own words: the issue,
-/// the release, the issue again, the dispatch and the end, each once and
-/// in that order. The second issue is dated at the read of the dispatch's
-/// frame, and lends the pick as the file keeps it. A stage that books by
-/// those words holds nothing behind the end.
+/// Date the reissue when the dispatch frame is read. For stages that book on issue, the first
+/// release and final completion must balance the two issues.
 #[test]
 fn a_single_filed_again_is_told_its_issue_again_ahead_of_its_dispatch() {
     let bed = Bed::new();
@@ -560,7 +486,6 @@ fn a_single_filed_again_is_told_its_issue_again_ahead_of_its_dispatch() {
     bed.issue_told(&single(1), &decided());
     let late = bed.deadline_passes() + Duration::from_secs(30);
     assert_eq!(bed.pinned(), None, "the end moves no pin");
-    // On the pick's second target.
     bed.dispatched_at(1, 1, late);
     assert_eq!(bed.pinned(), Some(WorkerId(9)), "the dispatch alone does");
     bed.completed(1, WorkerId(9));
@@ -590,10 +515,8 @@ fn a_single_filed_again_is_told_its_issue_again_ahead_of_its_dispatch() {
     );
 }
 
-/// A single its sessions rule keeps from the profile is told no issue, at
-/// its first filing or at its second, and no dispatch: the session table
-/// hears the late dispatch, and the pin follows the worker it took. Its
-/// release at the deadline and its end are told as any lease's.
+/// The `untold` rule also suppresses both issue notifications when a late dispatch refiles
+/// the lease. The pin still follows the dispatch.
 #[test]
 fn a_kept_single_filed_again_is_told_no_issue_and_its_pin_follows_its_dispatch() {
     let bed = Bed::new();
@@ -616,10 +539,7 @@ fn a_kept_single_filed_again_is_told_no_issue_and_its_pin_follows_its_dispatch()
     );
 }
 
-/// With no late send, what a file remembers changes no word: a lease sent
-/// in time, one its gateway gives up and one its deadline ends tell the
-/// stages what they told before a file remembered any. A release that
-/// names the lease the deadline ended finds none and tells nothing.
+/// Without a late send, release after deadline expiry must not notify stages again.
 #[test]
 fn a_script_with_no_late_send_tells_the_words_it_told_before_a_file_remembered() {
     let bed = Bed::new();
@@ -647,8 +567,6 @@ fn a_script_with_no_late_send_tells_the_words_it_told_before_a_file_remembered()
     );
 }
 
-/// A pair's lease is no single's: with its decode side beside the record
-/// it lends nothing here, whatever the word.
 #[test]
 fn a_pairs_lease_lends_nothing_as_a_singles() {
     let bed = Bed::new();

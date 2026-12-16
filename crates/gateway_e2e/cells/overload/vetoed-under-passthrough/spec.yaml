@@ -1,0 +1,10 @@
+# Every request goes to the first worker of the gateway's list among
+# those under the host's overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  first:
+    filter: [healthy, not-overloaded]
+    pick: passthrough
+bindings:
+  - match: { model: "*" }
+    profile: first

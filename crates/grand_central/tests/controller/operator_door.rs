@@ -88,6 +88,7 @@ fn a_host_applies_its_start_document_and_serves_a_read_only_source() {
             id,
             facts,
             status: WorkerStatus::Pending,
+            overloaded: false,
             revision: 1,
             admitted_at: Instant::now(),
             maker: Registrant::Control,

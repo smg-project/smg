@@ -348,6 +348,9 @@ A host hands its lists by `InProcess::set_lists`, and the field of the start's d
 
 **2. For each request, one call.**
 
+A nonzero `PlaceRequest::priority` supplies the requested number when the [priority header](policy-spec.md#tenants) has no listed value.
+With a priority table, zero leaves the choice to the tenant's priority or the table's default when the header states none.
+
 ```rust
 // engine/in_process/request.rs, place.rs and unplaced.rs, behind the feature `in-process`: built for a single request, a pair and an encode request
 pub struct PlaceRequest<'a> {
@@ -909,6 +912,7 @@ Asked again with its items, its encoders are held to that number too.
 
 Two things keep the short path of section 5.6 as cheap as it is today.
 The route's rule is asked of the one picked worker.
+A retry that one pick answers has it asked of each worker that pick lands on, four at the most, and of the pick once more.
 It is asked of a whole list only behind a decision that leaves its call no placement.
 That is one none of whose picks can be sent to, or an encode request's whose encoder cannot be.
 So is the first of a pair's or of an encode request's that sheds the request for its pair, in the three cases the text above names.

@@ -114,6 +114,12 @@ pub(in crate::engine) struct InForce {
     /// Whether one pick decides a labelled place for a request the engine's call states; a place
     /// charged ahead of its pick is asked behind its `None` ([`FirstAsk::charges_labelled`]).
     pub(super) picks_labelled: bool,
+    /// Whether one pick may decide a retry's place for a request the engine's call states
+    /// ([`super::PoolMembers::pick_retry`]): a profile answers a retry by one
+    /// pick ([`Engine::retries_alone`](crate::engine::Engine::retries_alone)), and the document
+    /// takes no word on a lease and keeps no sample. A single request that is not plain and is held
+    /// to no place pays one test of this word, a retry or not.
+    pub(super) picks_retries: bool,
     /// Whether a made single request is asked a word ahead of its decision. Its decision tests
     /// this word, then its list's ([`PoolMembers::asks_ahead`](super::PoolMembers::asks_ahead)).
     pub(super) asks_ahead: bool,
@@ -130,9 +136,13 @@ pub(in crate::engine) struct InForce {
     /// The bands the admissions that keep a booking hold, as one inclusive range, empty where none
     /// does. Read behind [`Self::pair_beside`], and by [`Self::holds_band`].
     held_bands: (i32, i32),
-    /// Whether the document states a tenant's highest band (`tenants`): each request's band is then
-    /// cut to its tenant's, once, where it enters a call ([`Loaded::cut_copy`], [`Loaded::made`]).
+    /// Whether the document states a priority or reads one (`Engine::cuts_bands`): each request's
+    /// band is then made and cut to its tenant's cap, once, where it enters a call
+    /// ([`Loaded::make_band`], [`Loaded::made`]).
     pub(super) cuts_bands: bool,
+    /// The lowest cap of the document's priority table (`TenantBands::least_cap`): a made band at
+    /// or under it needs no lookup ([`Loaded::cut_made`]). `i32::MAX` where no table is held.
+    pub(super) least_cap: i32,
     /// Whether an admission that is on states a limit of tokens.
     pub(super) settles: bool,
     /// Whether an admission may put a placed request out.
@@ -399,6 +409,26 @@ impl InForce {
         );
     }
 
+    /// Warns once, at the document's start, of each value of `view.priority.values` that no
+    /// request can claim: its number stands above every cap the document holds
+    /// (`TenantBands::unclaimed`), so a request carrying it is cut to its tenant's cap. A
+    /// document with no table says nothing.
+    fn warn_of_unclaimed_priorities(spec: &AppliedSpec) {
+        let unclaimed: Vec<String> = spec
+            .engine()
+            .unclaimed_priorities()
+            .map(|(value, at)| format!("{value} ({at})"))
+            .collect();
+        if unclaimed.is_empty() {
+            return;
+        }
+        warn!(
+            generation = spec.generation(),
+            values = %unclaimed.join(", "),
+            "no request can claim these values of `view.priority`, which stand above every tenant's cap, so a request that carries one is cut to its tenant's cap: write a `max_priority` under `tenants`, for the tenants that may claim them or for `\"*\"`"
+        );
+    }
+
     /// Warns, naming each path, where a queue lets its requests be evicted (`preemptible`) and no
     /// queue over it writes `can_preempt: true` ([`AppliedSpec::unreached_preemptible`]). The
     /// spec loads, but nothing evicts a request of such a queue, and nothing else says so.
@@ -449,6 +479,24 @@ impl InForce {
         );
     }
 
+    /// Warns of each binding an earlier one hides
+    /// ([`Engine::hidden_bindings`](crate::engine::Engine::hidden_bindings)), by place from zero.
+    fn warn_of_hidden_bindings(spec: &AppliedSpec) {
+        let hidden = spec.engine().hidden_bindings();
+        if hidden.is_empty() {
+            return;
+        }
+        let places: Vec<String> = hidden
+            .iter()
+            .map(|(binding, first)| format!("{binding} behind {first}"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding stands behind one of its plan that asks nothing of a request and matches every model it matches: that one takes each of its requests, so write it first or remove it"
+        );
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
@@ -489,6 +537,7 @@ impl InForce {
         let engine = spec.engine();
         let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
         let cuts_bands = engine.cuts_bands();
+        let least_cap = engine.least_cap();
         let on = engine.admitted();
         let settles = on.is_some_and(|on| on.trues_up());
         let lists = on.is_some_and(|on| on.puts_out());
@@ -530,6 +579,7 @@ impl InForce {
             labels_road: holds_labels || admits,
             holds_labels,
             picks_labelled: !leases_or_samples && engine.picks_labelled(),
+            picks_retries: !leases_or_samples && engine.some_retry_alone(),
             asks_ahead: needs.signal_cells || holds_labels || admits,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
@@ -543,6 +593,7 @@ impl InForce {
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
             cuts_bands,
+            least_cap,
             settles,
             lists,
             settles_alone: settles && !lists,
@@ -1028,8 +1079,10 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, one for a pair's binding behind a `single` one, and one where a
-    /// queue permits eviction with `preemptible` but no higher queue sets `can_preempt: true`.
+    /// of its binding can key, one for a pair's binding behind a `single` one, one for a binding
+    /// an earlier one hides, one for the values
+    /// of its priority table no request can claim, and one where a queue permits eviction with
+    /// `preemptible` but no higher queue sets `can_preempt: true`.
     /// It then logs an admission's `share` of `auto` at info level if no host count is stated.
     /// Each is said once for the document. Documents held for its named profiles say nothing.
     ///
@@ -1041,6 +1094,8 @@ impl InProcess {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
         InForce::warn_of_pairs_behind_singles(spec);
+        InForce::warn_of_hidden_bindings(spec);
+        InForce::warn_of_unclaimed_priorities(spec);
         InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
     }
@@ -1056,7 +1111,7 @@ impl InProcess {
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
     /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
     /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
-    /// the one before; a list first asked then reads that in its load limits till another is told.
+    /// the one before. A joining list reads each worker's latest publication, including withdrawals.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
@@ -1096,6 +1151,14 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        if let Some(admitted) = next.spec.engine().admitted() {
+            if admitted.reads_in_flight() {
+                admitted.share_in_flight_wake(
+                    self.in_flight_wake_id(),
+                    Arc::clone(&self.in_flight_wake.0),
+                );
+            }
+        }
         Self::warn_of_start(&next.spec);
         // The stages built new hear the standing workers before a decision reads them, each as
         // joined, then the list. A count built new takes over between the two: a join told here
@@ -1155,16 +1218,36 @@ impl InProcess {
         // Lock order: `telling`, then the file, then the load limits' `kept` or the `feed`.
         let push = self.tickets.pushing();
         push.tells(&*next);
+        // The digest a hello states is held from ahead of the store to behind it: a hello between
+        // would state the standing document's digest with the new one in force.
+        #[cfg(feature = "follower")]
+        let mut digest = self.digest.0.lock();
+        #[cfg(feature = "follower")]
+        {
+            *digest = next.spec.digest();
+        }
+        let reads_in_flight = next
+            .spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.reads_in_flight());
+        if reads_in_flight {
+            self.reads_in_flight.store(true, Ordering::Release);
+        }
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
         tests::run_behind_the_store();
+        #[cfg(feature = "follower")]
+        drop(digest);
         // The document first, its number second: an entry that reads the new number finds the new
         // document. Until then a thread that kept the standing one decides under it once more;
         // the other way round, an entry between would keep the standing one under the new number.
         if !number_first {
             self.applied.store(number, Ordering::Release);
         }
+        self.reads_in_flight
+            .store(reads_in_flight, Ordering::Release);
         // The words a host reads by one load, behind the number: an
         // entry made behind a read of the next word finds the next
         // document.
@@ -1223,6 +1306,7 @@ impl InProcess {
         Loaded {
             object: self,
             document,
+            reserved: None,
         }
     }
 }

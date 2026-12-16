@@ -1,5 +1,5 @@
 use axum::{
-    http::{header::LOCATION, StatusCode},
+    http::{header::LOCATION, StatusCode, Uri},
     routing::get,
     Json, Router,
 };
@@ -11,7 +11,8 @@ use crate::server::{http_client, worker_client_builder};
 
 #[tokio::test]
 async fn probe_models_owned_by_accepts_nvidia_as_local() {
-    async fn models() -> Json<serde_json::Value> {
+    async fn models(uri: Uri) -> Json<serde_json::Value> {
+        assert_eq!(uri.query(), Some("token=v"));
         Json(json!({
             "data": [{
                 "id": "test-model",
@@ -34,12 +35,11 @@ async fn probe_models_owned_by_accepts_nvidia_as_local() {
             .unwrap();
     });
 
-    let owned_by = probe_models_owned_by(&format!("http://{addr}"), 5, &http_client(), None)
-        .await
-        .unwrap();
+    let url = format!("http://{addr}?token=v#local");
+    let owned_by = probe_models_owned_by(&url, 5, &http_client(), None).await;
     server.abort();
 
-    assert_eq!(owned_by, "nvidia");
+    assert_eq!(owned_by.as_deref(), Some("nvidia"));
 }
 
 /// A `/v1/models` route that answers every request with `status`, a
@@ -83,6 +83,26 @@ async fn a_redirect_answer_of_the_models_route_names_no_owner() {
             .as_deref(),
         Some("vllm")
     );
+}
+
+#[test]
+fn a_keyed_grpc_worker_skips_the_plain_http_classification_probes() {
+    use openai_protocol::worker::{ConnectionMode, WorkerSpec};
+    use smg_worker::workflow::WorkerKind;
+
+    use super::stated_kind;
+
+    for (url, mode) in [
+        ("grpc://engine:9000", ConnectionMode::Http),
+        ("grpcs://engine:9000", ConnectionMode::Http),
+        ("engine:9000", ConnectionMode::Http),
+        ("http://engine:9000", ConnectionMode::Grpc),
+    ] {
+        let mut spec = WorkerSpec::new(url);
+        spec.connection_mode = mode;
+        spec.api_key = Some("worker-key".to_owned());
+        assert_eq!(stated_kind(&spec), Some(WorkerKind::Local), "{url}");
+    }
 }
 
 #[tokio::test]

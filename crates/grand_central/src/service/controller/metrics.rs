@@ -20,10 +20,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -44,9 +41,10 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideStats, ANSWER_TIME_BOUNDS},
+    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
     policy::generations::Generations,
     readiness::{Sample, State},
+    settings::Mismatches,
 };
 use crate::{
     document::operator::SerialTurn,
@@ -72,6 +70,7 @@ pub(crate) const REPLICATION_SYNCED: &str = "smg_grand_central_replication_synce
 /// nothing from it; `0` on one that follows and on one alone over its own
 /// lease. Set once, at the serve's start.
 pub(crate) const REPLICATION_OFF: &str = "smg_grand_central_replication_off";
+const SETTINGS_MISMATCHES: &str = "smg_grand_central_settings_mismatches";
 /// The age in seconds of the last frame that left this replica at its
 /// leader's head. `0` while it leads and before any such frame, where
 /// [`REPLICATION_SYNCED`] is `0` too.
@@ -82,6 +81,10 @@ pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_
 /// so the count is the standby's.
 pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
+/// This replica's takes of a lease another replica wrote, by `synced`: its
+/// standby's sync as of first seeing that record or its loss, read at the take.
+/// A replica that runs no standby counts as not synced. A take of a lease nobody held, or of its own, is not counted.
+pub(crate) const LEASE_TAKEOVERS_TOTAL: &str = "smg_grand_central_lease_takeovers_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
 /// connection, each time the arbitration decides for it. That can be more
@@ -240,8 +243,12 @@ pub(crate) struct Metrics {
     /// Whether this replica copies nothing from a leader, set at the
     /// serve's start.
     off: Gauge,
+    mismatches: Mismatches,
+    mismatch_gauge: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
+    /// The lease's takeovers, `synced="false"` first, from that sample too.
+    takeovers: [Counter; 2],
     loads: LoadCounters,
     /// The health probes by worker type and result, in the order of
     /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
@@ -475,7 +482,7 @@ struct DecideCounters {
     hashes_cut: Counter,
     /// `queue_full`, `stream_gone`.
     dropped: [Counter; 2],
-    /// `none`, `ended`: in the order of [`DecideStats::again`].
+    /// `none`, `ended`.
     again: [Counter; 2],
     undialed: Counter,
     outlasted: Counter,
@@ -496,11 +503,16 @@ pub(crate) struct Scraped<'a> {
 }
 
 impl Metrics {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::observing(Mismatches::default())
+    }
+
     /// A recorder with the series registered and the start time set.
     ///
     /// No histogram lives on the recorder, so it needs no upkeep task:
     /// [`DECIDE_SECONDS`] is written beside its render.
-    pub(crate) fn new() -> Self {
+    pub(super) fn observing(mismatches: Mismatches) -> Self {
         let recorder = PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
@@ -526,6 +538,11 @@ impl Metrics {
             "1 on a replica under a shared lease that follows no leader and copies nothing from it, 0 otherwise".into(),
         );
         recorder.describe_gauge(
+            KeyName::from_const_str(SETTINGS_MISMATCHES),
+            None,
+            "Open gateway and replication streams whose hello reported different settings".into(),
+        );
+        recorder.describe_gauge(
             KeyName::from_const_str(REPLICATION_LAG_SECONDS),
             None,
             "Seconds since the last frame that left this replica at its leader's head, 0 while this replica leads and before any such frame".into(),
@@ -534,6 +551,11 @@ impl Metrics {
             KeyName::from_const_str(REPLICATION_RESTORES_ASKED_TOTAL),
             None,
             "Restores from a snapshot this replica asked of its leader after an event that did not land".into(),
+        );
+        recorder.describe_counter(
+            KeyName::from_const_str(LEASE_TAKEOVERS_TOTAL),
+            None,
+            "Takes of the lease from another replica by this replica, by its standby's sync as of first seeing that replica's record or its loss, read at the take; a replica that runs no standby counts as not synced; a take of a lease nobody held, or of its own, is not counted".into(),
         );
         recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),
@@ -633,6 +655,8 @@ impl Metrics {
         let start = recorder.register_gauge(&Key::from_name(START_TIME_SECONDS), &metadata);
         let synced = recorder.register_gauge(&Key::from_name(REPLICATION_SYNCED), &metadata);
         let off = recorder.register_gauge(&Key::from_name(REPLICATION_OFF), &metadata);
+        let mismatch_gauge =
+            recorder.register_gauge(&Key::from_name(SETTINGS_MISMATCHES), &metadata);
         let lag = recorder.register_gauge(&Key::from_name(REPLICATION_LAG_SECONDS), &metadata);
         let restores =
             recorder.register_counter(&Key::from_name(REPLICATION_RESTORES_ASKED_TOTAL), &metadata);
@@ -642,6 +666,8 @@ impl Metrics {
                 &metadata,
             )
         };
+        let takeovers =
+            ["false", "true"].map(|synced| counter(LEASE_TAKEOVERS_TOTAL, "synced", synced));
         let loads = LoadCounters {
             polls: ["poll", "fallback", "suppressed"]
                 .map(|mode| counter(LOAD_POLLS_TOTAL, "mode", mode)),
@@ -699,7 +725,10 @@ impl Metrics {
             synced,
             lag,
             off,
+            mismatches,
+            mismatch_gauge,
             restores,
+            takeovers,
             loads,
             probes: Default::default(),
             decides,
@@ -776,6 +805,10 @@ impl Metrics {
         self.off.set(if off { 1.0 } else { 0.0 });
     }
 
+    pub(super) fn settings_mismatches(&self) -> u64 {
+        self.mismatches.count()
+    }
+
     /// Wait before taking a blocking thread. The render keeps its turn after a disconnect.
     pub(super) async fn start_scrape(
         self: &Arc<Self>,
@@ -805,10 +838,14 @@ impl Metrics {
         let mut one = self.scrape.lock();
         let sample = sample().into();
         self.set_state(sample.state);
+        self.mismatch_gauge.set(self.settings_mismatches() as f64);
         self.synced.set(if sample.synced { 1.0 } else { 0.0 });
         self.lag
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
         self.restores.absolute(sample.restores);
+        for (counter, count) in self.takeovers.iter().zip(sample.takeovers) {
+            counter.absolute(count);
+        }
         self.observe_loads(loads);
         self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {
@@ -833,32 +870,26 @@ impl Metrics {
 
     /// Sets the decide counters from the deciders' and the streams' atomics.
     fn observe_decides(&self, counts: &DecideStats) {
-        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-        for (counter, count) in self.decides.busy.iter().zip(&counts.busy) {
-            counter.absolute(read(count));
-        }
-        let causes = [
-            &counts.faults,
-            &counts.pair_sides,
-            &counts.texts,
-            &counts.gone,
-            &counts.unleased,
-            &counts.awaited,
-            &counts.no_member,
-        ];
-        for (counter, count) in self.decides.no_decision.iter().zip(causes) {
-            counter.absolute(read(count));
-        }
-        self.decides.hashes_cut.absolute(counts.hashes_cut());
-        let dropped = [&counts.dropped_full, &counts.dropped_gone];
-        for (counter, count) in self.decides.dropped.iter().zip(dropped) {
-            counter.absolute(read(count));
-        }
-        for (counter, count) in self.decides.again.iter().zip(&counts.again) {
-            counter.absolute(read(count));
-        }
-        self.decides.undialed.absolute(counts.undialed());
-        self.decides.outlasted.absolute(read(&counts.outlasted));
+        let counters = &self.decides;
+        counts.observe(|key, value| {
+            let counter = match key {
+                DecideCounter::Busy(reason) => &counters.busy[reason],
+                DecideCounter::Fault => &counters.no_decision[0],
+                DecideCounter::PairSide => &counters.no_decision[1],
+                DecideCounter::PromptText => &counters.no_decision[2],
+                DecideCounter::DeciderGone => &counters.no_decision[3],
+                DecideCounter::LeaseIdsSpent => &counters.no_decision[4],
+                DecideCounter::DocumentAwaited => &counters.no_decision[5],
+                DecideCounter::NoMember => &counters.no_decision[6],
+                DecideCounter::HashesCut => &counters.hashes_cut,
+                DecideCounter::QueueFull => &counters.dropped[0],
+                DecideCounter::StreamGone => &counters.dropped[1],
+                DecideCounter::AskedAgain(lease) => &counters.again[lease],
+                DecideCounter::Undialed => &counters.undialed,
+                DecideCounter::BudgetOutlasted => &counters.outlasted,
+            };
+            counter.absolute(value);
+        });
     }
 
     /// Sets the store's series from one read of its counts, the lifecycle

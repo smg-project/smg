@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
     },
 };
 
@@ -103,6 +103,31 @@ pub(crate) struct LateBoundModel {
     rescore: bool,
 }
 
+/// The merges of a read as ids, which the loader takes out of the read for
+/// the vocabulary seed while the read still holds them (the read goes with
+/// the file's model when that moves into the built tokenizer): behind a lock
+/// because the loading model is reached only by shared reference. A plain
+/// field taken out by `&mut` before the model builds measures slower on
+/// load, on the loads that walk and on those that do not; the lock costs a
+/// load that ends in an error about one instruction a merge read.
+pub(crate) struct Pairs(Mutex<Option<Box<[[u32; 3]]>>>);
+
+impl Pairs {
+    pub(crate) fn new(pairs: Option<Box<[[u32; 3]]>>) -> Self {
+        Self(Mutex::new(pairs))
+    }
+
+    /// The merges while the read holds them.
+    pub(crate) fn get(&self) -> MutexGuard<'_, Option<Box<[[u32; 3]]>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The merges, taken out of the read: a later [`Self::get`] finds none.
+    pub(crate) fn take(&self) -> Option<Box<[[u32; 3]]>> {
+        self.get().take()
+    }
+}
+
 /// What the one-pass read of a BPE section saw that the loader's own tables
 /// are built from, so none of it is read back from the built model: the
 /// merges as ids (left, right, product; the rank is the index), when every
@@ -113,7 +138,7 @@ pub(crate) struct LateBoundModel {
 /// place in the section's list.
 /// Dropped with the loading model when it moves into the built tokenizer.
 pub(crate) struct ReadBpe {
-    pub(crate) pairs: Option<Box<[[u32; 3]]>>,
+    pub(crate) pairs: Pairs,
     pub(crate) max_id: Option<u32>,
     /// The ids are `0..n` with no gap and no id twice: the tables may
     /// walk the entries by id and find every one of them.
@@ -231,7 +256,7 @@ impl ReadBpe {
         });
         let tokens = dense.then(|| Listing::of(vocab)).flatten().map(Arc::new);
         Self {
-            pairs: None,
+            pairs: Pairs::new(None),
             max_id,
             dense,
             tokens,
@@ -247,7 +272,7 @@ impl ReadBpe {
     /// load.
     fn of_pieces(unigram: &Unigram) -> Self {
         Self {
-            pairs: None,
+            pairs: Pairs::new(None),
             max_id: u32::try_from(unigram.get_vocab_size())
                 .ok()
                 .and_then(|pieces| pieces.checked_sub(1)),
@@ -276,25 +301,148 @@ impl ReadBpe {
                 _ => return read,
             }
         }
-        read.pairs = Some(pairs.into_boxed_slice());
+        read.pairs = Pairs::new(Some(pairs.into_boxed_slice()));
         read
     }
 }
 
-/// The token of `id` as the decode sees it: an added token first (its own
-/// map, as `id_to_token` looks), then the model's: borrowed from the read's
-/// listing when there is one, cloned out of the model otherwise.
-pub(crate) fn token_of<'a>(
+/// The model's token of `id`, where `id` is no added token's: borrowed
+/// from the read's listing when there is one, cloned out of the model
+/// otherwise.
+fn model_token<'a>(
     tokenizer: &TokenizerOf<ModelWrapper>,
     listing: Option<&'a Listing>,
     id: u32,
 ) -> Option<Cow<'a, str>> {
-    if let Some(added) = tokenizer.get_added_vocabulary().simple_id_to_token(id) {
-        return Some(Cow::Owned(added));
-    }
     match listing {
         Some(listing) if id < listing.len() => listing.get(id).map(Cow::Borrowed),
-        _ => tokenizer.id_to_token(id).map(Cow::Owned),
+        _ => tokenizer.get_model().id_to_token(id).map(Cow::Owned),
+    }
+}
+
+/// Every id of `0..=max_id` in order, with its token as the decode sees it
+/// and whether the added vocabulary calls that token special
+/// (`is_special_token`): the walk of the decode tables. The token is an
+/// added token's first (its own map, as `id_to_token` looks), then the
+/// model's ([`model_token`]). The added vocabulary is read once, not asked
+/// at every id: its ids in order, and the lengths and first bytes of its
+/// texts (`get_vocab`).
+///
+/// `is_special_token` is asked only where a token has the length and first
+/// byte of one of those texts, which is exact while every special text is
+/// one of them. `tokenizers` 0.23.2 fills its special set only in
+/// `AddedVocabulary::add_tokens`, after entering the same text in its map
+/// of texts, and takes nothing out of either; the special set has no
+/// public size or walk to check this against at load. A release that
+/// called another text special (a normalized spelling, say) would turn
+/// that token's decode from special to text: the test
+/// `the_walk_calls_special_what_the_added_vocabulary_calls_special` holds
+/// the walk to `is_special_token` at every id of vocabularies with such
+/// tokens, in every build, and the walk asserts it in debug builds.
+pub(crate) fn decode_entries<'a>(
+    tokenizer: &'a TokenizerOf<ModelWrapper>,
+    listing: Option<&'a Listing>,
+    max_id: u32,
+) -> impl Iterator<Item = Option<(Cow<'a, str>, bool)>> + 'a {
+    let added = tokenizer.get_added_vocabulary();
+    let added_ids = AddedIds::of(added.get_added_tokens_decoder().keys().copied());
+    let mut met = 0;
+    let mut next_added = added_ids.get(0);
+    let shapes = TextShapes::of(added.get_vocab().keys());
+    (0..=max_id).map(move |id| {
+        let token = if next_added == Some(id) {
+            met += 1;
+            next_added = added_ids.get(met);
+            added.simple_id_to_token(id).map(Cow::Owned)
+        } else {
+            model_token(tokenizer, listing, id)
+        }?;
+        let special = shapes.may_be(&token) && added.is_special_token(&token);
+        debug_assert!(
+            special == added.is_special_token(&token),
+            "a special token whose text is none of the added vocabulary's: {token:?} would decode as text"
+        );
+        Some((token, special))
+    })
+}
+
+/// The added vocabulary's ids in order: in place for the usual few, in a
+/// vector past [`AddedIds::IN_PLACE`].
+struct AddedIds {
+    in_place: [u32; Self::IN_PLACE],
+    len: usize,
+    more: Vec<u32>,
+}
+
+impl AddedIds {
+    const IN_PLACE: usize = 64;
+
+    fn of(ids: impl ExactSizeIterator<Item = u32>) -> Self {
+        let mut added = Self {
+            in_place: [0; Self::IN_PLACE],
+            len: ids.len(),
+            more: Vec::new(),
+        };
+        let sorted = if added.len <= Self::IN_PLACE {
+            let slots = &mut added.in_place[..added.len];
+            for (slot, id) in slots.iter_mut().zip(ids) {
+                *slot = id;
+            }
+            slots
+        } else {
+            added.more.extend(ids);
+            &mut added.more[..]
+        };
+        sorted.sort_unstable();
+        added
+    }
+
+    /// The `index`th smallest id.
+    fn get(&self, index: usize) -> Option<u32> {
+        if self.more.is_empty() {
+            self.in_place[..self.len].get(index).copied()
+        } else {
+            self.more.get(index).copied()
+        }
+    }
+}
+
+/// The lengths and first bytes of a set of texts: a text whose length or
+/// first byte none of them has is none of them. Lengths of 127 bytes and
+/// more share one bit.
+struct TextShapes {
+    lengths: [u64; 2],
+    firsts: [u64; 4],
+    empty: bool,
+}
+
+impl TextShapes {
+    fn of<'t>(texts: impl Iterator<Item = &'t String>) -> Self {
+        let mut shapes = Self {
+            lengths: [0; 2],
+            firsts: [0; 4],
+            empty: false,
+        };
+        for text in texts {
+            let Some(&first) = text.as_bytes().first() else {
+                shapes.empty = true;
+                continue;
+            };
+            let len = text.len().min(127);
+            shapes.lengths[len / 64] |= 1 << (len % 64);
+            shapes.firsts[usize::from(first / 64)] |= 1 << (first % 64);
+        }
+        shapes
+    }
+
+    /// Whether `text` may be one of the texts.
+    fn may_be(&self, text: &str) -> bool {
+        let Some(&first) = text.as_bytes().first() else {
+            return self.empty;
+        };
+        let len = text.len().min(127);
+        self.lengths[len / 64] >> (len % 64) & 1 != 0
+            && self.firsts[usize::from(first / 64)] >> (first % 64) & 1 != 0
     }
 }
 
@@ -791,7 +939,7 @@ fn listed_section<'de, A: MapAccess<'de>>(
                 model: ModelWrapper::BPE(model),
                 words: AtomicUsize::new(HuggingFaceTokenizer::BPE_WORDS_CACHED_PER_THREAD),
                 read: Some(ReadBpe {
-                    pairs: Some(pairs.into_boxed_slice()),
+                    pairs: Pairs::new(Some(pairs.into_boxed_slice())),
                     max_id: listing.len().checked_sub(1),
                     dense: true,
                     tokens: Some(listing),
@@ -1395,6 +1543,292 @@ mod tests {
     };
 
     use super::*;
+
+    /// A text the shapes were made of may be one of them; a text of another
+    /// length, or with another first byte, is not; texts of 127 bytes and
+    /// more share their length; the empty text is one only where it was
+    /// among them.
+    #[test]
+    fn a_text_of_another_length_or_first_byte_is_none_of_the_shapes() {
+        let texts: Vec<String> = ["<s>", "[CLS]", &"y".repeat(200)]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let shapes = TextShapes::of(texts.iter());
+        for text in &texts {
+            assert!(shapes.may_be(text), "{text:?}");
+        }
+        assert!(
+            shapes.may_be("<a>"),
+            "a length and a first byte of the texts"
+        );
+        assert!(!shapes.may_be("<ab>"), "a length none has");
+        assert!(!shapes.may_be("abc"), "a first byte none has");
+        assert!(
+            shapes.may_be(&"y".repeat(127)),
+            "past 127 bytes, one length"
+        );
+        assert!(!shapes.may_be(&"y".repeat(126)));
+        assert!(!shapes.may_be(""));
+        let empty = [String::new()];
+        assert!(TextShapes::of(empty.iter()).may_be(""));
+    }
+
+    /// The added ids come out smallest first, then none, at every count up
+    /// to the ones kept in place, one past it and more.
+    #[test]
+    fn the_added_ids_come_out_in_order_in_place_and_past_it() {
+        for count in [0, 1, AddedIds::IN_PLACE, AddedIds::IN_PLACE + 1, 300] {
+            let ids: Vec<u32> = (0..count as u32).rev().map(|id| id * 7).collect();
+            let added = AddedIds::of(ids.iter().copied());
+            assert_eq!(added.more.is_empty(), count <= AddedIds::IN_PLACE);
+            let read: Vec<u32> = (0..=count).map_while(|i| added.get(i)).collect();
+            let mut sorted = ids;
+            sorted.sort_unstable();
+            assert_eq!(read, sorted, "{count} ids");
+        }
+    }
+
+    /// The walk calls a token special exactly where `is_special_token`
+    /// does, at every id, and gives it the token `id_to_token` gives, with
+    /// the read's listing and without it: on the decode fixtures of the
+    /// three tables and on a vocabulary built with added tokens of many
+    /// shapes (specials of every length to 130 bytes and past it, with
+    /// ASCII and multi-byte first bytes, one on a model piece's id; texts
+    /// of the same shapes; a special added again as text; normalized
+    /// specials whose normalized spelling has another length and first
+    /// byte than any added text, and one whose normalized spelling is
+    /// another special). The walk asks `is_special_token` only where a
+    /// token has the shape of an added text, so this fails, in every build,
+    /// if `tokenizers` calls special a text that is not in its map of
+    /// added texts: a normalized spelling, say.
+    #[test]
+    fn the_walk_calls_special_what_the_added_vocabulary_calls_special() {
+        use tokenizers::{
+            normalizers::{Lowercase, Sequence, NFKC},
+            pre_tokenizers::metaspace::PrependScheme,
+        };
+
+        use crate::{
+            byte_fallback::tests::synthetic,
+            byte_level::tests::byte_level_tokenizer,
+            token_text::tests::{metaspace, word_piece},
+        };
+
+        let mut built = byte_level_tokenizer();
+        built
+            .with_normalizer(Some(Sequence::new(vec![NFKC.into(), Lowercase.into()])))
+            .expect("a normalizer");
+        let firsts = ['<', 'a', 'Z', '\u{e9}', '\u{65e5}', '\u{1f642}', '['];
+        let mut specials = Vec::new();
+        let mut texts = Vec::new();
+        for len in (1..=130).chain([255, 256]) {
+            let mut special = firsts[len % firsts.len()].to_string();
+            while special.len() < len {
+                special.push('x');
+            }
+            let mut text = special.clone();
+            if text.pop().is_some() && !text.is_empty() {
+                text.push('y');
+                texts.push(AddedToken::from(text, false).normalized(false));
+            }
+            specials.push(AddedToken::from(special, true));
+        }
+        built.add_special_tokens(specials).expect("specials");
+        built.add_tokens(texts).expect("texts");
+        built
+            .add_special_tokens([
+                AddedToken::from("<again>", true),
+                AddedToken::from("\u{fb01}X", true).normalized(true),
+                AddedToken::from("\u{fb01}", true).normalized(true),
+                AddedToken::from("[q]", true),
+                AddedToken::from("[Q]", true).normalized(true),
+            ])
+            .expect("more specials");
+        built
+            .add_tokens([AddedToken::from("<again>", false)])
+            .expect("a special again as text");
+        let added = built.get_added_vocabulary();
+        assert!(added.is_special_token("<again>"));
+        assert_eq!(built.token_to_id("a"), built.get_model().token_to_id("a"));
+        assert!(added.is_special_token("a"), "a special on a piece's id");
+        let shapes = TextShapes::of(added.get_vocab().keys());
+        for (content, spelling) in [("\u{fb01}X", "fix"), ("\u{fb01}", "fi")] {
+            let id = built.token_to_id(content).expect("an id");
+            assert_eq!(built.id_to_token(id).as_deref(), Some(spelling));
+            assert!(
+                !shapes.may_be(spelling),
+                "{spelling}: no added text's shape"
+            );
+        }
+        let id = built.token_to_id("[Q]").expect("an id");
+        assert_eq!(built.id_to_token(id).as_deref(), Some("[q]"));
+
+        let fixtures = [
+            ("built", built),
+            ("byte-level", byte_level_tokenizer()),
+            ("byte-fallback", synthetic(false)),
+            ("word-piece", word_piece(true)),
+            ("metaspace", metaspace(PrependScheme::Always)),
+        ];
+        for (name, tokenizer) in &fixtures {
+            let listing = Listing::of(&tokenizer.get_vocab(false).into_iter().collect());
+            assert!(listing.is_some(), "{name}: a listing");
+            let added = tokenizer.get_added_vocabulary();
+            let max_id = tokenizer.get_vocab(true).into_values().max().expect("ids");
+            let expected: Vec<Option<(String, bool)>> = (0..=max_id)
+                .map(|id| {
+                    let token = tokenizer.id_to_token(id)?;
+                    let special = added.is_special_token(&token);
+                    Some((token, special))
+                })
+                .collect();
+            let specials = expected.iter().flatten().filter(|(_, s)| *s).count();
+            assert!(specials > 0, "{name}: a special id");
+            for read in [listing.as_ref(), None] {
+                let walked: Vec<Option<(String, bool)>> = decode_entries(tokenizer, read, max_id)
+                    .map(|entry| entry.map(|(token, special)| (token.into_owned(), special)))
+                    .collect();
+                assert_eq!(walked, expected, "{name}, listed: {}", read.is_some());
+            }
+        }
+        let (_, built) = &fixtures[0];
+        let added = built.get_added_vocabulary();
+        let shapes = TextShapes::of(added.get_vocab().keys());
+        let asked_not_special = (0..built.get_vocab_size(true) as u32)
+            .filter_map(|id| built.id_to_token(id))
+            .filter(|token| shapes.may_be(token) && !added.is_special_token(token))
+            .count();
+        assert!(
+            asked_not_special > 100,
+            "texts of a special's shape that are not special: {asked_not_special}"
+        );
+    }
+
+    /// A tokenizer of `pieces` (each on its id, no merges) under `decoder`.
+    fn tokenizer_of(decoder: DecoderWrapper, pieces: &[(&str, u32)]) -> Tokenizer {
+        let vocab: Vocab = pieces
+            .iter()
+            .map(|&(piece, id)| (piece.to_owned(), id))
+            .collect();
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .expect("a model");
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_decoder(Some(decoder));
+        tokenizer
+    }
+
+    /// A decoder of each decode table's (byte-level, the byte-fallback
+    /// chain, `WordPiece`, `Metaspace`), each with a piece in its style.
+    fn each_tables_decoder() -> [(DecoderWrapper, &'static str); 4] {
+        use tokenizers::decoders::{
+            byte_fallback::ByteFallback, byte_level::ByteLevel, fuse::Fuse, metaspace::Metaspace,
+            sequence::Sequence, wordpiece::WordPiece,
+        };
+        let chain = Sequence::new(vec![
+            tokenizers::normalizers::Replace::new("\u{2581}", " ")
+                .expect("a replace")
+                .into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+        ]);
+        [
+            (ByteLevel::default().into(), "\u{120}c"),
+            (chain.into(), "\u{2581}c"),
+            (WordPiece::new("##".to_owned(), true).into(), "##c"),
+            (Metaspace::default().into(), "\u{2581}c"),
+        ]
+    }
+
+    /// The decode table `tokenizer`'s decoder takes, built as the load
+    /// builds it (with the model's largest id and without): each id from 0
+    /// to past the largest, alone, with special tokens kept and skipped,
+    /// renders what the `tokenizers` decode renders.
+    fn assert_the_decode_table_renders_each_id_as_tokenizers(tokenizer: &Tokenizer) {
+        use crate::{
+            byte_fallback::PieceTable, byte_level::ByteLevelTable, token_text::TokenTextTable,
+        };
+        let max_id = tokenizer.get_vocab(true).into_values().max().expect("ids");
+        let model_max_id = tokenizer.get_vocab(false).into_values().max();
+        for model_max_id in [None, model_max_id] {
+            let byte_level = ByteLevelTable::build_with_max_id(tokenizer, model_max_id, None);
+            let pieces = PieceTable::build_with_max_id(tokenizer, model_max_id, None);
+            let texts = TokenTextTable::build_with_max_id(tokenizer, model_max_id, None);
+            let built = [byte_level.is_some(), pieces.is_some(), texts.is_some()];
+            assert_eq!(built.iter().filter(|&&b| b).count(), 1, "one table");
+            let render = |id: u32, skip: bool| {
+                let ids = [id];
+                byte_level
+                    .as_ref()
+                    .map(|table| table.decode(&ids, skip))
+                    .or_else(|| pieces.as_ref().map(|table| table.render(&ids, skip)))
+                    .or_else(|| texts.as_ref().map(|table| table.render(&ids, skip)))
+            };
+            for id in 0..=max_id + 1 {
+                for skip in [false, true] {
+                    assert_eq!(
+                        render(id, skip),
+                        Some(tokenizer.decode(&[id], skip).expect("a decode")),
+                        "id {id}, skip {skip}, model's largest id {model_max_id:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An added token on a model piece's id, with another text, decodes as
+    /// the added token under each table's decoder. `tokenizers` gives an
+    /// added token the model's size as its id, which is the last piece's
+    /// where the model's ids have a hole. The added token is special, so a
+    /// table that took the piece's text would render that text, with
+    /// special tokens kept and skipped.
+    #[test]
+    fn an_added_token_on_a_pieces_id_decodes_as_the_added_token() {
+        for (decoder, piece) in each_tables_decoder() {
+            let mut tokenizer = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, 3)]);
+            tokenizer
+                .add_special_tokens([AddedToken::from("<new>", true)])
+                .expect("a special token");
+            tokenizer
+                .add_tokens([AddedToken::from("<txt>", false)])
+                .expect("a token");
+            assert_eq!(tokenizer.token_to_id("<new>"), Some(3), "{piece}");
+            assert_eq!(tokenizer.get_model().id_to_token(3).as_deref(), Some(piece));
+            assert_the_decode_table_renders_each_id_as_tokenizers(&tokenizer);
+        }
+    }
+
+    /// A normalized added token decodes in its normalized spelling, as the
+    /// `tokenizers` decode reads it, under each table's decoder. The
+    /// normalizer lowercases: a table that took the token's content would
+    /// render another text, and would skip the special one, whose
+    /// normalized spelling is no special token's and is kept.
+    #[test]
+    fn a_normalized_added_token_decodes_in_its_normalized_spelling() {
+        for (decoder, piece) in each_tables_decoder() {
+            let mut tokenizer = tokenizer_of(decoder, &[("a", 0), ("b", 1), (piece, 2)]);
+            tokenizer
+                .with_normalizer(Some(tokenizers::normalizers::Lowercase))
+                .expect("a normalizer");
+            tokenizer
+                .add_special_tokens([AddedToken::from("<UP>", true).normalized(true)])
+                .expect("a special token");
+            tokenizer
+                .add_tokens([AddedToken::from("<Mixed>", false).normalized(true)])
+                .expect("a token");
+            for (content, spelling) in [("<UP>", "<up>"), ("<Mixed>", "<mixed>")] {
+                let id = tokenizer.token_to_id(content).expect("an id");
+                assert_eq!(
+                    tokenizer.id_to_token(id).as_deref(),
+                    Some(spelling),
+                    "{piece}"
+                );
+            }
+            assert_the_decode_table_renders_each_id_as_tokenizers(&tokenizer);
+        }
+    }
 
     /// A listing's entries are its tokens by id: the pairs the walk by id
     /// gives, an empty token and a multi-byte one among them, and the same
@@ -2008,7 +2442,10 @@ mod tests {
         let late: LateBoundModel =
             serde_json::from_str(&section_of(&entries)).expect("a WordPiece section");
         let read = late.read().expect("a WordPiece section leaves a read");
-        assert!(read.pairs.is_none(), "a WordPiece section has no merges");
+        assert!(
+            read.pairs.get().is_none(),
+            "a WordPiece section has no merges"
+        );
         assert_eq!((read.max_id, read.dense), (Some(3), true));
         let tokens = read.tokens.as_deref().expect("dense ids are listed");
         assert_eq!(tokens.len(), 4);
@@ -2068,7 +2505,10 @@ mod tests {
                 assert_eq!((read.max_id, read.dense), (Some(3), true), "{text}");
                 // It carries the ids alone. The pieces stay with the
                 // model, which the tables ask by id.
-                assert!(read.pairs.is_none() && read.tokens.is_none(), "{text}");
+                assert!(
+                    read.pairs.get().is_none() && read.tokens.is_none(),
+                    "{text}"
+                );
                 let pieces: Vec<_> = (0..5).filter_map(|id| late.id_to_token(id)).collect();
                 assert_eq!(pieces, ["<unk>", "a", "ab", "a"], "{text}");
             }

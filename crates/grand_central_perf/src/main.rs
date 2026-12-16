@@ -14,14 +14,14 @@ use std::{
 };
 
 use anyhow::{bail, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{builder::PossibleValuesParser, Args, Parser, Subcommand};
 use gateway_perf::stamp;
 use grand_central_perf::{
-    cells::{finished, run_cells, Settings, CELLS_FILE},
+    cells::{finished, run_cells, Settings, CELLS_FILE, RESULT_LINES_FILE},
     programs::{build_base, build_head, Side},
-    report,
+    report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
-    table::Table,
+    table::{CellSet, Table},
 };
 
 /// The folder the harness keeps its builds and its runs under, in a checkout.
@@ -95,9 +95,12 @@ struct RunCmd {
     /// The run's folder [target/grand-central-perf/<stamp>]
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Comma-separated cells [every cell of the head's table]
+    /// Comma-separated cells [every pull-request cell of the head's table]
     #[arg(long, value_delimiter = ',')]
     cells: Vec<String>,
+    /// The cells of one set of the head's table, in the place of `--cells` [pull-request]
+    #[arg(long, value_enum, conflicts_with = "cells")]
+    set: Option<CellSet>,
     /// Comma-separated pool sizes [the head's table's]
     #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
     sizes: Vec<u32>,
@@ -128,6 +131,9 @@ struct RunCmd {
     /// A bars file in the place of the harness's own (bars.toml)
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// Comma-separated metrics whose gates fail the run; the verdicts of the others are reported [every gated metric]
+    #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
+    fail_on: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -141,6 +147,9 @@ struct ReportCmd {
     /// The bars file the run was given, where it was given one
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// The `--fail-on` list the run was given, where it was given one
+    #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
+    fail_on: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -148,6 +157,11 @@ struct CellsCmd {
     /// A side's folder, to print its table [the harness's own]
     #[arg(long)]
     dir: Option<PathBuf>,
+}
+
+/// The metrics a run may fail on: those a table is made for.
+fn metric_keys() -> PossibleValuesParser {
+    PossibleValuesParser::new(METRICS.map(|metric| metric.key))
 }
 
 fn absolutize(path: &Path) -> PathBuf {
@@ -184,11 +198,13 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
         None => report::gates_of(cmd.gates.as_deref())?.repeats,
     };
+    let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
+    let cells = head.table.asked(cmd.set, &cmd.cells)?;
     Ok(Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
-        head: Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?,
-        cells: cmd.cells.clone(),
+        head,
+        cells,
         sizes: cmd.sizes.clone(),
         repeats,
         counters,
@@ -202,18 +218,27 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
             .counted_jobs
             .map(|jobs| usize::try_from(jobs).unwrap_or(usize::MAX)),
         cores: cmd.cores.clone(),
+        failing: FailingMetrics::new(cmd.fail_on.clone()),
     })
 }
 
-/// `report`: a finished run's pages again, by its two files. The records say the cells'
-/// order and the run's warnings, so the exit code is the run's own under the same
-/// gates and bars.
+/// `report`: a finished run's pages again, by its two files, and its result lines written
+/// anew. The records say the cells' order and the run's warnings, so the exit code is
+/// the run's own under the same gates, bars and failing metrics.
 fn run_report(cmd: &ReportCmd) -> Result<i32> {
-    let (pages, warned) = finished(&cmd.out, cmd.gates.as_deref(), cmd.bars.as_deref())?;
-    println!(
-        "{}\n{}\n{}\n{}",
-        pages.numbers, pages.gate, pages.bars, pages.summary
-    );
+    let failing = FailingMetrics::new(cmd.fail_on.clone());
+    let (pages, warned) = finished(
+        &cmd.out,
+        cmd.gates.as_deref(),
+        cmd.bars.as_deref(),
+        &failing,
+    )?;
+    // The pages are what `report` is for: a folder it cannot write still gets them.
+    let lines = cmd.out.join(RESULT_LINES_FILE);
+    if let Err(err) = fs::write(&lines, &pages.results) {
+        eprintln!("grand-central-perf: writing {}: {err}", lines.display());
+    }
+    println!("{}", pages.printed());
     if warned > 0 {
         println!("{warned} cells carry a warning ({CELLS_FILE}): the run failed");
         return Ok(2);
@@ -225,7 +250,7 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
 fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
     let table = match &cmd.dir {
         Some(dir) => Side::open("pr", dir)?.table,
-        None => Table::builtin()?,
+        None => Table::current()?,
     };
     println!("sizes {:?}, run lengths {:?}", table.sizes, table.counts);
     for (name, program) in &table.programs {
@@ -239,8 +264,13 @@ fn run_cells_table(cmd: &CellsCmd) -> Result<i32> {
         let own = cell
             .counts
             .map_or_else(String::new, |counts| format!(" [run lengths {counts:?}]"));
+        let nightly = if cell.set == CellSet::Nightly {
+            " [nightly]"
+        } else {
+            ""
+        };
         println!(
-            "{}{beside}{own}: {}\n    {} {}",
+            "{}{beside}{own}{nightly}: {}\n    {} {}",
             cell.name, cell.part, cell.program, cell.args
         );
     }

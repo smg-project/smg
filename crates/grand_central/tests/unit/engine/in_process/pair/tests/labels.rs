@@ -1,12 +1,17 @@
-//! A pair whose binding holds its workers to labels (`labels`).
-//! Each side is decided among the workers of its own list that carry
-//! them, ahead of the request's demand, and a side the labels leave
-//! nobody sheds the pair under the labels' name. Beside those: what
-//! stands ahead of that shed, a decode the request names by a number, a
-//! list wholly over its thresholds, and a pair's draw.
+//! Binding labels restrict each side within the host's places before either profile runs,
+//! including canary profiles. A later decode must also match its binding's labels.
+//! If labels empty either side, that side is named before any demand failure. Prefill wins
+//! if labels empty both. Decode numbers require host places. Labels alone preserve numbering,
+//! but with places supplied, demand failures take precedence and numbering skips rejected decodes.
+
+use serde_json::json;
+use smg_worker::load::state::one_rank_load_reqs_only;
 
 use super::*;
-use crate::document::spec::{BindingSpec, Bounds, ProfileNames};
+use crate::{
+    document::spec::{BindingSpec, Bounds, ProfileNames},
+    engine::in_process::{made::Made, request::PlaceRequest},
+};
 
 /// No standing veto of the host on either list.
 const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
@@ -14,11 +19,8 @@ const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
 /// A model of the binding that lists no label.
 const PLAIN: &str = "plain-1";
 
-/// The shed of a pair a side of which the labels left nobody.
 const NONE_CARRIES: (ShedReason, &str) = (ShedReason::NoEndpoints, "binding-labels");
 
-/// `document` with its view listing `tier=gold`, as a host that holds a
-/// binding's labels applies it.
 fn applied(mut document: PolicySpec) -> AppliedSpec {
     document.generation = 3;
     document.view.labels = vec!["tier=gold".into()];
@@ -26,9 +28,7 @@ fn applied(mut document: PolicySpec) -> AppliedSpec {
     AppliedSpec::validate_in(&document, &catalog, &[]).expect("a valid document")
 }
 
-/// The pair presets under `prefill` and `decode` with two bindings. The
-/// pair of [`MODEL`] is held to the workers that carry `tier=gold`, and
-/// every other model's to none.
+/// Only `MODEL` requires `tier=gold`.
 fn gold(prefill: &str, decode: &str) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
     let rest = document.bindings[0].clone();
@@ -39,8 +39,6 @@ fn gold(prefill: &str, decode: &str) -> AppliedSpec {
     applied(document)
 }
 
-/// One side's list: a ready worker a place, which carries `tier=gold`
-/// where `carries` says so.
 fn side(name: &str, worker_type: WorkerType, carries: &[bool]) -> Arc<[Arc<dyn Worker>]> {
     let made = |(at, &gold): (usize, &bool)| {
         let spec = WorkerSpec {
@@ -60,17 +58,13 @@ fn side(name: &str, worker_type: WorkerType, carries: &[bool]) -> Arc<[Arc<dyn W
     carries.iter().enumerate().map(made).collect()
 }
 
-/// A host under `spec` whose workers carry `tier=gold` where `carries`
-/// says so: the prefills, then the decodes.
 fn carrying(spec: AppliedSpec, carries: [&[bool]; 2]) -> Host {
     let prefills = side("prefill", WorkerType::Prefill, carries[0]);
     let decodes = side("decode", WorkerType::Decode, carries[1]);
     Host::over((spec, Arc::default()), prefills, decodes)
 }
 
-/// [`carrying`] under the stock rotation of each side, whose host says of
-/// each worker whether it takes images: `sees` answers for a side, the
-/// prefills' `0`, and a place of that side's list.
+/// `sees` receives the side (0 for prefill, 1 for decode) and the position within it.
 fn seeing(carries: [&[bool]; 2], sees: impl Fn(usize, usize) -> bool) -> Host {
     let mut host = carrying(gold("round_robin", "round_robin"), carries);
     let said = |side: usize, list: &Arc<[Arc<dyn Worker>]>| {
@@ -84,8 +78,6 @@ fn seeing(carries: [&[bool]; 2], sees: impl Fn(usize, usize) -> bool) -> Host {
     host
 }
 
-/// One first decision of `host` for a request of `model` that states
-/// `constraints`, drawing by `seed`, each side held to `places`.
 fn asked(
     host: &Host,
     (model, seed): (&'static str, u64),
@@ -100,14 +92,10 @@ fn asked(
     host.decide_stated(&OPEN, (stated, None), constraints, places, UNMASKED)
 }
 
-/// What a decision that sheds is shed for, under which stage, and the
-/// side it names.
 fn shed_on(decision: &Decision) -> ((ShedReason, &'static str), Option<PairSide>) {
     (shed_of(decision), side_of(decision))
 }
 
-/// The places 32 requests of `model` take on each side: the prefills',
-/// then the decodes'.
 fn taken(
     host: &Host,
     model: &'static str,
@@ -124,7 +112,6 @@ fn taken(
     sides
 }
 
-/// A pair that demands a worker that takes images.
 fn pixels() -> Constraints<'static> {
     demanding(Demands {
         vision: true,
@@ -132,14 +119,8 @@ fn pixels() -> Constraints<'static> {
     })
 }
 
-/// A pair whose binding lists labels is decided among the workers of each
-/// side that carry them: every pick names one of them on each side, and
-/// each of them takes its turn. A pair of a binding that lists none takes
-/// every worker of the same lists. The decode decided again behind a held
-/// prefill is held to the decodes that carry them too.
 #[test]
 fn a_labelled_pair_is_decided_among_the_workers_of_each_side_that_carry_its_labels() {
-    // Prefills 0 and 2 carry the label, and decodes 1 and 3.
     let carries: [&[bool]; 2] = [&[true, false, true, false], &[false, true, false, true]];
     let host = carrying(gold("round_robin", "round_robin"), carries);
     let free = Constraints::default();
@@ -153,15 +134,9 @@ fn a_labelled_pair_is_decided_among_the_workers_of_each_side_that_carry_its_labe
     assert_eq!(decodes, BTreeSet::from([1, 3]));
 }
 
-/// The pair bindings a prompt's size chooses between list the same labels
-/// here, and a pair is held to them under either: each of a pair's
-/// decisions holds its sides to the labels of its request's own binding. A
-/// long prompt and a short one both land on the workers that carry them,
-/// each under its own binding's prefill profile, and so does the decode
-/// decided again.
+/// Both bindings require the same label, so the trace identifies which prefill profile ran.
 #[test]
 fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels() {
-    /// The fewest token ids of a prompt the first binding takes.
     const LONG: u32 = 4_096;
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let long = document.profiles["prefill"].clone();
@@ -178,11 +153,9 @@ fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels(
     };
     sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings = vec![first, rest];
-    // Prefills 1 and 3 carry the label, and decodes 0 and 2.
     let carries: [&[bool]; 2] = [&[false, true, false, true], &[true, false, true, false]];
     let host = carrying(applied(document), carries);
-    // The profiles stand in the order of their names: `decode`, `long`,
-    // `prefill`.
+    // Profile IDs follow name order (`decode`, `long`, `prefill`).
     for (tokens, profile) in [(LONG, 1), (LONG - 1, 2)] {
         let mut sides = [BTreeSet::new(), BTreeSet::new()];
         for seed in 0..32 {
@@ -208,14 +181,9 @@ fn a_pair_whose_binding_its_prompts_size_chooses_is_held_to_its_bindings_labels(
     assert_eq!(decodes, BTreeSet::from([0, 2]));
 }
 
-/// The labels cut first, among the places a pair's host states for a
-/// side, and the request's demand is judged among the workers they left.
-/// A side the labels leave somebody and the demand nobody is shed under
-/// the demand's stage.
 #[test]
 fn a_labelled_pairs_places_and_demand_are_judged_among_the_workers_that_carry_its_labels() {
-    // Every prefill carries the label and takes images. Decodes 0, 1 and
-    // 3 carry it, and decodes 1, 2 and 3 take images.
+    // Decode 0 lacks vision and decode 2 lacks the label.
     let carries: [&[bool]; 2] = [&[true, true], &[true, true, false, true]];
     let host = seeing(carries, |side, at| side == 0 || at != 0);
     let free = Constraints::default();
@@ -228,16 +196,11 @@ fn a_labelled_pairs_places_and_demand_are_judged_among_the_workers_that_carry_it
     assert_eq!(decodes(MODEL, pixels(), None), BTreeSet::from([1, 3]));
     assert_eq!(decodes(MODEL, pixels(), Some(&[0, 1])), BTreeSet::from([1]));
     assert_eq!(decodes(PLAIN, pixels(), None), BTreeSet::from([1, 2, 3]));
-    // The one decode its host leaves it carries the label and is blind.
     let blind = asked(&host, (MODEL, 0), pixels(), [None, Some(&[0])]);
     let unseen = (ShedReason::NoEndpoints, "vision");
     assert_eq!(shed_on(&blind), (unseen, Some(PairSide::Decode)));
 }
 
-/// A side the labels leave nobody sheds the pair with no endpoint under
-/// the labels' name, and the shed names that side: the prefills' where
-/// they leave each side nobody. So does a side whose workers that carry
-/// them stand outside the places its host states.
 #[test]
 fn a_side_the_labels_leave_nobody_sheds_the_pair_under_the_labels_name() {
     let shed_over = |carries: [&[bool]; 2], places: [Option<&[u32]>; 2]| {
@@ -259,15 +222,8 @@ fn a_side_the_labels_leave_nobody_sheds_the_pair_under_the_labels_name() {
     assert_eq!(shed_over(outside, held), (NONE_CARRIES, decodes));
 }
 
-/// Across a pair's sides the labels' shed goes ahead of a demand's: a
-/// pair whose decodes the labels left nobody and whose prefills its
-/// demand left nobody is shed under the labels' name, for the decodes.
-/// The same request under a binding that lists no label is shed under
-/// the demand's stage, for the prefills.
 #[test]
 fn the_labels_shed_goes_ahead_of_a_demands_across_a_pairs_sides() {
-    // Each prefill carries the label and is blind. No decode carries it,
-    // and each takes images.
     let carries: [&[bool]; 2] = [&[true, true], &[false, false]];
     let host = seeing(carries, |side, _| side == 1);
     let held = asked(&host, (MODEL, 0), pixels(), [None, None]);
@@ -277,14 +233,8 @@ fn the_labels_shed_goes_ahead_of_a_demands_across_a_pairs_sides() {
     assert_eq!(shed_on(&plain), (unseen, Some(PairSide::Prefill)));
 }
 
-/// A number goes ahead of no demand's shed: a labelled pair that names its
-/// decode by a number is shed under its demand's stage where the demand
-/// leaves its prefills nobody, as the same request is under a binding that
-/// lists no label.
 #[test]
 fn a_labelled_pairs_number_goes_ahead_of_no_demands_shed_of_its_prefills() {
-    // Every worker carries the label. Each prefill is blind, and each
-    // decode takes images.
     let host = seeing([&[true, true], &[true, true]], |side, _| side == 1);
     let numbered = Constraints {
         target_worker: Some(1),
@@ -298,17 +248,13 @@ fn a_labelled_pairs_number_goes_ahead_of_no_demands_shed_of_its_prefills() {
     }
 }
 
-/// Three requests the labels leave no worker are not theirs to name, and
-/// each reads what a pair of a binding that lists none reads over the
-/// same lists: one its records decline by name, one over a list of no
-/// worker, and one a side of which its host already holds to no place.
+/// Subset hints, request places, empty lists and explicit empty host places can fail before labels.
 #[test]
 fn what_stands_ahead_of_the_labels_shed_reads_as_under_any_binding() {
     let both = |host: &Host, cx: Constraints<'_>, places: [Option<&[u32]>; 2]| {
         [MODEL, PLAIN].map(|model| shed_on(&asked(host, (model, 0), cx, places)))
     };
     let free = Constraints::default();
-    // No worker carries the label, and the records decline the request.
     let bare = carrying(
         gold("round_robin", "round_robin"),
         [&[false; 2], &[false; 2]],
@@ -327,32 +273,22 @@ fn what_stands_ahead_of_the_labels_shed_reads_as_under_any_binding() {
     let [held, plain] = both(&bare, own, [None, None]);
     let declined = (ShedReason::PolicyDeclined, single::PLACES);
     assert_eq!((held, plain.0), (plain, declined));
-    // A list of no worker, beside a prefill that carries the label and
-    // beside one that does not.
     for carries in [true, false] {
         let alone = carrying(gold("round_robin", "round_robin"), [&[carries], &[]]);
         let [held, plain] = both(&alone, free, [None, None]);
         assert_eq!(held, plain, "the prefill carries the label: {carries}");
         assert_ne!(held.0, NONE_CARRIES);
     }
-    // No decode carries the label, and their host holds them to no place.
     let unheld = carrying(gold("round_robin", "round_robin"), [&[true], &[false]]);
     let [held, plain] = both(&unheld, free, [None, Some(&[])]);
     assert_eq!(held, plain);
     assert_ne!(held.0, NONE_CARRIES);
-    // Held to no place of its own, the same pair is the labels' to name.
+    // An omitted list of places leaves the whole side available for label checks.
     let whole = asked(&unheld, (MODEL, 0), free, [None, None]);
     assert_eq!(shed_on(&whole), (NONE_CARRIES, Some(PairSide::Decode)));
 }
 
-/// A labelled pair's request that names its decode by a number counts the
-/// decodes its host states, whatever their labels, as the pair of a
-/// binding that lists none counts them. It goes to the decode the number
-/// reaches where that decode carries the labels, behind a prefill that
-/// carries them, at its first decision and at its decode decided again. A
-/// number that reaches a decode the labels leave out is shed with no
-/// endpoint under the number's name, for the decodes, and so is a number
-/// past the count.
+/// Here `target-worker` rejects numbers past the host's places or pointing to unlabelled decodes.
 #[test]
 fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
     let numbered = |number: u32| Constraints {
@@ -361,15 +297,11 @@ fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
     };
     let under_target = (ShedReason::NoEndpoints, "target-worker");
     let missed = (under_target, Some(PairSide::Decode));
-    // Prefill 1 carries the label, and decodes 1 and 2.
     let carries: [&[bool]; 2] = [&[false, true], &[false, true, true, false]];
     let host = carrying(gold("round_robin", "round_robin"), carries);
     let held = prefill_alone(worker_id(host.prefills[1].as_ref()));
-    // The decodes' host lends every decode, then two of them.
     for lent in [&[0, 1, 2, 3][..], &[1, 3][..]] {
         let places = [None, Some(lent)];
-        // The decode each number reaches among those lent, and one number
-        // past them.
         let reaches = lent.iter().map(|&at| Some(at as usize)).chain([None]);
         for (number, reached) in (0..).zip(reaches) {
             let first = asked(&host, (MODEL, 0), numbered(number), places);
@@ -384,7 +316,6 @@ fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
                     assert_eq!(shed_on(&again), missed, "{number} of {lent:?}, again");
                 }
             }
-            // The pair of a binding that lists none takes the decode reached.
             if let Some(decode) = reached {
                 let plain = asked(&host, (PLAIN, 0), numbered(number), places);
                 assert_eq!(host.picked(&plain).1, decode, "{number} of {lent:?}, plain");
@@ -393,14 +324,7 @@ fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
     }
 }
 
-/// A labelled pair's number counts the decodes its host states where the
-/// binding's sessions rule places the decode side too. The engine runs
-/// such a side over the single plan's buffers, the decode side's swapped
-/// in for the run, and the places its number counts go with them. A
-/// request with a session key goes to the decode its number reaches where
-/// that decode carries the labels, by the rule's own run, at its first
-/// decision and at its decode decided again. A number that reaches a
-/// decode the labels leave out is shed under the number's name.
+/// The host's places must follow the decode buffers into the single plan for the sessions rule.
 #[test]
 fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_side() {
     use crate::document::spec::Assignment;
@@ -418,7 +342,6 @@ fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_s
     ruled.labels = vec!["tier=gold".into()];
     document.bindings = vec![ruled, rest];
     document.set_rule(0, Some(rule));
-    // Prefill 1 carries the label, and decodes 1 and 2.
     let carries: [&[bool]; 2] = [&[false, true], &[false, true, true, false]];
     let host = carrying(applied(document), carries);
     let held = prefill_alone(worker_id(host.prefills[1].as_ref()));
@@ -426,7 +349,6 @@ fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_s
         (ShedReason::NoEndpoints, "target-worker"),
         Some(PairSide::Decode),
     );
-    // The decodes' host lends every decode.
     let places = [None, Some(&[0, 1, 2, 3][..])];
     for number in 0..4_u32 {
         let numbered = Constraints {
@@ -464,10 +386,7 @@ fn a_labelled_pairs_number_counts_its_decodes_where_its_rule_places_the_decode_s
     }
 }
 
-/// What answers ahead of a labelled pair's number. A side its labels leave
-/// nobody sheds the pair under the labels' name, as it sheds a pair that
-/// names no decode. A number beside no places is declined under the
-/// number's name, as the pair of a binding that lists none is.
+/// A label failure takes precedence over a number when the host supplies decode places.
 #[test]
 fn a_labelled_pairs_number_is_counted_behind_its_labels_shed_and_beside_places_alone() {
     let numbered = Constraints {
@@ -475,7 +394,6 @@ fn a_labelled_pairs_number_is_counted_behind_its_labels_shed_and_beside_places_a
         ..Constraints::default()
     };
     let lent = [None, Some(&[0, 1][..])];
-    // No decode carries the label, then no prefill.
     let lists: [[&[bool]; 2]; 2] = [[&[true; 2], &[false; 2]], [&[false; 2], &[true; 2]]];
     for (carries, side) in lists.into_iter().zip([PairSide::Decode, PairSide::Prefill]) {
         let host = carrying(gold("round_robin", "round_robin"), carries);
@@ -483,7 +401,6 @@ fn a_labelled_pairs_number_is_counted_behind_its_labels_shed_and_beside_places_a
         let left = (NONE_CARRIES, Some(side));
         assert_eq!(shed_on(&decision), left, "{carries:?}");
     }
-    // Every worker carries the label, and the decodes' host states no place.
     let host = carrying(gold("round_robin", "round_robin"), [&[true; 2], &[true; 2]]);
     let declined = (ShedReason::PolicyDeclined, "target-worker");
     for model in [MODEL, PLAIN] {
@@ -492,14 +409,7 @@ fn a_labelled_pairs_number_is_counted_behind_its_labels_shed_and_beside_places_a
     }
 }
 
-/// A number beside no places is declined ahead of a demand's word, at the
-/// pair's first decision and at its decode decided again. A labelled pair
-/// is declined under the number's name where its demand leaves its
-/// prefills nobody, and where the one decode that meets its demand carries
-/// no label: a demand's cut states places, and the number is counted among
-/// none that the labels never held. The pair of a binding that lists none
-/// is declined the same way: its demand's cut would state places that its
-/// decodes' host never lent.
+/// On both calls, places produced by demand filtering cannot supply missing host places.
 #[test]
 fn a_labelled_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     let numbered = Constraints {
@@ -508,11 +418,8 @@ fn a_labelled_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     };
     let declined = ((ShedReason::PolicyDeclined, "target-worker"), None);
     let whole = [None, None];
-    // Every worker carries the label. Each prefill is blind, and each
-    // decode takes images.
     let blind = seeing([&[true, true], &[true, true]], |side, _| side == 1);
-    // Each prefill carries the label and takes images. Decode 0 carries
-    // the label and is blind. Decode 1 takes images and carries none.
+    // Both prefills see images, but only the unlabelled decode does.
     let carries: [&[bool]; 2] = [&[true, true], &[true, false]];
     let one_sees = seeing(carries, |side, at| side == 0 || at == 1);
     for (host, fleet) in [(&blind, "blind prefills"), (&one_sees, "one decode sees")] {
@@ -528,13 +435,7 @@ fn a_labelled_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     }
 }
 
-/// A demand goes ahead of a labelled pair's number, and the number passes
-/// over a decode the demand refuses, as under a binding that lists none.
-/// Over two lent decodes that carry the labels, the second of which alone
-/// meets the demand, number 0 reaches that one and number 1 reaches none.
-/// Where the demand leaves the decodes that carry the labels nobody, the
-/// pair is shed under the demand's stage, for the decodes, whatever its
-/// number: the pair of a binding that lists none goes to the decode left.
+/// With places supplied, a demand that rules out every remaining decode fails at its own stage.
 #[test]
 fn a_labelled_pairs_number_passes_over_a_decode_its_demand_refuses() {
     let numbered = |number: u32| Constraints {
@@ -544,9 +445,7 @@ fn a_labelled_pairs_number_passes_over_a_decode_its_demand_refuses() {
     let lent = [None, Some(&[0, 1][..])];
     let under_target = (ShedReason::NoEndpoints, "target-worker");
     let missed = (under_target, Some(PairSide::Decode));
-    // Each prefill takes images, and decode 1 alone of the decodes.
     let sees = |side: usize, at: usize| side == 0 || at == 1;
-    // Every worker carries the label.
     let host = seeing([&[true, true], &[true, true]], sees);
     for model in [MODEL, PLAIN] {
         let reached = asked(&host, (model, 0), numbered(0), lent);
@@ -554,7 +453,6 @@ fn a_labelled_pairs_number_passes_over_a_decode_its_demand_refuses() {
         let past = asked(&host, (model, 0), numbered(1), lent);
         assert_eq!(shed_on(&past), missed, "{model}");
     }
-    // Decode 0 carries the label, and decode 1 carries none.
     let host = seeing([&[true, true], &[true, false]], sees);
     let unseen = ((ShedReason::NoEndpoints, "vision"), Some(PairSide::Decode));
     for number in [0, 1] {
@@ -565,14 +463,9 @@ fn a_labelled_pairs_number_passes_over_a_decode_its_demand_refuses() {
     assert_eq!(host.picked(&plain).1, 1);
 }
 
-/// The pair's default for prefills that are all over their thresholds
-/// reads no number. Under labels it pairs among the decodes that carry
-/// them: it hands no decode the labels leave out, though the number counts
-/// those too. The pair of a binding that lists none takes every decode its
-/// host lent.
+/// With all prefills overloaded, the default ignores the number but still respects labels.
 #[test]
 fn a_labelled_pairs_default_under_a_number_hands_no_decode_its_labels_leave_out() {
-    // Each prefill carries the label, and decodes 1 and 2.
     let carries: [&[bool]; 2] = [&[true, true], &[false, true, true]];
     let host = carrying(gold("round_robin", "round_robin"), carries);
     for prefill in &host.prefills[..] {
@@ -589,11 +482,7 @@ fn a_labelled_pairs_default_under_a_number_hands_no_decode_its_labels_leave_out(
     assert_eq!(plain, BTreeSet::from([0, 1, 2]));
 }
 
-/// Where every decode that carries a pair's labels is over its
-/// thresholds, under a binding that sheds such a list, the pair is shed
-/// as saturated under the overload veto's name, though a decode that does
-/// not carry them has room: the pass judges the decodes the labels left
-/// the pair, and none of them has room.
+/// With `shed_when_all_vetoed`, spare room outside the label set cannot prevent saturation.
 #[test]
 fn a_labelled_pair_whose_labelled_decodes_are_all_over_their_thresholds_is_shed_as_saturated() {
     let mut document =
@@ -613,10 +502,56 @@ fn a_labelled_pair_whose_labelled_decodes_are_all_over_their_thresholds_is_shed_
     assert_eq!(shed_on(&decision), (saturated, Some(PairSide::Decode)));
 }
 
-/// The records one first decision of `host` writes for a request of
-/// `model`. The whole pass over 8 and 8 under a pick of two writes
-/// sixteen, and a pair decided by its draws the rows they ask about: some
-/// and never all.
+/// A pair over one prefill and one decode whose queues are over their limits, decided as its
+/// gateway decides one behind a pick it gave up; `passed` says its controller admitted it.
+fn decided_behind_a_pick(passed: bool) -> Decision {
+    let mut document =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
+    let queued = json!([{ "limit": 4, "metrics": [{ "name": "load.queued" }] }]);
+    let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
+    let admission = serde_json::from_value(written).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.view.max_report_age_ms = Some(15_000);
+    let binding = &mut document.bindings[0];
+    binding.admission = Some("batch".to_owned());
+    let mut overload = binding.overload.take().unwrap_or_default();
+    overload.shed_when_all_vetoed = true;
+    binding.overload = Some(overload);
+    let host = Host::under((applied(document), Arc::default()), 1, 1);
+    let full = ["prefill", "decode"].map(|side| {
+        let load = one_rank_load_reqs_only(90, 0.1, 1_000.0);
+        (format!("grpc://{side}-0:9000"), load)
+    });
+    let classes = every(1, 1);
+    let Asks(request, lists, _) = host.asks(&classes, false);
+    let loads = LoadSnapshot::from_loads_for_test(full.into());
+    let asks = Asks(request, lists, Some(loads));
+    let stated = PlaceRequest {
+        asked_again: true,
+        passed,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists))
+    };
+    let made = Made::new(&host.engine, &stated, &[]);
+    let mut whole = None;
+    let own = host.engine.loaded();
+    let decided = own.decide_into(&asks, Some(&made), || None, Instant::now, &mut whole);
+    decided.expect("an answer");
+    whole.expect("the pair's answer").0.decision
+}
+
+#[test]
+fn a_pair_its_controller_admitted_is_placed_over_full_local_limits() {
+    let decision = decided_behind_a_pick(true);
+    assert!(decision.pick().is_some(), "placed: {decision:?}");
+}
+
+#[test]
+fn a_pair_its_controller_did_not_admit_is_shed_over_full_local_limits() {
+    let decision = decided_behind_a_pick(false);
+    assert_eq!(shed_of(&decision).0, ShedReason::Saturated);
+}
+
+/// With `power_of_two` and eight workers per side, draws here write some of the sixteen rows.
 fn written(host: &Host, model: &'static str) -> u32 {
     use crate::engine::records::RECORDS_WRITTEN;
 
@@ -626,10 +561,7 @@ fn written(host: &Host, model: &'static str) -> u32 {
     RECORDS_WRITTEN.with(Cell::get)
 }
 
-/// A pair whose binding lists labels is asked by no draw: a draw asks
-/// about any worker of its list. The binding says so itself. So beside it
-/// the pair of a binding that lists none draws as it did, and so does a
-/// pair under a document whose labelled binding is a single request's.
+/// A draw can sample any worker on a list, so labels disable draws for that binding alone.
 #[test]
 fn a_labelled_pair_is_asked_by_no_draw_and_another_bindings_pair_still_is() {
     let every: [&[bool]; 2] = [&[true; 8], &[true; 8]];
@@ -647,12 +579,10 @@ fn a_labelled_pair_is_asked_by_no_draw_and_another_bindings_pair_still_is() {
     assert_eq!(written(&host, MODEL), 16, "the whole pass");
     assert!((1..16).contains(&written(&host, PLAIN)), "its draws");
 
-    // One labelled pair alone: no pair of the document draws.
     let mut alone = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
     alone.bindings[0].labels = vec!["tier=gold".into()];
     assert!(!applied(alone).engine().pairs_drawn());
 
-    // A single request's binding lists the label, ahead of the pair's.
     let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
     let turns = PolicySpec::preset("round_robin").expect("a preset");
     document.profiles.extend(turns.profiles);
@@ -667,12 +597,6 @@ fn a_labelled_pair_is_asked_by_no_draw_and_another_bindings_pair_still_is() {
     assert!((1..16).contains(&written(&host, MODEL)), "its draws");
 }
 
-/// A labelled pair that its binding's canary takes is held to its labels
-/// as any pair of the binding is: the labels cut each list ahead of the
-/// profiles that decide it, the canary's or the binding's own. Every pair
-/// falls to the canary here and says so, and each side stands among the
-/// workers that carry the label. A side the labels leave nobody sheds the
-/// pair under their name still.
 #[test]
 fn a_labelled_pair_that_its_canary_takes_is_held_to_its_labels() {
     let canaried = || {

@@ -9,10 +9,11 @@ use smg_worker::{
 
 use super::{
     Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
-    MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
-    POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_OFF,
-    REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_FILE_DIFFERS,
-    SPEC_GENERATION, SPEC_STORE_REFUSED, START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
+    LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
+    POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS,
+    REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL,
+    SPEC_FILE_DIFFERS, SPEC_GENERATION, SPEC_STORE_REFUSED, START_TIME_SECONDS, STATE,
+    WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -436,8 +437,6 @@ fn the_probes_series_reads_as_the_worker_crates_own_write() {
 
 #[test]
 fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
-    use std::sync::atomic::Ordering;
-
     let metrics = Metrics::new();
     let counts = DecideStats::default();
     let rendered = metrics.render(
@@ -486,30 +485,7 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
     }
 
     // Each count under its own series and label, none under another's.
-    let all = counts.busy.iter().chain([
-        &counts.faults,
-        &counts.pair_sides,
-        &counts.texts,
-        &counts.gone,
-        &counts.dropped_full,
-        &counts.dropped_gone,
-        &counts.outlasted,
-        &counts.unleased,
-        &counts.awaited,
-        &counts.again[0],
-        &counts.again[1],
-        &counts.no_member,
-    ]);
-    for (count, value) in all.zip(1..) {
-        count.store(value, Ordering::Relaxed);
-    }
-    // The two counts kept in parts are read as the sums of their
-    // deciders' parts.
-    let (first, fourth) = (counts.part(0), counts.part(3));
-    first.undialed.store(14, Ordering::Relaxed);
-    fourth.undialed.store(17, Ordering::Relaxed);
-    first.hashes_cut.store(20, Ordering::Relaxed);
-    fourth.hashes_cut.store(22, Ordering::Relaxed);
+    counts.set_distinct_counts();
     let rendered = metrics.render(
         || State::Starting,
         &LoadTotals::default(),
@@ -797,6 +773,7 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
             lag: None,
             synced: state == State::Follower,
             restores: 0,
+            takeovers: [0; 2],
         };
         let rendered = metrics.render(
             sample,
@@ -872,6 +849,7 @@ fn a_standby_at_the_last_number_tells_a_file_that_differs() {
             lag: None,
             synced: true,
             restores: 0,
+            takeovers: [0; 2],
         },
         &LoadTotals::default(),
         &DecideStats::default(),
@@ -891,6 +869,7 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
                 lag,
                 synced,
                 restores: 0,
+                takeovers: [0; 2],
             },
             &LoadTotals::default(),
             &DecideStats::default(),
@@ -987,6 +966,39 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
         StoreStats::default,
     );
     assert!(rendered.contains("# TYPE smg_grand_central_replication_restores_asked_total counter"));
+}
+
+#[test]
+fn a_scrape_tells_the_lease_takeovers_by_whether_the_standby_was_synced() {
+    let metrics = Metrics::new();
+    let scrape = |takeovers| {
+        let rendered = metrics.render(
+            || Sample {
+                takeovers,
+                ..Sample::from(State::Leader)
+            },
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        ["false", "true"].map(|synced| {
+            line(
+                &rendered,
+                LEASE_TAKEOVERS_TOTAL,
+                &format!("synced=\"{synced}\""),
+            )
+        })
+    };
+    let read = |synced: &str, count: u64| {
+        Some(format!(
+            "smg_grand_central_lease_takeovers_total{{synced=\"{synced}\"}} {count}"
+        ))
+    };
+    // Both series are there before any takeover.
+    assert_eq!(scrape([0, 0]), [read("false", 0), read("true", 0)]);
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
+    // A scrape tells the loop's own count: it is set, never added.
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
 }
 
 /// The `random` preset as generation `generation`, with a twin of its

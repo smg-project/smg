@@ -1,16 +1,11 @@
-//! The cases of a request that names its profile under a spec one of whose
-//! bindings matches by a fact of the request
-//! ([`InProcess::place_overriding`]): the binding that takes the request
-//! says whether its name counts.
+//! The first binding that matches every field decides whether `place_overriding` honors a name.
+//! Overrides are locked by default. A locked binding ignores even an unknown name.
+//! For an override, lookup and the decision under the named spec must find the same binding.
 
 use super::*;
 use crate::engine::view::fingerprint;
 
-/// A spec that matches by a prompt's size, with every decision kept as a
-/// sample: prompts of eight tokens or more under the first binding, every
-/// other request under the second, each written as its text says. `first`
-/// takes the first worker of the list, `shade` is `first` under another
-/// name, and `turns` takes the next worker in rotation.
+/// Sample every decision so `asked` can check the binding as well as the profile.
 fn by_size(long: &str, short: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -31,15 +26,10 @@ fn by_size(long: &str, short: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("the spec parses")
 }
 
-/// A binding of `first` that lets a request name its profile.
 const FIRST_ALLOWED: &str = r#""profile": "first", "override": "allowed""#;
 
-/// A binding of `shade` that says nothing of a name: it is locked.
 const SHADE: &str = r#""profile": "shade""#;
 
-/// What decided a request of `tokens` prompt tokens that names `name`, or
-/// names none and takes the plain call: the label of the profile, and the
-/// binding the kept record of its decision names.
 fn asked(
     engine: &'static InProcess,
     members: &PublishedList,
@@ -65,15 +55,6 @@ fn asked(
     Ok((profile, record.expect("the decision is kept").binding))
 }
 
-/// Under a spec that matches by a fact of the request, the binding whose
-/// word counts is the one that takes the request: the first in the spec's
-/// order whose every field holds for it. Here a long prompt's binding lets
-/// a request name its profile and a short prompt's does not. A long prompt
-/// that names `turns` is decided by `turns` under its own binding: the
-/// call finds that binding by the request, and the decision finds the same
-/// one again under the spec held for the name. A short prompt's name is
-/// ignored, whatever it is. A request that names none is decided by its
-/// binding's own profile.
 #[test]
 fn a_named_request_is_decided_under_the_binding_that_takes_it() {
     let engine = hosted(naming(&by_size(FIRST_ALLOWED, SHADE)));
@@ -89,9 +70,7 @@ fn a_named_request_is_decided_under_the_binding_that_takes_it() {
     }
 }
 
-/// Where both bindings say the word, each request's name is taken under
-/// its own binding. A name that is one binding's own profile names nothing
-/// there, and names another profile under the other binding.
+/// With both bindings unlocked, one binding's own profile can override the other's.
 #[test]
 fn each_binding_takes_a_name_for_the_requests_it_takes() {
     let short = r#""profile": "shade", "override": "allowed""#;
@@ -105,11 +84,7 @@ fn each_binding_takes_a_name_for_the_requests_it_takes() {
     }
 }
 
-/// A name the binding that takes the request cannot take declines it under
-/// the engine's own name, and nothing is decided. Here that is a name no
-/// profile of the spec bears. The rule on a hash ring beside a match holds
-/// a profile bound or not: it refuses the spec itself, and no name's
-/// alone. A request the locked binding takes is placed, whatever it names.
+/// An unknown name declines the request before any decision when the binding allows overrides.
 #[test]
 fn a_name_the_taking_binding_cannot_take_declines_the_request() {
     let engine = hosted(naming(&by_size(FIRST_ALLOWED, SHADE)));
@@ -121,23 +96,12 @@ fn a_name_the_taking_binding_cannot_take_declines_the_request() {
     assert_eq!(placed, Ok(("shade", Some(1))));
 }
 
-/// The rule on a second profile that reads who holds a prompt is asked of
-/// each name's spec: the spec in force with the taking binding's profile
-/// written as the name. Here a long prompt's binding names the
-/// `cache_aware` preset's profile and lets a request name its own. A
-/// short prompt's binding names `alike`: that profile less its last
-/// scorer, which is named the same rows. `apart` holds a naming to one
-/// filter alone and no binding names it, so it counts for no model and
-/// the spec stands. A long prompt that names `alike` or `turns` is
-/// decided by that profile. One that names `apart` is declined, and
-/// nothing is decided: under that name one model's requests would read
-/// who holds a prompt by rows of two kinds. Where the short prompt's
-/// binding reads no holder, `apart` would be the model's one such
-/// profile, and the name is taken.
+/// Recheck holder rows for the model after substituting the named profile in the matched binding.
 #[test]
 fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() {
-    // The preset's spec matched by size: long prompts under the preset's
-    // own profile, whose binding says the word, and the rest under `short`.
+    // Here removing the last scorer preserves holder rows. Changing filters gives `apart` its own.
+    // Unbound `apart` counts for no model. Under `naming`, it can replace the long profile only
+    // if the short profile needs no holders or uses the same rows.
     let matched = |short: &str| {
         let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
         document.generation = 1;
@@ -169,7 +133,6 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     assert_eq!(long(Some("turns"), "turns"), Ok(("turns", Some(0))));
     assert_eq!(long(Some("apart"), "apart").err(), Some(DECLINED));
     assert!(engine.explained(b"apart").is_none(), "nothing was decided");
-    // The locked binding ignores the name.
     let short = asked(engine, &members, 7, Some("apart"), "short");
     assert_eq!(short, Ok(("alike", Some(1))));
 
@@ -178,9 +141,7 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     let taken = asked(engine, &members, 8, Some("apart"), "apart");
     assert_eq!(taken, Ok(("apart", Some(0))));
 
-    // A host of the placing calls reads holders by the profile, and its
-    // catalog says so in their sum. There the name is taken beside
-    // `alike`, and `apart` decides the long prompt over rows of its own.
+    // For these single requests, placing calls read holders per profile, so different rows work.
     let catalog = StageRegistry::builtin()
         .naming_profiles()
         .asking_by_placing_calls();
@@ -191,12 +152,7 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     assert_eq!(taken, Ok(("apart", Some(0))));
 }
 
-/// A binding beside a match may name a canary and say the word. Its canary
-/// draws no request that names another profile: the spec held for a name
-/// leaves the canary out, and the decision finds the request's binding
-/// there with no canary to ask. A request that names none, or its
-/// binding's own profile, is the canary's as any request is: here the
-/// canary takes every one of them.
+/// An override omits the canary. Naming the binding's own profile still allows the draw.
 #[test]
 fn a_canary_beside_a_match_draws_no_request_that_names_another_profile() {
     let long = r#""profile": "first", "override": "allowed",
@@ -209,18 +165,11 @@ fn a_canary_beside_a_match_draws_no_request_that_names_another_profile() {
     assert_eq!(asked(Some("turns"), "named"), Ok(("turns", Some(0))));
 }
 
-/// A header reader that panics while the call finds a named request's
-/// binding costs that request alone. The call reads the request for that
-/// lookup under the engine's catch, as its decision is made: it answers a
-/// fault, the engine counts it as a decision's, and the next request is
-/// placed. The spec's view shows a stage one header, so the lookup reads
-/// it, as a match may ask it.
+/// The lookup reads headers in the view under the same panic protection as a decision.
 #[test]
 fn a_header_reader_that_panics_in_the_lookup_costs_its_request_alone() {
-    /// The header the spec's view shows.
     const SHOWN: &str = "x-tier";
 
-    /// Headers whose read of the shown header panics.
     struct Panics;
 
     impl HeaderRead for Panics {
@@ -252,19 +201,11 @@ fn a_header_reader_that_panics_in_the_lookup_costs_its_request_alone() {
     assert_eq!(next, Ok(("turns", Some(0))), "the next request is placed");
 }
 
-/// The call looks a named request's binding up only under a spec a binding
-/// of which says the word. Under a spec that matches by a fact of the
-/// request and says the word nowhere, a name is ignored whichever binding
-/// takes the request, and the call asks the request nothing for it: a
-/// header the spec's view shows is read as often as the plain call reads
-/// it. Under the word the lookup reads that header too, so the reader's
-/// count would show a lookup.
+/// If all bindings are locked, a name must add no lookup. A view header exposes extra reads.
 #[test]
 fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
-    /// The header the spec's view shows.
     const SHOWN: &str = "x-tier";
 
-    /// Headers that count the reads of the shown header.
     struct Counted(Cell<u32>);
 
     impl HeaderRead for Counted {
@@ -276,9 +217,6 @@ fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
         }
     }
 
-    // What decided one long prompt under a spec whose first binding is
-    // written as `long`, by the plain call or under the name `turns`, and
-    // the reads of the shown header it cost.
     let reads = |long: &str, named: bool| {
         let mut document = by_size(long, SHADE);
         document.view.headers = vec![SHOWN.to_owned()];
@@ -310,24 +248,16 @@ fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
     assert!(read > plain.1, "{read} reads under the word, {plain:?}");
 }
 
-/// The call finds a named request's binding by every fact a match reads,
-/// as the request's host states each: its tenant, a header of the view,
-/// its priority band and the size of a prompt, here one of text. Each of
-/// the first four bindings asks one of them and says the word, and the
-/// last takes the rest and is locked. A request one of the four takes is
-/// decided by the profile it names, under that binding. A request that
-/// states none of the four falls to the last, and its name is ignored.
-/// The host is one that states a tenant and a band. A tenant it states by
-/// the fingerprint alone finds the tenant's binding too.
+/// The priority cap must let requests reach the binding at 10.
 #[test]
 fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"headers":["x-tier"]},
+        "tenants":{"acme":{},"*":{"max_priority":10}},
         "profiles":{
           "first":{"filter":["healthy"],"pick":"passthrough"},
           "shade":{"filter":["healthy"],"pick":"passthrough"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
-        "tenants":{"acme":{}},
         "bindings":[
           {"match":{"model":"*","tenant":"acme"},"profile":"first","override":"allowed"},
           {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},
@@ -337,14 +267,10 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
            "profile":"first","override":"allowed"},
           {"match":{"model":"*"},"profile":"shade"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("the spec parses");
-    let catalog = StageRegistry::builtin()
-        .naming_profiles()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().naming_profiles().stating_tenants();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(applied.expect("the spec validates")));
     let members = PublishedList::new(pool(4));
-    // What decided one request that names `turns`, and under which binding.
     let named = |tenant: Option<&str>,
                  priority: i32,
                  headers: &dyn HeaderRead,
@@ -376,12 +302,10 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     assert_eq!(by_band, ("turns", Some(2)));
     let by_size = named(None, 0, &(), Some(long.as_str()), "size");
     assert_eq!(by_size, ("turns", Some(3)));
-    // None of the four takes this one: the locked binding ignores its name.
     let rest = named(Some("other"), 9, &bronze, Some(short.as_str()), "rest");
     assert_eq!(rest, ("shade", Some(4)));
 
-    // A host that holds a tenant's fingerprint alone states that: the
-    // lookup finds the tenant's binding by it, as the decision does.
+    // Lookup and decision must agree even when the host supplies only a tenant fingerprint.
     let request = PlaceRequest {
         tenant_hash: fingerprint(b"acme"),
         ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
@@ -390,15 +314,7 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     assert_eq!(placed.expect("a placement").profile, "turns");
 }
 
-/// The spec in force says what a named request reads, beside a match too.
-/// No one binding answers for a model whose first binding asks a fact of
-/// the request, so the engine answers for the model with the reads of
-/// every binding its requests can take. Where one of them lets a request
-/// name its profile, that answer holds every profile's needs. Here that is
-/// the `cache_aware` preset's profile, which reads who holds a prompt and
-/// which no binding names: the answer for the model holds what the spec
-/// held for that name reads. The same spec with the binding locked says
-/// its bindings' own profiles' needs alone.
+/// If the model's first binding tests request facts, combine needs across its possible bindings.
 #[test]
 fn the_spec_in_force_says_what_a_named_request_reads_beside_a_match() {
     let document = |long: &str| {
@@ -409,8 +325,7 @@ fn the_spec_in_force_says_what_a_named_request_reads_beside_a_match() {
         document.bindings = matched.bindings;
         naming(&document)
     };
-    // What the spec in force answers for the model and for the phase, with
-    // every profile's needs and what the spec held for a name answers.
+    // One allowed override includes all profiles. With both locked here, only bound profiles count.
     let said = |host: &InProcess| {
         let in_force = host.in_force();
         let engine = in_force.spec.engine();

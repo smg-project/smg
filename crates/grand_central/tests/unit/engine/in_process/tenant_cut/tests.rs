@@ -1,11 +1,6 @@
-//! The cases of a request's band cut to its tenant's highest by the engine
-//! over worker lists: what a binding's match and an admission read of a
-//! request that the placing call takes, of one that names its profile and
-//! of one that its host makes, and which requests the engine counts.
-//! The table's own cases stand with it
-//! (tests/unit/engine/framework/request_match/tenant_bands.rs), a pair's
-//! and an encode request's with their admission steps, and a controller's
-//! frame with its service.
+//! Tenant caps can only lower priority. Binding and admission use the resulting band.
+//! Count a reduction on the first decision, even if held. Retries and requests returning a
+//! local ticket still take the cap without another count.
 
 use std::{sync::Arc, time::Instant};
 
@@ -29,26 +24,24 @@ use crate::{
     store::GatewayId,
 };
 
-/// The family's name on a page.
 const FAMILY: &str = "smg_policy_tenant_priority_cut_total";
 
-/// The section of the cases: `acme` is held to the band -100, `free`
-/// states no band, and every other request is held to the band 5.
+/// `*` also covers tenants without an explicit cap and requests without a tenant.
 fn bounds() -> Value {
-    json!({ "acme": { "max_priority": -100 }, "free": {}, "*": { "max_priority": 5 } })
+    json!({
+        "acme": { "max_priority": -100 },
+        "free": { "max_priority": 100 },
+        "listed": {},
+        "*": { "max_priority": 5 },
+    })
 }
 
-/// The document of the cases under the generation `number`, with the
-/// section `tenants`. Its first binding takes the bands from 6 up, its
-/// second the bands under zero, and its last every other request, which
-/// may name its profile. The second names the admission `batch`: on under
-/// `mode`, holding every band under zero by one load limit, one send a worker.
-/// Every decision is kept as a sample. Its host states each request's
-/// tenant and band, holds requests and hands a profile's name.
+/// Only the fallback allows overrides. `batch` sets a limit of one send per worker for negative
+/// bands under the selected mode. The spec samples every decision.
 fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     let turns = json!({ "filter": ["healthy"], "pick": "round-robin" });
     let batch = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": mode,
             "retry_after_s": { "min": 1, "max": 2 },
@@ -75,15 +68,13 @@ fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     let document: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
     let catalog = StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests()
         .naming_profiles();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     applied.expect("the document validates")
 }
 
-/// The engine of that document with the cases' section, as its host holds
-/// it: for the life of the process.
+/// Leak the engine to match the host's process lifetime.
 fn hosted(mode: &str) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied(1, mode, bounds()))))
 }
@@ -93,14 +84,12 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
     urls.map(|url| ready_worker(&url, MODEL)).collect()
 }
 
-/// The page of the series that `engine` keeps.
 fn page(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_series(&mut page);
     page
 }
 
-/// How many requests `engine` counted as cut, off its page.
 fn cut(engine: &InProcess) -> u64 {
     let page = page(engine);
     let row = page
@@ -110,14 +99,7 @@ fn cut(engine: &InProcess) -> u64 {
     count.parse().expect("a count")
 }
 
-/// A request that the placing call takes is matched in its band as cut to
-/// its tenant's highest, and never raised to it: by its tenant's name, and
-/// by the fingerprint alone. A tenant whose entry states no band is not
-/// bounded, and every other request reads the band of `"*"`, one of no
-/// tenant too. The admission counts a request in the band it was cut to.
-/// The engine counts each first decision whose band it lowered, and a
-/// retry counts nothing. The page shows the count from the first scrape,
-/// at zero.
+/// With these tenant entries, an unstated priority uses the table default before the cut.
 #[test]
 fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     let engine = hosted("count-only");
@@ -140,10 +122,11 @@ fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
         (None, acme, 0, "low", 2),
         (Some("acme"), 0, -200, "low", 2),
         (Some("free"), 0, 9, "top", 2),
-        (Some("other"), 0, 9, "rest", 3),
-        (None, 0, 9, "rest", 4),
-        (Some("other"), 0, 5, "rest", 4),
-        (Some("other"), 0, -1, "low", 4),
+        (Some("listed"), 0, 9, "rest", 3),
+        (Some("other"), 0, 9, "rest", 4),
+        (None, 0, 9, "rest", 5),
+        (Some("other"), 0, 5, "rest", 5),
+        (Some("other"), 0, -1, "low", 5),
     ] {
         assert_eq!(
             placed(tenant, hash, band, 0),
@@ -156,14 +139,61 @@ fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     let row = format!("smg_policy_admission_requests_total{passed}\n");
     assert!(page(engine).contains(&row), "{}", page(engine));
     assert_eq!(placed(Some("acme"), 0, 9, 1), "low", "a retry is cut too");
-    assert_eq!(cut(engine), 4, "and counts nothing");
+    assert_eq!(cut(engine), 5, "and counts nothing");
 }
 
-/// A request that names its profile is cut as any other, ahead of the
-/// lookup of the binding whose word counts for the name. One that the
-/// last binding takes by its cut band is decided by the profile it names.
-/// One that a locked binding takes by its cut band keeps that binding's
-/// profile. Each is counted once.
+/// With no custom table, the four built-in `x-smg-priority` values override the host's number
+/// before the cut. An unknown value supplies no priority.
+#[test]
+fn a_placed_requests_header_is_read_through_the_table_and_cut() {
+    let engine = hosted("count-only");
+    let members = PublishedList::new(pool(2));
+    let placed = |tenant: &'static str, class: &'static str, band: i32| {
+        let request = PlaceRequest {
+            tenant: Some(tenant),
+            priority: band,
+            headers: &[("x-smg-priority", class)],
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).expect("a placement").profile
+    };
+    for (tenant, class, band, profile, counted) in [
+        ("free", "interactive", 0, "top", 0),
+        ("free", "system", 0, "top", 1),
+        ("free", "bulk", 9, "low", 1),
+        ("free", "default", 9, "rest", 1),
+        ("free", "urgent", 9, "top", 1),
+        ("other", "interactive", 0, "rest", 2),
+        ("acme", "interactive", 0, "low", 3),
+    ] {
+        assert_eq!(
+            placed(tenant, class, band),
+            profile,
+            "{tenant} under {class}"
+        );
+        assert_eq!(cut(engine), counted, "{tenant} under {class}");
+    }
+}
+
+/// Priority values ignore ASCII case and trim ASCII whitespace, including vertical tabs.
+#[test]
+fn a_call_takes_the_made_band_back_out_of_its_request() {
+    let engine = hosted("count-only");
+    let members = PublishedList::new(pool(2));
+    let request = PlaceRequest {
+        tenant: Some("free"),
+        headers: &[("x-smg-priority", " \u{b}\tSyStEm\r\n")],
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    for call in 1..=2 {
+        let placed = engine.place(&request).expect("a placement");
+        assert_eq!(placed.profile, "top", "call {call}");
+        assert_eq!(request.made.get(), None, "call {call}");
+        assert_eq!(request.priority, 0, "the host's number stands");
+        assert_eq!(cut(engine), call, "call {call}");
+    }
+}
+
 #[test]
 fn a_request_that_names_its_profile_is_cut_ahead_of_its_bindings_word() {
     let engine = hosted("count-only");
@@ -180,17 +210,13 @@ fn a_request_that_names_its_profile_is_cut_ahead_of_its_bindings_word() {
     assert_eq!(named("other", b"top"), "top", "the last binding lets it");
     assert_eq!(named("acme", b"top"), "low", "a locked binding takes it");
     assert_eq!(cut(engine), 2);
-    assert_eq!(named("free", b"low"), "top", "no bound, and locked");
+    assert_eq!(named("free", b"low"), "top", "under its cap, and locked");
     assert_eq!(cut(engine), 2);
 }
 
-/// A request that its admission holds is counted at that first decision,
-/// in the band it was cut to. Placed later with its ticket it is cut
-/// again, and counts nothing.
 #[tokio::test]
 async fn a_request_that_states_a_ticket_is_counted_no_second_time() {
     let engine = hosted("enforce");
-    // One worker of one send: the load limit's ceiling is one.
     let members = PublishedList::new(pool(1));
     let place = |ticket: Option<Ticket>| {
         let request = PlaceRequest {
@@ -215,7 +241,6 @@ async fn a_request_that_states_a_ticket_is_counted_no_second_time() {
     assert_eq!((placed.profile, cut(engine)), ("low", 2));
 }
 
-/// A single request stated ahead, with the one list its host hands for it.
 struct Hands<'a>(Request<'a>, LentList<'a>);
 
 impl RequestMaker for Hands<'_> {
@@ -239,10 +264,7 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// A request that its host makes states the band as its caller did, and
-/// the engine cuts it where the request is made: the kept decision names
-/// the binding that the cut band resolved to. The engine counts a first
-/// attempt, and a retry counts nothing.
+/// The host supplies the original band. The recorded binding reflects the cut.
 #[test]
 fn a_request_its_host_makes_is_cut_where_it_is_made() {
     let engine = hosted("count-only");
@@ -266,20 +288,14 @@ fn a_request_its_host_makes_is_cut_where_it_is_made() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// A host's own maker is not taken at its word that its request is plain
-/// under a document that states a tenant's highest band: the request is
-/// made, its band is cut and the cut is counted. Under a document that
-/// writes no entry of `tenants`, one pick answers the same request with
-/// none made.
+/// With a tenant cap, the engine must make the host's plain request to check its priority.
 #[test]
 fn a_hosts_plain_request_is_made_under_the_section() {
     let turning = |tenants: Value| {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
         document.generation = 1;
         document.tenants = serde_json::from_value(tenants).expect("a well-formed section");
-        let catalog = StageRegistry::builtin()
-            .stating_tenants()
-            .stating_priorities();
+        let catalog = StageRegistry::builtin().stating_tenants();
         let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
         InProcess::new(applied.expect("the document validates"))
     };
@@ -299,10 +315,7 @@ fn a_hosts_plain_request_is_made_under_the_section() {
     assert_eq!(cut(&bounded), 1, "cut from zero to the star's band");
 }
 
-/// A controller's frame is cut where its request is made, at the entry
-/// that its deciding thread calls: the decision is made under the profile
-/// that the cut band resolves to. A frame that hands back a ticket is no
-/// first decision: it is cut too, and it counts nothing.
+/// A ticket supplied by `Asker` suppresses the count but leaves the cap in force.
 #[test]
 fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
     let engine = hosted("count-only");
@@ -328,7 +341,6 @@ fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
         let decided = front.decide_without_lease_beside(&maker, Some(&asker), now, None);
         decided.expect("a decision").0.trace().made_under()
     };
-    // A tenant whose entry states no band: the bands under zero.
     let low = under("free", -50, None);
     assert_eq!(cut(engine), 0, "a band that no bound cuts");
     assert_ne!(under("free", 9, None), low, "the bands from 6 up");
@@ -342,11 +354,10 @@ fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// The count is the engine's own, for its life. Under a later document
-/// that writes no `tenants` no band is cut and the page shows no such
-/// family. Under one that writes the section again the count goes on.
+/// Without tenant entries, priority matches still cap at the table default. A spec that neither
+/// sets nor reads priority skips cuts and hides the counter without resetting it.
 #[test]
-fn the_count_goes_on_across_documents_and_shows_under_the_section_alone() {
+fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
     let engine = hosted("count-only");
     let members = PublishedList::new(pool(2));
     let placed = || {
@@ -357,14 +368,19 @@ fn the_count_goes_on_across_documents_and_shows_under_the_section_alone() {
         engine.place(&request).expect("a placement").profile
     };
     assert_eq!((placed(), cut(engine)), ("rest", 1));
-    let unbounded = applied(2, "count-only", json!({}));
+    let unwritten = applied(2, "count-only", json!({}));
     engine
-        .apply(unbounded)
+        .apply(unwritten)
         .expect("a number above the standing");
-    assert_eq!(placed(), "top", "no section cuts no band");
+    assert_eq!((placed(), cut(engine)), ("rest", 2), "held at the default");
+    let mut plain = PolicySpec::preset("round_robin").expect("a built-in preset");
+    plain.generation = 3;
+    let plain = AppliedSpec::validate(&plain).expect("the preset validates");
+    engine.apply(plain).expect("a number above the standing");
+    placed();
     assert!(!page(engine).contains(FAMILY), "{}", page(engine));
-    let bounded = applied(3, "count-only", bounds());
+    let bounded = applied(4, "count-only", bounds());
     engine.apply(bounded).expect("a number above the standing");
-    assert_eq!(cut(engine), 1, "the count of before");
-    assert_eq!((placed(), cut(engine)), ("rest", 2));
+    assert_eq!(cut(engine), 2, "the count of before");
+    assert_eq!((placed(), cut(engine)), ("rest", 3));
 }

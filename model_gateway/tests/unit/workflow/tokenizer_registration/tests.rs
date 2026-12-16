@@ -8,6 +8,7 @@ use super::*;
 use crate::{
     app_context::testing::app_context_for_tests,
     config::RouterConfig,
+    observability::logging::test_support::{test_subscriber, TestSubscriber},
     routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::HubEnv},
 };
 
@@ -552,10 +553,10 @@ async fn two_names_over_one_tokenizer_directory_hold_one_tokenizer() {
 }
 
 /// A count of the factory's log lines written on this thread from here
-/// on, with the guard that keeps the count running: a test runs on one
+/// on, with the subscriber that keeps the count running: a test runs on one
 /// runtime thread, and a load that parsed on it would write them there.
-fn factory_lines_on_this_thread() -> (Arc<AtomicUsize>, tracing::subscriber::DefaultGuard) {
-    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+fn factory_lines_on_this_thread() -> (Arc<AtomicUsize>, TestSubscriber) {
+    use tracing_subscriber::layer::{Context, Layer};
 
     struct FactoryLines(Arc<AtomicUsize>);
     impl<S: tracing::Subscriber> Layer<S> for FactoryLines {
@@ -567,9 +568,7 @@ fn factory_lines_on_this_thread() -> (Arc<AtomicUsize>, tracing::subscriber::Def
     }
 
     let lines = Arc::new(AtomicUsize::new(0));
-    let on_this_thread = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(FactoryLines(Arc::clone(&lines))),
-    );
+    let on_this_thread = test_subscriber(FactoryLines(Arc::clone(&lines)));
     (lines, on_this_thread)
 }
 
@@ -604,6 +603,40 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
         .await
         .unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
+}
+
+/// The architecture decides what a load renders with: a DeepSeek V4.1
+/// checkpoint that ships a chat template renders with its encoder, not
+/// through the template.
+#[tokio::test]
+async fn a_deepseek_v41_checkpoint_with_a_chat_template_loads_with_its_encoder() {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
+    )
+    .unwrap();
+    let tokenizer = load_from_source(dir.path().to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    let rendered = tokenizer
+        .apply_chat_template(
+            &[serde_json::json!({"role": "user", "content": "q"})],
+            llm_tokenizer::chat_template::ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        rendered.contains("Reasoning Effort: 75"),
+        "the V4.1 encoder renders the prompt: {rendered}"
+    );
 }
 
 /// A load that panics on the pool unwinds the step's task, as it did when

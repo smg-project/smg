@@ -51,6 +51,9 @@ const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:30103";
     name = VERSION.name,
     version = VERSION.version,
     about = "SMG Grand Central: the owner of the routing data, serving decisions to the gateways",
+    after_help = "Before disabling election or replacing its records, stop all replicas and save the highest term. \
+        Set SMG_GRAND_CENTRAL_LAST_SHARED_TERM to that decimal term on each replacement. \
+        A lone controller's clock must pass it before startup.",
     group = clap::ArgGroup::new("spec_source").required(true).multiple(false).args(["spec_file", "spec_store"])
 )]
 struct Cli {
@@ -70,11 +73,11 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_CONTROL_LISTEN, help_heading = "Listeners")]
     control_listen: SocketAddr,
 
-    /// The standbys' listener: Replicate, which restores a standby too. Under
-    /// a shared lease a replica that does not lead follows its leader: it
-    /// dials the leader's advertised host at this port, so every replica
-    /// listens on the same one, and the listener takes identities as told
-    /// in the clear. A replica that follows is refused port 0
+    /// The Replicate listener for standby updates and restores. A standby
+    /// dials the leader's advertised host at this port. Use the same nonzero
+    /// port on every replica. For plaintext, set --identity-as-told replication.
+    /// For mutual TLS, set --replication-client-ca and include the advertised
+    /// host and exact controller ID in the certificate's subject alternative names
     #[arg(long, default_value = DEFAULT_REPLICATION_LISTEN, help_heading = "Listeners")]
     replication_listen: SocketAddr,
 
@@ -83,14 +86,11 @@ struct Cli {
     #[arg(long, default_value = DEFAULT_ADMIN_LISTEN, help_heading = "Listeners")]
     admin_listen: SocketAddr,
 
-    /// The listeners, by name (gateway, control and replication, each
-    /// after its own flag), that take a caller's
-    /// identity as told: the caller states its name in the x-smg-principal
-    /// metadata entry and nothing is verified, so whoever reaches such a
-    /// listener acts as any principal of its scopes. For a loopback, or a
-    /// mesh that verifies in front of the process; a listener with a client
-    /// CA takes none. A listener that is not named refuses the calls that
-    /// need a principal
+    /// Listeners (gateway, control, replication) that trust x-smg-principal
+    /// without verification. Anyone who can reach one can act as any caller
+    /// of its scopes. Use only on loopback or behind a mesh that verifies
+    /// callers. Omit listeners with a client CA. On an unlisted listener,
+    /// only Replicate can establish a principal from a verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
@@ -119,8 +119,9 @@ struct Cli {
     #[arg(long, help_heading = "TLS")]
     control_client_ca: Option<PathBuf>,
 
-    /// The authority the standbys' client certificates chain to: mutual TLS
-    /// on the replication scope's listener
+    /// The CA for both ends of replication. Each replica uses --tls-cert
+    /// and --tls-key. A replica without its controller ID in the certificate
+    /// accepts standbys but does not follow
     #[arg(long, help_heading = "TLS")]
     replication_client_ca: Option<PathBuf>,
 
@@ -358,16 +359,10 @@ impl Cli {
         self.config_with(|name| std::env::var_os(name))
     }
 
-    /// [`Cli::config`] over `env`, the read of one environment variable.
-    /// The worker key of a selected discovery provider alone is read so.
-    #[cfg_attr(
-        not(feature = "discovery"),
-        expect(
-            unused_variables,
-            reason = "only the discovery flags read the environment"
-        )
-    )]
+    /// [`Cli::config`] with the caller's environment for election and discovery.
     fn config_with(&self, env: impl Fn(&str) -> Option<OsString>) -> Result<Config, ConfigError> {
+        use crate::service::elector::term_said;
+
         let identity = match (&self.tls_cert, &self.tls_key) {
             (Some(cert), Some(key)) => Some((cert, key)),
             (None, None) => None,
@@ -429,6 +424,17 @@ impl Cli {
             Some(every) => every,
             None => Duration::from_secs(self.load_monitor_interval),
         };
+        let last_shared_term = env("SMG_GRAND_CENTRAL_LAST_SHARED_TERM")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&term| term_said(Some(term)).is_ok())
+                    .ok_or(ConfigError::ElectionSettings(
+                        "SMG_GRAND_CENTRAL_LAST_SHARED_TERM must be a decimal term with a 31-bit successor",
+                    ))
+            })
+            .transpose()?;
         Ok(Config {
             controller_id: self.controller_id.clone(),
             listeners,
@@ -449,6 +455,7 @@ impl Cli {
                     renew_deadline: Duration::from_millis(self.lease_renew_deadline_ms),
                 },
                 advertise: self.advertise_address.clone(),
+                last_shared_term,
             },
             #[cfg(feature = "discovery")]
             discovery: self.discovery.configured(env)?,

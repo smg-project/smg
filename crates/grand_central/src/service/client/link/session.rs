@@ -1,7 +1,7 @@
 //! What the handles of one link share, and the session the link runs on it.
 //!
 //! [`Shared`] stands behind a [`Link`] and its clones: the lock of the
-//! link's state, the turn of a dial, the document its controller pushed
+//! link's state, the lock of a dial, the document its controller pushed
 //! last, whether its host says its breaker's vetoes, and the keys of the
 //! workers a page can name. Its calls seat a session, start it and end
 //! it, make its hello, send the host's reports and vetoes, queue its
@@ -29,6 +29,7 @@ use std::{
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashMap;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard},
     task::JoinHandle,
@@ -48,7 +49,11 @@ use super::{
     PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
-    engine::{framework::admission::put_out::Mark, view::WorkerId},
+    engine::{
+        framework::admission::put_out::Mark,
+        in_process::{DigestInForce, Waiter},
+        view::WorkerId,
+    },
     service::{
         client::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
@@ -58,8 +63,12 @@ use crate::{
             ControllerFrame, DecideAnswer, DecideRequest, Decision, GatewayFrame, GatewayVeto,
             HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion, Welcome,
         },
-        protocol::frame_ranges::{MAX_FRAME, VETOES_MAX},
+        protocol::{
+            frame_ranges::{MAX_FRAME, VETOES_MAX},
+            settings_digest, SpecState,
+        },
     },
+    store::GatewayId,
     tracking::lease::LeaseId,
 };
 
@@ -160,6 +169,9 @@ impl Shared {
                 line: VecDeque::new(),
                 dropped: 0,
                 generation: 0,
+                refused: false,
+                running: None,
+                breaker: None,
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
@@ -184,14 +196,26 @@ impl Shared {
 
     /// The link's state, under its lock. The lock is this value's. The
     /// state and its operations stand beside the handle.
-    #[inline]
+    #[cfg(test)]
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock()
     }
 
-    /// A dial's turn at the link: a session's open holds it, so a second
-    /// dial opens its session behind the first.
-    pub(super) async fn turn(&self) -> AsyncMutexGuard<'_, ()> {
+    pub(super) fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
+        self.state.lock().breaker = Some(settings);
+    }
+
+    pub(super) fn read_spec_from(&self, running: Arc<DigestInForce>) {
+        self.state.lock().running = Some(running);
+    }
+
+    pub(super) fn refused(&self, why: &Error) {
+        self.state.lock().refused(why);
+    }
+
+    /// The lock of a dial: a session's open holds it, so a second dial
+    /// opens its session behind the first.
+    pub(super) async fn dialing(&self) -> AsyncMutexGuard<'_, ()> {
         self.dialing.lock().await
     }
 
@@ -344,7 +368,7 @@ impl Shared {
         iter(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
             let shared = shared.upgrade()?;
             let state = shared.state.lock();
-            state.holds(session).then_some(())?;
+            state.is_current(session).then_some(())?;
             seq += 1;
             Some(numbered(seq, state.floor, frame))
         }))
@@ -357,8 +381,8 @@ impl Shared {
     ) -> impl Stream<Item = DecideRequest> + use<> {
         let shared = Arc::downgrade(self);
         UnboundedReceiverStream::new(queued).map_while(move |request| {
-            let held = shared.upgrade()?.state.lock().holds(session);
-            held.then_some(request)
+            let current = shared.upgrade()?.state.lock().is_current(session);
+            current.then_some(request)
         })
     }
 
@@ -465,6 +489,51 @@ impl Shared {
         ])
     }
 
+    pub(super) fn welcome(&self) -> Arc<Welcome> {
+        Arc::clone(&self.state.lock().welcome)
+    }
+
+    pub(super) fn reads_demands(&self) -> bool {
+        reads_demands(self.state.lock().welcome.protocol)
+    }
+
+    pub(super) fn ended(&self) -> Option<Arc<Error>> {
+        self.state.lock().ended.clone()
+    }
+
+    pub(super) async fn closed(&self) {
+        let mut stopped = self.state.lock().stopped.clone();
+        let _ = stopped.changed().await;
+    }
+
+    pub(super) fn frames_dropped(&self) -> usize {
+        self.state.lock().dropped
+    }
+
+    pub(super) fn term_floor(&self) -> u64 {
+        self.state.lock().floor
+    }
+
+    pub(super) fn hashes_cut(&self) -> usize {
+        self.state.lock().cut
+    }
+
+    pub(super) fn watch_stub(&self) -> Result<Stub, Error> {
+        let state = self.state.lock();
+        let open = state.open.as_ref().ok_or(Error::LinkEnded)?;
+        Ok(open.stub.clone())
+    }
+
+    pub(super) fn gateway(&self) -> Option<GatewayId> {
+        self.state.lock().gateway()
+    }
+
+    pub(super) fn standing_session(&self) -> Option<(u64, Option<GatewayId>)> {
+        let state = self.state.lock();
+        let stands = state.open.is_some();
+        stands.then(|| (state.session, state.gateway()))
+    }
+
     pub(super) fn stands(&self) -> bool {
         self.state.lock().open.is_some()
     }
@@ -498,7 +567,7 @@ impl Shared {
     /// keys read under their own lock, after it is released.
     pub(super) fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, (held, mut pins, states_all)) = {
+        let (generation, settings, vetoes, (held, mut pins, states_all)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -510,25 +579,47 @@ impl Shared {
                     remaining_micros: micros(end.duration_since(now)),
                 })
                 .collect();
-            (state.generation, vetoes, state.listed(offered, now))
+            let settings =
+                state
+                    .running
+                    .as_ref()
+                    .zip(state.breaker.as_ref())
+                    .map(|(running, breaker)| {
+                        // A host that refused a push runs its own spec, at generation 0 too.
+                        let spec = if state.generation == 0 && !state.refused {
+                            SpecState::Unapplied
+                        } else {
+                            SpecState::Running(running.get())
+                        };
+                        settings_digest(spec, breaker, &[])
+                    });
+            (
+                state.generation,
+                settings,
+                vetoes,
+                state.listed(offered, now),
+            )
         };
         let mut first = hello(gateway_id, floor, generation, vetoes);
-        if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
-            said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
-            said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
-            said.resume = states_all;
-            said.reads_counts = true;
+        if let Some(gateway_frame::Frame::Hello(hello_body)) = &mut first.frame {
+            if let Some(settings) = settings {
+                hello_body.settings_digest = settings;
+            }
+            hello_body.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+            hello_body.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
+            hello_body.resume = states_all;
+            hello_body.reads_counts = true;
         }
         let mut pages = Vec::new();
         let (mut page, mut size) = (HelloPage::default(), 0);
         let keys = self.keys.lock();
         for (at, lease) in held.iter().enumerate() {
-            let mut said = lease.asserted(now);
-            said.worker_key = keys.of(said.worker_id);
-            let body = said.encoded_len();
+            let mut assertion = lease.asserted(now);
+            assertion.worker_key = keys.of(assertion.worker_id);
+            let body = assertion.encoded_len();
             // An entry of the page's list, with its tag and its length.
             size += 1 + length_delimiter_len(body) + body;
-            page.leases.push(said);
+            page.leases.push(assertion);
             // The page leaves where one entry more could pass a bound.
             let whole = page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME;
             if whole || at + 1 == held.len() {
@@ -558,6 +649,19 @@ impl Shared {
         frames
     }
 
+    pub(super) fn vetoed(&self, worker: WorkerId) -> bool {
+        self.state.lock().vetoed(worker, Instant::now())
+    }
+
+    pub(super) fn breaker_vetoes(&self) -> Vec<WorkerId> {
+        let now = Instant::now();
+        let state = self.state.lock();
+        let in_force = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
+            (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
+        };
+        state.vetoes.iter().filter_map(in_force).collect()
+    }
+
     /// A veto's write: the table first, then a frame ([`Link::veto`]).
     /// `window` is the crate's own saying of a breaker's open window, said
     /// once a window ([`Link::veto_window`]), with the workers it is said
@@ -572,7 +676,7 @@ impl Shared {
         &self,
         worker: WorkerId,
         kind: gateway_veto::Kind,
-        standing: Duration,
+        duration: Duration,
         window: Option<(&[WorkerId], u64)>,
     ) -> Result<(), VetoRefused> {
         if kind == gateway_veto::Kind::Unspecified {
@@ -580,10 +684,10 @@ impl Shared {
         }
         // Zero alone lifts: a shorter length than the field counts is said
         // as the least it counts.
-        let for_micros = if standing.is_zero() {
+        let for_micros = if duration.is_zero() {
             0
         } else {
-            micros(standing).max(1)
+            micros(duration).max(1)
         };
         let key = (worker, kind);
         let now = Instant::now();
@@ -603,8 +707,8 @@ impl Shared {
             let end = now + Duration::from_micros(for_micros.into());
             // One frame a window: the table holds this window's veto, to
             // an end inside the grain of this one, or a later veto.
-            let stands = |held: &Instant| *held + WINDOW_GRAIN >= end;
-            if window.is_some() && state.vetoes.get(&key).is_some_and(stands) {
+            let covers = |table_end: &Instant| *table_end + WINDOW_GRAIN >= end;
+            if window.is_some() && state.vetoes.get(&key).is_some_and(covers) {
                 return Ok(());
             }
             // A window's veto is said beside workers that bear no veto of
@@ -667,6 +771,7 @@ impl Shared {
         if taken.is_ok() {
             state.generation = generation;
         }
+        state.refused = taken.is_err();
         let frame = gateway_frame::Frame::SpecAck(SpecAck {
             generation,
             accepted: taken.is_ok(),
@@ -832,7 +937,7 @@ impl Shared {
         // The word of an ask sent again leaves with the frame queued under
         // its id, once. An ask refused above, or by a queue that is gone,
         // keeps the id for the next one.
-        let again = state.unanswered.holds(&id);
+        let again = state.unanswered.contains(&id);
         if again && !request.again {
             request.again = true;
             // The frame was fitted without the word. Its two bytes can take
@@ -845,7 +950,7 @@ impl Shared {
             return Err(DecisionUnavailable::Ended);
         }
         if again {
-            state.unanswered.said(id.as_slice());
+            state.unanswered.forget(id.as_slice());
         }
         // The word beside a decode call takes that side's last issue back.
         if let Some(decode) = back.and_then(|lease| state.decodes.get_mut(&lease)) {
@@ -948,8 +1053,8 @@ impl Shared {
         // count states none at all, and a replica that does not lead states 0.
         self.count(frame.gateways);
         match frame.frame {
-            Some(controller_frame::Frame::NotLeader(told)) => {
-                Self::end(state, session, Error::NotLeader(told.leader_address));
+            Some(controller_frame::Frame::NotLeader(not_leader)) => {
+                Self::end(state, session, Error::NotLeader(not_leader.leader_address));
             }
             // The holder reads the last push: a later one replaces it. The
             // one it replaced is freed outside the lock.
@@ -1105,6 +1210,30 @@ impl Shared {
         }
     }
 
+    pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.state.lock();
+        state.unfiled.retain(|(read, _)| *read != id);
+        state.files(id, waiter);
+        state.roomless.remove(&id);
+    }
+
+    pub(super) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
+        let mut state = self.state.lock();
+        state.files(id, waiter);
+        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
+            state.roomless.remove(&id);
+            waiter.turned();
+        } else {
+            state.roomless.insert(id);
+        }
+    }
+
+    pub(super) fn forgets(&self, id: u64) {
+        let mut state = self.state.lock();
+        state.tickets.remove(&id);
+        state.roomless.remove(&id);
+    }
+
     pub(super) fn waited_on(&self, id: u64) -> bool {
         self.state.lock().tickets.contains_key(&id)
     }
@@ -1117,7 +1246,7 @@ impl Shared {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
-        state.turned.retain(|(told, _)| *told != id);
+        state.turned.retain(|(turn, _)| *turn != id);
         state.gone.push_front(id);
         state.gone.truncate(TURNS);
     }
@@ -1178,26 +1307,26 @@ impl<S: Deref<Target = Shared>> Pending<S> {
         }
     }
 
-    /// Holds the ask to `left` from this call, where the deadline it was
-    /// registered under comes later ([`Kept::held_to`]): the record takes
+    /// Ends the ask's wait `left` from this call, where the deadline it was
+    /// registered under comes later ([`Kept::wait_at_most`]): the record takes
     /// the earlier deadline, and so does its entry in the table of the
     /// session it went out on.
     ///
-    /// [`Kept::held_to`]: super::Kept::held_to
+    /// [`Kept::wait_at_most`]: super::Kept::wait_at_most
     #[inline]
-    pub(super) fn held_to(&mut self, left: Duration) {
+    pub(super) fn wait_at_most(&mut self, left: Duration) {
         let Some(by) = Instant::now().checked_add(left) else {
             return;
         };
-        let held = self.deadline.map_or(by, |at| at.min(by));
-        self.deadline = Some(held);
+        let deadline = self.deadline.map_or(by, |at| at.min(by));
+        self.deadline = Some(deadline);
         let mut state = self.shared.state.lock();
         // A later session's table holds nothing of this ask.
         let own = state.session == self.session;
         let open = state.open.as_mut().filter(|_| own);
         let waiting = open.and_then(|open| open.pending.get_mut(self.id.as_slice()));
         if let Some(waiting) = waiting {
-            waiting.deadline = Some(held);
+            waiting.deadline = Some(deadline);
         }
     }
 }

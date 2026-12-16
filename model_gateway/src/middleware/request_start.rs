@@ -1,32 +1,10 @@
-//! The request's entry stamp: the one clock read the edge takes when a
-//! request comes in, which the layers inside share instead of reading the
-//! clock again. The metrics layer, the outermost layer with a clock, takes
-//! it and runs the request inside its scope; the access log counts its
-//! latency from it and the in-flight guard ages the request from it. Each
-//! keeps a read of its own for a request that reaches it outside the scope
-//! (a bare stack in a test). The stamps inside the admission layers (the
-//! acceptance at tenant resolution, the request-body deadline) stay reads of
-//! their own: a wait for a permit sits between the edge and them.
+//! The HTTP metrics layer takes the outermost timestamp. Access log latency and in-flight age
+//! share that read and fall back to separate reads outside the scope. Tenant acceptance and the
+//! request-body deadline need their own timestamps because admission can involve a permit wait.
 //!
-//! The stamp is a task-local of the request ([`RequestStarted::sync_scope`]
-//! around the inner service's `call`, [`RequestStarted::scope`] around its
-//! future), not an entry on the request's extensions: an entry is a box per
-//! request and, at the edge's entry count, the map's growth too (the eighth
-//! entry rehashes the table into one twice the size), for one `Instant` the
-//! layers inside read once.
-//!
-//! The stamp is on the runtime's clock ([`clock_now`]): the wall clock in
-//! production, the paused clock of a test that advances time itself, which
-//! is also the clock the acceptance stamp is read on.
-//!
-//! The scope holds a second value beside it: how long the read of the
-//! request's body waited for the client (`RequestStarted::upload_waited`,
-//! written by a reader of the body where it ends a read that had to wait:
-//! the request-body deadline layer, or one of the two readers outside it
-//! under the same measure, the WASM request hook ahead of the layer and the
-//! multipart route, which stands under no body deadline). The dispatch wait
-//! counted without the upload is the dispatch wait less this. A body that
-//! came whole leaves it zero: its reader reads no clock and writes nothing.
+//! Use [`RequestStarted::sync_scope`] for the inner service's `call` and [`RequestStarted::scope`]
+//! for its future. A task-local avoids boxing an extension per request and doubling the edge's
+//! extension table on its eighth entry.
 
 use std::{
     cell::Cell,
@@ -37,29 +15,23 @@ use std::{
 use tokio::task::futures::TaskLocalFuture;
 
 tokio::task_local! {
-    /// The stamp of the request whose call or future runs: in a cell, since
-    /// the body's upload wait is written to it inside the scope.
+    /// The body reader updates the upload wait within the scope.
     static STARTED: Cell<RequestStarted>;
 }
 
-/// When the request came in at the edge, and how long the read of its body
-/// has waited for the client.
+/// Edge entry time and accumulated client upload wait.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStarted {
     at: Instant,
-    /// In nanoseconds, not a `Duration`: the stamp is swapped in and out at
-    /// every poll of the request's future, and this keeps it eight bytes
-    /// smaller.
+    /// Nanoseconds save eight bytes over `Duration` in the stamp swapped on every poll.
     upload_wait_nanos: u64,
 }
 
 impl RequestStarted {
-    /// A stamp taken now, on the runtime's clock.
     pub fn now() -> Self {
         Self::at(clock_now())
     }
 
-    /// A stamp taken at `at`.
     pub fn at(at: Instant) -> Self {
         Self {
             at,
@@ -67,41 +39,33 @@ impl RequestStarted {
         }
     }
 
-    /// The instant the request came in.
     pub fn instant(self) -> Instant {
         self.at
     }
 
-    /// Runs `f` as the request's: inside it, [`RequestStarted::current`]
-    /// reads this stamp. The edge calls the layers inside from its own
-    /// `call` under this, so they read the stamp in their `call`s.
+    /// Make this stamp available to [`Self::current`] during `f`.
     pub fn sync_scope<R>(self, f: impl FnOnce() -> R) -> R {
         STARTED.sync_scope(Cell::new(self), f)
     }
 
-    /// Runs `future` as the request's: at every poll inside it,
-    /// [`RequestStarted::current`] reads this stamp.
+    /// Make this stamp available to [`Self::current`] on each poll.
     pub fn scope<F: Future>(self, future: F) -> TaskLocalFuture<Cell<RequestStarted>, F> {
         STARTED.scope(Cell::new(self), future)
     }
 
-    /// The entry stamp of the request whose call or future runs, when the
-    /// edge put one on it.
+    /// Returns `None` outside the request scope.
     pub fn current() -> Option<Instant> {
         STARTED.try_with(|started| started.get().at).ok()
     }
 
-    /// The whole stamp of the request whose call or future runs, the upload
-    /// wait of its body with it: what a task of its own runs under again
-    /// ([`RequestStarted::scope`]) to count as the request's future does.
+    /// Use [`Self::scope`] with this copy in a separate task to carry the upload wait too.
     pub(crate) fn carried() -> Option<Self> {
         STARTED.try_with(Cell::get).ok()
     }
 
-    /// Adds `waited` to the upload wait of the request whose call or future
-    /// runs: what a reader of its body says where it ends a read that had to
-    /// wait for the client. A call outside a scope does nothing: there is no
-    /// stamp to write to.
+    /// Add client wait when a body read ends. The body timeout layer, the earlier WASM hook and
+    /// multipart uploads (stall limits only) share this measure. A body ready in full needs no
+    /// clock read or update for upload wait. Calls outside a scope have no effect.
     pub(crate) fn upload_waited(waited: Duration) {
         let nanos = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
         STARTED
@@ -115,8 +79,7 @@ impl RequestStarted {
             .unwrap_or_default();
     }
 
-    /// `wait`, a time counted from this stamp's entry, less the upload wait
-    /// of the body: `wait` itself where the body never waited.
+    /// Pass dispatch wait measured from entry. A body that never waited leaves it unchanged.
     pub(crate) fn less_upload_wait(self, wait: Duration) -> Duration {
         match self.upload_wait_nanos {
             0 => wait,
@@ -124,8 +87,7 @@ impl RequestStarted {
         }
     }
 
-    /// This stamp with `waited` as its upload wait: what a test hands a
-    /// pipeline it runs bare, where no reader of a body runs.
+    /// For tests that run a pipeline without a body reader.
     #[cfg(test)]
     pub(crate) fn with_upload_wait(self, waited: Duration) -> Self {
         Self {
@@ -135,8 +97,7 @@ impl RequestStarted {
     }
 }
 
-/// The runtime's clock: the wall clock in production, the paused clock of a
-/// test that advances time itself.
+/// Use the same runtime clock as acceptance, live in production and pausable in tests.
 pub fn clock_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }

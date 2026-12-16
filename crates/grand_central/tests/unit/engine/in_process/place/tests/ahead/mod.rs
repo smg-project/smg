@@ -1,9 +1,8 @@
-//! The cases of a single request's place asked ahead of the request's
-//! maker ([`place_ahead`]): which documents have the call ask it first,
-//! that its pick is the one a decision makes, once a request, and what a
-//! request it does not place is asked behind it. The cases of a document
-//! that matches by a fact of the request stand apart ([`by_request`]):
-//! there the pick is under the binding a request's own facts find.
+//! A plain single request picked before it is made must agree with a decision
+//! without repeating the pick on a miss. See [`by_request`] for request matching
+//! and [`retried`] for picks during a retry's first ask.
+//! For random draws compare sets. The pick uses the thread's stream and a whole
+//! decision uses its own seed, so the order need not match.
 
 use super::*;
 use crate::{
@@ -14,14 +13,12 @@ use crate::{
 mod by_request;
 mod lost;
 mod met_demand;
+mod retried;
 mod unmet_demand;
 
-/// A picker that places by itself and takes turns of the pool's word: each
-/// pick alone steps the word once, whether or not it keeps a worker, and
-/// no whole decision steps it. A whole decision of it names the workers the
-/// filters keep, in the list's order, and notes the budget it was given.
-/// It takes `hears` of a lease's words, and `panics` makes its pick alone
-/// panic. `slow` makes that pick take two milliseconds.
+/// The pool word counts standalone picks, including misses. Only whole decisions
+/// record budgets and return filtered targets in list order. `panics` and the
+/// 2 ms delay from `slow` affect only `pick_alone`.
 #[derive(Debug)]
 struct ByTurn {
     hears: EventSet,
@@ -81,13 +78,11 @@ impl Picker for ByTurn {
     }
 }
 
-/// The `random` preset with [`ByTurn`] in its pick's place, and the budget
-/// each of its whole decisions was given.
+/// The random preset with [`ByTurn`] and its whole-decision budgets in microseconds.
 fn by_turn(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
     by_turn_at(hears, panics, false)
 }
 
-/// [`by_turn`] with a picker whose pick alone is `slow` ([`ByTurn::slow`]).
 fn by_turn_at(hears: EventSet, panics: bool, slow: bool) -> (&'static InProcess, Budgets) {
     let budgets = Budgets::default();
     let told = Arc::clone(&budgets);
@@ -110,13 +105,10 @@ fn by_turn_at(hears: EventSet, panics: bool, slow: bool) -> (&'static InProcess,
     (hosted(engine), budgets)
 }
 
-/// What the document in force on `engine` has a single request over a list
-/// asked first.
 fn first_under(engine: &InProcess) -> SingleFirst {
     engine.in_force().single_first
 }
 
-/// Whether one pick decides the place of [`MODEL`] under `engine`.
 fn alone_under(engine: &InProcess) -> bool {
     matches!(
         engine.spec().place_for(MODEL, Phase::Single),
@@ -124,21 +116,13 @@ fn alone_under(engine: &InProcess) -> bool {
     )
 }
 
-/// The place in `list` of the worker `placement` names.
 fn place_in(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
     let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
     list.iter().position(taken).expect("a worker of the list")
 }
 
-/// A document says once what its single requests are asked first. Under
-/// the three presets one pick decides and no lease follows, it is the
-/// place. A preset whose place asks more than a pick has a decision asked,
-/// and so has `bucket`, whose one pick takes a lease. The preset that names
-/// a target source is asked the worker a request names. Where one pick
-/// decides the place and the document asks more of it, a decision is asked
-/// too: a sample kept, a stage that takes a word on a lease. Where a
-/// session table alone takes one, the request's key is asked. The same
-/// picker that takes no word has the place asked.
+/// Sampling or lease events can require a decision even for a single pick. In these
+/// cases the key comes first when only the session table needs lease events.
 #[test]
 fn a_document_says_what_a_single_request_is_asked_first() {
     for name in ["round_robin", "random", "passthrough"] {
@@ -151,19 +135,13 @@ fn a_document_says_what_a_single_request_is_asked_first() {
         assert!(!alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Decision, "{name}");
     }
-    // The preset whose sessions rule alone stands in the way of one pick
-    // is asked a request's key ([`super::key_first`] holds each test of the
-    // word).
     let keyed = preset("manual");
     assert!(!alone_under(&keyed), "manual");
     assert_eq!(first_under(&keyed), SingleFirst::Key, "manual");
-    // The preset whose picker draws two rows is asked that draw
-    // ([`super::drawn`] holds each test of the word).
     let drawn = preset("power_of_two");
     assert!(!alone_under(&drawn), "power_of_two");
     assert_eq!(first_under(&drawn), SingleFirst::Drawn, "power_of_two");
-    // One pick decides `bucket`'s single place, and that pick takes the
-    // lease its scorer books by: a decision is asked.
+    // The bucket scorer books against the pick's lease.
     let booked = preset("bucket");
     assert!(alone_under(&booked), "bucket");
     assert_eq!(first_under(&booked), SingleFirst::Decision, "bucket");
@@ -181,8 +159,6 @@ fn a_document_says_what_a_single_request_is_asked_first() {
         assert!(alone_under(engine), "{why}: one pick decides the place");
         assert_eq!(first_under(engine), SingleFirst::Decision, "{why}");
     }
-    // The table's word alone: one pick decides the place of a binding
-    // that states no rule, and the document has a request's key asked.
     assert!(alone_under(&ruled), "one pick decides the place");
     assert_eq!(first_under(&ruled), SingleFirst::Key, "the table's word");
     let (silent, _) = by_turn(EventSet::NONE, false);
@@ -190,12 +166,7 @@ fn a_document_says_what_a_single_request_is_asked_first() {
     assert_eq!(first_under(silent), SingleFirst::Place);
 }
 
-/// A canary draws its requests by a fact of each, so one pick decides no
-/// place of its binding and its document has a decision asked first. A
-/// rotation whose canary takes every request has the call place each plain
-/// request where the canary's profile sends it: on the idle worker, where
-/// the rotation's own turns would pass through all four. The same binding
-/// with no canary has the place asked.
+/// A canary depends on request facts even when it takes 100% of requests.
 #[test]
 fn a_canarys_binding_has_a_decision_asked_first() {
     let text = r#"{
@@ -236,13 +207,6 @@ fn a_canarys_binding_has_a_decision_asked_first() {
     }
 }
 
-/// A plain request's place asked ahead of its maker is the place its
-/// decision answers. Two engines of one document start their lists at the
-/// same turn. One is asked through the call, which asks the place first,
-/// and one is asked a decision. Twenty requests land on the same workers in
-/// the same order, a worker that is not ready passed over by both. The
-/// placement names the profile's label and no routing value and owes
-/// nothing. No whole decision is made, and no lease takes an id.
 #[test]
 fn a_place_asked_ahead_is_the_place_a_decision_answers() {
     for turn in [0, 7, 22] {
@@ -262,9 +226,7 @@ fn a_place_asked_ahead_is_the_place_a_decision_answers() {
             let word = &engine.members_of(lent).rotation.0;
             word.store(turn, atomic::Ordering::Relaxed);
             let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
-            // The list's turn lands on the worker that is not ready once
-            // in five: the pick's own pass over the workers that are ready
-            // places that request on the first of them, by either road.
+            // On an unready turn, the picker's pass takes the first ready worker on both paths.
             for _ in 0..20 {
                 let placement = if road == 0 {
                     engine.place(&request)
@@ -295,13 +257,7 @@ fn a_place_asked_ahead_is_the_place_a_decision_answers() {
     }
 }
 
-/// A plain request whose pick ahead keeps nobody is asked its first
-/// decision behind that pick, and the decision asks no pick again. Over a
-/// list no worker of which is ready, under a picker whose every pick alone
-/// steps its list's word, the request leaves one step in the word, and is
-/// answered the decision's shed. A request asked a decision at once, on a
-/// second engine of the document, leaves one step too and is answered the
-/// same.
+/// With no ready worker, the first decision must shed without repeating the pick.
 #[test]
 fn a_pick_ahead_that_keeps_nobody_is_asked_once() {
     let mut said = Vec::new();
@@ -338,12 +294,7 @@ fn a_pick_ahead_that_keeps_nobody_is_asked_once() {
     assert_eq!(said, vec![shed; 6]);
 }
 
-/// A pick asked ahead of a making runs under the engine's catch, as a
-/// decision does. A picker that panics there costs its request alone: the
-/// request is answered a fault, the fault is counted, and nothing unwinds
-/// into the caller. So it is for a list lent with facts of another count
-/// than its workers, which is refused where its value is made: the pick's
-/// ask of the list's cell is the list's first.
+/// The engine must catch both picker panics and faults on the first fill of the list cell.
 #[test]
 fn a_pick_ahead_that_panics_costs_its_request_alone() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
@@ -372,14 +323,8 @@ fn a_pick_ahead_that_panics_costs_its_request_alone() {
     assert_eq!(engine.faults(), 1);
 }
 
-/// The charge and the pick of a charged place run under the engine's
-/// catch, with the list's value that they read, as a whole decision's do:
-/// a failure there is answered a fault and counted, and nothing unwinds.
-///
-/// The charge's own step takes no input that fails, and through the call
-/// the pick ahead makes the list's value first. So the road's own
-/// function is asked over a list whose value is not made yet, lent with
-/// facts of another count than its workers.
+/// The charge itself has no failing input. Call `charged_ahead` directly to test its
+/// catch during list initialization. Normally the earlier pick fills the cell first.
 #[test]
 fn a_fault_at_a_charged_place_costs_its_request_alone() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -407,17 +352,8 @@ fn a_fault_at_a_charged_place_costs_its_request_alone() {
     }
 }
 
-/// A budget sheds no first decision, behind a pick too. Over a list no
-/// worker of which is ready, a pick two milliseconds long keeps nobody. A
-/// request that states a budget of one millisecond is answered its
-/// decision's shed all the same, and not the budget's: asked through the
-/// call, and asked a decision at once on a second engine of the document.
-///
-/// The decision behind a pick is given the whole budget, and its call
-/// counts the budget from the instant read ahead of the pick. An ask
-/// behind a pick whose call began five milliseconds ago states the whole
-/// millisecond to its decision, and any later ask of that call is shed
-/// under `budget`.
+/// Even if the pick uses up the budget, the first decision still gets it in full.
+/// Later asks count elapsed time from before the pick.
 #[test]
 fn a_budget_is_counted_from_ahead_of_the_pick() {
     let shed = |reason, emptied_by| Unplaced::Shed {
@@ -470,11 +406,7 @@ fn a_budget_is_counted_from_ahead_of_the_pick() {
     assert_eq!(*budgets.lock(), [1_000], "no decision for a spent budget");
 }
 
-/// A plain request that states a route's rule is asked a decision at once
-/// under a document that asks a place first too: where its rule is asked is
-/// its call's asks' to say. Under each of the three presets one pick
-/// decides, the rule takes the last two workers of four: twelve requests
-/// land on those two, and the rule is asked for each.
+/// Even with `SingleFirst::Place`, a ruled first attempt goes straight to the decision path.
 #[test]
 fn a_request_that_states_a_rule_is_asked_a_decision() {
     for name in ["round_robin", "random", "passthrough"] {

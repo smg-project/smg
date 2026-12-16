@@ -127,6 +127,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
 An admission states load limits, rate limits or both.
 An SMG gateway, the standalone service and a host that links the library run one that is on.
+Its queues and counts read the same [priority after the tenant's cap](docs/policy-spec.md#tenants) as the binding.
 
 Under `mode: count-only` the engine judges and counts, and holds no request.
 Under `count-only` at the whole `share` a judged request books no part of a load limit ahead of its send.
@@ -238,9 +239,9 @@ Each refusal that prints "is not in this build" has an item here.
   The sides are read in their names' order, `decode`, `encode`, `prefill`, so a pair's later side is its `prefill`.
   A second one that no binding names and no request can name is refused at its own path too, whatever its rule.
   A `pd-pair` or an `epd` binding that names no canary may name such a profile on a side.
-  Such a document holds one profile that reads who holds a prompt (`prefix-affinity`, `warmup-slice`) for a model's requests, or several that read the same rows.
-  A second one that reads rows of its own is taken by a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), an SMG gateway among them: that host keeps a table of holders for each.
-  The standalone service refuses it at the later of the two bindings.
+  Profiles with `prefix-affinity` or `warmup-slice` share one table of holders per model and side.
+  For `single` bindings, a host that uses `StageRegistry::asking_by_placing_calls`, including an SMG gateway, can keep separate tables.
+  The standalone service refuses different rows at the later binding.
   Each refusal names the path of what stands beside the field.
 
 - Two session keys for the bindings one request can be taken by, under a host that reads a key's sources by the model: not planned.
@@ -275,10 +276,12 @@ Each refusal that prints "is not in this build" has an item here.
   The validator refuses the source where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
   Every host that states the estimate refuses it at `view.routing_key.sources[M].target`.
 
-- A side of a `pd-pair` or an `epd` binding whose profile reads who holds a prompt, beside a match on a fact of the request.
-  The encode side is among them, and the match may stand on any binding of the document.
-  A side whose profile reads a hash ring is refused there too where its binding names a canary, the canary's sides among them.
-  Each refusal names its path.
+- An `epd` side that reads prompt holders when any binding matches on a request fact.
+  Under either `epd` or `pd-pair`, a binding that names a canary still rules out a hash ring on its own sides and the canary's.
+
+- Different holder rows for one model on the same `pd-pair` side.
+  Every host refuses the later binding at `profile.prefill` or `profile.decode`.
+  A matched prefill profile that reads no holders skips the column and tree and records no send.
 
 - A plan chosen by a fact of the request.
   The bindings that can take one model's requests state one plan.
@@ -295,10 +298,9 @@ Each refusal that prints "is not in this build" has an item here.
   A host builds its workers with one default set of thresholds, so a document's bindings say the block's switch once.
   An SMG gateway's routes read one shed word for the process, and its start refuses a document whose bindings differ on either word.
 
-- A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
-  The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.
-  The stock controller says both: its clients' frames state the two facts.
-  An SMG gateway says both, with its priority scheduler on or off.
+- A binding's `match.tenant` under a host whose catalog lacks `StageRegistry::stating_tenants`.
+  The stock controller takes the tenant from its client's frame, and an SMG gateway states its request's tenant.
+  Every catalog accepts `match.priority`.
 
 - A `sent.` term on a load limit of the encoders' pool.
   Every build refuses a load limit of the encoders' pool that names a `sent.` term.
@@ -349,9 +351,8 @@ Each refusal that prints "is not in this build" has an item here.
 - A canary profile that reads cached-block rows another way than its binding's profile.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
 
-- A canary profile with cached-block rows of its own, on a side of a `pd-pair` or an `epd` binding.
-  So is one in a document that matches on a fact of the request, and one beside a `shadow`.
-  The validator refuses each by the canary's path.
+- A canary that needs its own holder column on a `pd-pair` or `epd` side, beside a request match or beside a `shadow`.
+  On a pair side, a different `accounting_ttl_ms` under `source: merged` also fails at `canary.profile.<side>`.
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
@@ -367,8 +368,9 @@ Each refusal that prints "is not in this build" has an item here.
   A controller does not hash a foreign host's text yet.
   It answers such a request `Busy`, as before.
 
-- Cache events from an engine that asks for a key.
-  A worker object's engine connection carries no key, so an engine that asks for a key gives the stock controller no stream.
+- A new gRPC worker that needs an API key.
+  Discovery refuses to share it because following gateways receive no key.
+  A worker registered through `RegisterWorker` gets no key, so an engine requiring one sends no cache events.
   Every replica of the stock controller opens a cache-event stream to each gRPC worker whose row asks for events and names a model.
   A row that a `RegisterWorker` call registered keeps its stream while the active document reads no index.
   A row the controller's discovery made states its word again behind each document applied later, and once more one check interval behind that.
@@ -383,10 +385,10 @@ Each refusal that prints "is not in this build" has an item here.
   Its row turns ready by its registration's connect signal, which a row whose policy turns probes off gets; with its probes on, nothing readies it yet.
   No field of a registration or of a worker object names a gateway yet, so the controller's doors refuse a worker of that wire.
 
-- A probe with a key, but for an HTTP worker the controller's discovery found: its probe carries the worker key of the controller's start.
-  The probe of any other worker carries no API key.
-  An HTTP worker's URL userinfo goes out as Basic authentication, as the HTTP client sends it for every call.
-  A gRPC worker's channel cuts the userinfo, so its probe carries no credential.
+- Only discovered workers receive the controller's key on probes over HTTP or explicit `grpc://`.
+  Replicas check the original discovery address before applying their keys.
+  HTTP sends URL userinfo as Basic authentication on every call.
+  The gRPC channel strips userinfo.
 
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.
@@ -397,9 +399,6 @@ Each refusal that prints "is not in this build" has an item here.
 - A spec store with more than one controller.
   A standby gets its documents from a file only.
   A controller's start refuses a spec store beside a lease that another replica can take, and prints "a standby follows a file's generations alone in this build".
-
-- A leader's worker list copied by a standby under TLS.
-  A standby copies it only where the controllers start without `--tls-cert`.
 
 - A veto of the liveness kind that an SMG gateway says over its link.
   Under a controller the gateway runs no liveness sweep and polls no load, so it holds no such doubt.
@@ -462,14 +461,13 @@ Each refusal that prints "is not in this build" has an item here.
 - A field that needs an ability which the host program has not declared on its stage catalog.
   A Rust program that links the crate declares each ability by a call on its catalog, and the validator refuses a field whose call is missing, by the field's path.
   [What works where](docs/what-works-where.md) says what an SMG gateway and the standalone service take.
-  Three matchers have items of their own above, and print "the tenant matcher", "the priority matcher" and "the uncached-tokens matcher".
-  A tenant's `max_priority` needs `StageRegistry::stating_tenants`, `StageRegistry::stating_priorities` and a build with the `in-process` Cargo feature.
-  Its refusal at `tenants` prints "a tenant's highest band".
+  Two matchers have items of their own above, and print "the tenant matcher" and "the uncached-tokens matcher".
+  A tenant's `priority` or `max_priority` needs a build with the `in-process` Cargo feature and, under any id beside `"*"`, `StageRegistry::stating_tenants`.
+  Its refusal at `tenants` prints "a tenant's priority".
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
-  An admission with a load limit prints "an admission that a binding names, under a host that states no priority band": it needs `StageRegistry::stating_priorities`.
-  That admission's `mode: enforce` prints "an admission in `enforce`, under a host that holds no request": it needs `StageRegistry::holding_requests`.
+  A scheduler's `mode: enforce` needs `StageRegistry::holding_requests` and prints "an admission in `enforce`, under a host that holds no request".
   A per-tenant rate limit needs `StageRegistry::stating_tenants`.
   Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.
   A queue's `order: tenant-fair` prints "an order by tenant, under a host that states no tenant": it needs `StageRegistry::stating_tenants`.
@@ -480,9 +478,11 @@ Each refusal that prints "is not in this build" has an item here.
 - A rate limit in `enforce` whose amount times its admission's `share`, written as a number, is under 1, in an admission that a binding names.
   The refusal prints "a rate limit in `enforce` whose amount times `share` is under 1" at `admissions.NAME.rate_limits[N].mode`.
 
-- A count of hosts on an SMG gateway: the gateway states none in this build.
-  An admission's `share: auto`, written or left out, reads the whole there: the gateway is one host alone, and says so in one line at a document's start.
-  Beneath a controller, a spec that the controller pushes follows the controller's count.
+- A count of hosts for an SMG gateway's own spec under a controller's address (`--grand-central-address`): that spec follows none there.
+  An admission's `share: auto` in it, written or left out, reads the whole for the requests such a gateway decides alone.
+  The gateway is one host alone under it, and says so in one line at a document's start.
+  A spec that the controller pushes follows the controller's count.
+  With no such address, a gateway states its count where it runs a mesh or its Kubernetes discovery names a router selector (`--router-selector`).
 
 - An admission with a load limit that its bindings do not state alike.
   Among the bindings of one plan that take one model's requests, one such admission is named at the most, and its bindings there state the same `labels`.

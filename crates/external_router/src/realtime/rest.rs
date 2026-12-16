@@ -11,9 +11,7 @@ use tracing::error;
 use super::RealtimeLabels;
 use crate::{
     header_utils::extract_auth_header,
-    metrics::{
-        error_reason_for_refused_selection, error_reason_from_status, metrics_labels, Metrics,
-    },
+    metrics::{error_reason_from_status, metrics_labels, Metrics},
     upstream_body,
     worker::ExternalWorker,
 };
@@ -24,7 +22,7 @@ use crate::{
 /// auth, load tracking, metrics, and proxy.
 ///
 /// The caller is responsible for worker selection; this function receives
-/// the pre-selected worker (or an error response).
+/// the preselected worker (or an error response).
 pub async fn forward_realtime_rest(
     labels: RealtimeLabels,
     worker: Result<Arc<dyn ExternalWorker>, Response>,
@@ -48,14 +46,11 @@ pub async fn forward_realtime_rest(
     let worker = match worker {
         Ok(w) => w,
         Err(response) => {
-            Metrics::record_router_error(
-                labels.router,
-                labels.backend,
+            labels.record_refused_selection(
                 metrics_labels::CONNECTION_HTTP,
                 model,
                 endpoint_label,
-                metrics_labels::ERROR_NO_WORKERS,
-                error_reason_for_refused_selection(response.status()),
+                &response,
             );
             return response;
         }

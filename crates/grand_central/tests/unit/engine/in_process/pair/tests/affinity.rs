@@ -1,25 +1,19 @@
-//! What a pair's sides read and write of a prompt and of a key. Who was
-//! sent a prompt and who holds it is read in each side's own column.
-//! Each side reads and writes the record of the prompts sent under its
-//! own word, the prefill's side writes first, and a pick among many
-//! holders leaves no write out. Of each side's key under a sessions rule
-//! the cases read its pin, its claim, its count and when a decision asks
-//! where it is counted, the date of its life and the word its side is
-//! told by.
+//! Each side uses its own list's column. With cache-aware routing on both sides and no
+//! session pin or event index here, a sent prompt stays with its pair across draws, even
+//! on lists of different lengths. Fresh prompts can land on different pairs.
+//! A held prefill has already run. Asking again for the decode neither reads the prefill
+//! column nor records a send to the held prefill.
+//! The gateway's sticky map keys pins by role and selects each role once per pair. A valid
+//! pin below the cap bypasses that role's policy, so its separate record misses the prompt.
+//! For a new pin, the map keeps the role's selection whether the map or the policy chose it.
 
 use super::*;
+use crate::engine::decision::Overlap;
 
-/// A pair's first pick states what its prefill holds of the request
-/// ([`Pick::overlap`](crate::engine::Pick::overlap)), where the
-/// request's own profile reads who holds the prompt at the prefill
-/// phase: with no prompt sent before, a miss of the request's blocks.
-/// The decode asked again states nothing: its prefill ran, and no
-/// column of the prefills is read for it. Neither does a pair whose
-/// prefill side reads no holder, whatever its decode side reads.
+/// Only the first pick can state prefill overlap. When the prefill profile reads holders
+/// here, even a miss reports the prompt's block count.
 #[test]
 fn a_pairs_first_pick_states_what_its_prefill_holds() {
-    use crate::engine::decision::Overlap;
-
     let under = |prefill: &str, decode: &str| {
         let document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
         let spec = AppliedSpec::validate(&document).expect("a valid document");
@@ -49,26 +43,9 @@ fn a_pairs_first_pick_states_what_its_prefill_holds() {
     );
 }
 
-/// The word a pair's pass states by is the lookup's for every model that
-/// a binding names, under every document. The document's own word stands
-/// ahead of the lookup where every binding that can be a model's first
-/// binding of the prefill phase reads who holds a prompt by its own
-/// profile: the bindings up to the first that names every model. A
-/// document one of whose such bindings reads none says no such word: its
-/// pass asks the model's binding. The word is the model's, as the lookup
-/// is, and no request's own. A binding behind the first that names every
-/// model can decide a request only under a document that states a request
-/// field, and there this build's validator leaves no pair a side that
-/// reads holders: the last row pins it. For a model that no binding names
-/// the word answers yes where the lookup answers no, and no pass states
-/// by it: such a request has no pick. A road that asks its lists by the
-/// answer stands on a second word, said where the first is and one of
-/// those bindings names every model: it answers as the lookup for every
-/// model. Each document's row pins where the build says each word.
+/// The model can have holders even when a particular request reads none.
 #[test]
 fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
-    // Whether the build says the passes' word, whether it says the word of
-    // a road that asks its lists by the answer, and the lookup's answer.
     let words = |document: &PolicySpec, model: &str| {
         let spec = AppliedSpec::validate(document).expect("a valid document");
         let rules = spec.engine();
@@ -91,8 +68,6 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     );
     let drawn = presets("round_robin");
     assert_eq!(words(&drawn, "any"), (false, false, false), "none reads");
-    // Two pair bindings: the models named `plain-*` take a prefill profile
-    // that is drawn, and every other model one that reads holders.
     let mixed = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
@@ -114,11 +89,8 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
         "its own is drawn"
     );
     assert_eq!(words(&mixed, "any"), (false, false, true), "its own reads");
-    // One binding that reads, and none that names every model: a model
-    // outside its pattern has no binding. The passes' word is said all the
-    // same and answers yes for that model, which no pass states by: its
-    // request has no pick. The word of a road that asks its lists by the
-    // answer is not said, and answers as the lookup for that model too.
+    // With a single reading binding and no catch-all, an unbound model gets no pick.
+    // `states_prefill` can therefore say yes, but the list lookup must still say no.
     let only = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
@@ -143,13 +115,6 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
     assert!(!rules.profile_reads_affinity(unnamed, Phase::Prefill));
     assert!(rules.states_prefill(unnamed), "the passes' word");
     assert!(!rules.reads_holders_at_prefill(unnamed), "the lists' word");
-    // The document that would say the word beside a request field: the
-    // first binding names every model, asks a header and reads holders,
-    // and a drawn pair stands behind it for a request without the header.
-    // The build's walk ends at the first, and the lookup would answer by
-    // it too. This build's validator refuses the document: no pair's side
-    // reads who holds a prompt beside a request field. A build that admits
-    // it turns this row to each word's equality with the lookup.
     let asking = r#"{
           "apiVersion": "smg.policy/v1",
           "generation": 1,
@@ -167,17 +132,13 @@ fn the_documents_word_of_its_prefills_holders_is_the_lookups() {
           ]
         }"#;
     let asking: PolicySpec = serde_json::from_str(asking).expect("a document of this build");
-    let refused = AppliedSpec::validate(&asking).err();
-    let refused = refused.map(|refusal| format!("{refusal:?}"));
-    let named = |text: &str| text.contains("bindings[0].profile.prefill");
-    assert!(refused.as_deref().is_some_and(named), "{refused:?}");
+    assert_eq!(words(&asking, MODEL), (true, true, true));
+    let host = host_of(asking, 2, 2);
+    let plain = host.decide(&OPEN, 1, None);
+    assert_eq!(plain.pick().expect("a pair").overlap(), Overlap::NONE);
+    assert_eq!(column_lengths(), [0, 0], "the request has no x-tier header");
 }
 
-/// Under `cache_aware` on both sides, a prompt sent to a pair goes to
-/// that pair again under any draw: each side reads its own list's
-/// column of who was sent the prompt, and its pick is written behind
-/// it. Prompts nobody was sent are placed by their draws, on more than
-/// one pair.
 #[test]
 fn a_prompt_sent_to_a_pair_goes_to_that_pair_again() {
     let host = host_under("cache_aware", "cache_aware");
@@ -196,9 +157,6 @@ fn a_prompt_sent_to_a_pair_goes_to_that_pair_again() {
     assert!(fresh.len() > 1, "{fresh:?}");
 }
 
-/// The decode asked again behind a held prefill reads the decodes'
-/// column: it goes to the decode its prompt was sent to, under any
-/// draw.
 #[test]
 fn the_decode_asked_again_goes_to_the_decode_its_prompt_was_sent_to() {
     let host = host_under("cache_aware", "cache_aware");
@@ -211,10 +169,6 @@ fn the_decode_asked_again_goes_to_the_decode_its_prompt_was_sent_to() {
     }
 }
 
-/// The decode asked again writes no prefill's record. Behind a held
-/// prefill that is not the one its prompt was sent to, it goes to the
-/// prompt's decode, and the prompt's next first decisions still go to
-/// the pair it was sent to, under any draw.
 #[test]
 fn the_decode_asked_again_writes_no_prefill() {
     let host = host_under("cache_aware", "cache_aware");
@@ -232,8 +186,7 @@ fn the_decode_asked_again_writes_no_prefill() {
     }
 }
 
-/// A host's indexes of cache events: one chain index for every model,
-/// of blocks of the sixteen tokens [`prompt`] hashes by.
+/// The shared index's block size must match `prompt` (16 tokens).
 struct Indexes(Arc<ChainIndex>);
 
 impl overlap::CacheIndexes for Indexes {
@@ -247,8 +200,7 @@ impl overlap::CacheIndexes for Indexes {
 }
 
 /// The host's index of cache events holds a block of another prompt for every decode.
-fn decodes_with_blocks() -> Host {
-    let host = host_under("round_robin", "cache_aware");
+pub(super) fn index_decodes(host: &Host) {
     let index = Arc::new(ChainIndex::new());
     for (at, decode) in host.decodes.iter().enumerate() {
         let number = index.intern_worker(decode.url()).expect("a number");
@@ -264,25 +216,16 @@ fn decodes_with_blocks() -> Host {
         stored.expect("the block is stored");
     }
     host.engine.affinity().set_indexes(Arc::new(Indexes(index)));
-    host
 }
 
-/// A document that turns a side's word of the record is read by the
-/// pair's next decision, inside the second a list's table stands. The
-/// word is read once a table, and the table is of the list's value,
-/// which is made under one applied document and read under it alone.
-/// Every decision here is made at one instant, so a table that stood
-/// across the apply would be read by each of them. Under the first
-/// document the pair's decode profile reads cache events too: the index
-/// holds a block for every decode, the side reads no record, and a
-/// prompt the index holds for no decode takes its draws. The next
-/// document's decode profile reads sent prefixes alone: its first
-/// decision writes the prompt's decode, and the prompt stays there.
+/// A list caches its record policy per spec. Fixed time rules out the one-second refresh.
+/// With every decode indexed here, switching to the predictor alone enables recording.
 #[test]
 fn a_document_that_turns_a_sides_word_is_read_by_the_next_decision() {
     use crate::document::spec::{AffinitySource, ScoreSpec, ScoreStage};
 
-    let host = decodes_with_blocks();
+    let host = host_under("round_robin", "cache_aware");
+    index_decodes(&host);
     let sent = prompt(&host, 1_000);
     let now = Instant::now();
     let decode = |seed| {
@@ -313,9 +256,6 @@ fn a_document_that_turns_a_sides_word_is_read_by_the_next_decision() {
     }
 }
 
-/// Each side's column is its own list's, whatever the lists' sizes:
-/// over two prefills and four decodes a prompt sent to a pair goes to
-/// that pair again under any draw.
 #[test]
 fn a_prompt_stays_with_its_pair_over_lists_of_two_sizes() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -328,8 +268,7 @@ fn a_prompt_stays_with_its_pair_over_lists_of_two_sizes() {
     }
 }
 
-/// The maker of a host that counts a key's requests by the decisions it
-/// holds: the count stands under the session's number.
+/// Hosts that count held decisions use a separate session number per side.
 struct ByNumber<'a>(Asks<'a>);
 
 impl RequestMaker for ByNumber<'_> {
@@ -352,12 +291,8 @@ impl LendsLists for ByNumber<'_> {
     }
 }
 
-/// The key of the capped cases' request, in the clear.
 const TALK: &str = "talk-1";
 
-/// A host of `prefills` and `decodes` workers under the pair of the
-/// stock sessions presets and a rule with the in-flight cap `cap`,
-/// which places a key on the worker with the fewest requests.
 fn ruled_host(cap: u16, prefills: usize, decodes: usize) -> Host {
     use crate::document::spec::Assignment;
 
@@ -371,14 +306,11 @@ fn ruled_host(cap: u16, prefills: usize, decodes: usize) -> Host {
     host_of(document, prefills, decodes)
 }
 
-/// [`ruled_host`] under an in-flight cap of two.
 fn capped_host(prefills: usize, decodes: usize) -> Host {
     ruled_host(2, prefills, decodes)
 }
 
-/// The name each side of [`TALK`]'s request is counted under where the
-/// session's number names the count: the prefill side's, then the
-/// decode side's.
+/// Count names for `TALK` in prefill, decode order.
 fn numbers() -> [String; 2] {
     let facts = RequestFacts {
         session_key: Identity::plain(TALK),
@@ -396,22 +328,10 @@ fn counted_on(worker: &Arc<dyn Worker>, name: &str, count: usize) {
     }
 }
 
-/// Under a capped sessions rule each side of a pair reads the count of
-/// its key's requests on a worker's object, under the name the
-/// request's maker states for that side's session. A maker that says
-/// nothing is of a host whose own guard counts: the key's text names
-/// both sides. A maker of a host that counts by the decisions it holds
-/// says the session's number, and each side keeps a session of its
-/// own: the prefills' count stands under the prefill side's number and
-/// the decodes' under the decode side's. A side whose pin carries the
-/// cap under its own name hands the key on, and a count under any
-/// other name is no count of that side's key.
+/// At the cap, only the maker's name for this side's key counts on the pinned worker.
+/// By default the host's guard counts both sides under the key text.
 #[test]
 fn a_pairs_sides_read_their_keys_count_under_the_name_the_maker_states() {
-    /// The key's first pair is placed and both its sides dispatched,
-    /// two requests of the key are counted on each side's worker
-    /// under that side's name of `names`, the prefills' first, and
-    /// the key's next pair is decided: each side's verdict.
     fn next(
         host: &Host,
         maker: &impl LendsLists,
@@ -454,29 +374,15 @@ fn a_pairs_sides_read_their_keys_count_under_the_name_the_maker_states() {
     assert_eq!(decided(false, numbers), kept, "no count of a guard's");
     assert_eq!(decided(true, numbers), handed_on, "the held decisions'");
     assert_eq!(decided(true, [TALK; 2]), kept, "no held decision's count");
-    // Each side under its own session's number: the other side's is no
-    // count of its key.
     let crossed = [numbers[1], numbers[0]];
     assert_eq!(decided(true, crossed), kept, "the other side's number");
 }
 
-/// A decode asked again under a capped rule reads its key's count as
-/// its first decision does, under the name the request's maker states.
-/// A host that counts the request on its first decode across the call
-/// says so, and its guard counts under the request's key: that
-/// decode's record is read with one of the key's requests less. One
-/// other request of the key there leaves the request on its decode
-/// under a cap of two, and two hand it on. A host that says nothing is
-/// read as it counts: the request is one of the key's there. A host
-/// that counts by the decisions it holds is read under the decode
-/// side's number.
+/// On retry, `counted_on_decode` discounts this request from the same key's count on the
+/// original decode. Without that flag the count includes it when counted under that name.
 #[test]
 fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
-    /// A pair's request is decided with its decode sent later, and
-    /// its prefill dispatched. `others` requests of the key stand on
-    /// the decode it chose, under `name`, and the host's guard counts
-    /// the request itself there under the key's text. The decode is
-    /// asked again: whether it stands, and the side's verdict.
+    /// The guard counts this request under the key text. Only the others use `name`.
     fn again(by_number: bool, counted: bool, name: &str, others: usize) -> (bool, DecodeVerdict) {
         let (host, classes) = (capped_host(1, 3), every(1, 3));
         let mut asks = host.asks(&classes, true);
@@ -525,13 +431,8 @@ fn a_decode_asked_again_reads_its_keys_other_requests_on_its_first_decode() {
     );
 }
 
-/// A decode asked again takes the key's pin with it from the first claim
-/// of its own pair alone. A key that idled out behind a pair's first
-/// decision starts over, and a second request of the key that claims the
-/// same decode holds a claim of its own. The first pair's decode, asked
-/// again, then claims its decode behind that claim, and its dispatch
-/// leaves both: the key's next request follows the second request's
-/// decode, though it is the busier of the two by then.
+/// A decode call can move the pin from its own pair's first claim only. After idle expiry,
+/// dispatch must preserve another request's new claim on the same worker.
 #[test]
 fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let pair = PolicySpec::pair_presets("manual", "manual");
@@ -555,23 +456,18 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     let claimed = |decode: usize| ((0, decode), DecodeVerdict::CLAIMED);
     let now = Instant::now();
     let later = now + Duration::from_secs(3);
-    // The first pair claims the one decode that is ready.
     host.decodes[1].set_status(WorkerStatus::NotReady);
     let mut first = decided(now);
     assert_eq!(verdict(first.decision()), claimed(0), "the first claim");
     first.dispatched(now);
-    // Past the key's idle time a second request claims that decode anew.
     let second = decided(later);
     assert_eq!(verdict(second.decision()), claimed(0), "the second claim");
-    // The first pair's decode, asked again, lands on the other decode and
-    // claims it.
     host.decodes[0].set_status(WorkerStatus::NotReady);
     host.decodes[1].set_status(WorkerStatus::Ready);
     let again = *first.decide_decode_under(&asks, later).expect("a decision");
     assert_eq!(verdict(&again), claimed(1), "the call's claim");
     first.dispatched_decode(later);
-    // The key's next request, with the first decode ready again and the
-    // busier of the two: the load alone would take the call's decode.
+    // Load alone would favor the decode chosen by the call.
     host.decodes[0].set_status(WorkerStatus::Ready);
     for _ in 0..8 {
         host.decodes[0].increment_load();
@@ -584,15 +480,11 @@ fn a_decode_asked_again_leaves_the_claim_of_a_later_request_of_its_key() {
     );
 }
 
-/// A pair's decision asks its request's maker where the key's requests
-/// are counted under a document that reads the count, once a decision,
-/// and under no other: a rule with no cap asks nothing, and neither
-/// does a binding with no rule.
+/// When the spec reads session counts, a pair asks the maker once per decision for both sides.
 #[test]
 fn a_pairs_decision_asks_where_a_key_is_counted_under_a_capped_rule_alone() {
     use std::cell::Cell;
 
-    /// A maker that counts how often it is asked.
     struct Asked<'a>(Asks<'a>, Cell<u32>);
 
     impl RequestMaker for Asked<'_> {
@@ -632,13 +524,8 @@ fn a_pairs_decision_asks_where_a_key_is_counted_under_a_capped_rule_alone() {
     assert_eq!(asked(&Host::of(1, 1)), 0, "no rule");
 }
 
-/// A pick of a decode that holds the whole prompt, among however many
-/// holders, moves no count of writes left out through the pair's own
-/// decision: the decode side's write is handed the decode side's
-/// column. Ten decodes are each sent the prompt once. Then, while a
-/// reader holds the record, a thread of its own picks the ninth and the
-/// tenth and ends: a write it had kept would be left out there, as the
-/// write of a prompt no decode was sent is.
+/// For either side, the full column identifies repeat holders past the eight kept rows.
+/// With the record held until thread exit, a pending write would count as left out.
 #[test]
 fn a_pick_of_a_ninth_decode_holder_leaves_nothing_out() {
     let pair = PolicySpec::pair_presets("round_robin", "cache_aware");
@@ -671,21 +558,14 @@ fn a_pick_of_a_ninth_decode_holder_leaves_nothing_out() {
         affinity.left_out()
     };
     assert_eq!(left_out_behind(&sent, &[8, 9]), 0);
-    // The count is live in this setup: every block of a prompt no
-    // decode was sent is still to add, and its write meets the reader.
+    // A cold prompt must leave a write pending under the same lock.
     assert_eq!(left_out_behind(&prompt(&host, 2_000), &[9]), 1);
 }
 
-/// The prefill side's twin of the case above: the prefill side's write
-/// is handed the prefill side's column. Ten prefills are each sent the
-/// prompt once, each decision held to its one place of the prefill
-/// list. Then, while a reader holds the record, a thread of its own
-/// picks the ninth and the tenth and ends, and no write is left out.
 #[test]
 fn a_pick_of_a_ninth_prefill_holder_leaves_nothing_out() {
     let pair = PolicySpec::pair_presets("cache_aware", "round_robin");
     let host = host_of(pair.expect("the pair presets"), 10, 2);
-    // One instant for every decision: the list's table is read once.
     let now = Instant::now();
     let classes = every(host.prefills.len(), host.decodes.len() as u32);
     let decide_at = |sent: &PromptHashes, prefill: u32| {
@@ -714,16 +594,12 @@ fn a_pick_of_a_ninth_prefill_holder_leaves_nothing_out() {
         affinity.left_out()
     };
     assert_eq!(left_out_behind(&sent, &[8, 9]), 0);
-    // The count is live here too: a prompt no prefill was sent has
-    // every block still to add, and its write meets the reader.
     assert_eq!(left_out_behind(&prompt(&host, 2_000), &[9]), 1);
 }
 
 /// Who placed a side, and whether its rule keeps it from the profile.
 type SideWord = (PlacedBy, bool);
 
-/// Each side's word of `decision`: the prefill side's, then the decode
-/// side's.
 fn side_words(decision: &Decision) -> [SideWord; 2] {
     let pick = decision.pick().expect("a pick");
     let decode = first_target(decision).pair.expect("a pair").decode_placing;
@@ -745,13 +621,9 @@ enum Sent {
     Later,
 }
 
-/// The words a stage hears of a pair's side: each word and its side.
 type SideWords = Vec<(&'static str, Side)>;
 
-/// The request of `key` served through its guard as its host serves
-/// it: decided, its prefill dispatched, its decode sent as `sent` says
-/// and both sides ended. The two places, each side's word as the
-/// guard's pick states it behind every call, and what the stages heard.
+/// Returns the selected pair, each side's placement after any decode call, and stage events.
 fn served(host: &Host, key: u64, sent: Sent) -> ((usize, usize), [SideWord; 2], SideWords) {
     let classes = every(host.prefills.len(), host.decodes.len() as u32);
     let mut asks = host.asks(&classes, !matches!(sent, Sent::Together));
@@ -773,37 +645,14 @@ fn served(host: &Host, key: u64, sent: Sent) -> ((usize, usize), [SideWord; 2], 
     (places, words, heard.collect())
 }
 
-/// Each side of a pair is told to the stages by its own word, through
-/// the engine's entries and a guard's words. A key's first pair is the
-/// stages' on both sides. Its next follows both pins and is the
-/// rule's on both. With the worker of its prefill pin down, the stages
-/// place the prefill beside a decode the rule placed, and the other
-/// way round with the worker of its decode pin down. Under the rule's
-/// word `untold` a stage hears the issue and the dispatch of a side
-/// the stages placed and of no side the rule placed alone, and the end
-/// of both. Under its default word a stage hears every word. The case's
-/// stage names all four words: the engine tells a stage a word only
-/// where the stage names it (`Lifecycle::hears`).
-///
-/// So it is for a decode sent with its prefill, for one decided again
-/// behind its prefill, and for one sent there with no call. A decode
-/// the stages placed at the pair's first decision stays the stages'
-/// where it is decided again: the call follows the claim that decision
-/// made for the key, and places nothing. The pick the guard keeps
-/// behind the call states the first decision's word of the prefill
-/// side.
-///
-/// A gateway's sticky map tags a key by its role
-/// (`model_gateway/src/policies/registry.rs:762-769`) and selects a
-/// pair's two roles apart, each once a request
-/// (`model_gateway/src/routers/common/placement.rs:3026`, `:3088`): a
-/// role whose pin stands under its cap asks its policy nothing
-/// (`registry.rs:794-797`), beside a role its policy places.
+/// If the call follows the pair's own claim for a decode placed by the stages, it makes
+/// no new placement. The guard keeps the original placement of both sides.
 #[test]
 fn a_guard_tells_each_side_of_a_pair_by_the_sides_own_word() {
     let (prefill, decode) = (Side::Prefill, Side::Decode);
     let stages: SideWord = (PlacedBy::Stages, false);
-    // What a stage hears of a request whose sides state `words`.
+    // For subscribed events, `Untold` hides issue and dispatch on sides placed by the rule
+    // alone. Completion still reaches the stage. The default (`Told`) passes all three.
     let heard = |sent: Sent, words: [SideWord; 2]| -> SideWords {
         let told = match sent {
             Sent::Together => [
@@ -834,8 +683,6 @@ fn a_guard_tells_each_side_of_a_pair_by_the_sides_own_word() {
             .flat_map(|down| ways.map(|sent| (down, sent)));
         for (nth, (down, sent)) in cases.enumerate() {
             let case = format!("{kept:?}, {down:?} down, {sent:?}");
-            // A key of the case's own: the stages place its first
-            // pair, which pins it on both sides.
             let key = 100 + nth as u64;
             let (pinned, words, told) = served(&host, key, sent);
             assert_eq!(words, [stages; 2], "{case}: a new key");
@@ -852,8 +699,6 @@ fn a_guard_tells_each_side_of_a_pair_by_the_sides_own_word() {
             if let Some(worker) = gone {
                 worker.set_status(WorkerStatus::Ready);
             }
-            // The rule follows a pin that stands, and the stages place
-            // the side whose pin's worker is down.
             let by = |side: Side| if down == Some(side) { stages } else { ruled };
             assert_eq!(words, [by(prefill), by(decode)], "{case}");
             assert_eq!(told, heard(sent, words), "{case}");
@@ -867,15 +712,7 @@ fn a_guard_tells_each_side_of_a_pair_by_the_sides_own_word() {
     }
 }
 
-/// The session table hears the dispatch of a side its rule keeps from
-/// the profile. Under a rule whose own assignment places a new key,
-/// both sides of the key's first pair are the rule's, and no stage
-/// hears their issue or their dispatch. The host takes the pick's
-/// second target, the other decode: the decode's dispatch pins the key
-/// there, and the key's next pair follows it.
-///
-/// A gateway's sticky map keeps the worker a key's request went to,
-/// whoever placed it (`model_gateway/src/policies/registry.rs:832-841`).
+/// Even under `Untold`, dispatch pins the decode actually taken, including a second target.
 #[test]
 fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
     let host = kept_host(Assignment::MinLoad, RulePlaced::Untold);
@@ -904,12 +741,7 @@ fn the_session_table_hears_the_dispatch_of_a_side_kept_from_the_profile() {
     assert_eq!((words, heard), ([ruled; 2], ends.to_vec()));
 }
 
-/// A guard's decode call dates the claim it makes by its pair's lease.
-/// The pair's first decision claims a decode for the key, and that
-/// decode is down at the call, a second later: the call claims the
-/// other decode. The guard's release for a refused commit is told under
-/// the pair's lease and takes the call's claim back. The key's next
-/// pair follows the decode the first decision claimed.
+/// Release after a failed commit must undo the call's claim under the original pair lease.
 #[test]
 fn a_guards_decode_call_claims_under_its_pairs_lease() {
     let mut document = kept_document("round_robin", Assignment::Delegate, RulePlaced::Told);
@@ -939,17 +771,8 @@ fn a_guards_decode_call_claims_under_its_pairs_lease() {
     assert_eq!(next.1, first.1, "the call's claim left with its release");
 }
 
-/// A decode call that follows a pin hands the session table its pair's
-/// lease date through each of its two entries. One is a guard's call,
-/// and the other issues no lease. The pair's first decision is older than
-/// the key's idle time by the call. Another request began the key's new
-/// life and was served, and the call follows that pin.
-///
-/// A word under the pair's lease is then of that life, and a word one
-/// microsecond older is not.
-///
-/// A gateway's sticky map pins a decode where that role's selection
-/// picks it (`model_gateway/src/policies/manual.rs:322-368`).
+/// When either decode entry follows a pin from a new session after idle expiry, the table
+/// accepts dispatch at the original pair's lease date but rejects it one microsecond earlier.
 #[test]
 fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
     for leased in [true, false] {
@@ -961,15 +784,12 @@ fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
         let classes = every(2, 2);
         let mut asks = host.asks(&classes, true);
         asks.0.facts.session_key = Identity::hashed(7);
-        // The pair's first decision, and its prefill's dispatch.
         let now = Instant::now() + Duration::from_secs(1);
         let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
         let mut guard = guard.expect("a decision");
         guard.dispatched(now);
         let issued = guard.lease().expect("the pair's lease").lease.issued_micros;
         assert_ne!(issued, 0, "the lease states its instant");
-        // The key idles out. Another request of the key begins its new
-        // life and is served.
         let later = now + Duration::from_secs(10);
         let other = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, later);
         let mut other = other.expect("a decision");
@@ -979,7 +799,6 @@ fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
             .pair
             .expect("a pair")
             .decode_id;
-        // The first request's decode call follows that pin.
         let call = later + Duration::from_secs(1);
         let again = if leased {
             *guard.decide_decode_under(&asks, call).expect("a decision")
@@ -1005,13 +824,11 @@ fn a_decode_call_that_follows_a_pin_dates_its_keys_life_through_each_entry() {
     }
 }
 
-/// One decision of a pair for the prompt `hashes`, drawing by `seed`:
-/// the pair's first, or the decode's again behind `held`.
 fn decide_prompt(host: &Host, hashes: &PromptHashes, seed: u64, held: Option<&Target>) -> Decision {
     decide_prompt_at(host, hashes, seed, held, Instant::now())
 }
 
-/// [`decide_prompt`] at the instant `now`.
+/// With `held`, decide only the decode behind that prefill.
 fn decide_prompt_at(
     host: &Host,
     hashes: &PromptHashes,
@@ -1026,9 +843,6 @@ fn decide_prompt_at(
     lists.decide(&host.engine, None, now, &mut request, held)
 }
 
-/// A side reads its own list's column and no other's: with
-/// `cache_aware` on the prefills and `round_robin` on the decodes, a
-/// prompt's prefill stays and its decodes take their turns.
 #[test]
 fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
     let host = host_under("cache_aware", "round_robin");
@@ -1043,21 +857,16 @@ fn a_side_that_reads_no_affinity_keeps_its_own_rule() {
     assert_eq!(decodes.len(), 4, "{decodes:?}");
 }
 
-/// How many entries each of the calling thread's two columns shows, the
-/// prefills' first, as its last decision of a pair left them.
-fn column_lengths() -> [usize; 2] {
+/// Lengths left on this thread by its last pair decision, prefill first.
+pub(super) fn column_lengths() -> [usize; 2] {
     BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
         columns.each_ref().map(|column| column.rows().len())
     })
 }
 
-/// A side whose phase reads no affinity is shown an empty column: its fill
-/// stops at one test. The side that reads holds an entry a worker of its
-/// list. The first three decisions run on one thread: each side's column
-/// goes from read to not read once, and what the decision before left in
-/// it is shown no more. A pair that its two draws decide runs no fill, and
-/// shows both columns empty behind a decision that filled both.
+/// A side reading affinity gets one row per worker here. A skipped fill must hide old
+/// rows on the same thread, even when both sides draw and neither fills a column.
 #[test]
 fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
     for (prefill, decode, lengths) in [
@@ -1080,9 +889,6 @@ fn a_side_that_reads_no_affinity_keeps_an_empty_column() {
     assert_eq!(column_lengths(), [0, 0], "a pair its draws decide");
 }
 
-/// The decode asked again is handed no column of the prefills: the one
-/// its thread's decision before it filled is shown no more, and the
-/// decodes' is filled for it.
 #[test]
 fn the_decode_asked_again_is_handed_no_column_of_the_prefills() {
     let host = host_under("cache_aware", "cache_aware");
@@ -1094,12 +900,8 @@ fn the_decode_asked_again_is_handed_no_column_of_the_prefills() {
     assert_eq!(column_lengths(), [0, 4]);
 }
 
-/// A pair's two sides write one model's record, the prefill's side ahead
-/// of the decode's. Under a record held to one placement the prefill's
-/// write takes that placement, and the decode's write of the same block
-/// finds it taken and gives its worker none. So the prompt's next pair
-/// reads the prefills' column holding the prompt, and the decodes'
-/// holding none of it.
+/// Prefill writes first to the shared model record. At a one-placement limit, the same
+/// block cannot also claim a place for the decode.
 #[test]
 fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
     let mut document =
@@ -1112,7 +914,6 @@ fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
     let seeds = HashSeeds::PLAIN;
     let sent = PromptHashes::under_document(&spec, Some(16), Some(&tokens), None, seeds);
     host.picked(&decide_prompt(&host, &sent, 1, None));
-    // The prompt's next pair reads what each side's record holds of it.
     host.picked(&decide_prompt(&host, &sent, 2, None));
     let recorded = BUFFERS.with(|buffers| {
         let columns = &buffers.borrow().columns;
@@ -1123,9 +924,6 @@ fn a_pairs_prefill_is_recorded_ahead_of_its_decode() {
     assert_eq!(recorded, [1, 0]);
 }
 
-/// Asserts that under `host` a prompt's decode stays while its prefills
-/// take their turns, and that the decode asked again behind a held
-/// prefill is the prompt's too.
 fn the_decode_stays_and_the_prefills_turn(host: &Host) {
     let sent = prompt(host, 1_000);
     let (prefill, decode) = host.picked(&decide_prompt(host, &sent, 1, None));
@@ -1141,19 +939,14 @@ fn the_decode_stays_and_the_prefills_turn(host: &Host) {
     assert_eq!(prefills.len(), 4, "{prefills:?}");
 }
 
-/// The mirror of `a_side_that_reads_no_affinity_keeps_its_own_rule`,
-/// where the decode alone reads: with `round_robin` on the prefills and
-/// `cache_aware` on the decodes, a prompt's decode stays and its prefills
-/// take their turns. The decode's pick is written and none for the
-/// prefill.
+/// Only the decode writes a sent prefix in this pair.
 #[test]
 fn a_decode_that_reads_alone_keeps_its_prompts_decode() {
     the_decode_stays_and_the_prefills_turn(&host_under("round_robin", "cache_aware"));
 }
 
-/// The stock pair document over `policy` on both sides, under a
-/// sessions rule with no cap: `assignment` places a new key, and
-/// `kept` is the rule's word of a request it places.
+/// The stock sessions rule is uncapped. `assignment` places new keys and `kept` controls
+/// whether the profile sees requests the rule places alone.
 pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::pair_presets(policy, policy).expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
@@ -1164,9 +957,7 @@ pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlac
     document
 }
 
-/// A host of two workers a side under [`kept_document`] over round
-/// robin, its decode profile picking through a stage that keeps what
-/// it hears.
+/// The decode picker subscribes to all four lease events via `Lifecycle::hears`.
 fn kept_host(assignment: Assignment, kept: RulePlaced) -> Host {
     let heard = Arc::new(Mutex::new(Vec::new()));
     let words = Arc::clone(&heard);
@@ -1182,14 +973,8 @@ fn kept_host(assignment: Assignment, kept: RulePlaced) -> Host {
     Host::under((spec.expect("a valid document"), heard), 2, 2)
 }
 
-/// A decode call that states a verdict of its key hands the session
-/// table its pair's lease date, with a claim and with none. The side's
-/// dispatch is told under that lease, and it is then written into the
-/// life the call read. A decode that states no verdict hands the table
-/// nothing, and neither does a lease that states no instant.
-///
-/// A gateway's sticky map pins a decode where that role's selection
-/// picks it (`model_gateway/src/policies/manual.rs:322-368`).
+/// With or without a claim, a verdict passes the pair's lease date to the session the call
+/// read. Zero leaves the oldest reader's date unchanged. No verdict means no key lookup.
 #[test]
 fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
     let (id, pinned) = (WorkerId, SessionVerdict::Pinned);
@@ -1205,7 +990,6 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
         rule_placed: RulePlaced::Told,
         sides: Default::default(),
     };
-    // The call's pick: the held prefill (worker 1) with decode 102.
     let call = |verdict: SessionVerdict| {
         let mut prefill = Targets::new();
         prefill.push(Target {
@@ -1224,10 +1008,8 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
             ..Pick::default()
         })
     };
-    // The call decides at 5,000. Its pair's lease is of 10, or states no
-    // instant. Another request began the key's life at 4,000 and was
-    // served on decode 102. The call follows that pin, and its send
-    // lands on decode 101.
+    // Times are in microseconds. A dispatch at 10 can update the session begun at 4,000
+    // only if the call at 5,000 passes on the lease date.
     let rows = [
         (pinned, 10, [id(101), id(102)]),
         (SessionVerdict::Respill, 10, [id(101), id(102)]),
@@ -1243,7 +1025,6 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
         let key = decode_session(&facts);
         table.lookup(key, 4_000, &rule);
         table.dispatched(key, pinned, id(102), 4_000);
-        // A decode that states no verdict never asks for its key.
         let asked = Cell::new(false);
         let made = || {
             asked.set(true);
@@ -1256,8 +1037,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
         table.dispatched(key, pinned, id(101), 10);
         assert_eq!(table.pins(key), Some(pins), "{verdict:?} under {lease}");
     }
-    // The call begins a key's life at 5,000 and claims decode 102. Its
-    // send lands on decode 101 under the lease's date: the claim goes.
+    // Dispatch to 101 under the pair's lease must retire the call's claim on 102.
     let facts = RequestFacts {
         now_micros: 5_000,
         ..keyed()
@@ -1273,27 +1053,8 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
     assert_eq!(table.pins(key), Some([id(101), id(0)]), "with a claim");
 }
 
-/// Each side's record of sent prefixes keeps where a prompt went by
-/// the side's own word. A key is pinned on both sides, and its next
-/// request states a prompt nobody was sent: the rule follows a pin
-/// that stands, and the stages place a side whose pin's worker is
-/// down. The prompt then comes with no key. On a side the stages
-/// placed it goes back to the worker it went to, and so it does on
-/// every side under the rule's default word. On a side the rule keeps
-/// from the profile the record took nothing: the prompt is placed
-/// anew, and of sixteen prompts some go elsewhere.
-///
-/// The pick states what its prefill holds of the prompt by the prefill
-/// side's word alone: under the word that keeps a request from the
-/// profile it states nothing where the rule placed the prefill,
-/// whatever placed the decode, and it states it where the stages placed
-/// the prefill beside a decode the rule placed.
-///
-/// A gateway's policy is asked nothing behind a pin its sticky map
-/// followed, so its record never sees that prompt
-/// (`model_gateway/src/policies/registry.rs:794-797`), and each role's
-/// policy keeps a record of its own
-/// (`model_gateway/src/routers/common/placement.rs:2827-2828`).
+/// A keyless repeat isolates the record from the pin. Here a side placed by the rule under
+/// `Untold` records no send, so the repeat may draw a different worker.
 #[test]
 fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
     const PROMPTS: u32 = 16;
@@ -1304,8 +1065,6 @@ fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
         let document = kept_document("cache_aware", Assignment::Delegate, kept);
         let host = host_of(document, 4, 4);
         let classes = every(4, 4);
-        // The places of one decision of the prompt `hashes`, under
-        // `key` where one is given.
         let decide = |hashes: &PromptHashes, seed: u64, key: Option<u64>| {
             let Asks(mut request, lists, _) = host.asks(&classes, false);
             request.facts = RequestFacts {
@@ -1319,7 +1078,6 @@ fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
             let stated = decision.pick().is_some_and(|pick| pick.overlap().of != 0);
             (host.picked(&decision), stated)
         };
-        // How many prompts went back to their worker, a side.
         let mut back = [0; 2];
         for at in 0..PROMPTS {
             let (key, seed) = (Some(500 + u64::from(at)), u64::from(at));
@@ -1340,8 +1098,7 @@ fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
             let stayed = (went.0 == pinned.0, went.1 == pinned.1);
             let stands = (down != Some(Side::Prefill), down != Some(Side::Decode));
             assert_eq!(stayed, stands, "{case}: prompt {at}");
-            // The statement is the prefill side's: the stages placed
-            // that side under the default word, or with its pin down.
+            // An `Untold` prefill suppresses overlap regardless of who placed the decode.
             let prefill_told = kept == RulePlaced::Told || down == Some(Side::Prefill);
             assert_eq!(stated, prefill_told, "{case}: prompt {at}: stated");
             let (next, _) = decide(&sent, seed + 1, None);
@@ -1358,20 +1115,13 @@ fn each_sides_record_keeps_a_prompt_by_the_sides_own_word() {
     }
 }
 
-/// The decode asked again takes the decode side's word of the pair that
-/// holds it ahead of its side's write, which asks that word. A key's pin
-/// is followed under a rule that keeps what it places from the profile.
-/// The decode is then asked again behind that pair with no key: its own
-/// stages find the one decode again, the word of the pair stands, and
-/// the decode's record takes nothing of the prompt. So the prompt's next
-/// pair reads a decodes' column that holds none of it.
+/// If the keyless call's stages choose the same decode, the held pair's `Untold` must
+/// still suppress the record write.
 #[test]
 fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
     let document = kept_document("cache_aware", Assignment::Delegate, RulePlaced::Untold);
     let host = host_of(document, 4, 1);
     let classes = every(4, 1);
-    // One decision of the prompt `hashes`, under `key` where one is
-    // given: the pair's first, or the decode's again behind `held`.
     let decide = |hashes: &PromptHashes, key: Option<u64>, held: Option<&Target>| {
         let Asks(mut request, lists, _) = host.asks(&classes, false);
         request.facts = RequestFacts {
@@ -1383,22 +1133,14 @@ fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
         lists.decide(&host.engine, None, Instant::now(), &mut request, held)
     };
     let untold = |decision: &Decision| decision.pick().expect("a pick").decode_untold();
-    // The key is pinned, and its next request follows the pin: the rule
-    // placed that pair, and keeps it from the profile. Each decision
-    // reads the clock itself, and a pin stands for the rule's idle window
-    // of four hours: only a run stalled that long between the two loses
-    // it.
+    // Each decision reads the clock. A four-hour stall between them could expire the pin.
     decide(&prompt(&host, 1_000), Some(500), None);
     let sent = prompt(&host, 2_000);
     let followed = decide(&sent, Some(500), None);
     assert!(untold(&followed), "the rule placed the decode");
     let held = first_target(&followed);
-    // With no key the decode asked again is placed by its own stages,
-    // and it names the decode of the pair that holds it.
     let again = decide(&sent, None, Some(&held));
     assert!(untold(&again), "the word of the pair that holds it");
-    // What the decodes' column holds of the prompt by the record, read
-    // by the prompt's next pair: nothing.
     decide(&sent, None, None);
     let recorded: Vec<u32> = BUFFERS.with(|buffers| {
         let column = &buffers.borrow().columns[1];

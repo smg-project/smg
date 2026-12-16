@@ -28,6 +28,9 @@
 //! little touches little, and a thread that encodes much pays the pages of
 //! one table, not of every table it grew through.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::run_fits;
 
 /// Longest piece the table keys: its bytes and length fit a `u128`.
@@ -165,6 +168,32 @@ impl ShortPieceKey {
         }
     }
 
+    /// [`Self::at`] with its range tested once ([`Self::len_between`]).
+    /// `encode_single_stage` and the uncased block walks read their keys by
+    /// it, the other walks by [`Self::at`] (see
+    /// `NativeEncoder::tokenize_piece_at_folded`). Near the end of the text
+    /// a piece of up to three bytes is read by its bytes, which keeps that
+    /// read free of a loop behind the one range test.
+    #[inline(always)]
+    pub(super) fn at_folded(text: &[u8], start: usize, end: usize) -> Option<Self> {
+        #[cfg(test)]
+        super::Walks::count_folded_read();
+        let len = Self::len_between(start, end)?;
+        match Self::window(text, start) {
+            Some(window) => Some(Self::of_window(window, len)),
+            None => {
+                let piece = text.get(start..end)?;
+                let bytes = match *piece {
+                    [a] => u128::from(a),
+                    [a, b] => u128::from(u16::from_le_bytes([a, b])),
+                    [a, b, c] => u128::from(u32::from_le_bytes([a, b, c, 0])),
+                    _ => return Self::of(piece),
+                };
+                Some(Self(bytes | ((len as u128) << LENGTH_SHIFT)))
+            }
+        }
+    }
+
     /// [`Self::at`] by its sixteen-byte read alone: `None` also for a piece
     /// with fewer than sixteen bytes of the text from its start on, which
     /// [`Self::at`] reads on its own. For a probe compiled into a loop, which
@@ -177,6 +206,22 @@ impl ShortPieceKey {
         }
         let window = text.get(start..)?.first_chunk::<16>()?;
         Some(Self::of_window(window, len))
+    }
+
+    /// The length of `start..end` when a key can stand for it, `1..=15`:
+    /// one test for an end before the start, an empty range and one too
+    /// long, since the length of an end before its start wraps past them
+    /// for every start a slice can index (`isize::MAX` at most). A start
+    /// within 15 of `usize::MAX` wraps back into `1..=15` (`usize::MAX..0`
+    /// gives 1); the caller's `get` of the text refuses it.
+    fn len_between(start: usize, end: usize) -> Option<usize> {
+        let len = end.wrapping_sub(start);
+        (len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES).then_some(len)
+    }
+
+    /// The sixteen bytes of `text` from `start` on, when there are as many.
+    fn window(text: &[u8], start: usize) -> Option<&[u8; 16]> {
+        text.get(start..)?.first_chunk::<16>()
     }
 
     /// The key of the piece of `len` bytes, `1..=15`, that `window` opens
@@ -235,6 +280,22 @@ impl Entry {
         ids: [0; INLINE_IDS],
     };
 
+    /// Whether the entry is the one of `key`: their bytes and lengths equal,
+    /// the stored count left out, by shifting it out of the high half.
+    fn holds(&self, key: ShortPieceKey) -> bool {
+        #[cfg(test)]
+        super::Walks::count_folded_compare();
+        const {
+            assert!(
+                64 < COUNT_SHIFT && LENGTH_SHIFT + 4 <= COUNT_SHIFT,
+                "the count must lie in the high half, above the length, to be shifted out"
+            );
+        }
+        debug_assert_eq!(key.0 >> COUNT_SHIFT, 0, "a probe key has no count");
+        let differ = self.key ^ key.0;
+        (((differ >> 64) as u64) << (128 - COUNT_SHIFT)) | (differ as u64) == 0
+    }
+
     /// Appends the entry's ids to `out` when it holds them inline, all four
     /// and then the length set to the count, and answers true; false, with
     /// nothing appended, for an entry whose ids are in the spill.
@@ -263,6 +324,25 @@ pub(super) struct ShortPieceTable {
     len: usize,
     /// One less than the slot count, a power of two.
     mask: usize,
+    /// Calls of [`Self::probe_hashed`] (including via [`Self::probe`]).
+    #[cfg(test)]
+    probes: AtomicUsize,
+    /// Calls of [`Self::insert`] (the probing insert).
+    #[cfg(test)]
+    pub(super) probed_inserts: usize,
+}
+
+/// What [`ShortPieceTable::vacancy_state`] finds at a waiting piece's recorded
+/// vacancy when no clear has occurred since the probe that produced it.
+pub(super) enum VacancyState<'a> {
+    /// Table mask is unchanged and the vacancy's slot is still empty: the key
+    /// is absent from the table and the vacancy stays valid for insertion.
+    Empty,
+    /// Table mask is unchanged and the vacancy's slot already holds the
+    /// vacancy's key (inserted for an earlier copy in the same batch).
+    Hit(&'a Entry),
+    /// Table grew or another key collided into the slot: re-probe required.
+    Other,
 }
 
 impl ShortPieceTable {
@@ -332,7 +412,24 @@ impl ShortPieceTable {
             spill: Vec::new(),
             len: 0,
             mask: slots - 1,
+            #[cfg(test)]
+            probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            probed_inserts: 0,
         }
+    }
+
+    /// Calls of [`Self::probe_hashed`] observed since the last reset.
+    #[cfg(test)]
+    pub(super) fn probe_count(&self) -> usize {
+        self.probes.load(Ordering::Relaxed)
+    }
+
+    /// Resets the test-only probe counters.
+    #[cfg(test)]
+    pub(super) fn reset_probe_counts(&mut self) {
+        self.probes.store(0, Ordering::Relaxed);
+        self.probed_inserts = 0;
     }
 
     /// Slots the table can grow to before it moves.
@@ -462,6 +559,18 @@ impl ShortPieceTable {
         }
     }
 
+    /// [`Self::lookup`] by [`Self::probe_folded`].
+    #[inline(always)]
+    pub(super) fn lookup_folded(&self, key: ShortPieceKey, out: &mut Vec<u32>) -> Option<Vacancy> {
+        match self.probe_folded(key) {
+            Ok(entry) => {
+                self.append(entry, out);
+                None
+            }
+            Err(vacancy) => Some(vacancy),
+        }
+    }
+
     /// [`Self::lookup`] for a probe compiled into a loop, which keeps only
     /// the answer of an entry with inline ids there: such a hit appends the
     /// ids. `Err` for every other piece: with the vacancy of a miss, or with
@@ -484,12 +593,69 @@ impl ShortPieceTable {
     /// slot when the table does not hold the piece.
     #[inline(always)]
     pub(super) fn probe(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
-        let (mut slot, tag) = self.first_slot(key);
+        self.probe_hashed(key, Self::hash_of(key))
+    }
+
+    /// [`Self::probe`] from the key's precomputed hash ([`Self::hash_of`]).
+    #[inline(always)]
+    pub(super) fn probe_hashed(&self, key: ShortPieceKey, hash: u64) -> Result<&Entry, Vacancy> {
+        #[cfg(test)]
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        debug_assert_eq!(hash, Self::hash_of(key));
+        let (mut slot, tag) = self.home(hash);
         loop {
             let found = self.tags[slot];
             if found == tag {
                 let entry = &self.entries[slot];
                 if entry.key & KEY_MASK == key.0 {
+                    return Ok(entry);
+                }
+            } else if found == EMPTY_TAG {
+                return Err(Vacancy {
+                    key,
+                    slot: slot as u32,
+                    mask: self.mask as u32,
+                    tag,
+                });
+            }
+            slot = (slot + 1) & self.mask;
+        }
+    }
+
+    /// Inspects `vacancy`'s recorded slot in one direct read when no clear
+    /// happened since the probe that created `vacancy`. Because entries are
+    /// never removed without a clear or grow, an empty slot with an unchanged
+    /// mask proves `vacancy.key` is still absent from this table and `vacancy`
+    /// remains its exact insertion slot.
+    #[inline(always)]
+    pub(super) fn vacancy_state(&self, vacancy: &Vacancy) -> VacancyState<'_> {
+        if vacancy.mask as usize != self.mask {
+            return VacancyState::Other;
+        }
+        let slot = vacancy.slot as usize;
+        let found = self.tags[slot];
+        if found == EMPTY_TAG {
+            VacancyState::Empty
+        } else if found == vacancy.tag && self.entries[slot].key & KEY_MASK == vacancy.key.0 {
+            VacancyState::Hit(&self.entries[slot])
+        } else {
+            VacancyState::Other
+        }
+    }
+
+    /// [`Self::probe`] comparing keys by [`Entry::holds`], for the walks
+    /// that read keys by [`ShortPieceKey::at_folded`]. A walk of its own
+    /// beside [`Self::probe`], as [`Self::lookup_hashed`] is: one walk with
+    /// the compare as a parameter cost the uncased block walk instructions
+    /// on short warm texts (counted).
+    #[inline(always)]
+    pub(super) fn probe_folded(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
+        let (mut slot, tag) = self.first_slot(key);
+        loop {
+            let found = self.tags[slot];
+            if found == tag {
+                let entry = &self.entries[slot];
+                if entry.holds(key) {
                     return Ok(entry);
                 }
             } else if found == EMPTY_TAG {
@@ -550,6 +716,14 @@ impl ShortPieceTable {
     /// the vacancy must be of this table as it is, with no [`Self::clear`]
     /// between the probe that made it and this call: a cleared table keeps
     /// its slots, and the copy would sit off its key's probe path.
+    // Keep this body separate from `Self::keep_empty`: delegating moves the
+    // `tags[slot]` check ahead of the inline-count and fill-bound checks,
+    // which grows `NativeEncoder::seeded` by 23 B and adds +1..+7 instructions
+    // on single-word and short-batch encodes (`llama-2` `one-qzx` +0.137 %,
+    // `256/cold` +0.032 %, `2k/cold` +0.014 %). Both bodies are held to the
+    // same refusals by `keep_and_keep_empty_share_every_refusal_and_store`.
+    // That test knows only the three refusals they share today: a refusal
+    // added to one body goes into the other and into the test as well.
     #[inline(always)]
     pub(super) fn keep(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;
@@ -557,6 +731,32 @@ impl ShortPieceTable {
             || vacancy.mask as usize != self.mask
             || self.len >= self.fill_bound()
             || self.tags[slot] != EMPTY_TAG
+            || !run_fits(&self.tags, self.mask, slot, self.len)
+        {
+            return false;
+        }
+        debug_assert!(
+            self.occupied_up_to(vacancy.key, slot),
+            "a vacancy of the table as it is: no clear between the probe and the copy"
+        );
+        self.tags[slot] = vacancy.tag;
+        self.entries[slot] = *entry;
+        self.len += 1;
+        true
+    }
+
+    /// [`Self::keep`] where the caller already verified `vacancy.mask ==
+    /// self.mask` and `self.tags[vacancy.slot] == EMPTY_TAG` via
+    /// [`Self::vacancy_state`]. Kept separate from [`Self::keep`] for code
+    /// layout (see its comment) and pinned to the same refusals by
+    /// `keep_and_keep_empty_share_every_refusal_and_store`.
+    #[inline(always)]
+    pub(super) fn keep_empty(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
+        let slot = vacancy.slot as usize;
+        debug_assert_eq!(vacancy.mask as usize, self.mask);
+        debug_assert_eq!(self.tags[slot], EMPTY_TAG);
+        if (entry.key >> COUNT_SHIFT) as usize > INLINE_IDS
+            || self.len >= self.fill_bound()
             || !run_fits(&self.tags, self.mask, slot, self.len)
         {
             return false;
@@ -583,6 +783,10 @@ impl ShortPieceTable {
     /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots, as [`Self::insert_at`]
     /// and [`Self::keep`] do.
     pub(super) fn insert(&mut self, key: ShortPieceKey, ids: &[u32], bound: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.probed_inserts += 1;
+        }
         if ids.is_empty() || ids.len() > MAX_IDS {
             return false;
         }
@@ -774,36 +978,120 @@ impl ShortPieceTable {
 /// a candidate text that short before the model's map. Where the seed took
 /// every such piece, a short text the table lacks is no piece of the
 /// vocabulary and the map is not asked; where the table refused one, the map
-/// answers every short text the table lacks. About 2 MiB for a vocabulary of
-/// 30,000 short pieces.
+/// answers every short text the table lacks. A text longer than the longest
+/// piece of its kind is no piece either, and [`Self::id_of_kind`] does not
+/// ask the map for it. About 2 MiB for a vocabulary of 30,000 short pieces.
 pub(crate) struct ShortVocab {
     table: ShortPieceTable,
     /// Whether the table took every piece of 1 to
     /// [`SHORT_PIECE_MAX_BYTES`] bytes the seed read.
     took_every: bool,
+    /// The bytes of the longest piece of the vocabulary, and of the longest
+    /// that starts with the prefix the seed was given, each at least
+    /// [`SHORT_PIECE_MAX_BYTES`]: no text longer is a piece of that kind.
+    longest: Longest,
+}
+
+/// The longest pieces a [`ShortVocab`] was seeded with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Longest {
+    any: usize,
+    prefixed: usize,
+}
+
+impl Longest {
+    const SHORT: Self = Self {
+        any: SHORT_PIECE_MAX_BYTES,
+        prefixed: SHORT_PIECE_MAX_BYTES,
+    };
+
+    /// Takes in a piece that has no short key: one longer than
+    /// [`SHORT_PIECE_MAX_BYTES`] bytes, or empty. Out of line: a vocabulary
+    /// holds few such pieces.
+    #[cold]
+    #[inline(never)]
+    fn measure(&mut self, piece: &str, prefix: &str) {
+        self.any = self.any.max(piece.len());
+        if piece.starts_with(prefix) {
+            self.prefixed = self.prefixed.max(piece.len());
+        }
+    }
 }
 
 impl ShortVocab {
     /// The pieces of `vocab` of 1 to [`SHORT_PIECE_MAX_BYTES`] bytes. The
     /// vocabulary is walked twice, once to count its short pieces and once
     /// to store them, so no list of them is made on the way.
-    pub(crate) fn of<'a>(vocab: impl Iterator<Item = (&'a str, u32)> + Clone) -> Self {
+    /// The pieces that have no short key (longer than that, or empty) are
+    /// measured on the second walk, for [`Self::id_of_kind`]: the longest
+    /// of all, and the longest that starts with `prefix`. A short piece the
+    /// table refuses is not measured: each bound starts at
+    /// [`SHORT_PIECE_MAX_BYTES`], so the map is still asked for it.
+    pub(crate) fn of<'a>(
+        vocab: impl Iterator<Item = (&'a str, u32)> + Clone,
+        prefix: &str,
+    ) -> Self {
         let short =
             |(piece, id): (&'a str, u32)| ShortPieceKey::of(piece.as_bytes()).map(|key| (key, id));
         let count = vocab.clone().filter_map(short).count();
         let mut table = ShortPieceTable::for_entries(count);
         let mut took_every = true;
-        for (key, id) in vocab.filter_map(short) {
-            took_every &= table.insert(key, &[id], count);
+        let mut longest = Longest::SHORT;
+        for (piece, id) in vocab {
+            match ShortPieceKey::of(piece.as_bytes()) {
+                Some(key) => took_every &= table.insert(key, &[id], count),
+                None => longest.measure(piece, prefix),
+            }
         }
-        Self { table, took_every }
+        Self {
+            table,
+            took_every,
+            longest,
+        }
+    }
+
+    /// [`Self::id`] for a text of one kind: one that starts with the prefix
+    /// the seed was given (`prefixed`), or any text. The map is not asked
+    /// for a text longer than the longest piece of that kind: no piece is
+    /// that long. `prefixed` is set only for a text that starts with the
+    /// prefix; the longest prefixed piece does not bound any other text, and
+    /// a piece longer than it is not found for one. The caller holds that:
+    /// this function has no prefix to test the text by.
+    #[inline(always)]
+    pub(crate) fn id_of_kind(
+        &self,
+        text: &str,
+        prefixed: bool,
+        map: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<u32> {
+        self.id(text, |text| self.map_within(text, prefixed, map))
+    }
+
+    /// `map` asked for `text` where a piece of its kind can be that long.
+    /// Out of line: the bound is read only on the branch that asks the map.
+    #[inline(never)]
+    fn map_within(
+        &self,
+        text: &str,
+        prefixed: bool,
+        map: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<u32> {
+        let longest = if prefixed {
+            self.longest.prefixed
+        } else {
+            self.longest.any
+        };
+        if text.len() > longest {
+            return None;
+        }
+        map(text)
     }
 
     /// The id of `text`: from the table where it has 1 to
     /// [`SHORT_PIECE_MAX_BYTES`] bytes and the table holds it; none for such
     /// a text the table lacks once the seed took every short piece; from
     /// `map` for every other text.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn id(&self, text: &str, map: impl FnOnce(&str) -> Option<u32>) -> Option<u32> {
         let Some(key) = ShortPieceKey::of(text.as_bytes()) else {
             return map(text);
@@ -1064,6 +1352,143 @@ mod tests {
         assert_eq!(ShortPieceKey::in_window(&text, 5, 4), None);
     }
 
+    /// The folded read answers as [`ShortPieceKey::at`] does on texts of 0
+    /// to 40 bytes, for every range whose ends lie at most two bytes past
+    /// the text (ranges that end before they start, empty, too long or past
+    /// the text, and pieces near the end of the text read on their own, one
+    /// to three bytes and more) and for six ranges that wrap around or end
+    /// far past it.
+    #[test]
+    fn the_folded_read_answers_as_the_read_of_the_other_walks() {
+        let edges = [
+            (0, usize::MAX),
+            (usize::MAX, 0),
+            (usize::MAX - 3, 5),
+            (10, 10 + (1 << 16) + 3),
+            (41, 42),
+            (100, 101),
+        ];
+        for len in 0..=40usize {
+            let text: Vec<u8> = (0..len)
+                .map(|i| (i as u8).wrapping_mul(37) ^ 0xA5)
+                .collect();
+            for start in 0..=len + 2 {
+                for end in 0..=len + 2 {
+                    assert_eq!(
+                        ShortPieceKey::at_folded(&text, start, end),
+                        ShortPieceKey::at(&text, start, end),
+                        "{len}: {start}..{end}"
+                    );
+                }
+            }
+            for (start, end) in edges {
+                assert_eq!(
+                    ShortPieceKey::at_folded(&text, start, end),
+                    ShortPieceKey::at(&text, start, end),
+                    "{len}: {start}..{end}"
+                );
+            }
+        }
+    }
+
+    /// An entry is the one of a key whatever count it stores, and of no key
+    /// that differs from its own only in the length's highest bit, only in
+    /// the highest bit of a fifteen-byte piece (the bits nearest the count),
+    /// or only in the highest or the lowest bit of the key's low half.
+    #[test]
+    fn an_entry_is_its_keys_at_every_count_and_no_key_next_to_it() {
+        let long = key(&[0xFF; 15]);
+        let mut other = [0xFF; 15];
+        other[14] = 0x7F;
+        let short = key(&[0x41]);
+        let nine = key(&[0x41, 0, 0, 0, 0, 0, 0, 0, 0]);
+        // The eighth byte's highest bit is bit 63 of the key, the first
+        // byte's lowest is bit 0.
+        let high_of_low = key(&[0x41, 0, 0, 0, 0, 0, 0, 0x80, 0]);
+        let low_of_low = key(&[0x40, 0, 0, 0, 0, 0, 0, 0, 0]);
+        for count in 1..=MAX_IDS as u128 {
+            for (stored, same, near) in [
+                (long, long, key(&other)),
+                (short, short, nine),
+                (nine, nine, short),
+                (nine, nine, high_of_low),
+                (high_of_low, high_of_low, nine),
+                (nine, nine, low_of_low),
+            ] {
+                let entry = Entry {
+                    key: stored.0 | (count << COUNT_SHIFT),
+                    ids: [0; INLINE_IDS],
+                };
+                assert!(entry.holds(same), "{count}");
+                assert!(!entry.holds(near), "{count}");
+            }
+        }
+    }
+
+    /// The folded probe answers as [`ShortPieceTable::probe`] does. The
+    /// table holds pieces that probe from one slot, two of them with one
+    /// tag, pieces that probe from the last slot (their run wraps), pieces
+    /// alone in their slots, and entries whose ids are in the spill. A
+    /// stored piece is found in the same entry by both, and an absent one,
+    /// one of them with the tag of two stored pieces of its slot, misses at
+    /// the same vacancy.
+    #[test]
+    fn the_folded_probe_answers_as_the_probe() {
+        const BOUND: usize = 1 << 20;
+        const SLOTS: usize = 4_096;
+        let mut groups = homed(SLOTS, &[(0, 300), (SLOTS - 1, 4), (700, 2), (701, 2)]);
+        let mut table = ShortPieceTable::with_slots(SLOTS, SLOTS);
+        // Of 300 pieces that probe from slot 0, three share one of the 128
+        // tags: two are stored, so the second is found past the first, and
+        // the third is absent, so its miss compares with both.
+        let from_zero = groups.remove(0);
+        let mut by_tag = vec![Vec::new(); 256];
+        for piece in &from_zero {
+            by_tag[usize::from(table.first_slot(key(piece)).1)].push(*piece);
+        }
+        let alike = by_tag
+            .into_iter()
+            .find(|pieces| pieces.len() >= 3)
+            .expect("three of 300 pieces share a tag");
+        let mut stored = vec![alike[0], alike[1]];
+        let mut absent = vec![alike[2]];
+        stored.extend(
+            from_zero
+                .iter()
+                .copied()
+                .filter(|piece| !alike[..3].contains(piece))
+                .take(4),
+        );
+        for group in &groups {
+            let (last, rest) = group.split_last().expect("a group of pieces");
+            stored.extend_from_slice(rest);
+            absent.push(*last);
+        }
+        for (i, piece) in stored.iter().enumerate() {
+            // Every third piece has more ids than an entry holds.
+            let count = if i % 3 == 0 { INLINE_IDS + 2 } else { 1 };
+            let ids: Vec<u32> = (0..count as u32).map(|n| i as u32 * 16 + n).collect();
+            assert!(table.insert(key(piece), &ids, BOUND));
+        }
+        assert_eq!(table.slots(), SLOTS);
+        for piece in &stored {
+            match (table.probe_folded(key(piece)), table.probe(key(piece))) {
+                (Ok(folded), Ok(masked)) => assert!(std::ptr::eq(folded, masked), "{piece:?}"),
+                _ => panic!("a stored piece is found by both probes: {piece:?}"),
+            }
+        }
+        for piece in &absent {
+            match (table.probe_folded(key(piece)), table.probe(key(piece))) {
+                (Err(folded), Err(masked)) => assert_eq!(
+                    (folded.key, folded.slot, folded.mask, folded.tag),
+                    (masked.key, masked.slot, masked.mask, masked.tag),
+                    "{piece:?}"
+                ),
+                _ => panic!("an absent piece is missed by both probes: {piece:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_fitted_table_stands_in_the_slots_for_its_pieces_and_reserves_none() {
         // Made for 48 pieces and given one; made small in a reservation and
@@ -1097,7 +1522,10 @@ mod tests {
         let pieces: Vec<String> = (0..20_000)
             .map(|i| String::from_utf8(word(i)).expect("a word"))
             .collect();
-        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        let vocab = ShortVocab::of(
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)),
+            "##",
+        );
         for (id, piece) in (0u32..).zip(&pieces) {
             assert_eq!(vocab.id(piece, |_| panic!("the map asked")), Some(id));
         }
@@ -1109,6 +1537,93 @@ mod tests {
         assert_eq!(vocab.id(long, |text| (text == long).then_some(7)), Some(7));
     }
 
+    /// The map is asked for a text up to the longest piece of its kind and
+    /// for none longer: a prefixed text is bounded by the longest prefixed
+    /// piece, any other by the longest piece of all; a vocabulary of short
+    /// pieces alone is bounded by the table's own length.
+    #[test]
+    fn a_short_vocabulary_asks_the_map_up_to_its_longest_piece_of_a_kind() {
+        let pieces = ["ab", "##cd", "a piece of 20 bytes.", "##of 17 bytes now"];
+        assert_eq!((pieces[2].len(), pieces[3].len()), (20, 17));
+        let vocab = ShortVocab::of(pieces.iter().copied().zip(0u32..), "##");
+        let asked = |len: usize, prefixed: bool| {
+            let text = if prefixed {
+                format!("##{}", "x".repeat(len - 2))
+            } else {
+                "x".repeat(len)
+            };
+            asks(&vocab, &text, prefixed)
+        };
+        for (len, any, prefixed) in [(16, 1, 1), (17, 1, 1), (18, 1, 0), (20, 1, 0), (21, 0, 0)] {
+            assert_eq!(asked(len, false), any, "any text of {len} bytes");
+            assert_eq!(asked(len, true), prefixed, "a prefixed text of {len} bytes");
+        }
+        for (id, piece) in (0u32..).zip(pieces) {
+            let prefixed = piece.starts_with("##");
+            let found = vocab.id_of_kind(piece, prefixed, |text| (text == piece).then_some(id));
+            assert_eq!(found, Some(id), "{piece}");
+        }
+        let short = ShortVocab::of(["ab", "##cd"].into_iter().zip(0u32..), "##");
+        assert_eq!(
+            short.longest,
+            Longest {
+                any: SHORT_PIECE_MAX_BYTES,
+                prefixed: SHORT_PIECE_MAX_BYTES,
+            }
+        );
+        assert_eq!(
+            short.id_of_kind(&"x".repeat(16), false, |_| panic!("the map asked")),
+            None
+        );
+    }
+
+    /// How often [`ShortVocab::id_of_kind`] asks the map for `text`.
+    fn asks(vocab: &ShortVocab, text: &str, prefixed: bool) -> usize {
+        let mut asks = 0;
+        vocab.id_of_kind(text, prefixed, |_| {
+            asks += 1;
+            None
+        });
+        asks
+    }
+
+    /// The bounds are bytes, not characters: a piece beyond ASCII that is
+    /// the longest of all in bytes, and the longest prefixed one, are
+    /// asked of the map, and a text one byte longer is not.
+    #[test]
+    fn a_short_vocabulary_bounds_the_map_by_bytes_of_pieces_beyond_ascii() {
+        let wide = "\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}\u{3b9}";
+        let prefixed = "##\u{3b1}\u{3b2}\u{3b3}\u{3b4}\u{3b5}\u{3b6}\u{3b7}\u{3b8}";
+        let pieces = ["ab", "##cd", "sixteen bytes ok", wide, prefixed];
+        assert_eq!((pieces[2].len(), wide.len(), prefixed.len()), (16, 18, 18));
+        assert!(wide.chars().count() < 16 && prefixed.chars().count() < 16);
+        let vocab = ShortVocab::of(pieces.iter().copied().zip(0u32..), "##");
+        for (id, piece) in (0u32..).zip(pieces) {
+            let kind = piece.starts_with("##");
+            let found = vocab.id_of_kind(piece, kind, |text| (text == piece).then_some(id));
+            assert_eq!(found, Some(id), "{piece}");
+        }
+        assert_eq!(asks(&vocab, &"x".repeat(18), false), 1);
+        assert_eq!(asks(&vocab, &"x".repeat(19), false), 0);
+        assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(16)), true), 1);
+        assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(17)), true), 0);
+    }
+
+    /// A piece that starts with the prefix bounds every text when it is the
+    /// longest of all: a word may start with the prefix's characters, and
+    /// such a start piece is asked of the map at that length.
+    #[test]
+    fn a_prefixed_piece_longer_than_every_other_bounds_any_text() {
+        let longest = "##abcdefghijklmnopqrst";
+        let pieces = ["ab", "a piece, 17 bytes", longest];
+        assert_eq!((pieces[1].len(), longest.len()), (17, 22));
+        let vocab = ShortVocab::of(pieces.iter().copied().zip(0u32..), "##");
+        let found = vocab.id_of_kind(longest, false, |text| (text == longest).then_some(2));
+        assert_eq!(found, Some(2));
+        assert_eq!(asks(&vocab, &"x".repeat(22), false), 1);
+        assert_eq!(asks(&vocab, &"x".repeat(23), false), 0);
+    }
+
     /// A vocabulary whose table refused a short piece answers a short text
     /// the table lacks from the map, not as no piece.
     #[test]
@@ -1118,6 +1633,7 @@ mod tests {
         let vocab = ShortVocab {
             table,
             took_every: false,
+            longest: Longest::SHORT,
         };
         assert_eq!(vocab.id("held", |_| panic!("the map asked")), Some(3));
         assert_eq!(
@@ -1141,7 +1657,10 @@ mod tests {
             .filter(|p| ShortPieceTable::hash_of(key(p.as_bytes())) as usize & (slots - 1) == 0)
             .take(n)
             .collect();
-        let vocab = ShortVocab::of(pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)));
+        let vocab = ShortVocab::of(
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)),
+            "##",
+        );
         assert!(!vocab.took_every);
         assert_eq!(vocab.table.len(), PROBE_SLOTS - 1);
         let (taken, refused) = pieces.split_at(PROBE_SLOTS - 1);
@@ -1155,6 +1674,40 @@ mod tests {
             );
         }
         assert_eq!(vocab.id("no piece", |_| None), None);
+    }
+
+    /// The bound of each kind is never below [`SHORT_PIECE_MAX_BYTES`]: a
+    /// short prefixed piece the table refused is asked of the map in a
+    /// vocabulary whose only longer piece has 16 bytes and no prefix.
+    #[test]
+    fn a_refused_short_piece_is_asked_of_the_map_past_a_piece_of_16_bytes() {
+        use super::super::PROBE_SLOTS;
+        let n = PROBE_SLOTS + 10;
+        let slots = ShortPieceTable::slots_for(n);
+        let mut pieces: Vec<String> = (0u64..)
+            .map(|i| format!("##p{i}"))
+            .filter(|p| ShortPieceTable::hash_of(key(p.as_bytes())) as usize & (slots - 1) == 0)
+            .take(n)
+            .collect();
+        let sixteen = "sixteen bytes ok";
+        assert_eq!(sixteen.len(), SHORT_PIECE_MAX_BYTES + 1);
+        pieces.push(sixteen.to_owned());
+        let vocab = ShortVocab::of(
+            pieces.iter().zip(0u32..).map(|(p, id)| (p.as_str(), id)),
+            "##",
+        );
+        assert!(!vocab.took_every);
+        let refused = &pieces[PROBE_SLOTS - 1..n];
+        for (id, piece) in (PROBE_SLOTS as u32 - 1..).zip(refused) {
+            assert!(vocab.table.probe(key(piece.as_bytes())).is_err(), "{piece}");
+            let found =
+                vocab.id_of_kind(piece, true, |text| (text == piece.as_str()).then_some(id));
+            assert_eq!(found, Some(id), "{piece}");
+        }
+        let found = vocab.id_of_kind(sixteen, false, |text| (text == sixteen).then_some(n as u32));
+        assert_eq!(found, Some(n as u32));
+        assert_eq!(asks(&vocab, &"x".repeat(17), false), 0);
+        assert_eq!(asks(&vocab, &format!("##{}", "x".repeat(14)), true), 0);
     }
 
     #[test]
@@ -1630,5 +2183,100 @@ mod tests {
         for i in (0..bound).step_by(997) {
             assert_eq!(ids_of(&table, &word(i)), Some(vec![i as u32]));
         }
+    }
+
+    /// `keep` and `keep_empty` agree on every shared refusal (spill entry,
+    /// fill bound, and `PROBE_SLOTS` run) and store identical entries on
+    /// acceptance; `keep` also refuses a stale mask (even past the new end)
+    /// and a taken slot.
+    #[test]
+    fn keep_and_keep_empty_share_every_refusal_and_store() {
+        use crate::native::PROBE_SLOTS;
+        let mut source = ShortPieceTable::for_entries(16);
+        let inline_k = key(b"inline");
+        let spill_k = key(b"spill");
+        assert!(source.insert(inline_k, &[11, 22, 33], 16));
+        assert!(source.insert(spill_k, &[1, 2, 3, 4, 5], 16));
+        let inline_entry = *source.probe(inline_k).ok().expect("inline");
+        let spill_entry = *source.probe(spill_k).ok().expect("spill");
+
+        // 1. Spill entry (`count > INLINE_IDS`): both refuse.
+        let mut t1 = ShortPieceTable::for_entries(16);
+        let mut t2 = ShortPieceTable::for_entries(16);
+        let v1 = t1.probe(spill_k).err().expect("miss");
+        let v2 = t2.probe(spill_k).err().expect("miss");
+        assert!(!t1.keep(v1, &spill_entry));
+        assert!(!t2.keep_empty(v2, &spill_entry));
+        assert_eq!(t1.len(), 0);
+        assert_eq!(t2.len(), 0);
+
+        // 2. Table at fill bound: both refuse.
+        let mut f1 = ShortPieceTable::for_entries(16);
+        let mut f2 = ShortPieceTable::for_entries(16);
+        let fb = f1.fill_bound();
+        for i in 0..fb {
+            let k = key(&word(i));
+            assert!(f1.insert(k, &[i as u32], 16));
+            assert!(f2.insert(k, &[i as u32], 16));
+        }
+        let extra_k = key(b"extra");
+        let mut src2 = ShortPieceTable::for_entries(16);
+        assert!(src2.insert(extra_k, &[42], 16));
+        let extra_entry = *src2.probe(extra_k).ok().expect("extra");
+        let vf1 = f1.probe(extra_k).err().expect("miss");
+        let vf2 = f2.probe(extra_k).err().expect("miss");
+        assert!(!f1.keep(vf1, &extra_entry));
+        assert!(!f2.keep_empty(vf2, &extra_entry));
+        assert_eq!(f1.len(), fb);
+        assert_eq!(f2.len(), fb);
+
+        // 3. `run_fits` refusal (joining a run of `PROBE_SLOTS` taken slots): both refuse.
+        let run_slots = (PROBE_SLOTS * 2).next_power_of_two();
+        let mut r1 = ShortPieceTable::with_slots(run_slots, run_slots);
+        let mut r2 = ShortPieceTable::with_slots(run_slots, run_slots);
+        let rk = key(b"runblock");
+        let vr = r1.probe(rk).err().expect("miss");
+        let home = vr.slot as usize;
+        // Fill `PROBE_SLOTS - 1` slots immediately after `home` and set `len >= PROBE_SLOTS - 1`
+        // so inserting at `home` makes a contiguous run of `PROBE_SLOTS`.
+        for off in 1..PROBE_SLOTS {
+            let s = (home + off) & r1.mask;
+            r1.tags[s] = 0x80;
+            r2.tags[s] = 0x80;
+        }
+        r1.len = PROBE_SLOTS - 1;
+        r2.len = PROBE_SLOTS - 1;
+        let mut src_r = ShortPieceTable::for_entries(16);
+        assert!(src_r.insert(rk, &[77], 16));
+        let run_entry = *src_r.probe(rk).ok().expect("run");
+        assert!(!r1.keep(vr, &run_entry));
+        assert!(!r2.keep_empty(vr, &run_entry));
+        assert_eq!(r1.tags[home], EMPTY_TAG);
+        assert_eq!(r2.tags[home], EMPTY_TAG);
+
+        // 4. Normal store: both accept and write identical state.
+        let mut a1 = ShortPieceTable::for_entries(16);
+        let mut a2 = ShortPieceTable::for_entries(16);
+        let va1 = a1.probe(inline_k).err().expect("miss");
+        let va2 = a2.probe(inline_k).err().expect("miss");
+        assert!(a1.keep(va1, &inline_entry));
+        assert!(a2.keep_empty(va2, &inline_entry));
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a2.len(), 1);
+        assert_eq!(ids_of(&a1, b"inline"), Some(vec![11, 22, 33]));
+        assert_eq!(ids_of(&a2, b"inline"), Some(vec![11, 22, 33]));
+
+        // 5. `keep`-only guards: taken slot and stale mask (including slot past new end).
+        assert!(!a1.keep(va1, &inline_entry));
+        let mut shrunk = ShortPieceTable::with_slots(MIN_SLOTS * 4, MIN_SLOTS * 4);
+        let stale = Vacancy {
+            key: inline_k,
+            tag: va1.tag,
+            slot: (MIN_SLOTS * 4 - 1) as u32,
+            mask: (MIN_SLOTS * 4 - 1) as u32,
+        };
+        shrunk.clear(1);
+        assert!(shrunk.slots() < stale.slot as usize);
+        assert!(!shrunk.keep(stale, &inline_entry));
     }
 }

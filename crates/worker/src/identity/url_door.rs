@@ -8,10 +8,7 @@
 
 use std::net::IpAddr;
 
-use super::{
-    endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme},
-    metadata::join_base,
-};
+use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
 /// Why the door refuses an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +33,7 @@ impl UrlRefusal {
 /// address that is not empty, starts with an allowed scheme, holds a host the
 /// URL library reads, and is one address to both of its readers
 /// (`read_two_ways`: the URL library a client dials by and this crate's own
-/// type every line names by), as written and in the form routes are joined
-/// to.
+/// type every line names by), as written and without trailing HTTP slashes.
 pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
     if url.is_empty() {
         return Some(UrlRefusal::new(url, "URL cannot be empty"));
@@ -59,7 +55,7 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
         return Some(UrlRefusal::new(
             named_in_a_refusal(url),
             "grpcs:// workers are not supported: the gateway's gRPC channel speaks plain \
-             HTTP/2 and holds no certificate store to validate an engine's; use grpc://"
+             HTTP/2 and holds no certificate store to validate an engine's certificate"
                 .to_string(),
         ));
     }
@@ -134,15 +130,11 @@ pub fn worker_url_refusal(url: &str) -> Option<UrlRefusal> {
              host and port",
         ));
     }
-    // Routes join to the address less its trailing slashes (`join_base`),
-    // and a line may name the worker by that form, so both readers find one
-    // host and one port there too. A client reads one authority in both
-    // forms. The address type reads a rank in the second that the first
-    // does not show: `http://token@8080/` is a userinfo and a host as
-    // written, and its base is a host and its rank.
-    let base = join_base(url);
+    // An endpoint key drops trailing slashes even in a query. A request
+    // keeps them there, but the key must never look like a ranked address.
+    let base = url.trim_end_matches('/');
     let read_apart = read_two_ways(url, &dialled).or_else(|| {
-        (base.len() != url.len())
+        (matches!(scheme, "http" | "https") && base.len() != url.len())
             .then(|| read_two_ways(base, &dialled))
             .flatten()
     });

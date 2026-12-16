@@ -20,7 +20,7 @@ A request reaches the first gateway:
 
 | Step | Who | What happens |
 |---|---|---|
-| 1 | Gateway | Asks the controller for a worker, and waits 5 ms for the answer. |
+| 1 | Gateway | Asks the controller for a worker and waits up to 5 ms by default. |
 | 2 | Controller | Runs the policy spec over its worker list, and answers with a worker. |
 | 3 | Gateway | Sends the request to that worker itself. |
 | 4 | Gateway | Tells the controller when the request went out and how it ended. |
@@ -64,7 +64,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 `--identity-as-told` lists the listeners that accept the name a caller gives, with no check.
 Use it on a loopback address, or behind a proxy or service mesh that checks callers first.
-A listener that is not listed refuses each call that needs a caller's name.
+A listener outside that list refuses calls that need a name unless mutual TLS identifies the standby.
 A gateway presents no certificate, so add `gateway` to `--identity-as-told` for your gateways.
 
 Each start needs exactly one source of the spec: `--spec-file` or `--spec-store`.
@@ -131,11 +131,20 @@ The gateway refuses to start with the address in these cases, among others:
 - together with the gateway's own worker URLs: `--worker-urls`, `--encode`, `--prefill` or `--decode`;
 - together with `--service-discovery` or `--discovery-provider`.
 
+A gateway with `--backend openai`, `--backend anthropic` or `--backend gemini` needs `--enable-igw` to follow a controller.
+A gateway that forwards only to one of these providers uses no routing policy.
+
 What else changes on the gateway:
 
 - Adding, changing or removing a worker at the gateway answers 409 `WORKER_CONTROLLER_OWNED`: do it at the controller.
 - `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: the gateway polls no worker's load.
 - `/readiness` answers 503 until the controller's first worker list has arrived.
+- The controller can list HTTP or gRPC workers, so the gateway enables IGW at startup to mount routers for both.
+  It logs the reason when it enables IGW automatically.
+  Native SGLang EPD keeps its own router.
+- IGW selects a router by the requested model's worker pools, even on an HTTP-only fleet.
+  A `/generate` request can omit `model` when the workers serve exactly one named model.
+  With several models, omitting `model` returns 400 `missing_model`.
 - The gateway's health check, load and overload settings apply to no worker of the list.
   The controller probes and polls those workers, and the gateway's start logs a warning that names each such setting it was given.
 - Give those settings to the controller.
@@ -179,8 +188,11 @@ It then registers, checks and polls its workers itself, and runs its own spec fr
 The gateway asks the controller for the worker of a single request, and for the workers of a request that several workers serve together.
 A *pair* is such a request: one worker reads the prompt (prefill) and another writes the answer (decode).
 [Prefill-decode and encode](prefill-decode-and-encode.md) explains pairs.
-The gateway waits 5 ms for each answer, and no option changes that wait.
-It decides a request by itself, under the spec it runs, in these cases:
+The gateway waits up to 5 ms for each answer by default.
+Set `--grand-central-answer-wait-ms` on the command line or `grand_central_answer_wait_ms` in the gateway configuration to a whole number from 1 to 50.
+
+Watch `smg_policy_placed_without_controller_total{reason="late"}` for requests the gateway sends after the wait expires.
+The gateway uses its own policy in the following cases.
 
 | Case | What the gateway does |
 |---|---|
@@ -293,16 +305,37 @@ Several controllers can run as replicas: one of them leads and decides, and the 
 They elect the leader over a *lease*, a lock that one replica holds at a time.
 With no lease flag a controller runs alone and leads itself.
 
+On each gateway, list the replicas' gateway listeners in the order to try them, as in `--grand-central-address gc-a:30100,gc-b:30100`.
+An empty or invalid entry prevents the gateway from starting.
+If a connection fails or a session ends, the gateway waits and tries the next address, starting over after the last.
+It follows up to two redirects in a row without waiting or losing its place in the list.
+[The leader changes](what-breaks-when-a-part-fails.md#the-leader-changes) explains what the new leader restores.
+
 | Flag | What it does |
 |---|---|
 | `--lease-file` | Elects a leader over a file, for the replicas on one host. |
 | `--lease-name` | Elects a leader over a Kubernetes `Lease`. It needs the `kubernetes` feature. |
 | `--advertise-address` | This replica's address as others dial it. A lease flag needs it when the gateway listener listens on every address, as `0.0.0.0` does. |
 
-A standby copies its leader's worker list only under two conditions.
-`--identity-as-told` lists `replication`, and the controllers start without `--tls-cert`.
-Nothing is checked on that listener then, so let only the replicas reach its port.
-Otherwise a standby that takes over starts with no worker.
+To copy the leader's workers and spec generations, set `--replication-listen` to the same nonzero port on every replica.
+Choose how the leader identifies each standby.
+
+- For mutual TLS, set `--tls-cert`, `--tls-key` and `--replication-client-ca` on each replica.
+  Use a dedicated CA and certificates valid for client and server authentication.
+  Include the advertised host and exact, case-sensitive `--controller-id` in the subject alternative names.
+  Omit `replication` from `--identity-as-told`.
+- For plaintext, list `replication` in `--identity-as-told`.
+  Only let the replicas reach that port because the leader accepts the name each caller gives.
+
+When upgrading from a leader that cannot identify standbys by certificate, roll out TLS in two steps.
+Even with a client CA, that leader rejects `Replicate` with `UNAUTHENTICATED` and a standby trying to sync stays unready.
+For the first step, advertise a host whose name or IP differs from the controller ID.
+
+1. Deploy the new binary and CA with certificates naming the advertised hosts but omitting the controller IDs.
+   Replicas accept standbys without dialing and report `smg_grand_central_replication_off` as 1.
+   After takeover, register manually added workers again.
+2. Once every replica runs the new binary, restart each with a certificate that also names its controller ID.
+   Check that `smg_grand_central_replication_off` reads 0 and `smg_grand_central_replication_synced` reads 1 on each standby.
 
 Give every replica the same spec file: a replica that leads applies its own file.
 Change the standbys' files first and the leader's last: a standby that starts with an older file than its leader's brings the old spec back when it takes the lead.
@@ -343,7 +376,7 @@ Each budget's bucket starts full: `burst_s` seconds of its amount, a minute's by
 So with no `burst_s` written one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
 Requests over one gateway's part can raise it: each gateway passes one of up to the limit's amount.
 
-A request can be charged twice, by the controller and by its gateway's own engine, when the controller's answer comes after the gateway's 5 ms wait.
+The controller and the gateway can both charge a request when the answer arrives after the gateway's wait expires.
 
 [Several gateways](rate-limit-tenants.md#several-gateways) has the rules next to a worked spec, and [the rate limit](rate-limit.md) is the design.
 
@@ -353,13 +386,14 @@ A policy spec can also *hold* low-priority requests in a queue while the workers
 An admission of the spec in the mode `enforce` does that: [Admissions](policy-spec.md#admissions) has its fields.
 Holds work in remote mode.
 The controller keeps one queue for all its gateways together, and judges the workers' load once for all of them.
+The gateway sends the [priority number](policy-spec.md#tenants) its request asks for, and the controller applies its own spec's cap and counts the cut.
 
 A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) cannot hold requests for a spec: that scheduler is the gateway's own queue by priority.
 It refuses a spec with an admission in `enforce`, at its start and when the controller sends one.
 
 - A held request waits at its gateway with a *ticket* from the controller: its place in the queue.
   When the ticket's turn comes, the gateway asks the controller again, with the ticket.
-- This time the gateway waits for the answer as long as the ticket still has time, not 5 ms.
+- If the ticket has more time left than the configured wait, the gateway waits that long for the answer.
   With no answer the request keeps its ticket, and the gateway asks again.
 - When its first question gets no answer, the gateway does not decide by itself a request whose priority its own spec holds.
   It holds the request on its own ticket, waits for that answer, and asks again where no question is out, until the ticket's wait ends.
@@ -381,9 +415,8 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Use a spec store with more than one controller | A standby gets its specs from a spec file only. |
-| Copy a leader's worker list under TLS | A standby copies it only where the controllers start without `--tls-cert`. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` side. It takes the name on the `single` side. |
+| Size a pair's load limit by uncached tokens | A controller refuses `sent.uncached_tokens` on a load limit of the `prefill` or `decode` role. It takes the name in the `single` role. |
 | Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
 | Have the controller place an encode request with an item that names its worker by a number | The gateway decides that request itself. |
 | Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
@@ -391,7 +424,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
-| Read cache events from an engine that asks for an API key | A controller's connection to an engine carries no key, so that engine gives it no stream. A gateway alone sends none either. |
+| Route to a gRPC engine requiring an API key | Discovery cannot share the key with gateways. It refuses the registration. A worker registered through `RegisterWorker` gets no key, including for cache events. |
 | Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
 | Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
 

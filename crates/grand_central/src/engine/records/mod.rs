@@ -63,6 +63,8 @@ pub(crate) use self::{
         pick_drawn_ruled,
     },
 };
+#[cfg(feature = "in-process")]
+use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -174,6 +176,12 @@ impl Default for DecisionClock {
     }
 }
 
+/// Whether a worker is over a load limit of its role, by its id and rank.
+/// `None` where no load limit of the role judges the worker.
+pub(crate) trait WorkerVerdict: std::fmt::Debug + Send + Sync {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool>;
+}
+
 /// Where and when the live half of a record is read for one decision: the
 /// decision's instant on the engine's clock, the load monitor's snapshot,
 /// and the request's session key where a stage counts its requests. Made
@@ -182,6 +190,8 @@ impl Default for DecisionClock {
 #[derive(Clone, Copy, Debug)]
 pub struct Live<'a> {
     clock: &'a DecisionClock,
+    verdicts: Option<&'a dyn WorkerVerdict>,
+    role: Role,
     now_micros: u64,
     loads: Option<&'a Arc<LoadSnapshot>>,
     /// The name the request's session key is counted under on a worker
@@ -210,7 +220,7 @@ pub struct Live<'a> {
 /// without the age of its report.
 ///
 /// One byte, so a front's copies of its reads
-/// ([`Live::counted_under`], [`Live::rested_where`]) are no wider: a
+/// ([`Live::for_side`], [`Live::rested_where`]) are no wider: a
 /// separate flag cost two instructions more at each copy. The engine keeps
 /// a front's byte ready (`Engine::front_rows`), so one load takes both.
 #[derive(Clone, Copy, Debug)]
@@ -249,6 +259,19 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
+    /// These reads with each row's overload bit taken from `verdicts` for
+    /// the workers of `role` they judge.
+    #[must_use]
+    pub(crate) fn judged_by(
+        mut self,
+        role: Role,
+        verdicts: Option<&'a impl WorkerVerdict>,
+    ) -> Self {
+        self.role = role;
+        self.verdicts = verdicts.map(|v| v as &dyn WorkerVerdict);
+        self
+    }
+
     /// The reads of one decision at `now` on `clock`, under `engine`'s
     /// spec: reports from `loads`, the load snapshot as the caller holds it
     /// for the decision, and `session_key`, the name the request's session
@@ -291,6 +314,8 @@ impl<'a> Live<'a> {
         );
         Self {
             clock,
+            verdicts: None,
+            role: Role::Single,
             now_micros: clock.micros(now),
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
@@ -324,11 +349,16 @@ impl<'a> Live<'a> {
         Self::made(engine, clock, now, loads, session_key, engine.front_rows())
     }
 
+    /// A role limit can cross without a change to a worker's published state.
+    fn can_rest(&self, stands: impl FnOnce() -> bool) -> bool {
+        self.verdicts.is_none() && stands()
+    }
+
     /// These reads with every record of the decision written at rest: the
     /// row is copied and written ready with no other health bit, as the
     /// object would say, its counts left as copied, and no worker object is
-    /// read to fill it. For a pair's or an encode request's decision, and
-    /// only where both hold:
+    /// read to fill it. A pair or encode request can reuse these records
+    /// only without role verdicts and when both conditions hold.
     /// - `stands`: no stage the decision runs reads a count only a worker
     ///   object holds, by its binding's word ([`Engine::rows_stand_under`]);
     /// - `stand`, asked of the process's word of published states
@@ -346,7 +376,7 @@ impl<'a> Live<'a> {
     #[must_use]
     pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
-            rest: stands && stand(published_word()),
+            rest: stands && self.can_rest(|| stand(published_word())),
             ..self
         }
     }
@@ -383,7 +413,7 @@ impl<'a> Live<'a> {
     /// pool's facts made by them lend it ([`PoolFacts::word`]), so a picker
     /// that takes turns counts a draw's turn in it too. A pair's decision
     /// reads two lists by one value of these, the decodes' under their
-    /// side's own name ([`Self::counted_under`]), and lends none.
+    /// side's own name ([`Self::for_side`]), and lends none.
     #[must_use]
     pub(crate) fn turning(self, word: &'a AtomicU64) -> Self {
         Self {
@@ -430,10 +460,12 @@ impl<'a> Live<'a> {
     /// These reads with the request's key counted under `session_key`: for
     /// a pair's decode records, as each side keeps its own session and so
     /// its own name. The caller names a key only under a spec that reads
-    /// the count, as [`Self::at`] does.
+    /// the count, as [`Self::at`] does. `role` is the side's, whatever role
+    /// its workers registered with.
     #[must_use]
-    pub(crate) fn counted_under(self, session_key: Option<&'a str>) -> Self {
+    pub(crate) fn for_side(self, role: Role, session_key: Option<&'a str>) -> Self {
         Self {
+            role,
             counted_key: session_key,
             ..self
         }
@@ -502,10 +534,9 @@ impl<'a> Live<'a> {
     ///   asks once a record ([`Singly::write`]), or once a decision where
     ///   its caller holds the answer ([`Singly::write_as`]).
     /// - `state`, the worker's own, where its list stands
-    ///   ([`PoolRecords::counted`]): the routing state is not read, and
-    ///   health and in-flight count are [`state_stated`]'s. The session
-    ///   counts are still read on the object. A whole write hands `state`
-    ///   for every row or for none.
+    ///   ([`PoolRecords::counted`]): the object is not read. Health and
+    ///   in-flight count are [`state_stated`]'s, and the session counts are
+    ///   `state`'s. A whole write hands `state` for every row or for none.
     #[inline(always)]
     fn object_as<const REST: bool>(
         &self,
@@ -526,19 +557,31 @@ impl<'a> Live<'a> {
             Some(state) => state_stated(state),
             None => object_stated(worker),
         };
+        if let Some(overloaded) = self
+            .verdicts
+            .and_then(|v| v.overloaded(self.role, (row.id, row.dp_rank)))
+        {
+            row.health.overloaded = overloaded;
+        }
         if let Some(key) = self.counted_key {
-            row.session_in_flight =
-                u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
+            let in_flight = match state {
+                Some(state) => state.routing_key_inflight(key),
+                None => worker.routing_key_inflight(key),
+            };
+            row.session_in_flight = u16::try_from(in_flight).unwrap_or(u16::MAX);
         }
         if self.row.sessions() {
-            row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+            let keys = match state {
+                Some(state) => state.routing_key_load(),
+                None => worker.routing_key_load(),
+            };
+            row.active_sessions = u16::try_from(keys).unwrap_or(u16::MAX);
         }
     }
 
-    /// Whether a stage of the spec reads either session count only a worker
-    /// object keeps ([`Self::object_as`]): the request key's, or the keys in
-    /// flight. Asked once a list by a write handed every worker's own state
-    /// ([`Self::states_over`]).
+    /// Whether a stage of the spec reads either session count, the request
+    /// key's or the keys in flight ([`Self::object_as`]). Asked once a list
+    /// by a write handed every worker's own state ([`Self::states_over`]).
     #[inline(always)]
     const fn counts_sessions(&self) -> bool {
         self.counted_key.is_some() || self.row.sessions()
@@ -561,8 +604,8 @@ impl<'a> Live<'a> {
     /// are the list's, one a worker ([`PoolRecords::counted`]).
     ///
     /// Whether a stage reads a session count is asked once, ahead of the
-    /// rows ([`Self::counts_sessions`]): where one does, each row is also
-    /// written by its worker's object ([`Self::object_as`]); where none
+    /// rows ([`Self::counts_sessions`]): where one does, each row is
+    /// written by [`Self::object_as`], with its worker named; where none
     /// does, rows and states are walked alone, with no worker named. Asking
     /// per row, with each worker named, cost 133 instructions more over a
     /// list of 8 rows that carry a report and 1,085 over 64.
@@ -573,7 +616,7 @@ impl<'a> Live<'a> {
         workers: &[Arc<dyn Worker>],
         states: &[Arc<WorkerRuntime>],
     ) {
-        if self.counts_sessions() {
+        if self.counts_sessions() || self.verdicts.is_some() {
             for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
                 self.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
                 if AGED {
@@ -687,7 +730,7 @@ pub(crate) fn stated_role(spec: &WorkerSpec) -> Role {
 /// A worker's rank as its record states it, by its registration, and the
 /// first where it states none: one reading for a list's record and for the
 /// report a stage is told.
-pub(super) fn stated_rank(spec: &WorkerSpec) -> u16 {
+pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
@@ -1613,11 +1656,21 @@ impl PoolRecords {
 
     /// States to the engine's `scratch` what the list says of `rows`, its
     /// rows as one decision wrote them whole ([`Self::write_over`]): the
-    /// rows and the list's key ([`Scratch::whole`]). The one place a front
-    /// states the word.
+    /// rows and the list's key ([`Scratch::whole`]). With
+    /// [`Self::say_whole_side`], the one place a front states the word.
     #[inline]
     fn say_whole(&self, rows: &[Candidate], scratch: &mut Scratch) {
         scratch.whole(rows, self.whole_key);
+    }
+
+    /// [`Self::say_whole`] for the `side` of a pair whose rows these are.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn say_whole_side(&self, side: PairSide, rows: &[Candidate], scratch: &mut Scratch) {
+        match side {
+            PairSide::Prefill => scratch.whole_prefills(rows, self.whole_key),
+            PairSide::Decode => scratch.whole_decodes(rows, self.whole_key),
+        }
     }
 
     /// Every worker's record for one decision, written into `rows` in the
