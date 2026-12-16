@@ -3678,8 +3678,9 @@ fn a_thinking_mode_switched_off_takes_the_template_s_own_off_word() {
     );
 }
 
-/// Kanana 2's off word is read from its renders: a comment that names
-/// `disabled`, a quoted `{#` or an echo of the mode changes nothing, and `enabled`, which the gateway
+/// Kanana 2's off word is read from its renders and its code: a comment or a
+/// string literal that names a word, a quoted `{#` or an echo of the mode
+/// changes nothing, and `enabled`, which the gateway
 /// writes for thinking on, is never the off word. A template whose off word
 /// differs prepares thinking differently, so a processor template that names
 /// `disabled` where the tokenizer's writes `no_think` is not taken for it.
@@ -3698,6 +3699,13 @@ fn kanana_s_off_word_comes_from_its_renders_and_is_compared_across_templates() {
     assert_eq!(quoted.thinking_mode_off(), Some("no_think"));
     let echoed = ChatTemplateState::new(Some(format!("{{{{ thinking_mode }}}}{kanana}"))).unwrap();
     assert_eq!(echoed.thinking_mode_off(), Some("no_think"));
+    for aside in [
+        "{# thinking_mode == 'NO_THINK' #}",
+        "{%- set note = \"thinking_mode == 'NO_THINK'\" -%}",
+    ] {
+        let state = ChatTemplateState::new(Some(format!("{aside}{kanana}"))).unwrap();
+        assert_eq!(state.thinking_mode_off(), Some("no_think"), "{aside}");
+    }
 
     let own = ChatTemplateState::new(Some(kanana.to_string())).unwrap();
     let disabled = ChatTemplateState::new(Some(kanana.replace("no_think", "disabled"))).unwrap();

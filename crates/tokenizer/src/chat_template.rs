@@ -6154,10 +6154,12 @@ impl ChatTemplateState {
 }
 
 /// The words a template compares `thinking_mode` with: the quoted text of
-/// each `thinking_mode == '…'` (or `"…"`), in the order they stand. Only
-/// candidates: each is taken as the off word only where its render shows it.
+/// each `thinking_mode == '…'` (or `"…"`) its code holds, in the order they
+/// stand; a comment or a string literal compares nothing (`jinja_code`, whose
+/// offsets are the template's). Only candidates: each is taken as the off
+/// word only where its render shows it.
 fn compared_thinking_mode_words(template: &str) -> Vec<String> {
-    template
+    jinja_code(template)
         .match_indices("thinking_mode")
         .filter_map(|(at, name)| {
             let rest = template[at + name.len()..]
