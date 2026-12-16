@@ -3903,6 +3903,99 @@ fn a_byte_level_vocabulary_with_an_outlying_id_keeps_its_table() {
     assert_eq!(sequence.finish().unwrap(), "");
 }
 
+/// A `ByteLevel` vocabulary carrying a 16 MiB token (past the 24-bit inline
+/// length limit) keeps its byte-level table via overflow spans: seeding
+/// `hello` + byte `C3` and appending `A9` emits `é` rather than repeating
+/// `hello`, and the oversized token itself decodes and streams identically to
+/// `tokenizers`.
+#[test]
+fn a_byte_level_vocabulary_with_an_oversized_token_keeps_its_table() {
+    use crate::{
+        byte_level::ByteLevelTable,
+        stop::{StopSequenceConfig, StopSequenceDecoder},
+    };
+    let big_len = 16 * 1024 * 1024;
+    let big_tok = "a".repeat(big_len);
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": [],
+        "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": {
+            "[UNK]": 0, "hello": 1, "\u{C3}": 2, "\u{A9}": 3, big_tok: 4
+        }},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}
+    });
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    assert!(
+        ByteLevelTable::build(&native).is_some(),
+        "oversized token must not decline the byte-level table"
+    );
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
+    assert!(tokenizer.incremental_decoder(true).is_some());
+
+    // Seeded stream must not repeat prompt text `hello`.
+    let mut sequence =
+        crate::Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![1, 2], true);
+    assert_eq!(sequence.append_token(3).unwrap(), "\u{e9}");
+    assert_eq!(sequence.finish().unwrap(), "");
+
+    // Streaming the oversized token itself across `Sequence` and `StopSequenceDecoder`.
+    let mut seq2 = crate::Sequence::new_with_options(Arc::clone(&tokenizer), true);
+    let mut out = String::new();
+    assert!(seq2.append_token_into(4, &mut out).unwrap());
+    assert_eq!(out.len(), big_len);
+    assert!(out.bytes().all(|b| b == b'a'));
+
+    let mut stop = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
+    let mut sout = String::new();
+    stop.process_token_into(4, &mut sout).unwrap();
+    stop.flush_into(&mut sout);
+    assert_eq!(sout.len(), big_len);
+}
+
+/// A Tiktoken vocabulary carrying a 16 MiB token keeps its byte-level table
+/// via overflow spans: seeding `hello` + byte `C3` and appending `A9` emits
+/// `é` rather than repeating `hello`, and `token_to_id` + streaming decode
+/// preserve the oversized token.
+#[test]
+fn a_tiktoken_vocabulary_with_an_oversized_token_keeps_its_table() {
+    use std::io::Write as _;
+    let big_len = 16 * 1024 * 1024;
+    // 16_777_216 = 3 * 5_592_405 + 1; base64("aaa") == "YWFh", base64("a") == "YQ==".
+    let b64_big = format!("{}YQ==", "YWFh".repeat(5_592_405));
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("over.tiktoken");
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+    writeln!(f, "aGVsbG8= 0").unwrap(); // "hello"
+    writeln!(f, "ww== 1").unwrap(); // 0xC3
+    writeln!(f, "qQ== 2").unwrap(); // 0xA9
+    writeln!(f, "{b64_big} 3").unwrap(); // 16 MiB 'a'
+    f.flush().unwrap();
+
+    let raw = crate::TiktokenTokenizer::from_file(&path).unwrap();
+    let tokenizer: Arc<dyn crate::TokenizerTrait> = Arc::new(raw);
+    assert!(tokenizer.incremental_decoder(true).is_some());
+    assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+
+    // Seeded stream emits only `é`, not `helloé`.
+    let mut sequence =
+        crate::Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![0, 1], true);
+    assert_eq!(sequence.append_token(2).unwrap(), "\u{e9}");
+    assert_eq!(sequence.finish().unwrap(), "");
+
+    // Streaming and full decode of the 16 MiB token match.
+    let decoded = tokenizer.decode(&[0, 3], true).unwrap();
+    assert_eq!(decoded.len(), 5 + big_len);
+    assert!(decoded.starts_with("hello"));
+    assert!(decoded[5..].bytes().all(|b| b == b'a'));
+
+    let mut dec = tokenizer.incremental_decoder(true).unwrap();
+    let mut out = String::new();
+    assert!(dec.step_into(3, &mut out).unwrap());
+    assert_eq!(out.len(), big_len);
+    assert!(out.bytes().all(|b| b == b'a'));
+}
+
 /// Under `Lowercase` and the chain `[Replace(q -> Q), ByteFallback, Fuse]`
 /// (a stage ahead of `ByteFallback`, so the byte table is the probe by
 /// content), a normalized added `<0xC3>`, found by content and spelled

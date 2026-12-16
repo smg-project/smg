@@ -1394,8 +1394,8 @@ pub(crate) mod tests {
     }
 
     /// The single-road reference of one byte-level step, through `table.entry`
-    /// alone and without `next_token` or `withhold_into`, which the test below
-    /// holds both `step_into` and `step` to.
+    /// alone and without `step_withheld` or `withhold_into`, which the test
+    /// below holds both `step_into` and `step` to.
     fn reference_step(
         dec: &mut ByteLevelIncremental,
         token_id: TokenIdType,
@@ -1417,7 +1417,9 @@ pub(crate) mod tests {
         }
         dec.pending.bytes.extend_from_slice(piece.as_bytes());
         if !dec.pending.settled() {
-            dec.fast_limit = 0;
+            if !dec.pending.bytes.is_empty() {
+                dec.fast_limit = 0;
+            }
             return Ok(None);
         }
         let text = match String::from_utf8_lossy(&dec.pending.bytes) {
@@ -1653,15 +1655,17 @@ pub(crate) mod tests {
     }
 
     /// Every bit field of [`Entry`] round-trips at its exact boundary, and an
-    /// entry or table past the 24-bit length limit or the 32-bit store-offset
-    /// limit declines cleanly instead of truncating.
+    /// entry past the 24-bit length limit or the 32-bit store-offset limit
+    /// spills its `(start, end)` span into [`ByteLevelTable::overflow`] without
+    /// declining the table or truncating any byte.
     #[test]
-    fn packed_entry_round_trips_at_limits_and_declines_past_them() {
+    fn packed_entry_round_trips_at_limits_and_spills_past_them() {
         for flag in [BYTES, TEXT, SPECIAL_TEXT, SPECIAL_BYTES] {
             let at_max_len = Entry::try_new(flag, 0, MAX_ENTRY_LEN).expect("max length fits");
             assert_eq!(at_max_len.flag(), flag);
             assert_eq!(at_max_len.start(), 0);
             assert_eq!(at_max_len.len(), MAX_ENTRY_LEN);
+            assert!(!at_max_len.is_overflow());
             assert!(Entry::try_new(flag, 0, MAX_ENTRY_LEN + 1).is_none());
 
             let start = (u32::MAX as usize) - 16;
@@ -1669,8 +1673,28 @@ pub(crate) mod tests {
             assert_eq!(at_max_end.flag(), flag);
             assert_eq!(at_max_end.start(), start);
             assert_eq!(at_max_end.len(), 16);
-            assert!(Entry::try_new(flag, start, u32::MAX as usize + 1).is_none());
-            assert!(Entry::try_new(flag, u32::MAX as usize + 1, u32::MAX as usize + 2).is_none());
+            assert!(!at_max_end.is_overflow());
+            #[cfg(target_pointer_width = "64")]
+            {
+                assert!(Entry::try_new(flag, start, u32::MAX as usize + 1).is_none());
+                assert!(
+                    Entry::try_new(flag, u32::MAX as usize + 1, u32::MAX as usize + 2).is_none()
+                );
+            }
+        }
+
+        for flag in [
+            OVERFLOW_BYTES,
+            OVERFLOW_TEXT,
+            OVERFLOW_SPECIAL_TEXT,
+            OVERFLOW_SPECIAL_BYTES,
+        ] {
+            let ov = Entry::overflow(flag, 123_456);
+            assert_eq!(ov.flag(), flag);
+            assert!(ov.is_overflow());
+            assert_eq!(ov.overflow_index(), 123_456);
+            // Overflow flags never pass the fast-road compare (`fast_limit <= 2`).
+            assert!(ov.flag().wrapping_sub(TEXT) >= 2);
         }
 
         // A builder pushed a token past MAX_ENTRY_LEN (both text and bytes)
@@ -1680,6 +1704,8 @@ pub(crate) mod tests {
             text_over.push(b"ok", false);
             text_over.push(&vec![b'a'; MAX_ENTRY_LEN + 1], special);
             let t = text_over.finish();
+            assert_eq!(t.overflow.len(), 1);
+            assert!(t.entries[1].is_overflow());
             assert_eq!(t.token_bytes(1).expect("id 1").0.len(), MAX_ENTRY_LEN + 1);
             assert_eq!(t.token_bytes(1).expect("id 1").1, special);
 
@@ -1689,6 +1715,8 @@ pub(crate) mod tests {
             invalid[0] = 0xFF;
             byte_over.push(&invalid, special);
             let b = byte_over.finish();
+            assert_eq!(b.overflow.len(), 1);
+            assert!(b.entries[1].is_overflow());
             assert_eq!(b.token_bytes(1).expect("id 1").0.len(), MAX_ENTRY_LEN + 1);
             assert_eq!(b.token_bytes(1).expect("id 1").1, special);
 
@@ -1697,7 +1725,194 @@ pub(crate) mod tests {
             at_limit.push(&vec![b'x'; MAX_ENTRY_LEN], special);
             let table = at_limit.finish();
             assert!(table.overflow.is_empty());
+            assert!(!table.entries[0].is_overflow());
             assert_eq!(table.token_bytes(0).expect("id 0").0.len(), MAX_ENTRY_LEN);
+        }
+    }
+
+    /// Streams over a vocabulary containing packed tokens, length-overflow
+    /// entries, and store-offset-overflow entries (text, bytes, and skipped /
+    /// kept specials) produce the same text, booleans, full decode, and
+    /// `TextIndex` lookups across `step_into`, owned `step`, `Sequence`, and
+    /// `StopSequenceDecoder` as an all-packed table.
+    #[test]
+    fn oversized_entries_decode_and_stream_identically_to_packed_entries() {
+        use std::any::Any;
+
+        use crate::{
+            sequence::Sequence,
+            stop::{StopSequenceConfig, StopSequenceDecoder},
+            traits::{Decoder, Encoder, Encoding, SpecialTokens, Tokenizer},
+        };
+
+        struct TableTok(Arc<ByteLevelTable>, SpecialTokens);
+        impl Encoder for TableTok {
+            fn encode(&self, _: &str, _: bool) -> Result<Encoding> {
+                unreachable!()
+            }
+            fn encode_batch(&self, _: &[&str], _: bool) -> Result<Vec<Encoding>> {
+                unreachable!()
+            }
+        }
+        impl Decoder for TableTok {
+            fn decode(&self, ids: &[TokenIdType], skip: bool) -> Result<String> {
+                Ok(self.0.decode(ids, skip))
+            }
+            fn incremental_decoder(&self, skip: bool) -> Option<Box<dyn IncrementalDecoder>> {
+                Some(Box::new(ByteLevelIncremental::new(
+                    Arc::clone(&self.0),
+                    skip,
+                    UnknownId::Drop,
+                )))
+            }
+        }
+        impl Tokenizer for TableTok {
+            fn vocab_size(&self) -> usize {
+                self.0.ids() as usize
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                &self.1
+            }
+            fn token_to_id(&self, _: &str) -> Option<TokenIdType> {
+                None
+            }
+            fn id_to_token(&self, _: TokenIdType) -> Option<String> {
+                None
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        // Vocabulary items: packed and oversized text, bytes, specials, plus a hole.
+        let items: [Option<(&[u8], bool)>; 10] = [
+            Some((b"hi", false)),                                       // 0: packed TEXT
+            Some((&[0xC3], false)),           // 1: packed BYTES (lead of 'é')
+            Some((&[0xA9], false)),           // 2: packed BYTES (cont of 'é')
+            Some((b"<|s|>", true)),           // 3: packed SPECIAL_TEXT
+            None,                             // 4: ABSENT hole
+            Some((b"OVER_TEXT_0", false)),    // 5: len-overflow TEXT (overflow[0])
+            Some((b"<|OVER_SPEC_T|>", true)), // 6: len-overflow SPECIAL_TEXT (overflow[1])
+            Some((&[0xC3, 0xA9, b'B', b'Y', b'T', b'E', 0xC3], false)), // 7: len-overflow BYTES ending in cut 0xC3 (overflow[2])
+            Some((&[0xE2, 0x82, 0xAC, b'S', b'P', 0xFF, b'!'], true)), // 8: len-overflow SPECIAL_BYTES (overflow[3])
+            Some((b"tail", false)), // 9: short token past store max_end=12 (overflow[4])
+        ];
+
+        // Reference all-packed table vs test-limited table (max_end=12, max_len=6).
+        let mut b_packed = ByteLevelTableBuilder::with_capacity(items.len());
+        let mut b_over = ByteLevelTableBuilder::with_limits(items.len(), 12, 6);
+        for item in items {
+            match item {
+                Some((bytes, sp)) => {
+                    b_packed.push(bytes, sp);
+                    b_over.push(bytes, sp);
+                }
+                None => {
+                    b_packed.push_absent();
+                    b_over.push_absent();
+                }
+            }
+        }
+        let packed = b_packed.finish();
+        let over = b_over.finish();
+        assert!(packed.overflow.is_empty());
+        assert_eq!(over.overflow.len(), 5);
+        for id in [5usize, 6, 7, 8, 9] {
+            assert!(over.entries[id].is_overflow(), "id {id} must spill");
+            assert!(
+                over.entries[id].flag().wrapping_sub(TEXT) >= 2,
+                "id {id} must never pass fast road"
+            );
+        }
+
+        // 1. Check `token_bytes` and `TextIndex` on every id.
+        let (idx_over, _) = TextIndex::build(&*over);
+        for (id, item) in items.iter().enumerate() {
+            let id = id as u32;
+            assert_eq!(over.token_bytes(id), packed.token_bytes(id));
+            if let Some((bytes, _)) = item {
+                assert_eq!(idx_over.get(&*over, bytes), Some(id));
+            }
+        }
+
+        // 2. Check full decode and all four streaming APIs (kept & skipped specials).
+        let streams: &[&[u32]] = &[
+            &[0, 5, 6, 9, 0],
+            &[5, 1, 6, 2, 9],
+            &[0, 7, 2, 8, 9],
+            &[6, 8, 5, 4, 99, 9],
+            &[1, 5, 2, 7, 6, 2],
+            &[7],
+        ];
+        let tok_packed: Arc<dyn Tokenizer> =
+            Arc::new(TableTok(Arc::clone(&packed), SpecialTokens::default()));
+        let tok_over: Arc<dyn Tokenizer> =
+            Arc::new(TableTok(Arc::clone(&over), SpecialTokens::default()));
+
+        for skip in [false, true] {
+            for &ids in streams {
+                assert_eq!(over.decode(ids, skip), packed.decode(ids, skip));
+
+                let mut d_into_p =
+                    ByteLevelIncremental::new(Arc::clone(&packed), skip, UnknownId::Drop);
+                let mut d_into_o =
+                    ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                let mut d_own_o =
+                    ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                let mut seq_o = Sequence::new_with_options(Arc::clone(&tok_over), skip);
+                let mut seq_p = Sequence::new_with_options(Arc::clone(&tok_packed), skip);
+                let mut stop_o = StopSequenceDecoder::new(
+                    Arc::clone(&tok_over),
+                    StopSequenceConfig::default(),
+                    skip,
+                );
+                let mut stop_p = StopSequenceDecoder::new(
+                    Arc::clone(&tok_packed),
+                    StopSequenceConfig::default(),
+                    skip,
+                );
+
+                let (mut out_p, mut out_o, mut s_p, mut s_o, mut st_p, mut st_o) = (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                );
+                for &id in ids {
+                    let bp = d_into_p.step_into(id, &mut out_p).unwrap();
+                    let p0 = out_o.len();
+                    let bo = d_into_o.step_into(id, &mut out_o).unwrap();
+                    let own = d_own_o.step(id).unwrap();
+                    assert_eq!(bo, bp, "skip={skip} ids={ids:?} id={id}");
+                    assert_eq!(out_o, out_p, "step_into skip={skip} ids={ids:?} id={id}");
+                    assert_eq!(
+                        own,
+                        &out_o[p0..],
+                        "owned step skip={skip} ids={ids:?} id={id}"
+                    );
+
+                    assert_eq!(
+                        seq_o.append_token_into(id, &mut s_o).unwrap(),
+                        seq_p.append_token_into(id, &mut s_p).unwrap(),
+                    );
+                    assert_eq!(s_o, s_p);
+
+                    stop_o.process_token_into(id, &mut st_o).unwrap();
+                    stop_p.process_token_into(id, &mut st_p).unwrap();
+                    assert_eq!(st_o, st_p);
+                }
+                assert_eq!(
+                    d_into_o.finish_into(&mut out_o).unwrap(),
+                    d_into_p.finish_into(&mut out_p).unwrap()
+                );
+                assert_eq!(out_o, out_p);
+                assert_eq!(seq_o.finish().unwrap(), seq_p.finish().unwrap());
+                stop_o.flush_into(&mut st_o);
+                stop_p.flush_into(&mut st_p);
+                assert_eq!(st_o, st_p);
+            }
         }
     }
 
