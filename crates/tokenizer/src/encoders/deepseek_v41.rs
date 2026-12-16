@@ -809,11 +809,14 @@ pub(crate) fn render_messages(
         .map(tools_from_openai_format)
         .filter(|tools| !tools.is_empty());
     let last_user_idx = find_last_turn_index(&full_messages);
+    // The request's tools, where it gives any, stand in for the carrier's own
+    // (the engine's rule); a response format alone leaves them as they are.
+    let tools_carrier = carrier.filter(|_| request_tools.is_some());
     for idx in 0..full_messages.len() {
         prompt.push_str(&render_message(
             idx,
             &full_messages,
-            (carrier == Some(idx)).then_some(&carried_tools),
+            (tools_carrier == Some(idx)).then_some(&carried_tools),
             request_response_format
                 .as_deref()
                 .and_then(<[Value]>::first)
@@ -1682,5 +1685,30 @@ mod tests {
                 "case {case}"
             );
         }
+    }
+
+    /// A request response format with no request tools rides on the first
+    /// system message after the tools that message declares itself: it
+    /// renders as that message carrying the format as its own would. Before,
+    /// the format alone cleared the message's tools.
+    #[test]
+    fn a_request_response_format_alone_keeps_the_carriers_own_tools() {
+        let format = json!({ "type": "object" });
+        let system = json!({ "role": "system", "content": "S", "tools": weather_tools() });
+        let out = render_messages(
+            vec![system.clone(), user("q")],
+            None,
+            Some(&format),
+            ThinkingMode::Chat,
+            &params(None),
+        )
+        .unwrap();
+        let mut laid = system;
+        laid["response_format"] = format;
+        assert_eq!(out, render(vec![laid, user("q")], None));
+        assert!(
+            out.contains(r#""name": "lookup_weather""#) && out.contains("## Response Format:"),
+            "{out}"
+        );
     }
 }
