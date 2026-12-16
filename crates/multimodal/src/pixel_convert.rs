@@ -3391,4 +3391,128 @@ mod tests {
         assert!(writer.write_patches(&mut patch_out, &rgb, &layout));
         assert_eq!(patch_out, expected_patch);
     }
+
+    /// Pins both `Bf16Formula::write_planes` roads (`Affine` and `ThreeOp`),
+    /// table fallback, no-FMA/scalar helpers, and empty/tail writes into dirty
+    /// (`0xA5`) buffers.
+    ///
+    /// - `scale=1/255, offset=0.81, divisor=0.016` selects `Affine` (matches
+    ///   all 768 table entries on both FMA and non-FMA builds; `ThreeOp` gives
+    ///   `0xc219` vs table `0xc218` at byte 51), so routing `Affine` through
+    ///   `ThreeOp` fails.
+    /// - `scale=1.0, offset=127.9, divisor=109.0` selects `ThreeOp` (both
+    ///   affine variants give `0x3a71` vs table `0x3a70` at byte 128), so
+    ///   routing `ThreeOp` through `Affine` fails.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_planes_pins_affine_three_op_nofma_scalar_and_tails() {
+        if !vector::detected() {
+            return;
+        }
+        let expected_planes = |rgb: &[u8], tables: &[[u16; 256]; 3]| -> Vec<u8> {
+            let pixels = rgb.as_chunks::<3>().0;
+            let mut out = Vec::with_capacity(pixels.len() * 6);
+            for (ch, table) in tables.iter().enumerate() {
+                for px in pixels {
+                    out.extend_from_slice(&table[usize::from(px[ch])].to_le_bytes());
+                }
+            }
+            out
+        };
+        let make_rgb = |n: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    [
+                        (i % 256) as u8,
+                        ((i * 3 + 7) % 256) as u8,
+                        ((i * 5 + 13) % 256) as u8,
+                    ]
+                })
+                .collect()
+        };
+
+        // 1. Affine-only norm (ThreeOp misses byte 51: 0xc219 vs 0xc218).
+        let affine_only = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.81; 3],
+            divisor: [0.016; 3],
+            channel_block: 16,
+        };
+        let f32_a = affine_only.table_f32();
+        let u16_a = f32_a.map(|ch| ch.map(f32_to_bf16_bits));
+        assert_eq!(u16_a[0][51], 0xc218);
+        let recip = 1.0_f32 / 0.016;
+        let three_op_51 = ((((51.0_f32 * affine_only.scale) - 0.81_f32) * recip)
+            .to_bits()
+            .wrapping_add(0x8000)
+            >> 16) as u16;
+        assert_eq!(three_op_51, 0xc219);
+        let formula_a = Bf16Formula::reproducing(&affine_only, &u16_a)
+            .expect("affine-only norm must be accepted");
+        assert!(formula_a.uses_affine(), "expected Affine road");
+        let patch_a = PatchFormula::of_table(&f32_a, &affine_only).expect("PatchFormula::of_table");
+
+        let slope = [affine_only.scale * recip; 3];
+        let intercept = [-0.81_f32 * recip; 3];
+        for n in [0_usize, 1, 2, 3, 15, 16, 17, 31, 32, 33, 256] {
+            let rgb = make_rgb(n);
+            let want = expected_planes(&rgb, &u16_a);
+            let mut got = vec![0xA5_u8; n * 6];
+            patch_a.write_planes(&mut got, &rgb);
+            assert_eq!(got, want, "Affine write_planes n={n}");
+
+            let mut nofma = vec![0xA5_u8; n * 6];
+            vector::write_bf16_planes_nofma_for_test(&mut nofma, &rgb, (slope, intercept));
+            assert_eq!(nofma, want, "Affine no-FMA write_planes n={n}");
+
+            let mut scalar = vec![0xA5_u8; n * 6];
+            vector::write_bf16_planes_affine_scalar(&mut scalar, &rgb, (slope, intercept));
+            assert_eq!(scalar, want, "Affine scalar write_planes n={n}");
+        }
+
+        // 2. ThreeOp-only norm (Affine misses byte 128: 0x3a71 vs 0x3a70).
+        let three_op_only = PixelNorm {
+            scale: 1.0,
+            offset: [127.9; 3],
+            divisor: [109.0; 3],
+            channel_block: 16,
+        };
+        let f32_t = three_op_only.table_f32();
+        let u16_t = f32_t.map(|ch| ch.map(f32_to_bf16_bits));
+        let formula_t = Bf16Formula::reproducing(&three_op_only, &u16_t)
+            .expect("ThreeOp-only norm must be accepted");
+        assert!(!formula_t.uses_affine(), "expected ThreeOp road");
+        let patch_t =
+            PatchFormula::of_table(&f32_t, &three_op_only).expect("PatchFormula::of_table");
+        for n in [0_usize, 1, 2, 3, 15, 16, 17, 33, 256] {
+            let rgb = make_rgb(n);
+            let want = expected_planes(&rgb, &u16_t);
+            let mut got = vec![0xA5_u8; n * 6];
+            patch_t.write_planes(&mut got, &rgb);
+            assert_eq!(got, want, "ThreeOp write_planes n={n}");
+        }
+
+        // 3. LLaVA default CLIP norm takes Affine and matches across tails.
+        let clip = three_channel_norm();
+        let f32_c = clip.table_f32();
+        let u16_c = f32_c.map(|ch| ch.map(f32_to_bf16_bits));
+        let formula_c = Bf16Formula::reproducing(&clip, &u16_c).expect("CLIP must reproduce");
+        assert!(formula_c.uses_affine(), "CLIP default must take Affine");
+        let patch_c = PatchFormula::of_table(&f32_c, &clip).expect("CLIP PatchFormula");
+        for n in [0_usize, 1, 2, 3, 15, 16, 17, 33, 256, 337] {
+            let rgb = make_rgb(n);
+            let want = expected_planes(&rgb, &u16_c);
+            let mut got = vec![0xA5_u8; n * 6];
+            patch_c.write_planes(&mut got, &rgb);
+            assert_eq!(got, want, "CLIP write_planes n={n}");
+        }
+
+        // 4. Tie norm where neither kind reproduces falls back to table (`None`).
+        let mut bad = f32_c;
+        bad[0][128] = 0.0;
+        assert!(
+            PatchFormula::of_table(&bad, &clip).is_none(),
+            "mismatched table must return None"
+        );
+    }
 }
