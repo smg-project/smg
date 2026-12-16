@@ -3567,7 +3567,7 @@ fn strftime(
 /// `SOURCE_DATE_EPOCH` (seconds since the Unix epoch, the reproducible-builds
 /// convention), that instant in local time, read once, so a prompt that writes
 /// the date can be reproduced on another day.
-fn render_instant() -> DateTime<FixedOffset> {
+pub(crate) fn render_instant() -> DateTime<FixedOffset> {
     static SOURCE_DATE_EPOCH: OnceLock<Option<DateTime<FixedOffset>>> = OnceLock::new();
     SOURCE_DATE_EPOCH
         .get_or_init(|| {
@@ -4765,16 +4765,25 @@ impl ChatTemplateState {
     /// The templates of a configuration (see [`ConfigChatTemplates`]): the
     /// default one, and the `tool_use` one for requests that declare tools.
     pub fn from_config(templates: ConfigChatTemplates) -> Result<Self> {
-        let mut state = Self::new(templates.default)?;
-        if let Some(template) = templates.tool_use {
-            let tool_use = Self::new(Some(template))?;
-            // A request is prepared (its content shape, its thinking switch)
-            // and its answer read (the prefill's think block) by the default
-            // template's answers before the template is chosen; a pair that
-            // disagrees on them is prepared for the wrong one when tools are
-            // declared, so say so once at load, naming every answer tested.
-            if tool_use.content_format != state.content_format
-                || tool_use.thinking_toggle != state.thinking_toggle
+        let state = Self::new(templates.default)?;
+        let tool_use = templates
+            .tool_use
+            .map(|template| Self::new(Some(template)))
+            .transpose()?;
+        Ok(Self::with_tool_use(state, tool_use))
+    }
+
+    /// `state`, the default template, paired with a configuration's
+    /// `tool_use` one (see [`Self::from_config`]).
+    fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
+        if let Some(tool_use) = tool_use {
+            // A request is prepared (its thinking switch) and its answer read
+            // (the prefill's think block) by the default template's answers
+            // before the template is chosen; a pair that disagrees on them is
+            // prepared for the wrong one when tools are declared, so say so
+            // once at load, naming every answer tested. The content shape
+            // follows the template chosen (`content_format_for_tools`).
+            if tool_use.thinking_toggle != state.thinking_toggle
                 || tool_use.thinking_key_name != state.thinking_key_name
                 || tool_use.enable_thinking_alias != state.enable_thinking_alias
                 || tool_use.thinking_mode_words != state.thinking_mode_words
@@ -4782,8 +4791,6 @@ impl ChatTemplateState {
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
             {
                 tracing::warn!(
-                    default_content_format = ?state.content_format,
-                    tool_use_content_format = ?tool_use.content_format,
                     default_thinking_toggle = ?state.thinking_toggle,
                     tool_use_thinking_toggle = ?tool_use.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
@@ -4802,7 +4809,7 @@ impl ChatTemplateState {
             }
             state.tool_use = Some(Box::new(tool_use));
         }
-        Ok(state)
+        state
     }
 
     /// The templates of a checkpoint: the configuration's (see
@@ -4812,9 +4819,7 @@ impl ChatTemplateState {
     /// declares no tools through the processor's template when the checkpoint
     /// has one, and one that declares tools through the tokenizer's, so the
     /// processor's is kept for the tool-less requests where it differs from
-    /// the default template; one equal to it, or one without a default
-    /// template to differ from (the loaders take the legacy file as the one
-    /// template of such a configuration), changes nothing.
+    /// the default template; one equal to it changes nothing.
     ///
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
@@ -4828,10 +4833,64 @@ impl ChatTemplateState {
     /// through the tokenizer's templates as before, and the load says why.
     /// The content format may differ: it follows the selected template
     /// ([`Self::content_format_for_tools`]).
+    ///
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's as its default, as a named pair, when the two agree on the
+    /// answers above: a request without tools renders through it, one with
+    /// tools through `tool_use`, and both are prepared by the same answers.
+    /// Without it the engine's tokenizer has no template for a request
+    /// without tools. One that disagrees, like one that does not compile, is
+    /// not used: such a request has no template, as before, and the load
+    /// says why. Beside a configuration without any template the processor's
+    /// is not kept: the loaders that discover a checkpoint's files already
+    /// take the legacy file as its one template.
     pub fn from_checkpoint(
         templates: ConfigChatTemplates,
         processor: Option<String>,
     ) -> Result<Self> {
+        if templates.default.is_none() {
+            if let Some(template) = templates.tool_use {
+                let tool_use = Self::new(Some(template))?;
+                let default = match processor.map(|template| Self::new(Some(template))) {
+                    Some(Ok(processor)) if tool_use.prepares_thinking_as(&processor) => processor,
+                    Some(Ok(processor)) => {
+                        tracing::warn!(
+                            tool_use_thinking_toggle = ?tool_use.thinking_toggle,
+                            processor_thinking_toggle = ?processor.thinking_toggle,
+                            tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                            processor_thinking_key_name = ?processor.thinking_key_name,
+                            tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                            processor_enable_thinking_alias = processor.enable_thinking_alias,
+                            tool_use_thinking_mode_words = tool_use.thinking_mode_words,
+                            processor_thinking_mode_words = processor.thinking_mode_words,
+                            tool_use_think_in_prefill = tool_use.think_in_prefill,
+                            processor_think_in_prefill = processor.think_in_prefill,
+                            tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
+                            processor_prefill_opens_think_block =
+                                processor.prefill_opens_think_block,
+                            tool_use_raw_tool_call_arguments = tool_use.raw_tool_call_arguments,
+                            processor_raw_tool_call_arguments = processor.raw_tool_call_arguments,
+                            "the checkpoint's processor chat template disagrees with its \
+                             `tool_use` template on how a request's thinking is prepared and \
+                             read or on how a history tool call's arguments are written, and is \
+                             not used; a request without tools has no chat template to render \
+                             through"
+                        );
+                        Self::new(None)?
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(
+                            "the checkpoint's processor chat template does not compile and is \
+                             not used; a request without tools has no chat template to render \
+                             through: {e}"
+                        );
+                        Self::new(None)?
+                    }
+                    None => Self::new(None)?,
+                };
+                return Ok(Self::with_tool_use(default, Some(tool_use)));
+            }
+        }
         let processor = processor.filter(|template| {
             templates
                 .default
@@ -4924,7 +4983,9 @@ impl ChatTemplateState {
 
     /// Whether a request that declares no tools has a Jinja template to
     /// render through: the default one, or the processor's. A configuration
-    /// that names only a `tool_use` template has neither.
+    /// that names only a `tool_use` template has one only when the checkpoint
+    /// ships the processor's, which is then its default (see
+    /// [`Self::from_checkpoint`]).
     pub(crate) fn renders_without_tools(&self) -> bool {
         self.template_for_tools(false).env.is_some()
     }
@@ -5813,7 +5874,9 @@ impl ChatTemplateState {
         // In a named pair the `tool_use` template is the one with the
         // tool-call branch, and every request that renders a tool call goes
         // through it; the default template (plain chat, as a rule) has no
-        // answer of its own.
+        // answer of its own, and a processor's template is taken as the
+        // default only when it answers as `tool_use` does (see
+        // `Self::from_checkpoint`).
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {
