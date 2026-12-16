@@ -861,7 +861,7 @@ async fn a_relay_uses_the_new_socket_only_while_the_pod_is_ready() {
     assert_eq!(caller.read()["C"].address, addr_c.to_string());
     assert_eq!(handler_b.state.read()["C"], leave);
 
-    members.pod_not_ready("C", None);
+    members.pod_not_ready_at("C", None);
     let refused = relay
         .ping_server(request())
         .await

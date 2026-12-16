@@ -925,6 +925,10 @@ fn note_probe_address(
                         .any(|reported| ended.has_name(reported))
             });
         }
+        Write::SeenTerminating { socket, .. } => {
+            let phase = PodPhase::Terminating;
+            PodSight::seen(own, name, phase, socket.as_deref(), None).write(own, name);
+        }
         // Under no name: the name is the holder's, whose probes stand.
         Write::NamesakeEnded { sockets, .. } => {
             let ended = PodTrace {
@@ -1333,6 +1337,12 @@ pub(crate) enum Write<'a> {
         name: &'a str,
         socket: Option<String>,
     },
+    /// A watch's pod `name`, terminating at `socket`, that took the name after it ended
+    /// there while it waited for it: it ends nothing, but its removal ends it there.
+    SeenTerminating {
+        name: &'a str,
+        socket: Option<String>,
+    },
     /// A watch's pod `name`, gone.
     Deleted(&'a str),
     /// A watch's pod `name`, replaced by a new pod of that name: as deleted,
@@ -1356,6 +1366,7 @@ impl Write<'_> {
             Self::Ready { name, .. }
             | Self::NotReady { name, .. }
             | Self::Terminating { name, .. }
+            | Self::SeenTerminating { name, .. }
             | Self::Deleted(name)
             | Self::Replaced(name)
             | Self::NamesakeEnded { name, .. } => name,
@@ -1384,6 +1395,10 @@ pub(crate) fn write_member(
         keep_held_alias(table.get(&entry.name), entry);
     }
     if let Write::Retire { probe, answered } = &write {
+        let probed = probe.target.name.as_str();
+        if probe.outlived(table, self_name, [probed, answered.unwrap_or(probed)]) {
+            return None;
+        }
         if probe.live_target().is_none() {
             probe.discard_restart(table, self_name, *answered);
             return None;
@@ -1460,6 +1475,7 @@ fn ruled(
             let held = held.filter(|held| is_discovered(held) && sockets.contains(&held.address));
             pod_ended(own, held?, write)?
         }
+        Write::SeenTerminating { .. } => return None,
         Write::Leave => {
             let own = own?;
             return Some(NodeState {
@@ -1622,14 +1638,25 @@ impl MemberTable {
         self.write(Write::Ready { name, address })
     }
 
+    /// Writes the pod `name` not ready, where the rule lets it.
+    pub fn pod_not_ready(&self, name: &str) -> Option<Written> {
+        self.pod_not_ready_at(name, None)
+    }
+
     /// Writes the pod `name` not ready, at `socket` if it has one, where the rule lets it.
-    pub fn pod_not_ready(&self, name: &str, socket: Option<String>) -> Option<Written> {
+    pub fn pod_not_ready_at(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::NotReady { name, socket })
     }
 
     /// Writes the pod `name` terminating, at `socket` if it has one, where the rule lets it.
     pub fn pod_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::Terminating { name, socket })
+    }
+
+    /// Follows the pod `name`, terminating at `socket`, that took the name after it ended
+    /// there while it waited for it, so its removal or replacement ends it there again.
+    pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) {
+        self.write(Write::SeenTerminating { name, socket });
     }
 
     /// Writes the pod `name` gone, where the rule lets it.
@@ -1639,8 +1666,8 @@ impl MemberTable {
 
     /// Ends the pod `name` that a new pod of that name replaced, so no answer
     /// to a probe of the old pod counts for the new one.
-    pub fn pod_replaced(&self, name: &str) -> Option<Written> {
-        self.write(Write::Replaced(name))
+    pub fn pod_replaced(&self, name: &str) {
+        self.write(Write::Replaced(name));
     }
 
     /// Ends the pod `name` that waited while another pod held the name, at `sockets`

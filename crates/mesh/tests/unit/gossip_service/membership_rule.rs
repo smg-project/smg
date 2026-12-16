@@ -493,7 +493,7 @@ fn each_writer_moves_only_the_held_entries_its_row_names() {
         }
     };
     let deleted: fn(&MemberTable) = |members| drop(members.pod_deleted("r1"));
-    let replaced: fn(&MemberTable) = |members| drop(members.pod_replaced("r1"));
+    let replaced: fn(&MemberTable) = |members| members.pod_replaced("r1");
     let peers_ready = |address: &'static str| {
         peers_entry(|peer, _| {
             MemberTable::new(Arc::clone(peer), "p").pod_ready("r1", address.to_string());
@@ -602,7 +602,7 @@ fn each_writer_moves_only_the_held_entries_its_row_names() {
         (
             "a pod not ready",
             Box::new(|state: &ClusterState, _: Option<&NodeState>| {
-                members(state).pod_not_ready("r1", None);
+                members(state).pod_not_ready_at("r1", None);
             }),
             "w---w----",
         ),
@@ -693,7 +693,7 @@ fn confirm(state: &ClusterState, target: &NodeState, name: &str, address: &str) 
 #[test]
 fn only_a_fresh_reply_can_retire_a_replacement_at_the_same_socket() {
     type End = fn(&MemberTable);
-    let replaced: End = |members| drop(members.pod_replaced("r1"));
+    let replaced: End = |members| members.pod_replaced("r1");
     let deleted: End = |members| {
         members.pod_deleted("r1");
     };
@@ -727,7 +727,7 @@ fn only_a_fresh_reply_can_retire_a_replacement_at_the_same_socket() {
 fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
     type End = fn(&MemberTable);
     let deleted: End = |members| drop(members.pod_deleted("r1"));
-    let replaced: End = |members| drop(members.pod_replaced("r1"));
+    let replaced: End = |members| members.pod_replaced("r1");
     for (end, ending) in [(deleted, "deleted"), (replaced, "replaced")] {
         let (state, members, _) = watched_pod();
         members.pod_deleted("r1");
@@ -745,7 +745,7 @@ fn a_pods_end_voids_a_join_reply_while_its_discovery_is_down() {
 fn a_pods_end_leaves_the_replies_of_probes_at_other_sockets() {
     type End = fn(&MemberTable);
     let deleted: End = |members| drop(members.pod_deleted("r2"));
-    let replaced: End = |members| drop(members.pod_replaced("r2"));
+    let replaced: End = |members| members.pod_replaced("r2");
     for (end, ending) in [(deleted, "deleted"), (replaced, "replaced")] {
         for join in [false, true] {
             let (state, members, pod) = watched_pod();
@@ -779,7 +779,7 @@ fn a_reply_is_checked_against_the_ring_of_pod_ends_to_its_bounds() {
         let pending = Probe::start(&pod, &state.read(), "m");
         (0..after).for_each(|_| unrelated_end());
         if ends_there {
-            members.pod_not_ready("r3", Some(POD.into()));
+            members.pod_not_ready_at("r3", Some(POD.into()));
             members.pod_deleted("r3");
         }
         let reply = answer("r1", POD, NodeStatus::Alive);
@@ -815,7 +815,7 @@ fn a_pods_end_voids_the_replies_of_probes_at_its_members_address() {
         } else {
             let pending = Probe::start(&member, &state.read(), "m");
             members.pod_replaced("r1");
-            members.pod_not_ready("r1", None);
+            members.pod_not_ready_at("r1", None);
             pending
         };
         let old = answer("r1", gave, NodeStatus::Alive);
@@ -847,18 +847,18 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
     let elsewhere_stands_a_replacement_not_ready: Row = || {
         let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
         let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let discovery = entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""));
         gossip(&state, "m").merge_state(vec![discovery.clone()]);
         members.pod_replaced("r1");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let held = state.read()["r1"].clone();
         held == discovery
     };
     let never_ready_join_void: Row = || {
         let (state, members, _) = watched_pod();
         members.pod_deleted("r1");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
         let pending = Probe::join(&seed, &state.read(), "m");
         members.pod_deleted("r1");
@@ -882,7 +882,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
     let never_ready_alias_ends: Row = || {
         let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
         let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let discovery = entry("r1", POD, NodeStatus::Alive, Some(""));
         gossip(&state, "m").merge_state(vec![discovery.clone()]);
         confirm(&state, &discovery, "old", ELSEWHERE);
@@ -896,7 +896,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
             &entry("r1", POD, NodeStatus::Alive, None),
         ]);
         let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let held = state.read()["r1"].clone();
         let pending = Probe::start(&held, &state.read(), "m");
         members.pod_replaced("r1");
@@ -907,7 +907,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
     let left_socket_alias_ends: Row = || {
         let (state, members, pod) = watched_pod();
         confirm(&state, &pod, "old", ELSEWHERE);
-        members.pod_not_ready("r1", Some(ANOTHER_POD.into()));
+        members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
         members.pod_replaced("r1");
         let held = state.read()["r1"].clone();
         held.metadata[DISCOVERED].is_empty()
@@ -915,7 +915,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
     let joined_member_address_void: Row = || {
         let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
         let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let seed = entry("init_peer", POD, NodeStatus::Suspected, None);
         let join = Probe::join(&seed, &state.read(), "m");
         let joined = answer("r1", ELSEWHERE, NodeStatus::Alive);
@@ -923,7 +923,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let member = state.read()["r1"].clone();
         let pending = Probe::start(&member, &state.read(), "m");
         members.pod_replaced("r1");
-        members.pod_not_ready("r1", None);
+        members.pod_not_ready_at("r1", None);
         let old = answer("r1", ELSEWHERE, NodeStatus::Alive);
         GossipController::record_in_table(&state, "m", &pending, &old).is_none()
     };
@@ -1098,7 +1098,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         };
         gossip(&state, "m").merge_state(vec![newer.clone()]);
         let reprobe = Probe::start(&newer, &state.read(), "m");
-        members.pod_not_ready("r2", Some(POD.into()));
+        members.pod_not_ready_at("r2", Some(POD.into()));
         let again = answer("a", ELSEWHERE, NodeStatus::Alive);
         if GossipController::record_in_table(&state, "m", &reprobe, &again).is_none() {
             return false;
@@ -1148,7 +1148,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
             ..entry("r1", POD, NodeStatus::Alive, Some(""))
         };
         gossip(&state, "m").merge_state(vec![newer.clone()]);
-        members.pod_not_ready("r2", Some(POD.into()));
+        members.pod_not_ready_at("r2", Some(POD.into()));
         let reprobe = Probe::start(&newer, &state.read(), "m");
         let again = answer("a", ELSEWHERE, NodeStatus::Alive);
         if GossipController::record_in_table(&state, "m", &reprobe, &again).is_none() {
@@ -1235,7 +1235,7 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
             &entry("b", ELSEWHERE, NodeStatus::Alive, None),
         ]);
         let members = MemberTable::new(Arc::clone(&state), "m");
-        members.pod_not_ready("r1", Some(POD.into()));
+        members.pod_not_ready_at("r1", Some(POD.into()));
         let discovery = entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""));
         gossip(&state, "m").merge_state(vec![discovery.clone()]);
         let pending = Probe::start(&discovery, &state.read(), "m");
@@ -1393,7 +1393,7 @@ fn a_reply_is_checked_against_the_pod_ends_kept_across_their_wrap_and_refused_pa
 fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
     let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
     let members = MemberTable::new(Arc::clone(&state), "m");
-    members.pod_not_ready("r1", None);
+    members.pod_not_ready_at("r1", None);
     let discovery = entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""));
     gossip(&state, "m").merge_state(vec![discovery.clone()]);
     members.pod_replaced("r1");
@@ -1404,13 +1404,13 @@ fn a_never_ready_pods_end_leaves_a_peers_discovery_elsewhere() {
 #[test]
 fn a_suspicion_at_a_retired_discoverys_version_leaves_it_down() {
     let (state, members, _) = watched_pod();
-    let retired = members.pod_replaced("r1").map(|(_, node)| node.status());
+    members.pod_replaced("r1");
     assert_eq!(
-        retired,
-        Some(NodeStatus::Down),
+        state.read()["r1"].status(),
+        NodeStatus::Down,
         "a replacement writes the retirement"
     );
-    members.pod_not_ready("r1", None);
+    members.pod_not_ready_at("r1", None);
     members.pod_deleted("r1");
     let down = state.read()["r1"].clone();
     assert_eq!(down.status(), NodeStatus::Down);
@@ -1429,7 +1429,7 @@ fn a_replacement_retires_the_old_pods_discovery_and_voids_its_probes() {
 
     type Sight = fn(&MemberTable);
     let ready: Sight = |members| drop(members.pod_ready("r1", POD.into()));
-    let not_ready: Sight = |members| drop(members.pod_not_ready("r1", None));
+    let not_ready: Sight = |members| drop(members.pod_not_ready_at("r1", None));
     let mut wrong = Vec::new();
     for (answered, (shows, sight), expected) in [
         (false, ("not ready", not_ready), Down),
@@ -1461,7 +1461,7 @@ fn a_replacement_retires_the_old_pods_discovery_and_voids_its_probes() {
 fn a_replacement_voids_a_probe_sent_while_the_old_pod_was_not_ready() {
     let (state, members, pod) = watched_pod();
     confirm(&state, &pod, "r1", POD);
-    members.pod_not_ready("r1", None);
+    members.pod_not_ready_at("r1", None);
     let held = state.read()["r1"].clone();
     let pending = Probe::start(&held, &state.read(), "m");
     members.pod_replaced("r1");
@@ -1506,7 +1506,8 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
 
     type End = fn(&MemberTable);
     let deleted: End = |members| drop(members.pod_deleted("r1"));
-    let replaced: End = |members| drop(members.pod_replaced("r1"));
+    let replaced: End = |members| members.pod_replaced("r1");
+    let terminating: End = |members| drop(members.pod_terminating("r1", Some(POD.into())));
     let leave = NodeState {
         version: 6,
         ..entry("Mesh_a", ELSEWHERE, Leaving, None)
@@ -1514,7 +1515,7 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
     let mut wrong = Vec::new();
     for (case, ends) in [
         ("deleted", &[deleted][..]),
-        ("removed after it terminated", &[deleted, deleted][..]),
+        ("removed after it terminated", &[terminating, deleted][..]),
         ("replaced", &[replaced][..]),
     ] {
         let (state, members, pod) = watched_pod();
@@ -1524,7 +1525,7 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
         for end in earlier {
             end(&members);
         }
-        gossip(&state, "m").merge_state(vec![entry("Mesh_a", POD, Alive, None)]);
+        gossip(&state, "m").merge_state(vec![entry("Mesh_a", MOVED, Alive, None)]);
         let target = restart_targets(&state.read(), "m")
             .find(|(held, _)| held.name == "Mesh_a")
             .map(|(held, address)| NodeState {
@@ -1534,7 +1535,7 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
             .expect("a peer's report of a restart at the pod's socket");
         let pending = Probe::start(&target, &state.read(), "m");
         last(&members);
-        let late = answer("Mesh_a", POD, Alive);
+        let late = answer("Mesh_a", MOVED, Alive);
         if GossipController::record_in_table(&state, "m", &pending, &late).is_some() {
             wrong.push(case);
         }
@@ -1548,7 +1549,7 @@ fn a_pods_end_voids_a_restart_probe_of_the_member_it_answered_as() {
 fn a_pods_end_voids_probes_of_the_member_its_discovery_answered_as_before_its_watch() {
     type Sight = fn(&MemberTable);
     let ready: Sight = |members| drop(members.pod_ready("r1", POD.into()));
-    let not_ready: Sight = |members| drop(members.pod_not_ready("r1", Some(POD.into())));
+    let not_ready: Sight = |members| drop(members.pod_not_ready_at("r1", Some(POD.into())));
     let elsewhere = NodeState {
         version: 9,
         ..entry("r1", MOVED, NodeStatus::Alive, Some(""))
@@ -1771,7 +1772,7 @@ async fn this_nodes_own_entry_moves_by_its_own_writes_alone() {
     assert_eq!(state.read()["m"], own, "a peer's earlier version");
     members.pod_ready("m", ELSEWHERE.to_string());
     assert_eq!(state.read()["m"], own, "its pod ready elsewhere");
-    members.pod_not_ready("m", None);
+    members.pod_not_ready_at("m", None);
     assert_eq!(state.read()["m"], own, "its pod not ready");
     members.pod_deleted("m");
     assert_eq!(state.read()["m"], own, "its pod deleted");
@@ -1908,4 +1909,22 @@ fn a_termination_reported_again_at_a_socket_it_held_leaves_a_newer_discovery_the
     gossip(&state, "m").merge_state(vec![successor]);
     members.pod_terminating("r1", Some(POD.into()));
     assert_eq!(state.read()["r1"].status(), Alive);
+}
+
+/// A reply as this node, dialed before a pod's end under the probed name, retires nothing.
+#[test]
+fn a_reply_as_this_node_dialed_before_a_pods_end_retires_no_discovery() {
+    let (state, members, _) = watched_pod();
+    let discovery = NodeState {
+        version: 9,
+        ..entry("r1", ELSEWHERE, NodeStatus::Alive, Some(""))
+    };
+    gossip(&state, "m").merge_state(vec![discovery]);
+    let target = state.read()["r1"].clone();
+    let pending = Probe::start(&target, &state.read(), "m");
+    members.pod_deleted("r1");
+    assert_eq!(state.read()["r1"], target, "an end at another socket");
+    let own = answer("m", OWN, NodeStatus::Alive);
+    GossipController::record_in_table(&state, "m", &pending, &own);
+    assert_eq!(state.read()["r1"], target);
 }
