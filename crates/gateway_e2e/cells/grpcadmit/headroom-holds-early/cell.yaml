@@ -1,0 +1,46 @@
+shows: A headroom of half a limit of four holds a request while a gRPC worker's pushed reports state two running, and places it at one.
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # Two of a ceiling of two: the worker is full, though the limit says four.
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: behind, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # One of a ceiling of two reopens the worker.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  # `prime` and `behind` are answered to their end.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

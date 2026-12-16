@@ -1,0 +1,58 @@
+shows: Behind a load limit a gRPC worker's pushed reports fill, a third request finds its queue of two full and is refused at once with 429 policy_hold_full.
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: queued, count: 2, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
+  - send: { as: over }
+  # Only this record frees the limit: both queued requests are placed.
+  - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  # `prime` and both of `queued` are answered to their end.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 3
+
+expect:
+  - answers: { of: prime, status: 200 }
+  # Decision #11274: a full queue answers 429 with Retry-After, at once.
+  - answers:
+      of: over
+      status: 429
+      code: policy_hold_full
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { max: 3000 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: full }
+      is: 1
