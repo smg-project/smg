@@ -142,9 +142,12 @@ struct ThinkingReads {
     /// those it is compared with (`thinking_mode == "chat"`) or tested for
     /// membership in (`thinking_mode not in ["chat", "thinking"]`).
     mode_words: Vec<String>,
-    /// The offset of the first read of the `thinking` variable.
+    /// The offset of the first read of the `thinking` variable a render is
+    /// handed: a place that binds the name, or reads it where a binding
+    /// shadows it, is not one ([`bound_names`]).
     thinking_at: Option<usize>,
-    /// The offset of the first read of the `enable_thinking` variable.
+    /// The offset of the first read of the `enable_thinking` variable, by
+    /// the same rule.
     enable_thinking_at: Option<usize>,
 }
 
@@ -159,6 +162,7 @@ impl ThinkingReads {
                 Err(_) => return Self::default(),
             }
         }
+        let bound = bound_names(&tokens);
         let mut reads = Self::default();
         let words = |tokens: &[(Token<'_>, usize)], ends: fn(&Token<'_>) -> bool| {
             tokens
@@ -182,10 +186,10 @@ impl ThinkingReads {
             }
             let rest = &tokens[index + 1..];
             match *name {
-                "thinking" => {
+                "thinking" if !bound[index] => {
                     reads.thinking_at.get_or_insert(*at);
                 }
-                "enable_thinking" => {
+                "enable_thinking" if !bound[index] => {
                     reads.enable_thinking_at.get_or_insert(*at);
                 }
                 "thinking_mode" => {
@@ -243,6 +247,129 @@ impl ThinkingReads {
             (Some(thinking), Some(enable_thinking)) if thinking < enable_thinking
         )
     }
+}
+
+/// For each of a template's tokens, whether it is a name the template binds
+/// there, or reads where its own binding shadows the variable a render is
+/// handed: a `set` target, a `for` loop's variable, a `with` block's name, a
+/// keyword argument's or parameter default's name (a name before `=`), a
+/// macro's or call block's parameter, and that name read inside the loop,
+/// the `with` block, the macro or the call block. A field (`m.thinking`) is
+/// none of these; the caller skips it.
+fn bound_names(tokens: &[(Token<'_>, usize)]) -> Vec<bool> {
+    let mut bound = vec![false; tokens.len()];
+    // The scopes open at a token: the statement that closes each, and the
+    // names it binds.
+    let mut scopes: Vec<(&str, Vec<&str>)> = Vec::new();
+    // The names of a parenthesized parameter list opening at `open`: a name
+    // right after the parenthesis or a comma at its own depth.
+    let parameters = |open: usize, bound: &mut Vec<bool>| {
+        let mut names = Vec::new();
+        let mut depth = 0_usize;
+        for index in open..tokens.len() {
+            match &tokens[index].0 {
+                Token::ParenOpen | Token::BracketOpen | Token::BraceOpen => depth += 1,
+                Token::ParenClose | Token::BracketClose | Token::BraceClose => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Token::BlockEnd => break,
+                Token::Ident(name)
+                    if depth == 1
+                        && matches!(tokens[index - 1].0, Token::ParenOpen | Token::Comma) =>
+                {
+                    bound[index] = true;
+                    names.push(*name);
+                }
+                _ => {}
+            }
+        }
+        names
+    };
+    for index in 0..tokens.len() {
+        let Token::Ident(name) = tokens[index].0 else {
+            continue;
+        };
+        if index > 0 && matches!(tokens[index - 1].0, Token::BlockStart) {
+            let next = index + 1;
+            match name {
+                // The targets, up to the `=` (none: a block `set`).
+                "set" => {
+                    for (offset, (token, _)) in tokens[next..].iter().enumerate() {
+                        match token {
+                            Token::Assign | Token::BlockEnd => break,
+                            Token::Ident(_)
+                                if !matches!(tokens[next + offset - 1].0, Token::Dot) =>
+                            {
+                                bound[next + offset] = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // The loop's variables, up to `in`.
+                "for" => {
+                    let mut names = Vec::new();
+                    for (offset, (token, _)) in tokens[next..].iter().enumerate() {
+                        match token {
+                            Token::Ident("in") | Token::BlockEnd => break,
+                            Token::Ident(target) => {
+                                bound[next + offset] = true;
+                                names.push(*target);
+                            }
+                            _ => {}
+                        }
+                    }
+                    scopes.push(("endfor", names));
+                }
+                // `macro NAME(PARAMETERS)`.
+                "macro" => {
+                    let names = if matches!(tokens.get(next + 1), Some((Token::ParenOpen, _))) {
+                        parameters(next + 1, &mut bound)
+                    } else {
+                        Vec::new()
+                    };
+                    scopes.push(("endmacro", names));
+                }
+                // `call(PARAMETERS) CALLEE(...)`, the parameters optional.
+                "call" => {
+                    let names = if matches!(tokens.get(next), Some((Token::ParenOpen, _))) {
+                        parameters(next, &mut bound)
+                    } else {
+                        Vec::new()
+                    };
+                    scopes.push(("endcall", names));
+                }
+                // `with NAME = ..., ...`: the names before `=`.
+                "with" => {
+                    let names = tokens[next..]
+                        .windows(2)
+                        .take_while(|pair| !matches!(pair[0].0, Token::BlockEnd))
+                        .filter_map(|pair| match pair {
+                            [(Token::Ident(name), _), (Token::Assign, _)] => Some(*name),
+                            _ => None,
+                        })
+                        .collect();
+                    scopes.push(("endwith", names));
+                }
+                "endfor" | "endmacro" | "endcall" | "endwith" => {
+                    if let Some(at) = scopes.iter().rposition(|(end, _)| *end == name) {
+                        scopes.truncate(at);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if matches!(tokens.get(index + 1), Some((Token::Assign, _)))
+            || scopes.iter().any(|(_, names)| names.contains(&name))
+        {
+            bound[index] = true;
+        }
+    }
+    bound
 }
 
 /// Detect whether the chat template supports a thinking/reasoning toggle

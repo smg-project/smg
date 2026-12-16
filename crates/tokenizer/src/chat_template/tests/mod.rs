@@ -2914,6 +2914,53 @@ fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
     }
 }
 
+/// A template that only binds the name `thinking` and switches on
+/// `enable_thinking` is keyed on `enable_thinking`: a `set` target, a
+/// macro's parameter and the parameter read inside the macro, a keyword
+/// argument's name and a loop variable are not reads of the `thinking`
+/// variable a render is handed, wherever they stand. Keyed on `thinking`,
+/// the gateway would hand `thinking: false` to a template that overwrites
+/// it from `enable_thinking` and opens the think block.
+#[test]
+fn a_template_that_binds_thinking_from_enable_thinking_is_keyed_on_enable_thinking() {
+    let tail = r"{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%}";
+    let set = format!("{{%- set thinking = enable_thinking | default(true) -%}}\n{tail}");
+    let opens = r"{%- macro opens(thinking) -%}{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endmacro -%}
+{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{{ opens(enable_thinking | default(true)) }}{%- endif -%}";
+    let by_keyword = opens.replace(
+        "opens(enable_thinking | default(true))",
+        "opens(thinking=enable_thinking | default(true))",
+    );
+    let looped = r"{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{%- for thinking in [enable_thinking | default(true)] -%}{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endfor -%}{%- endif -%}";
+    for template in [set.as_str(), opens, &by_keyword, looped] {
+        assert_eq!(
+            detect_thinking_toggle(template),
+            (
+                ThinkingToggle::DefaultOn,
+                Some(ThinkingKeyName::EnableThinking)
+            ),
+            "{template}"
+        );
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert!(!state.takes_enable_thinking_alias(), "{template}");
+        let messages = [serde_json::json!({"role": "user", "content": "q"})];
+        let out = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out, "q</think>", "{template}");
+    }
+}
+
 /// A tri-state `thinking_mode` switch stays one when the words `"chat"`
 /// and `"thinking"` stand only in a comment or in the text it prints:
 /// MiniMax M3's template with such a comment ahead of it keeps its switch.
