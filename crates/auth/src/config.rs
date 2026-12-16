@@ -176,7 +176,7 @@ pub struct ControlPlaneAuthConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwt: Option<JwtConfig>,
 
-    /// Service account keys from CLI arguments of the form `admin:key` or `user:key`.
+    /// Service account keys. Text entries use `id:name:role:key` with role `admin` or `user`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_keys: Vec<ApiKeyEntry>,
 

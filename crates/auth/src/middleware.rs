@@ -77,7 +77,7 @@ pub struct ControlPlaneAuthState {
     /// Starts with the configured keys and follows key file reloads.
     pub keys: ApiKeySet,
 
-    /// May be absent after initialization fails. See [`Self::try_init`].
+    /// [`Self::try_init`] leaves this unset if JWT is unconfigured or fails to initialize.
     pub jwt_validator: Option<Arc<JwtValidator>>,
 
     pub audit_logger: AuditLogger,
