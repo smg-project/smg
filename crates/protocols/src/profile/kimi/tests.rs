@@ -1523,6 +1523,51 @@ fn a_miss_its_kinds_do_not_settle_declares_nothing_below_it() {
     assert_eq!(kept_full, Verdict::Endless);
 }
 
+/// A rule the walk does not read may narrow a value the object must hold.
+#[test]
+fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
+    let list_item = json!({"type": "array", "items": {"$ref": "#/$defs/Loop"}});
+    let lists = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
+    let empty_x = json!({"properties": {"x": {"maxItems": 0}}});
+    let held_x = |rules: Value| {
+        let mut schema = json!({"type": "object", "additionalProperties": false,
+                                "required": ["x"], "properties": {"x": list_item, "y": {}},
+                                "$defs": {"Loop": lists}});
+        if let (Some(schema), Value::Object(rules)) = (schema.as_object_mut(), rules) {
+            schema.extend(rules);
+        }
+        schema
+    };
+    for (rules, endless) in [
+        (json!({}), true),
+        (
+            json!({"patternProperties": {"^x+$": {"maxItems": 0}}}),
+            false,
+        ),
+        (
+            json!({"dependentSchemas": {"x": {"patternProperties": {"^x+$": {"maxItems": 0}}}}}),
+            false,
+        ),
+        (
+            json!({"minProperties": 2, "dependentSchemas": {"y": empty_x}}),
+            false,
+        ),
+        (
+            json!({"minProperties": 2, "dependentSchemas": {"x": {"dependentSchemas": {"y": empty_x}}}}),
+            false,
+        ),
+        (
+            json!({"minProperties": 1, "dependentSchemas": {"y": empty_x}}),
+            true,
+        ),
+    ] {
+        let schema = held_x(rules);
+        let mut graph = read(&schema);
+        assert!(!graph.stopped, "{schema}");
+        assert_eq!(graph.has_endless_schema(), endless, "{schema}");
+    }
+}
+
 /// Each finite alone, two such tools outgrow the request's work together.
 #[test]
 fn the_strict_tools_of_a_request_share_its_work() {
@@ -2003,6 +2048,16 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             false,
         ),
         (
+            json!({"type": "object", "minProperties": 1, "propertyNames": {"const": "head"},
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "propertyNames": {"enum": ["head", "tail"]},
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link}}),
+            false,
+        ),
+        (
             json!({"type": "array", "not": {"not": {"minItems": 1}},
                    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
             true,
@@ -2131,6 +2186,27 @@ fn a_list_many_values_read_is_scanned_once_on_the_budget() {
     let schema = json!({"type": "array", "minItems": COPIES, "prefixItems": vec![wrapper; COPIES],
                         "$defs": {"A": {"type": "array", "items": {"$ref": "#"}, "anyOf": sizes,
                                         "oneOf": [false, {"$ref": "#/$defs/A/anyOf/0"}]}}});
+    let mut graph = read(&schema);
+    assert!(!graph.stopped);
+    assert!(!graph.has_endless_schema());
+}
+
+#[test]
+fn a_chain_of_names_each_needing_the_last_settles_on_the_budget() {
+    const FIELDS: usize = 512;
+    let mut properties = Map::new();
+    properties.insert(
+        "p0".into(),
+        json!({"type": "object", "properties": {"next": {"$ref": "#"}}}),
+    );
+    for at in 1..FIELDS {
+        let previous = format!("#/properties/p{}", at - 1);
+        let link = json!({"type": "object", "additionalProperties": false, "minProperties": 1,
+                          "properties": {"v": {"$ref": previous}}});
+        properties.insert(format!("p{at}"), link);
+    }
+    let schema = json!({"type": "object", "additionalProperties": false,
+                        "minProperties": FIELDS, "properties": properties});
     let mut graph = read(&schema);
     assert!(!graph.stopped);
     assert!(!graph.has_endless_schema());

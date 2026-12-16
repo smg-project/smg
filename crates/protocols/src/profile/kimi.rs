@@ -838,7 +838,8 @@ struct ObjectFields<'a> {
     rules: Vec<&'a Keywords>,
     /// Triggers whose dependent schema may rule them out, so they declare nothing.
     maybe_forbidden: HashSet<usize>,
-    /// A required trigger's dependent schema asks what the walk does not read.
+    /// The dependent schema of a trigger the object holds, or its size may
+    /// force, asks what the walk does not read.
     unread_dependent: bool,
     minimum: u64,
     maximum: u64,
@@ -871,6 +872,21 @@ fn limits_names(part: &Keywords, dialect: Dialect) -> bool {
         Value::Object(map) => !map.is_empty(),
         _ => false,
     })
+}
+
+/// The names a `propertyNames` of only a `const` or an `enum` admits.
+fn listed_names(part: &Keywords, dialect: Dialect) -> Option<IndexSet<&str>> {
+    let rule = part
+        .get("propertyNames")
+        .filter(|_| dialect.defines("propertyNames"))?
+        .as_object()?;
+    let mut asserted = rule.iter().filter(|(key, _)| !annotation(key));
+    let names: Vec<&Value> = match (asserted.next(), asserted.next()) {
+        (Some((key, name)), None) if key == "const" => vec![name],
+        (Some((key, Value::Array(names))), None) if key == "enum" => names.iter().collect(),
+        _ => return None,
+    };
+    Some(names.into_iter().filter_map(Value::as_str).collect())
 }
 
 fn additional(part: &Keywords) -> Option<&Value> {
@@ -2236,7 +2252,9 @@ impl<'a> SchemaGraph<'a> {
                 object.unread_dependent |= unread;
             }
         }
-        for (id, sizes, _) in dependent_sizes {
+        let names_forced = object.minimum > object.required.len() as u64;
+        for (id, sizes, unread) in dependent_sizes {
+            object.unread_dependent |= names_forced && unread;
             let (least, most) = overlap((object.minimum, object.maximum), sizes);
             if least > most {
                 let field = object.fields.entry(Property::Named(id)).or_default();
@@ -2334,7 +2352,10 @@ impl<'a> SchemaGraph<'a> {
             {
                 continue;
             }
-            self.apply_rules(&name, &mut schemas, rules)?;
+            // A rule the walk cannot read may narrow what the name must hold.
+            if !self.apply_rules(&name, &mut schemas, rules)? {
+                self.nodes[owner].unsettled_miss = true;
+            }
             if !schemas.is_empty() || !excluded.is_empty() {
                 let child = self.id(&schemas, ANY, &excluded)?;
                 self.nodes[owner].needs.push(child);
@@ -2370,20 +2391,51 @@ impl<'a> SchemaGraph<'a> {
         let closed: Vec<_> = (object.rules.iter().copied())
             .filter(|rule| matches!(additional(rule), Some(Value::Bool(false))))
             .collect();
+        // A literal `propertyNames` admits only the names it lists.
+        let lists: Vec<_> = (object.rules.iter())
+            .filter_map(|&rule| listed_names(rule, self.dialect))
+            .collect();
+        self.spend(lists.iter().map(IndexSet::len).sum())?;
+        let listed = |name: &str| lists.iter().all(|names| names.contains(name));
         let mut choices = Vec::with_capacity(object.fields.len() + 1);
         for (name, schemas) in &object.fields {
+            self.spend(lists.len())?;
+            let admitted = match name {
+                Property::Named(id) => listed(self.property_names[*id]),
+                Property::Other(_) => lists.is_empty(),
+            };
             let mut forbidden = Vec::new();
             self.apply_rules(name, &mut forbidden, &closed)?;
-            if !forbidden.iter().any(|s| matches!(s, Value::Bool(false))) {
+            if admitted && !forbidden.iter().any(|s| matches!(s, Value::Bool(false))) {
                 let child = self.id(schemas, ANY, &[])?;
                 object.counted_nodes.insert(name.clone(), child);
                 choices.push((child, 1));
             }
         }
-        let rules = object.rules.iter();
-        let defaults: Vec<_> = rules.filter_map(|rule| additional(rule)).collect();
-        if !defaults.iter().any(|s| matches!(s, Value::Bool(false))) {
-            choices.push((self.id(&defaults, ANY, &[])?, object.minimum));
+        if let Some((first, others)) = lists.split_first() {
+            // A listed name the object does not declare takes the rules' schemas.
+            for &name in first {
+                self.spend(others.len())?;
+                let id = self.property_id(name);
+                let field = Property::Named(id);
+                if object.required.contains(&id)
+                    || object.fields.contains_key(&field)
+                    || !others.iter().all(|names| names.contains(name))
+                {
+                    continue;
+                }
+                let mut schemas = Vec::new();
+                self.apply_rules(&field, &mut schemas, &object.rules)?;
+                if !schemas.iter().any(|s| matches!(s, Value::Bool(false))) {
+                    choices.push((self.id(&schemas, ANY, &[])?, 1));
+                }
+            }
+        } else {
+            let rules = object.rules.iter();
+            let defaults: Vec<_> = rules.filter_map(|rule| additional(rule)).collect();
+            if !defaults.iter().any(|s| matches!(s, Value::Bool(false))) {
+                choices.push((self.id(&defaults, ANY, &[])?, object.minimum));
+            }
         }
         self.nodes[owner].counts.push((object.minimum, choices));
         Ok(())
