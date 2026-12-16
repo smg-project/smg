@@ -4090,4 +4090,55 @@ pub(crate) mod tests {
             assert_eq!(s, want, "skip={skip}");
         }
     }
+
+    /// The seed road's bound is exact at both edges of the packed region: a
+    /// one-byte incomplete piece stored last below `incomplete_end` seeds
+    /// without a UTF-8 check, and the first byte piece stored at
+    /// `incomplete_end` is checked on seeding exactly as the same bytes stored
+    /// further up.
+    #[test]
+    fn seed_takes_exactly_the_pieces_below_incomplete_end_as_incomplete() {
+        // ids: 0 = two-byte incomplete, 1 = one-byte incomplete (last below the
+        // bound), 2 = stray continuation byte (first at the bound), 3 = the same
+        // byte stored again (above the bound), 4 = plain text.
+        let mut b = ByteLevelTableBuilder::with_capacity(5);
+        b.push(&[0xE4, 0xB8], false);
+        b.push(&[0xC3], false);
+        b.push(&[0x80], false);
+        b.push(&[0x80], false);
+        b.push(b"a", false);
+        let table = b.finish();
+        assert_eq!(table.incomplete_end, 3);
+        assert_eq!(table.entries[1].start(), table.incomplete_end - 1);
+        assert_eq!(table.entries[2].start(), table.incomplete_end);
+        assert!(table.entries[3].start() > table.incomplete_end);
+
+        // (bytes validated by the seed, pending bytes, checked prefix, text of
+        // the next plain step)
+        let seeded = |id: u32| {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Reject);
+            let before = validated_bytes();
+            dec.seed(&[id]).expect("seed");
+            let work = validated_bytes() - before;
+            let pending = dec.pending().to_vec();
+            let checked = dec.pending.checked;
+            assert_eq!(dec.fast_limit, 0, "id={id}");
+            let mut out = String::new();
+            assert!(dec.step_into(4, &mut out).expect("plain step"), "id={id}");
+            (work, pending, checked, out)
+        };
+
+        // Below the bound, down to its last byte: withheld with no UTF-8 check.
+        assert_eq!(
+            seeded(1),
+            (0, vec![0xC3], 0, "\u{FFFD}a".to_string()),
+            "the last piece below incomplete_end"
+        );
+        assert_eq!(seeded(0), (0, vec![0xE4, 0xB8], 0, "\u{FFFD}a".to_string()));
+        // At the bound: a byte piece that is not an incomplete character is
+        // checked when it is seeded, wherever it is stored.
+        let at_bound = seeded(2);
+        assert_eq!(at_bound, (1, vec![0x80], 1, "\u{FFFD}a".to_string()));
+        assert_eq!(at_bound, seeded(3), "the first piece at incomplete_end");
+    }
 }
