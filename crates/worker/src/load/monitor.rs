@@ -1156,13 +1156,16 @@ impl PushedFile {
             }
             // Different ranks can supply the oldest sample each tick.
             // Require the oldest sample to advance at least half as fast
-            // as the monitor clock on average. A long step can compensate
-            // for a short one, but only for one tick of arrival jitter.
+            // as the monitor clock on average. One catch-up batch can
+            // cover several short steps. Bound the credit to four ticks
+            // at half speed and discard it immediately on a stall.
             let progress = oldest.saturating_duration_since(previous);
             let available = previous_surplus.saturating_add(progress);
             defer = !progress.is_zero() && available >= elapsed / 2;
             if defer {
-                surplus = available.saturating_sub(elapsed / 2).min(interval / 2);
+                surplus = available
+                    .saturating_sub(elapsed / 2)
+                    .min(interval.saturating_mul(2));
             }
             oldest = oldest.max(previous);
         }
@@ -2866,7 +2869,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     if !load.loads.is_empty() {
                         self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
                         if let Some(file) = file.as_deref_mut() {
-                            if load.verified_dp_rank_count().is_some() {
+                            // A full legacy listing satisfies the one-shot
+                            // follow-up without certifying a width. Preserve
+                            // any active sample history across such replies.
+                            if load.verified_dp_rank_count().is_some()
+                                || (load.lists_every_rank()
+                                    && matches!(file.confirmation, Confirmation::Required))
+                            {
                                 file.confirmation = Confirmation::Idle;
                             } else if !load.lists_every_rank()
                                 && (merged.pushed > 0 || merged.replaced_push)

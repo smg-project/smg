@@ -1036,9 +1036,11 @@ async fn rank_width_an_unprofiled_conflict_keeps_the_confirming_push() {
 
 #[tokio::test]
 async fn rank_width_arrival_jitter_cannot_keep_resetting_the_cutoff() {
-    for fallback in [
-        poll_response(&[(0, 0)], 2, false),
-        poll_response(&[(0, 0), (1, 0)], 2, true),
+    let full = poll_response(&[(0, 0), (1, 0)], 2, true);
+    for (fallback, ages) in [
+        (poll_response(&[(0, 0)], 2, false), None),
+        (full.clone(), None),
+        (full, Some([600, 1400, 2200])),
     ] {
         let (monitor, w) = rank_monitor("grpc://jittered-stream:9000");
         let t = Instant::now();
@@ -1049,14 +1051,19 @@ async fn rank_width_arrival_jitter_cannot_keep_resetting_the_cutoff() {
         let interval = Duration::from_secs(1);
         for i in 0..=6 {
             let tick = t + Duration::from_secs(i);
-            let delay = Duration::from_millis(if i % 2 == 0 { 700 } else { 30 });
+            let delay = if let Some(ages) = ages {
+                record.age = Duration::from_millis(ages[(i % 3) as usize]);
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(if i % 2 == 0 { 700 } else { 30 })
+            };
             for rank in [0, 1] {
                 monitor.apply_pushed_load(&w, rank, &record, tick + delay);
             }
             monitor.flush_pushed();
             let mode = monitor.poll_mode_for(&w, tick + interval, interval);
             if i == 1 {
-                // The second batch advances only 330 ms. Confirm that this
+                // The second batch advances only 330 or 200 ms. Confirm that this
                 // short step triggers fallback before testing recovery.
                 assert_eq!(mode, PollMode::Fallback);
                 assert_eq!(w.max_running_requests(), Some(16));
@@ -1372,6 +1379,84 @@ async fn rank_width_omitted_push_prevents_a_premature_remap() {
         } else {
             monitor.flush_pushed();
         }
+    }
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_complete_legacy_listing_ends_required_fallback() {
+    let (monitor, w) = rank_monitor("grpc://legacy-recovery:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    let push_both = |ms| {
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &pushed(1), at(ms));
+        }
+        monitor.flush_pushed();
+    };
+    let legacy = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    push_both(0);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
+    let late = PushedRecord {
+        age: Duration::from_millis(10),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(&w, 0, &late, at(1035));
+    polled_between(&monitor, &w, (at(1000), at(1040)), legacy.clone());
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+
+    push_both(2000);
+    assert_eq!(mode(2100), PollMode::Fallback);
+    polled_at(&monitor, &w, at(2100), legacy);
+    let report = published_report(&monitor, w.url());
+    assert!(report.lists_every_rank());
+    assert_eq!(report.verified_dp_rank_count(), None);
+
+    push_both(2500);
+    assert_eq!(mode(3000), PollMode::Suppressed);
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn rank_width_unverified_follow_up_allows_staggered_windows_to_accumulate() {
+    let (monitor, w) = rank_monitor("grpc://staggered-windows:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    let push = rank_push(2, 4);
+    monitor.apply_pushed_load(&w, 0, &push, at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_response(&[(0, 0)], 2, false),
+    );
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    for i in 0..6 {
+        let ms = 2000 + 500 * i;
+        let mode = monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+        if i == 0 {
+            assert_eq!(mode, PollMode::Fallback);
+        }
+        if mode == PollMode::Fallback {
+            polled_at(
+                &monitor,
+                &w,
+                at(ms),
+                poll_response(&[(0, 0), (1, 0)], 2, true),
+            );
+        }
+        monitor.apply_pushed_load(&w, (i % 2) as i32, &push, at(ms + 100));
+        monitor.flush_pushed();
     }
     assert_eq!(w.max_running_requests(), Some(8));
 }
