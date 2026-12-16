@@ -1715,7 +1715,7 @@ impl HuggingFaceTokenizer {
             processor_template,
         )?;
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template)
+            checkpoint.media_handling(&chat_template, &special_tokens)
         });
         let deepseek_v31 = tokenizer_path
             .parent()
@@ -4396,7 +4396,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .glm
             .as_ref()
             .map_or_else(Default::default, |checkpoint| {
-                checkpoint.media_handling(&self.chat_template)
+                checkpoint.media_handling(&self.chat_template, &self.special_tokens)
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
