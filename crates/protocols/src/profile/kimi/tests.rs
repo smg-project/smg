@@ -1893,6 +1893,16 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
                    "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link}}),
             false,
         ),
+        (
+            json!({"type": "array", "not": {"not": {"minItems": 1}},
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            true,
+        ),
+        (
+            json!({"type": "array", "not": {"not": {"maxItems": 0}},
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            false,
+        ),
     ] {
         let mut graph = read(&schema);
         assert!(!graph.stopped, "{schema}");
@@ -1903,13 +1913,17 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
 #[test]
 fn negations_of_one_enum_share_its_values_on_the_budget() {
     const COPIES: usize = 1_000;
-    let values: Vec<Value> = (0..COPIES).map(|value| json!(value)).collect();
-    let negation = json!({"not": {"$ref": "#/$defs/Values"}});
-    let schema = json!({"type": "object", "properties": {"next": {"$ref": "#"}},
-                        "allOf": vec![negation; COPIES], "$defs": {"Values": {"enum": values}}});
-    let mut graph = read(&schema);
-    assert!(!graph.stopped);
-    assert!(!graph.has_endless_schema());
+    let numbers: Vec<Value> = (0..COPIES).map(|value| json!(value)).collect();
+    let mut with_an_object = numbers.clone();
+    with_an_object[0] = json!({"tag": 0});
+    for values in [numbers, with_an_object] {
+        let negation = json!({"not": {"$ref": "#/$defs/Values"}});
+        let schema = json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                            "allOf": vec![negation; COPIES], "$defs": {"Values": {"enum": values}}});
+        let mut graph = read(&schema);
+        assert!(!graph.stopped, "{schema}");
+        assert!(!graph.has_endless_schema(), "{schema}");
+    }
 }
 
 #[test]

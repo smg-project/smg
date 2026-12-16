@@ -553,6 +553,19 @@ fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
     }
 }
 
+/// The schema a `not` holds when the schema it negates asserts only a `not` of
+/// its own: a value misses that schema exactly when it holds the inner one.
+fn twice_negated(negated: &Value) -> Option<&Value> {
+    let mut asserted = negated
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| !annotation(key));
+    match (asserted.next(), asserted.next()) {
+        (Some((key, inner)), None) if key == "not" => Some(inner),
+        _ => None,
+    }
+}
+
 /// Bounds a request's time and memory: its strict schemas share this work.
 const WORK_PER_REQUEST: usize = 1 << 18;
 const BYTES_PER_STEP: usize = 64;
@@ -1090,6 +1103,7 @@ impl<'a> SchemaGraph<'a> {
             let Some(part) = local else { continue };
             parts.push(part);
             held_schemas.push(schema);
+            pending.extend(part.get("not").and_then(twice_negated));
             if named == OBJECT {
                 self.hold_names(part, &mut held, &mut pending)?;
             }
@@ -1122,8 +1136,10 @@ impl<'a> SchemaGraph<'a> {
         let mut minimum = u64::from(next.nonempty & named != 0);
         let mut maximum = u64::MAX;
         let (mut missed_properties, mut absent) = (Vec::new(), Vec::new());
-        // A value misses the schema of its `not` as it misses an excluded one.
+        // A value misses the schema of its `not` as it misses an excluded one;
+        // a double negation was read above as the schema it holds.
         let negated = parts.iter().filter_map(|&part| part.get("not"));
+        let negated = negated.filter(|schema| twice_negated(schema).is_none());
         for schema in next.excluded.iter().copied().chain(negated) {
             let kinds = self.named_bounds(schema)?.kinds;
             if kinds.possible & named & !kinds.guaranteed == 0 {
@@ -1157,13 +1173,15 @@ impl<'a> SchemaGraph<'a> {
 
     /// What missing a schema asks of a container of this kind, when the
     /// schema asks only for a size cap, of one named property or for literals.
-    /// Read once per schema and kind, however many positions miss it.
+    /// Read once per resolved schema and kind, however many positions or
+    /// references miss it.
     fn settled_miss(&mut self, schema: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
-        if let Some(&miss) = self.settled_misses.get(&(from_ref(schema), kind)) {
+        let target = self.resolved(schema)?;
+        if let Some(&miss) = self.settled_misses.get(&(from_ref(target), kind)) {
             return Ok(miss);
         }
-        let miss = self.read_settled_miss(schema, kind)?;
-        self.settled_misses.insert((from_ref(schema), kind), miss);
+        let miss = self.read_settled_miss(target, kind)?;
+        self.settled_misses.insert((from_ref(target), kind), miss);
         Ok(miss)
     }
 
