@@ -783,6 +783,11 @@ pub(crate) enum UnknownId {
     Reject,
 }
 
+/// Largest token position recorded in [`Withheld`]'s seven-byte `seed_fed`
+/// (`2^56 - 1`: 256 PiB of `u32` ids, past every 64-bit hardware user virtual
+/// address space so no in-memory `Sequence` seed can ever reach it).
+const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
+
 /// The bytes a stream withholds, with how far they were read.
 #[repr(C)]
 #[derive(Default)]
@@ -796,18 +801,20 @@ struct Withheld {
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
     ends_replaced: bool,
-    /// Explicit zeroed padding between `ends_replaced` and `seed_fed` so
-    /// `Default::default` zeroes all eight tail bytes (`0x20..0x27`) in one
-    /// store.
-    _pad: [u8; 3],
-    /// `fed` count recorded when `seed` left bytes withheld (`0` when none;
-    /// `seed` rejects and resets if bytes stay withheld past `u32::MAX`).
-    /// While `fed` still equals it, `finish_into` resets and releases nothing;
-    /// rejected steps put `fed` back on the cold error road so only an
-    /// accepted `step` / `step_into` ends suppression. Kept in `Withheld`'s
-    /// tail padding so [`ByteLevelIncremental`] stays 64 bytes with unchanged
-    /// step offsets and `new` zeroes `ends_replaced` and `seed_fed` together.
-    seed_fed: u32,
+    /// High three little-endian bytes of the 56-bit `fed` count recorded when
+    /// `seed` left bytes withheld (`[0; 3]` for every stream up to `u32::MAX`).
+    /// Sits in `Withheld`'s tail padding (`0x21..0x23`) so `Default::default`
+    /// zeroes `ends_replaced`, `seed_fed_hi`, and `seed_fed_lo` together in
+    /// one 8-byte store and [`ByteLevelIncremental`] stays 64 bytes with
+    /// unchanged step offsets.
+    seed_fed_hi: [u8; 3],
+    /// Low 32 bits of the 56-bit `fed` count recorded when `seed` left bytes
+    /// withheld (`0` when none; `seed` rejects and resets if bytes stay
+    /// withheld past [`MAX_SEED_FED`]). While `fed` still equals the full
+    /// 56-bit count, `finish_into` resets and releases nothing; rejected steps
+    /// put `fed` back on the cold error road so only an accepted `step` /
+    /// `step_into` ends suppression.
+    seed_fed_lo: u32,
 }
 
 impl Withheld {
@@ -859,6 +866,25 @@ impl Withheld {
         self.checked = 0;
         self.ends_replaced = false;
     }
+
+    /// Full 56-bit `fed` count recorded by `seed` (`0` when none).
+    fn seed_fed(&self) -> u64 {
+        u64::from(self.seed_fed_lo)
+            | (u64::from(self.seed_fed_hi[0]) << 32)
+            | (u64::from(self.seed_fed_hi[1]) << 40)
+            | (u64::from(self.seed_fed_hi[2]) << 48)
+    }
+
+    /// Clears `ends_replaced` and all seven `seed_fed` bytes together so the
+    /// compiler emits one 8-byte zero store on `0x20..0x27` when `bytes` is
+    /// empty (where `ends_replaced` is already `false`).
+    #[inline(always)]
+    fn clear_empty_seed_fed(&mut self) {
+        debug_assert!(self.bytes.is_empty() && !self.ends_replaced);
+        self.ends_replaced = false;
+        self.seed_fed_hi = [0; 3];
+        self.seed_fed_lo = 0;
+    }
 }
 
 /// One stream's state: the bytes of a character that is still incomplete.
@@ -873,7 +899,7 @@ pub(crate) struct ByteLevelIncremental {
     unknown: UnknownId,
     /// Accepted tokens fed so far: places the once-per-stream invalid-UTF-8
     /// report and distinguishes a post-seed step from an immediate `finish_into`
-    /// (`self.fed == self.pending.seed_fed as usize`).
+    /// (`self.fed as u64 == self.pending.seed_fed()`).
     fed: usize,
     /// Whether this stream's invalid bytes were reported already.
     reported: bool,
@@ -1069,9 +1095,18 @@ impl ByteLevelIncremental {
 
     #[cold]
     #[inline(never)]
-    fn reject_oversized_seed(&mut self, seed_len: usize) -> anyhow::Error {
-        self.reset();
-        anyhow!("seed of {seed_len} tokens exceeds u32::MAX token positions")
+    fn record_high_seed_fed(&mut self, seed_len: usize) -> Result<()> {
+        let fed = self.fed as u64;
+        if fed > MAX_SEED_FED {
+            self.reset();
+            return Err(anyhow!(
+                "a {seed_len}-id seed leaves bytes withheld after {fed} tokens, past {MAX_SEED_FED}"
+            ));
+        }
+        let bytes = fed.to_le_bytes();
+        self.pending.seed_fed_lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        self.pending.seed_fed_hi = [bytes[4], bytes[5], bytes[6]];
+        Ok(())
     }
 }
 
@@ -1177,7 +1212,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         if self.pending.bytes.is_empty() {
             return Ok(false);
         }
-        if self.fed == self.pending.seed_fed as usize {
+        if self.fed as u64 == self.pending.seed_fed() {
             self.reset();
             return Ok(false);
         }
@@ -1192,7 +1227,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
 
     fn reset(&mut self) {
         self.pending.clear();
-        self.pending.seed_fed = 0;
+        self.pending.clear_empty_seed_fed();
         self.fast_limit = active_limit(self.skip_special_tokens);
         self.fed = 0;
         self.reported = false;
@@ -1231,12 +1266,12 @@ impl IncrementalDecoder for ByteLevelIncremental {
         }
         self.fed = base_fed + ids.len();
         if self.pending.bytes.is_empty() {
-            self.pending.seed_fed = 0;
+            self.pending.clear_empty_seed_fed();
+        } else if (self.fed as u64) <= u64::from(u32::MAX) {
+            debug_assert_eq!(self.pending.seed_fed_hi, [0; 3]);
+            self.pending.seed_fed_lo = self.fed as u32;
         } else {
-            let Ok(seed_fed) = u32::try_from(self.fed) else {
-                return Err(self.reject_oversized_seed(ids.len()));
-            };
-            self.pending.seed_fed = seed_fed;
+            return self.record_high_seed_fed(ids.len());
         }
         Ok(())
     }
@@ -3114,12 +3149,12 @@ pub(crate) mod tests {
         at_max.fed = u32::MAX as usize - 1;
         at_max.seed(&[1]).expect("seed at u32::MAX");
         assert_eq!(at_max.fed, u32::MAX as usize);
-        assert_eq!(at_max.pending.seed_fed, u32::MAX);
+        assert_eq!(at_max.pending.seed_fed(), u64::from(u32::MAX));
         let mut out = String::new();
         assert!(!at_max.finish_into(&mut out).expect("finish at u32::MAX"));
         assert!(out.is_empty());
         assert_eq!(at_max.fed, 0);
-        assert_eq!(at_max.pending.seed_fed, 0);
+        assert_eq!(at_max.pending.seed_fed(), 0);
 
         // One step past u32::MAX: finish flushes normally.
         let mut past_max = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
@@ -3135,11 +3170,11 @@ pub(crate) mod tests {
             .expect("finish past u32::MAX"));
         assert_eq!(out, "\u{FFFD}");
 
-        // Wraparound past 2^32 steps: (fed as u32) == seed_fed, yet usize
-        // comparison must still recognize the stream was stepped and flush.
+        // Wraparound past 2^32 steps: (fed as u32) == seed_fed_lo, yet full
+        // 56-bit comparison must still recognize the stream was stepped and flush.
         let mut wrapped = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
         wrapped.seed(&[1]).expect("seed for wraparound check");
-        assert_eq!(wrapped.pending.seed_fed, 1);
+        assert_eq!(wrapped.pending.seed_fed(), 1);
         wrapped.fed = (1usize << 32) + 1;
         let mut out = String::new();
         assert!(wrapped
@@ -3147,14 +3182,41 @@ pub(crate) mod tests {
             .expect("finish after 2^32 steps"));
         assert_eq!(out, "\u{FFFD}");
 
-        // Seeding past u32::MAX is rejected and resets the decoder so no
-        // prompt bytes can ever leak on an immediate `finish_into`.
+        // Seeding past u32::MAX (2^32..=MAX_SEED_FED) succeeds using the
+        // 56-bit counter: immediate finish suppresses, and stepping flushes.
+        let mut above_u32 = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        above_u32.fed = u32::MAX as usize;
+        above_u32.seed(&[1]).expect("seed at 2^32");
+        assert_eq!(above_u32.fed, 1usize << 32);
+        assert_eq!(above_u32.pending.seed_fed(), 1u64 << 32);
+        let mut out = String::new();
+        assert!(!above_u32.finish_into(&mut out).expect("finish at 2^32"));
+        assert!(out.is_empty());
+        assert_eq!(above_u32.pending.seed_fed(), 0);
+
+        let mut at_max_56 = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        at_max_56.fed = MAX_SEED_FED as usize - 1;
+        at_max_56.seed(&[1]).expect("seed at MAX_SEED_FED");
+        assert_eq!(at_max_56.pending.seed_fed(), MAX_SEED_FED);
+        let mut out = String::new();
+        assert!(!at_max_56
+            .finish_into(&mut out)
+            .expect("finish at MAX_SEED_FED"));
+        assert!(out.is_empty());
+
+        // Seeding past MAX_SEED_FED (2^56 - 1) with bytes withheld is rejected
+        // with the overflowing position in the message and resets the decoder.
         let mut overflow = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
         overflow.seed(&[1]).expect("initial pending seed");
-        overflow.fed = u32::MAX as usize;
-        assert!(overflow.seed(&[1]).is_err());
+        overflow.fed = MAX_SEED_FED as usize;
+        let err = overflow.seed(&[1]).expect_err("seed past MAX_SEED_FED");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1-id") && msg.contains(&(MAX_SEED_FED + 1).to_string()),
+            "expected overflowing position in error, got {msg:?}"
+        );
         assert_eq!(overflow.fed, 0);
-        assert_eq!(overflow.pending.seed_fed, 0);
+        assert_eq!(overflow.pending.seed_fed(), 0);
         assert!(overflow.pending().is_empty());
         let mut out = String::new();
         assert!(!overflow
