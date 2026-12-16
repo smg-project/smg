@@ -4220,6 +4220,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .unwrap()
         .into_inner();
     assert_eq!(loads.dp_rank_count, 2);
+    assert!(loads.loads.iter().all(|row| row.is_placeholder));
     assert_eq!(
         loads
             .loads
@@ -4243,6 +4244,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .into_inner();
     assert_eq!(one.loads.len(), 1);
     assert_eq!(one.loads[0].dp_rank, 1);
+    assert!(one.loads[0].is_placeholder);
     assert_eq!(one.loads[0].max_running_requests, 32);
     assert_eq!(one.loads[0].num_running_reqs, 0);
     let past = h
@@ -4287,6 +4289,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
             .collect::<Vec<_>>(),
         vec![(0, 1, 2), (1, 0, 0)]
     );
+    assert!(!loads.loads[0].is_placeholder && loads.loads[1].is_placeholder);
     assert_eq!(loads.loads[0].max_running_requests, 32);
     let idle = h
         .client
