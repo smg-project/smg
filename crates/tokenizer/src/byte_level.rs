@@ -876,6 +876,9 @@ impl Withheld {
                     self.checked += valid + invalid;
                     self.ends_replaced = true;
                     rest = &rest[valid + invalid..];
+                    if rest.is_empty() {
+                        return Settled::Pending;
+                    }
                 }
             }
         }
