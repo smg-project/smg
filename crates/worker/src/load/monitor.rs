@@ -561,6 +561,8 @@ struct PushedFile {
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
+    /// Last poll for which we skipped a tick to let push samples advance.
+    deferred_poll: Option<Instant>,
 }
 
 /// Static width for this endpoint. A frontend may serve only part of a vLLM cluster.
@@ -921,6 +923,7 @@ impl PushedFile {
             samples: Vec::new(),
             series_held: false,
             queued: false,
+            deferred_poll: None,
         }
     }
 
@@ -943,9 +946,6 @@ impl PushedFile {
     /// placeholder later names the same rank.
     fn invalidated_ranks(&self) -> u64 {
         let w = &self.width;
-        if w.retracted_at.is_none() && (w.polled_mask == 0 || w.barrier.is_none()) {
-            return 0;
-        }
         self.report
             .loads
             .iter()
@@ -958,7 +958,10 @@ impl PushedFile {
                 let retired = w.polled_mask != 0
                     && w.polled_mask & bit == 0
                     && w.barrier.is_some_and(|b| at < b);
-                if retired || w.retracted_at.is_some_and(|r| at < r) {
+                // The newer advertisement still supports remaps. Its
+                // timestamp cannot make a superseded reading current.
+                let superseded = s.last_pushed_at.is_some_and(|latest| at < latest);
+                if superseded || retired || w.retracted_at.is_some_and(|r| at < r) {
                     mask | bit
                 } else {
                     mask
@@ -974,20 +977,29 @@ impl PushedFile {
         self.width.polled_mask != 0 && rank_mask(&self.report) & !self.width.polled_mask != 0
     }
 
-    /// Polling again would move the freshness cutoff ahead of every push.
-    /// Wait for the next samples only if the stream covers every known ID.
-    fn waiting_for_margin(&self) -> bool {
+    /// Give agreeing pushes one tick to clear the freshness cutoff, even
+    /// when a shrinking set omits IDs seen only in historical polls. Repeat
+    /// receipts of a stalled sample must not postpone confirmation again.
+    fn defer_confirmation(&mut self) -> bool {
+        let Some((asked, _)) = self.width.floor_at else {
+            return false;
+        };
         let rows = self.samples.len();
-        rows > 0
-            && self.width.coverage.observed == rank_mask(&self.report)
-            && self.width.floor_at.is_some_and(|(asked, _)| {
-                self.samples.iter().all(|s| {
-                    // Receipts decide when to poll. Verification still
-                    // requires sample times beyond the one-way margin.
-                    s.received.is_some_and(|at| at >= asked)
-                        && matches!(s.width, RowWidth::Verified { count, .. } if count == rows)
-                })
-            })
+        if rows == 0 || self.deferred_poll == Some(asked) {
+            return false;
+        }
+        let agrees = self.samples.iter().all(|s| {
+            let Some(at) = s.pushed_sample_at else {
+                return false;
+            };
+            s.received.is_some_and(|received| received > asked)
+                && s.last_pushed_at == Some(at)
+                && s.explicit_width == Some((rows, at))
+        });
+        if agrees {
+            self.deferred_poll = Some(asked);
+        }
+        agrees
     }
 
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
@@ -1831,9 +1843,9 @@ impl<G: Generation> WorkerMonitor<G> {
             return mode;
         }
         // A replacement can be polled before eviction drops its predecessor's receipts.
-        let reports = self.pushed_reports.lock();
+        let mut reports = self.pushed_reports.lock();
         let Some(file) = reports
-            .get(worker.url())
+            .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
         else {
             return PollMode::Poll;
@@ -1853,7 +1865,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // that can reconcile ranks outside the last complete listing.
         if file.report.dp_rank_count_unverified
             && (excess_ids || file.outside_polled_set() || file.exceeds_conflict_width(observed))
-            && !file.waiting_for_margin()
+            && !file.defer_confirmation()
         {
             return PollMode::Fallback;
         }
