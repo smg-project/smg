@@ -1413,6 +1413,7 @@ impl CliArgs {
             .maybe_tokenizer_path(self.model.tokenizer_path.as_ref())
             .maybe_chat_template(self.model.chat_template.as_ref())
             .trust_remote_code(self.model.trust_remote_code)
+            .chat_renderer(self.model.chat_renderer)
             .model_aliases(model_aliases)
             .maybe_oracle(oracle)
             .maybe_postgres(postgres)
