@@ -343,6 +343,13 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          the template writes none",
     ),
     (
+        "nanowhale-100m-base/render/*",
+        "a DeepSeek V4-architecture checkpoint whose own template writes DeepSeek-V3's turns; \
+         under `--chat-renderer auto` the gateway renders it with the V4 encoder, as vLLM's \
+         `--tokenizer-mode auto` and SGLang do, and the reference is the template's render \
+         (`--chat-renderer template` renders it; smg-project/smg#12504)",
+    ),
+    (
         "nvidia-nemotronlabs-ai-for-media-sports-basketball/render/thinking-history-with-reasoning-content",
         "both sides hand this template the assistant turn's text as a parts list; its \
          reasoning-content branch joins the list to the thought with `~`, which Jinja2 \
