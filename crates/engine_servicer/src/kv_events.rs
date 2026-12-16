@@ -2529,6 +2529,7 @@ impl Relaying<'_> {
         let mut first = None;
         let mut unknown_before = 0;
         let (mut expected, mut taken, mut last) = (0u64, 0u64, 0u64);
+        let mut rolled = false;
         'pages: loop {
             let page = match replay.next_page().await {
                 Ok(Some(page)) => page,
@@ -2575,14 +2576,15 @@ impl Relaying<'_> {
                     // pages ran, and under a cursor moved past them those
                     // would read as a restart. So the start replay ends
                     // here, cut short: the next live batch settles the rest.
-                    debug!(
+                    warn!(
                         endpoint = %self.source.endpoint,
                         rank = self.source.rank,
                         expected,
                         sequence,
                         "KV event replay buffer rolled between start replay pages; the start \
-                         replay ends before the roll"
+                         replay ends before the roll, and the next live batch fills the rest"
                     );
+                    rolled = true;
                     break 'pages;
                 }
                 self.relay(sequence, &payload);
@@ -2604,6 +2606,9 @@ impl Relaying<'_> {
             }
             return replay.complete();
         };
+        // A replay ended at a roll may still have closed on the end marker:
+        // what it skipped is not taken, so the start is not complete.
+        let complete = replay.complete() && !rolled;
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = unknown_before;
@@ -2618,7 +2623,7 @@ impl Relaying<'_> {
                 first,
                 last,
                 batches = taken,
-                complete = replay.complete(),
+                complete,
                 ?counts,
                 "KV event relay primed from the publisher's replay at start"
             );
@@ -2629,7 +2634,7 @@ impl Relaying<'_> {
                 first,
                 last,
                 batches = taken,
-                complete = replay.complete(),
+                complete,
                 unknown_before,
                 ?counts,
                 "KV event relay primed from the publisher's replay at start; the replay no \
@@ -2959,14 +2964,16 @@ async fn replay_page(
         if sequence < expected {
             continue;
         }
+        if sequence > expected && !batches.is_empty() {
+            // Dropped mid-burst (past the range's end too): the next page
+            // asks from `expected`.
+            return Ok((batches, PageEnd::Open));
+        }
         if until.is_some_and(|until| sequence > until) {
-            // The buffer rolled past the range's end: what lies past it is
+            // The page's first batch is past the range's end: the buffer
+            // rolled past the rest of the range, and what lies past it is
             // the live socket's.
             return Ok((batches, PageEnd::Until));
-        }
-        if sequence > expected && !batches.is_empty() {
-            // Dropped mid-burst: the next page asks from `expected`.
-            return Ok((batches, PageEnd::Open));
         }
         batches.push((sequence, payload.to_vec()));
         expected = sequence + 1;

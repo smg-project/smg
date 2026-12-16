@@ -3153,6 +3153,7 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
 /// one's end instead of reading as a regression under a cursor past them.
 #[tokio::test]
 async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_before_the_roll() {
+    let logs = captured_logs();
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
@@ -3179,6 +3180,13 @@ async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_be
         (6, 2, 0, 0, 0, 0),
         "{counts:?}"
     );
+    let endpoint = &lab.relay.sources()[0].endpoint;
+    let rolled: Vec<String> = logs
+        .lines_containing(endpoint)
+        .into_iter()
+        .filter(|line| line.contains("rolled between start replay pages"))
+        .collect();
+    assert_eq!(rolled.len(), 1, "the roll is warned once: {rolled:?}");
 }
 
 /// The same roll between start replay pages with nothing queued live: the
@@ -3318,6 +3326,52 @@ async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
         .await;
     wait_relayed(&lab.relay, 5).await;
     assert_eq!(lab.relay.counts().unknown_before_start, 5);
+}
+
+/// A gap's page that skips past the gap's end mid-burst lost the rest of the
+/// gap at the mark, not to a buffer that rolled: the next page asks from the
+/// first missing sequence.
+#[tokio::test]
+async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, 2);
+        for sequence in [2, 3, 20] {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        let request = router.recv().await.expect("second request");
+        let frames = replay_request_frames(&request, 4);
+        for sequence in 4..=9 {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        std::future::pending::<()>().await;
+    };
+    let mut replay = Replay::new(
+        &endpoint,
+        2,
+        Some(9),
+        Duration::from_secs(2),
+        Duration::from_millis(100),
+    );
+    let relay = async {
+        let mut pages = Vec::new();
+        while let Some(page) = replay.next_page().await.expect("an answer") {
+            pages.push(sequences(&page));
+        }
+        pages
+    };
+    let pages = tokio::select! {
+        pages = relay => pages,
+        () = engine => unreachable!("the engine never returns"),
+    };
+    assert_eq!(pages, vec![vec![2, 3], (4..=9).collect::<Vec<u64>>()]);
 }
 
 /// A gap's replay whose buffer already rolled past the whole gap answers at
