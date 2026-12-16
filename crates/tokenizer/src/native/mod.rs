@@ -256,12 +256,30 @@ const PROBE_SLOTS: usize = 1_024;
 /// an empty slot's tag in both tables) and `mask`, which holds `len`
 /// entries, leaves the run of taken slots it makes shorter than
 /// [`PROBE_SLOTS`]. Every taken slot holds an entry, so a table of fewer
-/// than `PROBE_SLOTS - 1` entries fits with no walk; else a walk out of the
-/// slot both ways, eight tags a step, which ends at the count.
+/// than `PROBE_SLOTS - 1` entries fits with no walk; when an empty slot sits
+/// within eight slots on both sides of `slot`, the merged run is at most 15
+/// slots long (`< PROBE_SLOTS`); else the full walk runs out of line.
+#[inline(always)]
 fn run_fits(tags: &[u8], mask: usize, slot: usize, len: usize) -> bool {
     if len + 1 < PROBE_SLOTS {
         return true;
     }
+    if let (Some(before), Some(after)) = (
+        tags.get(..slot).and_then(|s| s.last_chunk::<8>()),
+        tags.get(slot + 1..).and_then(|s| s.first_chunk::<8>()),
+    ) {
+        if zero_bytes(u64::from_le_bytes(*before)) != 0
+            && zero_bytes(u64::from_le_bytes(*after)) != 0
+        {
+            return true;
+        }
+    }
+    run_fits_slow(tags, mask, slot)
+}
+
+#[cold]
+#[inline(never)]
+fn run_fits_slow(tags: &[u8], mask: usize, slot: usize) -> bool {
     let behind = taken_behind(tags, mask, slot, PROBE_SLOTS - 1);
     behind + 1 < PROBE_SLOTS
         && behind + 1 + taken_ahead(tags, mask, slot, PROBE_SLOTS - 1 - behind) < PROBE_SLOTS
@@ -991,6 +1009,19 @@ impl PieceCache {
     fn short_full(&self, share: usize) -> bool {
         self.counted_entries(share) >= share
             || (share >= PIECE_CACHE_CAPACITY && self.packed.len() >= FULL_SHARE_PACKED)
+    }
+
+    /// Whether inserting up to `extra` packed entries cannot reach
+    /// [`Self::short_full`] under `share` (so a batch of `extra` waiting
+    /// pieces need not re-check `short_full` on every entry).
+    #[inline(always)]
+    fn batch_fits(&self, share: usize, extra: usize) -> bool {
+        if share < PIECE_CACHE_CAPACITY {
+            self.short_entries() + extra <= share
+        } else {
+            self.wide.len() + self.short.len() < share
+                && self.packed.len() + extra <= FULL_SHARE_PACKED
+        }
     }
 
     /// Counts `asked` asks of the learned table, `of_use` of them answered
@@ -5369,9 +5400,10 @@ impl NativeEncoder {
     /// the ids behind each hole move to their place once, and the holes
     /// before it stay where they are. (Spliced in one at a time, each such
     /// answer moved every id behind its hole: with new words in front of a
-    /// long text the thread knows, that text moved once for each word.) A
-    /// piece the seed does not hold asks the thread's table once more
-    /// before it is merged: one met twice while it waited is merged once.
+    /// long text the thread knows, that text moved once for each word.) Each
+    /// piece reads the thread's table first at its recorded vacancy slot
+    /// before asking the seed: one met twice while it waited is answered from
+    /// that hit with no second seed probe, no merge, and no `keep` or insert.
     /// A thread that shares (`PieceCache::shares`) then asks what the
     /// threads have merged
     /// ([`Self::learned_pieces`], its lines read early behind the seed's):
@@ -5388,107 +5420,133 @@ impl NativeEncoder {
     fn answer_waiting(&self, ids: &mut Vec<u32>, cache: &mut PieceCache) {
         let waiting = std::mem::take(&mut cache.waiting);
         let mut answer = std::mem::take(&mut cache.answer);
-        let mut touched = 0u8;
-        for piece in &waiting {
-            touched ^= self.seed.touch(piece.vacancy.key());
-        }
         let learned = cache.shares.then(|| self.learned_pieces());
-        if let Some(learned) = learned {
+        if waiting.len() > 1 {
+            let mut touched = 0u8;
             for piece in &waiting {
-                touched ^= learned.touch(piece.vacancy.key());
+                touched ^= self.seed.touch(piece.vacancy.key());
             }
+            if let Some(learned) = learned {
+                for piece in &waiting {
+                    touched ^= learned.touch(piece.vacancy.key());
+                }
+            }
+            std::hint::black_box(touched);
         }
-        std::hint::black_box(touched);
         // The answers that are not one id: the hole of each and where its ids
         // begin in the scratch list, the last hole first.
         let mut late = [(0usize, 0usize); WAITING_PIECES];
         let mut late_len = 0;
         // The asks of the learned table here, and those it answers.
         let (mut asked, mut of_use) = (0u32, 0u32);
+        let batch_fits = cache.batch_fits(cache.share, waiting.len());
         answer.clear();
         for piece in waiting.iter().rev() {
+            debug_assert!(
+                !batch_fits || !cache.short_full(cache.share),
+                "batch_fits promised the count-bounded tiers stay under the share for the whole batch"
+            );
             let key = piece.vacancy.key();
-            // By reference: as a copy the vacancy was written to the stack
-            // for every piece, for the calls that few pieces make.
-            let anew;
-            let mut vacancy = Some(&piece.vacancy);
             let mut one = None;
             let from = answer.len();
-            if cache.answered_clears != cache.clears {
-                match cache.packed.probe(key) {
-                    Ok(entry) => {
+            // Fast path when no clear happened since these pieces queued:
+            // inspect the recorded vacancy slot once. An empty slot with an
+            // unchanged mask proves the key is not yet in `cache.packed` (so
+            // non-seeded pieces skip re-probing `cache.packed`), while a key
+            // match answers an in-batch duplicate directly without probing
+            // `self.seed`, merging, or calling `remember_seeded`.
+            let mut fresh_vacancy = None;
+            let mut need_reprobe = cache.answered_clears != cache.clears;
+            if !need_reprobe {
+                match cache.packed.vacancy_state(&piece.vacancy) {
+                    short_pieces::VacancyState::Hit(entry) => {
                         one = cache.packed.one_or_append(entry, &mut answer);
-                        vacancy = None;
                     }
+                    short_pieces::VacancyState::Empty => {
+                        if let Ok(entry) = self.seed.probe(key) {
+                            one = self.seed.one_or_append(entry, &mut answer);
+                            if (!batch_fits && cache.short_full(cache.share))
+                                || !cache.packed.keep_empty(piece.vacancy, entry)
+                            {
+                                answer.extend(one);
+                                self.remember_seeded(piece.vacancy, from, &answer, cache);
+                                if one.is_some() {
+                                    answer.truncate(from);
+                                }
+                            }
+                        } else {
+                            std::hint::cold_path();
+                            fresh_vacancy = Some(piece.vacancy);
+                        }
+                    }
+                    short_pieces::VacancyState::Other => need_reprobe = true,
+                }
+            }
+            if need_reprobe {
+                std::hint::cold_path();
+                let hash = ShortPieceTable::hash_of(key);
+                match cache.packed.probe_hashed(key, hash) {
+                    Ok(entry) => one = cache.packed.one_or_append(entry, &mut answer),
                     Err(fresh) => {
-                        anew = fresh;
-                        vacancy = Some(&anew);
+                        if let Ok(entry) = self.seed.probe_hashed(key, hash) {
+                            one = self.keep_answer(
+                                &self.seed,
+                                entry,
+                                &fresh,
+                                from,
+                                &mut answer,
+                                cache,
+                            );
+                        } else {
+                            fresh_vacancy = Some(fresh);
+                        }
                     }
                 }
             }
-            if let Some(vacancy) = vacancy {
-                if let Ok(entry) = self.seed.probe(key) {
-                    one = self.keep_answer(&self.seed, entry, vacancy, from, &mut answer, cache);
-                } else {
-                    // The seed does not hold it: the thread's table (a
-                    // copy of a piece of this batch), the learned table
-                    // or a merge answers. The hint lays the loop out for
-                    // the pieces the seed answers; all three ride the
-                    // cold edge.
-                    std::hint::cold_path();
-                    match cache.packed.probe(key) {
-                        Ok(entry) => one = cache.packed.one_or_append(entry, &mut answer),
-                        Err(fresh) => {
-                            let part = learned.and_then(|learned| learned.read(key));
-                            let held = part
-                                .as_deref()
-                                .and_then(|table| Some((table, table.probe(key).ok()?)));
-                            asked += 1;
-                            if let Some((table, entry)) = held {
-                                // Another thread, or this one before a
-                                // clear, has merged it.
-                                one = self.keep_answer(
-                                    table,
-                                    entry,
-                                    &fresh,
-                                    from,
-                                    &mut answer,
-                                    cache,
-                                );
-                                of_use += 1;
-                            } else {
-                                // A writer needs the part to itself.
-                                drop(part);
-                                // Nobody holds it: it is merged as the slow
-                                // call of its path merges a piece (the table
-                                // from its pre-formed characters when it has
-                                // them, the sentencepiece path from the
-                                // character symbols of the raw piece the key
-                                // holds), and the thread remembers it.
-                                let (bytes, len) = key.bytes();
-                                let piece = &bytes[..len];
-                                debug_assert!(
-                                    self.misses_wait || self.chars.is_some(),
-                                    "every short piece is merged"
-                                );
-                                if let Some(chars) = &self.chars {
-                                    // A piece is cut between characters:
-                                    // nothing of it is replaced here.
-                                    let raw = String::from_utf8_lossy(piece);
-                                    chars.merge_raw(&raw, &mut cache.symbols, &mut answer);
-                                } else if let Some(table) = &self.merges {
-                                    if piece.is_ascii()
-                                        || !table.merge_preformed(piece, &mut answer)
-                                    {
-                                        table.merge(piece, &mut answer);
-                                    }
-                                }
-                                self.remember_piece(piece, Some(fresh), from, &answer, cache);
-                                if let Some(learned) = learned {
-                                    learned.learn(key, &answer[from..]);
-                                }
-                            }
+            if let Some(fresh) = fresh_vacancy {
+                // Neither `cache.packed` nor `self.seed` holds the piece:
+                // check `learned` (when sharing) or merge it once.
+                std::hint::cold_path();
+                let mut answered_from_learned = false;
+                if let Some(learned) = learned {
+                    // A writer needs the part to itself: this read ends with the
+                    // block, before `learned.learn` below takes the write lock
+                    // (its `try_write` would skip the piece silently otherwise).
+                    let part = learned.read(key);
+                    let held = part
+                        .as_deref()
+                        .and_then(|table| Some((table, table.probe(key).ok()?)));
+                    asked += 1;
+                    if let Some((table, entry)) = held {
+                        one = self.keep_answer(table, entry, &fresh, from, &mut answer, cache);
+                        of_use += 1;
+                        answered_from_learned = true;
+                    }
+                }
+                if !answered_from_learned {
+                    let (bytes, len) = key.bytes();
+                    let piece = &bytes[..len];
+                    debug_assert!(
+                        self.misses_wait || self.chars.is_some(),
+                        "every short piece is merged"
+                    );
+                    if let Some(chars) = &self.chars {
+                        // A piece is cut between characters:
+                        // nothing of it is replaced here.
+                        let raw = String::from_utf8_lossy(piece);
+                        chars.merge_raw(&raw, &mut cache.symbols, &mut answer);
+                    } else if let Some(table) = &self.merges {
+                        if piece.is_ascii() || !table.merge_preformed(piece, &mut answer) {
+                            table.merge(piece, &mut answer);
                         }
+                    }
+                    if batch_fits {
+                        cache.packed.insert_at(fresh, &answer[from..], cache.share);
+                    } else {
+                        self.remember_piece(piece, Some(fresh), from, &answer, cache);
+                    }
+                    if let Some(learned) = learned {
+                        learned.learn(key, &answer[from..]);
                     }
                 }
             }
