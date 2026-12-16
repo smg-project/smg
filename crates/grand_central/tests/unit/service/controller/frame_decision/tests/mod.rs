@@ -37,8 +37,9 @@ use parking_lot::Mutex;
 use smg_worker::load::state::{one_rank_load, LoadSnapshot};
 
 use super::{
-    decide, decide_alone, decide_decode, decide_pair, generation_of, hands_reports, issue,
-    issue_decode, issue_pair, row_word, Booked, FrameBuffers, HeldPair,
+    decide, decide_alone, decide_decode, decide_pair,
+    filing::{issue, issue_decode, issue_pair},
+    generation_of, hands_reports, row_word, Booked, FrameBuffers, HeldPair,
 };
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, SessionsSpec},

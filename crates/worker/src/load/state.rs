@@ -508,6 +508,7 @@ fn idle_load(worker: &dyn Worker) -> WorkerLoadResponse {
         .collect();
     WorkerLoadResponse {
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+        dp_rank_count_unverified: true,
         loads,
         ..Default::default()
     }

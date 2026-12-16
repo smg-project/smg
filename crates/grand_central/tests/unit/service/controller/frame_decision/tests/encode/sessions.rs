@@ -26,7 +26,7 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::encode::PUSHING,
-            frame_decision::{decide_encode, issue_pair},
+            frame_decision::{decide_encode, filing::issue_pair},
             lifecycle::{self, tests::open},
             wire,
         },
