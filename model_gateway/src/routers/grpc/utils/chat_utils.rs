@@ -775,10 +775,12 @@ pub(crate) fn insert_tool_choice_kwarg(
 /// request `chat_template_kwargs`, forwarding each verbatim. The chat template
 /// owns interpretation (level→value mapping, `tool_choice`/`response_format`
 /// rendering, defaulting, and validation); an explicit `chat_template_kwargs`
-/// entry wins, except for `reasoning_effort`: the request-level effort
-/// (`thinking.effort`, else the top-level field) owns the key, as the
-/// engine's own server renders it, written over an entry as the request's
-/// provider profile hands it to the template
+/// entry wins, except for two keys. The typed `response_format` owns its key,
+/// written over an entry, so the prompt names the format the decoding
+/// constraint enforces (an entry alone still reaches the template). The
+/// request-level effort (`thinking.effort`, else the top-level field) owns
+/// `reasoning_effort`, as the engine's own server renders it, written over an
+/// entry as the request's provider profile hands it to the template
 /// (`ProviderProfile::template_reasoning_effort`, given the thinking
 /// preference the prompt renders with: the template's own `thinking_mode`
 /// switch among the kwargs where the template reads that key, `thinking_key`
@@ -832,13 +834,13 @@ fn build_chat_template_kwargs(
     if let Some(tool_choice) = tool_choice {
         insert_tool_choice_kwarg(&mut combined, tool_choice);
     }
+    if let Some(template_kwargs) = &request.chat_template_kwargs {
+        combined.extend(template_kwargs.clone());
+    }
     if let Some(response_format) = response_format {
         if let Ok(value) = serde_json::to_value(response_format) {
             combined.insert(RESPONSE_FORMAT_KEY.to_string(), value);
         }
-    }
-    if let Some(template_kwargs) = &request.chat_template_kwargs {
-        combined.extend(template_kwargs.clone());
     }
     if request.effective_reasoning_effort().is_some() {
         match reasoning_effort {

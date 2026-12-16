@@ -1638,6 +1638,49 @@ fn top_level_effort_overrides_a_chat_template_kwargs_entry() {
     assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!("low")));
 }
 
+/// The typed `response_format` owns the `response_format` key, as the
+/// request-level effort owns its own: written over a `chat_template_kwargs`
+/// entry, so the prompt names the format the decoding constraint enforces.
+/// The client's other entries pass through, an entry alone still reaches
+/// the template, and a template that never reads the key keeps the entry
+/// as given.
+#[test]
+fn the_typed_response_format_overrides_a_chat_template_kwargs_entry() {
+    let mut request = effort_request(None);
+    request.response_format = Some(ResponseFormat::JsonSchema {
+        json_schema: Box::new(JsonSchemaFormat {
+            name: "answer".to_string(),
+            schema: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+            strict: Some(true),
+            description: None,
+        }),
+    });
+    request.chat_template_kwargs = Some(HashMap::from([
+        (
+            RESPONSE_FORMAT_KEY.to_string(),
+            json!({"type": "json_object"}),
+        ),
+        ("custom".to_string(), json!(true)),
+    ]));
+    let typed = serde_json::to_value(request.response_format.as_ref().unwrap()).unwrap();
+    let kwargs = kwargs_for(&request);
+    assert_eq!(kwargs[RESPONSE_FORMAT_KEY], typed);
+    assert_eq!(kwargs.get("custom"), Some(&json!(true)));
+
+    let unread = build_chat_template_kwargs(
+        &request,
+        ProviderProfile::for_model(&request.model),
+        None,
+        |name| name != RESPONSE_FORMAT_KEY,
+        &|| false,
+    );
+    assert_eq!(unread[RESPONSE_FORMAT_KEY], json!({"type": "json_object"}));
+
+    request.response_format = None;
+    let kwargs = kwargs_for(&request);
+    assert_eq!(kwargs[RESPONSE_FORMAT_KEY], json!({"type": "json_object"}));
+}
+
 /// A control the template never reads is not handed to it: a `response_format`
 /// (its schema copied node by node into the kwarg) or a `tool_choice` the
 /// template has no name for could not reach the prompt. The client's own
