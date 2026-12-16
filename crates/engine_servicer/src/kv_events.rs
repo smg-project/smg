@@ -2131,8 +2131,6 @@ impl SnapshotPhase {
 /// as stalled as one that stops asking for items.
 struct SnapshotLease {
     state: Arc<parking_lot::Mutex<LeaseState>>,
-    /// The waker a wait of the stream's own work is polled with.
-    wake: Arc<LeaseWake>,
 }
 
 /// One lock over both, so the watchdog's "idle for the stall time, so take
@@ -2145,13 +2143,18 @@ struct LeaseState {
     idle_since: Option<Instant>,
     /// The waker of the poll in flight, woken once the work it waits on is.
     waker: Option<Waker>,
+    /// The number of the latest [`SnapshotLease::wait`]: a wake of an
+    /// earlier one, late, says nothing of the work waited on now.
+    wait: u64,
 }
 
 /// Marks a lease idle from the moment the work its poll waits on is ready,
 /// then wakes the poll's own waker: whether or not anyone polls it again,
-/// the wait is over.
+/// the wait is over. One per wait, so a late wake of a wait that already
+/// ended cannot mark the next one idle.
 struct LeaseWake {
     state: Weak<parking_lot::Mutex<LeaseState>>,
+    wait: u64,
 }
 
 impl Wake for LeaseWake {
@@ -2165,6 +2168,9 @@ impl Wake for LeaseWake {
         };
         let waker = {
             let mut state = state.lock();
+            if state.wait != self.wait {
+                return;
+            }
             if state.idle_since.is_none() {
                 state.idle_since = Some(Instant::now());
             }
@@ -2189,10 +2195,8 @@ impl SnapshotLease {
             permit: Some(permit),
             idle_since: Some(Instant::now()),
             waker: None,
+            wait: 0,
         }));
-        let wake = Arc::new(LeaseWake {
-            state: Arc::downgrade(&state),
-        });
         if !stall.is_zero() {
             let watched = Arc::downgrade(&state);
             // Weak: a finished lease's watchdog, asleep for up to a stall,
@@ -2244,7 +2248,7 @@ impl SnapshotLease {
                 }
             }));
         }
-        Self { state, wake }
+        Self { state }
     }
 
     /// A poll for the stream's next item starts: `false` if the watchdog
@@ -2269,6 +2273,15 @@ impl SnapshotLease {
     /// polled, idle from when it wakes the poll (see [`LeaseWake`]); `None`
     /// if the permit was taken back while nobody polled.
     async fn wait<F: Future>(&self, work: F) -> Option<F::Output> {
+        let wake = {
+            let mut state = self.state.lock();
+            state.wait += 1;
+            LeaseWake {
+                state: Arc::downgrade(&self.state),
+                wait: state.wait,
+            }
+        };
+        let waker = Waker::from(Arc::new(wake));
         let mut work = pin!(work);
         std::future::poll_fn(|cx| {
             {
@@ -2282,7 +2295,6 @@ impl SnapshotLease {
                     _ => state.waker = Some(cx.waker().clone()),
                 }
             }
-            let waker = Waker::from(Arc::clone(&self.wake));
             work.as_mut()
                 .poll(&mut Context::from_waker(&waker))
                 .map(Some)

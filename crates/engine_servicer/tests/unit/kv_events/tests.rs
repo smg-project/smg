@@ -3759,6 +3759,41 @@ async fn a_lease_is_idle_once_the_work_it_waits_on_is_ready_and_unpolled() {
     assert_eq!(relay.counts().snapshot_permits_revoked, 1);
 }
 
+/// A late wake of a wait that already ended does not mark the wait in
+/// flight idle: the lease stays busy until that wait's own work is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_wake_of_an_ended_wait_leaves_the_next_wait_busy() {
+    const STALL: Duration = Duration::from_millis(50);
+    let relay = relay_with_snapshot(1, 0);
+    let permits = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&permits)
+        .try_acquire_owned()
+        .expect("the one permit");
+    let lease = SnapshotLease::start(permit, STALL, &relay.shared, "test");
+    let mut earlier = None;
+    let ended = lease
+        .wait(std::future::poll_fn(|cx| {
+            earlier = Some(cx.waker().clone());
+            Poll::Ready(())
+        }))
+        .await;
+    assert!(ended.is_some());
+    let earlier = earlier.expect("the ended wait's waker");
+    let (done, work) = oneshot::channel::<()>();
+    let mut wait = Box::pin(lease.wait(work));
+    assert!(timeout(STALL, wait.as_mut()).await.is_err());
+    earlier.wake();
+    tokio::time::sleep(STALL * 4).await;
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "the late wake marked the pending wait idle"
+    );
+    done.send(()).expect("the wait is alive");
+    assert!(wait.await.is_some(), "the lease is still held");
+    assert_eq!(relay.counts().snapshot_permits_revoked, 0);
+}
+
 /// A stream waiting out the pacer is being read: it keeps its permit past
 /// the stall time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
