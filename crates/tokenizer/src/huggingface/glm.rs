@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::{
     chat_template::{ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState},
     encoders::glm53,
-    traits::MediaHandling,
+    traits::{MediaHandling, SpecialTokens},
 };
 
 /// Presence identifies the GLM text or vision checkpoint family. Media reminders
@@ -51,13 +51,18 @@ impl Checkpoint {
     /// Opt out of preprocessing only when the active template preserves
     /// reminders: the one a request without tools renders through and the
     /// one a request that declares tools does (a named `tool_use` template),
-    /// since the gateway decides media handling once for both.
-    pub(super) fn media_handling(&self, template: &ChatTemplateState) -> MediaHandling {
+    /// since the gateway decides media handling once for both. The probes
+    /// render with the tokenizer's `special_tokens`, as a request does.
+    pub(super) fn media_handling(
+        &self,
+        template: &ChatTemplateState,
+        special_tokens: &SpecialTokens,
+    ) -> MediaHandling {
         if matches!(self, Self::Text)
             && [false, true].into_iter().all(|has_tools| {
                 template.content_format_for_tools(has_tools) == ChatTemplateContentFormat::OpenAI
-                    && renders_media_reminders(template, has_tools)
             })
+            && renders_media_reminders(template, special_tokens)
         {
             MediaHandling::TemplateText
         } else {
@@ -74,33 +79,40 @@ impl Checkpoint {
 /// a request's media parts (`image_url`, `video_url`, `audio_url`,
 /// `input_audio`) to the bare `image`, `video` and `audio` kinds before it
 /// renders, so how a template treats the request spellings never decides.
-/// With `has_tools` the probes declare an empty tools list, which selects
-/// the template a request with tools renders through.
-fn renders_media_reminders(template: &ChatTemplateState, has_tools: bool) -> bool {
-    let no_tools: [serde_json::Value; 0] = [];
-    let params = || ChatTemplateParams {
-        tools: has_tools.then_some(&no_tools[..]),
-        ..Default::default()
-    };
-    for modality in ["image", "video", "audio"] {
-        let visible_text = format!(
-            "before<reminder>You are unable to process this {modality} because you don't have \
-             multi-modal input ability. Try different methods.</reminder>after"
-        );
-        for role in ["user", "tool"] {
-            let media = [serde_json::json!({"role": role, "content": [
-                {"type": "text", "text": "before"}, {"type": modality},
-                {"type": "text", "text": "after"}
-            ]})];
-            let text = [serde_json::json!({"role": role, "content": [
-                {"type": "text", "text": visible_text}
-            ]})];
-            let actual = template.apply(&media, params());
-            let expected = template.apply(&text, params());
-            if !matches!((actual, expected), (Ok(actual), Ok(expected))
-                if actual == expected && actual.contains(&visible_text))
-            {
-                return false;
+/// They render without tools, with an empty tools list and with one tool:
+/// a declared list selects the template a request with tools renders
+/// through, and only a nonempty one reaches a template's branch for them.
+fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &SpecialTokens) -> bool {
+    let one_tool = [serde_json::json!({"type": "function", "function": {
+        "name": "probe", "description": "A probe.",
+        "parameters": {"type": "object", "properties": {}}
+    }})];
+    for tools in [None, Some(&[][..]), Some(&one_tool[..])] {
+        let params = || ChatTemplateParams {
+            tools,
+            special_tokens: Some(special_tokens),
+            ..Default::default()
+        };
+        for modality in ["image", "video", "audio"] {
+            let visible_text = format!(
+                "before<reminder>You are unable to process this {modality} because you don't \
+                 have multi-modal input ability. Try different methods.</reminder>after"
+            );
+            for role in ["user", "tool"] {
+                let media = [serde_json::json!({"role": role, "content": [
+                    {"type": "text", "text": "before"}, {"type": modality},
+                    {"type": "text", "text": "after"}
+                ]})];
+                let text = [serde_json::json!({"role": role, "content": [
+                    {"type": "text", "text": visible_text}
+                ]})];
+                let actual = template.apply(&media, params());
+                let expected = template.apply(&text, params());
+                if !matches!((actual, expected), (Ok(actual), Ok(expected))
+                    if actual == expected && actual.contains(&visible_text))
+                {
+                    return false;
+                }
             }
         }
     }
@@ -249,13 +261,64 @@ mod tests {
             .unwrap()
         };
         let string_format = "{% for m in messages %}{{ m['content'] }}{% endfor %}";
+        let special_tokens = SpecialTokens::default();
         assert_eq!(
-            Checkpoint::Text.media_handling(&pair(string_format)),
+            Checkpoint::Text.media_handling(&pair(string_format), &special_tokens),
             Preprocess
         );
         assert_eq!(
-            Checkpoint::Text.media_handling(&pair(TEMPLATE)),
+            Checkpoint::Text.media_handling(&pair(TEMPLATE), &special_tokens),
             TemplateText
+        );
+    }
+
+    /// The probes render as a request does: a request with tools declares a
+    /// nonempty list, which a template's branch for declared tools reads
+    /// where an empty one is falsy, and every render has the tokenizer's
+    /// special tokens.
+    #[test]
+    fn media_probes_render_with_tools_and_special_tokens_as_a_request_does() {
+        use MediaHandling::{Preprocess, TemplateText};
+
+        const REMINDERS: &str = "{%- for m in messages -%}\
+            {%- if m['content'] is string -%}{{ m['content'] }}\
+            {%- else -%}{%- for p in m['content'] -%}\
+            {%- if p['type'] == 'text' -%}{{ p['text'] }}\
+            {%- elif CONDITION -%}<reminder>You are unable to process this {{ p['type'] }} \
+            because you don't have multi-modal input ability. Try different methods.</reminder>\
+            {%- endif -%}{%- endfor -%}{%- endif -%}{%- endfor -%}";
+        let template = |prefix: &str, condition: &str| {
+            ChatTemplateState::new(Some(format!(
+                "{prefix}{}",
+                REMINDERS.replace("CONDITION", condition)
+            )))
+            .unwrap()
+        };
+        let none = SpecialTokens::default();
+        let bos = SpecialTokens {
+            bos_token: Some("<s>".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template("", "true"), &none),
+            TemplateText
+        );
+        // Reminders only without tools: a request with tools loses its media.
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template("", "not tools"), &none),
+            Preprocess
+        );
+        // A template that needs the BOS token renders once the tokenizer has one.
+        let needs_bos = "{% if bos_token is not defined %}{{ raise_exception('no bos_token') }}\
+                         {% endif %}{{ bos_token }}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(needs_bos, "true"), &bos),
+            TemplateText
+        );
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(needs_bos, "true"), &none),
+            Preprocess
         );
     }
 
