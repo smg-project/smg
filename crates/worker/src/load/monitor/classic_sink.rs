@@ -105,11 +105,12 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) -> Option<bool> {
-        if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
+        let pushed = merged.pushed + merged.copied_pressure;
+        if pushed == report.loads.len() && !merged.dropped_from_verdict {
             return None;
         }
         let reading = match file {
-            Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
+            Some(file) if pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
         // A surviving idle placeholder can cast its first clear once a
@@ -119,7 +120,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             if reading.loads.is_empty() {
                 return None;
             }
-            if merged.pushed == report.loads.len()
+            if pushed == report.loads.len()
                 && file.is_some_and(|f| {
                     f.samples.iter().all(|s| {
                         !s.counts_for_verdict(version)

@@ -1306,7 +1306,7 @@ async fn rank_width_an_expansion_then_shrink_uses_the_survivors_polled_capacity(
 
 #[tokio::test]
 async fn rank_width_a_join_keeps_pressure_newer_than_the_poll_reply() {
-    for (waiting, usage) in [(8, 0.2), (0, 0.95)] {
+    for (waiting, usage, reply) in [(8, 0.2, 1005), (0, 0.95, 1005), (8, 0.2, 1030)] {
         let (registry, monitor) = build_monitor();
         let w = overload_worker("http://join-pressure:8000");
         registry.register(Arc::clone(&w)).unwrap();
@@ -1319,10 +1319,12 @@ async fn rank_width_a_join_keeps_pressure_newer_than_the_poll_reply() {
         assert!(w.is_overloaded());
         let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
         full.loads[0].token_usage = 0.75;
-        polled_between(&monitor, &w, (at(1000), at(1005)), full.clone());
+        full.loads[1].num_waiting_reqs = 1;
+        polled_between(&monitor, &w, (at(1000), at(reply)), full.clone());
         assert!(w.is_overloaded());
         let report = published_report(&monitor, w.url());
-        assert_eq!(report.loads[1].num_running_reqs, 0);
+        assert_eq!(report.loads[1].num_running_reqs, 1);
+        assert_eq!(report.loads[1].num_total_reqs, 1 + waiting);
         assert_eq!(report.loads[1].num_waiting_reqs, waiting);
         assert_eq!(w.max_running_requests(), Some(8));
         polled_at(&monitor, &w, at(2000), full);
@@ -1371,4 +1373,78 @@ async fn rank_width_a_mixed_poll_reports_waiting_on_a_poll_only_rank() {
     polled_between(&monitor, &w, (t, at(40)), full);
     // This is the queue sample used by the liveness wedge check.
     assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 8);
+}
+
+#[tokio::test]
+async fn rank_width_an_unconfirmed_swap_preserves_a_matching_advertisement() {
+    let (monitor, w) = rank_monitor("grpc://unconfirmed-swap:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let single = poll_with_slots(&[(1, 1000)], 1, 4);
+    polled_at(&monitor, &w, t, single);
+    for (rank, ms) in [(1, 1005), (0, 1010)] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(1, 4), at(ms));
+    }
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1030)),
+        poll_with_slots(&[(0, 1000)], 1, 4),
+    );
+    polled_at(&monitor, &w, at(2000), poll_response(&[(0, 0)], 1, false));
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_matching_survivor_advertisement_keeps_its_numeric_floor() {
+    let (monitor, w) = rank_monitor("grpc://matching-floor:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4),
+    );
+    let mut row = rank_push(2, 4);
+    monitor.apply_pushed_load(&w, 0, &row, at(1040));
+    row.age = Duration::from_millis(60);
+    monitor.apply_pushed_load(&w, 0, &row, at(1060));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1070)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+    let mut legacy = poll_with_slots(&[(0, 1000)], 1, 16);
+    legacy.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(2000), legacy);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_conflict_can_retire_an_unlisted_departure() {
+    let (monitor, w) = rank_monitor("grpc://unlisted-departure:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 16;
+    for rank in [1, 2] {
+        monitor.apply_pushed_load(&w, rank, &row, t);
+    }
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(500), poll_response(&[(0, 0)], 2, false));
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 1, &row, at(1010));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1030)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
 }

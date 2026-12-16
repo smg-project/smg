@@ -137,27 +137,30 @@ async fn rank_width_retired_reading_keeps_its_receipt_without_an_overload_veto()
     assert!(w.is_overloaded());
 }
 
-/// Even a poll without KV capacity supplies the surviving rank's
-/// current reading when a push predates the membership change.
+/// A push that can predate a swap cannot supply admission capacity.
+/// Its request counts survive only when newer than the poll reply.
 #[tokio::test]
 async fn rank_width_mixed_poll_respects_membership_barrier() {
-    for (delay, running) in [
-        (PUSHED_ONE_WAY_MARGIN / 2, 0),
-        (PUSHED_ONE_WAY_MARGIN * 2, 1),
+    let margin = PUSHED_ONE_WAY_MARGIN;
+    for (delay, reply, running, slots) in [
+        (margin / 2, margin, 0, 0),
+        (margin / 2, Duration::ZERO, 1, 0),
+        (margin * 2, Duration::ZERO, 1, 4),
     ] {
         let (monitor, w) = rank_monitor("grpc://mixed-swap:9000");
         let t = Instant::now();
         monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0), (1, 0)], 2, false), t);
         let asked = t + Duration::from_secs(1);
-        monitor.apply_pushed_load(&w, 0, &pushed(1).dp_rank_count(2), asked + delay);
-        polled_at(
+        monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), asked + delay);
+        polled_between(
             &monitor,
             &w,
-            asked,
+            (asked, asked + reply),
             poll_response(&[(0, 0), (2, 0)], 2, false),
         );
         let report = published_report(&monitor, w.url());
         assert_eq!(report.loads[0].num_running_reqs, running, "delay={delay:?}");
+        assert_eq!(report.loads[0].max_running_requests, slots);
         assert_eq!(report.verified_dp_rank_count(), Some(2));
     }
 }
@@ -1224,4 +1227,82 @@ async fn rank_width_a_rejected_push_cannot_hide_a_polled_queue() {
     full.loads[0].num_waiting_reqs = 1;
     polled_between(&monitor, &w, (at(1000), at(1040)), full);
     assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 1);
+}
+
+#[tokio::test]
+async fn rank_width_a_rejected_repeat_keeps_the_joining_ranks_pressure() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://repeat-join:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let mut busy = pushed(1).with_requests(1, 8);
+    monitor.apply_pushed_load(&w, 1, &busy, at(1010));
+    busy.age = Duration::from_millis(4);
+    monitor.apply_pushed_load(&w, 1, &busy, at(1012));
+    assert!(w.is_overloaded());
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1005)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert!(w.is_overloaded());
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_polled_window_cannot_replay_a_pressure_clear() {
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (monitor, w) = counting_monitor(Arc::clone(&clears), Arc::new(AtomicUsize::new(1)));
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4).with_requests(1, 8), t);
+    assert!(w.is_overloaded());
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), at(1010));
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+    let mut full = poll_with_slots(&[(0, 1000)], 1, 4);
+    full.loads[0].num_waiting_reqs = 8;
+    let mut engine = [(Arc::clone(&w), Some(full))];
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut engine,
+        (at(1000), at(1005)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    assert!(!w.is_overloaded());
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn rank_width_a_poll_replacing_a_quiet_row_also_retires_its_old_floor() {
+    let (monitor, w) = rank_monitor("grpc://quiet-floor:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(4, 4), t);
+    }
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 1, &live, at(900));
+    monitor.apply_pushed_load(&w, 0, &live, at(1005));
+    monitor.apply_pushed_load(&w, 2, &live, at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    live.age = Duration::from_millis(1020);
+    live.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 1, &live, at(2030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(2000), at(2040)),
+        poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(12));
 }
