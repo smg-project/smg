@@ -257,6 +257,23 @@ pub(crate) fn captured_logs() -> CapturedLogs {
     .clone()
 }
 
+/// Every event at `level` or above that this thread logs while the guard
+/// lives, whatever the process-wide filter keeps: for a test that asserts a
+/// line below WARN. A test on a current-thread runtime (`#[tokio::test]`)
+/// polls the tasks it spawns on its own thread, so their lines land here too.
+pub(crate) fn thread_logs(
+    level: tracing::Level,
+) -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+    let logs = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
 #[derive(Clone)]
 pub(crate) struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
 

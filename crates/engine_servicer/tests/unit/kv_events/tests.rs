@@ -3309,33 +3309,53 @@ async fn a_restart_between_start_replay_pages_is_a_restart() {
 }
 
 /// A start replay ended at a roll whose last page closed on the engine's end
-/// marker: the page was not taken, so the start is not reported complete.
+/// marker: the page was not taken, so the start is not reported complete,
+/// whether the replay reached back to the publisher's start (the summary at
+/// INFO) or not (at WARN).
 #[tokio::test]
 async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
-    let logs = captured_logs();
+    for (first, level) in [(0, "INFO"), (5, "WARN")] {
+        let line = primed_line_after_a_roll(first).await;
+        assert!(line.contains(level), "{line}");
+        assert!(line.contains("complete=false"), "{line}");
+    }
+}
+
+/// The start replay's primed summary when page one brings `first` and
+/// `first + 1`, and page two, under the end marker, starts two past where
+/// page one stopped. Read at INFO on this thread, so the summary's level does not
+/// decide whether the line is seen.
+async fn primed_line_after_a_roll(first: u64) -> String {
+    let (logs, _guard) = testing::thread_logs(tracing::Level::INFO);
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
-    lab.send_truncated_replay(&request, &[(5, batch2.clone()), (6, batch2.clone())])
-        .await;
-    let request = lab.replay_requested(7).await;
-    lab.send_replay(&request, &[(9, batch2.clone()), (10, batch2.clone())])
-        .await;
+    lab.send_truncated_replay(
+        &request,
+        &[(first, batch2.clone()), (first + 1, batch2.clone())],
+    )
+    .await;
+    let request = lab.replay_requested(first + 2).await;
+    lab.send_replay(
+        &request,
+        &[(first + 4, batch2.clone()), (first + 5, batch2.clone())],
+    )
+    .await;
     let endpoint = lab.relay.sources()[0].endpoint.clone();
-    let primed = |logs: &testing::CapturedLogs| -> Vec<String> {
+    let primed = || -> Vec<String> {
         logs.lines_containing(&endpoint)
             .into_iter()
             .filter(|line| line.contains("primed from the publisher's replay"))
             .collect()
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while primed(&logs).is_empty() && tokio::time::Instant::now() < deadline {
+    while primed().is_empty() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let lines = primed(&logs);
+    let lines = primed();
     assert_eq!(lines.len(), 1, "one primed line: {lines:?}");
-    assert!(lines[0].contains("complete=false"), "{}", lines[0]);
     assert_eq!(lab.relay.counts().primed_batches, 2);
+    lines[0].clone()
 }
 
 /// A snapshot taken while the start replay waits for its next page reads
