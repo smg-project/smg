@@ -860,8 +860,10 @@ fn build_chat_template_kwargs(
     if let Some(response_format) = response_format {
         if let Ok(value) = serde_json::to_value(response_format) {
             combined.insert(RESPONSE_FORMAT_KEY.to_string(), value);
-            if let Some(enforced) = enforced_response_schema(response_format) {
-                if let Some(schema) = combined.get_mut(RESPONSE_SCHEMA_KEY) {
+            // The enforced schema is built only for a client that supplied
+            // the kwarg.
+            if let Some(schema) = combined.get_mut(RESPONSE_SCHEMA_KEY) {
+                if let Some(enforced) = enforced_response_schema(response_format) {
                     *schema = enforced;
                 }
             }
