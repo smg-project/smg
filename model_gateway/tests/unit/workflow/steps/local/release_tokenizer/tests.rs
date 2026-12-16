@@ -635,3 +635,58 @@ async fn a_release_under_a_put_backs_load_of_the_same_entry_takes_nothing() {
     );
     assert_eq!(app_context.tokenizer_registry.len(), 1);
 }
+
+/// A released or removed tokenizer takes the contract its checkpoint gave the
+/// name with it: a DeepSeek V4 checkpoint's name reads the default profile
+/// again once no tokenizer is registered under it.
+#[tokio::test]
+async fn a_released_or_removed_tokenizer_takes_its_checkpoints_contract_with_it() {
+    use openai_protocol::profile::ProviderProfile;
+
+    use crate::{
+        endpoints::tokenize::remove_tokenizer,
+        workflow::tokenizer_registration::{note_checkpoint_contract, test_support},
+    };
+
+    // A name unique to this test: the profile table is process-wide.
+    const MODEL: &str = "opaque-name-of-a-released-v4-checkpoint";
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"]}"#,
+    )
+    .unwrap();
+    let source = dir.path().to_str().unwrap();
+    let app_context = app_context();
+    // A load as the registration step makes it: the entry, the worker's
+    // ownership of it, the contract.
+    async fn load(app_context: &AppContext, source: &str) -> String {
+        let tokenizer =
+            llm_tokenizer::HuggingFaceTokenizer::from_file(&format!("{source}/tokenizer.json"))
+                .unwrap();
+        let outcome = app_context
+            .tokenizer_registry
+            .load(&TokenizerRegistry::generate_id(), MODEL, source, || async {
+                Ok(Arc::new(tokenizer) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .unwrap();
+        app_context
+            .worker_loaded_tokenizers
+            .insert(outcome.id().to_string());
+        note_checkpoint_contract(&app_context.tokenizer_registry, MODEL);
+        assert_eq!(ProviderProfile::for_model(MODEL), ProviderProfile::DeepSeek);
+        outcome.id().to_string()
+    }
+
+    let only = worker(&app_context, "http://w1:8000", MODEL, source);
+    load(&app_context, source).await;
+    remove(&app_context, only).await;
+    assert!(!app_context.tokenizer_registry.contains(MODEL));
+    assert_eq!(ProviderProfile::for_model(MODEL), ProviderProfile::Generic);
+
+    let id = load(&app_context, source).await;
+    remove_tokenizer(&app_context, &id).await;
+    assert!(!app_context.tokenizer_registry.contains(MODEL));
+    assert_eq!(ProviderProfile::for_model(MODEL), ProviderProfile::Generic);
+}

@@ -29,7 +29,10 @@ use crate::{
         error,
         grpc::utils::{decode_blocking_in_batch, encode_blocking_in_batch, InPlaceBudget},
     },
-    workflow::{note_tokenizer_removed, Job, TokenizerConfigRequest},
+    workflow::{
+        note_tokenizer_removed, tokenizer_registration::note_checkpoint_contract, Job,
+        TokenizerConfigRequest,
+    },
 };
 
 /// Try the supplied name or ID before resolving aliases as serving routes do. Only an empty
@@ -312,6 +315,7 @@ pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> 
     if let Some(entry) = removed {
         context.multimodal_config_registry.remove(&entry.id);
         context.worker_loaded_tokenizers.remove(&entry.id);
+        note_checkpoint_contract(&context.tokenizer_registry, &entry.name);
         note_tokenizer_removed(
             &context.tokenizer_load_failures,
             &context.worker_registry,

@@ -38,8 +38,9 @@ use crate::{
         create_worker_removal_workflow_data, create_worker_update_workflow,
         create_worker_update_workflow_data, create_worker_workflow_data,
         note_tokenizer_load_outcome, note_tokenizer_removed, registered_entries, registered_in,
-        McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
-        WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
+        tokenizer_registration::note_checkpoint_contract, McpServerConfigRequest,
+        TokenizerConfigRequest, TokenizerRemovalRequest, WasmModuleConfigRequest,
+        WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -1100,6 +1101,7 @@ impl JobHost for AppContext {
                 if let Some(entry) = context.tokenizer_registry.remove_by_id(&request.id) {
                     context.multimodal_config_registry.remove(&entry.id);
                     context.worker_loaded_tokenizers.remove(&entry.id);
+                    note_checkpoint_contract(&context.tokenizer_registry, &entry.name);
                     note_tokenizer_removed(
                         &context.tokenizer_load_failures,
                         &context.worker_registry,

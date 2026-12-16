@@ -8,7 +8,10 @@ use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowRe
 
 use crate::{
     app_context::AppContext,
-    workflow::data::{require_app_context, WorkerRemovalWorkflowData},
+    workflow::{
+        data::{require_app_context, WorkerRemovalWorkflowData},
+        tokenizer_registration::note_checkpoint_contract,
+    },
 };
 
 /// Registration autoloads tokenizers only for the gRPC pipeline, under primary model IDs.
@@ -106,6 +109,8 @@ impl ReleaseTokenizerStep {
         }
         app_context.multimodal_config_registry.remove(&entry.id);
         app_context.worker_loaded_tokenizers.remove(&entry.id);
+        // The contract its checkpoint gave the name goes with it.
+        note_checkpoint_contract(&app_context.tokenizer_registry, model_id);
         info!(
             model = %model_id,
             tokenizer_id = %entry.id,
@@ -144,6 +149,9 @@ impl ReleaseTokenizerStep {
                 );
             }
         }
+        // The release left the name's contract in place for the put-back;
+        // whatever the name holds now decides it.
+        note_checkpoint_contract(&app_context.tokenizer_registry, &entry.name);
     }
 
     /// Recheck after a worker load publishes or a put-back finds or restores an entry.
