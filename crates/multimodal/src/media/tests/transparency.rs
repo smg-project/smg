@@ -350,3 +350,187 @@ fn the_composite_is_written_into_a_pool_buffer() {
         assert_eq!(MINE.held(), 512 << 10);
     });
 }
+
+/// Every `(luma, alpha)` pair (all 65,536 combinations) through the direct
+/// `ImageLumaA8` composite, `apply_transparency`, table, arithmetic, and AVX2
+/// 16-pixel kernel (at every lane offset 0..16) matches `main`'s
+/// `composite_over_white(&la.to_rgba8())` bit-for-bit; `DropAlpha` matches
+/// `to_rgb8()` and `KeepAlpha` preserves `ImageLumaA8`.
+#[test]
+fn luma_a_composite_matches_reference_for_all_65536_pairs_and_every_lane() {
+    let la = image::GrayAlphaImage::from_fn(256, 256, |luma, alpha| {
+        image::LumaA([luma as u8, alpha as u8])
+    });
+    let via_rgba = composite_over_white(&image::DynamicImage::ImageLumaA8(la.clone()).to_rgba8());
+    let direct = composite_luma_a_over_white(&la);
+    assert_eq!(direct.as_raw(), via_rgba.as_raw());
+
+    let applied = apply_transparency(
+        image::DynamicImage::ImageLumaA8(la.clone()),
+        &[],
+        TransparencyPolicy::CompositeOverWhite,
+    );
+    assert_eq!(applied.to_rgb8().as_raw(), via_rgba.as_raw());
+
+    let dropped = apply_transparency(
+        image::DynamicImage::ImageLumaA8(la.clone()),
+        &[],
+        TransparencyPolicy::DropAlpha,
+    );
+    assert_eq!(
+        dropped.to_rgb8().as_raw(),
+        image::DynamicImage::ImageLumaA8(la.clone())
+            .to_rgb8()
+            .as_raw()
+    );
+    let kept = apply_transparency(
+        image::DynamicImage::ImageLumaA8(la.clone()),
+        &[],
+        TransparencyPolicy::KeepAlpha,
+    );
+    assert!(matches!(kept, image::DynamicImage::ImageLumaA8(_)));
+
+    let pairs: Vec<[u8; 2]> = la.as_raw().as_chunks::<2>().0.to_vec();
+    let mut by_table = vec![0xA5u8; pairs.len() * 3];
+    blend_luma_a_by_table(&pairs, &mut by_table);
+    assert_eq!(by_table.as_slice(), via_rgba.as_raw().as_slice());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut pairs = pairs;
+        let mut by_arith = vec![0x5Au8; pairs.len() * 3];
+        blend_luma_a_by_arithmetic(&pairs, &mut by_arith);
+        assert_eq!(by_arith.as_slice(), via_rgba.as_raw().as_slice());
+
+        // Exercise all 16 lane positions in the 256-bit AVX2 kernel.
+        for rot in 0..16 {
+            let mut expected = vec![0u8; pairs.len() * 3];
+            blend_luma_a_by_table(&pairs, &mut expected);
+            let mut out = vec![0xA5u8; pairs.len() * 3];
+            let done = blend_avx2::luma_a_in_sixteens(&pairs, &mut out);
+            assert_eq!(
+                &out[..done * 3],
+                &expected[..done * 3],
+                "AVX2 luma_a lane rotation {rot}"
+            );
+            pairs.rotate_right(1);
+        }
+    }
+}
+
+/// Every row width 1..=131, overlong containers, all-opaque images, and
+/// leading-opaque images with a first transparent pixel around the
+/// `OPAQUE_BLOCK` boundary match `composite_over_white(&la.to_rgba8())`.
+#[test]
+fn luma_a_composite_holds_at_every_tail_length_opaque_lead_and_overlong_container() {
+    for width in 1..=131u32 {
+        let la = image::GrayAlphaImage::from_fn(width, 1, |x, _| {
+            image::LumaA([(x * 13 + width) as u8, (x * 37 + width) as u8])
+        });
+        let expected =
+            composite_over_white(&image::DynamicImage::ImageLumaA8(la.clone()).to_rgba8());
+        assert_eq!(
+            composite_luma_a_over_white(&la).as_raw(),
+            expected.as_raw(),
+            "width {width}"
+        );
+    }
+
+    // Overlong backing container: trailing bytes past 2*w*h are ignored.
+    let mut raw = vec![10, 255, 10, 0, 10, 128, 200, 1];
+    raw.extend_from_slice(&[9; 7]);
+    let la = image::GrayAlphaImage::from_raw(4, 1, raw).expect("4x1 LA8");
+    let expected = composite_over_white(&image::DynamicImage::ImageLumaA8(la.clone()).to_rgba8());
+    assert_eq!(composite_luma_a_over_white(&la).as_raw(), expected.as_raw());
+
+    // Opaque-lead boundary cases around OPAQUE_BLOCK (1024).
+    for (first_transparent, expected_lead) in [
+        (None, 2500usize),
+        (Some(0), 0),
+        (Some(1023), 0),
+        (Some(1024), 1024),
+        (Some(1025), 1024),
+        (Some(2047), 1024),
+    ] {
+        let count = 2500usize;
+        let mut bytes = Vec::with_capacity(2 * count);
+        for i in 0..count {
+            let alpha = if first_transparent.is_some_and(|at| i >= at) {
+                ((i * 19) % 255) as u8
+            } else {
+                255
+            };
+            bytes.push((i * 7 % 256) as u8);
+            bytes.push(alpha);
+        }
+        let mut lead_out = vec![0u8; 3 * count];
+        assert_eq!(
+            opaque_lead_luma_a(bytes.as_chunks::<2>().0, &mut lead_out),
+            expected_lead,
+            "opaque_lead_luma_a first_transparent={first_transparent:?}"
+        );
+        let la = image::GrayAlphaImage::from_raw(count as u32, 1, bytes).expect("LA8");
+        let expected =
+            composite_over_white(&image::DynamicImage::ImageLumaA8(la.clone()).to_rgba8());
+        assert_eq!(
+            composite_luma_a_over_white(&la).as_raw(),
+            expected.as_raw(),
+            "first_transparent={first_transparent:?}"
+        );
+    }
+}
+
+/// 16-bit gray-alpha inputs (`ImageLumaA16`) narrowed by
+/// `narrow_sixteen_bit_colour` (high byte of each sample) and composited
+/// directly match `composite_over_white(&narrowed.to_rgba8())` across all
+/// 65,536 high-byte pairs and varied low bytes.
+#[test]
+fn luma_a16_narrowing_and_composite_match_rgba_reference() {
+    for low_byte in [0x00u16, 0x7f, 0x80, 0xff] {
+        let wide =
+            image::ImageBuffer::<image::LumaA<u16>, Vec<u16>>::from_fn(256, 256, |luma, alpha| {
+                image::LumaA([
+                    ((luma as u16) << 8) | low_byte,
+                    ((alpha as u16) << 8) | low_byte,
+                ])
+            });
+        let narrowed = narrow_sixteen_bit_colour(image::DynamicImage::ImageLumaA16(wide));
+        let expected = composite_over_white(&narrowed.to_rgba8());
+        let direct = apply_transparency(narrowed, &[], TransparencyPolicy::CompositeOverWhite);
+        assert_eq!(
+            direct.to_rgb8().as_raw(),
+            expected.as_raw(),
+            "low_byte={low_byte:#x}"
+        );
+    }
+}
+
+/// Direct `ImageLumaA8` composite and alpha drop both write into a pooled
+/// buffer (`512 KiB` class for 400x400) and `apply_transparency` recycles the
+/// source buffer back to the pool.
+#[test]
+fn luma_a_composite_and_drop_alpha_use_pool_buffers() {
+    static MINE: BufferPool = BufferPool::new();
+    buffer_pool::with_pool(&MINE, || {
+        let mut src = buffer_pool::take(400 * 400 * 2);
+        for (i, pair) in src.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = [(i * 7) as u8, (i * 13) as u8];
+        }
+        let la = image::GrayAlphaImage::from_raw(400, 400, src).expect("400x400 LA8");
+        let rgb = apply_transparency(
+            image::DynamicImage::ImageLumaA8(la),
+            &[],
+            TransparencyPolicy::CompositeOverWhite,
+        );
+        // Source 320,000 B buffer (512 KiB class) was recycled by apply_transparency.
+        assert_eq!(MINE.held(), 512 << 10);
+        buffer_pool::recycle_image(rgb);
+        // Output 480,000 B buffer (512 KiB class) was also from the pool.
+        assert_eq!(MINE.held(), 2 * (512 << 10));
+
+        let la2 = image::GrayAlphaImage::from_fn(400, 400, |x, y| image::LumaA([x as u8, y as u8]));
+        let dropped = drop_luma_a_alpha(&la2);
+        buffer_pool::recycle_image(image::DynamicImage::ImageRgb8(dropped));
+        assert_eq!(MINE.held(), 2 * (512 << 10));
+    });
+}

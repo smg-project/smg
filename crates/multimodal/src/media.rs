@@ -7710,6 +7710,18 @@ mod blend_avx2 {
         done
     }
 
+    /// [`blend_luma_a_sixteens`] for the tests, selected as
+    /// [`blend_luma_a_over_white`](super::blend_luma_a_over_white) selects its
+    /// clone: the pixels done on a core with AVX2; zero otherwise.
+    #[cfg(test)]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn luma_a_in_sixteens(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(blend_luma_a_sixteens(pixels, out), {
+            let _ = (pixels, out);
+            0
+        })
+    }
+
     /// Spreads the first six blended grey levels of each 128-bit half (bytes
     /// 0, 2, 4, 6, 8, 10) into the first sixteen RGB bytes (pixels 0-4 whole
     /// and the first byte of pixel 5).
