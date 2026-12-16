@@ -648,9 +648,13 @@ fn write_kept_bf16_patches(
 
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
+    /// Entries of `write_resized_bf16_patches` on this thread: one for every
+    /// resized `bfloat16` image the direct strip road writes.
     static RESIZED_BF16_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// `RESIZED_BF16_ENTRIES` on this thread; 0 off x86-64, where the resized
+/// `bfloat16` road does not exist.
 #[cfg(test)]
 fn resized_bf16_entries() -> usize {
     #[cfg(target_arch = "x86_64")]
