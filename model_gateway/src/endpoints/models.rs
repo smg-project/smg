@@ -320,27 +320,58 @@ enum Answer<'a> {
 /// published cards and the live tables can disagree. Both endpoints resolve a name here only, so
 /// the list shows a name as it retrieves.
 fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) -> Answer<'a> {
+    answer_resolved(registry, served, name, true)
+}
+
+fn answer_resolved<'a>(
+    registry: &WorkerRegistry,
+    served: &'a ServedCards,
+    name: &str,
+    revalidate: bool,
+) -> Answer<'a> {
     match registry.resolve_model_alias(name) {
         Some(model) => {
             let generation = registry.model_generation(&model);
             let live = generation.as_ref().map(|generation| generation.routing());
             // The model's published card while the self-hosted worker it came from still stands
             // in the live index at the same card generation; else the live index's.
-            let card = match (live, served.card_with_holder(&model)) {
-                (Some(live), Some((published, holder))) if live.holds_self_hosted(holder) => {
-                    Some(Cow::Borrowed(published))
+            if let (Some(live), Some((published, holder))) = (live, served.card_with_holder(&model))
+            {
+                if live.holds_self_hosted(holder) {
+                    return Answer::Alias {
+                        model,
+                        card: Some(Cow::Borrowed(published)),
+                    };
                 }
-                (live, _) => live
-                    .and_then(|live| live.self_hosted_card(&model))
-                    .map(Cow::Owned),
-            };
+            }
+            if revalidate {
+                // Revalidate once when the live generation moved past the published holder so a
+                // concurrent replacement that promoted or rebound `name` cannot inherit the new
+                // generation of its former target (`add_model_alias` allocates a fresh binding).
+                match registry.resolve_model_alias(name) {
+                    Some(current) if Arc::ptr_eq(&current, &model) => {}
+                    _ => return answer_resolved(registry, served, name, false),
+                }
+            }
+            let card = live
+                .and_then(|live| live.self_hosted_card(&model))
+                .map(Cow::Owned);
             Answer::Alias { model, card }
         }
         None => Answer::Model(served.card(name).map(Cow::Borrowed).or_else(|| {
             registry
-                .model_generation(name)?
-                .routing()
-                .self_hosted_card(name)
+                .model_generation(name)
+                .and_then(|live| live.routing().self_hosted_card(name))
+                .or_else(|| {
+                    (!revalidate).then(|| {
+                        registry
+                            .global_generation()
+                            .routing()
+                            .served_cards()
+                            .card(name)
+                            .cloned()
+                    })?
+                })
                 .map(Cow::Owned)
         })),
     }
@@ -370,21 +401,35 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
             Answer::Alias { card: None, .. } => {}
         }
     }
-    for (id, alias) in served.aliases() {
-        match answer(registry, served, &alias.id) {
+    let mut declared = served.aliases().peekable();
+    while let Some((first_id, first_alias)) = declared.next() {
+        let name = &first_alias.id;
+        let resolved = answer(registry, served, name);
+        let mut matched = match &resolved {
+            Answer::Alias { model, .. } if *first_id == **model => Some(first_alias),
+            _ => None,
+        };
+        while let Some((id, alias)) = declared.next_if(|(_, alias)| alias.id == *name) {
+            if let Answer::Alias { model, .. } = &resolved {
+                if *id == **model {
+                    matched = Some(alias);
+                }
+            }
+        }
+        match resolved {
             Answer::Alias {
-                model,
-                card: Some(card),
-            } if *model == *id => aliases.push(match card {
-                Cow::Borrowed(_) => alias.clone(),
-                Cow::Owned(card) => ModelCard {
-                    id: alias.id.clone(),
-                    aliases: Vec::new(),
-                    ..card
-                },
+                card: Some(Cow::Borrowed(_)),
+                ..
+            } if matched.is_some() => aliases.extend(matched.cloned()),
+            Answer::Alias {
+                card: Some(card), ..
+            } => aliases.push(ModelCard {
+                id: name.clone(),
+                aliases: Vec::new(),
+                ..card.into_owned()
             }),
             Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
-            Answer::Alias { .. } => {}
+            Answer::Alias { card: None, .. } => {}
         }
     }
     cards.sort_by(|a, b| a.id.cmp(&b.id));

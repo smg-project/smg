@@ -1165,9 +1165,19 @@ async fn a_batch_or_refresh_replacing_an_aliased_model_lists_the_limit_it_retrie
     );
 }
 
-/// A model's alias card is read again once its workers change, whichever alias read it first.
+/// A model's alias card follows its live workers across replacements: when an alias moves to a
+/// replaced or brand-new model, or is promoted to a canonical id while the old target's limit
+/// rises, listing from a captured fleet matches live retrieval.
 #[test]
 fn an_alias_card_is_read_again_once_its_models_workers_change() {
+    let cards_of = |registry: &WorkerRegistry, captured: &RoutingSnapshot| {
+        listed_cards(registry, captured)
+            .into_iter()
+            .map(|card| (card.id, card.context_length))
+            .collect::<Vec<_>>()
+    };
+
+    // Case 1: replacement drops m's limit from 32,768 to 4,096 and moves y onto m.
     let registry = registry_with(vec![
         ModelCard::new("m")
             .with_alias("x")
@@ -1177,14 +1187,13 @@ fn an_alias_card_is_read_again_once_its_models_workers_change() {
             .with_context_length(4_096),
     ]);
     let captured = registry.global_generation();
-    let served = captured.routing().served_cards();
-    let mut alias_cards = AliasCards::default();
-    let limit = |alias_cards: &mut AliasCards| {
-        alias_cards
-            .card(&registry, served, &Arc::from("m"))
-            .map(|card| card.context_length)
+    let Answer::Alias {
+        card: Some(before), ..
+    } = answer(&registry, captured.routing().served_cards(), "x")
+    else {
+        panic!("x resolves to m before replacement");
     };
-    let before = limit(&mut alias_cards);
+    assert_eq!(before.context_length, Some(32_768));
     registry.register_or_replace(Arc::new(
         BasicWorkerBuilder::new("http://internal.invalid:8000")
             .worker_type(WorkerType::Regular)
@@ -1195,8 +1204,49 @@ fn an_alias_card_is_read_again_once_its_models_workers_change() {
             .health_config(no_health_check())
             .build(),
     ));
-    let after = limit(&mut alias_cards);
-    assert_eq!((before, after), (Some(Some(32_768)), Some(Some(4_096))));
+    let Answer::Alias {
+        card: Some(after), ..
+    } = answer(&registry, captured.routing().served_cards(), "y")
+    else {
+        panic!("y resolves to m after replacement");
+    };
+    assert_eq!(after.context_length, Some(4_096));
+    assert_eq!(
+        cards_of(&registry, captured.routing()),
+        [
+            ("m".to_owned(), Some(32_768)),
+            ("n".to_owned(), Some(4_096)),
+            ("x".to_owned(), Some(4_096)),
+            ("y".to_owned(), Some(4_096)),
+        ]
+    );
+
+    // Case 2: replacement promotes alias y to canonical y@4096 while raising m to 32,768.
+    let promoted = registry_with(vec![ModelCard::new("m")
+        .with_alias("x")
+        .with_alias("y")
+        .with_context_length(4_096)]);
+    let captured = promoted.global_generation();
+    promoted.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://internal.invalid:8000")
+            .worker_type(WorkerType::Regular)
+            .models(vec![
+                ModelCard::new("y").with_context_length(4_096),
+                ModelCard::new("m")
+                    .with_alias("x")
+                    .with_context_length(32_768),
+            ])
+            .health_config(no_health_check())
+            .build(),
+    ));
+    assert_eq!(
+        cards_of(&promoted, captured.routing()),
+        [
+            ("m".to_owned(), Some(4_096)),
+            ("y".to_owned(), Some(4_096)),
+            ("x".to_owned(), Some(32_768)),
+        ]
+    );
 }
 
 /// An alias that only an external card declares retrieves the card its model does, whichever of

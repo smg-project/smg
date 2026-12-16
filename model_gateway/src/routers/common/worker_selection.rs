@@ -22,7 +22,7 @@ use smg_worker::{
         basic::{try_http_client, Worker},
         endpoint::Endpoint,
     },
-    registry::RoutingSnapshot,
+    registry::{RoutingSnapshot, ServedAs},
 };
 use tokio::{
     sync::OnceCell,
@@ -63,7 +63,8 @@ struct InventoryRead {
 
 impl InventoryRead {
     /// Whether any worker in `self.workers` that listed `model_id` in `read` is still present in
-    /// `current` (sorted by handle) and still supports `model_id`.
+    /// `current` (sorted by handle) and still holds no cards. Carded workers are checked through
+    /// `has_model` so per-card provider filters apply.
     fn confirms(&self, model_id: &str, read: &ModelsRead, current: &[Arc<dyn Worker>]) -> bool {
         read.reporters.get(model_id).is_some_and(|positions| {
             positions
@@ -74,7 +75,7 @@ impl InventoryRead {
                         .binary_search_by_key(&worker_key(reporter), worker_key)
                         .is_ok_and(|idx| {
                             Arc::ptr_eq(&current[idx], reporter)
-                                && current[idx].supports_model(model_id)
+                                && !current[idx].any_model(&mut |_| true)
                         })
                 })
         })
@@ -160,8 +161,8 @@ impl<'a> WorkerSelector<'a> {
             workers.sort_unstable_by_key(worker_key);
             workers
         };
-        // A lazy refresh sets model cards without changing the model index,
-        // so a card counts on the healthy workers selection takes for the model.
+        // A lazy refresh publishes cards into the fleet snapshot without changing the model index,
+        // so check carded eligibility against one atomic fleet snapshot rather than live cards.
         let has_model = || {
             let select = SelectWorkerRequest {
                 model_id,
@@ -169,11 +170,8 @@ impl<'a> WorkerSelector<'a> {
                 ..Default::default()
             };
             self.registry.contains_model(model_id)
-                || Self::model_workers(self.registry.global_generation().routing(), &select).any(
-                    |worker| {
-                        worker.is_healthy() && worker.any_model(&mut |card| card.matches(model_id))
-                    },
-                )
+                || Self::model_workers_as(self.registry.global_generation().routing(), &select)
+                    .any(|(worker, served_as)| served_as.is_carded() && worker.is_healthy())
         };
         if has_model() {
             return Ok(());
@@ -202,9 +200,10 @@ impl<'a> WorkerSelector<'a> {
                     })
                     .await;
                 workers = workers_now();
-                // A listing counts while its reporter is still a healthy member supporting the
-                // model; a miss requires the whole worker set to have stayed stable across the read.
-                if has_model() || refresh.confirms(model_id, read, &workers) {
+                // Check wildcard-only confirmations before `has_model` so a concurrent
+                // wildcard-to-carded refresh cannot slip between them while carded workers still
+                // undergo per-card provider filtering in `has_model`.
+                if refresh.confirms(model_id, read, &workers) || has_model() {
                     return Ok(());
                 }
                 if same_workers(&refresh.workers, &workers) {
@@ -300,21 +299,31 @@ impl<'a> WorkerSelector<'a> {
     }
 
     /// The fleet's workers that serve the request's model and pass its
-    /// filters. Where the fleet's workers name several default providers,
-    /// only the ones the router takes for the model.
-    fn model_workers<'s>(
+    /// filters, with each worker's [`ServedAs`] entry from that snapshot.
+    fn model_workers_as<'s>(
         fleet: &'s RoutingSnapshot,
         req: &'s SelectWorkerRequest<'s>,
-    ) -> impl Iterator<Item = &'s Arc<dyn Worker>> {
+    ) -> impl Iterator<Item = (&'s Arc<dyn Worker>, ServedAs<'s>)> {
         let router = req.router.as_ref().filter(|_| fleet.several_providers());
         fleet
             .serving(req.model_id)
             .filter(move |(_, served_as)| {
                 router.is_none_or(|router| served_as.taken_by(|provider| router.takes(provider)))
             })
-            .map(|(worker, _)| worker)
-            .filter(move |worker| Self::matches_worker_filters(worker, req))
-            .filter(move |worker| !req.require_realtime_capable || worker.is_realtime_capable())
+            .filter(move |(worker, _)| Self::matches_worker_filters(worker, req))
+            .filter(move |(worker, _)| {
+                !req.require_realtime_capable || worker.is_realtime_capable()
+            })
+    }
+
+    /// The fleet's workers that serve the request's model and pass its
+    /// filters. Where the fleet's workers name several default providers,
+    /// only the ones the router takes for the model.
+    fn model_workers<'s>(
+        fleet: &'s RoutingSnapshot,
+        req: &'s SelectWorkerRequest<'s>,
+    ) -> impl Iterator<Item = &'s Arc<dyn Worker>> {
+        Self::model_workers_as(fleet, req).map(|(worker, _)| worker)
     }
 
     fn find_best_worker(&self, req: &SelectWorkerRequest<'_>) -> Option<Arc<dyn Worker>> {
@@ -1208,10 +1217,10 @@ mod tests {
         server.abort();
     }
 
-    /// A listing confirms a model only for a reporter at its read position that remains in the
-    /// current worker set and still supports the model.
+    /// A listing confirms a model directly only for a reporter at its read position that remains
+    /// in the current worker set and still holds no cards; carded workers go through `has_model`.
     #[test]
-    fn a_listing_counts_only_for_a_current_supporting_reporter() {
+    fn a_listing_counts_only_for_a_current_wildcard_reporter() {
         let other: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("https://other.invalid")
                 .runtime_type(RuntimeType::External)
@@ -1221,7 +1230,7 @@ mod tests {
         );
         for (holds, present, counts) in [
             (vec![], true, true),
-            (vec![ModelCard::new("a")], true, true),
+            (vec![ModelCard::new("a")], true, false),
             (vec![ModelCard::new("b")], true, false),
             (vec![], false, false),
         ] {
@@ -1255,6 +1264,70 @@ mod tests {
                 "holds {holds:?}, present: {present}"
             );
         }
+    }
+
+    /// Prewarm must not confirm a model listed by an OpenAI-scope proxy whose registration card
+    /// marks that model for another provider, which OpenAI selection rejects.
+    #[tokio::test]
+    async fn prewarm_rejects_a_listed_model_whose_registration_card_names_another_provider() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async { Json(serde_json::json!({"data": [{"id": "x"}]})) }),
+        );
+        #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let registry = WorkerRegistry::new();
+        let proxy_spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{addr}"),
+            "runtime_type": "external",
+            "provider": "openai",
+            "models": [{"id": "claude-x", "provider": "anthropic", "aliases": ["x"]}],
+        }))
+        .expect("proxy spec");
+        registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::from_spec(proxy_spec)
+                .health_config(no_health_check())
+                .build(),
+        ));
+        // Second provider enables per-router filtering; registering and removing canonical `x`
+        // leaves alias `x` unindexed, as in `an_alias_a_removed_model_shadowed_answers_no_card`.
+        registry.register_or_replace(provider_worker(
+            "http://127.0.0.1:18099",
+            "anthropic",
+            "claude-other",
+        ));
+        registry.register_or_replace(provider_worker("http://127.0.0.1:18100", "openai", "x"));
+        assert!(registry.remove_by_url("http://127.0.0.1:18100").is_some());
+
+        let selector = WorkerSelector::new(&registry);
+        let prewarmed = selector
+            .discover_openai_model("x", &OpenAiInventoryRefresh::default())
+            .await;
+        let selected = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "x",
+                router: Some(known::OPENAI),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(
+            prewarmed.map_err(|response| response.status()),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert!(
+            selected.is_err(),
+            "OpenAI selection rejects Anthropic card x"
+        );
+        server.abort();
     }
 
     /// What one pick reads of the workers does not grow with the fleet.

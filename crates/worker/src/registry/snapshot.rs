@@ -415,6 +415,7 @@ impl RoutingSnapshot {
             let served_as = ServedAs {
                 named: provider.or_else(|| worker.default_provider()),
                 by_url: serving.by_url.get(&at),
+                carded: take_carded,
             };
             Some((worker, served_as))
         })
@@ -569,6 +570,8 @@ pub struct ServedAs<'a> {
     named: Option<&'a ProviderType>,
     /// Its URL's, where it is external and its spec names none.
     by_url: Option<&'a ProviderType>,
+    /// Whether this member matched by an explicit card in this snapshot rather than wildcard.
+    carded: bool,
 }
 
 impl ServedAs<'_> {
@@ -578,6 +581,11 @@ impl ServedAs<'_> {
     pub fn taken_by(self, takes: impl Fn(Option<&ProviderType>) -> bool) -> bool {
         takes(self.named)
             || (self.named.is_none() && self.by_url.is_some_and(|url| takes(Some(url))))
+    }
+
+    /// Whether the member matched via an explicit model card in this snapshot rather than wildcard.
+    pub fn is_carded(self) -> bool {
+        self.carded
     }
 }
 
@@ -1015,6 +1023,13 @@ mod tests {
             let supporting = urls(&mut fleet.members().iter().filter(|w| w.supports_model(model)));
             let serving = &mut fleet.serving(model).map(|(worker, _)| worker);
             assert_eq!(urls(serving), supporting, "{model}");
+            let carded_flags: Vec<_> = fleet
+                .serving(model)
+                .map(|(worker, served_as)| (worker.url(), served_as.is_carded()))
+                .collect();
+            for (url, is_carded) in carded_flags {
+                assert_eq!(is_carded, url != "http://b:1", "{model} {url}");
+            }
         }
     }
 
