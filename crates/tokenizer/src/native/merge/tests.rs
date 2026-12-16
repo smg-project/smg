@@ -2606,3 +2606,142 @@ fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
         assert_eq!(answered, *expected_answered, "{piece}");
     }
 }
+
+/// Every arm of the short merge (`1`, `2`, `3`, `4..=8`, `9..=16`, `17..=25`,
+/// `26..=32`, `33..=64`, `65..=128`) and the heap fallback (`129..=140`) merges
+/// to the model's ids through both `merge` (from bytes) and `merge_symbols`
+/// (from arbitrary symbol slices): unranked pairs, rank ties broken
+/// left-to-right, left-to-right and right-to-left cascades, zero-merge pieces,
+/// and merges whose `{left, at, dead}` cross eight-key chunk boundaries
+/// (including `dead` at the last index of a 17-, 25-, 26-, 32-, 64-, 65- and
+/// 128-symbol piece).
+#[test]
+fn every_short_merge_arm_and_chunk_boundary_merges_to_the_models_ids() {
+    let (_, alphabet) = alphabet_vocab();
+    // Repeated-byte rank ties (`a a`, `aa aa`, `aaaa aaaa`), left-to-right
+    // (`b c`, `bc d`, `bcd e`) and right-to-left (`h i`, `g hi`, `f ghi`)
+    // cascades, cross-boundary pairs (`e f`, `i b`, `a b`, `e a`), and
+    // unranked symbols (`x`, `y`, `z`) that never merge.
+    let bpe = model_with(
+        &[
+            ("a", "a"),
+            ("aa", "aa"),
+            ("aaaa", "aaaa"),
+            ("h", "i"),
+            ("g", "hi"),
+            ("f", "ghi"),
+            ("b", "c"),
+            ("bc", "d"),
+            ("bcd", "e"),
+            ("e", "f"),
+            ("i", "b"),
+            ("a", "b"),
+            ("e", "a"),
+        ],
+        false,
+    );
+    let table = table_of(&bpe);
+    let byte_ids = |piece: &[u8]| -> Vec<u32> { piece.iter().map(|&b| table.byte_id(b)).collect() };
+    let check = |piece: &[u8], tag: &str| {
+        let expected = model_ids(&bpe, &alphabet, piece);
+        assert_eq!(table_ids(&table, piece), expected, "merge {tag}");
+        let syms = byte_ids(piece);
+        let mut got = Vec::new();
+        table.merge_symbols(&syms, &mut got);
+        assert_eq!(got, expected, "merge_symbols {tag}");
+    };
+
+    // Exact 2- and 3-symbol cases: unranked, left-only, right-only, left < right,
+    // right < left, and equal-rank tie (`aaa` -> `(aa) a`, leftmost first).
+    for piece in [
+        b"" as &[u8],
+        b"x",
+        b"a",
+        b"xy",
+        b"aa",
+        b"ab",
+        b"ba",
+        b"xyz",
+        b"aax",
+        b"xaa",
+        b"aaa",
+        b"aab",
+        b"bcd",
+        b"ghi",
+        b"efa",
+        b"hia",
+    ] {
+        check(piece, &format!("tiny {:?}", std::str::from_utf8(piece)));
+    }
+
+    // Every length 1..=140 across six patterns: unmerged, all-tie `a` run,
+    // left-to-right `bcde`, right-to-left `fghi`, alternating cascade, and a
+    // merge placed right at the last pair of every chunk-boundary length.
+    let patterns: &[(&str, &[u8])] = &[
+        ("unmerged", b"xyz"),
+        ("tie-a", b"a"),
+        ("l2r", b"bcde"),
+        ("r2l", b"fghi"),
+        ("mixed", b"aaafghibcdexy"),
+    ];
+    for len in 1..=140usize {
+        for &(name, pat) in patterns {
+            let piece: Vec<u8> = pat.iter().copied().cycle().take(len).collect();
+            check(&piece, &format!("{name} len={len}"));
+        }
+        // Only the very last pair merges (places `at = len - 2`, `dead = len - 1`,
+        // testing the last active key of every chunk boundary 8, 16, 17, 32, 64, 65, 128).
+        if len >= 2 {
+            let mut tail_only = vec![b'x'; len];
+            tail_only[len - 2] = b'a';
+            tail_only[len - 1] = b'a';
+            check(&tail_only, &format!("tail-only len={len}"));
+            // Cross-chunk triple around every 8-byte boundary: `fghi` spanning 7..11, 15..19, etc.
+            let mut cross = vec![b'x'; len];
+            for k in (6..len.saturating_sub(3)).step_by(8) {
+                cross[k..k + 4].copy_from_slice(b"fghi");
+            }
+            check(&cross, &format!("cross-chunk len={len}"));
+        }
+    }
+
+    // Direct `merge_symbols` with pre-formed multi-byte tokens (e.g. `aa` and `bc`)
+    // placed at every arm's borders so `merge_symbols` merges non-byte symbol ids too.
+    let aa_id = bpe.token_to_id("aa").expect("aa");
+    let bc_id = bpe.token_to_id("bc").expect("bc");
+    let d_id = table.byte_id(b'd');
+    let x_id = table.byte_id(b'x');
+    for len in [
+        1, 2, 3, 4, 7, 8, 9, 16, 17, 18, 24, 25, 26, 27, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+    ] {
+        let mut syms = Vec::with_capacity(len);
+        let mut raw = Vec::new();
+        for pos in 0..len {
+            match pos % 4 {
+                0 => {
+                    syms.push(aa_id);
+                    raw.extend_from_slice(b"aa");
+                }
+                1 => {
+                    syms.push(aa_id);
+                    raw.extend_from_slice(b"aa");
+                }
+                2 => {
+                    syms.push(bc_id);
+                    raw.extend_from_slice(b"bc");
+                }
+                _ => {
+                    syms.push(if pos + 1 == len { x_id } else { d_id });
+                    raw.push(if pos + 1 == len { b'x' } else { b'd' });
+                }
+            }
+        }
+        let mut got = Vec::new();
+        table.merge_symbols(&syms, &mut got);
+        assert_eq!(
+            got,
+            model_ids(&bpe, &alphabet, &raw),
+            "preformed syms len={len}"
+        );
+    }
+}
