@@ -28,6 +28,9 @@
 //! little touches little, and a thread that encodes much pays the pages of
 //! one table, not of every table it grew through.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::run_fits;
 
 /// Longest piece the table keys: its bytes and length fit a `u128`.
@@ -191,17 +194,16 @@ impl ShortPieceKey {
         }
     }
 
-    /// [`Self::at`] by its sixteen-byte read alone: `None` also for a piece
-    /// with fewer than sixteen bytes of the text from its start on, which
-    /// [`Self::at`] reads on its own. For a probe compiled into a loop, which
-    /// keeps the one read there and asks [`Self::at`] off the loop.
+    /// [`Self::at_folded`] by its sixteen-byte read alone: `None` also for a
+    /// piece with fewer than sixteen bytes of the text from its start on,
+    /// which [`Self::at`] reads on its own. For a probe compiled into a loop,
+    /// which keeps the one read there and asks [`Self::at`] off the loop.
     #[inline(always)]
     pub(super) fn in_window(text: &[u8], start: usize, end: usize) -> Option<Self> {
-        let len = end.checked_sub(start)?;
-        if len == 0 || len > SHORT_PIECE_MAX_BYTES {
-            return None;
-        }
-        let window = text.get(start..)?.first_chunk::<16>()?;
+        #[cfg(test)]
+        super::Walks::count_folded_read();
+        let len = Self::len_between(start, end)?;
+        let window = Self::window(text, start)?;
         Some(Self::of_window(window, len))
     }
 
@@ -321,6 +323,25 @@ pub(super) struct ShortPieceTable {
     len: usize,
     /// One less than the slot count, a power of two.
     mask: usize,
+    /// Calls of [`Self::probe_hashed`] (including via [`Self::probe`]).
+    #[cfg(test)]
+    probes: AtomicUsize,
+    /// Calls of [`Self::insert`] (the probing insert).
+    #[cfg(test)]
+    pub(super) probed_inserts: usize,
+}
+
+/// What [`ShortPieceTable::vacancy_state`] finds at a waiting piece's recorded
+/// vacancy when no clear has occurred since the probe that produced it.
+pub(super) enum VacancyState<'a> {
+    /// Table mask is unchanged and the vacancy's slot is still empty: the key
+    /// is absent from the table and the vacancy stays valid for insertion.
+    Empty,
+    /// Table mask is unchanged and the vacancy's slot already holds the
+    /// vacancy's key (inserted for an earlier copy in the same batch).
+    Hit(&'a Entry),
+    /// Table grew or another key collided into the slot: re-probe required.
+    Other,
 }
 
 impl ShortPieceTable {
@@ -390,7 +411,24 @@ impl ShortPieceTable {
             spill: Vec::new(),
             len: 0,
             mask: slots - 1,
+            #[cfg(test)]
+            probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            probed_inserts: 0,
         }
+    }
+
+    /// Calls of [`Self::probe_hashed`] observed since the last reset.
+    #[cfg(test)]
+    pub(super) fn probe_count(&self) -> usize {
+        self.probes.load(Ordering::Relaxed)
+    }
+
+    /// Resets the test-only probe counters.
+    #[cfg(test)]
+    pub(super) fn reset_probe_counts(&mut self) {
+        self.probes.store(0, Ordering::Relaxed);
+        self.probed_inserts = 0;
     }
 
     /// Slots the table can grow to before it moves.
@@ -532,10 +570,10 @@ impl ShortPieceTable {
         }
     }
 
-    /// [`Self::lookup`] for a probe compiled into a loop, which keeps only
-    /// the answer of an entry with inline ids there: such a hit appends the
-    /// ids. `Err` for every other piece: with the vacancy of a miss, or with
-    /// `None` for an entry whose ids are in the spill, which
+    /// [`Self::lookup_folded`] for a probe compiled into a loop, which keeps
+    /// only the answer of an entry with inline ids there: such a hit appends
+    /// the ids. `Err` for every other piece: with the vacancy of a miss, or
+    /// with `None` for an entry whose ids are in the spill, which
     /// [`Self::lookup`] appends off the loop.
     #[inline(always)]
     pub(super) fn lookup_inline(
@@ -543,7 +581,7 @@ impl ShortPieceTable {
         key: ShortPieceKey,
         out: &mut Vec<u32>,
     ) -> Result<(), Option<Vacancy>> {
-        match self.probe(key) {
+        match self.probe_folded(key) {
             Ok(entry) if entry.append_inline(out) => Ok(()),
             Ok(_) => Err(None),
             Err(vacancy) => Err(Some(vacancy)),
@@ -554,7 +592,16 @@ impl ShortPieceTable {
     /// slot when the table does not hold the piece.
     #[inline(always)]
     pub(super) fn probe(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
-        let (mut slot, tag) = self.first_slot(key);
+        self.probe_hashed(key, Self::hash_of(key))
+    }
+
+    /// [`Self::probe`] from the key's precomputed hash ([`Self::hash_of`]).
+    #[inline(always)]
+    pub(super) fn probe_hashed(&self, key: ShortPieceKey, hash: u64) -> Result<&Entry, Vacancy> {
+        #[cfg(test)]
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        debug_assert_eq!(hash, Self::hash_of(key));
+        let (mut slot, tag) = self.home(hash);
         loop {
             let found = self.tags[slot];
             if found == tag {
@@ -571,6 +618,27 @@ impl ShortPieceTable {
                 });
             }
             slot = (slot + 1) & self.mask;
+        }
+    }
+
+    /// Inspects `vacancy`'s recorded slot in one direct read when no clear
+    /// happened since the probe that created `vacancy`. Because entries are
+    /// never removed without a clear or grow, an empty slot with an unchanged
+    /// mask proves `vacancy.key` is still absent from this table and `vacancy`
+    /// remains its exact insertion slot.
+    #[inline(always)]
+    pub(super) fn vacancy_state(&self, vacancy: &Vacancy) -> VacancyState<'_> {
+        if vacancy.mask as usize != self.mask {
+            return VacancyState::Other;
+        }
+        let slot = vacancy.slot as usize;
+        let found = self.tags[slot];
+        if found == EMPTY_TAG {
+            VacancyState::Empty
+        } else if found == vacancy.tag && self.entries[slot].key & KEY_MASK == vacancy.key.0 {
+            VacancyState::Hit(&self.entries[slot])
+        } else {
+            VacancyState::Other
         }
     }
 
@@ -647,6 +715,14 @@ impl ShortPieceTable {
     /// the vacancy must be of this table as it is, with no [`Self::clear`]
     /// between the probe that made it and this call: a cleared table keeps
     /// its slots, and the copy would sit off its key's probe path.
+    // Keep this body separate from `Self::keep_empty`: delegating moves the
+    // `tags[slot]` check ahead of the inline-count and fill-bound checks,
+    // which grows `NativeEncoder::seeded` by 23 B and adds +1..+7 instructions
+    // on single-word and short-batch encodes (`llama-2` `one-qzx` +0.137 %,
+    // `256/cold` +0.032 %, `2k/cold` +0.014 %). Both bodies are held to the
+    // same refusals by `keep_and_keep_empty_share_every_refusal_and_store`.
+    // That test knows only the three refusals they share today: a refusal
+    // added to one body goes into the other and into the test as well.
     #[inline(always)]
     pub(super) fn keep(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;
@@ -654,6 +730,32 @@ impl ShortPieceTable {
             || vacancy.mask as usize != self.mask
             || self.len >= self.fill_bound()
             || self.tags[slot] != EMPTY_TAG
+            || !run_fits(&self.tags, self.mask, slot, self.len)
+        {
+            return false;
+        }
+        debug_assert!(
+            self.occupied_up_to(vacancy.key, slot),
+            "a vacancy of the table as it is: no clear between the probe and the copy"
+        );
+        self.tags[slot] = vacancy.tag;
+        self.entries[slot] = *entry;
+        self.len += 1;
+        true
+    }
+
+    /// [`Self::keep`] where the caller already verified `vacancy.mask ==
+    /// self.mask` and `self.tags[vacancy.slot] == EMPTY_TAG` via
+    /// [`Self::vacancy_state`]. Kept separate from [`Self::keep`] for code
+    /// layout (see its comment) and pinned to the same refusals by
+    /// `keep_and_keep_empty_share_every_refusal_and_store`.
+    #[inline(always)]
+    pub(super) fn keep_empty(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
+        let slot = vacancy.slot as usize;
+        debug_assert_eq!(vacancy.mask as usize, self.mask);
+        debug_assert_eq!(self.tags[slot], EMPTY_TAG);
+        if (entry.key >> COUNT_SHIFT) as usize > INLINE_IDS
+            || self.len >= self.fill_bound()
             || !run_fits(&self.tags, self.mask, slot, self.len)
         {
             return false;
@@ -680,6 +782,10 @@ impl ShortPieceTable {
     /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots, as [`Self::insert_at`]
     /// and [`Self::keep`] do.
     pub(super) fn insert(&mut self, key: ShortPieceKey, ids: &[u32], bound: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.probed_inserts += 1;
+        }
         if ids.is_empty() || ids.len() > MAX_IDS {
             return false;
         }
@@ -2075,6 +2181,249 @@ mod tests {
         assert!(probes < 3.0, "{probes} probes on average at the fill bound");
         for i in (0..bound).step_by(997) {
             assert_eq!(ids_of(&table, &word(i)), Some(vec![i as u32]));
+        }
+    }
+
+    /// `keep` and `keep_empty` agree on every shared refusal (spill entry,
+    /// fill bound, and `PROBE_SLOTS` run) and store identical entries on
+    /// acceptance; `keep` also refuses a stale mask (even past the new end)
+    /// and a taken slot.
+    #[test]
+    fn keep_and_keep_empty_share_every_refusal_and_store() {
+        use crate::native::PROBE_SLOTS;
+        let mut source = ShortPieceTable::for_entries(16);
+        let inline_k = key(b"inline");
+        let spill_k = key(b"spill");
+        assert!(source.insert(inline_k, &[11, 22, 33], 16));
+        assert!(source.insert(spill_k, &[1, 2, 3, 4, 5], 16));
+        let inline_entry = *source.probe(inline_k).ok().expect("inline");
+        let spill_entry = *source.probe(spill_k).ok().expect("spill");
+
+        // 1. Spill entry (`count > INLINE_IDS`): both refuse.
+        let mut t1 = ShortPieceTable::for_entries(16);
+        let mut t2 = ShortPieceTable::for_entries(16);
+        let v1 = t1.probe(spill_k).err().expect("miss");
+        let v2 = t2.probe(spill_k).err().expect("miss");
+        assert!(!t1.keep(v1, &spill_entry));
+        assert!(!t2.keep_empty(v2, &spill_entry));
+        assert_eq!(t1.len(), 0);
+        assert_eq!(t2.len(), 0);
+
+        // 2. Table at fill bound: both refuse.
+        let mut f1 = ShortPieceTable::for_entries(16);
+        let mut f2 = ShortPieceTable::for_entries(16);
+        let fb = f1.fill_bound();
+        for i in 0..fb {
+            let k = key(&word(i));
+            assert!(f1.insert(k, &[i as u32], 16));
+            assert!(f2.insert(k, &[i as u32], 16));
+        }
+        let extra_k = key(b"extra");
+        let mut src2 = ShortPieceTable::for_entries(16);
+        assert!(src2.insert(extra_k, &[42], 16));
+        let extra_entry = *src2.probe(extra_k).ok().expect("extra");
+        let vf1 = f1.probe(extra_k).err().expect("miss");
+        let vf2 = f2.probe(extra_k).err().expect("miss");
+        assert!(!f1.keep(vf1, &extra_entry));
+        assert!(!f2.keep_empty(vf2, &extra_entry));
+        assert_eq!(f1.len(), fb);
+        assert_eq!(f2.len(), fb);
+
+        // 3. `run_fits` refusal (joining a run of `PROBE_SLOTS` taken slots): both refuse.
+        let run_slots = (PROBE_SLOTS * 2).next_power_of_two();
+        let mut r1 = ShortPieceTable::with_slots(run_slots, run_slots);
+        let mut r2 = ShortPieceTable::with_slots(run_slots, run_slots);
+        let rk = key(b"runblock");
+        let vr = r1.probe(rk).err().expect("miss");
+        let home = vr.slot as usize;
+        // Fill `PROBE_SLOTS - 1` slots immediately after `home` and set `len >= PROBE_SLOTS - 1`
+        // so inserting at `home` makes a contiguous run of `PROBE_SLOTS`.
+        for off in 1..PROBE_SLOTS {
+            let s = (home + off) & r1.mask;
+            r1.tags[s] = 0x80;
+            r2.tags[s] = 0x80;
+        }
+        r1.len = PROBE_SLOTS - 1;
+        r2.len = PROBE_SLOTS - 1;
+        let mut src_r = ShortPieceTable::for_entries(16);
+        assert!(src_r.insert(rk, &[77], 16));
+        let run_entry = *src_r.probe(rk).ok().expect("run");
+        assert!(!r1.keep(vr, &run_entry));
+        assert!(!r2.keep_empty(vr, &run_entry));
+        assert_eq!(r1.tags[home], EMPTY_TAG);
+        assert_eq!(r2.tags[home], EMPTY_TAG);
+
+        // 4. Normal store: both accept and write identical state.
+        let mut a1 = ShortPieceTable::for_entries(16);
+        let mut a2 = ShortPieceTable::for_entries(16);
+        let va1 = a1.probe(inline_k).err().expect("miss");
+        let va2 = a2.probe(inline_k).err().expect("miss");
+        assert!(a1.keep(va1, &inline_entry));
+        assert!(a2.keep_empty(va2, &inline_entry));
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a2.len(), 1);
+        assert_eq!(ids_of(&a1, b"inline"), Some(vec![11, 22, 33]));
+        assert_eq!(ids_of(&a2, b"inline"), Some(vec![11, 22, 33]));
+
+        // 5. `keep`-only guards: taken slot and stale mask (including slot past new end).
+        assert!(!a1.keep(va1, &inline_entry));
+        let mut shrunk = ShortPieceTable::with_slots(MIN_SLOTS * 4, MIN_SLOTS * 4);
+        let stale = Vacancy {
+            key: inline_k,
+            tag: va1.tag,
+            slot: (MIN_SLOTS * 4 - 1) as u32,
+            mask: (MIN_SLOTS * 4 - 1) as u32,
+        };
+        shrunk.clear(1);
+        assert!(shrunk.slots() < stale.slot as usize);
+        assert!(!shrunk.keep(stale, &inline_entry));
+    }
+
+    /// `ShortPieceKey::in_window` accepts lengths `1..=15` with at least 16
+    /// bytes remaining (rejecting empty, reversed, wrapped, `>= 16`-byte, and
+    /// tail ranges) and masks bytes past `end`; `ShortPieceTable::lookup_inline`
+    /// returns inline ids for `1..=4`, `Err(None)` for spilled entries, and
+    /// rejects every same-`(slot, tag)` colliding near-key differing in the
+    /// last byte, ASCII case, length alone (with a trailing zero byte), or a
+    /// prefix, forcing `Entry::holds` to decide each refusal.
+    #[test]
+    fn in_window_length_bounds_and_lookup_inline_folded_compare() {
+        let mut buf = [0u8; 64];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = b'a' + (i % 26) as u8;
+        }
+        assert_eq!(ShortPieceKey::in_window(&buf, 5, 5), None);
+        assert_eq!(ShortPieceKey::in_window(&buf, 5, 4), None);
+        assert_eq!(ShortPieceKey::in_window(&buf, usize::MAX, 0), None);
+        assert_eq!(ShortPieceKey::in_window(&buf, usize::MAX - 3, 2), None);
+        for len in 0..=40usize {
+            let got = ShortPieceKey::in_window(&buf, 4, 4 + len);
+            if (1..=SHORT_PIECE_MAX_BYTES).contains(&len) {
+                assert_eq!(
+                    got,
+                    ShortPieceKey::of(&buf[4..4 + len]),
+                    "in_window len={len}"
+                );
+                let mut mutated = buf;
+                mutated[4 + len] ^= 0x5A;
+                assert_eq!(
+                    ShortPieceKey::in_window(&mutated, 4, 4 + len),
+                    got,
+                    "masked past-end byte for len={len}"
+                );
+            } else {
+                assert_eq!(got, None, "in_window out-of-range len={len}");
+            }
+        }
+        assert_eq!(ShortPieceKey::in_window(&buf[..15], 0, 1), None);
+        assert_eq!(
+            ShortPieceKey::in_window(&buf[..16], 0, 1),
+            ShortPieceKey::of(&buf[..1])
+        );
+        assert_eq!(
+            ShortPieceKey::in_window(&buf[..16], 0, SHORT_PIECE_MAX_BYTES),
+            ShortPieceKey::of(&buf[..SHORT_PIECE_MAX_BYTES])
+        );
+        assert_eq!(ShortPieceKey::in_window(&buf[..16], 0, 16), None);
+
+        let mut table = ShortPieceTable::for_entries(64);
+        assert_eq!(table.slots(), 128);
+        let spilled = b"spilled_piece";
+        assert!(table.insert(key(b"one"), &[101], 64));
+        assert!(table.insert(key(b"two2"), &[201, 202], 64));
+        assert!(table.insert(key(b"tri"), &[301, 302, 303], 64));
+        assert!(table.insert(key(b"quad"), &[401, 402, 403, 404], 64));
+        assert!(table.insert(key(spilled), &[501, 502, 503, 504, 505], 64));
+
+        for &(piece, expected) in &[
+            (&b"one"[..], &[101u32][..]),
+            (&b"two2"[..], &[201, 202][..]),
+            (&b"tri"[..], &[301, 302, 303][..]),
+            (&b"quad"[..], &[401, 402, 403, 404][..]),
+        ] {
+            let mut out = Vec::new();
+            assert!(table.lookup_inline(key(piece), &mut out).is_ok());
+            assert_eq!(out, expected);
+        }
+
+        let mut out = Vec::new();
+        assert!(matches!(
+            table.lookup_inline(key(spilled), &mut out),
+            Err(None)
+        ));
+        assert!(out.is_empty());
+
+        // Verified same-(slot, tag) pairs in the 128-slot table so every
+        // lookup_inline miss hits `found == tag` and exercises `Entry::holds`:
+        // 15-byte last byte only, 8-byte last byte only, single ASCII character
+        // case only, length alone (extra byte is 0x00), and 14-byte prefix.
+        type CollidingPair<'a> = (&'a str, &'a [u8], &'a [u8], (usize, u8));
+        let colliding_pairs: &[CollidingPair<'_>] = &[
+            (
+                "15-byte last byte",
+                b"yerspvovijklmnl",
+                b"yerspvovijklmnu",
+                (56, 183),
+            ),
+            ("8-byte last byte", b"q000003!", b"q000003C", (91, 140)),
+            (
+                "single-char ASCII case",
+                b"b!b3Zp{5(~J+Rn1",
+                b"b!b3ZP{5(~J+Rn1",
+                (70, 158),
+            ),
+            (
+                "length alone (trailing NUL)",
+                b"\x1d]\xb6\x8b\xfa\xfc\xd8\xf5",
+                b"\x1d]\xb6\x8b\xfa\xfc\xd8\xf5\x00",
+                (13, 176),
+            ),
+            (
+                "14-byte prefix",
+                b"aivbfzhzszvedh",
+                b"aivbfzhzszvedhz",
+                (94, 241),
+            ),
+        ];
+
+        for (i, &(label, stored, near, expected_home)) in colliding_pairs.iter().enumerate() {
+            let stored_k = key(stored);
+            let near_k = key(near);
+            assert_eq!(
+                table.first_slot(stored_k),
+                expected_home,
+                "{label}: stored home mismatch"
+            );
+            assert_eq!(
+                table.first_slot(near_k),
+                expected_home,
+                "{label}: near-key must share slot and tag"
+            );
+            let stored_id = 1000 + (i as u32) * 2;
+            let near_id = stored_id + 1;
+            assert!(table.insert(stored_k, &[stored_id], 64));
+
+            let mut out = Vec::new();
+            assert!(
+                matches!(table.lookup_inline(near_k, &mut out), Err(Some(_))),
+                "{label}: same-(slot, tag) near-key must miss in lookup_inline"
+            );
+            assert!(out.is_empty());
+
+            let entry = table.entries[expected_home.0];
+            assert!(entry.holds(stored_k), "{label}: entry must hold stored key");
+            assert!(
+                !entry.holds(near_k),
+                "{label}: entry must reject near-key directly"
+            );
+
+            assert!(table.insert(near_k, &[near_id], 64));
+            let mut o_stored = Vec::new();
+            let mut o_near = Vec::new();
+            assert!(table.lookup_inline(stored_k, &mut o_stored).is_ok());
+            assert!(table.lookup_inline(near_k, &mut o_near).is_ok());
+            assert_eq!(o_stored, [stored_id], "{label}: stored ids");
+            assert_eq!(o_near, [near_id], "{label}: near-key ids");
         }
     }
 }
