@@ -95,8 +95,10 @@ checkpoints in the reference tensor layout, image and video through
   through libjpeg-turbo and a still WebP through libwebp where the host has the library;
   both are loaded at runtime and nothing links against them. Without them the pure-Rust
   decoders of the `image` crate take the file, and a JPEG's pixels then differ from
-  libjpeg-turbo's by a few levels. AVIF, OpenEXR, Radiance HDR and farbfeld have no
-  decoder here and are refused with a typed error.
+  libjpeg-turbo's by a few levels. HEIF, HEIC and AVIF decoding is opt-in via the `heif`
+  feature; without it (or without matching codec libraries at build time), those formats
+  are refused with a typed error. OpenEXR, Radiance HDR and farbfeld have no decoder
+  here and are refused with a typed error.
 - **Video.** A clip is decoded by the `ffmpeg` executable on the path; with the
   `opencv-video` feature OpenCV is tried first. `SMG_VIDEO_DECODE_BACKEND` (`auto`,
   `opencv`, `ffmpeg`) picks one. Frames are sampled by the family's own rule
@@ -136,8 +138,9 @@ falls back to its default.
 
 The gateway is such a host: its `--log-mm-timing` flag wins over `SMG_LOG_MM_TIMING`, and
 the media pipeline it runs worker-side preprocesses inline unless `SMG_MM_THREADS` is set.
-The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
-`SMG_REQUIRE_VIDEO_TOOLS`, see Testing), and so has the concurrency bench (see Benchmarks).
+The test run has three settings of its own (`SMG_REQUIRE_TURBOJPEG`,
+`SMG_REQUIRE_VIDEO_TOOLS`, and `SMG_REQUIRE_HEIF_CODECS`, see Testing), and so has the
+concurrency bench (see Benchmarks).
 
 ## Cargo features
 
@@ -150,14 +153,46 @@ The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
   in-process decoder fails on does while `SMG_AUDIO_DECODE_BACKEND` is `auto`.
 - `opencv-video` – the OpenCV video backend; it needs OpenCV's headers and libraries at
   build time.
+- `heif` – optional HEIF, HEIC and AVIF image decoding via `libheif-rs`
+  (`embedded-libheif`). On Unix, macOS, and MinGW, `libheif` is compiled from vendored
+  source (requires `cmake`, a C++ compiler (`g++` or `clang++`), and `pkg-config`; no
+  system `libheif-dev` needed), while codec decoding uses system libraries detected at
+  build time. On Windows MSVC (`windows-msvc`), `libheif-sys` skips the embedded build
+  and requires `libheif` `1.23.7` installed via `vcpkg` for the triplet Cargo probes by
+  default (`x64-windows-static-md`, e.g.
+  `vcpkg install libheif[core,libde265,dav1d]:x64-windows-static-md`—or
+  `libheif[libde265,dav1d]:x64-windows-static-md`—pinned to baseline
+  `d7b4974a4199586fda8201d74f80cacaaa27368d` to enable both HEVC and AV1 decoding and
+  match the pinned `libheif-sys` 1.23.7 bindings and memory model; bare
+  `libheif:x64-windows-static-md` installs default `hevc`/`libde265` without AV1 `dav1d`,
+  linking `libheif` and its configured codecs alongside `advapi32`). On
+  Debian/Ubuntu (e.g. Debian 13 / Ubuntu 24.04+; install the matching SONAME package
+  linked at build time, such as `libdav1d6` on Debian 12):
+  - build time: `libde265-dev` (HEIF/HEIC/HEVC) and `libdav1d-dev` and/or `libaom-dev`
+    (AVIF/AV1)
+  - runtime (deployment hosts): matching shared libraries (`libde265-0`, `libdav1d7`
+    and/or `libaom3`, `libstdc++6`, plus any optional helper libraries detected by
+    `libheif`'s CMake at build time such as `libsharpyuv0` and `libjpeg8`)
+  If codec development libraries are absent at build time, the crate still compiles and
+  HEIF/HEIC/AVIF inputs return a typed error at runtime.
+  **Licensing:** `embedded-libheif` statically links vendored `libheif` (LGPL-3.0) and
+  enables CMake auto-detection for all known codecs (`WITH_X265=ON`, `WITH_X264=ON`,
+  `WITH_LIBDE265=ON`, `WITH_DAV1D=ON`, etc.), so the resulting binary's license depends on
+  which codec `-dev` packages are installed on the build host (for example, GPL-2.0 if
+  `libx265-dev` or `libx264-dev` are present, LGPL-3.0 for `libheif` and `libde265`). Keep
+  `heif` disabled (the default) for pure Apache-2.0 builds, and avoid installing GPL codec
+  `-dev` packages on build hosts when GPL linking is undesired.
 
 ## Testing
 
-`cargo test -p llm-multimodal` runs the unit tests and the suites under `tests/` (fetch,
-preprocess, video). A test that needs libjpeg-turbo or the video tools skips, and says
-so, where the host lacks them; `SMG_REQUIRE_TURBOJPEG` and `SMG_REQUIRE_VIDEO_TOOLS` turn
-those skips into failures, as CI sets them. The scripts under `scripts/` regenerate the
-golden fixtures from the reference processors.
+`cargo test -p llm-multimodal` runs the unit tests (including checking that HEIF inputs
+are refused when `heif` is disabled) and the suites under `tests/` (fetch, preprocess,
+video); the HEIF decode tests require `--features heif`
+(`cargo test -p llm-multimodal --lib --features heif -- media::tests::heif`). A test that
+needs libjpeg-turbo, the video tools, or HEIF codecs skips or falls back to error-path
+checks where the host lacks them; `SMG_REQUIRE_TURBOJPEG`, `SMG_REQUIRE_VIDEO_TOOLS`, and
+`SMG_REQUIRE_HEIF_CODECS` require them, as CI sets them.
+The scripts under `scripts/` regenerate the golden fixtures from the reference processors.
 
 ## Benchmarks
 
