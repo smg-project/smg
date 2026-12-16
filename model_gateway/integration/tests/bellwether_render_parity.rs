@@ -1512,8 +1512,10 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str, lines: &mut Str
 }
 
 /// What a client sends this model, each as one user turn: no switch; the model's own switch on
-/// and off (its template's boolean key, or MiniMax M3's `thinking_mode` words); DeepSeek-V4.1's
-/// `thinking_mode` words where the renderer takes them; the gateway's typed `thinking.type`
+/// and off (its template's boolean key, or MiniMax M3's `thinking_mode` words); `enable_thinking`
+/// on and off where the renderer takes it as its key's alias (DeepSeek-V3.2's, V4's, V4.1's,
+/// Kimi K3's); DeepSeek-V4.1's `thinking_mode` words where the renderer takes them; the gateway's
+/// typed `thinking.type`
 /// where the model has a switch; and the renderer's own first `reasoning_effort` words where it
 /// declares them (Hy4's, DeepSeek-V4's, Kimi K3's).
 fn thinking_requests(tok: &dyn Tokenizer) -> Vec<(String, Value)> {
@@ -1528,14 +1530,18 @@ fn thinking_requests(tok: &dyn Tokenizer) -> Vec<(String, Value)> {
         _ if tok.renderer_capabilities().thinking_mode_words => &["thinking", "chat"],
         _ => &[],
     };
+    let mut booleans = Vec::new();
     if let Some(key @ (ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking)) =
         tok.thinking_key_name()
     {
+        booleans.push(key.as_kwarg());
+    }
+    if tok.renderer_capabilities().enable_thinking_alias {
+        booleans.push("enable_thinking");
+    }
+    for name in booleans {
         for (word, value) in [("on", true), ("off", false)] {
-            requests.push((
-                format!("{}-{word}", key.as_kwarg()),
-                kwarg(key.as_kwarg(), Value::Bool(value)),
-            ));
+            requests.push((format!("{name}-{word}"), kwarg(name, Value::Bool(value))));
         }
     }
     for word in words {
@@ -2677,6 +2683,29 @@ fn the_thinking_check_holds_each_generation_prompt_to_the_gateway_s_switch() {
             format!("m/thinking/default: {open}"),
             format!("m/thinking/thinking-off: {open}"),
             format!("m/thinking/thinking.type-disabled: {open}"),
+        ]
+    );
+    // A renderer that takes `enable_thinking` as its key's alias is asked it too.
+    let alias = MockTokenizer::new()
+        .with_thinking_key_name(ThinkingKeyName::Thinking)
+        .with_renderer_capabilities(llm_tokenizer::traits::RendererCapabilities {
+            enable_thinking_alias: true,
+            ..Default::default()
+        });
+    let asked: Vec<String> = thinking_requests(&alias)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            "default",
+            "thinking-on",
+            "thinking-off",
+            "enable_thinking-on",
+            "enable_thinking-off",
+            "thinking.type-enabled",
+            "thinking.type-disabled"
         ]
     );
     let closes = "the generation prompt closes the think block, but the switch is on";
