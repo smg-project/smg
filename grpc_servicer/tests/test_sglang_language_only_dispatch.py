@@ -73,17 +73,21 @@ def _kind(sent) -> str:
 def _scheduler_socket(manager, generation="sent", notice="sent") -> list[asyncio.Future]:
     """The scheduler socket as the asyncio ZeroMQ socket answers a send: with
     a future, by the kind of request sent, done at once (``sent``), never done
-    (``stalls``) or failed (``fails``). Returns the futures it handed out."""
+    (``stalls``), failed (``fails``) or failed after it is handed over
+    (``fails later``). Returns the futures it handed out."""
     outcomes = {"generation": generation, "notice": notice, "abort": "sent"}
     futures = []
 
     def send_pyobj(obj):
         manager.sent.append(obj)
-        sent = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        sent, error = loop.create_future(), OSError("the scheduler socket is closed")
         if outcomes[_kind(obj)] == "sent":
             sent.set_result(None)
         elif outcomes[_kind(obj)] == "fails":
-            sent.set_exception(OSError("the scheduler socket is closed"))
+            sent.set_exception(error)
+        elif outcomes[_kind(obj)] == "fails later":
+            loop.call_soon(sent.set_exception, error)
         futures.append(sent)
         return sent
 
@@ -359,7 +363,15 @@ def test_a_failure_the_receiver_reports_reaches_the_scheduler_for_that_request(
             None,
             (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image"),
             ["generation", "notice", "abort"],
-            id="a failed notice aborts with the receivers error",
+            id="a notice the socket fails at once aborts with the receivers error",
+        ),
+        pytest.param(
+            "sent",
+            "fails later",
+            None,
+            (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image"),
+            ["generation", "notice", "abort"],
+            id="a notice the socket fails later aborts with the receivers error",
         ),
         pytest.param(
             "sent",
@@ -437,16 +449,21 @@ def test_no_request_waits_on_the_scheduler_socket(
     [
         pytest.param("raises", None, "raised", id="a send the socket raises on raises"),
         pytest.param("fails", None, "raised", id="a send the socket fails at once raises"),
-        pytest.param("pending", "sent", [], id="a pending send that goes out ends nothing"),
-        pytest.param("pending", "fails", ["closed"], id="a pending send that fails aborts"),
-        pytest.param("pending", "finished", [], id="a finished request is not aborted"),
-        pytest.param("pending", "retried", [], id="a later request under the id is not aborted"),
+        pytest.param("pending", "sent", ([], []), id="a pending send that goes out ends nothing"),
+        pytest.param(
+            "pending", "fails", (["closed"], ["r"]), id="a pending send that fails aborts"
+        ),
+        pytest.param("pending", "finished", ([], []), id="a finished request is not aborted"),
+        pytest.param(
+            "pending", "retried", ([], []), id="a later request under the id is not aborted"
+        ),
         pytest.param("pending", "released", "released", id="a pending send holds no request"),
     ],
 )
 def test_a_send_to_the_scheduler_ends_only_the_request_it_was_made_for(manager, send, then, ends):
     """A send is never waited on: one the socket refuses at once raises, and one
-    it fails later aborts its request only while that request holds the id."""
+    it fails later aborts its request, locally and at the scheduler, only while
+    that request holds the id."""
     error = OSError("closed")
 
     async def scenario():
@@ -493,7 +510,8 @@ def test_a_send_to_the_scheduler_ends_only_the_request_it_was_made_for(manager, 
         assert (holder is state) == (then != "retried")
         assert errors == [] and manager.asyncio_tasks == set()
         queued = [holder.out_queue.get_nowait() for _ in range(holder.out_queue.qsize())]
-        return [response["error"] for response in queued]
+        aborted = [sent.rid for sent in manager.sent[1:]]
+        return [response["error"] for response in queued], aborted
 
     assert asyncio.run(scenario()) == ends
 
