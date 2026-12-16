@@ -63,20 +63,20 @@ struct InventoryRead {
 
 /// What a read of workers' model lists found.
 struct ModelsRead {
-    /// The positions, among the workers read, of those that listed each id.
-    listed_by: FxHashMap<String, Vec<usize>>,
+    /// The workers that listed each id.
+    listed_by: FxHashMap<String, Vec<Arc<dyn Worker>>>,
     /// Whether each worker gave all of its cards.
     complete: bool,
 }
 
 impl ModelsRead {
-    /// `reads` holds one read for each worker, in order.
-    fn of(reads: Vec<WorkerModelsRead>) -> Self {
-        let mut listed_by = FxHashMap::<String, Vec<usize>>::default();
+    /// `reads` holds the read of each of `workers`, in order.
+    fn of(workers: &[Arc<dyn Worker>], reads: Vec<WorkerModelsRead>) -> Self {
+        let mut listed_by = FxHashMap::<String, Vec<Arc<dyn Worker>>>::default();
         let mut complete = true;
-        for (at, read) in reads.into_iter().enumerate() {
+        for (worker, read) in workers.iter().zip(reads) {
             for id in read.found {
-                listed_by.entry(id).or_default().push(at);
+                listed_by.entry(id).or_default().push(Arc::clone(worker));
             }
             complete &= read.complete;
         }
@@ -86,23 +86,13 @@ impl ModelsRead {
         }
     }
 
-    /// Whether one of `read`, the workers read, listed `model_id` and still serves it in
-    /// `members`, sorted by handle: by holding no card, or a card for it. Its cards are read
-    /// once, as a later refresh may replace them.
-    fn listed_on(
-        &self,
-        model_id: &str,
-        read: &[Arc<dyn Worker>],
-        members: &[Arc<dyn Worker>],
-    ) -> bool {
+    /// Whether a worker that listed `model_id` is one of `members`, sorted by handle, and still
+    /// holds no card, so serves any model. A worker holding cards serves only those, as
+    /// selection takes them.
+    fn listed_on(&self, model_id: &str, members: &[Arc<dyn Worker>]) -> bool {
         self.listed_by.get(model_id).is_some_and(|listers| {
-            listers.iter().filter_map(|&at| read.get(at)).any(|lister| {
-                let mut holds_none = true;
-                let holds_it = lister.any_model(&mut |card| {
-                    holds_none = false;
-                    card.matches(model_id)
-                });
-                (holds_none || holds_it)
+            listers.iter().any(|lister| {
+                !lister.any_model(&mut |_| true)
                     && members
                         .binary_search_by_key(&handle(lister), handle)
                         .is_ok()
@@ -200,15 +190,17 @@ impl<'a> WorkerSelector<'a> {
                     .read
                     .get_or_init(|| async {
                         ModelsRead::of(
+                            &refresh.workers,
                             self.refresh_external_models(&refresh.workers, None, deadline)
                                 .await,
                         )
                     })
                     .await;
                 workers = workers_now();
-                // A listing counts while its worker is still a healthy member; a miss counts
-                // only while every worker read is.
-                if has_model() || read.listed_on(model_id, &refresh.workers, &workers) {
+                // A listing counts while its worker is a healthy member holding no card; a miss
+                // counts only while every worker read is. A refresh that gives the worker cards
+                // after the first check leaves them to the second.
+                if read.listed_on(model_id, &workers) || has_model() {
                     return Ok(());
                 }
                 if same_workers(&refresh.workers, &workers) {
@@ -1077,34 +1069,52 @@ mod tests {
         assert_eq!(seen.lock().len(), 2, "one read of two pages");
     }
 
-    /// A read's listing counts while its worker is still a member serving the model, by no card
-    /// or its own.
+    /// A read's listing counts from a member holding no card, whatever else the read found.
     #[test]
-    fn a_listing_counts_from_a_member_that_still_serves_the_model() {
-        for (holds, member, counts) in [
-            (vec![], true, true),
-            (vec![ModelCard::new("a")], true, true),
-            (vec![ModelCard::new("b")], true, false),
-            (vec![], false, false),
-        ] {
-            let lister: Arc<dyn Worker> = Arc::new(
-                BasicWorkerBuilder::new("https://lister.invalid")
+    fn a_listing_counts_from_a_member_that_holds_no_card() {
+        let worker = |url: &str, holds: Vec<ModelCard>| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
                     .runtime_type(RuntimeType::External)
-                    .models(holds.clone())
+                    .models(holds)
                     .health_config(no_health_check())
                     .build(),
+            )
+        };
+        let claude_a = || {
+            ModelCard::new("claude-a")
+                .with_alias("a")
+                .with_provider(ProviderType::Anthropic)
+        };
+        for (holds, member, counts) in [
+            (vec![], true, true),
+            (vec![], false, false),
+            (vec![ModelCard::new("a")], true, false),
+            (vec![claude_a()], true, false),
+            (vec![ModelCard::new("b")], true, false),
+        ] {
+            let carded = worker("https://carded.invalid", vec![ModelCard::new("c")]);
+            let lister = worker("https://lister.invalid", holds.clone());
+            let read = ModelsRead::of(
+                &[Arc::clone(&carded), Arc::clone(&lister)],
+                vec![
+                    WorkerModelsRead {
+                        found: FxHashSet::default(),
+                        complete: true,
+                    },
+                    WorkerModelsRead {
+                        found: ["a".to_owned()].into_iter().collect(),
+                        complete: false,
+                    },
+                ],
             );
-            let read = ModelsRead::of(vec![WorkerModelsRead {
-                found: ["a".to_owned()].into_iter().collect(),
-                complete: false,
-            }]);
-            let members = if member {
-                vec![Arc::clone(&lister)]
-            } else {
-                vec![]
-            };
+            let mut members = vec![carded];
+            if member {
+                members.push(lister);
+            }
+            members.sort_unstable_by_key(handle);
             assert_eq!(
-                read.listed_on("a", &[lister], &members),
+                read.listed_on("a", &members),
                 counts,
                 "holds {holds:?}, member: {member}"
             );

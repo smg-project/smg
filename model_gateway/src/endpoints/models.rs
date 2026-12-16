@@ -247,12 +247,12 @@ pub(crate) async fn retrieve_model_with(
 ) -> Response {
     let fleet = registry.global_generation();
     let served = fleet.routing().served_cards();
-    let card = match answer(registry, model_id) {
+    let (_, card) = read_as_answered(registry, model_id, |answered| match answered {
         Answer::Alias(model) => registry
-            .model_generation(&model)
-            .and_then(|live| alias_card(live.routing(), served, &model)),
+            .model_generation(model)
+            .and_then(|live| alias_card(live.routing(), served, model)),
         Answer::Model => model_card(registry, served, model_id),
-    };
+    });
     let shape = ModelShape::from_headers(headers);
     match card {
         Some(card) => shape.single(card.into_owned()),
@@ -316,6 +316,7 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 
 /// What a name is in the live tables, which decides the card it retrieves and the group the list
 /// shows it in.
+#[derive(Debug, Eq, PartialEq)]
 enum Answer {
     /// An alias of this model, which answers with [`alias_card`].
     Alias(Arc<str>),
@@ -330,6 +331,25 @@ fn answer(registry: &WorkerRegistry, name: &str) -> Answer {
     match registry.resolve_model_alias(name) {
         Some(model) => Answer::Alias(model),
         None => Answer::Model,
+    }
+}
+
+/// Read `name`'s card with `card` under the name's answer, and keep it only while the name still
+/// answers so: a batch can change both between the two reads, and a card read under a stale answer
+/// is one the name never retrieved.
+fn read_as_answered<T>(
+    registry: &WorkerRegistry,
+    name: &str,
+    mut card: impl FnMut(&Answer) -> T,
+) -> (Answer, T) {
+    let mut answered = answer(registry, name);
+    loop {
+        let read = card(&answered);
+        let now = answer(registry, name);
+        if now == answered {
+            return (answered, read);
+        }
+        answered = now;
     }
 }
 
@@ -382,18 +402,20 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
         .map(|(_, alias)| &alias.id)
         .filter(move |&name| last.replace(name) != Some(name));
     for name in ids.chain(declared) {
-        match answer(registry, name) {
-            Answer::Model => cards.extend(model_card(registry, served, name).map(Cow::into_owned)),
+        let (answered, card) = read_as_answered(registry, name, |answered| match answered {
+            Answer::Model => model_card(registry, served, name).map(Cow::into_owned),
             Answer::Alias(model) => {
-                aliases.extend(
-                    alias_cards
-                        .card(registry, served, &model)
-                        .map(|card| ModelCard {
-                            id: name.clone(),
-                            ..card.clone()
-                        }),
-                );
+                alias_cards
+                    .card(registry, served, model)
+                    .map(|card| ModelCard {
+                        id: name.clone(),
+                        ..card.clone()
+                    })
             }
+        });
+        match answered {
+            Answer::Model => cards.extend(card),
+            Answer::Alias(_) => aliases.extend(card),
         }
     }
     cards.sort_by(|a, b| a.id.cmp(&b.id));

@@ -1128,6 +1128,55 @@ fn an_alias_card_is_read_again_once_its_models_workers_change() {
     assert_eq!((before, after), (Some(Some(32_768)), Some(Some(4_096))));
 }
 
+/// A card read while a replacement changes what its name is counts only under the name's new
+/// answer.
+#[test]
+fn a_card_counts_under_the_answer_its_name_still_gives() {
+    let url = "http://internal.invalid:8000";
+    for (mut replacement, answered, limit) in [
+        (None, Answer::Alias(Arc::from("m")), 4_096),
+        (
+            Some(vec![
+                ModelCard::new("y").with_context_length(4_096),
+                ModelCard::new("m").with_context_length(32_768),
+            ]),
+            Answer::Model,
+            4_096,
+        ),
+        (
+            Some(vec![ModelCard::new("n")
+                .with_alias("y")
+                .with_context_length(8_192)]),
+            Answer::Alias(Arc::from("n")),
+            8_192,
+        ),
+    ] {
+        let registry = registry_with(vec![ModelCard::new("m")
+            .with_aliases(["x", "y"])
+            .with_context_length(4_096)]);
+        let read = read_as_answered(&registry, "y", |answered| {
+            if let Some(cards) = replacement.take() {
+                registry.register_or_replace(Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .worker_type(WorkerType::Regular)
+                        .models(cards)
+                        .health_config(no_health_check())
+                        .build(),
+                ));
+            }
+            let model = match answered {
+                Answer::Alias(model) => model.as_ref(),
+                Answer::Model => "y",
+            };
+            registry
+                .model_generation(model)
+                .and_then(|live| live.routing().self_hosted_card(model))
+                .and_then(|card| card.context_length)
+        });
+        assert_eq!(read, (answered, Some(limit)));
+    }
+}
+
 /// An alias that only an external card declares retrieves the card its model does, whichever of
 /// the model's self-hosted workers registered first.
 #[tokio::test]
