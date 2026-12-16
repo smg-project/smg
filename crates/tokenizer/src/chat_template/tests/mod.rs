@@ -33,6 +33,32 @@ fn a_template_that_concatenates_tool_call_arguments_takes_them_as_text() {
         .raw_tool_call_arguments());
 }
 
+/// The probe's tool-call turn carries the empty content the gateway hands a
+/// tool-call-only assistant turn in the template's own format: an empty
+/// parts list under the OpenAI format, not a string the render wraps into
+/// a one-item list. A template that refuses content beside a call answers
+/// how it writes the arguments, as it does at request time, and renders the
+/// tool round its control marks are checked on.
+#[test]
+fn an_openai_format_template_that_refuses_content_beside_a_call_takes_its_arguments_as_text() {
+    let template = "{% for m in messages %}{% if m.tool_calls %}\
+                    {% if m.content %}{{ raise_exception('content beside tool calls') }}{% endif %}\
+                    {% for c in m.tool_calls %}{{ 'args=' + c.function.arguments }}{% endfor %}\
+                    {% else %}{% for part in m.content %}{{ part.text }}{% endfor %}\
+                    {% endif %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    assert!(state.raw_tool_call_arguments());
+
+    let special_tokens = SpecialTokens::default();
+    let now = render_instant();
+    for probe in probes(state.raw_tool_call_arguments(), state.content_format()) {
+        let params = probe.params(&special_tokens, now, (false, None));
+        let rendered = state.apply_with_continuation(&probe.messages, params);
+        assert!(rendered.is_ok(), "{:?}: {rendered:?}", probe.messages);
+    }
+}
+
 /// A render without a template says what the model lacks and that no request
 /// can supply it: a render call carries no template of its own. The failure is
 /// not the template's refusal, so a caller does not read it as its input's.
