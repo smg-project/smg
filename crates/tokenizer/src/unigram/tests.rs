@@ -2342,6 +2342,7 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
         for range in super::TWO_BYTE_CANDIDATES
             .iter()
             .chain(super::PUNCT_CANDIDATES.iter())
+            .chain(super::CJK_3000_CANDIDATES.iter())
         {
             for code in range.clone() {
                 let c = char::from_u32(code).expect("scalar");
@@ -2356,6 +2357,17 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
                     checked.leaves_unchanged(text).expect("valid candidate"),
                     lib_res.is_none_or(|to| to == text),
                     "{name}: leaves_unchanged U+{code:04X}"
+                );
+            }
+        }
+        let admitted = super::Admitted::of(&checked).expect("admitted");
+        if admitted.cjk_ideographs_unchanged {
+            for code in super::IDEOGRAPHS_FIRST..=super::IDEOGRAPHS_LAST {
+                let c = char::from_u32(code).expect("scalar");
+                let text: &str = c.encode_utf8(&mut buf);
+                assert!(
+                    map.transform(text).is_none_or(|to| to == text),
+                    "{name}: cjk_ideographs_unchanged admitted rewritten U+{code:04X}"
                 );
             }
         }
@@ -2531,8 +2543,9 @@ fn shadowed_corrupt_deeper_leaf_loads_and_serves() {
 
 /// A hostile 1,031-byte bushy cyclic double-array trie (`trie[0] = 0`,
 /// `trie[c] = (c << 10) | c` for `c = 1..=255`) must execute only a bounded
-/// number of unit reads at load (fixed 129 ASCII/CRLF lookups + 1,460
-/// non-ASCII candidate probes, zero recursive DFS).
+/// number of unit reads at load (fixed 129 ASCII/CRLF lookups + 1,460 two-byte
+/// and punctuation + 243 `U+30xx` candidate probes + up to 2,048 CJK range
+/// reads, zero unbounded recursion).
 #[test]
 fn hostile_cyclic_trie_load_is_bounded() {
     let mut raw = Vec::with_capacity(4 + 256 * 4 + 3);
@@ -2939,10 +2952,103 @@ fn unchanged_cjk_zero_copy_and_rewritten_ideographs_match_library() {
         );
     }
 
-    // 4. Corrupt entries inside the CJK ideograph range (mid-UTF-8 offset,
-    //    past-blob offset, and OOB trie leaf under 0xE4..=0xE9) decline cleanly
-    //    via `UnigramLoadError::Declined`, matching `main`'s rule for non-ASCII
-    //    candidates: the tokenizer still loads and encodes unrelated ASCII.
+    // 3b. Valid depth-1 (`b"\xE4"`) and depth-2 (`b"\xE4\xB8"`) prefix leaves
+    //     inside the CJK lead/second-byte ranges clear `cjk_ideographs_unchanged`
+    //     and match library IDs on an ideograph (`中` = E4 B8 AD) whose shortest
+    //     prefix matches that leaf. A 6-byte multi-character key (`中文` -> "CN")
+    //     with no depth-3 leaf keeps `cjk_ideographs_unchanged == true` because
+    //     each ideograph is its own grapheme cluster.
+    for (label, raw_key, rep, expect_unchanged, sample) in [
+        ("depth1_e4", &b"\xE4"[..], "X", false, "a\u{4e2d}b"),
+        ("depth2_e4b8", &b"\xE4\xB8"[..], "X", false, "a\u{4e2d}b"),
+        (
+            "non_leaf_depth3_pair",
+            "\u{4e2d}\u{6587}".as_bytes(),
+            "CN",
+            true,
+            "a\u{4e2d}\u{6587}b",
+        ),
+    ] {
+        let cmap = json!(character_map(&[(raw_key, rep)]));
+        let (penc, pmap) = with_map(&cmap);
+        let mut pdef = definition();
+        pdef["normalizer"]["precompiled_charsmap"] = cmap;
+        let plib = library(&pdef);
+        assert_eq!(
+            penc.admitted.cjk_ideographs_unchanged, expect_unchanged,
+            "{label}: cjk_ideographs_unchanged"
+        );
+        let got = penc.normalized(&pmap, sample, &mut out);
+        assert_eq!(got, pmap.normalize_string(sample), "{label}: normalized");
+        let wrapped = HuggingFaceTokenizer::from_tokenizer(plib.clone());
+        assert_eq!(
+            wrapped.encode(sample, false).expect(label).token_ids(),
+            plib.encode(sample, false).expect(label).get_ids(),
+            "{label}: token ids"
+        );
+    }
+
+    // 3c. Exhausting the 2,048-unit range budget (32 identity keys spaced 0x40
+    //     apart from U+9000, followed by U+9FFF -> "END") declines the fast
+    //     road so the late rewrite still applies.
+    let budget_keys: Vec<String> = (0u32..32)
+        .map(|i| {
+            char::from_u32(0x9000 + i * 0x40)
+                .expect("ideograph")
+                .to_string()
+        })
+        .collect();
+    let budget_refs: Vec<(&str, &str)> = budget_keys
+        .iter()
+        .map(|k| (k.as_str(), k.as_str()))
+        .chain(std::iter::once(("\u{9fff}", "END")))
+        .collect();
+    let budget_cmap = json!(character_map(&budget_refs));
+    let (benc, bmap) = with_map(&budget_cmap);
+    let mut bdef = definition();
+    bdef["normalizer"]["precompiled_charsmap"] = budget_cmap;
+    let blib = library(&bdef);
+    assert!(
+        !benc.admitted.cjk_ideographs_unchanged,
+        "exhausting the 2,048-unit range budget must decline CJK zero-copy admission"
+    );
+    let bsample = "a\u{9fff}b";
+    assert_eq!(benc.normalized(&bmap, bsample, &mut out), "aENDb");
+    assert_eq!(
+        benc.normalized(&bmap, bsample, &mut out),
+        bmap.normalize_string(bsample)
+    );
+    let bwrapped = HuggingFaceTokenizer::from_tokenizer(blib.clone());
+    assert_eq!(
+        bwrapped.encode(bsample, false).expect("budget").token_ids(),
+        blib.encode(bsample, false).expect("lib").get_ids(),
+    );
+
+    // 3d. Absent lead bytes cost two unit loads each (root + lead byte): 12
+    //     unit loads across 0xE4..=0xE9 on an ASCII-only map.
+    let ascii_cmap = json!(character_map(&[("A", "a")]));
+    let (_, ascii_pre) = with_map(&ascii_cmap);
+    let amap = super::Charsmap::from_precompiled(&ascii_pre).expect("ascii map");
+    let mut rbudget = 2_048usize;
+    super::CHARS_TRIE_STEPS.with(|steps| steps.set(0));
+    assert!(amap
+        .three_byte_range_unchanged(0xE4, 0xB8..=0xBF, &mut rbudget)
+        .expect("0xE4"));
+    for b0 in 0xE5u8..=0xE9 {
+        assert!(amap
+            .three_byte_range_unchanged(b0, 0x80..=0xBF, &mut rbudget)
+            .expect("0xE5..=0xE9"));
+    }
+    assert_eq!(
+        super::CHARS_TRIE_STEPS.with(Cell::get),
+        12,
+        "six absent CJK lead bytes must perform 12 unit loads (root + lead each)"
+    );
+
+    // 4. Corrupt entries inside the kana and CJK ideograph ranges (mid-UTF-8
+    //    offset, past-blob offset, and OOB trie leaf) decline cleanly via
+    //    `UnigramLoadError::Declined`, the rule for every non-ASCII candidate:
+    //    the tokenizer still loads and encodes unrelated ASCII.
     for (label, bad_map) in [
         (
             "mid_utf8_cjk",
