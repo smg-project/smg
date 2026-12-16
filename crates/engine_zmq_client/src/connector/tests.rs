@@ -2243,8 +2243,12 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
 async fn explicit_abort_during_encoding_prevents_enqueue() {
     use futures::FutureExt;
 
-    let (client, _engine, _ns) = connect().await;
+    let (client, _engines, _ns) = connect_ranks(2, false).await;
     let id = "encoding";
+    let original = client.submit(request_for(id, 1)).await.unwrap();
+    let first = engines_id(&client, 1);
+    client.abort(&first, id).await.unwrap();
+    drop(original);
     let result = client
         .submit_encoded(
             request_for(id, 0),
@@ -2252,6 +2256,14 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
             false,
             &mut || panic!("cancelled Add was queued"),
             |req, layout, engine| {
+                client.abort(&first, id).now_or_never().unwrap()?;
+                assert!(client.inner.routing.lock().has_inflight(&req.request_id));
+                assert!(client
+                    .inner
+                    .registry
+                    .lock()
+                    .requests
+                    .contains_key(&req.request_id));
                 client
                     .abort(&engine.engine_id, id)
                     .now_or_never()
@@ -2261,9 +2273,29 @@ async fn explicit_abort_during_encoding_prevents_enqueue() {
         )
         .await;
     assert!(matches!(result, Err(Error::RequestStreamClosed { .. })));
-    let routing = client.inner.routing.lock();
-    assert!(!routing.has_inflight(id));
-    assert!(!routing.ranks[&0].pending_id(id));
+    {
+        let routing = client.inner.routing.lock();
+        assert!(routing.ranks[&0].inflight.is_empty());
+        assert!(routing.ranks[&0].is_pending_aborts_empty());
+    }
+
+    // A managed submit whose registry dies during encoding never handed
+    // ownership to the writer. Preserve the reason as a pre-queue refusal.
+    let result = client
+        .submit_encoded(
+            request_for("shutdown", 0),
+            Vec::new(),
+            true,
+            &mut || panic!("queued after shutdown"),
+            |req, layout, _| {
+                client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
+                VllmProtocol::encode_add(req, layout)
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::ClientClosed { message }) if message == Error::EngineCoreDead.to_string())
+    );
 }
 
 #[tokio::test]

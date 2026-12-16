@@ -89,7 +89,7 @@ type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<O>>;
 /// callers, and tracks what is in flight. Requests are keyed by `request_id`,
 /// utility calls by the call id this client issued; closing fails both.
 struct RequestRegistry<O> {
-    closed: bool,
+    closed: Option<Arc<Error>>,
     next_attempt: u64,
     /// Only guards still registered at dispatcher failure may roll back a queued Add.
     drained_attempts: HashSet<u64>,
@@ -168,6 +168,7 @@ struct InFlight<O> {
     prompt_tokens: u64,
     /// Only batches received since this Add reached the writer can belong to it.
     admitted_at: Option<Instant>,
+    engine_position: Option<usize>,
     enqueued: bool,
     handed: bool,
     progress: RequestProgress,
@@ -187,7 +188,7 @@ type UtilitySender = oneshot::Sender<Result<OpaqueValue>>;
 impl<O> Default for RequestRegistry<O> {
     fn default() -> Self {
         Self {
-            closed: false,
+            closed: None,
             next_attempt: 0,
             drained_attempts: HashSet::new(),
             requests: HashMap::new(),
@@ -218,7 +219,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         prompt_tokens: u64,
         every_step: bool,
     ) -> Result<OutputReceiver<O>> {
-        if self.closed {
+        if self.closed.is_some() {
             return Err(Error::ClientClosed {
                 message: "client is shutting down".to_string(),
             });
@@ -254,6 +255,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
                 id,
                 prompt_tokens,
                 admitted_at: None,
+                engine_position: None,
                 enqueued: false,
                 handed: false,
                 progress: RequestProgress::default(),
@@ -528,7 +530,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
 
     /// Register a utility call, returning the receiver its reply resolves.
     fn register_utility(&mut self, call_id: i64) -> Result<oneshot::Receiver<Result<OpaqueValue>>> {
-        if self.closed {
+        if self.closed.is_some() {
             return Err(Error::ClientClosed {
                 message: "client is shutting down".to_string(),
             });
@@ -558,7 +560,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
     /// Fail every in-flight request and pending utility call with a shared
     /// error and close the registry.
     fn fail_all(&mut self, error: Arc<Error>) {
-        self.closed = true;
+        self.closed.get_or_insert_with(|| error.clone());
         self.retry_ids.clear();
         for (_, entry) in self.requests.drain() {
             self.drained_attempts.insert(entry.attempt);
@@ -1758,6 +1760,12 @@ impl<P: EngineProtocol> ClientInner<P> {
             // An explicit abort may retire this attempt during encoding. Order
             // the ownership check and enqueue together against that abort.
             let mut registry = self.registry.lock();
+            if let Some(cause) = &registry.closed {
+                // Managed owners can release unsubmitted work on ClientClosed.
+                return Err(Error::ClientClosed {
+                    message: cause.to_string(),
+                });
+            }
             let Some(entry) = registry
                 .requests
                 .get_mut(&request_id)
@@ -2456,7 +2464,7 @@ impl<P: EngineProtocol> Client<P> {
     /// closing, or once local queue admission has stalled for
     /// `ENGINE_INPUT_DEATH_TIMEOUT`. No RPC — this is a local liveness flag.
     pub fn is_alive(&self) -> bool {
-        !self.inner.registry.lock().closed
+        self.inner.registry.lock().closed.is_none()
     }
 
     /// Bound how long a submit, abort or utility call waits for zeromq to
@@ -2819,6 +2827,9 @@ impl<P: EngineProtocol> Client<P> {
                     return Err(error);
                 }
             };
+            if let Some(entry) = registry.requests.get_mut(&request_id) {
+                entry.engine_position = Some(position);
+            }
             (receiver, attempt, caller_id, position, seq)
         };
 
@@ -2910,11 +2921,15 @@ impl<P: EngineProtocol> Client<P> {
             let mut registry = self.inner.registry.lock();
             let wire = registry.retry_ids.get(request_id).cloned();
             let request_id = wire.as_deref().unwrap_or(request_id);
-            if registry
-                .requests
-                .get(request_id)
-                .is_some_and(|e| !e.enqueued)
-            {
+            let entry = registry.requests.get(request_id);
+            if let Some(position) = entry.and_then(|e| e.engine_position) {
+                // A repeated abort for the original rank must not retire a
+                // same-id retry that is now running on a different engine.
+                if self.inner.engines[position].engine_id != *engine_id {
+                    return Ok(());
+                }
+            }
+            if entry.is_some_and(|e| !e.enqueued) {
                 // Nothing to abort on the engine or reconcile on a later batch.
                 self.inner.release_one(engine_id, request_id, None);
                 registry.remove_all([request_id]);
@@ -3369,7 +3384,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             }
         }
         let mut registry = inner.registry.lock();
-        if registry.closed {
+        if registry.closed.is_some() {
             return registry.next_tick(Instant::now());
         }
         if let Some(reply) = batch.utility {
