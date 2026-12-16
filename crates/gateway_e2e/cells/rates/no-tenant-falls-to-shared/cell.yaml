@@ -1,0 +1,41 @@
+shows: A request that names no tenant is known by its address, so it meets its own per-tenant budget beside the shared one.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header, where a
+  # request has one.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  - send: { as: unnamed, count: 5 }
+
+expect:
+  # The caller's address takes the per-tenant budget's 2, while the
+  # shared one has 2 of 4 left. Passed uncounted, the requests would
+  # take the shared 4.
+  - answers:
+      of: unnamed
+      status: { 200: 2, 429: 3 }
+      worker: { a: 2 }
+  - answers:
+      of: unnamed
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 25, max: 30 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "0", result: refused, amount: requests }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "1", result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm, rate_limit: "0" }
+      is: 1

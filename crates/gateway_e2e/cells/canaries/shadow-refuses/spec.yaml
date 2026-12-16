@@ -1,0 +1,13 @@
+# The live profile reads no load. Its shadow, refuse, sheds a request when
+# every worker is overloaded.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    pick: round-robin
+  refuse:
+    filter: [healthy, { has-capacity: { refuse_when_all_overloaded: true } }]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: refuse

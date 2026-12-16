@@ -1,0 +1,22 @@
+# Only slow carries the label, so a request with `x-pin: slow` can be
+# placed on slow alone. Both bindings keep keys under one sessions rule.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-session-id]
+  labels: [max_model_len=65536]
+profiles:
+  rr:
+    filter: [healthy]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    recovery: original
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [slow] } }
+    labels: [max_model_len=65536]
+    profile: rr
+    sessions: sticky
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky
