@@ -48,18 +48,22 @@ enum Token {
 /// The per-id flags packed into the first byte of [`Later`].
 ///
 /// Ordered so every decode predicate is a single range compare:
-/// kept tokens with `skip_special_tokens` on are `<= TEXT_PLAIN` (`0..=1`),
-/// kept tokens with it off are `<= SPECIAL_ODD` (`0..=3`), and plain tokens
-/// for a direct step are `flag.wrapping_sub(TEXT_PLAIN) < limit` (`limit` is
-/// `0` while inactive, `1` when skipping specials, `2` when keeping them).
-const TEXT_ODD: u8 = 0;
-const TEXT_PLAIN: u8 = 1;
-const SPECIAL_PLAIN: u8 = 2;
-const SPECIAL_ODD: u8 = 3;
-const ABSENT: u8 = 4;
+/// kept tokens with `skip_special_tokens` on are `<= TEXT_PLAIN` (`0..=2`),
+/// kept tokens with it off are `<= SPECIAL_OVERFLOW` (`0..=5`), plain packed
+/// tokens for a direct step are `flag.wrapping_sub(TEXT_PLAIN) < limit`
+/// (`limit` is `0` while inactive, `1` when skipping specials, `2` when
+/// keeping them), and overflow entries on kept tokens are
+/// `flag.wrapping_sub(TEXT_ODD) >= 4` (`0` or `5`).
+const TEXT_OVERFLOW: u8 = 0;
+const TEXT_ODD: u8 = 1;
+const TEXT_PLAIN: u8 = 2;
+const SPECIAL_PLAIN: u8 = 3;
+const SPECIAL_ODD: u8 = 4;
+const SPECIAL_OVERFLOW: u8 = 5;
+const ABSENT: u8 = 6;
 
-/// The widest `later` piece length [`Later`] encodes (24 bits).
-const MAX_LATER_LEN: u32 = 0xFF_FFFF;
+/// The widest `later` piece length [`Later`] encodes inline (24 bits, 16 MiB - 1).
+const MAX_LATER_LEN: usize = 0xFF_FFFF;
 
 /// The upper bound for `flag.wrapping_sub(TEXT_PLAIN) < limit` on a direct
 /// step once the stream has seen a kept token and holds nothing back.
@@ -78,7 +82,7 @@ const fn kept_limit(skip_special_tokens: bool) -> u8 {
     if skip_special_tokens {
         TEXT_PLAIN
     } else {
-        SPECIAL_ODD
+        SPECIAL_OVERFLOW
     }
 }
 
@@ -86,6 +90,8 @@ const fn kept_limit(skip_special_tokens: bool) -> u8 {
 ///
 /// Keeping `flag` as a separate leading byte lets `render_into` test skipped
 /// tokens with one byte compare against memory rather than loading all 8 bytes.
+/// For `TEXT_OVERFLOW` and `SPECIAL_OVERFLOW`, `start` holds the index into
+/// [`TokenTextTable::overflow`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 struct Later {
@@ -96,39 +102,61 @@ struct Later {
 }
 
 impl Later {
+    const ABSENT: Self = Self {
+        flag: ABSENT,
+        len_lo: 0,
+        len_hi: 0,
+        start: 0,
+    };
+
     #[inline(always)]
     fn is_plain(text: &str) -> bool {
         !text.is_empty() && !(text.as_bytes().last() == Some(&0xBD) && text.ends_with('\u{FFFD}'))
     }
 
-    fn of(kind: Token, (start, end): (u32, u32), text: &str) -> Option<Self> {
+    fn try_new(kind: Token, start: usize, end: usize, text: &str) -> Option<Self> {
+        if kind == Token::Absent {
+            return Some(Self::ABSENT);
+        }
         let len = end.checked_sub(start)?;
-        if len > MAX_LATER_LEN {
+        if u32::try_from(end).is_err() || len > MAX_LATER_LEN {
             return None;
         }
-        let flag = match kind {
-            Token::Absent => ABSENT,
-            Token::Text => {
-                if Self::is_plain(text) {
-                    TEXT_PLAIN
-                } else {
-                    TEXT_ODD
-                }
-            }
-            Token::Special => {
-                if Self::is_plain(text) {
-                    SPECIAL_PLAIN
-                } else {
-                    SPECIAL_ODD
-                }
-            }
+        let flag = match (kind, Self::is_plain(text)) {
+            (Token::Text, true) => TEXT_PLAIN,
+            (Token::Text, false) => TEXT_ODD,
+            (Token::Special, true) => SPECIAL_PLAIN,
+            (Token::Special, false) => SPECIAL_ODD,
+            (Token::Absent, _) => ABSENT,
         };
+        let len_u32 = len as u32;
         Some(Self {
             flag,
-            len_lo: len as u8,
-            len_hi: (len >> 8) as u16,
-            start,
+            len_lo: len_u32 as u8,
+            len_hi: (len_u32 >> 8) as u16,
+            start: start as u32,
         })
+    }
+
+    fn overflow(kind: Token, side_index: usize) -> Self {
+        let Ok(idx) = u32::try_from(side_index) else {
+            assert!(
+                side_index <= u32::MAX as usize,
+                "token-text overflow list exceeds u32 index"
+            );
+            return Self::ABSENT;
+        };
+        let flag = match kind {
+            Token::Text => TEXT_OVERFLOW,
+            Token::Special => SPECIAL_OVERFLOW,
+            Token::Absent => ABSENT,
+        };
+        Self {
+            flag,
+            len_lo: 0,
+            len_hi: 0,
+            start: idx,
+        }
     }
 
     #[inline(always)]
@@ -160,9 +188,14 @@ pub(crate) struct TokenTextTable {
     /// and its step flag into one word.
     later: Vec<Later>,
     /// `first[id]` spans `text`: the token's text as the first token decoded
-    /// (a slice of its later text when it is one).
+    /// (a slice of its later text when it is one). When `first[id].0 == u32::MAX`,
+    /// `first[id].1` indexes [`Self::overflow`].
     first: Vec<(u32, u32)>,
     text: String,
+    /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
+    /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
+    /// ordinary vocabularies.
+    overflow: Box<[(usize, usize)]>,
     /// Whether the vocabulary's decoder is `Metaspace` (which streams through
     /// [`MetaspaceStream`] without a decode window).
     metaspace: bool,
@@ -270,6 +303,34 @@ impl TokenTextTable {
         model_max_id: Option<u32>,
         listing: Option<&Listing>,
     ) -> Option<Arc<Self>> {
+        Self::build_inner(
+            tokenizer,
+            model_max_id,
+            listing,
+            u32::MAX as usize,
+            MAX_LATER_LEN,
+        )
+    }
+
+    /// Test constructor with configurable inline packing limits so both the
+    /// 24-bit entry length bound and the 32-bit store-offset bound can be
+    /// exercised end to end without allocating 4 GiB.
+    #[cfg(test)]
+    fn build_with_limits(
+        tokenizer: &HfTokenizer,
+        max_end: usize,
+        max_len: usize,
+    ) -> Option<Arc<Self>> {
+        Self::build_inner(tokenizer, None, None, max_end, max_len)
+    }
+
+    fn build_inner(
+        tokenizer: &HfTokenizer,
+        model_max_id: Option<u32>,
+        listing: Option<&Listing>,
+        max_end: usize,
+        max_len: usize,
+    ) -> Option<Arc<Self>> {
         let rule = Rule::of(tokenizer.get_decoder()?)?;
         // Each id as the decode sees it: `id_to_token` (an added token
         // before a model piece that shares its id) and the added
@@ -277,24 +338,36 @@ impl TokenTextTable {
         // (`decode_entries`).
         let max_id = max_token_id(tokenizer, model_max_id)?;
         let ids = usize::try_from(max_id).ok()? + 1;
-        let mut table = Self {
-            later: Vec::with_capacity(ids),
-            first: Vec::with_capacity(ids),
-            text: String::with_capacity(ids * 6),
-            metaspace: matches!(rule, Rule::Metaspace { .. }),
-        };
+        let mut later = Vec::with_capacity(ids);
+        let mut first = Vec::with_capacity(ids);
+        let mut text = String::with_capacity(ids * 6);
+        let mut overflow = Vec::new();
         for entry in decode_entries(tokenizer, listing, max_id) {
             match entry {
-                None => table.push(Token::Absent, "", "")?,
+                None => {
+                    first.push((0, 0));
+                    later.push(Later::ABSENT);
+                }
                 Some((token, special)) => {
-                    let (first, later) = rule.texts(&token);
+                    let (first_s, later_s) = rule.texts(&token);
                     let kind = if special { Token::Special } else { Token::Text };
-                    table.push(kind, &first, &later)?;
+                    let (first_span, later_span) = append_pair(&mut text, &first_s, &later_s);
+                    let packed_first = pack_first(first_span, &mut overflow, max_end);
+                    let packed_later =
+                        pack_later(kind, later_span, &later_s, &mut overflow, max_end, max_len);
+                    first.push(packed_first);
+                    later.push(packed_later);
                 }
             }
         }
-        table.text.shrink_to_fit();
-        Some(Arc::new(table))
+        text.shrink_to_fit();
+        Some(Arc::new(Self {
+            later,
+            first,
+            text,
+            overflow: overflow.into_boxed_slice(),
+            metaspace: matches!(rule, Rule::Metaspace { .. }),
+        }))
     }
 
     /// Whether this table describes a standalone `Metaspace` decoder.
@@ -303,39 +376,20 @@ impl TokenTextTable {
         self.metaspace
     }
 
-    /// Appends one id's texts, the shorter inside the longer when it is a
-    /// slice of it (the later text led by a space, or the continuation prefix
-    /// in front of it: nearly every id). `None` when the text outgrows what
-    /// the spans index, which no vocabulary's text does.
-    fn push(&mut self, kind: Token, first: &str, later: &str) -> Option<()> {
-        let (first_span, later_span) = if let Some(at) = later.find(first) {
-            let later_span = self.append(later)?;
-            (Self::within(later_span, at, first.len())?, later_span)
-        } else if let Some(at) = first.find(later) {
-            let first_span = self.append(first)?;
-            (first_span, Self::within(first_span, at, later.len())?)
-        } else {
-            (self.append(first)?, self.append(later)?)
-        };
-        let packed = Later::of(kind, later_span, later)?;
-        self.first.push(first_span);
-        self.later.push(packed);
-        Some(())
-    }
-
-    fn append(&mut self, text: &str) -> Option<(u32, u32)> {
-        let start = u32::try_from(self.text.len()).ok()?;
-        self.text.push_str(text);
-        Some((start, u32::try_from(self.text.len()).ok()?))
-    }
-
-    fn within(span: (u32, u32), at: usize, len: usize) -> Option<(u32, u32)> {
-        let start = span.0.checked_add(u32::try_from(at).ok()?)?;
-        Some((start, start.checked_add(u32::try_from(len).ok()?)?))
+    /// Reads an oversized entry's slice from [`Self::overflow`] out of line so
+    /// packed paths carry no overflow indexing or spills.
+    #[cold]
+    #[inline(never)]
+    fn overflow_text(&self, index: usize) -> &str {
+        let (start, end) = self.overflow[index];
+        self.text.get(start..end).unwrap_or_default()
     }
 
     #[inline(always)]
     fn text_of(&self, (start, end): (u32, u32)) -> &str {
+        if start == u32::MAX {
+            return self.overflow_text(end as usize);
+        }
         // The spans were cut at the ends of whole texts and of slices found
         // by `str::find`: character boundaries.
         self.text
@@ -343,12 +397,22 @@ impl TokenTextTable {
             .unwrap_or_default()
     }
 
+    /// Reads the slice of a non-overflow [`Later`] entry directly from its
+    /// inline packed span.
     #[inline(always)]
-    fn later_text(&self, entry: Later) -> &str {
+    fn packed_later_text(&self, entry: Later) -> &str {
         let start = entry.start();
         self.text
             .get(start..start + entry.len())
             .unwrap_or_default()
+    }
+
+    #[inline(always)]
+    fn later_text(&self, entry: Later) -> &str {
+        if entry.flag.wrapping_sub(TEXT_ODD) >= 4 {
+            return self.overflow_text(entry.start());
+        }
+        self.packed_later_text(entry)
     }
 
     /// The index of a token the decode keeps: in the vocabulary, and not a
@@ -408,8 +472,10 @@ impl TokenTextTable {
             }
             let piece = if at_start {
                 self.text_of(self.first[index])
+            } else if entry.flag.wrapping_sub(TEXT_ODD) < 4 {
+                self.packed_later_text(*entry)
             } else {
-                self.later_text(*entry)
+                self.overflow_text(entry.start())
             };
             out.push_str(piece);
             at_start = false;
@@ -429,9 +495,80 @@ impl TokenTextTable {
     ) -> Option<(&str, &str)> {
         let index = usize::try_from(id).ok()?;
         let entry = *self.later.get(index)?;
-        (entry.flag().wrapping_sub(TEXT_PLAIN) < active_limit(skip_special_tokens))
-            .then(|| (self.later_text(entry), self.text_of(self.first[index])))
+        (entry.flag().wrapping_sub(TEXT_PLAIN) < active_limit(skip_special_tokens)).then(|| {
+            (
+                self.packed_later_text(entry),
+                self.text_of(self.first[index]),
+            )
+        })
     }
+}
+
+/// Appends `first` and `later` into `store`, sharing one slice when either is a
+/// substring of the other (the common case).
+fn append_pair(store: &mut String, first: &str, later: &str) -> ((usize, usize), (usize, usize)) {
+    let append = |store: &mut String, s: &str| -> (usize, usize) {
+        let start = store.len();
+        store.push_str(s);
+        (start, store.len())
+    };
+    if let Some(at) = later.find(first) {
+        let later_span = append(store, later);
+        let f_start = later_span.0 + at;
+        ((f_start, f_start + first.len()), later_span)
+    } else if let Some(at) = first.find(later) {
+        let first_span = append(store, first);
+        let l_start = first_span.0 + at;
+        (first_span, (l_start, l_start + later.len()))
+    } else {
+        (append(store, first), append(store, later))
+    }
+}
+
+/// Packs a `first` span into `(u32, u32)`, spilling to `overflow` with sentinel
+/// `(u32::MAX, overflow_index)` when `end` passes `max_end` or `u32::MAX`.
+fn pack_first(
+    (start, end): (usize, usize),
+    overflow: &mut Vec<(usize, usize)>,
+    max_end: usize,
+) -> (u32, u32) {
+    if start == end {
+        return (0, 0);
+    }
+    if end <= max_end {
+        if let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end)) {
+            if s != u32::MAX {
+                return (s, e);
+            }
+        }
+    }
+    let idx = overflow.len();
+    assert!(
+        idx <= u32::MAX as usize,
+        "token-text overflow list exceeds u32 index"
+    );
+    overflow.push((start, end));
+    (u32::MAX, idx as u32)
+}
+
+/// Packs a `later` span into [`Later`], spilling to `overflow` when its length
+/// exceeds `max_len` (24 bits) or `end` passes `max_end` (`u32::MAX`).
+fn pack_later(
+    kind: Token,
+    (start, end): (usize, usize),
+    text: &str,
+    overflow: &mut Vec<(usize, usize)>,
+    max_end: usize,
+    max_len: usize,
+) -> Later {
+    if end <= max_end && end.saturating_sub(start) <= max_len {
+        if let Some(entry) = Later::try_new(kind, start, end, text) {
+            return entry;
+        }
+    }
+    let idx = overflow.len();
+    overflow.push((start, end));
+    Later::overflow(kind, idx)
 }
 
 /// Per-stream state for a standalone `Metaspace` decoder, over its
@@ -537,7 +674,7 @@ impl IncrementalDecoder for MetaspaceStream {
             .and_then(|index| self.table.later.get(index))
         {
             if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
-                out.push_str(self.table.later_text(entry));
+                out.push_str(self.table.packed_later_text(entry));
                 return Ok(true);
             }
         }
@@ -1223,7 +1360,7 @@ pub(crate) mod tests {
             "special ending in U+FFFD"
         );
         // Oversized length rejected.
-        assert!(Later::of(Token::Text, (0, MAX_LATER_LEN + 1), "x").is_none());
+        assert!(Later::try_new(Token::Text, 0, MAX_LATER_LEN + 1, "x").is_none());
         // Absent slot from a vocabulary gap (ids 0, 1 and 5 present; ids 2..5 absent).
         let gapped_json = serde_json::json!({
             "version": "1.0",
