@@ -862,8 +862,15 @@ async fn text_only_requires_an_admitted_pair_for_one_model() {
 #[tokio::test]
 async fn a_supplied_epd_binding_does_not_enable_text_fallback() {
     let mut spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
-    spec.bindings[0].labels = vec!["tier=gold".into()];
+    spec.view.labels = vec!["tier=gold".into()];
+    spec.bindings[0].labels.clone_from(&spec.view.labels);
     let config = running(spec, PdPairingMode::Lenient, false);
+    config
+        .hosted_policy(
+            config.policy_spec.as_ref().unwrap(),
+            &config.stage_table(None),
+        )
+        .unwrap();
     let registry = prepared_pool("mooncake");
     registry.remove_by_url(PREPARED_ENCODER).unwrap();
     let state = probe_state();
@@ -877,7 +884,9 @@ async fn a_supplied_epd_binding_does_not_enable_text_fallback() {
 async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
     use openai_protocol::worker::RuntimeType;
 
-    for runtime in [RuntimeType::Sglang, RuntimeType::Trtllm] {
+    use crate::config::types::PolicyConfig;
+
+    for runtime in [RuntimeType::Sglang, RuntimeType::Vllm, RuntimeType::Trtllm] {
         let registry = WorkerRegistry::new();
         let state = probe_state();
         let register = |port, role, key: &str| {
@@ -894,17 +903,39 @@ async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
             registry.register(w.clone()).unwrap();
             w
         };
-        register(9502, WorkerType::Prefill, "a");
+        let prefill = register(9502, WorkerType::Prefill, "a");
         let decode = register(9503, WorkerType::Decode, "a");
+        let mut config = prepared_config();
+        config.policy = PolicyConfig::RoundRobin;
+        let ready = |config: &RouterConfig| {
+            recompute(&state, &registry, config);
+            state.readiness().workers_ready
+        };
         decode.set_overloaded(true);
-        recompute(&state, &registry, &prepared_config());
-        assert_eq!(
-            state.readiness().workers_ready,
-            runtime == RuntimeType::Sglang
-        );
-        register(9504, WorkerType::Decode, "b");
-        recompute(&state, &registry, &prepared_config());
-        assert!(!state.readiness().workers_ready);
+        if runtime == RuntimeType::Trtllm {
+            assert!(!ready(&config));
+            continue;
+        }
+        assert!(ready(&config));
+        let free = register(9504, WorkerType::Decode, "b");
+        assert!(!ready(&config));
+
+        // Every prefill vetoed: placement can relax both sides.
+        prefill.set_overloaded(true);
+        assert!(ready(&config));
+
+        // A free prefill with no healthy partner keeps the veto on the
+        // other prefill unless the policy weighs load against affinity.
+        decode.set_overloaded(false);
+        free.set_status(WorkerStatus::NotReady);
+        register(9505, WorkerType::Prefill, "b");
+        for grand_central in [false, true] {
+            config.grand_central = grand_central;
+            config.policy = PolicyConfig::RoundRobin;
+            assert!(!ready(&config));
+            config.policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1000);
+            assert!(ready(&config));
+        }
     }
 }
 

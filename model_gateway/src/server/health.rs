@@ -587,10 +587,10 @@ impl ProbeState {
                         || !workers
                             .pool(RoutingPool::GrpcEncode)
                             .iter()
-                            .any(|w| admitted(w.as_ref(), shed)));
+                            .any(|w| admitted(w.as_ref(), !shed)));
                 if !encoder_down {
                     full_pipeline |= entry.ready;
-                } else if text_pair_ready(&workers, pairing, shed) {
+                } else if text_pair_ready(&workers, router_config, pairing, shed) {
                     // Preserve the model's encoder diagnostics on an outage.
                     text_pair = true;
                 } else if entry.ready {
@@ -989,21 +989,34 @@ pub(crate) fn start_probe_listener_with_handle(
 }
 
 /// Apply the configured overload fallback to an otherwise available worker.
-fn admitted(worker: &dyn Worker, shed: bool) -> bool {
-    worker.is_available() || (!shed && overload::vetoed_by_overload_alone(worker))
+fn admitted(worker: &dyn Worker, lift_overload: bool) -> bool {
+    worker.is_available() || (lift_overload && overload::vetoed_by_overload_alone(worker))
 }
 
 /// Use the routing index for wire, runtime and pairing-mode compatibility.
 /// A bare pair can carry text, but a malformed capability is never bare.
-fn text_pair_ready(workers: &ModelWorkerSnapshot, mode: PdPairingMode, shed: bool) -> bool {
+fn text_pair_ready(
+    workers: &ModelWorkerSnapshot,
+    config: &RouterConfig,
+    mode: PdPairingMode,
+    shed: bool,
+) -> bool {
     use openai_protocol::worker::RuntimeType;
 
+    use crate::{
+        config::types::PolicyConfig, routers::grpc::common::stages::pd_protocol::PdProtocol,
+    };
+
     let pairs = workers.pd_pairs(PdWire::Grpc, mode);
-    // An available worker on the same side prevents overload fallback,
-    // even if it has no partner for this particular pair.
-    let strict = |pool: &[Arc<dyn Worker>]| shed || pool.iter().any(|w| w.is_available());
-    let prefill_strict = strict(&pairs.prefill);
-    let decode_strict = strict(&pairs.decode_pool);
+    // Placement can relax both sides when a whole pool is vetoed. The
+    // cache-aware prefill policy also balances overload against affinity.
+    let relax_pair =
+        !shed && (overload::all_vetoed(&pairs.prefill) || overload::all_vetoed(&pairs.decode_pool));
+    let cache_aware = matches!(
+        config.mode.get_prefill_policy(&config.policy),
+        PolicyConfig::CacheAware { .. }
+    );
+    let relax_prefill = relax_pair || (!shed && cache_aware);
     let bare = |w: &dyn Worker| {
         !w.metadata()
             .spec
@@ -1015,13 +1028,15 @@ fn text_pair_ready(workers: &ModelWorkerSnapshot, mode: PdPairingMode, shed: boo
         .iter()
         .zip(&pairs.partners)
         .any(|(p, partners)| {
-            p.metadata().spec.runtime_type == RuntimeType::Sglang
-                && admitted(p.as_ref(), prefill_strict)
+            let runtime = p.metadata().spec.runtime_type;
+            PdProtocol::for_runtime(runtime).is_some()
+                && admitted(p.as_ref(), relax_prefill)
                 && partners.iter().any(|d| {
-                    d.metadata().spec.runtime_type == RuntimeType::Sglang
-                        && admitted(d.as_ref(), decode_strict)
+                    d.metadata().spec.runtime_type == runtime
+                        && admitted(d.as_ref(), relax_pair)
                         && ((bare(p.as_ref()) && bare(d.as_ref()))
-                            || prepared_input::pd_pair_fits(p.as_ref(), d.as_ref()))
+                            || (runtime == RuntimeType::Sglang
+                                && prepared_input::pd_pair_fits(p.as_ref(), d.as_ref())))
                 })
         })
 }
@@ -1037,7 +1052,7 @@ pub(crate) fn prepared_pipeline_ready(
     let admitted: Vec<&dyn Worker> = workers
         .iter()
         .map(|w| w.as_ref())
-        .filter(|w| admitted(*w, overload_shed))
+        .filter(|w| admitted(*w, !overload_shed))
         .filter(|w| w.prepared_input().is_some())
         .collect();
     let of = |pool: RoutingPool| -> Vec<&dyn Worker> {
