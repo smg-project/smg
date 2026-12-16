@@ -26,13 +26,13 @@ with ``encoder`` or ``template`` is not reproduced. A chat request renders under
 :attr:`Tokenizer.model`, as the router renders it under the served model's
 id: that id selects the provider profile (DeepSeek, Kimi, MiniMax, GLM) whose
 request rewrites apply, and a DeepSeek V4 or V4.1 checkpoint (by its
-``config.json``) gives the id DeepSeek's whatever the id, as the gateway's
-registration of the checkpoint's tokenizer does; like the gateway's, that
-record is the process's: the first live tokenizer loaded under an id decides
-it, and the next one takes over when it is garbage collected.
-It defaults to the Hub id of a Hub source or of a Hugging Face cache
-snapshot; for any other path, pass ``model=`` the id SMG serves the
-checkpoint as (or a vendor-named alias of it: the gateway's ``--model-alias``
+``config.json``) gives the id DeepSeek's unless the id selects a vendor's
+profile itself, as the gateway's registration of the checkpoint's tokenizer
+does; like the gateway's, that record is the process's: the first live
+tokenizer loaded under an id decides it, and the next one takes over when it
+is garbage collected. :attr:`Tokenizer.model` defaults to the Hub id of a Hub
+source or of a Hugging Face cache snapshot; for any other path, pass
+``model=`` the id SMG serves the checkpoint as (or a vendor-named alias of it: the gateway's ``--model-alias``
 registry is not read here). Without one, a request renders under the model
 it names itself, which selects a profile by that name and by the record a
 live tokenizer loaded under it holds, and a request that names none is
