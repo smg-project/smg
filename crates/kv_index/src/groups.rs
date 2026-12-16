@@ -23,15 +23,23 @@
 //! when the main store comes. A worker of a plain full-attention model has no view and pays
 //! nothing; a model's registry answers "none" with one atomic load.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use parking_lot::{RwLock, RwLockReadGuard};
-use rustc_hash::FxHashMap;
 
-use crate::block::{chain_prefix_hash, ContentHash, SequenceHash};
+use crate::{
+    block::{chain_prefix_hash, ContentHash, SequenceHash},
+    keyed::KeyedHash,
+};
+
+/// The maps of the group view: each keyed by one word drawn where it is built.
+type KeyedMap<K, V> = HashMap<K, V, KeyedHash>;
 
 /// Groups a view can hold memberships for: one bit each in a block's mask. An engine's group
 /// indices are small (a handful per model); a group past the last bit is left out of the rule.
@@ -135,14 +143,14 @@ struct Memberships {
     groups: Vec<Group>,
     /// The worker's hash of every main block it holds -> the block's prefix hash: the same
     /// blocks as the index's per-worker map, named the way a request names them.
-    by_engine: FxHashMap<SequenceHash, SequenceHash>,
+    by_engine: KeyedMap<SequenceHash, SequenceHash>,
     /// Main blocks that left while a group still retained them, until the last group lets go.
-    lingering: FxHashMap<SequenceHash, SequenceHash>,
+    lingering: KeyedMap<SequenceHash, SequenceHash>,
     /// Prefix hash -> the groups retaining the block, one bit per group index.
-    retained: FxHashMap<SequenceHash, u16>,
+    retained: KeyedMap<SequenceHash, u16>,
     /// The groups retaining blocks the view has no name for yet, by the worker's hash: placed
     /// under the block's prefix hash when the main store comes.
-    pending: FxHashMap<SequenceHash, u16>,
+    pending: KeyedMap<SequenceHash, u16>,
     /// Blocks of group stores refused by the wait's bound, and main blocks the view could not
     /// name because it did not know their parent (a view created after the parent was indexed).
     dropped: u64,
@@ -155,7 +163,7 @@ struct Memberships {
     /// Physical copies beyond the first, per block and group: present only for a block a group
     /// stored again before removing (the engines keep up to two copies and remove them one at
     /// a time), so a worker that never duplicates pays nothing here.
-    extra_copies: FxHashMap<(SequenceHash, u8), u8>,
+    extra_copies: KeyedMap<(SequenceHash, u8), u8>,
 }
 
 impl Memberships {

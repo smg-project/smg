@@ -98,3 +98,52 @@ fn a_hold_counts_the_requests_routing_key() {
     drop(unkeyed);
     assert_eq!((worker.load(), worker.routing_key_load()), (0, 0));
 }
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn external_router_fails_closed_when_inference_pool_scope_is_present() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::{
+        error::extract_error_code_from_response, inference_pool::InferencePoolScope,
+    };
+
+    let provider = Arc::new(RecordingProvider::default());
+    let adapter = ExternalRouterAdapter {
+        spec: spec_for_provider(None).expect("the OpenAI-compatible spec"),
+        inner: provider.clone(),
+        rate_limit_manager: None,
+        worker_registry: Arc::new(WorkerRegistry::new()),
+    };
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "llama-a").unwrap(),
+        None,
+    ));
+    let tenant_meta =
+        RouteRequestMeta::new(TenantKey::from("test-tenant")).with_extension(Arc::clone(&scope));
+    let request: CreateMessageRequest = serde_json::from_value(json!({
+        "model": "m",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "q"}],
+    }))
+    .expect("a request");
+
+    let response = adapter
+        .route_messages(None, &tenant_meta, Arc::new(request), "m")
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&response),
+        "inference_pool_unavailable"
+    );
+    assert!(provider.posted.lock().unwrap().is_none());
+
+    let mut req = Request::new(Body::empty());
+    req.extensions_mut().insert(scope);
+    let health_resp = adapter.health_generate(req).await;
+    assert_eq!(health_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&health_resp),
+        "inference_pool_unavailable"
+    );
+}

@@ -93,7 +93,8 @@ fn a_write_under_a_moved_revision_is_refused_and_never_reaches_a_successor() {
         Some(MembershipChange::StatusChanged {
             id,
             from: WorkerStatus::Pending,
-            to: WorkerStatus::Ready
+            to: WorkerStatus::Ready,
+            overloaded: false
         })
     );
     assert!(
@@ -503,6 +504,7 @@ fn an_applys_time_under_the_stores_locks_measured() {
             _: WorkerId,
             _: WorkerStatus,
             _: WorkerStatus,
+            _: bool,
             _: Arc<[String]>,
         ) -> bool {
             true
@@ -521,6 +523,11 @@ fn an_applys_time_under_the_stores_locks_measured() {
         }
 
         fn followed(&self) -> Option<u64> {
+            None
+        }
+
+        fn led(&self) -> Option<u64> {
+            // It keeps no log, so it tracks no take.
             None
         }
 
@@ -556,10 +563,10 @@ fn an_applys_time_under_the_stores_locks_measured() {
         text.push_str(r#"},"bindings":["#);
         for at in 1..profiles {
             text.push_str(&format!(
-                r#"{{"match":{{"model":"m{at}"}},"profiles":{{"single":"p{at}"}}}},"#
+                r#"{{"match":{{"model":"m{at}"}},"profile":"p{at}"}},"#
             ));
         }
-        text.push_str(r#"{"match":{"model":"*"},"profiles":{"single":"p0"}}]}"#);
+        text.push_str(r#"{"match":{"model":"*"},"profile":"p0"}]}"#);
         let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("a generation")
     };

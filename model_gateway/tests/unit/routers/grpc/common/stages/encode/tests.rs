@@ -246,7 +246,10 @@ async fn a_zmq_encode_server_takes_its_items_inline_at_its_declared_rendezvous()
         TokenSpeedTensorStorage::Inline(_)
     ));
 
-    let (sent, frames) = tokio::join!(job.dispatch(), encoder_rank.recv_request());
+    let (sent, frames) = tokio::join!(
+        job.dispatch(CountAtSend::default()),
+        encoder_rank.recv_request()
+    );
     sent.expect("the frame left on the server's connection");
     let frames = frames.unwrap();
     assert_eq!(
@@ -310,12 +313,15 @@ async fn an_encode_call_ends_with_its_request() {
     };
     let worker: Arc<dyn Worker> =
         Arc::new(BasicWorkerBuilder::new(format!("http://{address}")).build());
-    let watch = launch_encode_dispatch(EncodeDispatchPlan::new(vec![PreparedEncodeJob {
-        item: PreparedEncodeItem::tokenspeed(item, false, 0),
-        target: EncodeTarget::Grpc,
-        worker: Arc::clone(&worker),
-        bootstrap_room: 42,
-    }]));
+    let watch = launch_encode_dispatch(
+        EncodeDispatchPlan::new(vec![PreparedEncodeJob {
+            item: PreparedEncodeItem::tokenspeed(item, false, 0),
+            target: EncodeTarget::Grpc,
+            worker: Arc::clone(&worker),
+            bootstrap_room: 42,
+        }]),
+        CountAtSend::default(),
+    );
     let mut dropped = tokio::time::timeout(Duration::from_secs(5), held.recv())
         .await
         .expect("the encode send never reached the encoder")
@@ -402,7 +408,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ("a failed call", failing),
         ("a declined request", declining),
     ] {
-        let sent = send_tokenspeed_encode_rpc(with_secrets(port), request()).await;
+        let sent = send_tokenspeed_encode_rpc(
+            &with_secrets(port),
+            EngineDial::default(),
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     for (what, port, mode) in [
@@ -414,7 +426,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ),
         ("a worker off the ZMQ lane", declining, ConnectionMode::Grpc),
     ] {
-        let sent = send_tokenspeed_encode_frame(&worker(port, mode), &rendezvous, request()).await;
+        let sent = send_tokenspeed_encode_frame(
+            &worker(port, mode),
+            &rendezvous,
+            request(),
+            CountAtSend::default(),
+        )
+        .await;
         failures.push((what, port, sent.expect_err(what)));
     }
     let unmasked: Vec<_> = failures
@@ -427,6 +445,171 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         unmasked.is_empty(),
         "encode failures that do not name their worker masked: {unmasked:#?}"
     );
+}
+
+fn grpc_encode_item() -> PreparedEncodeItem {
+    use std::collections::HashMap;
+
+    use crate::routers::grpc::proto_wrapper::{TokenSpeedModality, TokenSpeedTensor};
+
+    let image = TokenSpeedMultimodalItem {
+        modality: TokenSpeedModality::Image,
+        encoder_input: TokenSpeedTensor::inline(vec![0; 4], vec![1], "float32".to_string()),
+        model_specific_tensors: HashMap::new(),
+        placeholder_token_id: None,
+        mm_placeholders: vec![(4, 2)],
+        content_hash: vec![7; 32],
+    };
+    PreparedEncodeItem::tokenspeed(image, false, 0)
+}
+
+/// Ranks sharing a dial address must never inherit a previous registration's key.
+#[tokio::test]
+async fn an_encode_call_sends_the_workers_api_key() {
+    use mock_worker::overrides::for_port;
+    use smg_grpc_client::{
+        channel::credential_refusal, tokenspeed_encoder::TokenSpeedEncoderClient,
+    };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (http_url, engine) = mock_encoder_asking(KEY).await;
+    let address = http_url.parse::<http::Uri>().expect("mock URL");
+    let encoder = for_port(address.port_u16().expect("mock port"));
+    let url = http_url.replacen("http://", "grpc://", 1);
+    let ambiguous = BasicWorkerBuilder::new(&http_url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key(KEY)
+        .build();
+    let refusal = grpc_encode_item()
+        .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
+        .await
+        .expect_err("the key needs an explicit grpc:// URL");
+    assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
+    assert_eq!(encoder.key_refusals(), 0);
+    let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
+    for (rank, key, accepted) in [
+        (None, Some(KEY), true),
+        (Some(0), Some(KEY), true),
+        (Some(1), None, false),
+        (None, None, false),
+        (Some(1), Some(KEY), true),
+        (Some(0), Some("wrong"), false),
+        (None, Some(KEY), true),
+        (None, Some(""), false),
+    ] {
+        let mut builder = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed);
+        if let Some(rank) = rank {
+            builder = builder.dp_config(rank, 2);
+        }
+        if let Some(key) = key {
+            builder = builder.api_key(key);
+        }
+        let before = encoder.key_refusals();
+        let sent = grpc_encode_item()
+            .dispatch(
+                &builder.build(),
+                EncodeTarget::Grpc,
+                42,
+                CountAtSend::default(),
+            )
+            .await;
+        if accepted {
+            sent.expect("the keyed encode call is accepted");
+            assert_eq!(encoder.key_refusals(), before);
+        } else {
+            assert_eq!(encoder.key_refusals(), before + 1);
+            let error = sent.expect_err("the encoder refused the call");
+            assert_eq!(error, format!("encode RPC to {url} failed: {message}"));
+        }
+    }
+    TokenSpeedEncoderClient::forget_cached(&url);
+    engine.abort();
+}
+
+#[tokio::test]
+async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
+    use std::collections::{HashMap, HashSet};
+
+    use smg_grpc_client::tokenspeed_encoder::TokenSpeedEncoderClient;
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (url, engine) = mock_encoder_asking(KEY).await;
+    let url = url.replacen("http://", "grpc://", 1);
+    let pool = InferencePoolKey::new("ml", "encoders").expect("a pool");
+    TokenSpeedEncoderClient::forget_cached(&url);
+    // A cache hit must bind the caller's policy even when the pool was created without one.
+    for (seed_unguarded, revoke) in [(false, true), (false, false), (true, true)] {
+        if seed_unguarded {
+            TokenSpeedEncoderClient::forget_cached(&url);
+            let dial = EngineDial::for_key(Some(KEY));
+            TokenSpeedEncoderClient::connect_cached_with(&url, &dial)
+                .await
+                .expect("an unused pool");
+        }
+        let registry = Arc::new(PoolBackendTlsRegistry::new());
+        registry.replace_snapshot(HashMap::new(), HashSet::from([pool.clone()]));
+        let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&registry), pool.clone());
+        let worker = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .api_key(KEY)
+            .http_client_policy_guard(guard)
+            .build();
+        let send =
+            grpc_encode_item().dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default());
+        tokio::pin!(send);
+        if revoke {
+            assert!(futures::poll!(&mut send).is_pending());
+            registry.replace(HashMap::new());
+            let error = send.await.expect_err("the queued encode was sent");
+            assert!(error.contains(STALE_POOL_TLS_POLICY), "{error}");
+        } else {
+            send.await.expect("this pool allows plaintext");
+        }
+    }
+    TokenSpeedEncoderClient::forget_cached(&url);
+    engine.abort();
+}
+
+/// A keyed encode worker whose pool no longer allows plaintext gets no
+/// encode call: the call would carry its key in clear text.
+#[tokio::test]
+async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
+    use smg_worker::{
+        connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::routers::grpc::test_engine::mock_encoder_asking;
+
+    const KEY: &str = "made-up-key";
+    let (url, engine) = mock_encoder_asking(KEY).await;
+    let url = url.replacen("http://", "grpc://", 1);
+    // A registry whose snapshot names no pool allows the pool no plaintext.
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "encoders").expect("a pool key");
+    let worker = BasicWorkerBuilder::new(&url)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .api_key(KEY)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
+        .build();
+    let sent = grpc_encode_item()
+        .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
+        .await;
+    assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
+    engine.abort();
 }
 
 /// Encode sends that reach a new endpoint together dial its pool of four
@@ -444,8 +627,10 @@ async fn encode_sends_that_meet_a_new_endpoint_together_share_its_pool() {
         tokio::time::timeout(
             Duration::from_millis(200),
             send_tokenspeed_encode_rpc(
-                endpoint.clone(),
+                &endpoint,
+                EngineDial::default(),
                 tokenspeed_encoder::EncodeRequest::default(),
+                CountAtSend::default(),
             ),
         )
     }));
@@ -572,7 +757,9 @@ mod shm_lifecycle {
         // Bogus endpoint: the encode RPC fails, but the send-path guard still
         // reclaims the segment when dispatch() returns.
         let worker = BasicWorkerBuilder::new("http://127.0.0.1:1").build();
-        let _ = item.dispatch(&worker, EncodeTarget::Grpc, 7).await;
+        let _ = item
+            .dispatch(&worker, EncodeTarget::Grpc, 7, CountAtSend::default())
+            .await;
 
         assert!(
             !path.exists(),
@@ -930,6 +1117,74 @@ mod prepared_input_plan {
         assert_eq!([first.load(), second.load(), third.load()], [0, 0, 0]);
     }
 
+    /// Encoders selected as c, a, c, b, a are taken once each, in the order
+    /// of their first selection: c, a, b, which is neither the order of their
+    /// addresses nor the order of their last selection.
+    #[test]
+    fn a_job_takes_each_encoder_once_in_the_order_of_its_first_selection() {
+        let registry = WorkerRegistry::new();
+        let ready = |role: &str, endpoint: &str| {
+            let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                cap.receive_endpoint = endpoint.into();
+            });
+            let id = registry.register(Arc::clone(&worker)).unwrap();
+            registry.transition_status(&id, WorkerStatus::Ready);
+            worker
+        };
+        let a = ready("encoder-a", "10.0.0.9:5000");
+        let b = ready("encoder-b", "10.0.0.10:5000");
+        let c = ready("encoder-c", "10.0.0.11:5000");
+        let encode_assignments = [&c, &a, &c, &b, &a]
+            .into_iter()
+            .enumerate()
+            .map(|(item_index, worker)| EncodeWorkerAssignment {
+                item_index,
+                worker: Arc::clone(worker),
+            })
+            .collect();
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(encode_assignments),
+            prefill: ready("prefill", "10.0.0.9:5000"),
+            decode: ready("decode", "10.0.0.9:5000").into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+
+        let mut request = base_gen_request();
+        let job = prepared_over(&[
+            (IMAGE, "p", None),
+            (IMAGE, "q", None),
+            (IMAGE, "r", None),
+            (IMAGE, "s", None),
+            (IMAGE, "t", None),
+        ])
+        .job(&mut request, &workers)
+        .unwrap();
+
+        let control = proto::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+        assert_eq!(
+            control.encoder_receive_endpoints,
+            ["10.0.0.11:5000", "10.0.0.9:5000", "10.0.0.10:5000"]
+        );
+        let sent: Vec<(&str, Vec<&str>)> = job
+            .parts
+            .iter()
+            .map(|part| {
+                (
+                    part.worker.url(),
+                    part.request.mm_items.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                (c.url(), vec!["p", "q"]),
+                (a.url(), vec!["r", "s"]),
+                (b.url(), vec!["t"]),
+            ]
+        );
+    }
+
     /// The control and the encode parts of one prepared request, to the byte:
     /// images and a video with a low detail among them, images that name no
     /// low or high detail, and a video alone.
@@ -988,7 +1243,10 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch().await.unwrap_err().to_string(),
+            job.dispatch(CountAtSend::default())
+                .await
+                .unwrap_err()
+                .to_string(),
             "encoder connection unavailable"
         );
     }
@@ -1178,6 +1436,52 @@ mod prepared_input_plan {
             ),
             ("video", 1, 2, 0)
         );
+
+        // Video detail forwards positional `ImageOption.detail` and alters routing digests.
+        let video_detailed = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "high"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip2.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let video_default_only = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_ne!(video_detailed.hashes()[0], video_default_only.hashes()[0]);
+        let video_detailed_req = video_detailed
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert_eq!(video_detailed_req.modality, "video");
+        assert_eq!(
+            video_detailed_req
+                .item_options
+                .iter()
+                .map(|o| o.detail.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "auto"]
+        );
+        let video_default_req = video_default_only
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert!(video_default_req.item_options.is_empty());
 
         for (bad, expect_capability) in [
             (

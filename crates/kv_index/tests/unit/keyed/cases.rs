@@ -1,0 +1,44 @@
+use std::hash::BuildHasher;
+
+use super::{finalize, KeyedHash};
+
+/// The inverse of an odd word modulo 2^64, by Newton's iteration.
+pub(crate) fn inverse(odd: u64) -> u64 {
+    let mut inv = odd;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
+    }
+    inv
+}
+
+/// `count` words drawn by splitmix64 from a fixed seed, so every run reads the same.
+pub(crate) fn words(count: usize) -> Vec<u64> {
+    let mut state = 0x5EED_u64;
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut word = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            word ^ (word >> 31)
+        })
+        .collect()
+}
+
+#[test]
+fn two_maps_built_by_default_draw_two_words() {
+    assert_ne!(KeyedHash::default().0, KeyedHash::default().0);
+}
+
+#[test]
+fn the_mix_is_the_murmur3_finalizer() {
+    // The values the reference fmix64 of MurmurHash3 gives for 1 and for the word of all
+    // ones, whose high half reads every shift.
+    assert_eq!(finalize(1), 0xB456_BCFC_34C2_CB2C);
+    assert_eq!(finalize(u64::MAX), 0x64B5_720B_4B82_5F21);
+}
+
+#[test]
+fn two_keys_that_differ_in_their_first_byte_hash_apart() {
+    let hash = |key: &[u8]| KeyedHash(0x5EED).hash_one(key);
+    assert_ne!(hash(b"ab"), hash(b"bb"));
+}

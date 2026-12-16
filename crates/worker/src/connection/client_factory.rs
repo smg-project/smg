@@ -80,6 +80,14 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().default_headers(default_request_headers())
 }
 
+/// The builder of a client for a worker or an upstream: the factory's
+/// builder that follows no redirect. A request goes to the address the
+/// operator registered and to no other; a redirect answer reaches the caller
+/// as that answer, and a caller that judges an answer asks a 2xx of it.
+pub fn worker_client_builder() -> reqwest::ClientBuilder {
+    http_client_builder().redirect(reqwest::redirect::Policy::none())
+}
+
 /// A blocking client with reqwest's defaults, the process provider installed.
 ///
 /// Like `reqwest::blocking::Client::new`, panics when the client cannot be

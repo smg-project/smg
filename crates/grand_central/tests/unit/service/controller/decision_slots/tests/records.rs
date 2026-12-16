@@ -1,7 +1,71 @@
 //! The cases of the record a served decision keeps, and of which decisions
 //! keep one.
 
-use super::*;
+use super::{super::Shared, *};
+use crate::{
+    engine::explain::SampleCount,
+    service::controller::{
+        frame_decision::{self, FrameBuffers},
+        Controller,
+    },
+};
+
+/// A kept record names the binding that its decision's own estimate found.
+/// The document keeps every decision. Its first binding takes a request
+/// that leaves 2,048 tokens or fewer to prefill, and its second every
+/// other one. The controller's index says that its one worker holds the
+/// first half of a prompt of 4,096 tokens: the request is decided by the
+/// first binding, and its record names that one. No frame carries the
+/// estimate, so the frame's own facts would name the second.
+#[test]
+fn a_kept_served_decision_names_the_binding_its_estimate_found() {
+    let text = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "explain": {{ "sample": 1 }},
+          "profiles": {{ "cold": {{ "pick": "random" }}, "warm": {{ "pick": "random" }} }},
+          "bindings": [
+            {{ "match": {{ "model": "{MODEL}", "uncached_tokens": {{ "max": 2048 }} }},
+              "profile": "warm" }},
+            {{ "profile": "cold" }}
+          ]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let applied = AppliedSpec::validate_in(&document, &served, &[]);
+    let head: Vec<u64> = (1..=128).collect();
+    let (store, objects, ..) = hearing_events(applied.expect("it validates"), MODEL, &head);
+
+    let mut asked = frame(7, 7);
+    let facts = asked.facts.as_mut().expect("the frame's facts");
+    facts.block_hashes = (1..=128).chain(1_001..=1_128).collect();
+    facts.hash_kind = proto::HashKind::Token.into();
+    facts.block_size = 16;
+    facts.prompt_tokens = 4_096;
+    let request = Checked::new(asked).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (shared, mut count) = (Shared::default(), SampleCount::default());
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let answered = store.deciding(|world| {
+        let engine = world.spec().engine();
+        shared.sampled((0, 1), &mut count, engine, &taken, || {
+            let decided =
+                frame_decision::decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, _) = decided.expect("the engine decides");
+            Ok((1, decision, None))
+        })
+    });
+    let (_, decision, _) = answered.expect("an answer");
+    assert_eq!(decision.trace().made_under(), Some(1), "by `warm`");
+    let seats = shared.samples.get().expect("the ring of the kept sample");
+    let record = seats[0].lock().find(1, GATEWAY, fingerprint(&[7]));
+    let record = record.expect("the kept decision");
+    assert_eq!(record.binding, Some(0), "the binding its estimate found");
+}
 
 #[tokio::test]
 async fn an_unsampled_served_decision_lays_out_no_rings() {

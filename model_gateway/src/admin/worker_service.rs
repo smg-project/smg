@@ -23,6 +23,7 @@ use smg_worker::{
     identity::{
         basic::{merge_labels, worker_to_info, Worker, WorkerType},
         endpoint::Endpoint,
+        metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
     labels::has_control_character,
@@ -36,7 +37,10 @@ use crate::{
         unused_credentials_warning, validate_worker_url, validation::ConfigValidator,
         CircuitBreakerConfig, RouterConfig,
     },
-    routers::{common::snapshot::WorkerRegistry, provider_support},
+    routers::{
+        common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder,
+        provider_support,
+    },
     workflow::{
         job_queue::{add_worker_in_flight, cancel_registration},
         Job, JobQueue, WorkerRegistrationMode,
@@ -163,6 +167,8 @@ fn validate_spec(spec: &WorkerSpec) -> Result<(), WorkerServiceError> {
     if let Some(refusal) = control_character_refusal(strings) {
         return Err(bad_request(refusal));
     }
+    spec.check_key()
+        .map_err(|why| bad_request(why.to_owned()))?;
     validate_labels(&spec.labels)?;
     validate_cost(spec.cost)?;
     validate_health(&spec.health)?;
@@ -773,6 +779,7 @@ impl WorkerService {
             config: Box::new(config),
             registration_mode: WorkerRegistrationMode::CreateOnly,
             asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
         };
 
         // Exactly one create per URL is in flight at a time, so that attempt
@@ -851,6 +858,7 @@ impl WorkerService {
         let url = existing.url().to_string();
         let shown_url = existing.redacted_url();
         validate_spec(&config)?;
+        self.check_key_for(&url, config.api_key.as_deref())?;
         Self::require_provider_router(&config)?;
 
         // A data-parallel engine registers as one worker per rank, each
@@ -902,6 +910,7 @@ impl WorkerService {
                 expected_revision: existing.revision(),
             },
             asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
         };
 
         let job_queue = self.get_job_queue()?;
@@ -1098,6 +1107,23 @@ impl WorkerService {
         Ok(DeleteWorkerResult { worker_id, url })
     }
 
+    /// A key is checked against the transport of every worker a write replaces, each rank of a
+    /// data-parallel group included.
+    fn check_key_for(&self, url: &str, key: Option<&str>) -> Result<(), WorkerServiceError> {
+        let Some(key) = key else {
+            return Ok(());
+        };
+        check_worker_key(url, None, !key.is_empty())
+            .and_then(|()| {
+                find_workers_by_url(&self.worker_registry, url)
+                    .iter()
+                    .try_for_each(|worker| {
+                        BasicWorkerBuilder::check_replacement_key(worker.as_ref(), key)
+                    })
+            })
+            .map_err(|why| bad_request(why.to_owned()))
+    }
+
     /// Update a worker by ID (submits async job)
     pub async fn update_worker(
         &self,
@@ -1120,6 +1146,10 @@ impl WorkerService {
             refuse_discovery_owned(worker.as_ref())?;
         }
         validate_update(&update)?;
+        update
+            .check_grpc_key(&url)
+            .map_err(|why| bad_request(why.to_owned()))?;
+        self.check_key_for(&url, update.api_key.as_deref())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
             validate_merged_labels(&worker.metadata().spec.labels, labels)?;
         }

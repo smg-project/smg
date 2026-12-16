@@ -19,11 +19,11 @@ pub(crate) use driven::{
 pub(crate) use history::load_history;
 pub(crate) use streaming::{
     await_stream_startup, body_guards, build_sse_response, build_sse_response_from_stream,
-    naming_parser, signal_stream_startup, stream_startup_channel, StreamStartupSender,
+    signal_stream_startup, stream_startup_channel, StreamStartupSender,
 };
 pub(crate) use utils::{
     ensure_mcp_connection, persist_response_if_needed, previous_response_chain, stored_foreground,
-    tool_call_limit, NotStored,
+    tool_call_limit, writes_record, NotStored,
 };
 
 pub(crate) use crate::routers::common::mcp_utils::collect_user_function_names;

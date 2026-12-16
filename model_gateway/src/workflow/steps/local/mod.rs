@@ -187,6 +187,7 @@ pub fn create_worker_update_workflow_data(
         updated_workers: None,
         refresh_discovered_labels: false,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: None,
     }
 }

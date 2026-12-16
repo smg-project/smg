@@ -1,0 +1,48 @@
+shows: On the text completion route, an input budget refuses a long prompt with 429 policy_rate_limit_exceeded where a short prompt right behind it passes.
+
+workers:
+  # The realistic engine reports the prompt's true count, one token a word.
+  - name: a
+    args: [--engine, realistic]
+
+script:
+  # 60 words: estimated at 78 tokens, 1.3 a word rounded up.
+  - send:
+      as: long
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 1, prompt: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word" }
+  - send:
+      as: long-again
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 1, prompt: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word" }
+  # One word: estimated at 2 tokens.
+  - send:
+      as: short
+      path: /v1/completions
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
+
+expect:
+  # The first is trued up to its 60 true tokens and leaves 40. The second's
+  # 78 lack 38: 23 seconds of refill, less the time gone. The short one's 2
+  # fit in the 40.
+  - answers:
+      of: long
+      status: 200
+  - answers:
+      of: long-again
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 20, max: 23 }
+  - answers:
+      of: short
+      status: 200
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: input, result: refused, amount: input_tokens }
+      is: 1

@@ -2,6 +2,8 @@
 //! requests in flight on each worker and the dispatches since a worker's last
 //! report.
 
+#[cfg(feature = "in-process")]
+mod ahead_guard;
 pub(crate) mod decision_guard;
 pub(crate) mod dispatch_credit;
 pub(crate) mod in_flight;
@@ -23,11 +25,11 @@ pub use lease::{
     Said, Side, Signal, TransportClass,
 };
 #[cfg(feature = "in-process")]
-pub use placed::{Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent};
+pub use placed::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent};
 #[cfg(feature = "in-process")]
 pub use placement::Encoders;
 #[cfg(feature = "in-process")]
-pub use placement::Placement;
+pub use placement::{KeyRead, Placement};
 #[cfg(feature = "in-process")]
 pub use placement_side::{PlacementSide, SideEnd};
 pub use prefix_predictor::{DeepestPrefix, PrefixPredictor};

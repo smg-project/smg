@@ -177,6 +177,64 @@ async fn the_engine_id_read_dials_the_base_address_of_a_rank_row() {
     );
 }
 
+/// A connector that revokes the pool's plaintext policy during each connect,
+/// as a pool update that lands mid-dial does, and counts the connects.
+#[derive(Debug)]
+struct RevokingConnector {
+    registry: Arc<PoolBackendTlsRegistry>,
+    connects: AtomicUsize,
+}
+
+#[async_trait]
+impl EngineConnector for RevokingConnector {
+    async fn connect_grpc(
+        &self,
+        _base_url: &str,
+        _runtime: RuntimeType,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connects.fetch_add(1, Ordering::SeqCst);
+        self.registry
+            .replace_snapshot(HashMap::new(), HashSet::new());
+        Ok(Arc::new(NoEngine))
+    }
+
+    async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+        Err(link.base_url)
+    }
+
+    async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The engine id read carries the worker's key, so a pool that revokes
+/// plaintext during its dial gets no call on that connection, and a later
+/// read under the revoked policy dials nothing.
+#[tokio::test]
+async fn the_engine_id_read_asks_nothing_once_the_pool_revokes_plaintext() {
+    let registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "grpc-pool").expect("a pool key");
+    let plaintext = HashSet::from([pool.clone()]);
+    registry.replace_snapshot(HashMap::new(), plaintext);
+    let connector = Arc::new(RevokingConnector {
+        registry: Arc::clone(&registry),
+        connects: AtomicUsize::new(0),
+    });
+    let worker = BasicWorkerBuilder::new("grpc://p:1")
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Grpc)
+        .api_key("made-up-key")
+        .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(registry, pool))
+        .build();
+
+    for connects in [1, 1] {
+        let refused = read_kv_engine_id(&worker).await.unwrap_err();
+        assert_eq!(refused, STALE_POOL_TLS_POLICY);
+        assert_eq!(connector.connects.load(Ordering::SeqCst), connects);
+    }
+}
+
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use http::{header::AUTHORIZATION, HeaderMap};
@@ -184,6 +242,7 @@ use http::{header::AUTHORIZATION, HeaderMap};
 use super::*;
 use crate::{
     connection::{
+        backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
         engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
         http_client::LazyHttpClient,
     },
@@ -193,10 +252,12 @@ use crate::{
         builder,
         error::WorkerError,
     },
+    inference_pool::InferencePoolKey,
     jobs::WorkerRegistrationMode,
     model_card::ModelCard,
     test_support::{
-        BasicWorkerBuilder, CountingConnector, RefusedAddress, ScriptedAnswers, WorkerRegistry,
+        BasicWorkerBuilder, CountingConnector, NoEngine, RefusedAddress, ScriptedAnswers,
+        WorkerRegistry,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerStatus},
 };
@@ -1869,11 +1930,14 @@ async fn serve_stub(app: axum::Router) -> String {
 
 #[tokio::test]
 async fn engine_metrics_scrapes_dp_workers_via_base_url_once() {
-    // Two DP ranks share one base worker. The `@{rank}` suffix in
-    // worker.url() is not a valid endpoint; metrics must be scraped
-    // from base_url(), once per base worker (#1993).
-    let hits = Arc::new(AtomicUsize::new(0));
-    let base = start_metrics_stub(hits.clone()).await;
+    // The two ranks share one metrics endpoint without the internal @rank suffix (#1993).
+    let (sent, mut requests) = mpsc::unbounded_channel();
+    let metrics = move |uri: http::Uri| {
+        let _ = sent.send(uri);
+        async { STUB_METRICS }
+    };
+    let app = axum::Router::new().route("/prefix/metrics", axum::routing::get(metrics));
+    let base = format!("{}/prefix?token=v", serve_stub(app).await);
 
     let registry = WorkerRegistry::new();
     registry.register(make_dp_worker(&base, 0, 2)).unwrap();
@@ -1881,15 +1945,10 @@ async fn engine_metrics_scrapes_dp_workers_via_base_url_once() {
 
     let result = WorkerManager::get_engine_metrics(&registry).await;
 
-    assert!(
-        matches!(result, EngineMetricsResult::Ok(_)),
-        "expected metrics scrape to succeed"
-    );
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        1,
-        "base worker must be scraped once, not per DP rank"
-    );
+    assert!(matches!(result, EngineMetricsResult::Ok(_)));
+    assert_eq!(requests.len(), 1);
+    let target = requests.try_recv().expect("one scrape");
+    assert_eq!(target.query(), Some("token=v"));
 }
 
 #[tokio::test]
@@ -3331,6 +3390,7 @@ fn load_report(ranks: &[(i32, i32, i32, f64)]) -> WorkerLoadResponse {
         aggregate: None,
         loads,
         sampled_at: None,
+        dp_rank_count_unverified: false,
     }
 }
 

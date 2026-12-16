@@ -13,7 +13,7 @@ use std::sync::Arc;
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use crate::tagged::value::{below, Kind};
+use crate::tagged::value::{below, parameter_below, Kind};
 
 #[cfg(test)]
 thread_local! {
@@ -130,16 +130,37 @@ impl Declared {
         Kind::of(root, schema)
     }
 
-    /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
-    /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
-    /// one. It folds the walk itself, so `kind_at`, asked at every element, keeps no helper on
-    /// its path.
+    /// Whether `function` declares a value at `path` below its parameters, whatever its kind:
+    /// the first segment is a parameter, a property of the object a call's arguments are, so a
+    /// function whose parameters are a list declares none; a later segment is read as
+    /// [`Self::kind_at`] reads it, a property of an object or the items of a list. It folds the
+    /// walk itself, so `kind_at`, asked at every element, keeps no helper on its path.
     pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
         self.schema(function).is_some_and(|root| {
-            path.iter()
-                .try_fold(root, |schema, segment| below(root, schema, segment))
+            let Some((parameter, inside)) = path.split_first() else {
+                return true;
+            };
+            parameter_below(root, parameter)
+                .and_then(|schema| {
+                    inside
+                        .iter()
+                        .try_fold(schema, |schema, segment| below(root, schema, segment))
+                })
                 .is_some()
         })
+    }
+
+    /// The parameters `function`'s schema lists as `required`, as the first tool of that name
+    /// declares them: none for a function no tool declares, or for a schema with no such list.
+    /// An entry that is no string names no parameter and is passed over. Read where a call's end
+    /// is decided, never per byte.
+    pub(crate) fn required(&self, function: &str) -> impl Iterator<Item = &str> {
+        self.schema(function)
+            .and_then(|root| root.get("required"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
     }
 }
 
@@ -838,6 +859,30 @@ mod tests {
         assert_eq!(declared.kind_at("f", &["nowhere", "x"]), None);
         // The items of a member typed as something else are not the array's.
         assert_eq!(declared.kind_at("f", &["mixed", "item"]), None);
+    }
+
+    /// A function's `required` list is read as its first tool declares it: the string entries,
+    /// in order. A function no tool declares, a schema with no list, and a list that is no array
+    /// have none.
+    #[test]
+    fn the_required_parameters_are_the_first_tools_listed_names() {
+        let listed = |declared: &Declared, function: &str| -> Vec<String> {
+            declared.required(function).map(str::to_owned).collect()
+        };
+        let declared = Declared::of(&[
+            tool_with(value!({"type": "object", "required": ["a", 7, "b"]})),
+            tool_with(value!({"type": "object", "required": ["c"]})),
+        ]);
+        assert_eq!(listed(&declared, "f"), ["a", "b"]);
+        assert!(listed(&declared, "g").is_empty());
+        for parameters in [
+            value!({"type": "object"}),
+            value!({"type": "object", "required": []}),
+            value!({"type": "object", "required": "a"}),
+        ] {
+            let declared = Declared::of(&[tool_with(parameters.clone())]);
+            assert!(listed(&declared, "f").is_empty(), "{parameters}");
+        }
     }
 
     /// The function `f` with `parameters`.

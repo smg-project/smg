@@ -1,0 +1,205 @@
+//! For requests at held priorities, the controller checks admission and records
+//! the result at decision time. A pair counts at prefill.
+
+use super::*;
+use crate::{
+    engine::{
+        framework::admission::booked::tests::{charged as kept_words, chosen as chosen_words},
+        AdmissionResult,
+    },
+    service::controller::Controller,
+};
+
+/// `bindings` names `batch`. Its queue covers priority 0 and below.
+/// In count-only mode a request counted as `would-hold` can still be placed.
+pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> AppliedSpec {
+    let document = format!(
+        r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{ "max_report_age_ms": 60000 }},
+              "profiles": {{ "p": {{ "pick": "random" }} }},
+              "admissions": {{ "batch": {{
+                "load_limits": {{ "{role}": [{load_limit}] }},
+                "scheduler": {{
+                  "retry_after_s": {{ "min": 1, "max": 2 }},
+                  "queues": [{{
+                    "priority": 0, "size": 8, "timeout_ms": 60000
+                  }}]
+                }}
+              }} }},
+              "bindings": [{bindings}]
+            }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let digest = document.digest().expect("the document digests");
+    AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("a controller's catalog takes an admission under count-only")
+}
+
+/// The controller disables `refusal` even if the registry supports it. It sends no client response.
+#[test]
+fn a_controllers_catalog_refuses_a_written_refusal_block() {
+    use crate::document::spec::SpecError;
+
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": { "rate_limits": [
+            { "requests_per_minute": 600, "refusal": { "status": 529 } }
+          ] } },
+          "bindings": [{ "profile": "p", "admission": "batch" }]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let path = "admissions.batch.rate_limits[0].refusal";
+    let said = StageRegistry::builtin().answering_refusal_blocks();
+    for handed in [StageRegistry::builtin(), said] {
+        let catalog = Controller::served_catalog(handed);
+        let refused = document.validate_in(&catalog, &[]).err();
+        assert!(
+            matches!(&refused, Some(SpecError::NotInBuild { path: at, .. }) if at == path),
+            "{refused:?}"
+        );
+    }
+}
+
+/// Priority 0 counts as `[passed, would_hold]`.
+fn judged(bed: &Bed) -> [u64; 2] {
+    let mut judged = [0; 2];
+    bed.store.deciding(|world| {
+        let admitted = world.spec().engine().admitted();
+        let admitted = admitted.expect("an admission that is on");
+        admitted.counts(|count| {
+            if count.band == Some(0) {
+                judged[usize::from(count.result == AdmissionResult::WouldHold)] = count.count;
+            }
+        });
+    });
+    judged
+}
+
+/// The single load limit counts no workers until the first request for its list.
+fn counted(bed: &Bed) -> u32 {
+    let mut workers = 0;
+    bed.store.deciding(|world| {
+        let admitted = world.spec().engine().admitted();
+        let admitted = admitted.expect("an admission that is on");
+        admitted.uses(|load_limit| workers = load_limit.workers);
+    });
+    workers
+}
+
+/// Later asks do not refresh the limit. Without `tell_engine` both count as `would-hold`.
+#[tokio::test]
+async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
+    let load_limit =
+        r#"{ "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] }"#;
+    let spec = admitting(
+        "single",
+        load_limit,
+        r#"{ "profile": "p", "admission": "batch" }"#,
+    );
+    let mut bed = bed(Some(spec), true, (2, 8), []);
+    let (stop, stopped) = watch::channel(false);
+    let mut task = JoinSet::new();
+    let (store, published) = (Arc::clone(&bed.store), bed.reads.loads.clone());
+    task.spawn(frame_loads::tell_engine(store, published, stopped));
+
+    let answer = bed.ask(frame(1, 101)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    assert_eq!((judged(&bed), counted(&bed)), ([0, 1], 0));
+
+    let reports =
+        ["w0", "w1", "w2"].map(|name| (format!("http://{name}:8000"), one_rank_load(0, 0.1, 10.0)));
+    bed.loads
+        .send_replace(LoadSnapshot::from_loads_for_test(reports.into()));
+    let started = Instant::now();
+    while counted(&bed) < 3 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the task told no publication in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let answer = bed.ask(frame(2, 102)).await;
+    assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+    assert_eq!(judged(&bed), [1, 1]);
+
+    stop.send_replace(true);
+    timeout(Duration::from_secs(20), task.join_next())
+        .await
+        .expect("the task ends within 20 s of its stop")
+        .expect("one task")
+        .expect("it ended by itself");
+}
+
+/// A limit on prefill sends alone counts the prefill worker even without a load report.
+#[tokio::test]
+async fn a_pair_of_a_held_band_is_judged_at_a_controllers_decider() {
+    let load_limit = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
+    let bindings = r#"{ "plan": "pd-pair",
+                        "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+                      { "profile": "p" }"#;
+    let mut bed = bed(
+        Some(admitting("prefill", load_limit, bindings)),
+        true,
+        (2, 8),
+        [],
+    );
+    let answer = bed.ask(phased(frame(1, 101), proto::Phase::Prefill)).await;
+    assert!(matches!(outcome(&answer), Outcome::Pick(_)), "{answer:?}");
+    assert_eq!(judged(&bed), [1, 0]);
+}
+
+fn limiting_pairs() -> AppliedSpec {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "view": { "max_report_age_ms": 60000 },
+          "profiles": { "p": { "pick": "random" } },
+          "admissions": { "batch": {
+            "rate_limits": [{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]
+          } },
+          "bindings": [
+            { "plan": "pd-pair",
+              "profile": { "prefill": "p", "decode": "p" }, "admission": "batch" },
+            { "profile": "p" }
+          ]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let digest = document.digest().expect("the document digests");
+    AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+        .expect("a controller's catalog takes a rate limit")
+}
+
+/// The release of a withdrawn decode leaves the pair's charge with the chosen side.
+#[tokio::test]
+async fn a_decode_calls_issue_taken_back_leaves_its_pairs_word_chosen_again() {
+    let mut bed = bed(Some(limiting_pairs()), true, (1, 8), []);
+    let words = |bed: &Bed| {
+        bed.store.deciding(|world| {
+            let admitted = world.spec().engine().admitted();
+            let admitted = admitted.expect("an admission that is on");
+            (kept_words(admitted), chosen_words(admitted))
+        })
+    };
+    let mut asked = pair_frame(1, true);
+    asked.body_tokens = 40;
+    let answer = bed.ask(asked).await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("the prefill's lease").0;
+    let at = bed.script.taken;
+    let prefill = sent(Side::Prefill);
+    assert!(bed.store.dispatched(GATEWAY, LeaseId(id), prefill, at));
+    assert_eq!(words(&bed), (1, 1), "the decode stands chosen");
+    // The fence moves during the call, so the decider withdraws the newly issued decode.
+    let steps = [Step::At(Duration::ZERO), Step::At(FENCED)];
+    bed.script.steps.lock().extend(steps);
+    let answer = bed.ask(call(1, id)).await;
+    assert_eq!(busy(&answer), Reason::NotLeader);
+    assert_eq!(decode_on_file(&bed, id).0, LeaseState::Chosen);
+    assert_eq!(words(&bed), (1, 1), "chosen again, and its word with it");
+}

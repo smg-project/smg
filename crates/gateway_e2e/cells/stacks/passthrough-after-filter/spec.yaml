@@ -1,0 +1,7 @@
+# The picker takes the first worker of the list the overload verdict
+# leaves.
+apiVersion: smg.policy/v1
+profiles:
+  first:
+    filter: [has-capacity]
+    pick: passthrough

@@ -44,7 +44,10 @@ use crate::{
             output::{
                 decode_wire_output, SlimOutputLayout, TokenSpeedOutput, TokenSpeedWireOutput,
             },
-            request::{TokenSpeedRequestType, TokenizedGenerateReqInput},
+            request::{
+                supports_cache_session_id, TokenSpeedRequestType, TokenizedGenerateReqInput,
+                TOKENIZED_GENERATE_REQ_INPUT_TAG,
+            },
         },
         EngineBatch, EngineLoad, EngineProtocol, UtilityReply,
     },
@@ -62,6 +65,17 @@ pub fn wire_carries_control_calls(layouts: &BTreeMap<String, Vec<String>>) -> bo
 /// The TokenSpeed engine protocol: drives [`TokenizedGenerateReqInput`] over
 /// the shared ZMQ transport and decodes [`BatchTokenIDOutSlim`](output::BatchTokenIDOutSlim) back.
 pub struct TokenSpeedProtocol;
+
+impl TokenSpeedProtocol {
+    /// Whether this engine declares the request fields needed to send a cache
+    /// retention identity. Each intervening field must have its expected slot.
+    pub fn supports_cache_session_id(ready: &EngineCoreReadyResponse) -> bool {
+        ready
+            .positional_layouts
+            .get(TOKENIZED_GENERATE_REQ_INPUT_TAG)
+            .is_some_and(|fields| supports_cache_session_id(fields))
+    }
+}
 
 impl EngineProtocol for TokenSpeedProtocol {
     type Request = TokenizedGenerateReqInput;
@@ -106,6 +120,10 @@ impl EngineProtocol for TokenSpeedProtocol {
                 .is_none_or(|interval| interval <= 1)
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.rid)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.rid
     }
@@ -116,6 +134,10 @@ impl EngineProtocol for TokenSpeedProtocol {
         // dispatcher would (a disaggregated request by its room's residue, a
         // pinned one by its pin); `None` is the least-loaded selection.
         request.data_parallel_rank
+    }
+
+    fn stats_count_finishing() -> bool {
+        true
     }
 
     fn validate(_request: &Self::Request) -> Result<()> {
@@ -209,6 +231,7 @@ impl EngineProtocol for TokenSpeedProtocol {
             num_running: batch.num_running,
             num_waiting: batch.num_waiting,
             kv_cache_usage: batch.kv_active_pages as f64 / batch.kv_total_pages as f64,
+            active_kv_usage: None,
             num_resident_tokens: batch.num_resident_tokens,
             num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
         });
@@ -391,6 +414,20 @@ mod tests {
         let (payload, aux) = TokenSpeedProtocol::encode_add(&text, &Default::default()).unwrap();
         assert!(aux.is_empty());
         assert_eq!(payload, encode_msgpack(&text).unwrap());
+    }
+
+    #[test]
+    fn tagged_media_keeps_its_prefix_and_auxiliary_frames() {
+        let request = media_request();
+        let (original, aux) =
+            TokenSpeedProtocol::encode_add(&request, &Default::default()).unwrap();
+        let (tagged, tagged_aux) = request.encode_for_session("owner").unwrap();
+        assert_eq!(aux, tagged_aux);
+        let original = decode_value(&original).unwrap();
+        let tagged = decode_value(&tagged).unwrap();
+        let fields = tagged.as_array().unwrap();
+        assert_eq!(&fields[..23], original.as_array().unwrap());
+        assert_eq!(fields[23..], [Value::Nil, Value::Nil, Value::from("owner")]);
     }
 
     /// A payload that already addresses auxiliary frames (a caller's own

@@ -1,9 +1,9 @@
 //! The cases of a placement that owes its send under no lease
 //! ([`Placement::taken`]): under which documents a single request the
-//! placing call decides is issued no lease, over its bare facts and over
-//! the request the call made, that a count of sends is fed alike by a
-//! lease's dispatch and by such a placement's send, and what the placement
-//! answers its host.
+//! placing call decides is issued no lease, over its bare facts, at a
+//! place one pick decides and over the request the call made, that a count
+//! of sends is fed alike by a lease's dispatch and by such a placement's
+//! send, and what the placement answers its host.
 
 use super::{
     bare::{leveled, stated, word_under, Noted},
@@ -67,10 +67,10 @@ fn heard_under(edit: impl FnOnce(&mut PolicySpec)) -> (&'static InProcess, Arc<N
 }
 
 /// Names the request's own id as the one source of a routing value of
-/// `document`'s first binding: a request under it states a key, so the
+/// `document`: a request under it states a key, so the
 /// call makes it, and its placement names the id.
 fn keyed_by_id(document: &mut PolicySpec) {
-    document.bindings[0].routing_key = Some(RoutingKeySpec {
+    document.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             rid: true,
             ..KeySourceSpec::default()
@@ -461,7 +461,7 @@ fn a_send_behind_a_removal_or_a_list_that_moved_is_counted_as_a_leases_dispatch(
 /// A send said behind a new document is counted in the document in force
 /// at the word, as a lease's dispatch is ([`InProcess::say`]): the
 /// placement keeps its engine's door and no document. The later document's
-/// profile has another text, so its count of sends is another object. It
+/// profile writes a report delay, so its count of sends is another object. It
 /// holds for a request decided over its bare facts and for one the call
 /// made.
 #[test]
@@ -477,7 +477,7 @@ fn a_send_said_behind_a_new_document_is_counted_in_the_document_in_force() {
         let mut next = PolicySpec::preset("power_of_two").expect("a built-in preset");
         next.generation = 2;
         let profile = next.profiles.get_mut("power_of_two");
-        profile.expect("the preset's profile").filter.reverse();
+        profile.expect("the preset's profile").sent_report_delay_ms = Some(60_000);
         let next = AppliedSpec::validate(&next).expect("the document validates");
         let applied = engine.apply(next);
         applied.expect("a number above the standing one");
@@ -572,14 +572,74 @@ fn a_placement_answers_its_host_alike_under_a_lease_and_under_none() {
     );
 }
 
+/// What a placement that owes its send under no lease states of its
+/// request's routing key ([`Placement::key_read`]): none. The word stands
+/// with a placement's lease, and no lease stands here. None was read
+/// either: a document that states a sessions rule takes a dispatch and a
+/// release of its own, so a count of sends is not all that takes a word
+/// of a lease there. The same picker under the sticky override leases the
+/// same request, and its placement states its key's source.
+#[test]
+fn a_placement_that_owes_its_send_under_no_lease_states_no_key() {
+    use crate::{
+        document::{PolicySettings, RoutingSettings},
+        tracking::KeyRead,
+    };
+    let engine = stock();
+    assert!(engine.standing_spec().engine().owes_sends_alone());
+    assert!(
+        bare_lease(engine).is_none(),
+        "the bare decision is issued no lease"
+    );
+    let members = PublishedList::new(pool(4));
+    let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+    let request = PlaceRequest {
+        headers: &headers,
+        request_id: Some("request-1"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    assert!(placement.owes_events(), "it owes its send");
+    assert_eq!(placement.key_read(), key_read::NO_KEY, "no lease, no word");
+    assert_eq!(placement.kept().key_read(), key_read::NO_KEY, "nor kept");
+
+    // The same picker under the sticky override: its rule takes a dispatch
+    // and a release, so the document owes no send alone and the bare
+    // decision is leased.
+    let mut settings = RoutingSettings {
+        policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+        ..RoutingSettings::default()
+    };
+    settings.routing_key_override.enabled = true;
+    let document = settings.policy_document();
+    let mut document = document.expect("the settings' document under the override");
+    document.generation = 1;
+    let ruled = hosted(engine_of(&document));
+    assert!(!ruled.standing_spec().engine().owes_sends_alone());
+    assert!(
+        bare_lease(ruled).is_some(),
+        "a sessions rule takes a word of the lease"
+    );
+    let placement = ruled.place(&request).expect("a placement");
+    assert_eq!(placement.key_read(), [KeyRead::HEADER, KeyRead::NONE]);
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let placement = ruled.place(&plain).expect("a placement");
+    assert_eq!(
+        placement.key_read(),
+        key_read::NO_KEY,
+        "no key, under the rule"
+    );
+}
+
 /// A single request the placing call makes is issued as its bare decision
 /// is. Under a document where a count of sends is all that takes a word of
-/// a lease, it holds no lease and takes no id of the engine's counter. The call makes a second attempt
-/// and a request that states a key under the `power_of_two` preset, and
-/// every request under the `least_load` and the `cache_aware` presets,
-/// whose places read a request made. Each send is counted once, with the
-/// tokens its request states. The engine's own entry, whose host holds the
-/// decision and no placement, keeps its lease under each.
+/// a lease, it holds no lease and takes no id of the engine's counter. The
+/// call makes a second attempt and a request that states a key under the
+/// `power_of_two` preset, and every request under the `least_load` and the
+/// `cache_aware` presets, whose places read a request made. Each send is
+/// counted once, with the tokens its request states. The engine's own
+/// entry, whose host holds the decision and no placement, keeps its lease
+/// under each.
 #[test]
 fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
     let tokens: Vec<u32> = (0..300).collect();
@@ -631,8 +691,8 @@ fn a_request_the_call_made_is_issued_no_lease_where_sends_alone_are_counted() {
 /// sessions rule's, then. A request decided beside a shadow profile keeps
 /// its lease under the preset as it stands: its issue is the whole
 /// decision's. Each lease's dispatch feeds the count once. A count that
-/// credits a send's remainder keeps no request's lease: the case of the
-/// uncached credit, at this file's end, holds it.
+/// credits a send's remainder no longer keeps a request's lease by itself:
+/// the case of the uncached credit, at this file's end, holds it.
 #[test]
 fn a_request_the_call_made_keeps_its_lease_under_every_other_document() {
     let sampled = stock_under(|document| document.explain.sample = 1);
@@ -745,17 +805,31 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
             due.is_none_or(|due| due <= Instant::now()),
             "past its deadline"
         );
-        // As the call's ask walks its decision.
+        // As the call's ask walks its decision: the request made hands the
+        // count of a decision that is issued no lease, and none of one
+        // whose lease carries it.
+        let of_decision = made.dated.micros_at(ago);
+        let kept = (!leased).then(|| engine.clock.micros(ago));
+        assert_eq!(of_decision, kept, "the count");
         let owes = |rank| {
             if loaded.document.owes_sends_alone {
-                owing(loaded, &again, ago, rank)
+                owing(loaded, &again, ago, of_decision, rank)
             } else {
                 Encoders::default()
             }
         };
         let sides = |target: &Target| Ok((Arc::clone(&list[target.position as usize]), None));
         let mut missed = Vec::new();
-        let walked = walk(loaded, &decided, later, ago, &mut missed, owes, sides);
+        let walked = walk(
+            loaded,
+            &decided,
+            later,
+            ago,
+            &mut missed,
+            owes,
+            |_| (),
+            sides,
+        );
         let mut placement = walked.expect("a pick").expect("a target");
         let now = || engine.clock.micros(Instant::now());
         let before = now();
@@ -782,6 +856,43 @@ fn a_send_said_past_a_leases_deadline_is_counted_under_a_lease_and_under_none() 
         guard.dispatched(Instant::now());
         guard.completed(&ok(), Instant::now());
         assert_eq!(counted_over(engine, &list).0[0], 2, "its late dispatch");
+    }
+}
+
+/// A request its call states keeps the instant of a decision that is
+/// issued no lease, with that instant's count on the engine's clock, and
+/// hands the count for that instant alone: over its bare facts, and over
+/// the request made. So the send its placement owes states the number a
+/// lease of the decision would carry, and a send owed at any other instant
+/// counts its own: ahead of a decision, and at an instant the decision did
+/// not read. A decision that keeps its lease keeps no count beside the
+/// request: the lease carries it.
+#[test]
+fn a_request_keeps_the_count_of_a_decision_that_is_issued_no_lease() {
+    for (engine, leased) in [(heard().0, true), (stock(), false)] {
+        for attempt in ATTEMPTS {
+            let list = pool(8);
+            let members = PublishedList::new(Arc::clone(&list));
+            let asked = attempted(&members, Prompt::NONE, attempt);
+            let ago = Instant::now().checked_sub(Duration::from_secs(6));
+            let ago = ago.expect("a clock six seconds old");
+            let loaded = engine.loaded();
+            let call = Call::default();
+            let made = Made::asked(loaded, &asked, &call);
+            assert_eq!(made.dated.micros_at(ago), None, "no decision yet");
+            let mut whole = None;
+            let alone = loaded.decide_into(&made, Some(&made), || made.plain(), || ago, &mut whole);
+            assert!(matches!(alone, Ok(None)), "a whole decision");
+            let (decided, _) = whole.expect("the decision");
+            assert_eq!(decided.lease.is_some(), leased, "attempt {attempt}");
+            let kept = (!leased).then(|| engine.clock.micros(ago));
+            assert_eq!(made.dated.micros_at(ago), kept, "attempt {attempt}");
+            assert_eq!(
+                made.dated.micros_at(Instant::now()),
+                None,
+                "another instant"
+            );
+        }
     }
 }
 
@@ -879,6 +990,80 @@ fn a_send_under_the_uncached_credit_holds_no_lease_and_counts_what_is_left() {
     }
 }
 
+/// A document of two counts of sends, one of which credits a send's
+/// remainder, counts a send that no lease states in both, each as it
+/// counts a lease's dispatch: the count that credits takes what is left to
+/// prefill, and the count with no floor takes the prompt whole. The second
+/// profile, `late`, has the preset's stages without the credit, under a
+/// time limit of its own and bound to a model no request asks for: it
+/// keeps a count of its own.
+#[test]
+fn a_send_under_no_lease_counts_whole_in_the_count_beside_one_that_credits() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::{
+        document::spec::{BindingSpec, Match},
+        engine::in_process::single::tests::lending,
+        stages::DEFAULT_MEAN_PREFILL_TOKENS,
+    };
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let mut late = document.profiles["cache_aware"].clone();
+    late.sent_ttl_ms = Some(60_000);
+    document.profiles.insert("late".into(), late);
+    // The credit is a word of the profile `cache_aware` alone.
+    credit(&mut document, true);
+    let elsewhere = BindingSpec {
+        matcher: Match {
+            model: "elsewhere".into(),
+            ..Match::default()
+        },
+        profile: Some("late".into()),
+        ..BindingSpec::default()
+    };
+    document.bindings.insert(0, elsewhere);
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let engine = hosted(lending(spec).0);
+    let owes = engine.loaded().document.owes_sends_alone;
+    assert!(owes, "a count alone takes a lease's word");
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let members = PublishedList::new(pool(2));
+    let entry = Entry::of(&tokens);
+    let request = stating(&members, &entry, None);
+    let send = || {
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement.id()
+    };
+    // Each count's tokens for a worker, with whether the count credits.
+    let read = |worker: WorkerId| -> Vec<(bool, u64)> {
+        let row = Candidate {
+            id: worker,
+            ..Candidate::default()
+        };
+        let spec = engine.standing_spec();
+        let counts = spec.engine().sent_credits.iter();
+        counts
+            .map(|count| {
+                let held = count.read(&RequestFacts::default(), &row);
+                (count.credits_remainder(), held.tokens)
+            })
+            .collect()
+    };
+    // The prompt's first send is a miss, and each count takes it whole.
+    let holder = send();
+    let first = read(holder);
+    assert_eq!(first.len(), 2, "a count a time limit");
+    assert_eq!(send(), holder, "the prompt goes back to its worker");
+    for ((credits, before), (_, after)) in first.into_iter().zip(read(holder)) {
+        let left = if credits {
+            DEFAULT_MEAN_PREFILL_TOKENS
+        } else {
+            PROMPT
+        };
+        assert_eq!(after - before, u64::from(left), "credits {credits}");
+    }
+}
+
 /// The `cache_aware` preset of `generation`, under a hash index where
 /// `hashed` ([`cache_aware_hashed`]'s document). Where `credits`, its
 /// `prefix-affinity` writes the uncached credit. Where `sample`, the
@@ -906,9 +1091,10 @@ fn cache_aware_of(generation: u64, hashed: bool, credits: bool, sample: bool) ->
 /// `hashed`, the documents stand under a hash index and the host lends its
 /// placement map ([`cache_aware_hashed`]): the pick states the holder's
 /// head where the first document writes the credit, and nothing under any
-/// other. Where `other`, the request's rule refuses the holder, and the
-/// walk takes another target of the same decision. The host writes the
-/// placement's statement off ahead of the send: a send states its own.
+/// other. Where `other`, the request's rule refuses the holder at its
+/// pick, and the walk takes another target of the same decision. The
+/// host writes the placement's statement off ahead of the send: a send
+/// states its own.
 fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: bool) -> u64 {
     use super::prompt_entry::{stating, Entry};
     use crate::engine::{
@@ -933,7 +1119,14 @@ fn said_behind_a_reload(hashed: bool, credits: [bool; 2], sample: bool, other: b
     first.sent(Side::Single);
     let holder = first.id();
 
-    let admits = |worker: &dyn Worker| worker_id(worker) != holder;
+    // The profile's stages order by their rows, so the rule is asked of
+    // the list's eight workers ahead of the decision: it takes each of
+    // them there, and refuses the holder at its pick.
+    let calls = Cell::new(0);
+    let admits = |worker: &dyn Worker| {
+        calls.set(calls.get() + 1);
+        calls.get() <= 8 || worker_id(worker) != holder
+    };
     let rule: Option<WorkerRule<'_>> = if other { Some(&admits) } else { None };
     let entry = Entry::of(&tokens);
     let second = engine.place(&stating(&members, &entry, rule));
@@ -1006,7 +1199,7 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
         "view":{"labels":["tier=gold"]},
         "profiles":{"live":{"filter":["healthy","not-overloaded","not-tried"],
                             "score":["least-load"],"pick":"best"}},
-        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"live"}]}"#;
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"live"}]}"#;
     let counting = holding(&serde_json::from_str(text).expect("a well-formed document"));
     for (engine, owes) in [(turned_among_gold(false), false), (counting, true)] {
         let words = engine.loaded().document;
@@ -1037,6 +1230,48 @@ fn a_labelled_bindings_request_owes_its_send_where_its_sends_are_counted() {
             assert_eq!(sent, went, "each send on the rank of its worker");
         }
     }
+}
+
+/// A place one pick decides owes its send where another profile of its
+/// document counts sends. The rotation's binding takes no word of a lease,
+/// and its workers' sends are the other profile's to read: the placement
+/// states each send, and the count takes it on the rank of the worker
+/// taken, as it takes a lease's dispatch. No id of the engine's counter is
+/// taken.
+#[test]
+fn a_place_beside_another_profiles_count_of_sends_owes_its_send() {
+    let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
+    let turns = PolicySpec::preset("round_robin").expect("a built-in preset");
+    document.generation = 1;
+    let mut plain = turns.bindings[0].clone();
+    "plain".clone_into(&mut plain.matcher.model);
+    document.profiles.extend(turns.profiles);
+    document.bindings.insert(0, plain);
+    let engine = hosted(engine_of(&document));
+    assert!(engine.loaded().document.owes_sends_alone);
+    let ids = || engine.leases.0.load(atomic::Ordering::Relaxed);
+    let before = ids();
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut went = [0_u64; 8];
+    for _ in 0..16 {
+        let request = PlaceRequest {
+            model: "plain",
+            ..stated(&members, Prompt::NONE)
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        assert!(placement.owes_events(), "its send is owed");
+        let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = list.iter().position(taken);
+        went[at.expect("a worker of the list")] += 1;
+        placement.sent(Side::Single);
+        placement.ended(Side::Single, ok());
+    }
+    assert_eq!(went, [2; 8], "the rotation's turns");
+    assert_eq!(ids(), before, "no id is taken");
+    let sent = |worker: &Arc<dyn Worker>| counted(engine, worker_id(worker.as_ref())).0[0];
+    let sent: Vec<u64> = list.iter().map(sent).collect();
+    assert_eq!(sent, went, "each send on the rank of its worker");
 }
 
 /// Under a hash index the placing call's send to a holder of the prompt's

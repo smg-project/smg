@@ -1491,7 +1491,7 @@ async fn continuations_preserve_inline_additional_tools() {
         stores.conversations.clone(),
         stores.conversation_items.clone(),
         stores.responses.clone(),
-        &turn_1_resp,
+        std::borrow::Cow::Borrowed(&turn_1_resp),
         &turn_1_req,
         None,
         None,

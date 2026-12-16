@@ -32,7 +32,7 @@ pub(crate) fn provider_of(spec: &WorkerSpec) -> Option<ProviderType> {
 
 /// Whether `spec` describes a third-party provider rather than a self-hosted
 /// engine: an explicit external runtime, a provider, or a known provider URL.
-fn targets_provider(spec: &WorkerSpec) -> bool {
+pub(crate) fn targets_provider(spec: &WorkerSpec) -> bool {
     spec.runtime_type == RuntimeType::External || provider_of(spec).is_some()
 }
 

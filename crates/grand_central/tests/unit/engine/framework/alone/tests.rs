@@ -1,5 +1,25 @@
-use super::*;
-use crate::document::spec::{PolicySpec, ProfileSpec, ShadowSpec};
+use super::{
+    super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
+    *,
+};
+use crate::{
+    document::spec::{PolicySpec, ProfileSpec, ShadowSpec},
+    engine::{
+        decision::Targets,
+        view::{Candidate, PoolFacts, RequestFacts},
+    },
+    stages::{
+        filters::{Healthy, NotOverloaded, NotTried},
+        scorers::tests::{candidate, kept},
+        Lifecycle,
+    },
+    tracking::lease::EventSet,
+};
+#[cfg(feature = "in-process")]
+use crate::{
+    document::spec::{ProfileNames, ScoreSpec},
+    engine::sticky_sessions::SessionVerdict,
+};
 
 const MODEL: &str = "model-a";
 
@@ -11,14 +31,12 @@ fn engine_of(document: &PolicySpec) -> Engine {
     document.validate().expect("the document validates")
 }
 
-/// The one profile of `name`'s preset.
 fn profile_of(name: &str) -> ProfileSpec {
     let profile = preset(name).profiles.into_values().next();
     profile.expect("the preset's profile")
 }
 
-/// `live`'s preset with the profile of `twin`'s named as its binding's
-/// shadow, under a name that sorts behind every preset's own.
+/// The shadow name sorts after the preset's own profile.
 fn shadowed_by(live: &str, twin: &str) -> PolicySpec {
     let mut document = preset(live);
     document.profiles.insert("twin".into(), profile_of(twin));
@@ -26,21 +44,16 @@ fn shadowed_by(live: &str, twin: &str) -> PolicySpec {
     document
 }
 
-/// `live`'s preset under the sessions rule of the `manual` preset.
 fn ruled(live: &str) -> PolicySpec {
     let mut document = preset(live);
     let manual = preset("manual");
     document.view.headers.clone_from(&manual.view.headers);
-    let rule = manual.bindings.into_iter().next();
-    document.bindings[0].sessions = rule.and_then(|binding| binding.sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     assert!(document.bindings[0].sessions.is_some(), "the preset's rule");
     document
 }
 
-/// A binding that names a shadow has each request decided whole, with
-/// its shadow profile beside it: one pick would run none. So its place
-/// is not one pick's, and both answers name the shadow. The same
-/// profile under a binding that names none is picked alone.
+/// One pick would skip the shadow, which runs alongside the live profile in a full decision.
 #[test]
 fn a_place_whose_binding_names_a_shadow_is_not_one_picks() {
     let mut document = shadowed_by("round_robin", "random");
@@ -73,9 +86,7 @@ fn a_place_whose_binding_names_a_shadow_is_not_one_picks() {
     assert!(matches!(unshadowed, Place::Alone(_)), "{unshadowed:?}");
 }
 
-/// A sessions rule pins a keyed request ahead of the profile, which one
-/// pick would step past. So a place under a rule is not one pick's,
-/// whichever picker its profile holds, and both answers name the rule.
+/// A sessions rule pins keyed requests before the profile runs, regardless of picker.
 #[test]
 fn a_place_whose_binding_states_a_sessions_rule_is_not_one_picks() {
     for profile in ["round_robin", "random", "passthrough"] {
@@ -103,9 +114,6 @@ fn a_place_whose_binding_states_a_sessions_rule_is_not_one_picks() {
     assert_eq!(said, "the binding's sessions rule");
 }
 
-/// A stage of the profile is named ahead of its binding: a place that
-/// names a stage says the same word under a sessions rule and under a
-/// shadow.
 #[test]
 fn a_stage_is_named_ahead_of_the_binding() {
     let plain = engine_of(&preset("power_of_two"));
@@ -125,13 +133,7 @@ fn a_stage_is_named_ahead_of_the_binding() {
     }
 }
 
-/// A scorer stands in the way of one pick at every place but a single
-/// request's, where it says it orders no row of such a request. `bucket`
-/// orders a prefill's rows alone. So its preset's place is one pick's for
-/// a single request, and at its prefill place the scorer orders. At a
-/// decode's and at an encode request's place the scorer says it orders
-/// nothing and stands in the way all the same: its word is taken at a
-/// single request's place alone. Both sides of a pair under it say so too.
+/// `bucket` orders only prefill rows. Only `Single` honors a scorer's claim to order no rows.
 #[test]
 fn a_scorer_that_orders_nothing_is_out_of_the_way_at_a_single_requests_place_alone() {
     let in_the_way = InTheWay::Scorer("bucket");
@@ -160,11 +162,7 @@ fn a_scorer_that_orders_nothing_is_out_of_the_way_at_a_single_requests_place_alo
     }
 }
 
-/// Every scorer of a profile is asked, not its first alone. A place is one
-/// pick's where none of them orders its rows: `bucket`'s profile, and the
-/// same profile with no scorer, whose picker draws among rows that all
-/// tie. Beside a scorer that orders, the answer names that scorer,
-/// ahead of `bucket` in the profile or behind it.
+/// Without a scorer all rows tie, so this picker can draw among them.
 #[test]
 fn the_first_scorer_that_orders_is_named_wherever_it_stands() {
     let with = |edit: &dyn Fn(&mut ProfileSpec)| {
@@ -186,9 +184,6 @@ fn the_first_scorer_that_orders_is_named_wherever_it_stands() {
     }
 }
 
-/// A pair's binding names a shadow a side. The place of the side that
-/// names one is not one pick's, and the other side's place says what
-/// it says with no shadow named.
 #[test]
 fn a_pairs_place_is_not_one_picks_on_the_side_that_names_a_shadow() {
     let pair = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -215,13 +210,7 @@ fn a_pairs_place_is_not_one_picks_on_the_side_that_names_a_shadow() {
     assert_eq!(prefill, plain.place_for(MODEL, Phase::Prefill));
 }
 
-/// One pick decides every single place of a document where it decides each
-/// binding's. The three presets one pick decides answer yes. One binding
-/// whose single place asks more answers no for the whole document: a
-/// scorer, a sessions rule and a shadow each ask more, and so does a
-/// second binding beside one that asks nothing more, whichever of the two
-/// is asked first. A pair's places are no single place: a document that
-/// plans pairs alone answers yes, though its sides score.
+/// `singles_alone` must hold for every single binding. It ignores pair sides even when they score.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_document_says_whether_one_pick_decides_each_single_place() {
@@ -234,8 +223,6 @@ fn a_document_says_whether_one_pick_decides_each_single_place() {
     let shadowed = engine_of(&shadowed_by("round_robin", "random"));
     assert!(!shadowed.singles_alone());
 
-    // Two bindings: the first names one model's place, the second every
-    // other model's. One of the two places scores.
     for (named, others) in [
         ("round_robin", "power_of_two"),
         ("power_of_two", "round_robin"),
@@ -260,12 +247,45 @@ fn a_document_says_whether_one_pick_decides_each_single_place() {
     assert!(engine.singles_alone(), "no single place");
 }
 
-/// A place decided whole runs the shadow its binding names in the same
-/// pass, over the same records. So a host has such a document decided
-/// whole only where it feeds what the shadow profile's stages declare
-/// too. Round robin asks nothing of a host. Under a shadow that reads
-/// the workers' load reports it asks for them, and under a shadow that
-/// reads a worker's record and no more it still asks nothing.
+/// At least one single place must allow one pick for every request. The rest must count as made.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_says_whether_one_pick_decides_a_single_place_and_the_others_are_made() {
+    // The key checks, bare draw and request match here rule out this shortcut when counting sends.
+    for profile in ["round_robin", "random", "passthrough"] {
+        let engine = engine_of(&preset(profile));
+        assert!(engine.singles_alone_or_made(), "{profile}");
+        let under_rule = engine_of(&ruled(profile));
+        assert!(!under_rule.singles_alone_or_made(), "{profile}: a key");
+    }
+    for profile in ["power_of_two", "cache_aware"] {
+        let engine = engine_of(&preset(profile));
+        assert!(!engine.singles_alone_or_made(), "{profile}: no pick");
+    }
+
+    // The cache scorer needs the prompt from a built request. The two-row draw uses bare facts.
+    let beside = |others: &str| {
+        let mut document = preset(others);
+        let turns = profile_of("round_robin");
+        document.profiles.insert("named".into(), turns);
+        let mut first = document.bindings[0].clone();
+        first.matcher.model = "alpha-*".to_owned();
+        first.profile = Some("named".into());
+        document.bindings.insert(0, first);
+        document
+    };
+    for (others, fits) in [("cache_aware", true), ("power_of_two", false)] {
+        let engine = engine_of(&beside(others));
+        assert_eq!(engine.singles_alone_or_made(), fits, "beside {others}");
+    }
+    let mut by_size = beside("cache_aware");
+    by_size.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
+    assert!(by_size.bindings[0].matcher.prompt_tokens.is_some());
+    let engine = engine_of(&by_size);
+    assert!(!engine.singles_alone_or_made(), "a match by the request");
+}
+
+/// The shadow shares the live pass's records, so the host must supply its declared inputs too.
 #[test]
 fn a_shadows_needs_are_held_to_what_a_host_feeds() {
     let nothing = Needs::default();
@@ -277,39 +297,30 @@ fn a_shadows_needs_are_held_to_what_a_host_feeds() {
     assert!(!engine.single_and_fed(nothing));
     assert!(engine.single_and_fed(declared));
 
+    // Reading just the worker record requires no extra input.
     let engine = engine_of(&shadowed_by("round_robin", "random"));
     assert!(engine.single_and_fed(nothing));
 }
 
-/// What the short path of an engine in a gateway's own process is answered
-/// of the model's single place under `document`: the place's profile, and
-/// what that path asks a request's maker ahead of the place's one pick.
+/// The in-process gateway can ask for the profile index and key checks before building a request.
+/// A caller asking for a picker alone cannot tell whether the request has a key.
 #[cfg(feature = "in-process")]
 fn short_path(document: &PolicySpec) -> Option<(AloneProfile, AloneAsks)> {
     engine_of(document).alone_for(MODEL, Phase::Single)
 }
 
-/// The `manual` preset with `assignment` as its rule's.
 #[cfg(feature = "in-process")]
 fn manual_under(assignment: Assignment) -> PolicySpec {
     let mut document = preset("manual");
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
 
-/// A profile whose picker leaves the placement to its binding's sessions
-/// rule is one pick's for a request that states no key of the rule, where
-/// the rule's assignment is `random`: the short path of an engine in a
-/// gateway's own process is answered so, with the place's profile by its
-/// position in the document. A caller that asks for picks of a picker
-/// alone cannot say whether a request states a key: both of its answers
-/// name the picker, as they did. A place nothing stands in the way of is
-/// every request's one pick.
+/// When the manual picker defers to its sessions rule, only `random` permits a keyless draw.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
-    // A spare profile ahead of the bound one: the bound is the second.
     let mut document = preset("manual");
     document
         .profiles
@@ -338,19 +349,13 @@ fn a_rule_of_assignment_random_leaves_a_request_with_no_key_to_one_pick() {
     }
 }
 
-/// One pick decides a request with no key under the assignment `random`
-/// alone. Under `min_load` and `min_group` the assignment reads every row
-/// the filters keep, and under `delegate` and under a binding that states
-/// no rule such a picker's profile reads them too. A shadow runs beside a
-/// whole decision, and a profile that leaves a health test out is no one
-/// pick's. The short path is answered no place under any of these, and a
-/// caller is named what stands in the way of each as before.
+/// `min_load` and `min_group` scan all survivors, as does `manual` with `delegate` or no rule.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_under_a_sessions_rule_is_one_picks() {
     let picker = InTheWay::Picker("manual");
     let mut unruled = preset("manual");
-    unruled.bindings[0].sessions = None;
+    unruled.set_rule(0, None);
     let mut unfiltered = preset("manual");
     let profile = unfiltered.profiles.get_mut("manual");
     profile.expect("the preset's profile").filter.remove(1);
@@ -378,22 +383,15 @@ fn no_other_place_under_a_sessions_rule_is_one_picks() {
     }
 }
 
-/// `live`'s preset under the `manual` preset's rule with `assignment`.
 #[cfg(feature = "in-process")]
 fn ruled_by(live: &str, assignment: Assignment) -> PolicySpec {
     let mut document = ruled(live);
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     rule.expect("the preset's rule").assignment = assignment;
     document
 }
 
-/// A place that one pick of its picker decides under no rule is one pick's
-/// under a sessions rule too, for a request that states no key of the
-/// rule: the rule places no such request, whatever its assignment. The
-/// short path is answered the place's profile and the word it asks the
-/// request's maker. A caller that asks for picks of a picker alone cannot
-/// say whether a request states a key: its answers name the rule, as they
-/// did, and the document's single places are not every request's.
+/// If one pick suffices without the rule, any assignment leaves keyless requests to that picker.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_sessions_rule_leaves_a_request_with_no_key_to_its_profiles_one_pick() {
@@ -406,35 +404,33 @@ fn a_sessions_rule_leaves_a_request_with_no_key_to_its_profiles_one_pick() {
     ];
     for profile in ["round_robin", "random", "passthrough"] {
         for assignment in assignments {
-            let document = ruled_by(profile, assignment);
-            let case = format!("{profile} under {assignment:?}");
-            assert_eq!(short_path(&document), asked, "{case}");
-            let engine = engine_of(&document);
-            let in_the_way = InTheWay::Sessions;
-            let place = engine.place_for(MODEL, Phase::Single);
-            assert_eq!(
-                place,
-                Place::NotAlone {
-                    profile,
-                    in_the_way
-                },
-                "{case}"
-            );
-            assert!(!engine.singles_alone(), "{case}");
+            let unscored = ruled_by(profile, assignment);
+            // These pickers ignore scores, so a scorer that only scores can be skipped.
+            let mut costed = unscored.clone();
+            let live = costed.profiles.get_mut(profile);
+            let cost = serde_json::from_str(COST).expect("a scorer");
+            live.expect("the live profile").score = vec![cost];
+            for (road, document) in [("no scorer", unscored), ("a scorer unasked", costed)] {
+                let case = format!("{profile} under {assignment:?}, {road}");
+                assert_eq!(short_path(&document), asked, "{case}");
+                let engine = engine_of(&document);
+                let in_the_way = InTheWay::Sessions;
+                let place = engine.place_for(MODEL, Phase::Single);
+                assert_eq!(
+                    place,
+                    Place::NotAlone {
+                        profile,
+                        in_the_way
+                    },
+                    "{case}"
+                );
+                assert!(!engine.singles_alone(), "{case}");
+            }
         }
     }
 }
 
-/// What asks more of a request with no key keeps a ruled place off the
-/// short path: a shadow runs beside a whole decision, and a canary
-/// decides the requests a fact of each draws. A profile whose stages ask
-/// more than one pick is named by its stage, under the rule as under
-/// none. A caller is named the rule or the stage, as before. A binding
-/// that matches by a fact of the request stands beside a rule over a
-/// catalog that says its host keys a request by its own binding. The
-/// short path is answered nothing for a model whose first binding asks
-/// such a fact. Its answer under a rule stands for a model whose first
-/// binding asks none: that place is every request's of the model.
+/// A canary uses a request fact that one pick would skip, even for a keyless request.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_ruled_place_that_asks_more_is_one_picks() {
@@ -462,28 +458,16 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
         assert_eq!(short_path(document), None, "{what}");
         assert_eq!(named(document, MODEL), Some(InTheWay::Sessions), "{what}");
     }
-    // A binding ahead that asks a fact of the request, with the rule on
-    // both. The stock table refuses the document. A catalog that says its
-    // host keys a request by its own binding takes it. There the short
-    // path is answered nothing for a model the asking binding names: each
-    // request of it is found its binding by its facts. A model that
-    // binding does not name is the ruled binding's whole, and the short
-    // path's answer under a rule stands for it.
+    // The bindings share a key, so both the default registry and one keying by binding accept them.
+    // Here only `chat-*` loses the shortcut because its first binding needs request facts.
     let mut sized = ruled_by("round_robin", delegate);
     let mut first = sized.bindings[0].clone();
     first.matcher.model = "chat-*".to_owned();
     first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
     assert!(first.matcher.prompt_tokens.is_some());
     sized.bindings.insert(0, first);
-    let refused = sized
-        .validate()
-        .map(|_| ())
-        .map_err(|refused| format!("{refused:?}"));
-    let beside = "a sessions rule in a document that matches by a fact of the request";
-    assert!(
-        refused.as_ref().is_err_and(|why| why.contains(beside)),
-        "{refused:?}"
-    );
+    let stock = sized.validate().map(|_| ());
+    assert!(stock.is_ok(), "{:?}", stock.err());
     let by_binding = crate::stages::StageRegistry::builtin().keying_by_binding();
     let taken = sized.validate_in(&by_binding, &[]);
     let engine = taken.expect("the catalog takes a rule beside a match");
@@ -497,7 +481,6 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
     );
     let asked = Some((AloneProfile(0), AloneAsks::SessionKeyByPicker));
     assert_eq!(engine.alone_for(MODEL, Phase::Single), asked);
-    // A profile whose stages ask more is named by its stage.
     for stage in ["power_of_two", "least_load"] {
         let ruled = ruled_by(stage, delegate);
         assert_eq!(short_path(&ruled), None, "{stage}");
@@ -508,60 +491,68 @@ fn no_ruled_place_that_asks_more_is_one_picks() {
     }
 }
 
-/// The profile of the `consistent_hashing` preset in `document`.
 #[cfg(feature = "in-process")]
 fn ring_of(document: &mut PolicySpec) -> &mut ProfileSpec {
     let profile = document.profiles.get_mut("consistent_hashing");
     profile.expect("the preset's profile")
 }
 
-/// A profile whose one scorer is the hash ring keyed by a key's own text,
-/// under the picker that takes the best score, is one pick's for a request
-/// that states no key the ring places by: the ring ranks no row for it.
-/// The short path of an engine in a gateway's own process is answered so,
-/// with the word that it asks for both of a request's keys. A caller that
-/// asks for picks of a picker alone cannot say whether a request states a
-/// key: both of its answers name the scorer, as they did.
+#[cfg(feature = "in-process")]
+fn ring_with_overload_veto() -> ScoreSpec {
+    serde_json::from_str(r#"{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}"#)
+        .expect("a ring that passes over an overloaded owner")
+}
+
+/// Only a caller that can ask about both keys knows when the ring ranks no row.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_plain_ring_alone_leaves_a_request_with_no_key_to_one_pick() {
-    let document = preset("consistent_hashing");
-    let engine = engine_of(&document);
+    let mut bare = preset("consistent_hashing");
+    ring_of(&mut bare).score = vec!["consistent-hash".into()];
+    let mut disabled = bare.clone();
+    ring_of(&mut disabled).score = vec![ring_with_overload_veto()];
     let in_the_way = InTheWay::Scorer("consistent-hash");
-    let place = engine.place_for(MODEL, Phase::Single);
-    assert_eq!(
-        place,
-        Place::NotAlone {
-            profile: "consistent_hashing",
-            in_the_way
-        }
-    );
-    let named = engine
-        .not_alone()
-        .map(|place| (place.phase, place.in_the_way));
-    assert_eq!(named, Some((Phase::Single, in_the_way)));
-    let asked = Some((AloneProfile(0), AloneAsks::RingKey));
-    assert_eq!(short_path(&document), asked);
+    for (what, document) in [
+        ("omitted", bare),
+        ("false", disabled),
+        ("true", preset("consistent_hashing")),
+    ] {
+        let engine = engine_of(&document);
+        let asked = Some((AloneProfile(0), AloneAsks::RingKey));
+        assert_eq!(engine.alone_for(MODEL, Phase::Single), asked, "{what}");
+        assert_eq!(
+            engine.place_for(MODEL, Phase::Single),
+            Place::NotAlone {
+                profile: "consistent_hashing",
+                in_the_way
+            },
+            "{what}"
+        );
+        let named = engine
+            .not_alone()
+            .map(|place| (place.phase, place.in_the_way));
+        assert_eq!(named, Some((Phase::Single, in_the_way)), "{what}");
+    }
 }
 
-/// One pick decides a request with no key under that one shape of profile
-/// alone, at a place that asks nothing beside it. A sessions rule places
-/// such a request by its assignment, a shadow runs beside a whole
-/// decision, and a canary decides a share of the requests. A profile that
-/// leaves a health test out is no one pick's. The
-/// prefix form keys a request by its prompt, a bounded load passes an
-/// owner over by every row's count, a second scorer orders the rows, and
-/// another picker than the one that takes the best score does not follow
-/// the ring. The short path is answered no place under any of these, and
-/// a caller is named what stands in the way of each as before.
+/// A keyless draw must respect the binding and the profile's own rules for ranking and picking.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_of_a_ring_is_one_picks() {
-    use crate::document::spec::{BoundedLoadParams, ConsistentHashParams, ScoreStage};
+    use crate::document::spec::{
+        BestParams, BestWithTemperatureParams, BoundedLoadParams, ConsistentHashParams, PickStage,
+        ScoreStage,
+    };
 
     let scorer = InTheWay::Scorer("consistent-hash");
     let mut unfiltered = preset("consistent_hashing");
     ring_of(&mut unfiltered).filter.remove(1);
+    let mut prefixed = preset("consistent_hashing");
+    let prefix = ConsistentHashParams {
+        prefix_tokens: Some(256),
+        ..ConsistentHashParams::default()
+    };
+    ring_of(&mut prefixed).score = vec![ScoreStage::ConsistentHash(prefix).into()];
     let mut bounded = preset("consistent_hashing");
     let rule = ConsistentHashParams {
         bounded_load: Some(BoundedLoadParams::default()),
@@ -569,44 +560,54 @@ fn no_other_place_of_a_ring_is_one_picks() {
     };
     ring_of(&mut bounded).score = vec![ScoreStage::ConsistentHash(rule).into()];
     let mut second = preset("consistent_hashing");
-    ring_of(&mut second).score.push("least-load".into());
-    // A rule beside a `routing_key` block takes its key from the block's
-    // sources and names no header of its own.
+    ring_of(&mut second).score = vec!["consistent-hash".into(), "least-load".into()];
+    // With `view.routing_key`, the rule must use its sources and name no headers of its own.
     let mut ruled = preset("consistent_hashing");
-    let rule = preset("manual").bindings.into_iter().next();
-    let mut rule = rule.and_then(|binding| binding.sessions);
+    let mut rule = preset("manual").rule(0).cloned();
     if let Some(rule) = rule.as_mut() {
         rule.sticky_header = String::new();
         rule.headers = Vec::new();
     }
     assert!(rule.is_some(), "the preset's rule");
-    ruled.bindings[0].sessions = rule;
+    ruled.set_rule(0, rule);
     let mut drawn = preset("consistent_hashing");
+    ring_of(&mut drawn).score = vec!["consistent-hash".into()];
+    let mut sampled = drawn.clone();
+    ring_of(&mut sampled).pick = PickStage::Best(BestParams { sample: 8 }).into();
+    let mut cold = drawn.clone();
+    let zero = BestWithTemperatureParams { temperature: 0.0 };
+    ring_of(&mut cold).pick = PickStage::BestWithTemperature(zero).into();
     ring_of(&mut drawn).pick = "random".into();
-    // A canary's profile decides a share of the binding's requests, each
-    // drawn by a fact one pick does not read.
     let mut canaried = preset("consistent_hashing");
     let next = profile_of("least_load");
     canaried.profiles.insert("next".into(), next);
     let canary = serde_json::json!({ "profile": "next", "percent": 5 });
     canaried.bindings[0].canary = serde_json::from_value(canary).ok();
     assert!(canaried.bindings[0].canary.is_some(), "the canary parses");
+    let mut mixed = canaried.clone();
+    let mut other = profile_of("consistent_hashing");
+    other.score = vec![ring_with_overload_veto()];
+    mixed.profiles.insert("next".into(), other);
     let places = [
-        ("a sessions rule", ruled, scorer),
+        ("a sessions rule can assign the request", ruled, scorer),
         (
-            "a shadow",
+            "a shadow needs a whole decision",
             shadowed_by("consistent_hashing", "random"),
             scorer,
         ),
         ("a canary", canaried, scorer),
+        ("a canary with a different overload setting", mixed, scorer),
         (
             "a health test left out",
             unfiltered,
             InTheWay::NoFilter("not-overloaded"),
         ),
         ("the prefix form", preset("prefix_hash"), scorer),
-        ("a bounded load", bounded, scorer),
-        ("a second scorer", second, scorer),
+        ("a prompt can supply a key", prefixed, scorer),
+        ("a load bound reads every worker's count", bounded, scorer),
+        ("a second scorer can break the tie", second, scorer),
+        ("sampled best", sampled, scorer),
+        ("zero temperature", cold, scorer),
         ("another picker", drawn, scorer),
     ];
     for (what, document, in_the_way) in &places {
@@ -621,25 +622,16 @@ fn no_other_place_of_a_ring_is_one_picks() {
     }
 }
 
-/// The profile of the `power_of_two` preset in `document`.
 #[cfg(feature = "in-process")]
 fn two_draws_of(document: &mut PolicySpec) -> &mut ProfileSpec {
     let profile = document.profiles.get_mut("power_of_two");
     profile.expect("the preset's profile")
 }
 
-/// The stages of the `power_of_two` preset read of a request its seed and
-/// the decision's instant alone: its picker draws two rows by the seed,
-/// and its scorer costs the rows it is handed. The place asks a whole
-/// decision of every request, so a caller that asks for picks of a picker
-/// alone is named the scorer by both of its answers, as it was. The short
-/// path of an engine in a gateway's own process is answered that no pick
-/// decides the place and that its decision reads no request made, with
-/// the place's profile by its position in the document.
+/// A full `power_of_two` decision needs only the draw seed and decision time from the request.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_place_whose_stages_read_no_request_is_decided_with_none_made() {
-    // A spare profile ahead of the bound one: the bound is the second.
     let mut document = preset("power_of_two");
     document
         .profiles
@@ -663,15 +655,7 @@ fn a_place_whose_stages_read_no_request_is_decided_with_none_made() {
     assert_eq!(short_path(&document), asked);
 }
 
-/// A whole decision reads no request made at that one kind of place alone.
-/// A stage that does not say what it reads is taken to read the request:
-/// the picker that compares its two draws by their counts first, the
-/// picker that takes the best score, and a second scorer. A sessions rule
-/// places by a key the request made states, a shadow decides behind a
-/// request made, and a canary draws its requests by a fact of each. A
-/// profile that leaves a health test out names the test. The short path
-/// is answered no place under any of these, and a caller is named what
-/// stands in the way of each as before.
+/// Assume stages with undeclared inputs need the request. The sessions rule needs it for the key.
 #[cfg(feature = "in-process")]
 #[test]
 fn no_other_place_is_decided_with_no_request_made() {
@@ -679,10 +663,11 @@ fn no_other_place_is_decided_with_no_request_made() {
 
     let scorer = InTheWay::Scorer("least-load");
     let counted = PolicySpec::power_of_two(PowerOfTwoMetric::Requests);
+    // `session-affinity` scores by the request's session without declaring what it reads.
     let mut second = preset("power_of_two");
     two_draws_of(&mut second)
         .score
-        .push("least-requests".into());
+        .push("session-affinity".into());
     let mut unfiltered = preset("power_of_two");
     two_draws_of(&mut unfiltered).filter.remove(1);
     let mut canaried = preset("power_of_two");
@@ -718,5 +703,786 @@ fn no_other_place_is_decided_with_no_request_made() {
             _ => None,
         };
         assert_eq!(named, Some(*in_the_way), "{what}: {place:?}");
+    }
+}
+
+/// The reason a shortcut fails and the profile edit that causes it.
+#[cfg(feature = "in-process")]
+type Undrawn = (&'static str, fn(&mut ProfileSpec));
+
+/// The first binding must name one profile. Its size-specific copy must precede the fallback.
+#[cfg(feature = "in-process")]
+fn sized(mut document: PolicySpec) -> PolicySpec {
+    let named = document.bindings[0]
+        .profile
+        .as_ref()
+        .and_then(ProfileNames::one);
+    let long = document.profiles[named.expect("a binding of one profile")].clone();
+    document.profiles.insert("long".into(), long);
+    let mut first = document.bindings[0].clone();
+    first.matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
+    assert!(first.matcher.prompt_tokens.is_some(), "the size parses");
+    first.profile = Some("long".into());
+    document.bindings.insert(0, first);
+    document
+}
+
+/// A request match must exist. Each single binding must then need only its profile's two-row draw.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_says_whether_each_single_place_is_drawn_but_for_its_match() {
+    let stock = engine_of(&preset("power_of_two"));
+    assert!(stock.singles_drawn(), "every request's draw");
+    assert!(!stock.singles_drawn_by_request(), "no request field");
+
+    let document = sized(preset("power_of_two"));
+    let engine = engine_of(&document);
+    assert!(engine.singles_drawn_by_request());
+    assert!(!engine.singles_drawn() && !engine.singles_alone());
+    let (profile, in_the_way) = ("long", InTheWay::RequestMatch);
+    assert_eq!(
+        engine.place_for(MODEL, Phase::Single),
+        Place::NotAlone {
+            profile,
+            in_the_way
+        }
+    );
+    let walked = engine
+        .not_alone()
+        .map(|place| (place.phase, place.in_the_way));
+    let scorer = InTheWay::Scorer("least-load");
+    assert_eq!(walked, Some((Phase::Single, scorer)));
+    assert_eq!(short_path(&document), None);
+    let drawn_by = |prompt_tokens| {
+        let facts = RequestFacts {
+            model: MODEL,
+            phase: Phase::Single,
+            prompt_tokens,
+            ..RequestFacts::default()
+        };
+        engine.drawn_profile_of(&facts).0
+    };
+    assert_eq!(drawn_by(8), Some(AloneProfile(0)), "long");
+    assert_eq!(drawn_by(7), Some(AloneProfile(1)), "the preset's own");
+
+    let ruled = sized(ruled("power_of_two"));
+    let mut turned = vec![("a sessions rule".to_owned(), ruled)];
+    let stages: [Undrawn; 5] = [
+        ("two draws compared by count first", |own| {
+            own.pick = "power-of-two-count-first".into();
+        }),
+        ("the best score's picker", |own| own.pick = "best".into()),
+        ("a picker that takes turns", |own| {
+            own.pick = "round-robin".into();
+        }),
+        ("a second scorer", |own| {
+            own.score.push("session-affinity".into());
+        }),
+        ("a health test left out", |own| {
+            own.filter.remove(1);
+        }),
+    ];
+    for name in ["long", "power_of_two"] {
+        for (what, edit) in stages {
+            let mut document = sized(preset("power_of_two"));
+            let own = document.profiles.get_mut(name);
+            edit(own.expect("a profile of the document"));
+            turned.push((format!("{what} under {name}"), document));
+        }
+    }
+    turned.extend(asking_more(&sized(preset("power_of_two"))));
+    let holding = taking();
+    for (what, document) in &turned {
+        let taken = document.validate_in(&holding, &[]);
+        let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
+        assert!(!engine.singles_drawn_by_request(), "{what}");
+        assert!(!engine.singles_drawn(), "{what}");
+    }
+}
+
+/// Early and full lookups must agree even on misses. Only table lookups lend a position.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_profile_found_ahead_is_the_one_a_decisions_lookup_finds() {
+    type Found = (Option<AloneProfile>, Option<usize>);
+    fn found(engine: &Engine, model: &str, prompt_tokens: u32) -> Found {
+        let facts = RequestFacts {
+            model,
+            phase: Phase::Single,
+            prompt_tokens,
+            ..RequestFacts::default()
+        };
+        let (ahead, lent) = engine.drawn_profile_of(&facts);
+        let decided = engine.resolve_of(&facts, facts.phase);
+        let decided = decided.map(|(_, index, _)| AloneProfile(index));
+        assert_eq!(ahead, decided, "{model} of {prompt_tokens} tokens");
+        (ahead, lent)
+    }
+    let mut asking = sized(preset("power_of_two"));
+    for binding in &mut asking.bindings {
+        MODEL.clone_into(&mut binding.matcher.model);
+    }
+    let mut walked = preset("power_of_two");
+    MODEL.clone_into(&mut walked.bindings[0].matcher.model);
+    // Enough exact model IDs force a table even without a request match.
+    let mut held = walked.clone();
+    for id in ["model-b", "model-c", "model-d", "model-e"] {
+        let mut other = held.bindings[0].clone();
+        id.clone_into(&mut other.matcher.model);
+        held.bindings.push(other);
+    }
+    held.profiles.insert("long".into(), profile_of("random"));
+    held.bindings[4].profile = Some("long".into());
+
+    let (long, own) = (Some(AloneProfile(0)), Some(AloneProfile(1)));
+    let engine = engine_of(&asking);
+    assert!(engine.by_model.is_some(), "a table that asks");
+    assert_eq!(found(&engine, MODEL, 8), (long, Some(0)), "long");
+    assert_eq!(found(&engine, MODEL, 7), (own, Some(1)), "its own");
+    assert_eq!(found(&engine, "model-z", 8), (None, Some(2)), "nobody's");
+
+    let engine = engine_of(&held);
+    assert!(engine.by_model.is_some(), "a table that holds its bindings");
+    assert_eq!(found(&engine, MODEL, 8), (own, Some(0)), "the first");
+    assert_eq!(found(&engine, "model-e", 8), (long, Some(4)), "long");
+    assert_eq!(found(&engine, "model-z", 8), (None, Some(5)), "nobody's");
+
+    let engine = engine_of(&walked);
+    assert!(engine.by_model.is_none(), "a document the engine walks");
+    assert_eq!(
+        found(&engine, MODEL, 8),
+        (Some(AloneProfile(0)), None),
+        "its one"
+    );
+    assert_eq!(found(&engine, "model-z", 8), (None, None), "nobody's");
+}
+
+/// For these size matches the worker list keeps bindings for the model and phase in spec order.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_models_own_bindings_find_what_the_lookup_of_every_binding_finds() {
+    type Found = (Option<AloneProfile>, Option<usize>);
+    fn found(engine: &Engine, model: &str, takers: &ModelTakers, prompt_tokens: u32) -> Found {
+        let facts = RequestFacts {
+            model,
+            phase: Phase::Single,
+            prompt_tokens,
+            ..RequestFacts::default()
+        };
+        let among = takers.found(&facts);
+        let looked = engine.drawn_profile_of(&facts);
+        assert_eq!(among, looked, "{model} of {prompt_tokens} tokens");
+        among
+    }
+    let mut asking = sized(preset("power_of_two"));
+    for binding in &mut asking.bindings {
+        MODEL.clone_into(&mut binding.matcher.model);
+    }
+    let plain = asking.bindings[1].clone();
+    let of = |id: &str| {
+        let mut other = plain.clone();
+        id.clone_into(&mut other.matcher.model);
+        other
+    };
+    let mut longest = plain.clone();
+    longest.matcher.prompt_tokens = serde_json::from_str(r#"{"min":16}"#).ok();
+    assert!(longest.matcher.prompt_tokens.is_some(), "the size parses");
+    asking.bindings.insert(0, longest);
+    asking.bindings.insert(0, of("model-b"));
+    asking.bindings.push(of("model-c"));
+    let engine = engine_of(&asking);
+    assert!(engine.matches_requests(), "two bindings ask a request");
+
+    let (long, stock) = (Some(AloneProfile(0)), Some(AloneProfile(1)));
+    let takers = |model: &str| engine.takers_of(model, Phase::Single);
+    let own = takers(MODEL).expect("a table that asks");
+    assert_eq!(own.places(), [1, 2, 3], "the model's three, in order");
+    let other = takers("model-b").expect("a table that asks");
+    assert_eq!(other.places(), [0], "model-b's one");
+    let nobodys = takers("model-z").expect("a table that asks");
+    assert!(nobodys.places().is_empty(), "no binding takes the model");
+
+    let model = |size| found(&engine, MODEL, &own, size);
+    assert_eq!(model(16), (stock, Some(1)), "the longest, ahead of long");
+    assert_eq!(model(15), (long, Some(2)), "long");
+    assert_eq!(model(8), (long, Some(2)), "long, at its bound");
+    assert_eq!(model(7), (stock, Some(3)), "the one that asks nothing");
+    let another = found(&engine, "model-b", &other, 16);
+    assert_eq!(another, (stock, Some(0)), "model-b's own");
+    let nobody = found(&engine, "model-z", &nobodys, 16);
+    assert_eq!(nobody, (None, Some(5)), "the place past the last binding");
+
+    // No request field: no bindings are kept, and the lookup alone answers.
+    let mut walked = preset("power_of_two");
+    MODEL.clone_into(&mut walked.bindings[0].matcher.model);
+    let mut held = walked.clone();
+    for id in ["model-b", "model-c", "model-d", "model-e"] {
+        let mut other = held.bindings[0].clone();
+        id.clone_into(&mut other.matcher.model);
+        held.bindings.push(other);
+    }
+    for (what, document) in [("walked", walked), ("held in a table", held)] {
+        let engine = engine_of(&document);
+        assert!(!engine.matches_requests(), "{what}");
+        assert_eq!(engine.takers_of(MODEL, Phase::Single), None, "{what}");
+    }
+}
+
+/// Requires two bindings. Each case adds one requirement beyond the match to either binding.
+#[cfg(feature = "in-process")]
+fn asking_more(document: &PolicySpec) -> Vec<(String, PolicySpec)> {
+    let mut turned = Vec::new();
+    for at in [0, 1] {
+        let mut shadowed = document.clone();
+        let twin = profile_of("random");
+        shadowed.profiles.insert("twin".into(), twin);
+        shadowed.bindings[at].shadow = Some(ShadowSpec::Profile("twin".into()));
+        turned.push((format!("a shadow on binding {at}"), shadowed));
+        let mut canaried = document.clone();
+        let next = profile_of("random");
+        canaried.profiles.insert("z_next".into(), next);
+        let canary = serde_json::json!({ "profile": "z_next", "percent": 5 });
+        canaried.bindings[at].canary = serde_json::from_value(canary).ok();
+        assert!(canaried.bindings[at].canary.is_some(), "the canary parses");
+        turned.push((format!("a canary on binding {at}"), canaried));
+        let mut labelled = document.clone();
+        labelled.view.labels = vec!["tier=gold".to_owned()];
+        labelled.bindings[at].labels = vec!["tier=gold".to_owned()];
+        turned.push((format!("a label on binding {at}"), labelled));
+        let load_limit = serde_json::json!({
+            "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        });
+        let limit = serde_json::json!({
+            "rate_limits": [{ "by": "admission", "requests_per_minute": 3 }],
+        });
+        for (what, written) in [
+            ("an admission's load limit", load_limit),
+            ("a limit", limit),
+        ] {
+            let mut admitted = document.clone();
+            let admission = serde_json::from_value(written);
+            let admission = admission.expect("a well-formed admission");
+            admitted.admissions.insert("batch".to_owned(), admission);
+            let named = serde_json::from_value(serde_json::json!("batch"));
+            admitted.bindings[at].admission = named.ok();
+            assert!(admitted.bindings[at].admission.is_some(), "its name parses");
+            turned.push((format!("{what} on binding {at}"), admitted));
+        }
+    }
+    turned
+}
+
+#[cfg(feature = "in-process")]
+fn taking() -> crate::stages::StageRegistry {
+    let stages = crate::stages::StageRegistry::builtin();
+    stages.holding_labels().keying_by_binding()
+}
+
+/// At least one single binding must match on request facts. One pick must then decide each single.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_document_says_whether_one_pick_decides_each_single_place_but_for_its_match() {
+    let in_the_way = InTheWay::RequestMatch;
+    for name in ["round_robin", "random", "passthrough"] {
+        let stock = engine_of(&preset(name));
+        assert!(
+            !stock.singles_alone_by_request(),
+            "{name}: no request field"
+        );
+
+        let document = sized(preset(name));
+        let engine = engine_of(&document);
+        assert!(engine.singles_alone_by_request(), "{name}");
+        let others = engine.singles_alone() || engine.singles_drawn_by_request();
+        assert!(!others, "{name}: the two other words");
+        let profile = "long";
+        assert_eq!(
+            engine.place_for(MODEL, Phase::Single),
+            Place::NotAlone {
+                profile,
+                in_the_way
+            },
+            "{name}"
+        );
+        let walked = engine
+            .not_alone()
+            .map(|place| (place.phase, place.in_the_way));
+        assert_eq!(walked, Some((Phase::Single, in_the_way)), "{name}");
+        assert_eq!(short_path(&document), None, "{name}");
+    }
+    let drawn = engine_of(&sized(preset("power_of_two")));
+    assert!(!drawn.singles_alone_by_request(), "a drawn place");
+
+    let paired = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut paired = paired.expect("the pair presets");
+    "pair-*".clone_into(&mut paired.bindings[0].matcher.model);
+    paired.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":8}"#).ok();
+    let single = preset("round_robin");
+    paired.profiles.extend(single.profiles);
+    paired.bindings.extend(single.bindings);
+    "single-*".clone_into(&mut paired.bindings[1].matcher.model);
+    let paired = paired.validate_in(&taking(), &[]);
+    let paired = paired.expect("the document validates");
+    assert!(paired.matches_requests(), "a pair's binding states a fact");
+    assert!(paired.singles_alone(), "every request's one pick");
+    assert!(!paired.singles_alone_by_request(), "no place by a match");
+
+    // Both bindings share one key. Even a rule on just the fallback blocks this shortcut.
+    let ruled = sized(ruled("round_robin"));
+    let mut turned = vec![("a sessions rule".to_owned(), ruled.clone())];
+    for at in [0, 1] {
+        let mut on_one = ruled.clone();
+        on_one.bindings[1 - at].sessions = None;
+        turned.push((format!("a sessions rule on binding {at} alone"), on_one));
+    }
+    let stages: [Undrawn; 3] = [
+        ("the best score's picker", |own| {
+            own.score.push("least-requests".into());
+            own.pick = "best".into();
+        }),
+        ("a draw of two rows", |own| {
+            own.score.push("least-load".into());
+            own.pick = "power-of-two".into();
+        }),
+        ("a health test left out", |own| {
+            own.filter.remove(1);
+        }),
+    ];
+    for name in ["long", "round_robin"] {
+        for (what, edit) in stages {
+            let mut document = sized(preset("round_robin"));
+            let own = document.profiles.get_mut(name);
+            edit(own.expect("a profile of the document"));
+            turned.push((format!("{what} under {name}"), document));
+        }
+    }
+    turned.extend(asking_more(&sized(preset("round_robin"))));
+    let holding = taking();
+    for (what, document) in &turned {
+        let taken = document.validate_in(&holding, &[]);
+        let engine = taken.unwrap_or_else(|refused| panic!("{what}: {refused:?}"));
+        assert!(!engine.singles_alone_by_request(), "{what}");
+        assert!(!engine.singles_alone(), "{what}");
+    }
+}
+
+/// Without send or signal terms the spec builds the variant of `least-cost` that only scores.
+const COST: &str = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+    "unreported":"missing-as-zero"}}"#;
+
+fn scored(picker: &str, score: &[&str]) -> PolicySpec {
+    let mut document = preset(picker);
+    let profile = document.profiles.get_mut(picker);
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &&str| serde_json::from_str(text).expect("a scorer");
+    profile.score = score.iter().map(stage).collect();
+    document
+}
+
+/// [`Engine::not_alone`] checks each binding's single phase first where present.
+/// For these specs it must agree with `place_for` on what blocks a single pick.
+fn in_the_way_of(document: &PolicySpec) -> Option<InTheWay> {
+    let engine = engine_of(document);
+    let walked = engine.not_alone();
+    let first = walked.map(|place| (place.phase, place.in_the_way));
+    match engine.place_for(MODEL, Phase::Single) {
+        Place::Alone(_) => {
+            let single = first.is_some_and(|(phase, _)| phase == Phase::Single);
+            assert!(!single, "the walk names no single request's place");
+            None
+        }
+        Place::NotAlone { in_the_way, .. } => {
+            let named = Some((Phase::Single, in_the_way));
+            assert_eq!(first, named, "the walk names it first");
+            Some(in_the_way)
+        }
+        place => panic!("a bound place, not {place:?}"),
+    }
+}
+
+#[test]
+fn round_robin_reads_no_score_and_leaves_a_scorer_that_only_scores_unasked() {
+    let document = scored("round_robin", &[COST]);
+    assert_eq!(in_the_way_of(&document), None);
+    let engine = engine_of(&document);
+    let walked = engine.not_alone();
+    let next = walked.map(|place| (place.phase, place.in_the_way));
+    let scorer = InTheWay::Scorer("least-cost");
+    assert_eq!(next, Some((Phase::Prefill, scorer)));
+}
+
+#[test]
+fn random_reads_no_score_and_leaves_a_scorer_that_only_scores_unasked() {
+    assert_eq!(in_the_way_of(&scored("random", &[COST])), None);
+}
+
+/// `passthrough` preserves the order of surviving workers, taking the first as its pick.
+#[test]
+fn passthrough_reads_no_score_and_leaves_a_scorer_that_only_scores_unasked() {
+    assert_eq!(in_the_way_of(&scored("passthrough", &[COST])), None);
+}
+
+/// Here `best` draws only among ties for the best score.
+#[test]
+fn best_reads_the_scores_so_the_same_scorer_stands_in_the_way() {
+    let document = scored("bucket", &[COST]);
+    let picker = &document.profiles["bucket"].pick;
+    assert_eq!(picker.name(), "best", "the preset's picker");
+    let named = Some(InTheWay::Scorer("least-cost"));
+    assert_eq!(in_the_way_of(&document), named);
+
+    let (rising, falling) = (
+        named_under("bucket", &RISING),
+        named_under("bucket", &FALLING),
+    );
+    assert_eq!(rising[0].first(), Some(&3), "the best of the rising row");
+    assert_eq!(falling[0].first(), Some(&0), "the best of the falling row");
+}
+
+const RISING: [f32; 4] = [0.1, 0.4, 0.7, 1.0];
+const FALLING: [f32; 4] = [1.0, 0.7, 0.4, 0.1];
+
+/// Build a fresh picker per score order so rotations start alike. Keep the seed fixed for draws.
+fn named_under(picker: &str, scores: &[f32; 4]) -> Vec<Vec<u32>> {
+    let engine = engine_of(&preset(picker));
+    let stage = &engine.profiles[0].picker;
+    let rows: Vec<Candidate> = (0..4).map(|row| candidate(row, 0)).collect();
+    let facts = RequestFacts {
+        seed: 7,
+        ..RequestFacts::default()
+    };
+    let named = |_| {
+        let mut out = Targets::new();
+        stage.pick(
+            &facts,
+            &rows,
+            &kept(4),
+            scores,
+            TieBand::NORMALIZED,
+            &mut out,
+        );
+        out.iter().map(|target| target.position).collect()
+    };
+    (0..3).map(named).collect()
+}
+
+/// A picker on [`PICKS_BY_NO_SCORE`] must choose the same workers regardless of scores.
+/// Otherwise skipping a scorer could change the decision.
+fn names_alike(picker: &str) {
+    let engine = engine_of(&preset(picker));
+    let name = engine.profiles[0].picker.name();
+    assert!(PICKS_BY_NO_SCORE.contains(&name), "{name} is listed");
+    let rising = named_under(picker, &RISING);
+    assert!(rising.iter().all(|named| !named.is_empty()), "{rising:?}");
+    assert_eq!(rising, named_under(picker, &FALLING), "{name}");
+}
+
+#[test]
+fn round_robin_names_the_same_workers_whatever_the_scores_say() {
+    names_alike("round_robin");
+}
+
+#[test]
+fn random_names_the_same_workers_whatever_the_scores_say() {
+    names_alike("random");
+}
+
+#[test]
+fn passthrough_names_the_same_workers_whatever_the_scores_say() {
+    names_alike("passthrough");
+}
+
+/// The two other variants of `least-cost` read the profile's send count or signal cells.
+#[test]
+fn least_cost_that_reads_a_send_or_a_signal_stands_in_the_way() {
+    let named = Some(InTheWay::Scorer("least-cost"));
+    let sends = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1,
+        "sent.requests":1000},"unreported":"missing-as-zero"}}"#;
+    assert_eq!(in_the_way_of(&scored("round_robin", &[sends])), named);
+
+    let signal = r#"{"least-cost":{"terms":{"signal.backlog":1},
+        "unreported":"missing-as-zero"}}"#;
+    let mut document = scored("round_robin", &[signal]);
+    let tokens = serde_json::from_str(r#"{"unit":"tokens"}"#).expect("a signal");
+    document.signals.insert("backlog".into(), tokens);
+    assert_eq!(in_the_way_of(&document), named);
+}
+
+/// `leave_unasked` skips scorers as a group. One unlisted scorer keeps even a listed one active.
+#[test]
+fn no_scorer_off_the_list_is_left_unasked() {
+    for picker in ["round_robin", "random", "passthrough"] {
+        let other = scored(picker, &[r#""least-requests""#]);
+        let named = Some(InTheWay::Scorer("least-requests"));
+        assert_eq!(in_the_way_of(&other), named, "{picker}");
+        let beside = scored(picker, &[COST, r#""least-requests""#]);
+        let named = Some(InTheWay::Scorer("least-cost"));
+        assert_eq!(in_the_way_of(&beside), named, "{picker}");
+    }
+}
+
+#[test]
+fn a_scorer_is_left_unasked_at_a_single_requests_place_alone() {
+    let pair = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut pair = pair.expect("the pair presets");
+    for profile in pair.profiles.values_mut() {
+        profile.score = vec![serde_json::from_str(COST).expect("a scorer")];
+    }
+    let engine = engine_of(&pair);
+    for (phase, profile) in [(Phase::Prefill, "prefill"), (Phase::Decode, "decode")] {
+        let named = Place::NotAlone {
+            profile,
+            in_the_way: InTheWay::Scorer("least-cost"),
+        };
+        assert_eq!(engine.place_for(MODEL, phase), named, "{phase:?}");
+    }
+}
+
+/// A host stage can use a built-in name and inherit the defaults for methods it omits.
+#[derive(Debug)]
+struct Named(&'static str);
+
+impl Lifecycle for Named {}
+
+impl Picker for Named {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[Candidate],
+        _: &[u32],
+        _: &[f32],
+        _: TieBand,
+        _: &mut Targets,
+    ) {
+    }
+
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+}
+
+impl Scorer for Named {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+}
+
+/// `leave_unasked` needs the spec builder's guarantee because host stages can reuse built-in names.
+#[test]
+fn a_name_is_read_only_where_the_builder_says_whose_the_stages_are() {
+    let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
+    profile.filters = vec![
+        Box::new(Healthy),
+        Box::new(NotOverloaded),
+        Box::new(NotTried),
+    ];
+    let scorer = WeightedScorer::of(Box::new(Named("least-cost")), 1.0);
+    profile.scorers = vec![scorer];
+    let binding = Binding::of("*".to_owned(), 0);
+    let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+    let named = Place::NotAlone {
+        profile: "turns",
+        in_the_way: InTheWay::Scorer("least-cost"),
+    };
+    assert_eq!(engine.place_for(MODEL, Phase::Single), named);
+
+    // A send counter prevents skipping the profile's scorers even if their names match.
+    engine.leave_unasked(&[Some(0)]);
+    assert_eq!(engine.place_for(MODEL, Phase::Single), named);
+
+    engine.leave_unasked(&[None]);
+    let place = engine.place_for(MODEL, Phase::Single);
+    assert!(matches!(place, Place::Alone(_)), "{place:?}");
+}
+
+/// The scorer built from the spec must meet every condition for skipping it in `leave_unasked`.
+#[test]
+fn the_listed_scorer_says_each_word_that_puts_it_on_the_list() {
+    let engine = engine_of(&scored("round_robin", &[COST]));
+    let scorer = &engine.profiles[0].scorers[0].scorer;
+    assert_eq!(scorer.name(), "least-cost");
+    let lease = scorer.hears().intersects(EventSet::LEASE);
+    assert!(!lease, "it hears no lease");
+    assert!(
+        !scorer.refuses_by_reports(),
+        "it refuses no row by a report"
+    );
+    assert!(scorer.scope().is_none(), "it states no scope");
+    assert!(!scorer.owns(), "it owns no request");
+    assert!(!scorer.needs().signal_cells, "it reads no signal");
+}
+
+/// A per-key cap requires building each request to count it, even for a settled key.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_rule_of_assignment_random_with_no_cap_lets_a_pin_be_followed() {
+    let mut document = preset("manual");
+    assert!(engine_of(&document).follows_settled(), "the preset");
+    let rule = document.rule_mut(0);
+    rule.expect("the preset's rule").inflight_cap = 4;
+    assert!(!engine_of(&document).follows_settled(), "a cap");
+    // Following a pin here requires handling keyless requests without scanning every row.
+    let read = manual_under(Assignment::MinLoad);
+    assert!(!engine_of(&read).follows_settled(), "min_load");
+    let plain = preset("round_robin");
+    assert!(!engine_of(&plain).follows_settled(), "no rule");
+}
+
+/// The caller supplies the position and reports dispatch with the returned pin and renewal time.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_settled_keys_first_fit_pin_is_followed_and_the_key_renewed() {
+    let engine = engine_of(&preset("manual"));
+    let binding = engine.binding_at(0).expect("the preset's binding");
+    let rule = binding.sessions.as_ref().expect("the preset's rule");
+    let (key, id, table) = (Session::from_raw(7), WorkerId, &engine.sessions);
+    let mut reads = 0;
+    let seen = table.lookup(key, 10, rule);
+    let _ = table.claim(key, seen, id(2), 10, rule);
+    let stood = table.held(key);
+    let clock = || {
+        reads += 1;
+        20
+    };
+    // A claim or no fit leaves the full pass to decide, with no table update or clock read here.
+    let followed = engine.follow_settled(0, key, clock, |_| Some(0));
+    assert_eq!(followed, None, "a claim stands on the key");
+    assert_eq!(table.held(key), stood, "nothing is written");
+    table.dispatched(key, SessionVerdict::Claimed(id(2)), id(2), 10);
+    let stood = table.held(key);
+    let clock = || {
+        reads += 1;
+        20
+    };
+    assert_eq!(engine.follow_settled(0, key, clock, |_| None), None);
+    assert_eq!(table.held(key), stood, "no pin is fit: nothing is written");
+    assert_eq!(reads, 0, "no pin is followed: no clock is read");
+    // An hour on the key's end stands a sweep behind: the follow moves it.
+    let later = || 3_600_000_000;
+    let fit = |pin| (pin == id(2)).then_some(5);
+    let followed = engine.follow_settled(0, key, later, fit);
+    assert_eq!(
+        followed,
+        Some((5, id(2), later())),
+        "the place, the pin, the instant"
+    );
+    assert_ne!(table.held(key), stood, "the follow renews the key");
+    table.dispatched(key, SessionVerdict::Pinned, id(3), later());
+    let pins = table.pins(key).expect("the key's pins");
+    assert!(pins.contains(&id(2)) && pins.contains(&id(3)), "{pins:?}");
+    let placed = |pin| {
+        pins.iter()
+            .position(|held| *held == pin)
+            .map(|at| at as u32)
+    };
+    let first = engine.follow_settled(0, key, later, placed);
+    assert_eq!(first, Some((0, pins[0], later())));
+    let second = |pin| placed(pin).filter(|&at| at == 1);
+    let second = engine.follow_settled(0, key, later, second);
+    assert_eq!(second, Some((1, pins[1], later())));
+
+    let mut document = preset("manual");
+    let rule = document.rule_mut(0);
+    rule.expect("the preset's rule").inflight_cap = 4;
+    let capped = engine_of(&document);
+    let binding = capped.binding_at(0).expect("the preset's binding");
+    let rule = binding.sessions.as_ref().expect("the preset's rule");
+    let table = &capped.sessions;
+    let seen = table.lookup(key, 10, rule);
+    let _ = table.claim(key, seen, id(2), 10, rule);
+    table.dispatched(key, SessionVerdict::Claimed(id(2)), id(2), 10);
+    let stood = table.held(key);
+    let clock = || {
+        reads += 1;
+        20
+    };
+    assert_eq!(capped.follow_settled(0, key, clock, |_| Some(0)), None);
+    assert_eq!(table.held(key), stood, "a cap: nothing is written");
+    assert_eq!(reads, 0, "a cap: no clock is read");
+}
+
+/// A `least-cost` scorer like [`Named`] except for the single behavior selected by its field.
+#[derive(Debug)]
+struct Says(&'static str);
+
+#[derive(Debug)]
+struct Idle;
+
+impl DecisionScope for Idle {
+    fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+
+    fn close(&self) {}
+}
+
+impl Lifecycle for Says {
+    fn hears(&self) -> EventSet {
+        if self.0 == "a lease" {
+            EventSet::LEASE
+        } else {
+            EventSet::NONE
+        }
+    }
+}
+
+impl Scorer for Says {
+    fn name(&self) -> &'static str {
+        "least-cost"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn refuses_by_reports(&self) -> bool {
+        self.0 == "a report"
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        (self.0 == "a scope").then_some(&Idle as &dyn DecisionScope)
+    }
+
+    fn owns(&self) -> bool {
+        self.0 == "a request"
+    }
+}
+
+/// Any of these four extra duties prevents `leave_unasked` from skipping even a listed scorer.
+#[test]
+fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
+    for word in ["a lease", "a report", "a scope", "a request"] {
+        let mut profile = Profile::of("turns".to_owned(), Box::new(Named("round-robin")));
+        profile.filters = vec![
+            Box::new(Healthy),
+            Box::new(NotOverloaded),
+            Box::new(NotTried),
+        ];
+        profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
+        let binding = Binding::of("*".to_owned(), 0);
+        let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
+        engine.leave_unasked(&[None]);
+        let place = engine.place_for(MODEL, Phase::Single);
+        assert!(!matches!(place, Place::Alone(_)), "{word}: {place:?}");
     }
 }

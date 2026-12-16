@@ -37,7 +37,7 @@ async fn streamed_payloads(spec: ChatResponseSpec) -> Vec<String> {
         weight_version: None,
     };
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
-    let response = Arc::new(processor(false))
+    let response = Arc::new(processor())
         .process_streaming_response(
             context::ExecutionResult::Single {
                 stream,

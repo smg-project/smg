@@ -9,7 +9,14 @@
 //! (`text`), else zero. A step is a request (`pick`), whether each worker is
 //! ready from here on (`ready`), a prefill worker that registers (`join`:
 //! it takes the next number, and the policy is handed every listed worker
-//! again, as the registration step does), or a worker that leaves (`leave`).
+//! again, as the registration step does), a worker that leaves (`leave`), or
+//! a worker's update that takes the row's model from it or gives it back
+//! (`unserve`, `serve`). An update runs no registration step, so the policy
+//! is handed nothing: its callers offer the worker no longer, or again
+//! behind the model's other workers, where the registry's list of a model
+//! puts a worker that serves it again. The registry's list of the prefill
+//! workers keeps the worker's place through an update, and the next
+//! registration step hands the policy the model's workers in that order.
 //! An answer is the worker's number: its place in the row's first listing,
 //! or the number it joined under.
 //!
@@ -121,6 +128,12 @@ enum Step {
     Join,
     /// The worker of this number leaves.
     Leave(usize),
+    /// The worker of this number is updated to serve another model: it
+    /// stays registered, and callers of the row's model offer it no longer.
+    Unserve(usize),
+    /// The worker of this number is updated to serve the row's model again:
+    /// its callers offer it behind the model's other workers.
+    Serve(usize),
 }
 
 /// A request of `tokens` token ids at `at_ms`.
@@ -208,6 +221,10 @@ struct Bed {
     /// Every worker the row ever numbered, and whether it left.
     workers: Vec<Arc<dyn Worker>>,
     gone: Vec<bool>,
+    /// Whether each worker serves another model for now, and the numbers
+    /// of the model's workers in the order its callers offer them.
+    away: Vec<bool>,
+    members: Vec<usize>,
     interval_ms: u64,
     /// The row's clock, and its first request's instant once it came.
     now_ms: u64,
@@ -227,6 +244,8 @@ impl Bed {
             pool,
             workers: (0..workers).map(|i| worker_of(&url(i), kind)).collect(),
             gone: vec![false; workers],
+            away: vec![false; workers],
+            members: (0..workers).collect(),
             interval_ms: config.bucket_adjust_interval_secs as u64 * 1_000,
             now_ms: 0,
             first_ms: None,
@@ -236,16 +255,28 @@ impl Bed {
         bed
     }
 
-    /// The workers that have not left, each with its number.
+    /// The model's workers in the registry's order, the one they registered
+    /// in, each with its number: the ones that have not left and serve the
+    /// model. A worker keeps its place there through an update.
     fn listed(&self) -> impl Iterator<Item = (usize, &Arc<dyn Worker>)> {
         self.workers
             .iter()
             .enumerate()
-            .filter(|(number, _)| !self.gone[*number])
+            .filter(|(number, _)| !self.gone[*number] && !self.away[*number])
     }
 
-    /// Hand the policy every prefill worker, as the registration step does
-    /// whenever one joins. A regular pool is never listed.
+    /// The same workers in the order a caller offers them, each with its
+    /// number: the registry's list of the model, where a worker that serves
+    /// the model again stands last.
+    fn offered(&self) -> impl Iterator<Item = (usize, &Arc<dyn Worker>)> {
+        self.members
+            .iter()
+            .map(|&number| (number, &self.workers[number]))
+    }
+
+    /// Hand the policy every prefill worker of the model, as the
+    /// registration step does whenever one joins. A regular pool is never
+    /// listed.
     fn list(&self) {
         if self.pool == Pool::Prefill {
             let workers: Vec<Arc<dyn Worker>> = self
@@ -308,24 +339,49 @@ impl Bed {
             Pool::Prefill => WorkerType::Prefill,
             Pool::Regular => WorkerType::Regular,
         };
+        self.members.push(self.workers.len());
         self.workers.push(worker_of(&url(self.workers.len()), kind));
         self.gone.push(false);
+        self.away.push(false);
         self.list();
     }
 
     fn leave(&mut self, number: usize) {
         assert!(!self.gone[number], "a worker leaves once");
         self.gone[number] = true;
+        self.members.retain(|&member| member != number);
         LoadBalancingPolicy::remove_worker(&self.policy, &url(number));
     }
 
+    /// An update takes the model from the worker. It runs no registration
+    /// step and removes no worker: the policy hears nothing.
+    fn unserve(&mut self, number: usize) {
+        assert!(
+            !self.gone[number] && !self.away[number],
+            "a worker of the model"
+        );
+        self.away[number] = true;
+        self.members.retain(|&member| member != number);
+    }
+
+    /// An update gives the model back to the worker: the registry's list of
+    /// the model takes it last. The policy hears nothing here either.
+    fn serve(&mut self, number: usize) {
+        assert!(
+            !self.gone[number] && self.away[number],
+            "a worker that serves another model"
+        );
+        self.away[number] = false;
+        self.members.push(number);
+    }
+
     /// One request through the policy's selection, over the workers a
-    /// caller offers it: the ones that have not left, less the ones an
-    /// earlier attempt tried. The number of the worker it chose.
+    /// caller offers it: the model's own that have not left, less the ones
+    /// an earlier attempt tried. The number of the worker it chose.
     fn pick(&mut self, request: Request) -> usize {
         self.advance_to(request.at_ms);
         let (numbers, offered): (Vec<usize>, Vec<Arc<dyn Worker>>) = self
-            .listed()
+            .offered()
             .filter(|(number, _)| !request.tried.contains(number))
             .map(|(number, worker)| (number, Arc::clone(worker)))
             .unzip();
@@ -352,6 +408,8 @@ impl Bed {
                 Step::Ready(ready) => bed.ready(ready),
                 Step::Join => bed.join(),
                 Step::Leave(number) => bed.leave(*number),
+                Step::Unserve(number) => bed.unserve(*number),
+                Step::Serve(number) => bed.serve(*number),
             }
         }
         answers
@@ -642,11 +700,81 @@ fn listing_rows() -> Vec<Row> {
     ]
 }
 
+/// A worker's update that takes the model from it and gives it back, with a
+/// registration step behind it, between the two or not at all, and a model
+/// whose last worker left.
+fn model_rows() -> Vec<Row> {
+    let mut emptied = three_sizes();
+    emptied.extend([
+        Step::Leave(0),
+        Step::Leave(1),
+        Step::Join,
+        Step::Join,
+        sized(5_001, 1_000),
+        sized(5_001, 300),
+    ]);
+    vec![
+        row(
+            "a-worker-that-serves-its-model-again-takes-its-range-again",
+            STRICT,
+            3,
+            vec![
+                sized(0, 100),
+                Step::Unserve(0),
+                sized(0, 100),
+                sized(0, 1_500),
+                Step::Serve(0),
+                sized(0, 100),
+                sized(0, 1_500),
+                sized(0, 3_000),
+            ],
+        ),
+        row(
+            "a-worker-back-at-its-model-keeps-its-place-when-another-registers",
+            STRICT,
+            3,
+            vec![
+                sized(0, 100),
+                Step::Unserve(0),
+                Step::Serve(0),
+                Step::Join,
+                sized(0, 100),
+                sized(0, 1_500),
+                sized(0, 2_500),
+                sized(0, 3_500),
+            ],
+        ),
+        row(
+            "a-worker-away-at-a-registration-is-listed-no-longer",
+            STRICT,
+            3,
+            vec![
+                sized(0, 100),
+                Step::Unserve(0),
+                Step::Join,
+                sized(0, 100),
+                sized(0, 1_500),
+                sized(0, 3_000),
+                Step::Serve(0),
+                sized(0, 100),
+                sized(0, 3_500),
+            ],
+        ),
+        row(
+            "a-model-whose-last-worker-left-keeps-the-sizes-it-saw",
+            STRICT,
+            2,
+            emptied,
+        ),
+    ]
+}
+
 fn rows() -> Vec<Row> {
     let mut rows = range_rows();
     rows.extend(balance_rows());
     rows.extend(adjustment_rows());
     rows.extend(listing_rows());
+    rows.extend(model_rows());
     rows.push(drawn_row(
         "a-pool-nobody-listed-is-drawn-from",
         FLAGS,

@@ -1,0 +1,12 @@
+# The binding's own profile is own, and it decides every request: a
+# profile a request names in the header `x-smg-policy-profile` is ignored.
+apiVersion: smg.policy/v1
+profiles:
+  own:
+    pick: round-robin
+  other:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: own
+    override: locked

@@ -134,8 +134,9 @@ fn a_root_needs_a_controllers_address() {
     assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
-/// The follower dials through the crate's client, which this build takes:
-/// each case below reads past the refusal of a target that takes none.
+/// On a target that is neither Linux nor macOS the validator refuses a
+/// controller's address ahead of what the cases below read. So each of
+/// them stands on those two targets.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod followed_here {
     use super::*;
@@ -170,6 +171,41 @@ mod followed_here {
         ] {
             ConfigValidator::validate(&under(address))
                 .unwrap_or_else(|refused| panic!("{address:?}: {refused}"));
+        }
+    }
+
+    #[test]
+    fn a_gateway_accepts_a_list_of_controller_addresses() {
+        ConfigValidator::validate(&under("one:30100,two:30100")).expect("two replicas");
+
+        let addresses = "[::1]:443,controller:30100,127.0.0.1:30101";
+        let config = RouterConfig::builder()
+            .grand_central(true)
+            .maybe_grand_central_address(Some(addresses))
+            .maybe_grand_central_ca_cert_path(Some(ROOT))
+            .build()
+            .expect("one root for all three replicas");
+        let form = serde_json::to_value(config).expect("the configuration serializes");
+        assert_eq!(form["grand_central_address"], addresses);
+    }
+
+    #[test]
+    fn the_gateway_reports_the_first_invalid_entry_in_controller_addresses() {
+        for (list, position) in [
+            (",controller:30100", 1),
+            ("controller:30100,", 2),
+            ("one:30100,,two:30100", 2),
+            ("one,two:30100", 1),
+            ("one:30100,two:0,three:30100", 2),
+            ("one:30100,user@two:30100", 2),
+            ("one:30100,::1:443", 2),
+            ("one:30100,two:30100,three:65536,", 3),
+        ] {
+            let reason = refusal(&under(list));
+            assert!(
+                reason.contains(&format!("entry {position}")) && reason.contains("host:port"),
+                "{list:?}: {reason}"
+            );
         }
     }
 
@@ -213,6 +249,52 @@ mod followed_here {
             ..under(ADDRESS)
         };
         ConfigValidator::validate(&rooted).expect("the validator reads no file");
+    }
+}
+
+#[test]
+fn the_controller_answer_wait_reads_back_and_defaults_to_five_when_omitted() {
+    use crate::policies::PolicyRegistry;
+
+    let key = "grand_central_answer_wait_ms";
+    let mut file = serde_json::to_value(under(ADDRESS)).expect("a configuration");
+    assert_eq!(file[key], 5);
+    file.as_object_mut().expect("a map").remove(key);
+    let old: RouterConfig = serde_json::from_value(file.clone()).expect("an older file");
+    let wait = |config: &RouterConfig| PolicyRegistry::of_config(config).controller_answer_wait();
+    assert_eq!(wait(&old), Duration::from_millis(5));
+    for ms in [1, 37, 50] {
+        file[key] = ms.into();
+        let restored: RouterConfig = serde_json::from_value(file.clone()).expect("a custom wait");
+        assert_eq!(wait(&restored), Duration::from_millis(ms));
+        assert_eq!(serde_json::to_value(restored).expect("a map")[key], ms);
+    }
+}
+
+#[test]
+fn a_controller_answer_wait_outside_the_range_refuses_startup_even_without_an_address() {
+    let mut file = serde_json::to_value(RouterConfig::default()).expect("a configuration");
+    for wait in [i64::MIN, -1, 0, 51, i64::MAX] {
+        file["grand_central_answer_wait_ms"] = wait.into();
+        let config: RouterConfig = serde_json::from_value(file.clone()).expect("an integer wait");
+        let error = config.validate().expect_err("an invalid wait").to_string();
+        assert!(error.contains("grand_central_answer_wait_ms"), "{error}");
+        assert!(error.contains("1 to 50"), "{error}");
+    }
+}
+
+#[test]
+fn a_controller_answer_wait_that_cannot_be_read_as_an_integer_names_the_range() {
+    let key = "grand_central_answer_wait_ms";
+    let mut file = serde_json::to_value(RouterConfig::default()).expect("a configuration");
+    for wait in [serde_json::json!(u64::MAX), serde_json::json!(1.5)] {
+        file[key] = wait;
+        let read = serde_json::from_value::<RouterConfig>(file.clone());
+        let error = read
+            .expect_err("the wait must be a whole number")
+            .to_string();
+        assert!(error.contains(key), "{error}");
+        assert!(error.contains("1 to 50"), "{error}");
     }
 }
 

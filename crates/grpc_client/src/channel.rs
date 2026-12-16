@@ -44,16 +44,17 @@ use std::{
 
 use h2::{client, Reason, RecvStream, SendStream};
 use http_body::Frame;
+use smg_worker::worker::{EngineDial, GrpcSendPolicy};
 use tonic::{
     codegen::{
         http::{
-            header::{HeaderName, HeaderValue, USER_AGENT},
+            header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
-            Request, Response, Version,
+            HeaderMap, Request, Response, Version,
         },
         Body as _, Bytes, Service,
     },
-    ConnectError,
+    Code, ConnectError,
 };
 use tracing::{debug, info};
 
@@ -98,6 +99,7 @@ const USER_AGENT_VALUE: &str = concat!("smg-grpc-client/", env!("CARGO_PKG_VERSI
 #[derive(Clone)]
 pub struct Channel {
     shared: Arc<Shared>,
+    policy: Option<Arc<dyn GrpcSendPolicy>>,
 }
 
 /// The response's body: h2's receive stream as an HTTP body, each data
@@ -141,11 +143,23 @@ impl Service<Request<tonic::body::Body>> for Channel {
             .headers
             .entry(USER_AGENT)
             .or_insert(HeaderValue::from_static(USER_AGENT_VALUE));
+        if let Some(authorization) = &self.shared.authorization {
+            parts.headers.insert(AUTHORIZATION, authorization.clone());
+        }
         let request = Request::from_parts(parts, ());
         let ended = body.is_end_stream();
         let shared = Arc::clone(&self.shared);
+        let policy = self.policy.clone();
         Box::pin(async move {
             let mut connection = shared.ready().await?;
+            // A queued call or a retained client's Abort can outlive plaintext permission.
+            if let Some(policy) = policy {
+                policy.check().map_err(|reason| {
+                    let mut status = tonic::Status::unavailable(reason);
+                    status.set_source(Arc::new(PolicyRefusal(reason)));
+                    status
+                })?;
+            }
             let (response, stream) = connection
                 .requests
                 .send_request(request, ended)
@@ -180,7 +194,17 @@ pub async fn connect_channel_with_timeout(
     endpoint: &str,
     connect_timeout: Duration,
 ) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
-    let channel = Channel::unconnected(endpoint, connect_timeout)?;
+    connect_channel_with(endpoint, connect_timeout, &EngineDial::default()).await
+}
+
+/// Like [`connect_channel_with_timeout`], with one sensitive bearer header for every call.
+/// An empty key clears it. An invalid key fails before dialing without exposing the key.
+pub async fn connect_channel_with(
+    endpoint: &str,
+    connect_timeout: Duration,
+    dial: &EngineDial,
+) -> Result<Channel, Box<dyn std::error::Error + Send + Sync>> {
+    let channel = Channel::unconnected_with(endpoint, connect_timeout, dial)?;
     channel.shared.dial().await?;
     Ok(channel)
 }
@@ -230,16 +254,45 @@ pub fn keep_alive_timeout_status() -> tonic::Status {
     status
 }
 
-/// The message of `status` less the peer's address, when the status is the
-/// channel's own for a dial that failed: the peer refused, the connect ran
-/// into its timeout, the host did not resolve. The status itself names the
-/// peer, so the log line of a failed call says which worker it was; an
-/// answer to a client takes this form. `None` for every other status, the
-/// worker's own included.
+#[derive(Debug)]
+struct PolicyRefusal(&'static str);
+
+impl fmt::Display for PolicyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PolicyRefusal {}
+
+/// Only the local dial's policy can supply this source. An engine can send the same words.
+pub fn policy_refusal(status: &tonic::Status) -> Option<&'static str> {
+    sources(status).find_map(|error| error.downcast_ref::<PolicyRefusal>().map(|cause| cause.0))
+}
+
+/// A worker can echo the gateway's credential in a refusal, including in stream trailers.
+pub fn credential_refusal(code: Code) -> Option<&'static str> {
+    matches!(code, Code::Unauthenticated | Code::PermissionDenied)
+        .then_some("the worker refused the gateway's credentials")
+}
+
+fn redact_grpc_status(fields: &mut HeaderMap) -> bool {
+    let Some(status) = fields.get(&GRPC_STATUS) else {
+        return false;
+    };
+    if let Some(message) = credential_refusal(Code::from_bytes(status.as_bytes())) {
+        fields.insert("grpc-message", HeaderValue::from_static(message));
+        fields.remove("grpc-status-details-bin");
+    }
+    true
+}
+
+/// The client gets a local dial or policy failure without the peer address kept for logs.
 pub fn dial_failure_without_peer(status: &tonic::Status) -> Option<&str> {
     sources(status)
         .find_map(DialFailure::of)
         .map(DialFailure::without_peer)
+        .or_else(|| policy_refusal(status))
 }
 
 /// The errors behind `status`, the nearest first.
@@ -261,9 +314,15 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 
 // --- the channel's own machinery --------------------------------------------
 
-struct Shared {
+pub(crate) struct Shared {
     /// The `http://` origin: the scheme and authority of every call's URI.
     origin: Uri,
+    /// The worker's API key as every call's `authorization` header, made
+    /// once and marked sensitive (HPACK never indexes it, and its debug
+    /// form holds no part of it); `None` for a worker that states no key.
+    /// It replaces an `authorization` a call's own metadata carries: the
+    /// worker's key is the channel's.
+    authorization: Option<HeaderValue>,
     connect_timeout: Duration,
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
@@ -281,17 +340,28 @@ struct Shared {
 
 impl Channel {
     /// A channel to `endpoint` that dials on its first call.
+    #[cfg(test)]
     pub(crate) fn unconnected(endpoint: &str, connect_timeout: Duration) -> Result<Self, BoxError> {
-        let origin = origin_of(endpoint)?;
-        Ok(Self {
-            shared: Arc::new(Shared {
-                origin,
-                connect_timeout,
-                live: Mutex::new(None),
-                dial: tokio::sync::Mutex::new(None),
-                dials: AtomicU64::new(0),
-            }),
-        })
+        Self::unconnected_with(endpoint, connect_timeout, &EngineDial::default())
+    }
+
+    /// A channel to `endpoint` that dials on its first call, every call
+    /// carrying the API key of `dial`.
+    pub(crate) fn unconnected_with(
+        endpoint: &str,
+        connect_timeout: Duration,
+        dial: &EngineDial,
+    ) -> Result<Self, BoxError> {
+        let key = checked_key(dial)?.map(Arc::as_ref);
+        let shared = Shared::unconnected(endpoint, connect_timeout, key)?;
+        Ok(Self::from_shared(shared, dial))
+    }
+
+    pub(crate) fn from_shared(shared: Arc<Shared>, dial: &EngineDial) -> Self {
+        Self {
+            shared,
+            policy: dial.policy_guard().cloned(),
+        }
     }
 
     /// The peer as the diagnostics name it: host and port.
@@ -339,6 +409,28 @@ fn origin_of(endpoint: &str) -> Result<Uri, BoxError> {
     Ok(Uri::from_parts(parts)?)
 }
 
+const INVALID_KEY: &str = "the worker's API key is not a valid header value";
+
+pub(crate) fn checked_key(dial: &EngineDial) -> Result<Option<&Arc<str>>, &'static str> {
+    if dial.key_unsent() {
+        return Err(INVALID_KEY);
+    }
+    Ok(dial.shared_api_key())
+}
+
+/// `key` as an `authorization` header value, `Bearer KEY`, as an HTTP
+/// worker's key goes on every request to it, marked sensitive. The error
+/// names no part of the key.
+fn bearer(key: &str) -> Result<HeaderValue, BoxError> {
+    // A field value ends in no space or tab (RFC 9113 8.2.1).
+    if key.ends_with([' ', '\t']) {
+        return Err(INVALID_KEY.into());
+    }
+    let mut value = HeaderValue::try_from(format!("Bearer {key}")).map_err(|_| INVALID_KEY)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// What the diagnostics call `origin`'s peer: host and port, never the
 /// origin whole (a worker URL may carry userinfo, which no log line or
 /// error gets).
@@ -351,6 +443,21 @@ fn peer_of(origin: &Uri) -> String {
 }
 
 impl Shared {
+    pub(crate) fn unconnected(
+        endpoint: &str,
+        connect_timeout: Duration,
+        key: Option<&str>,
+    ) -> Result<Arc<Self>, BoxError> {
+        Ok(Arc::new(Self {
+            origin: origin_of(endpoint)?,
+            authorization: key.map(bearer).transpose()?,
+            connect_timeout,
+            live: Mutex::new(None),
+            dial: tokio::sync::Mutex::new(None),
+            dials: AtomicU64::new(0),
+        }))
+    }
+
     /// The connection the clones share, if there is one.
     fn live(&self) -> Option<Connection> {
         self.live
@@ -454,8 +561,8 @@ async fn exchange(
     })
     .await?
     .map_err(|e| end.failure(e))?;
-    let (parts, stream) = head.into_parts();
-    if stream.is_end_stream() || parts.headers.contains_key(&GRPC_STATUS) {
+    let (mut parts, stream) = head.into_parts();
+    if redact_grpc_status(&mut parts.headers) || stream.is_end_stream() {
         write = None;
     }
     Ok(Response::from_parts(parts, RecvBody { stream, write, end }))
@@ -476,12 +583,21 @@ fn stream_ended(error: impl fmt::Display) -> Unwritten {
     Unwritten::Stream
 }
 
+/// How much of the body's first data goes to h2 with no wait for send
+/// capacity: one DATA frame of the protocol's default size. h2 grants a
+/// stream no capacity before it has written the stream's HEADERS, so a
+/// wait there lets the connection write the HEADERS alone and the data in
+/// a second write; data handed over first goes out with the HEADERS in one
+/// write, still under the stream's window.
+const FIRST_DATA: usize = 16 * 1024;
+
 /// The request body's write to its stream, under the stream's send window:
 /// one DATA frame per message, the one the body ends with flagged as the
 /// stream's end (so a one-message body is one frame), the trailers last when
 /// the body has them. A future the call polls with the response head, and
 /// the response body after it when the head came first; it holds no
-/// reference, so it moves between the two.
+/// reference, so it moves between the two. Past its first [`FIRST_DATA`]
+/// bytes, the body waits for capacity.
 #[derive(Debug)]
 struct BodyWrite {
     stream: SendStream<Bytes>,
@@ -491,6 +607,8 @@ struct BodyWrite {
     next: Option<Option<Result<Frame<Bytes>, tonic::Status>>>,
     /// The data waiting for the window, and whether it ends the stream.
     pending: Option<(Bytes, bool)>,
+    /// Whether the body's first data went to h2 (with no wait).
+    started: bool,
 }
 
 impl BodyWrite {
@@ -500,6 +618,7 @@ impl BodyWrite {
             body,
             next: None,
             pending: None,
+            started: false,
         }
     }
 
@@ -527,18 +646,25 @@ impl Future for BodyWrite {
                         .send_data(Bytes::new(), *end)
                         .map_err(stream_ended)?;
                 } else {
-                    this.stream.reserve_capacity(data.len());
-                    let granted = match ready!(this.stream.poll_capacity(cx)) {
-                        Some(granted) => granted.map_err(stream_ended)?,
-                        // The send side closed under the write: the peer
-                        // reset the stream, or the connection failed. The
-                        // response says how.
-                        None => {
-                            return Poll::Ready(Err(match ready!(this.stream.poll_reset(cx)) {
-                                Ok(reason) => stream_ended(h2::Error::from(reason)),
-                                Err(e) => stream_ended(e),
-                            }));
+                    let granted = if this.started {
+                        this.stream.reserve_capacity(data.len());
+                        match ready!(this.stream.poll_capacity(cx)) {
+                            Some(granted) => granted.map_err(stream_ended)?,
+                            // The send side closed under the write: the peer
+                            // reset the stream, or the connection failed. The
+                            // response says how.
+                            None => {
+                                return Poll::Ready(Err(
+                                    match ready!(this.stream.poll_reset(cx)) {
+                                        Ok(reason) => stream_ended(h2::Error::from(reason)),
+                                        Err(e) => stream_ended(e),
+                                    },
+                                ));
+                            }
                         }
+                    } else {
+                        this.started = true;
+                        FIRST_DATA
                     };
                     let piece = data.split_to(granted.min(data.len()));
                     let finished = data.is_empty();
@@ -622,7 +748,10 @@ impl http_body::Body for RecvBody {
             return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         match ready!(this.stream.poll_trailers(cx)).map_err(|e| this.end.failure(e))? {
-            Some(trailers) => Poll::Ready(Some(Ok(Frame::trailers(trailers)))),
+            Some(mut trailers) => {
+                redact_grpc_status(&mut trailers);
+                Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+            }
             None => Poll::Ready(None),
         }
     }

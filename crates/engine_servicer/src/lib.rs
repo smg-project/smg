@@ -70,6 +70,7 @@ pub use engine_zmq_adapter::{
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq,
     SglangEncodeDispatcher,
 };
+pub use engine_zmq_client::codec::OpaqueValue;
 pub use error::ServicerError;
 use futures::Stream;
 pub use server::init_tracing;

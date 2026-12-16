@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use validator::ValidationError;
 
 use crate::{
-    common::{invalid, json_type_name},
+    common::{invalid, json_type_name, validate_stop_sequence_len},
     messages::{
         CreateMessageRequest, InputContent, InputContentBlock, InputMessage, MessageThread,
         MessagesBetas, Role, ThinkingConfig, Tool,
@@ -424,19 +424,33 @@ fn pending_ids_read() -> u64 {
     PENDING_IDS_READ.with(std::cell::Cell::get)
 }
 
-/// A stop sequence is matched against generated text, so it needs text.
+/// The most stop sequences a Messages request takes.
+const MAX_STOP_SEQUENCES: usize = 64;
+
+/// A stop sequence is matched against generated text, so it needs text; the
+/// stop matcher of a request holds every one, so their count and the length
+/// of each are bounded.
 fn validate_stop_sequences(sequences: Option<&[String]>) -> Result<(), ValidationError> {
-    if sequences
-        .unwrap_or_default()
-        .iter()
-        .any(|sequence| sequence.trim().is_empty())
-    {
+    let sequences = sequences.unwrap_or_default();
+    if sequences.len() > MAX_STOP_SEQUENCES {
+        return Err(invalid(
+            "too_many_stop_sequences",
+            format!(
+                "stop_sequences: at most {MAX_STOP_SEQUENCES} stop sequences are allowed, but \
+                 the request has {}",
+                sequences.len()
+            ),
+        ));
+    }
+    if sequences.iter().any(|sequence| sequence.trim().is_empty()) {
         return Err(invalid(
             "invalid_stop_sequence",
             "stop_sequences: each stop sequence must contain non-whitespace".to_owned(),
         ));
     }
-    Ok(())
+    sequences
+        .iter()
+        .try_for_each(|sequence| validate_stop_sequence_len("stop_sequences", sequence))
 }
 
 fn tool_name(tool: &Tool) -> Option<&str> {
@@ -915,6 +929,19 @@ mod tests {
         assert!(rejection(json!({"stop_sequences": ["   "]}))
             .contains("stop_sequences: each stop sequence must contain non-whitespace"));
         accepted(json!({"stop_sequences": ["END", " stop "]}));
+    }
+
+    #[test]
+    fn stop_sequences_are_bounded_in_count_and_length() {
+        accepted(json!({"stop_sequences": vec!["s".repeat(1024); 64]}));
+
+        assert!(rejection(json!({"stop_sequences": vec!["END"; 65]}))
+            .contains("stop_sequences: at most 64 stop sequences are allowed"));
+        assert!(
+            rejection(json!({"stop_sequences": ["END", "s".repeat(1025)]})).contains(
+                "Invalid 'stop_sequences': each stop sequence must be at most 1024 bytes"
+            )
+        );
     }
 
     fn custom_tool(name: &str) -> Value {

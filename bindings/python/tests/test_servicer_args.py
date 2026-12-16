@@ -71,7 +71,12 @@ REFUSED = [
     (
         "ipc_base_url",
         "/nonexistent/engine",
-        "invalid servicer config: ipc_base_url must be ipc://<path>",
+        "invalid servicer config: ipc_base_url must be ipc://<path> or tcp://<host>:<port>",
+    ),
+    (
+        "ipc_base_url",
+        "tcp://10.0.0.5:13345",
+        "invalid servicer config: handshake_address must match tcp:// ipc_base_url",
     ),
     (
         "handshake_address",
@@ -191,3 +196,258 @@ def test_every_class_serves_metrics_when_asked(server, tmp_path):
     finally:
         started.stop(timeout_secs=5.0)
     assert not started.running
+
+
+@pytest.mark.parametrize(
+    ("parallel_config", "engine_count", "message"),
+    [
+        (
+            {
+                "data_parallel_master_ip": "   ",
+                "data_parallel_master_port": 31005,
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config data_parallel_master_ip must not be empty",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 0,
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config data_parallel_master_port must be 1..65535, got 0",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 65536,
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config data_parallel_master_port must be 1..65535, got 65536",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": -1,
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config data_parallel_master_port must be 1..65535, got -1",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "data_parallel_size": 4,
+            },
+            2,
+            "parallel_config data_parallel_size (4) must match engine_count (2)",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "data_parallel_size": -1,
+            },
+            2,
+            "parallel_config data_parallel_size (-1) must match engine_count (2)",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [],
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config _data_parallel_master_port_list must not be empty",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [31001, 0],
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config _data_parallel_master_port_list ports must be 1..65535, got 0",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [31001, 65536],
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config _data_parallel_master_port_list ports must be 1..65535, got 65536",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [-1],
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config _data_parallel_master_port_list ports must be 1..65535, got -1",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_coord_store_port": 65536,
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config _coord_store_port must be 0..65535, got 65536",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_coord_store_port": -1,
+                "data_parallel_size": 2,
+            },
+            2,
+            "parallel_config _coord_store_port must be 0..65535, got -1",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 2**70,
+                "data_parallel_size": 2,
+            },
+            2,
+            f"parallel_config data_parallel_master_port must be 1..65535, got {2**70}",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [31001, 2**70],
+                "data_parallel_size": 2,
+            },
+            2,
+            f"parallel_config _data_parallel_master_port_list ports must be 1..65535, got {2**70}",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_coord_store_port": 2**70,
+                "data_parallel_size": 2,
+            },
+            2,
+            f"parallel_config _coord_store_port must be 0..65535, got {2**70}",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "data_parallel_size": 2**70,
+            },
+            2,
+            f"parallel_config data_parallel_size ({2**70}) must match engine_count (2)",
+        ),
+    ],
+)
+def test_vllm_parallel_config_refuses_invalid_rendezvous(parallel_config, engine_count, message):
+    """Invalid DP rendezvous fields are refused with the offending field name."""
+    with pytest.raises(ValueError) as refused:
+        VllmGrpcServer(**GOOD, engine_count=engine_count, parallel_config=parallel_config)
+    assert str(refused.value) == message
+
+
+@pytest.mark.parametrize(
+    ("parallel_config", "message"),
+    [
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": "31005",
+                "data_parallel_size": 2,
+            },
+            "parallel_config data_parallel_master_port must be an int, got str",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": True,
+                "data_parallel_size": 2,
+            },
+            "parallel_config data_parallel_master_port must be an int, got bool",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [31001, "31002"],
+                "data_parallel_size": 2,
+            },
+            "parallel_config _data_parallel_master_port_list entry must be an int, got str",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_coord_store_port": False,
+                "data_parallel_size": 2,
+            },
+            "parallel_config _coord_store_port must be an int, got bool",
+        ),
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "data_parallel_size": True,
+            },
+            "parallel_config data_parallel_size must be an int, got bool",
+        ),
+    ],
+)
+def test_vllm_parallel_config_refuses_non_int_and_bool_fields(parallel_config, message):
+    """Non-int and bool values in numeric DP rendezvous fields raise a
+    field-named TypeError."""
+    with pytest.raises(TypeError) as refused:
+        VllmGrpcServer(**GOOD, engine_count=2, parallel_config=parallel_config)
+    assert str(refused.value) == message
+
+
+def test_vllm_parallel_config_accepts_minimal_and_full_rendezvous(tmp_path):
+    """Both the minimal 3-field rendezvous (older vLLM) and the full 5-field
+    rendezvous (with `_coord_store_port=0`) start cleanly."""
+    for idx, parallel_config in enumerate(
+        (
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "data_parallel_size": 2,
+            },
+            {
+                "data_parallel_master_ip": "10.0.0.5",
+                "data_parallel_master_port": 31005,
+                "_data_parallel_master_port_list": [31001, 31002],
+                "_coord_store_port": 0,
+                "data_parallel_size": 2,
+            },
+        )
+    ):
+        case_dir = tmp_path / f"case-{idx}"
+        case_dir.mkdir()
+        started = VllmGrpcServer(
+            "127.0.0.1:0",
+            f"ipc://{case_dir}/engine",
+            f"ipc://{case_dir}/handshake",
+            "/nonexistent/model",
+            engine_count=2,
+            parallel_config=parallel_config,
+            engine_startup_timeout_secs=60.0,
+        )
+        try:
+            assert started.running
+        finally:
+            started.stop(timeout_secs=5.0)

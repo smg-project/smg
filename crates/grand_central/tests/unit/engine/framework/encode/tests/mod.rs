@@ -1,7 +1,6 @@
-//! The encode side of a pair decision, over small pools built by hand: what
-//! the recorded sheet does not hold (a column of another length, a binding
-//! of another plan, the rows read back from the lists a decision reads,
-//! the affinity columns) and each gap by its stage.
+//! Hand-built pools cover cases missing from the recorded sheet, including mismatched
+//! columns, other plans and the affinity entries seen by stages. Both `pushing` and
+//! `prepared` default to encoders that do not accept references.
 
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -26,6 +25,8 @@ use crate::{
 
 mod bound_families;
 mod by_request;
+mod canary;
+mod canary_by_request;
 mod item_placement;
 mod lent_rings;
 mod masks;
@@ -38,16 +39,12 @@ mod sheds_and_declines;
 mod vision;
 mod wires;
 
-/// A profile of an engine no other engine shares yet, to change in a case.
 fn own(profile: &mut Arc<Profile>) -> &mut Profile {
     Arc::get_mut(profile).expect("a profile held once")
 }
 
-/// The engine's fold of each profile's filters, taken again from the
-/// profiles as they stand ([`RowTests::of`]). An engine takes the fold
-/// where it is built, and a pair's side asks it ahead of the stages: a
-/// case that changes a built engine's filters calls this behind the
-/// change, or the side is asked the filters the engine was built with.
+/// Call after changing a built engine's filters. Each pair side checks the cached
+/// filter tests before running the stages.
 fn refold(engine: &mut Engine) {
     use crate::stages::filters::RowTests;
 
@@ -55,8 +52,6 @@ fn refold(engine: &mut Engine) {
     engine.row_tests = engine.profiles.iter().map(fold).collect();
 }
 
-/// The document of [`engine`]: the `epd` plan with every side taking the row
-/// that holds fewer requests.
 fn document() -> PolicySpec {
     let mut spec = PolicySpec::epd_presets("power_of_two", "power_of_two", "power_of_two")
         .expect("the presets");
@@ -71,8 +66,6 @@ fn engine() -> Engine {
     document().validate().expect("the form validates")
 }
 
-/// A ready row of `role` at `at` in pair class `pair_class`, holding
-/// `in_flight` requests.
 fn row(at: u32, role: Role, pair_class: u32, in_flight: u32) -> Candidate {
     let id = match role {
         Role::Prefill => 1_000,
@@ -95,7 +88,6 @@ fn unready(row: Candidate) -> Candidate {
     }
 }
 
-/// An encoder's facts: its class, pushing, taking no references.
 fn pushing(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -104,7 +96,6 @@ fn pushing(class: u32) -> EncoderFacts {
     }
 }
 
-/// An encoder's facts: its class, taking a prepared input and no references.
 fn prepared(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -113,7 +104,6 @@ fn prepared(class: u32) -> EncoderFacts {
     }
 }
 
-/// One fleet and one request, decided.
 struct Bed {
     prefills: Vec<Candidate>,
     decodes: Vec<Candidate>,
@@ -123,8 +113,7 @@ struct Bed {
     prefill_affinity: Vec<AffinityFacts>,
     decode_affinity: Vec<AffinityFacts>,
     encode_affinity: Vec<AffinityFacts>,
-    /// Each pool's signal cells, one a row under one signal; empty for a
-    /// pool that is handed none.
+    /// One cell per row for a single signal in each pool. Empty means no cells supplied.
     prefill_cells: Vec<SignalCell>,
     decode_cells: Vec<SignalCell>,
     encode_cells: Vec<SignalCell>,
@@ -133,27 +122,21 @@ struct Bed {
     references: bool,
     decode_images: bool,
     images: u16,
-    /// The videos the request states beside its images; none until a case
-    /// states one.
+    /// Video count, zero by default.
     video: u16,
-    /// The wires the request's host states to the encode side; none until a
-    /// case states one.
+    /// Wire modes supplied by the host, none by default.
     wires: WireModes,
-    /// The ring the request's caller lends for the items; none until a case
-    /// lends one.
+    /// The caller may lend a ring for items. By default it lends none.
     ring: Option<Box<dyn LentRing>>,
-    /// The hard demand the encode side's constraints state, and what each
-    /// encoder states for one; none until a case states them.
+    /// Hard encode demand and each encoder's response, both absent by default.
     demands: Demands,
     stated: Vec<DemandFacts>,
-    /// Each encoder's limit of running requests, by its place; empty
-    /// until a case states them, and the pool then states no limit.
+    /// Running request limits by encoder position. The default empty list supplies no limit.
     limits: Vec<u32>,
 }
 
 impl Bed {
-    /// One prefill and one decode of pair class 1, one pushing encoder of
-    /// encode class 1 and a request of one item that carries an image.
+    /// One prefill and decode in pair class 1, a push encoder in encode class 1 and one image item.
     fn new() -> Self {
         Self {
             prefills: vec![row(0, Role::Prefill, 1, 0)],
@@ -181,7 +164,6 @@ impl Bed {
         }
     }
 
-    /// The request's facts and the pool's, as both entries are handed them.
     fn asked(&self) -> (RequestFacts<'static>, PoolFacts<'static>) {
         let facts = RequestFacts {
             model: "m",
@@ -209,7 +191,6 @@ impl Bed {
         }
     }
 
-    /// The pair entry's own answer over the bed's two pools.
     fn pair(&self, engine: &Engine) -> Decision {
         let (facts, pool) = self.asked();
         let cx = Constraints::default();
@@ -221,7 +202,6 @@ impl Bed {
         self.decide_asked(engine, &facts, &pool)
     }
 
-    /// The encode entry's answer to `facts` over the bed's pools.
     fn decide_asked(
         &self,
         engine: &Engine,
@@ -231,14 +211,12 @@ impl Bed {
         self.decide_asked_in(engine, facts, pool, &mut Scratch::new())
     }
 
-    /// The encode entry's answer over the bed's pools, made with `scratch`:
-    /// the scratch keeps the decision's word of the list it shed over.
+    /// Inspect `scratch.shed_over` for the list named by a shed, if any.
     fn decide_in(&self, engine: &Engine, scratch: &mut Scratch) -> Decision {
         let (facts, pool) = self.asked();
         self.decide_asked_in(engine, &facts, &pool, scratch).0
     }
 
-    /// [`Self::decide_asked`], made with `scratch`.
     fn decide_asked_in(
         &self,
         engine: &Engine,
@@ -301,7 +279,6 @@ impl Bed {
         self.decide_with(&engine())
     }
 
-    /// The stage a shed of this bed names.
     fn stage(&self) -> &'static str {
         match self.decide().0 {
             Decision::Shed(shed) => shed.emptied_by,
@@ -309,8 +286,7 @@ impl Bed {
         }
     }
 
-    /// The pick of this bed: the prefill's and the decode's rows, each
-    /// placed key's encoder row, and whether the one key was placed.
+    /// Prefill and decode positions, encoder positions by placed key, and whether `one` was placed.
     fn placed(&self) -> ((u32, u32), Vec<u32>, bool) {
         let (decision, placed) = self.decide();
         let Decision::Pick(Pick { targets, .. }) = decision else {
@@ -323,7 +299,6 @@ impl Bed {
     }
 }
 
-/// An encoder at `at` that holds `in_flight` requests, dialed on `wire`.
 fn dialed_on(wire: WireModes, at: u32, in_flight: u32) -> Candidate {
     Candidate {
         wire_modes: wire,
@@ -331,7 +306,6 @@ fn dialed_on(wire: WireModes, at: u32, in_flight: u32) -> Candidate {
     }
 }
 
-/// A hard filter that refuses one row, by its id.
 #[derive(Debug)]
 struct RefusesOne(WorkerId);
 
@@ -345,7 +319,6 @@ impl framework::Filter for RefusesOne {
     }
 }
 
-/// A row over its thresholds.
 fn overloaded(row: Candidate) -> Candidate {
     Candidate {
         health: Health {
@@ -356,7 +329,6 @@ fn overloaded(row: Candidate) -> Candidate {
     }
 }
 
-/// A filter that refuses every row under the key of hash 12.
 #[derive(Debug)]
 struct RefusesTheKey;
 
@@ -370,8 +342,7 @@ impl framework::Filter for RefusesTheKey {
     }
 }
 
-/// The bed's decision over `pools` under `facts` and each side's
-/// constraints: the prefill's, the decode's and the encode's.
+/// Pass `sides` in prefill, decode, encode order.
 fn decide_under(
     bed: &Bed,
     engine: &Engine,
@@ -382,8 +353,7 @@ fn decide_under(
     decide_under_in(bed, engine, facts, pools, sides, &mut Scratch::new())
 }
 
-/// [`decide_under`], made with `scratch`: the scratch keeps the decision's
-/// word of the list it shed over.
+/// Same side order as [`decide_under`]. The caller can inspect `scratch.shed_over`.
 fn decide_under_in(
     bed: &Bed,
     engine: &Engine,
@@ -424,7 +394,6 @@ fn decide_under_in(
     (decision, placed)
 }
 
-/// The reason and the stage of a shed.
 fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     match decision {
         Decision::Shed(shed) => (shed.reason, shed.emptied_by),
@@ -452,10 +421,7 @@ fn pair_of(decision: &Decision) -> (u32, u32) {
     )
 }
 
-/// What a stage was handed with one row it was asked: the request's phase,
-/// the row's place, the blocks of the row's entry of the affinity column
-/// (`None` where the column holds no entry for it), whether the request
-/// carries signal cells, and the mask.
+/// Stage inputs for one row. `blocks` is `None` when the affinity column has no entry for it.
 #[derive(Clone, Debug, PartialEq)]
 struct Noted {
     phase: Phase,
@@ -468,7 +434,6 @@ struct Noted {
 /// What [`NotesItsRows`] noted, in the order it was asked.
 type Notes = Arc<parking_lot::Mutex<Vec<Noted>>>;
 
-/// A filter that keeps every row and notes what it was handed with it.
 #[derive(Debug)]
 struct NotesItsRows {
     notes: Notes,
@@ -497,10 +462,8 @@ impl framework::Filter for NotesItsRows {
     }
 }
 
-/// Puts [`NotesItsRows`] on `engine`'s decode profile and on its encode
-/// profile, and answers what it notes. On the encode profile it is soft:
-/// the pass that opens the encoders asks the hard filters alone, so a key's
-/// run alone asks it there, over the encoders offered.
+/// The opening pass checks only hard filters. A soft encode filter therefore records
+/// only the rows seen by a key's run.
 fn noting(engine: &mut Engine) -> Notes {
     let notes = Notes::default();
     let binding = engine.binding("m", Phase::Prefill).expect("the binding");
@@ -523,7 +486,6 @@ fn noting(engine: &mut Engine) -> Notes {
     notes
 }
 
-/// What the stages of `phase` noted of each row they were asked.
 fn noted_under(notes: &Notes, phase: Phase) -> Vec<Noted> {
     let notes = notes.lock();
     let of_phase = notes.iter().filter(|note| note.phase == phase);

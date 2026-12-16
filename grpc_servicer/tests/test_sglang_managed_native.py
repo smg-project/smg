@@ -846,3 +846,504 @@ def test_managed_launcher_launch_wires_bootstrap_and_scheduler_metrics(monkeypat
     assert decode_launcher.scheduler_metrics is metrics_sentinel
     assert calls[0] == ("ranks", 5556, None)
     assert calls[1] == ("metrics", args)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_advertise_preserves_ready_response_struct_and_wire_payload(monkeypatch, role):
+    """AFTER hook on ready_response_for_scheduler must keep WireEngineCoreReadyResponse intact."""
+    msgspec = pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import zmq_msgpack as wire
+
+    verified = []
+    scheduler = SimpleNamespace(name=f"sched-{role}")
+    monkeypatch.setattr(plugin.native, "verify_contract", verified.append)
+    monkeypatch.setenv(plugin.ROLE_ENV, role)
+
+    original = wire.WireEngineCoreReadyResponse(
+        max_model_len=8192,
+        num_gpu_blocks=256,
+        block_size=16,
+        vllm_version="sglang-test",
+        data_parallel_size=4,
+        data_parallel_rank=2,
+    )
+    assert original.sglang_managed is None
+
+    advertised = plugin.advertise(original, scheduler)
+
+    assert verified == [scheduler]
+    assert isinstance(advertised, wire.WireEngineCoreReadyResponse)
+    assert original.sglang_managed is None
+    assert advertised.data_parallel_size == 4
+    assert advertised.data_parallel_rank == 2
+    assert advertised.max_model_len == 8192
+    expected_managed = {"version": 1, "role": role, "layout": plugin.native.LAYOUT}
+    assert advertised.sglang_managed == expected_managed
+
+    decoded = msgspec.msgpack.decode(wire.encode(advertised))
+    assert decoded["sglang_managed"] == expected_managed
+    assert decoded["data_parallel_size"] == 4
+    assert decoded["max_model_len"] == 8192
+
+    non_epd = msgspec.msgpack.decode(wire.encode(original))
+    assert non_epd["sglang_managed"] is None
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_advertise_ready_response_completes_zmq_msgpack_handshake(monkeypatch, role):
+    """Managed EPD ready response returned by advertise() must complete connect_msgpack_engine."""
+    import struct
+    import tempfile
+    import threading
+
+    msgspec = pytest.importorskip("msgspec")
+    zmq = pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import zmq_msgpack as wire
+
+    monkeypatch.setattr(plugin.native, "verify_contract", lambda _scheduler: None)
+    monkeypatch.setenv(plugin.ROLE_ENV, role)
+    monkeypatch.setattr(wire, "INIT_TIMEOUT_MS", 5_000)
+    monkeypatch.setattr(wire, "INIT_POLL_SLICE_MS", 100)
+
+    ready = plugin.advertise(
+        wire.WireEngineCoreReadyResponse(
+            max_model_len=4096,
+            num_gpu_blocks=100,
+            block_size=64,
+            vllm_version="sglang-test",
+            data_parallel_size=4,
+        ),
+        SimpleNamespace(),
+    )
+
+    context = zmq.Context()
+    handshake = input_sock = output_sock = None
+    thread = None
+    recv = None
+    outcome = {}
+    sender = wire.MsgpackSendSocket()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            handshake = context.socket(zmq.ROUTER)
+            handshake.bind("tcp://127.0.0.1:0")
+            handshake_addr = handshake.getsockopt_string(zmq.LAST_ENDPOINT)
+
+            input_sock = context.socket(zmq.ROUTER)
+            input_addr = f"ipc://{os.path.join(tmp, 'in.sock')}"
+            input_sock.bind(input_addr)
+
+            output_sock = context.socket(zmq.PULL)
+            output_addr = f"ipc://{os.path.join(tmp, 'out.sock')}"
+            output_sock.bind(output_addr)
+
+            def engine_side():
+                try:
+                    outcome["recv"] = wire.connect_msgpack_engine(
+                        context, handshake_addr, 3, ready, 1000, sender
+                    )
+                except BaseException as exc:
+                    outcome["error"] = exc
+
+            thread = threading.Thread(target=engine_side, daemon=True)
+            thread.start()
+
+            assert handshake.poll(5000), (
+                f"timed out waiting for HELLO (engine error: {outcome.get('error')!r})"
+            )
+            identity, hello_raw = handshake.recv_multipart()
+            hello = msgspec.msgpack.decode(hello_raw)
+            assert identity == struct.pack("<H", 3)
+            assert (hello["status"], hello["engine_count"]) == ("HELLO", 4)
+
+            init = wire.WireHandshakeInitMessage(
+                addresses=wire.WireHandshakeAddresses(inputs=[input_addr], outputs=[output_addr])
+            )
+            handshake.send_multipart([identity, wire.encode(init)])
+
+            assert handshake.poll(5000), "timed out waiting for READY"
+            identity2, ready_raw = handshake.recv_multipart()
+            ready_msg = msgspec.msgpack.decode(ready_raw)
+            assert identity2 == identity
+            assert (ready_msg["status"], ready_msg["engine_count"]) == ("READY", 4)
+
+            assert input_sock.poll(5000), "timed out waiting for registration"
+            reg_identity, reg_raw = input_sock.recv_multipart()
+            registration = msgspec.msgpack.decode(reg_raw)
+            assert reg_identity == identity
+            assert registration["max_model_len"] == 4096
+            assert registration["data_parallel_size"] == 4
+            assert registration["sglang_managed"] == {
+                "version": 1,
+                "role": role,
+                "layout": plugin.native.LAYOUT,
+            }
+
+            thread.join(timeout=10)
+            assert not thread.is_alive(), "connect_msgpack_engine thread hung"
+            assert "error" not in outcome, f"handshake failed: {outcome.get('error')!r}"
+            recv = outcome["recv"]
+    finally:
+        if thread is not None:
+            thread.join(timeout=10.0)
+        recv = recv or outcome.get("recv")
+        if recv is not None:
+            recv.close()
+        sender.close()
+        for sock in (handshake, input_sock, output_sock):
+            if sock is not None:
+                sock.close(linger=0)
+        if thread is None or not thread.is_alive():
+            # Thread has exited, so destroy() is thread-safe and also closes
+            # any DEALER socket still held by outcome["error"].__traceback__.
+            context.destroy(linger=0)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_managed_launcher_inherits_warmup_env_and_plans_text_only_stand_in(monkeypatch, role):
+    """Managed P/D inherits SMG_SGLANG_SERVICER_WARMUP and plans text-only stand-in warmup."""
+    from smg_grpc_servicer.sglang import epd_launcher, rust
+    from smg_grpc_servicer.sglang.warmup import WARMUP_ENV
+    from smg_grpc_servicer.warmup import plan_warmup
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    monkeypatch.setattr(
+        rust,
+        "media_warmup",
+        lambda *_args, **_kwargs: pytest.fail("managed P/D must not plan a media warmup step"),
+    )
+
+    monkeypatch.setattr("smg_grpc_servicer.sglang.warmup.standin_kv_freed", lambda: False)
+    managed = epd_launcher.launcher({"role": role})
+    assert managed.warmup_env == WARMUP_ENV
+
+    args = SimpleNamespace(
+        disaggregation_mode=role,
+        language_only=True,
+        encoder_only=False,
+        encoder_transfer_backend="mooncake",
+        dp_size=2,
+        enable_dp_attention=False,
+        attn_dp_size=1,
+        max_running_requests=16,
+        chunked_prefill_size=2048,
+        max_prefill_tokens=None,
+        context_length=4096,
+    )
+    facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
+
+    inputs = managed.warmup_inputs(args, facts)
+    assert inputs is not None
+    assert inputs.lone_leg_bootstrap == "2.2.2.2"
+    assert inputs.prefill_only is (role == "prefill")
+    assert inputs.media_leg is False
+    assert inputs.data_parallel_size == 2
+    assert managed.media is None
+
+    plan = plan_warmup(inputs, level="fast", nonce="abcd1234")
+    assert plan.steps
+    assert all(step.kind != "media" for step in plan.steps)
+    all_reqs = [req for step in plan.steps for req in step.requests]
+    assert all(not req.media for req in all_reqs)
+    assert all(req.lone_leg_bootstrap == "2.2.2.2" for req in all_reqs)
+    assert all(req.request_id.startswith("smg-warmup-abcd1234-") for req in all_reqs)
+    if role == "prefill":
+        assert len(plan.steps) == 1
+        assert [req.data_parallel_rank for req in plan.steps[0].requests] == [0, 1]
+        # Opting into SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP runs the full prefill
+        # ladder, multi-sequence prefill batches, logprob step, and second pass
+        # (still skipping the decode staircase and keeping media_leg off).
+        monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
+        monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
+        managed.prepare(args)
+        opted_inputs = managed.warmup_inputs(args, facts)
+        assert opted_inputs.prefill_only_step is True
+        assert opted_inputs.media_leg is False
+        opted_plan = plan_warmup(opted_inputs, level="fast", nonce="abcd1234")
+        assert not any(s.kind == "decode" for s in opted_plan.steps)
+        assert not any(s.kind == "media" for s in opted_plan.steps)
+        names = [s.name for s in opted_plan.steps]
+        assert "prefill 65 tokens" in names and "prefill 2048 tokens" in names
+        assert "prefill batch 4x64 tokens" in names and "prefill batch 4x65 tokens" in names
+        assert "prefill 8 tokens (logprob)" in names
+        assert all({r.data_parallel_rank for r in s.requests} == {0, 1} for s in opted_plan.steps)
+    else:
+        assert any(step.kind == "decode" for step in plan.steps)
+        assert any(step.kind == "prefill" for step in plan.steps)
+
+
+def test_managed_launcher_resolves_server_args_for_warmup_after_kv_events_default(monkeypatch):
+    """ManagedLauncher.warmup_inputs resolves unresolved server_args so resolved
+    chunked_prefill_size reaches the warm-up planner without sealing args before
+    kv_events_default."""
+    from smg_grpc_servicer.sglang import epd_launcher
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    monkeypatch.setattr(
+        sglang_warmup, "resolved_server_args", lambda args: getattr(args, "resolved", args)
+    )
+
+    class SealingArgs(SimpleNamespace):
+        def resolve_once(self):
+            assert self.kv_events_config is not None
+            self.resolved = SimpleNamespace(
+                disaggregation_mode="prefill", attn_dp_size=2, chunked_prefill_size=4096
+            )
+            self._resolution_finished = True
+
+    args = SealingArgs(
+        disaggregation_mode="prefill",
+        language_only=True,
+        dp_size=2,
+        enable_dp_attention=True,
+        chunked_prefill_size=8192,
+        kv_events_config=None,
+        port=30011,
+    )
+    facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
+
+    managed = epd_launcher.launcher({"role": "prefill"})
+    monkeypatch.delenv(managed.kv_events_env, raising=False)
+    # kv_events_default mutates kv_events_config while args are still unsealed.
+    assert managed.kv_events_default(args) is not None
+    assert args.kv_events_config is not None
+    assert not hasattr(args, "resolved")
+
+    inputs = managed.warmup_inputs(args, facts)
+    assert inputs is not None
+    assert inputs.max_num_batched_tokens == 4096
+    assert inputs.data_parallel_size == 2
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_managed_launcher_serve_wires_warmup_and_respects_off(monkeypatch, tmp_path, role):
+    """ManagedLauncher.serve holds readiness and passes warmup to supervise unless knob is off."""
+    import types
+
+    from smg_grpc_servicer import rust_lifecycle
+    from smg_grpc_servicer.sglang import epd_launcher, prepared_input, rust
+    from smg_grpc_servicer.sglang.warmup import WARMUP_ENV
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    monkeypatch.setattr(prepared_input, "supports_routing_labels", lambda: True)
+    monkeypatch.setenv(rust.HANDSHAKE_PORT_ENV, "24322")
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        rust.SglangLauncher,
+        "facts",
+        lambda self, args: {
+            "model_path": args.model_path,
+            "data_parallel_size": 1,
+            "is_generation": True,
+            "max_context_length": 4096,
+            "vocab_size": 32000,
+        },
+    )
+    monkeypatch.setattr(rust, "tokenizer_dir_for", lambda args: None)
+    monkeypatch.setattr(rust, "launch_scheduler_ranks", lambda *a, **kw: "engine")
+    monkeypatch.setattr(rust, "serve_scheduler_metrics", lambda *a, **kw: None)
+
+    def run_once(env_value):
+        if env_value is None:
+            monkeypatch.delenv(WARMUP_ENV, raising=False)
+        else:
+            monkeypatch.setenv(WARMUP_ENV, env_value)
+        captured = {}
+
+        class FakeServer:
+            def __init__(self, **kwargs):
+                self.address = kwargs["bind_address"]
+                self.ready_calls = []
+                captured["server_kwargs"] = kwargs
+                captured["server"] = self
+
+            def set_ready(self, ready: bool):
+                self.ready_calls.append(ready)
+
+        servicer = types.ModuleType("smg.servicer")
+        servicer.SglangGrpcServer = FakeServer
+        servicer.init_servicer_tracing = lambda *_a, **_kw: None
+        pkg = types.ModuleType("smg")
+        pkg.servicer = servicer
+        monkeypatch.setitem(sys.modules, "smg", pkg)
+        monkeypatch.setitem(sys.modules, "smg.servicer", servicer)
+
+        async def fake_supervise(server, engine, *, warmup=None, **_kwargs):
+            captured["warmup"] = warmup
+            return 0
+
+        monkeypatch.setattr(rust_lifecycle, "supervise", fake_supervise)
+        args = SimpleNamespace(
+            model_path="org/vlm",
+            tokenizer_path=None,
+            served_model_name="org/vlm",
+            host="127.0.0.1",
+            port=30011,
+            dp_size=1,
+            disaggregation_mode=role,
+            language_only=True,
+            encoder_only=False,
+            encoder_transfer_backend="mooncake",
+            max_running_requests=8,
+            chunked_prefill_size=2048,
+            max_prefill_tokens=None,
+            context_length=4096,
+            enable_metrics=False,
+        )
+        assert asyncio.run(epd_launcher.launcher({"role": role}).serve(args)) == 0
+        return captured
+
+    default_enabled = run_once(None)
+    assert callable(default_enabled["warmup"])
+    assert default_enabled["server"].ready_calls == [False]
+    default_nonce = default_enabled["server_kwargs"]["warmup_nonce"]
+    default_plan = default_enabled["warmup"].args[0]
+    assert default_plan.steps
+    assert all(
+        req.request_id.startswith(f"smg-warmup-{default_nonce}-")
+        for step in default_plan.steps
+        for req in step.requests
+    )
+
+    enabled = run_once("fast")
+    assert callable(enabled["warmup"])
+    assert enabled["server"].ready_calls == [False]
+    enabled_nonce = enabled["server_kwargs"]["warmup_nonce"]
+    enabled_plan = enabled["warmup"].args[0]
+    assert enabled_plan.steps
+    assert all(
+        req.request_id.startswith(f"smg-warmup-{enabled_nonce}-")
+        for step in enabled_plan.steps
+        for req in step.requests
+    )
+
+    disabled = run_once("off")
+    assert disabled["warmup"] is None
+    assert disabled["server"].ready_calls == []
+
+
+@pytest.mark.parametrize(
+    "dp_kwargs",
+    [
+        {"dp_size": 8, "enable_dp_attention": True, "attn_dp_size": None},
+        {"dp_size": 1, "enable_dp_attention": False, "attn_dp_size": 8},
+    ],
+    ids=["pinned-dp-attention", "rewritten-attn-dp"],
+)
+def test_managed_decode_attention_dp_scales_per_rank_warmup_window(monkeypatch, dp_kwargs):
+    """Managed decode warmup divides --max-running-requests across attention-DP ranks."""
+    from smg_grpc_servicer.sglang import epd_launcher
+    from smg_grpc_servicer.warmup import plan_warmup
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    managed = epd_launcher.launcher({"role": "decode"})
+    args = SimpleNamespace(
+        disaggregation_mode="decode",
+        language_only=True,
+        encoder_only=False,
+        encoder_transfer_backend="mooncake",
+        max_running_requests=128,
+        chunked_prefill_size=2048,
+        max_prefill_tokens=None,
+        context_length=4096,
+        **dp_kwargs,
+    )
+    facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
+
+    inputs = managed.warmup_inputs(args, facts)
+    assert inputs is not None
+    assert inputs.max_num_seqs == 16
+    assert inputs.data_parallel_size == 8
+
+    plan = plan_warmup(inputs, level="fast", nonce="abcd1234")
+    decode_steps = [step for step in plan.steps if step.kind == "decode"]
+    assert decode_steps
+    # Each attention-DP rank receives at most its 16-slot share per decode step.
+    for step in decode_steps:
+        per_rank_counts = {}
+        for req in step.requests:
+            per_rank_counts[req.data_parallel_rank] = (
+                per_rank_counts.get(req.data_parallel_rank, 0) + 1
+            )
+        assert max(per_rank_counts.values()) <= 16
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_managed_plugin_hooks_pass_stand_in_bootstrap_warmup_without_epd_transfer(
+    monkeypatch, role
+):
+    """Stand-in bootstrap text warmup bypasses managed envelope/export and cleanly releases."""
+    monkeypatch.setenv(plugin.ROLE_ENV, role)
+    sent_metadata = []
+
+    class FakeSender:
+        def send_multipart(self, frames, flags=0):
+            sent_metadata.append(frames)
+
+    monkeypatch.setattr(plugin, "_sender", FakeSender() if role == "prefill" else None)
+
+    recv_req = SimpleNamespace(
+        rid="smg-warmup-abcd1234-0",
+        input_ids=[1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008],
+        mm_inputs=None,
+        need_wait_for_mm_inputs=False,
+        input_embeds=None,
+        bootstrap_host="2.2.2.2",
+        bootstrap_port=None,
+        bootstrap_room=0,
+        sampling_params=SimpleNamespace(custom_params=None),
+    )
+    handled = []
+
+    def original_handle(scheduler, req, *args, **kwargs):
+        handled.append((req, kwargs))
+        return "handled"
+
+    assert plugin.prepare_request(original_handle, object(), recv_req) == "handled"
+    assert len(handled) == 1
+    assert "mm_input_error" not in handled[0][1]
+
+    if role == "prefill":
+        req = SimpleNamespace(
+            rid="smg-warmup-abcd1234-0",
+            multimodal_inputs=None,
+            need_wait_for_mm_inputs=False,
+            input_embeds=None,
+            bootstrap_host="2.2.2.2",
+            bootstrap_port=None,
+            bootstrap_room=0,
+            to_finish=None,
+            sampling_params=SimpleNamespace(custom_params=None),
+        )
+        queued = []
+        assert (
+            plugin.before_queue(lambda _s, r: queued.append(r) or "queued", object(), req)
+            == "queued"
+        )
+        assert queued == [req]
+        assert sent_metadata == []
+        assert not getattr(req, "_smg_managed_exported", False)
+        assert plugin.release_inflight_owners([req], object()) is None
+        assert plugin.release_aborted_prefill_owner(True, object(), req) is None
+        assert plugin.release_bootstrap_failure_owner(None, object(), req) is None

@@ -1,5 +1,5 @@
-//! The admission cursor per rank in front of the KV index (design 5.1, the
-//! KV index row; 5.4, a standby subscribes itself).
+//! The admission cursor per rank in front of the KV index (design 10.1, the
+//! cache index row: a standby subscribes itself).
 //!
 //! The cursor rules, per `(worker, rank)`: the first batch sets the cursor
 //! wherever it is; a contiguous batch applies; a batch at or below the cursor

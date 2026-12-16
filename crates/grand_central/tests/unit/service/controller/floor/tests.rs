@@ -1,5 +1,16 @@
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, UNIX_EPOCH},
+};
+
 use super::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_BELIEVED, FLOOR_REACH};
-use crate::service::{controller::election::tests::Said, elector::TERM_CEILING};
+use crate::service::{
+    controller::replication::election::tests::Said,
+    elector::{ElectionSettings, Elector, FileLease, MemoryLease, TERMS_FROM, TERM_CEILING},
+};
 
 impl Floors {
     /// The terms spent so far.
@@ -19,7 +30,77 @@ fn a_floor_is_believed_up_to_its_range_above_the_term_and_under_the_last_term() 
     let term = TERM_CEILING - 3;
     assert_eq!(unbelieved(TERM_CEILING - 2, term), None);
     let last = unbelieved(TERM_CEILING - 1, term).expect("the last term");
-    assert!(last.starts_with("term_floor is 16777215: "), "{last}");
+    assert!(last.starts_with("term_floor is 2147483647: "), "{last}");
+}
+
+#[test]
+fn a_floor_above_a_clock_term_is_taken_inside_the_range_and_refused_past_it() {
+    // A start in December 2026: about thirty million seconds past the date.
+    let term = 30_000_000;
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+    assert_eq!(unbelieved(term + FLOOR_BELIEVED, term), None);
+    assert_eq!(floors.say(term + 7, term), Told::Said);
+    assert_eq!(said.terms(), [term + 7]);
+    let far = unbelieved(term + FLOOR_BELIEVED + 1, term).expect("past the range");
+    assert!(far.starts_with("term_floor is 30065537: "), "{far}");
+}
+
+#[test]
+fn a_leader_that_needs_the_clock_rejects_a_floor_until_its_second_passes() {
+    let settings = ElectionSettings::default();
+    let lease = FileLease::new("lease");
+    let highest = 40 + FLOOR_BELIEVED;
+    let ahead = |first, retry_second| Told::Ahead {
+        first,
+        retry_second,
+    };
+    for (candidate, needs_clock) in [
+        (Elector::alone("lone", settings), true),
+        (
+            Elector::new(Box::new(MemoryLease::new()), "shared", settings),
+            true,
+        ),
+        (Elector::on_file(lease, "file".to_owned(), settings), false),
+    ] {
+        let mut elector = candidate.expect("valid settings");
+        let millis = Arc::new(AtomicU64::new(40_000));
+        let wall = Arc::clone(&millis);
+        elector
+            .starts_at(40, move || {
+                UNIX_EPOCH + TERMS_FROM + Duration::from_millis(wall.load(Ordering::Relaxed))
+            })
+            .expect("a start term");
+        let (door, heard) = Said::with_clock(elector.begin_serving().expect("serving"));
+        let floors = Floors::default();
+        floors.open(door);
+        for (at, floor, paced, file) in [
+            (47_999, 48, ahead(true, 49), Told::Said),
+            (47_999, 48, ahead(false, 49), Told::Kept),
+            (47_999, 47, ahead(false, 48), Told::Kept),
+            (47_999, 49, ahead(true, 50), Told::Said),
+            (47_999, 46, Told::Said, Told::Kept),
+            (48_000, 47, Told::Said, Told::Kept),
+            (50_000, 49, Told::Said, Told::Kept),
+            (50_000, highest, ahead(true, highest + 1), Told::Said),
+        ] {
+            millis.store(at, Ordering::Relaxed);
+            let before = floors.spent();
+            let expected = if needs_clock { paced } else { file };
+            assert_eq!(
+                floors.say(floor, 40),
+                expected,
+                "floor {floor} at {at} ms, needs clock {needs_clock}"
+            );
+            if expected == Told::Said {
+                assert_eq!(heard.terms(), [floor]);
+            } else {
+                assert!(heard.terms().is_empty());
+                assert_eq!(floors.spent(), before);
+            }
+        }
+    }
 }
 
 #[test]
@@ -81,7 +162,7 @@ fn a_floor_whose_take_would_pass_the_reach_is_refused_its_word() {
     let (door, said) = Said::door();
     floors.open(door);
     // The contract says the reach by its number.
-    assert_eq!(FLOOR_REACH, 8_388_608);
+    assert_eq!(FLOOR_REACH, 1_073_741_824);
     // The take after a floor is one above it: the floor under the reach
     // is the last a word moves the lease for.
     let term = FLOOR_REACH - 2;
@@ -123,8 +204,7 @@ fn the_floors_of_every_process_lifetime_stop_at_the_reach() {
             break;
         }
         lifetimes += 1;
-        // Sixteen budgets are every term: a mark that held none of
-        // these floors back ends the case here.
+        // The reach must stop rising floors before consecutive budgets exhaust all terms.
         assert!(
             lifetimes < TERM_CEILING / FLOORS_SPENT_MAX,
             "the floors of {lifetimes} lifetimes moved the lease to {term}"

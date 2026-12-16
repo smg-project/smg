@@ -13,5 +13,6 @@ pub mod kv_zmq;
 pub mod overrides;
 pub mod replay;
 pub mod script;
+mod stated_load;
 pub mod tls;
 pub mod zmq;

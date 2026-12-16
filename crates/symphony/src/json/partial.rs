@@ -7,7 +7,7 @@
 //! caller asks for complete strings only, left out together with its key. The byte count is always
 //! on a character boundary, so the caller can slice the input by it.
 //!
-//! Ported from `crates/tool_parser/src/partial_json.rs` (smg 897ef9a9) under ground rule 27. What
+//! Ported from the partial JSON reader at SMG commit `897ef9a9`. What
 //! changed in form: an error type of its own, the cursor's literal parsing shared by `true`,
 //! `false` and `null`, names and documentation (the original's `is_complete` has no caller here,
 //! since the prefix judge decides whole arguments itself, `Prefix::whole`). What changed in

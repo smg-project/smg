@@ -113,6 +113,7 @@ impl Bed {
                 rank: 0,
                 endpoint,
                 replay_endpoint: None,
+                topic: None,
             }],
             topic: "kv".to_string(),
             history_batches: DEFAULT_HISTORY_BATCHES,

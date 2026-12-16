@@ -17,13 +17,13 @@ use axum::{
 use tracing::{debug, error, info, warn};
 
 use super::{
-    webrtc_bridge::{BridgeSetupError, WebRtcBridge},
+    webrtc_bridge::{sha256_fingerprints_only, BridgeSetupError, WebRtcBridge},
     RealtimeLabels, RealtimeRegistry,
 };
 use crate::{
     error,
     header_utils::extract_auth_header,
-    metrics::{error_reason_for_refused_selection, metrics_labels, Metrics},
+    metrics::{metrics_labels, Metrics},
     upstream_body,
     worker::{redacted_url, ExternalWorker},
 };
@@ -281,7 +281,8 @@ fn parse_sdp(body: &Bytes, query_model: &str) -> Result<WebRtcParsedRequest, Res
     })
 }
 
-/// Validate and decode raw bytes as a valid SDP offer.
+/// Validate and decode raw bytes as a valid SDP offer, handed on with its
+/// `sha-256` fingerprint lines alone.
 fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
     let sdp = std::str::from_utf8(bytes)
         .map_err(|_| error::bad_request("invalid_sdp", "SDP is not valid UTF-8"))?;
@@ -294,7 +295,8 @@ fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
     // Full parse to reject malformed offers before any upstream work.
     str0m::change::SdpOffer::from_sdp_string(sdp)
         .map_err(|e| error::bad_request("invalid_sdp", format!("Malformed SDP offer: {e}")))?;
-    Ok(sdp.to_string())
+    sha256_fingerprints_only(sdp)
+        .ok_or_else(|| error::bad_request("invalid_sdp", "SDP offer names no sha-256 fingerprint"))
 }
 
 // ---------------------------------------------------------------------------
@@ -324,14 +326,11 @@ pub async fn handle_realtime_webrtc(
     let worker = match worker {
         Ok(w) => w,
         Err(response) => {
-            Metrics::record_router_error(
-                labels.router,
-                labels.backend,
+            labels.record_refused_selection(
                 metrics_labels::CONNECTION_WEBRTC,
                 &parsed.model,
                 metrics_labels::ENDPOINT_REALTIME,
-                metrics_labels::ERROR_NO_WORKERS,
-                error_reason_for_refused_selection(response.status()),
+                &response,
             );
             return response;
         }
@@ -448,16 +447,18 @@ async fn setup_and_spawn_bridge(
         "Creating WebRTC bridge ({label})"
     );
 
-    let (mut bridge, client_sdp_answer) = match WebRtcBridge::setup(
+    let http_client = worker.http_client();
+    let (mut bridge, client_sdp_answer) = match WebRtcBridge::setup_on_send(
         sdp_str,
         &upstream_url,
         auth_str,
         session_config,
         call_id.clone(),
-        worker.http_client(),
+        &http_client,
         bind_addr,
         stun_server,
         model,
+        || worker.on_send(),
     )
     .await
     {

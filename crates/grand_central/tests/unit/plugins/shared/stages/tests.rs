@@ -81,8 +81,7 @@ impl BoundPlugin for Quiet {
     fn observe_signal(&self, _: &Signal<'_>) {}
 }
 
-/// A bound plugin that answers no stage, counts the events it is told,
-/// by kind, and lists the stages its adapters say they bind it as.
+/// Records events and bindings but falls back at every decision stage.
 #[derive(Debug, Default)]
 struct Told {
     observes: EventSet,
@@ -99,7 +98,6 @@ impl Told {
         })
     }
 
-    /// The place of `kind` in [`EventKind::ALL`].
     fn at(kind: EventKind) -> usize {
         let at = EventKind::ALL.iter().position(|known| *known == kind);
         at.expect("a kind of the six")
@@ -199,8 +197,7 @@ impl BoundPlugin for Told {
     }
 }
 
-/// A fallback scorer whose state the lifecycle's calls keep: it counts
-/// them.
+/// This fallback scorer counts lifecycle calls.
 #[derive(Debug)]
 struct Kept(Arc<AtomicU32>);
 
@@ -253,11 +250,7 @@ impl Scorer for Kept {
     }
 }
 
-/// A fallback's record: whether it says it keeps reports, which a case
-/// may turn, and how often it was asked; the load reports and the other
-/// signals it was told, each counted; how many signals its stage's
-/// plugin had heard by each; and the rank of each load report. A record
-/// that fails has that answer panic.
+/// `fails` makes the fallback's `keeps_loads` query panic. `turn` changes its answer.
 #[derive(Debug, Default)]
 struct Signals {
     keeps: AtomicBool,
@@ -270,7 +263,6 @@ struct Signals {
 }
 
 impl Signals {
-    /// The record of a fallback that says `keeps`.
     fn keeping(keeps: bool) -> Arc<Self> {
         let keeps = AtomicBool::new(keeps);
         Arc::new(Self {
@@ -279,7 +271,6 @@ impl Signals {
         })
     }
 
-    /// The fallback says `keeps` from here on.
     fn turn(&self, keeps: bool) {
         self.keeps.store(keeps, Ordering::Relaxed);
     }
@@ -295,22 +286,17 @@ impl Signals {
         (read(&self.loads), read(&self.others))
     }
 
-    /// How many signals the stage's plugin had heard by each signal the
-    /// fallback was told, in the order told.
+    /// Plugin signal count at each fallback notification, in delivery order.
     fn behind(&self) -> Vec<u32> {
         self.behind.lock().expect("the record").clone()
     }
 
-    /// The rank of each load report the fallback was told, in the order
-    /// told.
+    /// Load report ranks in delivery order.
     fn ranks(&self) -> Vec<u16> {
         self.ranks.lock().expect("the record").clone()
     }
 }
 
-/// A fallback stage, a scorer or a picker, that counts the signals it is
-/// told, notes what its stage's plugin had heard by each and the rank of
-/// each load report, and says it keeps reports as its record does.
 #[derive(Debug)]
 struct Reports {
     plugin: Arc<Told>,
@@ -368,11 +354,8 @@ impl Picker for Reports {
     }
 }
 
-/// A plugin's stage beside its plugin, whose row lists signals, and
-/// beside its fallback's record.
 type Staged = (Box<dyn Lifecycle>, Arc<Told>, Arc<Signals>);
 
-/// The kind of a plugin's stage, as a failed assert names it.
 fn role(as_picker: bool) -> &'static str {
     if as_picker {
         "a picker"
@@ -381,7 +364,6 @@ fn role(as_picker: bool) -> &'static str {
     }
 }
 
-/// A plugin's picker over `fallback`, or its scorer.
 fn staged(as_picker: bool, plugin: &Arc<Told>, fallback: Option<Reports>) -> Box<dyn Lifecycle> {
     let bound = Arc::clone(plugin);
     if as_picker {
@@ -393,12 +375,8 @@ fn staged(as_picker: bool, plugin: &Arc<Told>, fallback: Option<Reports>) -> Box
     }
 }
 
-/// A plugin's scorer and a plugin's picker, each over a fallback of its
-/// own by `keeps`: one that keeps reports, one that keeps none, or no
-/// fallback at all. Each has a plugin of its own. A stage forwards for
-/// its plugin where `forwards` says so: where not, the lifecycle is
-/// claimed ahead of it, as an adapter made earlier through the plugin's
-/// binder claims it.
+/// `None` omits the fallback. With `forwards` false, claim the lifecycle first to model an
+/// earlier adapter made through the same binder.
 fn over(forwards: bool, keeps: Option<bool>) -> [Staged; 2] {
     let plugin = || {
         let plugin = Told::listing(EventSet::of([EventKind::Signal]));
@@ -417,15 +395,11 @@ fn over(forwards: bool, keeps: Option<bool>) -> [Staged; 2] {
     [(scorer, scored, first), (picker, picked, second)]
 }
 
-/// What the factories of one catalog made, in the order made: each
-/// plugin beside what its stage's fallback was told.
+/// Plugin and fallback records in factory call order.
 type Made = Arc<Mutex<Vec<(Arc<Told>, Arc<Signals>)>>>;
 
-/// An engine of one profile whose scorer is a plugin's stage, or whose
-/// picker is one, over a fallback that keeps reports or keeps none. The
-/// plugin's row lists signals. The registry asks a factory for a stage to
-/// read its name, and a build asks it again: each call makes a plugin and
-/// a fallback of their own, and the engine's are among them.
+/// The registry's name check and the build each create a new plugin and fallback. Only the
+/// engine's stage receives signals, so the totals can include both pairs.
 fn engine_over(as_picker: bool, keeps: bool) -> (Engine, Made) {
     let made = Made::default();
     let log = Arc::clone(&made);
@@ -464,15 +438,11 @@ fn engine_over(as_picker: bool, keeps: bool) -> (Engine, Made) {
     (engine.expect("a document of this build"), made)
 }
 
-/// The signals the plugins of `made` heard, summed: a stage the engine
-/// does not hold is told nothing.
 fn plugins_heard(made: &Made) -> u32 {
     let made = made.lock().expect("the log");
     made.iter().map(|(plugin, _)| plugin.signals()).sum()
 }
 
-/// The load reports and the other signals the fallbacks of `made` were
-/// told, each summed.
 fn fallbacks_told(made: &Made) -> (u32, u32) {
     let made = made.lock().expect("the log");
     let told = made.iter().map(|(_, signals)| signals.told());
@@ -497,6 +467,7 @@ fn tell(stage: &dyn Lifecycle) {
             tokens_in: 0,
             tokens_out: 0,
             duration_micros: 0,
+            tokens_cached: 0,
         },
     );
     stage.on_released(&lease, ReleaseReason::ClientGone);
@@ -507,16 +478,10 @@ fn tell(stage: &dyn Lifecycle) {
     });
 }
 
-/// A host names a decision's rows in the affinity column's place only
-/// for a profile whose every stage answers row by row, and a plugin's
-/// stage does not. A profile that holds one, as a filter or as a scorer
-/// beside the affinity stage, is named no rows: its plugin reads the
-/// column whole. A profile of row-wise stages that reads the column and
-/// takes no sample is named every holder.
+/// Only row-wise profiles can use named rows. A plugin reads the whole affinity column if needed.
 #[test]
 fn a_profile_that_holds_a_plugins_stage_is_named_no_rows() {
-    // The sample of the profile that decides, and the cap a host names
-    // its rows under.
+    // A sample caps the named rows. Without one a row-wise reader gets every holder.
     let named = |catalog: &StageRegistry, stages: &str| {
         let document: PolicySpec = serde_json::from_str(&format!(
             r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{{stages},"pick":{{"best":{{"sample":16}}}}}}}}}}"#
@@ -532,8 +497,7 @@ fn a_profile_that_holds_a_plugins_stage_is_named_no_rows() {
     };
     let stock = StageRegistry::builtin();
     assert_eq!(named(&stock, r#""score":["prefix-affinity"]"#), (16, 16));
-    // A catalog holds a name once, whatever the stage's kind: one a
-    // shape.
+    // Use separate registries because the filter and scorer share a name.
     let mut filtering = StageRegistry::builtin();
     filtering
         .filter("quiet", || {
@@ -552,10 +516,7 @@ fn a_profile_that_holds_a_plugins_stage_is_named_no_rows() {
     assert_eq!(named(&scoring, scored), (0, 0));
 }
 
-/// A plugin's rule is its own, and its stage of each kind says
-/// nothing of what it may refuse by: the trait's own answer stands,
-/// that it may refuse by a report of leases, and the host of its
-/// decision applies what its gateways reported first.
+/// The default permits refusal by lease reports, so the host applies pending gateway reports first.
 #[test]
 fn a_plugins_stage_of_each_kind_is_taken_as_one_that_may_refuse_by_reports() {
     use crate::engine::framework::Filter;
@@ -565,11 +526,7 @@ fn a_plugins_stage_of_each_kind_is_taken_as_one_that_may_refuse_by_reports() {
     assert!(PluginPicker::new(Arc::new(Quiet::default()), None).refuses_by_reports());
 }
 
-/// A plugin's scorer says nothing of a gate of its own: the trait's own
-/// answer stands, that it weighs no load against affinity. So a guest
-/// lifts the overload veto for no profile, whatever it is fed: its
-/// adapter answers no behind a fallback that reads the affinity column
-/// and says the word of itself too.
+/// The scorer cannot lift the overload veto even if its fallback weighs load against affinity.
 #[test]
 fn a_plugins_scorer_says_no_gate_of_its_own() {
     use crate::{
@@ -588,8 +545,6 @@ fn a_plugins_scorer_says_no_gate_of_its_own() {
     assert!(!behind.balances_load_against_affinity());
 }
 
-/// The scorer's adapter returns the band its plugin answered, and its
-/// fallback's band where it takes the fallback.
 #[test]
 fn the_scorer_adapter_returns_the_band_its_plugin_answered() {
     let facts = RequestFacts::default();
@@ -608,9 +563,6 @@ fn the_scorer_adapter_returns_the_band_its_plugin_answered() {
     );
 }
 
-/// The forwarding adapter hands the plugin the kinds its row lists and
-/// no other, each once: none for a row that lists nothing, every kind
-/// for one that lists them all, and each kind alone its own call.
 #[test]
 fn an_adapter_hands_the_kinds_the_row_lists_and_no_other() {
     let alone = EventKind::EVERY.map(|kind| EventSet::of([kind]));
@@ -629,12 +581,42 @@ fn an_adapter_hands_the_kinds_the_row_lists_and_no_other() {
     }
 }
 
-/// Of the scorers and pickers made through one binder one forwards, the
-/// first made, and every scorer and picker of a plugin that hears says it
-/// needs the lifecycle's calls, the forwarding one or not. A plugin that
-/// hears nothing leaves that word to its fallback.
+/// The controller omits the first worker only for a pair's decode restored after prefill ended.
+#[test]
+fn an_issue_whose_pick_names_no_first_worker_is_forwarded_to_no_plugin() {
+    // Dispatch can still reach a plugin that lists it even when the issue cannot.
+    let issued = |first: u64| {
+        let mut targets = Targets::new();
+        for id in [first, 9] {
+            targets.push(Target {
+                id: WorkerId(id),
+                ..Target::default()
+            });
+        }
+        Decision::Pick(Pick {
+            targets,
+            ..Pick::default()
+        })
+    };
+    let lease = Lease {
+        side: Side::Decode,
+        ..Lease::default()
+    };
+    for as_picker in [false, true] {
+        let heard = Told::listing(EventSet::ALL);
+        let stage = staged(as_picker, &heard, None);
+        stage.on_decision_issued(&lease, &issued(0));
+        assert_eq!(heard.told(), [0; 6], "{}", role(as_picker));
+        stage.on_decision_issued(&lease, &issued(7));
+        stage.on_dispatched(&lease, &Target::default(), Side::Decode, 0);
+        assert_eq!(heard.told(), [1, 1, 0, 0, 0, 0], "{}", role(as_picker));
+    }
+}
+
+/// Only the first scorer or picker through a binder forwards the plugin's listed events.
 #[test]
 fn a_plugin_that_hears_needs_the_lifecycle_whichever_adapter_forwards() {
+    // With no listed events, only the fallback can require lifecycle calls.
     let hearing = Told::listing(EventSet::of([EventKind::Released]));
     let first = PluginScorer::new(Arc::clone(&hearing), None);
     let second = PluginPicker::new(Arc::clone(&hearing), None);
@@ -655,7 +637,6 @@ fn a_plugin_that_hears_needs_the_lifecycle_whichever_adapter_forwards() {
     assert!(PluginScorer::new(unlisted, Some(kept)).needs_lifecycle());
 }
 
-/// A fallback is told every event, whatever the plugin's row lists.
 #[test]
 fn a_fallback_is_told_every_event_whatever_the_row_lists() {
     for listed in [
@@ -670,12 +651,7 @@ fn a_fallback_is_told_every_event_whatever_the_row_lists() {
     }
 }
 
-/// A plugin outlives the stage that forwards to it, and that stage
-/// answers the part that forwards as what hears on
-/// ([`Lifecycle::lasting_part`]). Told every event, the part hands the plugin
-/// each kind its row lists and the stage's fallback none. A stage that
-/// forwards nothing answers no part: the second made through the binder,
-/// and one whose plugin's row lists nothing.
+/// The plugin outlives its stage. A forwarding stage's `lasting_part` excludes the fallback.
 #[test]
 fn a_stage_that_forwards_answers_its_part_that_hears_on_for_the_plugin() {
     for as_picker in [false, true] {
@@ -703,10 +679,7 @@ fn a_stage_that_forwards_answers_its_part_that_hears_on_for_the_plugin() {
     }
 }
 
-/// A document that names a hearing plugin's scorer is built by every
-/// host, one whose leases are on file among them: each makes the calls,
-/// and the engine built says it needs them. One whose plugin hears
-/// nothing needs none.
+/// Even hosts with leases on file make lifecycle calls for plugins that listen.
 #[test]
 fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     let catalog_of = |listed: EventSet| {
@@ -737,8 +710,7 @@ fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     assert!(!unheard.needs_lifecycle());
 }
 
-/// A loaded plugin as a catalog takes it, over [`Told`]: each place of a
-/// build binds the one plugin.
+/// All bindings made from this registration share one plugin.
 struct Loads(Arc<Told>);
 
 impl Loaded for Loads {
@@ -758,13 +730,19 @@ impl Loaded for Loads {
     }
 }
 
-/// A plugin that a document names in its `plugins` block meets the checks
-/// that a host's own adapter meets. Every host builds a hearing plugin's
-/// scorer, one whose leases are on file among them, and the engine built
-/// says it needs the lifecycle's calls. One whose plugin hears nothing
-/// needs none. A shadow profile may name a plugin, under a binding of one
-/// profile and on a side of a pair: that side's phase then says its rows
-/// are shown.
+/// The registry tries known plugin kinds. For `Loads`, the snapshot shows only its registered name.
+#[cfg(feature = "controller")]
+#[test]
+fn a_catalog_shows_a_plugin_of_no_kind_it_reads_by_its_name_alone() {
+    let mut catalog = StageRegistry::builtin();
+    assert_eq!(catalog.plugins_shown().count(), 0, "the stock catalog");
+    let loaded = Arc::new(Loads(Told::listing(EventSet::NONE)));
+    catalog.plugin(&loaded).expect("a free name");
+    let shown: Vec<_> = catalog.plugins_shown().collect();
+    assert_eq!(shown, [("told", None)]);
+}
+
+/// A shadow can name a plugin in a single-profile binding or on one side of a pair.
 #[test]
 fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let catalog_of = |listed: EventSet| {
@@ -787,8 +765,6 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
 
-    // The plugin's profile as the shadow of another, under a binding of
-    // one profile and then on a side of a pair.
     let shadowed = |binding: &str| {
         let profiles = r#"{"live":{"pick":"best"},"p":{"score":["told"],"pick":"best"}}"#;
         let document = format!(
@@ -799,21 +775,16 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let single = shadowed(r#"{"profile":"live","shadow":"p"}"#);
     assert!(single.is_ok(), "{:?}", single.err());
     let side = shadowed(
-        r#"{"plan":"pd-pair","profiles":{"prefill":"live","decode":"live"},"shadow":{"decode":"p"}}"#,
+        r#"{"plan":"pd-pair","profile":{"prefill":"live","decode":"live"},
+            "shadow":{"decode":"p"}}"#,
     );
     let side = side.expect("a side's shadow may name a plugin");
-    // The plugin is shown the decodes: a host writes that side's rows.
+    // `reads_for` tells the host which side's rows to show the plugin.
     let shown = [Phase::Prefill, Phase::Decode].map(|phase| side.reads_for("m", phase).1);
     assert_eq!(shown, [false, true]);
 }
 
-/// A plugin's scorer and a plugin's picker answer whether they keep
-/// reports as their fallback does, and no where they have none, whether
-/// or not the stage forwards for its plugin, and whatever the plugin's
-/// row lists. The engine lists a profile's stage by that answer. So an
-/// engine whose plugin's stage stands over a fallback that keeps reports
-/// keeps them, and a report told to its keepers reaches that fallback and
-/// not the plugin, though the plugin's row lists signals.
+/// The engine lists stages by whether the fallback keeps reports, regardless of plugin forwarding.
 #[test]
 fn a_plugins_stage_keeps_reports_where_its_fallback_does() {
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -826,10 +797,6 @@ fn a_plugins_stage_keeps_reports_where_its_fallback_does() {
     }
     let no_signal = [EventSet::NONE, EventSet::of([EventKind::Dispatched])];
     for as_picker in [false, true] {
-        // A plugin whose row lists no event, and one whose row lists
-        // events and no signal: its stage asks its fallback once and keeps
-        // reports for it all the same, and a report told to it is the
-        // fallback's. The stage asks no more where it is told the report.
         for listed in no_signal {
             let unlisted = Told::listing(listed);
             let record = Signals::keeping(true);
@@ -849,7 +816,6 @@ fn a_plugins_stage_keeps_reports_where_its_fallback_does() {
         let (engine, made) = engine_over(as_picker, true);
         assert!(engine.keeps_loads(), "{}", role(as_picker));
         assert_eq!(fallbacks_told(&made), (0, 0), "a build tells nothing");
-        // The engine over worker lists tells its keepers a report.
         #[cfg(feature = "in-process")]
         {
             engine.tell_loads(|tell| tell(&report));
@@ -859,17 +825,10 @@ fn a_plugins_stage_keeps_reports_where_its_fallback_does() {
     }
 }
 
-/// A plugin whose row lists signals hears each signal the stage that
-/// forwards for it is told, but one: a load report told to a stage whose
-/// fallback keeps reports is the fallback's alone, of whichever rank. The
-/// fallback hears every signal, each behind the plugin's call where the
-/// stage makes one, and each report under its own rank. A stage that
-/// forwards nothing tells its fallback the same four. Under an engine
-/// whose one plugin's stage stands over such a fallback, a host that
-/// tells every stage a load report through the engine's own call reaches
-/// that fallback, and not the plugin.
+/// A fallback that keeps reports gets them exclusively at every rank, even through `on_signal`.
 #[test]
 fn a_plugin_hears_no_load_report_through_a_stage_whose_fallback_keeps_reports() {
+    // The fallback hears every signal. When both hear it, the plugin goes first.
     let health = Signal::health(WorkerId(1), Health::default());
     let veto = Signal::gateway_veto(WorkerId(1), 0);
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -885,7 +844,6 @@ fn a_plugin_hears_no_load_report_through_a_stage_whose_fallback_keeps_reports() 
             stage.on_signal(&veto);
             assert_eq!(plugin.signals(), heard(2), "the veto");
             assert_eq!(fallback.told(), (2, 2));
-            // What the plugin had heard by each of the fallback's four.
             assert_eq!(fallback.behind(), [1, 1, 1, 2].map(heard));
             assert_eq!(fallback.ranks(), [0, 1], "each report's own rank");
         }
@@ -900,14 +858,7 @@ fn a_plugin_hears_no_load_report_through_a_stage_whose_fallback_keeps_reports() 
     }
 }
 
-/// A plugin's stage whose fallback keeps no report hands on a load report
-/// of either rank as it hands on any signal, and so does one with no
-/// fallback: to its plugin where its row lists signals and the stage
-/// forwards for it, ahead of its fallback, and to its fallback alone
-/// where it forwards nothing. Under an engine whose one plugin's stage
-/// stands over such a fallback and forwards signals for its plugin, a
-/// host that tells every stage a load report through the engine's own
-/// call reaches the plugin.
+/// Unless a fallback keeps reports, a forwarding stage sends them if the plugin lists signals.
 #[test]
 fn a_plugin_hears_a_load_report_through_a_stage_whose_fallback_keeps_none() {
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -919,9 +870,6 @@ fn a_plugin_hears_a_load_report_through_a_stage_whose_fallback_keeps_none() {
                 stage.on_signal(&report);
                 stage.on_signal(&of_a_rank);
                 assert_eq!(plugin.signals(), heard(2), "{keeps:?}, {forwards}");
-                // What its fallback was told, what the plugin had heard
-                // by each, and each report's rank: nothing with no
-                // fallback.
                 let (told, behind, ranks) = match keeps {
                     Some(_) => (2, vec![heard(1), heard(2)], vec![0, 1]),
                     None => (0, vec![], vec![]),
@@ -940,13 +888,7 @@ fn a_plugin_hears_a_load_report_through_a_stage_whose_fallback_keeps_none() {
     }
 }
 
-/// A plugin's stage reads its fallback's answer once, where the stage is
-/// made, and asks it no more. A fallback whose answer turns later is
-/// listed by its first answer. A load report told to its stage reaches
-/// the fallback either way, and the plugin, where its stage forwards
-/// signals for it, by that first answer alone. So a report told to an
-/// engine's keepers reaches no plugin, whatever its fallback says by
-/// then.
+/// The stage caches `keeps_loads` at construction for both forwarding and the engine's list.
 #[test]
 fn a_plugins_stage_keeps_its_fallbacks_first_answer() {
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -965,14 +907,12 @@ fn a_plugins_stage_keeps_its_fallbacks_first_answer() {
                 fallback.turn(!first);
             }
             assert_eq!(engine.keeps_loads(), first, "{}", role(as_picker));
-            // The engine over worker lists tells its keepers a report.
             #[cfg(feature = "in-process")]
             {
                 engine.tell_loads(|tell| tell(&report));
                 assert_eq!(plugins_heard(&made), 0, "{}", role(as_picker));
                 assert_eq!(fallbacks_told(&made), (u32::from(first), 0));
             }
-            // Each stage a factory made asked its fallback once.
             let made = made.lock().expect("the log");
             let once = made.iter().all(|(_, fallback)| fallback.asked() == 1);
             assert!(once, "{}", role(as_picker));
@@ -980,15 +920,10 @@ fn a_plugins_stage_keeps_its_fallbacks_first_answer() {
     }
 }
 
-/// A plugin's scorer and its picker each ask their fallback ahead of what
-/// they tell the plugin where they are made. So a fallback whose answer
-/// panics has its plugin told no stage and leaves the lifecycle unclaimed:
-/// the stage made next through the binder, of the other kind, says its
-/// stage and forwards. A plain registration under a free name runs its
-/// factory for the name check, so the panic passes through it too, and
-/// the name stays free.
+/// Ask the fallback before reporting a binding or claiming the lifecycle.
 #[test]
 fn a_fallback_whose_answer_panics_leaves_the_lifecycle_unclaimed() {
+    // The registry runs the factory to check a free name. A panic must leave that name free.
     use std::panic::{catch_unwind, AssertUnwindSafe};
     for as_picker in [false, true] {
         let plugin = Told::listing(EventSet::of([EventKind::Signal]));
@@ -1012,7 +947,6 @@ fn a_fallback_whose_answer_panics_leaves_the_lifecycle_unclaimed() {
         next.on_signal(&Signal::health(WorkerId(1), Health::default()));
         assert_eq!(plugin.signals(), 1, "the stage made next forwards");
     }
-    // A scorer's factory whose fallback's answer panics, or answers.
     let factory = |fails: bool| {
         move || -> Box<dyn Scorer> {
             let plugin = Told::listing(EventSet::NONE);

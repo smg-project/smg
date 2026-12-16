@@ -12,10 +12,9 @@
 //! already gone.
 //!
 //! The gate below is the gateway's half of the fix — never post more rooms to
-//! a pair than its decode can take. A request that arrives with the window
-//! full waits for a room rather than joining the engine's queue, and sheds if
-//! none frees in time, with the same 503 selection already answers when every
-//! worker is vetoed.
+//! a pair than its decode can take. A plan that fits the window waits here
+//! for enough rooms to free up. If that wait expires, it gets the same 503
+//! selection returns when every worker is vetoed.
 //!
 //! Admission is a *claim*, not a look: it reserves its rooms on the worker
 //! atomically ([`Worker::try_admit_pd`]) and hands back a guard that releases
@@ -39,6 +38,7 @@
 //! with its rooms, not in a registry of their own, and a request that finds
 //! nobody waiting still claims at once.
 //!
+//! With `--disable-pd-admission` the decode engine owns admission.
 //! Nothing here runs when the engine does not report a window: admission is
 //! not the gateway's to decide then, and dispatch behaves exactly as it did
 //! before this module existed. That is said once, loudly, when such a decode
@@ -48,7 +48,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -56,7 +56,10 @@ use std::{
 
 use axum::response::Response;
 use smg_worker::identity::basic::{Worker, WorkerType};
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
 use tracing::{debug, warn};
 
 use crate::{observability::metrics::Metrics, routers::common::overload};
@@ -86,6 +89,24 @@ const CLAIM_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// value is one operator knob rather than a per-request input. Latched once at
 /// startup from `--pd-admission-wait-secs`.
 static PD_ADMISSION_WAIT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_PD_ADMISSION_WAIT_SECS);
+static PD_ADMISSION_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn configure(wait_secs: u64, disabled: bool) {
+    set_pd_admission_wait_secs(wait_secs);
+    PD_ADMISSION_DISABLED.store(disabled, Ordering::Relaxed);
+}
+
+pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
+    if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
+        None
+    } else {
+        worker.max_running_requests()
+    }
+}
+
+fn window_now(worker: &dyn Worker, last: usize) -> usize {
+    admission_window(worker).map_or(last, usize::from)
+}
 
 /// Latch the admission wait. Called once at startup from the router config.
 pub fn set_pd_admission_wait_secs(secs: u64) {
@@ -151,6 +172,28 @@ impl<'a> Place<'a> {
     fn wake(&self) -> Option<Arc<Notify>> {
         self.worker.pd_wake(self.place)
     }
+
+    /// One try for `rooms`, under the window `read` gives, and the reading
+    /// that decided it. A record may narrow the window meanwhile, so a claim
+    /// holds only if the window read after it is no narrower. A narrower
+    /// reading gives the claim back and decides the try again.
+    fn claim(&self, rooms: usize, mut read: impl FnMut() -> usize) -> (Try, usize) {
+        let mut window = read();
+        loop {
+            if rooms > window {
+                return (Try::Wider, window);
+            }
+            if !(self.may_claim() && self.worker.try_admit_pd(rooms, window)) {
+                return (Try::Full, window);
+            }
+            let after = read();
+            if after >= window {
+                return (Try::Claimed, window);
+            }
+            self.worker.release_pd(rooms);
+            window = after;
+        }
+    }
 }
 
 impl Drop for Place<'_> {
@@ -159,7 +202,17 @@ impl Drop for Place<'_> {
     }
 }
 
-/// How a claim was obtained.
+/// What one try inside the wait came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Try {
+    Claimed,
+    /// The window is full, or an older place is in line for the rooms.
+    Full,
+    /// The plan is wider than the window: no release makes it fit.
+    Wider,
+}
+
+/// How a claim was obtained, or why none was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Claim {
     /// The rooms were free on the first try.
@@ -168,10 +221,13 @@ enum Claim {
     Waited,
     /// The wait deadline passed with the window still full.
     Refused,
+    /// The plan is wider than the window, on arrival or at a try.
+    Wider,
 }
 
-/// Retry `try_claim` until it succeeds or `wait` elapses: again as soon as
-/// `wake` fires, and at least every [`CLAIM_RETRY_INTERVAL`].
+/// Retry `try_claim` until it claims, finds the plan wider than the window,
+/// or `wait` elapses: again as soon as `wake` fires, and at least every
+/// [`CLAIM_RETRY_INTERVAL`].
 ///
 /// The claim itself is what makes admission safe under concurrency, so this
 /// never reads a count: every attempt is the same all-or-nothing reservation,
@@ -179,7 +235,7 @@ enum Claim {
 async fn claim_within(
     wait: Duration,
     wake: Option<&Notify>,
-    try_claim: impl Fn() -> bool,
+    mut try_claim: impl FnMut() -> Try,
 ) -> Claim {
     let deadline = Instant::now() + wait;
     let mut first = true;
@@ -187,12 +243,11 @@ async fn claim_within(
         // Registered before the try, so a room released between this try and
         // the wait below still wakes it.
         let woken = wake.map(Notify::notified);
-        if try_claim() {
-            return if first {
-                Claim::Immediate
-            } else {
-                Claim::Waited
-            };
+        match try_claim() {
+            Try::Claimed if first => return Claim::Immediate,
+            Try::Claimed => return Claim::Waited,
+            Try::Wider => return Claim::Wider,
+            Try::Full => {}
         }
         first = false;
         let now = Instant::now();
@@ -210,56 +265,45 @@ async fn claim_within(
     }
 }
 
-/// Gate one disaggregated dispatch on the decode side's admission window,
-/// claiming the `rooms` bootstrap rooms it is about to post.
-///
-/// `Ok(Some(guard))` holds the claim; `Ok(None)` means the engine reports no
-/// window and admission is not the gateway's to decide; `Err` is the shed the
-/// caller must return instead of dispatching.
+/// Claim `rooms` on the selected decode's window, waiting up to the admission
+/// wait. `Ok(Some(guard))` holds the claim until it drops; `Ok(None)` leaves
+/// admission to the engine. A plan wider than the window is a 400 when
+/// `never_fits` names the widest window the request could ever reach and the
+/// rooms it needs there, else a shed, as is a wait that runs out.
 pub(crate) async fn admit_decode(
     decode: &Arc<dyn Worker>,
+    never_fits: impl FnOnce() -> Option<(usize, usize)>,
     model_id: &str,
     rooms: usize,
 ) -> Result<Option<PdAdmissionGuard>, Response> {
     // `None` (unreported, or a nonsense zero) leaves admission to the engine.
-    let Some(window) = decode.max_running_requests().map(usize::from) else {
+    let Some(mut window) = admission_window(decode.as_ref()).map(usize::from) else {
         return Ok(None);
     };
-    // A plan always posts at least one room, whatever its sub-request count
-    // claims.
+    // Even a plan with no counted sub-requests posts one room.
     let rooms = rooms.max(1);
 
-    // A batched plan can demand more rooms than the pair will ever run at
-    // once. No wait can free more than the window holds, so answer now
-    // instead of sleeping out the budget to reach the same shed.
-    if rooms > window {
-        Metrics::record_pd_admission_shed();
-        debug!(
-            worker = decode.redacted_url(),
-            model_id, window, rooms, "PD admission shed: more rooms than the decode window holds"
-        );
-        return Err(overload::shed_pd_admission(
-            decode.redacted_url(),
-            model_id,
-            window,
-            rooms,
-        ));
-    }
-
     let wait = admission_wait();
-    // The place is taken before the first try, so a request that arrives
-    // while others of its size (or narrower) wait joins behind them even
-    // when a room happens to be free, and one that finds nobody it must
-    // yield to claims without a wait, as before. The guard gives the place
-    // back on every way out of the wait, the dispatch dropped mid-wait
-    // included.
-    let place = Place::take(decode.as_ref(), rooms);
-    let wake = place.wake();
-    let claim = claim_within(wait, wake.as_deref(), || {
-        place.may_claim() && decode.try_admit_pd(rooms, window)
-    })
-    .await;
-    drop(place);
+    // Refused before it takes a place, whose rooms placement counts as waiting.
+    let claim = if rooms > window {
+        Claim::Wider
+    } else {
+        // The place is taken before the first try, so a request that arrives
+        // while others of its size (or narrower) wait joins behind them even
+        // when a room happens to be free, and one that finds nobody it must
+        // yield to claims without a wait, as before. The guard gives the
+        // place back on every way out of the wait, the dispatch dropped
+        // mid-wait included.
+        let place = Place::take(decode.as_ref(), rooms);
+        let wake = place.wake();
+        // The reading that decided the last try names the answer.
+        claim_within(wait, wake.as_deref(), || {
+            let (tried, read) = place.claim(rooms, || window_now(decode.as_ref(), window));
+            window = read;
+            tried
+        })
+        .await
+    };
     match claim {
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
             worker: Arc::clone(decode),
@@ -277,7 +321,6 @@ pub(crate) async fn admit_decode(
             }))
         }
         Claim::Refused => {
-            Metrics::record_pd_admission_shed();
             debug!(
                 worker = decode.redacted_url(),
                 model_id,
@@ -293,6 +336,23 @@ pub(crate) async fn admit_decode(
                 window,
                 rooms,
             ))
+        }
+        Claim::Wider => {
+            let limit = never_fits();
+            debug!(
+                worker = decode.redacted_url(),
+                model_id,
+                window,
+                ?limit,
+                rooms,
+                "PD plan exceeds the selected decode window"
+            );
+            Err(match limit {
+                Some((needed, widest)) => {
+                    overload::refuse_wider_than_decode_window(model_id, widest, needed)
+                }
+                None => overload::shed_pd_admission(decode.redacted_url(), model_id, window, rooms),
+            })
         }
     }
 }
@@ -316,14 +376,14 @@ pub(crate) enum Tried {
 /// the place back whatever it came to. So a move passes no request that
 /// waits at `decode`, and a try that fails holds nothing.
 pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried {
-    let Some(window) = decode.max_running_requests().map(usize::from) else {
+    let Some(window) = admission_window(decode.as_ref()).map(usize::from) else {
         return Tried::NoWindow;
     };
     let rooms = rooms.max(1);
     let place = Place::take(decode.as_ref(), rooms);
-    let claimed = place.may_claim() && decode.try_admit_pd(rooms, window);
+    let (tried, _) = place.claim(rooms, || window_now(decode.as_ref(), window));
     drop(place);
-    if claimed {
+    if matches!(tried, Try::Claimed) {
         Tried::Claimed(PdAdmissionGuard {
             worker: Arc::clone(decode),
             rooms,
@@ -343,8 +403,7 @@ pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried 
 /// the gate itself lets a narrower newcomer pass it: the answer is "no" more
 /// often than the gate waits, never "yes" where it would.
 pub(crate) fn has_free_room(decode: &dyn Worker) -> bool {
-    decode
-        .max_running_requests()
+    admission_window(decode)
         .is_none_or(|window| decode.pd_admitted() + decode.pd_waiting_rooms() < usize::from(window))
 }
 
@@ -361,20 +420,59 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
     if !matches!(worker.worker_type(), WorkerType::Decode) {
         return;
     }
-    let window = worker.max_running_requests();
-    Metrics::set_pd_admission_window(worker.url(), window);
-    match window {
+    match publish_decode_window(worker) {
         Some(window) => debug!(
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
         ),
+        None if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
         None => warn!(
             worker = worker.redacted_url(),
-            "PD admission is off for this decode worker: it reports no running window (no \
-             `max_num_seqs` or `max_running_requests` label), so a burst wider than its \
-             scheduler runs at once queues at the engine instead of waiting at the gateway"
+            "PD admission is off for this decode worker until a load record states its running \
+             window (it has no `max_num_seqs` or `max_running_requests` label; under \
+             `--disable-load-monitoring` a record comes only if a policy, `--engine-metrics` or \
+             overload protection asks for loads): until then a burst wider than its scheduler \
+             runs at once queues at the engine, not at the gateway"
         ),
     }
+}
+
+/// Publish the window of a decode worker that an update rebuilt, as
+/// `announce_decode_window` did for the object it replaced, which the gate
+/// no longer reads; the announcement is not made again.
+pub(crate) fn follow_rebuilt_decode_window(worker: &dyn Worker) {
+    if matches!(worker.worker_type(), WorkerType::Decode) {
+        publish_decode_window(worker);
+    }
+}
+
+/// Publish the window the gate reads for `worker`, and each move a load
+/// record makes to it while `worker` lives.
+fn publish_decode_window(worker: &dyn Worker) -> Option<u16> {
+    // Subscribed before the read, so a move made after it is still published.
+    let moves = worker.running_window_moves();
+    let window = admission_window(worker);
+    Metrics::set_pd_admission_window(worker.url(), window);
+    if let Some(moves) = moves.filter(|_| !PD_ADMISSION_DISABLED.load(Ordering::Relaxed)) {
+        publish_window_moves(worker.url(), moves);
+    }
+    window
+}
+
+/// Publish each window a load record moves the worker at `url` to, as the
+/// gate reads it, until the worker is gone.
+fn publish_window_moves(url: &str, mut moves: watch::Receiver<u16>) {
+    let url = url.to_owned();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ends when the worker, which holds the sender, is dropped"
+    )]
+    tokio::spawn(async move {
+        while moves.changed().await.is_ok() {
+            let window = *moves.borrow_and_update();
+            Metrics::set_pd_admission_window(&url, Some(window));
+        }
+    });
 }
 
 #[cfg(test)]

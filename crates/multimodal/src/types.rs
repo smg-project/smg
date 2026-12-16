@@ -51,6 +51,22 @@ pub enum ImageDetail {
     High,
 }
 
+impl ImageDetail {
+    /// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, or `high`)
+    /// case-insensitively, mapping `"default"` to [`ImageDetail::Auto`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+            Some(Self::Auto)
+        } else if raw.eq_ignore_ascii_case("low") {
+            Some(Self::Low)
+        } else if raw.eq_ignore_ascii_case("high") {
+            Some(Self::High)
+        } else {
+            None
+        }
+    }
+}
+
 /// A normalized content part understood by the tracker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -120,6 +136,9 @@ pub enum MediaContentPart {
     VideoUrl {
         /// The URL or `data:` URL, shared with the request that carries it.
         url: Arc<String>,
+        /// Optional per-clip detail hint (`auto`/`default`, `low`, or `high`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ImageDetail>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
         /// MiniMax-M3 extension: frames per second to sample at.
@@ -183,8 +202,9 @@ pub enum TransparencyPolicy {
     #[default]
     KeepAlpha,
     /// Composite over opaque white with the integer paste-through-mask blend
-    /// `(src * a + 255 * (255 - a) + 127) / 255`; a truecolour PNG with a
-    /// `tRNS` colour key keeps its stored colour, as that loader keeps it.
+    /// `(src * a + 255 * (255 - a) + 127) / 255`; a PNG with a `tRNS` colour
+    /// key is composited too, as that loader does: at 16 bits a sample the
+    /// key's low bytes are matched against the narrowed or clipped samples.
     CompositeOverWhite,
     /// Drop the alpha channel and keep every pixel's stored colour (Pillow's
     /// `convert("RGB")`): a fully transparent pixel reads as its stored

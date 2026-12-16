@@ -189,7 +189,7 @@ mod tests {
 
     /// Each turn reads as the Harmony token parser reads it: the thought, the answer, a call
     /// under either order of its header, and every header whose body is a thought, the stop
-    /// token hidden as the stop decoder hides it. The one turn it reads otherwise says so.
+    /// token hidden as the stop decoder hides it. Each turn it reads otherwise says so.
     #[test]
     fn a_turn_reads_as_the_harmony_parser_reads_it() {
         let call = ("get_weather", r#"{"city": "Paris"}"#);
@@ -251,6 +251,12 @@ mod tests {
                 None,
                 vec![call],
             ),
+            // A channel whose name begins with a named one and runs on reads as that channel;
+            // `final` is named whole, so its body is the answer. Not the token parser's read: it
+            // takes each such channel as one of its own.
+            ("<|channel|>analysisX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>commentaryX<|message|>Hmm.".into(), Some("Hmm."), None, vec![]),
+            ("<|channel|>finalX<|message|>Done.".into(), None, Some("Done."), vec![]),
             // A recipient that is no function and no tool of the model's own: the channel decides.
             (
                 "<|channel|>commentary to=repo_browser.print_tree <|constrain|>json<|message|>\
@@ -268,6 +274,17 @@ mod tests {
             ),
             // A header that names no channel.
             ("<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A channel the table does not name: its body is the answer.
+            ("<|channel|>notes<|message|>Plain.".into(), None, Some("Plain."), vec![]),
+            // A call whose body is no JSON value: the body as written is its arguments.
+            (
+                "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+                 city=Paris"
+                    .into(),
+                None,
+                None,
+                vec![("get_weather", "city=Paris")],
+            ),
         ];
         // The model's own tools, under either order of the header and on every channel.
         for tool in ["python", "browser", "container"] {
@@ -474,7 +491,8 @@ mod tests {
 
     /// The word is this table's own: every other table of the registry whose layout writes text
     /// after the thought's close still reads a prompt that ends with that close and that text as
-    /// a closed thought. The walk passes this table by its name, so it holds where the registry
+    /// a closed thought. The walk passes this table and Beam, whose close also ends every message,
+    /// by their names, so it holds where the registry
     /// lists the table, and it counts the tables it read, so it does not hold by reading none.
     #[test]
     fn the_close_and_its_text_still_read_closed_in_every_other_registry_table() {
@@ -489,7 +507,7 @@ mod tests {
             let Some(close) = thought.close.as_deref() else {
                 continue;
             };
-            if thought.after.is_empty() || table.name() == own.name() {
+            if thought.after.is_empty() || [own.name(), "beam"].contains(&table.name()) {
                 continue;
             }
             assert!(

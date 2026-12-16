@@ -50,11 +50,7 @@ fn zmq_worker_is_left_pending_for_the_connect_signal() {
 }
 
 fn test_app_context() -> Arc<AppContext> {
-    app_context_for_tests(
-        RouterConfig::default(),
-        Arc::new(WorkerRegistry::new()),
-        None,
-    )
+    app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()))
 }
 
 /// The activation is a registry transition, published as a

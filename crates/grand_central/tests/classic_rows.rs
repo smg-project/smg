@@ -1,112 +1,28 @@
-//! The classic policies' outcomes, replayed through this crate's decision.
-//! A row is a pool of workers, what a router knows of them, one request
-//! shape and what the gateway's own policy code picked for it: the sequence
-//! of picks when no draw decides, or how often each worker won over a number
-//! of single decisions when one does. The rows are recorded by running that
-//! policy code, not written by hand, and each sheet names the commit it was
-//! recorded from. A drawn row is one sample: a second recording of the same
-//! commit draws other counts within the same spread. One module a classic
-//! policy holds its rows' shape and their replay.
+//! Compare Grand Central's decisions with classic gateway recordings in `tests/classic/sheets`.
+//! The gateway's tests generate the rows. Each sheet names the commit its recorder ran on.
+//! This target needs both `in-process` for worker objects and `worker-host` for the load monitor.
 //!
-//! The sheets live beside this target, in `tests/classic/sheets`, with the
-//! notes on their rows, and each recorder is a test module of the gateway
-//! crate beside the code it runs. Every run of the suite with the
-//! `in-process` and `worker-host` features replays every row of each sheet
-//! that has a
-//! module here. A few rows of each form are copied into the policy's module
-//! from its sheet as well, and the replay holds every copied row to the
-//! sheet's row of its name. A row's reports reach the view through the
-//! crate's row builder, and the three hard-demand modules decide
-//! over worker objects, which `in-process` brings: a bare test run of the
-//! crate builds no part of this target and replays no recorded row.
+//! Each policy in `MODULES` must replay its entire sheet and check its inline copies.
+//! A refusal to build a row is a defect. For recorded refusals, `classic::demand_bed`
+//! compares status and code, while `classic::pair_select` compares reason and role.
+//! By default, sequences must match pick for pick. The same commit can yield different
+//! counts per worker on successive recordings, so compare shares with `same_shares`.
+//! In `classic::ruled_turns` and `classic::ruled_pair_turns`, rotations may start at
+//! different workers. Compare shares and rotations separately for each pool.
+//! For prepared inputs on a lent ring, `classic::encode_pair` checks each key's encoder.
 //!
-//! A sequence row must replay pick for pick. A drawn row must give each
-//! worker the recorded share within the spread of two samples of that size,
-//! and a worker never picked on one side must never be picked on the other.
-//! A pair-index row picks nothing: it holds what the gateway's pair index
-//! made of a prefill pool and a decode pool. Its keys, verdicts and partner
-//! lists must replay, and its refusal must be the one its own keys and
-//! verdicts state.
-//! An encode-pair row holds the gateway's answers to requests that carry
-//! encode items. The encode rule's part of each answer replays: the
-//! encoders a prefill is handed items by. A row of a prepared input states
-//! each worker's contract and, where a ring places its items, the walk of
-//! the gateway's ring from each key's place: it replays on that ring, key
-//! for key.
-//! A sticky rank row holds the rank each request of one grouped worker was
-//! pinned to by its key. Two hashes place no key alike, so it must replay
-//! with the requests of one key on one rank, and a counted row count for
-//! count or share for share.
-//! An overload row picks nothing: it holds whether the gateway's load
-//! monitor read one worker as overloaded after each write of its loads, and
-//! must replay verdict for verdict through that monitor, built as a host of
-//! the engine over worker lists builds it, which `worker-host` brings.
-//! A minimum-tokens row holds the rank the load monitor gave each request
-//! on one worker. It must replay rank for rank through the rank cache of
-//! that monitor, which is the worker crate's own rank choice.
-//! A retry-wire row, a media row and a context-window row hold the
-//! gateway's answer to each request of one pool, a retry that stays on its
-//! wire, a request that carries media and a request of some size among
-//! them: the workers the request may be placed on, or its refusal. Each
-//! must replay answer for answer, a refusal by its status and its code.
-//! A pair-select row holds the gateway's answers to the requests of a
-//! prefill pool and a decode pool: the pair, or no pair, for which role
-//! and why. It must replay answer for answer, a refusal by its reason and
-//! its role, and a drawn row pair for pair and share for share.
-//! A pair-bound row is a pair-select row behind the prefill admission,
-//! where a prefill that holds the admission's bound has an open partner or
-//! has none. Its sheet is its own and its replay the pair-select module's,
-//! answer for answer.
-//! A pair-runtime row is a pair-select row on the wire that carries one
-//! runtime's request, where the workers of one known runtime stand beside
-//! workers of another or of none. Its sheet is its own too, and its replay
-//! the pair-select module's, answer for answer.
-//! A pair-named row is a pair-select row whose requests name their worker
-//! under `x-smg-target-worker`. Its sheet is its own, and so is its
-//! replay: through the engine's one call for a host in process, answer
-//! for answer.
-//! A pair-sticky row holds the gateway's answers to the requests of a
-//! prefill pool and a decode pool under the sticky routing-key override,
-//! between steps that write what the router holds of a worker. Its replay
-//! is its own too: through that one call, under the document the routing
-//! settings give for the row, answer for answer, and a drawn row pair for
-//! pair and share for share. Its module names the recorded rows the
-//! settings write no document for.
-//! A sticky-families row holds the gateway's answers to one key's single
-//! requests, token counts and pairs under that override, over a pool of
-//! single workers beside the two. Its replay is its own as well: through
-//! that one call, under the document the routing settings give a gateway
-//! of many routers for the row, answer for answer, and a drawn row share
-//! for share.
-//! A ruled-turn row holds the gateway's answers to one round of requests
-//! placed again and again under round robin, some of them under a rule of
-//! their route: the workers the first rounds went to, and each request's
-//! share of every worker. Its replay is its own: through that one call,
-//! under the preset and under the preset with a scorer behind its picker,
-//! share for share and rotation for rotation, each rotation from a start
-//! of its own.
-//! A ruled-pair-turn row holds such a round of pairs, placed over a prefill
-//! pool and a decode pool: the pairs the first rounds went to, and each
-//! request's share of every worker of each pool. Its replay is its own:
-//! through that one call on three roads, as a pair and as an encode
-//! request with no item and with one, share for share and rotation for
-//! rotation, a pool at a time.
-//! No row is decided differently but where its module names it. The prefix
-//! hash module holds a recorded row that a key of whole blocks cannot
-//! decide as recorded to the outcome its entry gives. The sticky rank
-//! module holds a row on which the gateway sets no rank to a rank of the
-//! worker for every request.
-//! The overload module replays a row of several ranks a second time with
-//! one worker object for each rank, where the load monitor judges each
-//! object by its own rank's figures, and holds the rows that answer apart
-//! there to the verdicts its entries give.
-//! The minimum-tokens module replays no row through the engine: the engine
-//! serves no rank option, and where each rank is a worker object it picks
-//! among them by its profile, which these rows do not record.
-//! A row whose form this crate refuses to build is a defect. A sheet no
-//! module here replays is owed: [`OWED_SHEETS`] names its policy, the rows
-//! it holds and the change that brings the module, and the suite fails
-//! once a module replays that policy.
+//! Differences from the recording must follow the exceptions named by the replay modules.
+//! - `classic::prefix_hash` uses whole blocks for prompt keys on the local ring.
+//! - `classic::bucket` lists a worker that missed a registration on the first decision
+//!   that sees it serving the model again.
+//! - `classic::sticky_rank` checks pins per key across different hashes. Its exceptions require
+//!   a listed rank for every request even where the gateway set none.
+//! - `classic::overload` checks the recorded verdict on one object per worker. It also
+//!   replays multi-rank rows with one object per rank, judged by that rank's own figures.
+//!   Each verdict must match the recording unless the module specifies a verdict for that rank.
+//! - `classic::minimum_tokens` tests the monitor's rank cache. The engine has no rank option,
+//!   and the recording does not cover its profile's choice among separate rank objects.
+//! - See `OVERLOAD_APART` and `overload_pairs` for placements under overload.
 #![expect(clippy::expect_used, reason = "a replay that stops on a broken setup")]
 
 use std::{
@@ -121,9 +37,11 @@ mod classic {
     pub mod all_vetoed;
     pub mod bucket;
     pub mod cache_aware;
+    pub mod constraint_decider;
     pub mod context_window;
     pub mod demand_bed;
     pub mod encode_pair;
+    pub mod least_load;
     pub mod load_bed;
     pub mod manual;
     pub mod media_refs;
@@ -145,9 +63,7 @@ mod classic {
     pub mod sticky_rank;
 }
 
-/// What a row recorded, and what its replay gives in the same shape: the
-/// worker each pick chose, in order, or how often each worker was chosen
-/// over a number of single decisions.
+/// Picks in order or counts by worker, except that prefix pairs count picks together and apart.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -155,35 +71,58 @@ enum Outcome {
     Counts { draws: u32, counts: Vec<u32> },
 }
 
-/// What a row's replay gives: its outcome in the recorded shape, or the
-/// validator's words when this crate refuses to build the row's form.
+/// `Refused` reports a replay failure, such as a validator rejecting the row's configuration.
 enum Replayed {
     Ran(Outcome),
     Refused(String),
 }
 
-/// A sheet of the directory no module here replays: `policy` is its head's,
-/// `rows` how many rows it holds, and `by` names the change that brings the
-/// module. The sheet replays no row and answers for no defect while no
-/// module replays its policy, and the suite fails the day one does, so an
-/// entry cannot outlive its debt; the whole replay holds the directory to
-/// one sheet of each entry's policy and that sheet to the entry's count of
-/// rows ([`owed_sheet_defects`]), so no owed row comes or goes unseen.
+/// `by` names the change that adds this policy's replay module. Remove the entry then.
+/// Until then, [`owed_sheet_defects`] requires one sheet with the stated row count
+/// to catch missing or duplicate sheets and changes in the number of untested rows.
 struct OwedSheet {
     policy: &'static str,
     rows: usize,
     by: &'static str,
 }
 
-/// The owed sheets: one, recorded before the change that replays
-/// it landed here.
-const OWED_SHEETS: &[OwedSheet] = &[OwedSheet {
-    policy: "constraint-decider",
-    rows: 5,
-    by: "a request's hard demands: the constraint's decider on a retry",
-}];
+const OWED_SHEETS: &[OwedSheet] = &[];
 
-/// The owed sheet of a policy, when one is owed.
+/// With every usable worker overloaded, the gateway picks the fewest in flight under
+/// every policy. On these rows the profile's own scorers and picker choose.
+const OVERLOAD_APART: &[&str] = &[
+    "bucket-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "consistent-hashing-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "consistent-hashing-equal-loads-over-on-every-worker-are-drawn",
+    "passthrough-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "random-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "round-robin-a-pool-over-on-every-worker-goes-to-the-fewest-in-flight",
+    "round-robin-a-tried-worker-is-taken-again-when-it-holds-the-fewest",
+    "round-robin-equal-loads-over-on-every-worker-are-drawn",
+];
+
+/// The profile's eligible pairs. Each takes an equal share on a drawn row.
+fn overload_pairs(name: &str) -> Option<&'static [[usize; 2]]> {
+    Some(match name {
+        "named-both-every-decode-over-goes-by-load" => &[[0, 0], [0, 1]],
+        "named-both-every-prefill-over-pairs-by-load" => &[[0, 0], [0, 1], [1, 0], [1, 1]],
+        "named-decode-every-decode-over-goes-by-load" => &[[1, 0], [1, 1]],
+        "pair-every-decode-over-takes-the-least-loaded-partner"
+        | "pair-one-prefill-over-and-one-stalled" => &[[0, 0], [0, 2]],
+        "pair-every-prefill-over-pairs-by-load" | "pair-the-default-reads-no-room" => {
+            &[[1, 1], [1, 2]]
+        }
+        "pair-the-default-weighs-the-partners-load-between-tied-prefills" => &[[0, 0], [1, 1]],
+        _ => return None,
+    })
+}
+
+/// [`OVERLOAD_APART`] allows different workers for recorded placements. Every such request
+/// must still be placed. A refusal must match the recording.
+fn overload_apart(name: &str) -> bool {
+    OVERLOAD_APART.contains(&name)
+}
+
 fn owed_sheet(policy: &str) -> Option<&'static OwedSheet> {
     OWED_SHEETS.iter().find(|owed| owed.policy == policy)
 }
@@ -195,9 +134,8 @@ fn shares(counts: &[u32], draws: u32) -> Vec<f64> {
         .collect()
 }
 
-/// Whether two share lists are one distribution: a share of zero on one
-/// side is zero on the other, and any other pair lies within four standard
-/// deviations of the difference of two samples of `draws`.
+/// Zero shares must match exactly. For other shares allow four standard deviations
+/// of the difference between two samples of `draws` each.
 fn same_shares(here: &[f64], there: &[f64], draws: u32) -> bool {
     here.len() == there.len()
         && here.iter().zip(there).all(|(&a, &b)| {
@@ -209,8 +147,6 @@ fn same_shares(here: &[f64], there: &[f64], draws: u32) -> bool {
         })
 }
 
-/// Whether a replayed outcome is the recorded one: pick for pick, or share
-/// for share.
 fn same_outcome(recorded: &Outcome, here: &Outcome) -> bool {
     match (here, recorded) {
         (Outcome::Sequence(a), Outcome::Sequence(b)) => a == b,
@@ -224,18 +160,15 @@ fn same_outcome(recorded: &Outcome, here: &Outcome) -> bool {
     }
 }
 
-/// `None` when a row's replay is its recorded outcome; the reason
-/// otherwise, a form this crate refuses to build among them.
-fn verdict(recorded: &Outcome, replayed: &Replayed) -> Option<String> {
+fn verdict(row: &impl Recorded, replayed: &Replayed) -> Option<String> {
     match replayed {
         Replayed::Refused(why) => Some(format!("refused here: {why}")),
-        Replayed::Ran(here) => (!same_outcome(recorded, here))
-            .then(|| format!("recorded {recorded:?}, replayed {here:?}")),
+        Replayed::Ran(here) => {
+            (!row.accepts(here)).then(|| format!("recorded {:?}, replayed {here:?}", row.outcome()))
+        }
     }
 }
 
-/// A recorded row of one classic policy, as its module reads it: what was
-/// recorded, and what this crate's decision gives for the row.
 trait Recorded: DeserializeOwned {
     /// The classic policy the rows record, as a sheet's head names it.
     const POLICY: &'static str;
@@ -244,20 +177,20 @@ trait Recorded: DeserializeOwned {
 
     fn outcome(&self) -> &Outcome;
 
-    /// This crate's outcome for the row in the shape of the recorded one,
-    /// or its refusal of the row's form.
+    fn accepts(&self, here: &Outcome) -> bool {
+        same_outcome(self.outcome(), here)
+    }
+
+    /// Replay the row in the recorded format or report why replay failed.
     fn replay(&self) -> Replayed;
 }
 
-/// The rows of a sheet, in one policy's shape.
 #[derive(Deserialize)]
 #[serde(bound = "R: Recorded")]
 struct Rows<R> {
     rows: Vec<R>,
 }
 
-/// The rows of one policy's sheet replayed: how many, and what did not
-/// replay.
 fn replay_rows<R: Recorded>(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Rows<R> = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -275,25 +208,22 @@ fn replay_rows<R: Recorded>(text: &str, source: &str) -> (usize, Vec<String>) {
         .rows
         .iter()
         .filter_map(|row| {
-            verdict(row.outcome(), &row.replay())
-                .map(|why| format!("{source}: {}: {why}", row.name()))
+            verdict(row, &row.replay()).map(|why| format!("{source}: {}: {why}", row.name()))
         })
         .collect();
     (sheet.rows.len(), defects)
 }
 
-/// A sheet's head: the commit its rows were recorded from, and the classic
-/// policy they record, which names the module that replays them.
 #[derive(Debug, Deserialize)]
 struct Head {
     recorded_from: String,
     policy: String,
 }
 
-/// A classic policy a module here replays: the name a sheet's head gives
-/// the policy, the rows copied from its sheet, the replay of a sheet's text
-/// in the module's row shape, and what separates the copied rows from the
-/// sheet they were copied from, by the rule of the module's rows.
+/// `copied` compares inline rows with their namesakes on the sheet. Use [`copied_row_defects`]
+/// for [`Outcome`] rows and [`whole_row_defects`] for exact copies. Where tokens replace names,
+/// [`classic::pair_index::copied_row_defects`] requires a one-to-one renaming per row that
+/// preserves the order within each kind of name.
 struct Module {
     policy: &'static str,
     inline: &'static str,
@@ -301,9 +231,7 @@ struct Module {
     copied: fn(&str, &str, &str) -> Vec<String>,
 }
 
-/// The entry of the module whose rows are `R`, rows that pick: the policy's
-/// name and the replay come from the one type, so no entry pairs two
-/// modules, and a copied row is held by the picks' own rule.
+/// Derive the policy name and replay from the same row type so they cannot disagree.
 const fn module<R: Recorded>(inline: &'static str) -> Module {
     Module {
         policy: R::POLICY,
@@ -313,47 +241,23 @@ const fn module<R: Recorded>(inline: &'static str) -> Module {
     }
 }
 
-/// Every module that replays, the one list. A sheet finds its module here
-/// ([`replay_sheet`]), and each entry is held to one sheet and to its copied
-/// rows ([`replay_sheets`]): a module added here has both. The pair
-/// index's rows pick nothing, so its module brings its own replay and its
-/// own rule for a copied row. The prefix hash module brings its own replay
-/// too, which holds the rows it names apart to its entries. A rank row
-/// names a rank or none, so the sticky rank module brings its own replay
-/// as well, and holds a copied row whole ([`whole_row_defects`]), as the
-/// pair-select module does.
-/// An overload row picks nothing either: its module brings its own replay,
-/// over a host's load monitor, and holds a copied row whole too.
-/// A minimum-tokens row names a rank or none: its module brings its own
-/// replay, over the rank cache of that monitor, and holds a copied row whole.
-/// An encode-pair row is replayed in the encode rule's part by its own
-/// module; its copied rows name no runtime either, and the pair index's
-/// rule holds them.
-/// A retry-wire row, a media row and a context-window row name the
-/// workers a request may take or its refusal, so each module brings its
-/// own replay too, over one bed; their copied rows name each runtime by a
-/// token, or name none, and the pair index's rule holds them as well.
-/// A pair-bound row and a pair-runtime row have the pair-select row's
-/// shape: each module names its own sheet and replays it by the pair-select
-/// module's replay, and holds a copied row whole.
-/// A pair-named row has that shape and two words more: its module brings
-/// its own replay, through the engine's one call, and holds a copied row
-/// whole.
-/// A pair-sticky row is a list of steps: its module brings its own replay,
-/// through that call under the settings' own document, and holds a copied
-/// row whole.
-/// A sticky-families row is such a list over three pools: its module
-/// brings its own replay the same way, and holds a copied row whole.
-/// A ruled-turn row is a round of requests placed over and over: its
-/// module brings its own replay, through that call on two roads, and
-/// holds a copied row whole.
-/// A ruled-pair-turn row is such a round of pairs: its module brings its
-/// own replay, through that call on three roads, and holds a copied row
-/// whole.
-const MODULES: [Module; 23] = [
+/// Register each replay once. [`replay_sheet`] dispatches by policy and [`replay_sheets`]
+/// checks the module's copies against its one sheet.
+const MODULES: [Module; 25] = [
     module::<classic::all_vetoed::Row>(classic::all_vetoed::INLINE),
-    module::<classic::bucket::Row>(classic::bucket::INLINE),
+    Module {
+        policy: classic::bucket::POLICY,
+        inline: classic::bucket::INLINE,
+        replay: classic::bucket::replay_rows,
+        copied: copied_row_defects,
+    },
     module::<classic::cache_aware::Row>(classic::cache_aware::INLINE),
+    Module {
+        policy: classic::constraint_decider::POLICY,
+        inline: classic::constraint_decider::INLINE,
+        replay: classic::constraint_decider::replay_rows,
+        copied: whole_row_defects,
+    },
     Module {
         policy: classic::context_window::POLICY,
         inline: classic::context_window::INLINE,
@@ -365,6 +269,12 @@ const MODULES: [Module; 23] = [
         inline: classic::encode_pair::INLINE,
         replay: classic::encode_pair::replay_rows,
         copied: classic::pair_index::copied_row_defects,
+    },
+    Module {
+        policy: classic::least_load::POLICY,
+        inline: classic::least_load::INLINE,
+        replay: classic::least_load::replay_rows,
+        copied: copied_row_defects,
     },
     module::<classic::manual::Row>(classic::manual::INLINE),
     Module {
@@ -461,9 +371,8 @@ const MODULES: [Module; 23] = [
     },
 ];
 
-/// The number of rows replayed and what did not replay; a text that is no
-/// sheet is one defect, and so is a sheet of a policy no module replays
-/// unless [`OWED_SHEETS`] names it.
+/// A missing module is a defect unless [`OWED_SHEETS`] names the policy.
+/// In that case skip the rows but still require a recording commit.
 fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
     let head: Head = match serde_json::from_str(text) {
         Ok(head) => head,
@@ -487,15 +396,12 @@ fn replay_sheet(text: &str, source: &str) -> (usize, Vec<String>) {
     (rows, defects)
 }
 
-/// A sheet's rows as written, for the comparison of a copied row with the
-/// sheet's row of its name: every field but the outcome is an input.
 #[derive(Deserialize)]
 struct Written {
     rows: Vec<Map<String, Value>>,
 }
 
-/// A written row in its parts: its name and its outcome, and every field
-/// but the outcome as its inputs.
+/// Every field except `outcome`, including `name`, is an input.
 struct Parts {
     name: String,
     outcome: Outcome,
@@ -512,7 +418,6 @@ fn parts(mut row: Map<String, Value>) -> Option<Parts> {
     })
 }
 
-/// The rows of a sheet as written, each in its parts.
 fn written_rows(text: &str, source: &str) -> Result<Vec<Parts>, String> {
     let written: Written = serde_json::from_str(text)
         .map_err(|err| format!("{source} is not a sheet of rows: {err}"))?;
@@ -523,11 +428,8 @@ fn written_rows(text: &str, source: &str) -> Result<Vec<Parts>, String> {
         .collect()
 }
 
-/// What separates the rows copied into a module from the sheet they were
-/// copied from: a copied row the sheet does not hold, one whose inputs are
-/// not the sheet's, or one whose outcome is not the sheet's by the replay's
-/// own rule: a sequence pick for pick, a drawn row over the same number of
-/// draws and share for share.
+/// Copies must match the sheet's inputs and pass [`same_outcome`]. Drawn copies must
+/// also use the recorded number of draws.
 fn copied_row_defects(inline: &str, sheet: &str, source: &str) -> Vec<String> {
     let (copied, held) = match (
         written_rows(inline, "the inline rows"),
@@ -566,9 +468,6 @@ fn copied_row_defects(inline: &str, sheet: &str, source: &str) -> Vec<String> {
         .collect()
 }
 
-/// What separates the rows copied into a module from the sheet they were
-/// copied from, where nothing in a row is drawn: a copied row the sheet
-/// does not hold, or one that is not the sheet's row of its name, whole.
 fn whole_row_defects(inline: &str, sheet: &str, source: &str) -> Vec<String> {
     let rows = |text: &str, source: &str| {
         let rows = serde_json::from_str::<Value>(text)
@@ -597,7 +496,6 @@ fn whole_row_defects(inline: &str, sheet: &str, source: &str) -> Vec<String> {
         .collect()
 }
 
-/// The sheets, by their place, whose head names `policy`.
 fn sheets_of(policy: &str, sheets: &[(String, String)]) -> Vec<usize> {
     sheets
         .iter()
@@ -609,11 +507,6 @@ fn sheets_of(policy: &str, sheets: &[(String, String)]) -> Vec<usize> {
         .collect()
 }
 
-/// What the directory owes the owed sheets: an entry of [`OWED_SHEETS`]
-/// with no sheet of its policy among them, or with more than one, or whose
-/// one sheet holds another number of rows than the entry counts. An entry
-/// whose sheet left the directory would otherwise stand with nothing to
-/// answer for, and a row could join or leave a sheet nothing replays.
 fn owed_sheet_defects(sheets: &[(String, String)]) -> Vec<String> {
     OWED_SHEETS
         .iter()
@@ -642,11 +535,8 @@ fn owed_sheet_defects(sheets: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-/// Every sheet replayed and every module's copied rows held to its sheet:
-/// a sheet's rows and what did not hold of it, in the order given, then
-/// what no one sheet answers for: a policy with a module here and no sheet
-/// among them, whose module replayed no recorded row (a defect, never a
-/// pass), or with more than one.
+/// Return counts and defects in sheet order. Report missing or duplicate sheets
+/// separately for policies in [`MODULES`].
 fn replay_sheets(sheets: &[(String, String)]) -> (Vec<(usize, Vec<String>)>, Vec<String>) {
     let mut of_sheet: Vec<(usize, Vec<String>)> = sheets
         .iter()
@@ -675,14 +565,8 @@ fn replay_sheets(sheets: &[(String, String)]) -> (Vec<(usize, Vec<String>)>, Vec
     (of_sheet, unheld)
 }
 
-/// The whole replay's report over the sheets given, each a name and its
-/// text. Its lines: one a sheet, in the order given (its name, its rows and
-/// how many defects it answers for), then one a module of [`MODULES`]: the
-/// policy with its one sheet's rows and defects, or that it has no sheet,
-/// or how many. Its defects: what no one sheet answers for, then each
-/// sheet's own. The whole replay prints the lines and fails on a defect
-/// and on a policy line that counts no row, so a run that replays nothing
-/// cannot pass.
+/// List sheets in input order, then policies in [`MODULES`] order, then owed sheets.
+/// Missing and duplicate sheets precede individual sheet defects.
 fn replay_report(sheets: &[(String, String)]) -> (Vec<String>, Vec<String>) {
     let (of_sheet, mut defects) = replay_sheets(sheets);
     let mut lines = Vec::with_capacity(sheets.len() + MODULES.len());
@@ -715,10 +599,8 @@ fn replay_report(sheets: &[(String, String)]) -> (Vec<String>, Vec<String>) {
     (lines, defects)
 }
 
-/// The sheets of a directory, each as its path and its text, by path: every
-/// file with the `json` extension, whatever its name, so a sheet nobody
-/// expects is read and answered for. No other file is read: the notes on
-/// the rows live beside the sheets.
+/// Read by path in sorted order. The `json` extension includes unexpected sheets
+/// and excludes the notes stored beside them.
 fn sheets_under(dir: &Path) -> Vec<(String, String)> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .expect("the sheets' directory is readable")
@@ -751,15 +633,59 @@ fn the_classic_power_of_two_rows_replay_pick_for_pick_and_share_for_share() {
 }
 
 #[test]
+fn the_classic_least_load_rows_replay_pick_for_pick() {
+    let (rows, defects) = replay_sheet(classic::least_load::INLINE, "the inline rows");
+    assert!(rows >= 8, "{rows} inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
 fn the_classic_all_vetoed_rows_replay_pick_for_pick_and_share_for_share() {
     let (rows, defects) = replay_sheet(classic::all_vetoed::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// The ring rows of the all-vetoed sheet list their workers in their key's
-/// ring order. Each is replayed a second time on a ring the request's
-/// caller lends, built in that order, and holds its recorded answer.
+#[test]
+fn an_overload_replay_can_change_workers_but_must_place_every_request() {
+    let sheet: Value = serde_json::from_str(classic::all_vetoed::INLINE).expect("the sheet");
+    let row = &sheet["rows"][0];
+    assert!(overload_apart(row["name"].as_str().expect("a row name")));
+    for (state, shed, picks, drawn, valid) in [
+        ("over", false, 3, false, true),
+        ("over", true, 3, false, false),
+        ("down", false, 3, false, false),
+        ("over", false, 2, false, false),
+        ("over", false, 3, true, true),
+        ("over", true, 3, true, false),
+        ("down", false, 3, true, false),
+        ("over", false, 2, true, false),
+    ] {
+        let mut row = row.clone();
+        for worker in row["workers"].as_array_mut().expect("workers") {
+            worker["state"] = state.into();
+        }
+        row["shed"] = shed.into();
+        if drawn {
+            let counts = &[0, 0, 2][..picks];
+            row["outcome"] = serde_json::json!({"counts": {"draws": 2, "counts": counts}});
+            if state == "down" {
+                row["steps"][1] = serde_json::json!({"states": ["over", "over", "over"]});
+            }
+        } else {
+            row["outcome"]["sequence"]
+                .as_array_mut()
+                .expect("picks")
+                .truncate(picks);
+        }
+        let text = serde_json::json!({"rows": [row]}).to_string();
+        let (rows, defects) = replay_rows::<classic::all_vetoed::Row>(&text, "overload");
+        assert_eq!(rows, 1);
+        assert_eq!(defects.is_empty(), valid, "{text} {defects:?}");
+    }
+}
+
+/// The lent ring must follow the worker order recorded for the row's key.
 #[test]
 fn the_classic_ring_rows_replay_on_a_ring_their_caller_lends() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
@@ -792,12 +718,8 @@ fn the_classic_prefix_hash_rows_replay_pick_for_pick_and_share_for_share() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// The prefix hash rows that say where their requests stand on a ring are
-/// replayed a second time on a ring their caller lends, built from each
-/// row, and hold their recorded answers: the rows that list their workers
-/// in a request's ring order, the level rows and the row with nothing to
-/// hash. The pairs rows and the spread row are not among them: on a lent
-/// ring which tokens a key holds, and how keys spread, is its caller's.
+/// Include step rows that locate every request, even one with nothing to hash.
+/// Pairs and spreads depend on the caller's choice of tokens per key and distribution of keys.
 #[test]
 fn the_classic_prefix_hash_rows_replay_on_a_ring_their_caller_lends() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
@@ -809,12 +731,8 @@ fn the_classic_prefix_hash_rows_replay_on_a_ring_their_caller_lends() {
     }
 }
 
-/// The same rows through the one call a gateway asks, over worker objects:
-/// the caller lends each row's ring and states no place. The engine cuts a
-/// request into the heads the gateway's own policy cuts it into and asks
-/// the lender where each stands, and every request goes to its recorded
-/// worker. That the lender's own recipe for a head is the gateway's is
-/// proven where a gateway lends its ring, not here.
+/// The engine must cut the same heads as the gateway and ask the lender for their positions.
+/// The lender's mapping is checked where the gateway lends its ring.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_classic_prefix_hash_rows_replay_through_the_one_call_with_no_place_stated() {
@@ -827,14 +745,8 @@ fn the_classic_prefix_hash_rows_replay_through_the_one_call_with_no_place_stated
     }
 }
 
-/// The sticky override's rows that hold a request with no key, through
-/// the one call a gateway asks, over worker objects. The call reads the
-/// key off the document's header, so a request with no key under a policy
-/// one pick decides is answered by that pick ahead of its making. It goes
-/// where the gateway's own policy sent it, with no key derived and no
-/// event owed. Round robin's row holds the one rotation: a request with no
-/// key and a key seen first take its turns in one order, and a request
-/// that follows its pin takes none.
+/// A keyless request must return without a key. Under a one-pick policy it owes no event.
+/// In the round-robin row, keyless requests and new keys share a rotation. Pins take no turn.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_classic_sticky_override_rows_with_no_key_replay_through_the_one_call() {
@@ -890,9 +802,17 @@ fn the_classic_media_rows_replay_answer_for_answer() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// A replayed rule states one answer for each worker of its list. The bed
-/// refuses a rule of another length, a shorter one and a longer one, and
-/// answers a rule of the list's length by its places.
+/// Use the sheet's runtime names, transport and labels. Inline runtime tokens may not parse.
+/// The resulting vision, reference and gateway pipeline flags must match the recording.
+#[test]
+fn the_classic_media_rows_replay_over_workers_a_controller_finds() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/classic/sheets");
+    let sheet = fs::read_to_string(dir.join("media_refs.json")).expect("the sheet is readable");
+    let (rows, defects) = classic::media_refs::replay_rows_found(&sheet, "the sheet");
+    assert_eq!(rows, 12, "the rows replayed over found workers");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
 #[test]
 fn a_replayed_rule_is_held_to_the_length_of_its_list() {
     use classic::demand_bed::{pool_refusal, Answer, Bed, Pooled, State};
@@ -921,16 +841,20 @@ fn a_replayed_rule_is_held_to_the_length_of_its_list() {
 }
 
 #[test]
+fn the_classic_constraint_decider_rows_replay_answer_for_answer() {
+    let (rows, defects) = replay_sheet(classic::constraint_decider::INLINE, "the inline rows");
+    assert_eq!(rows, 5, "the inline rows");
+    assert!(defects.is_empty(), "{defects:#?}");
+}
+
+#[test]
 fn the_classic_context_window_rows_replay_answer_for_answer() {
     let (rows, defects) = replay_sheet(classic::context_window::INLINE, "the inline rows");
     assert!(rows >= 8, "{rows} inline rows");
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// The context-window rows replay answer for answer a second way: over
-/// workers built as worker objects, each stating the window the crate's
-/// own reading takes of its card and its transport, as a controller states
-/// a worker it finds.
+/// Discovery derives the window from the model card and transport.
 #[test]
 fn the_classic_context_window_rows_replay_over_workers_a_controller_finds() {
     let inline = classic::context_window::INLINE;
@@ -961,9 +885,6 @@ fn the_classic_ruled_turn_rows_replay_share_for_share_and_rotation_for_rotation(
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// A sheet whose module has not landed is owed, not a defect: it replays no
-/// row, the report says what it waits for, and it still names the commit
-/// its rows were recorded from. No entry names a policy a module replays.
 #[test]
 fn a_sheet_owed_its_module_replays_no_row_and_is_no_defect() {
     for owed in OWED_SHEETS {
@@ -978,8 +899,7 @@ fn a_sheet_owed_its_module_replays_no_row_and_is_no_defect() {
         );
         assert_eq!(replay_sheet(&text, "owed.json"), (0, Vec::new()));
     }
-    // The table's first entry, whichever sheet it is: a module that lands
-    // takes its entry out and moves no line of this case.
+    // Use any entry so removing a policy from the table needs no test change.
     let Some(owed) = OWED_SHEETS.first() else {
         return;
     };
@@ -1023,15 +943,7 @@ fn the_classic_pair_index_rows_replay_verdict_for_verdict_and_list_for_list() {
     assert!(defects.is_empty(), "{defects:#?}");
 }
 
-/// A pair row's refusal is held to the row's own keys and verdicts, which
-/// replay against this crate. One defect each, by the row's name, its wire
-/// and its mode: a refusal that names a component no verdict of its outcome
-/// names, one that names a key no worker of its pool has, none where the two
-/// columns state one, and one where they state none. A pool that holds two
-/// workers of one key names the key once, and a refusal that names it twice
-/// is such a defect. Verdicts that do not replay are their outcome's one
-/// defect, and nothing is asked of its refusal. Partner lists that do not
-/// replay are a defect of their own, and the refusal is asked beside it.
+/// Check the refusal only if the verdicts match for that wire and mode, even if partners differ.
 #[test]
 fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
     let refused = "pair-no-shared-transport-is-refused";
@@ -1047,8 +959,6 @@ fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
         let (_, defects) = replay_sheet(&sheet.to_string(), "sheet");
         defects
     };
-    // Exactly these defects, in this order, each by the row's name and its
-    // place.
     let fails = |places: &[&str], defects: Vec<String>| {
         let named = |found: &String, place: &str| found.contains(refused) && found.contains(place);
         let mut each = defects.iter().zip(places);
@@ -1057,8 +967,6 @@ fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
             "{places:?}: {defects:#?}"
         );
     };
-    // A place of the row set to a value; a list of the row with one entry
-    // more; a list of the row with its first entry twice.
     let set = |row: &mut Value, at: &str, to: Value| {
         *row.pointer_mut(at).expect("a place of the row") = to;
     };
@@ -1077,37 +985,29 @@ fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
     let strict_refusal = "grpc/strict: the refusal recorded is";
     let off_replay = "grpc/off: recorded Outcome";
     let off_refusal = "grpc/off: the refusal recorded is";
-    // It says more: a component no verdict of the outcome names.
+    // No verdict names a version mismatch and no decode has the added key.
     let words = format!("{strict}/refusal/mismatches");
     let wordier = defects_of(&|row| push(row, &words, "version"));
     fails(&[strict_refusal], wordier);
-    // It says more: a key no worker of the decode pool has.
     let keys = format!("{strict}/refusal/decode");
     let keyed = defects_of(&|row| push(row, &keys, "zeta/tx-c/?"));
     fails(&[strict_refusal], keyed);
-    // It says nothing where the keys and the verdicts state one.
     let refusal = format!("{strict}/refusal");
     let silent = defects_of(&|row| set(row, &refusal, Value::Null));
     fails(&[strict_refusal], silent);
-    // It says one where they state none: the pair that off makes.
+    // Pairing is possible with checks off, so the strict refusal would be spurious.
     let unrefused = format!("{off}/refusal");
     let spurious = defects_of(&|row| {
         let stated = row.pointer(&refusal).cloned();
         set(row, &unrefused, stated.expect("the strict refusal"));
     });
     fails(&[off_refusal], spurious);
-    // Verdicts that do not replay are the one defect, whatever they would
-    // state of the refusal: strict's one verdict with another word, then
-    // off's matrix with no row.
     let verdict = format!("{strict}/verdicts/0/0");
     let misread = defects_of(&|row| set(row, &verdict, Value::from("version")));
     fails(&[strict_replay], misread);
     let matrix = format!("{off}/verdicts");
     let unread = defects_of(&|row| set(row, &matrix, Value::Array(Vec::new())));
     fails(&[off_replay], unread);
-    // Partner lists that do not replay are a defect of their own: off's one
-    // list with another decode. The refusal is asked beside it: strict's
-    // list with a decode in it and no refusal are two defects.
     let partner = format!("{off}/partners/0/0");
     let relisted = defects_of(&|row| set(row, &partner, Value::from(1)));
     fails(&[off_replay], relisted);
@@ -1117,8 +1017,6 @@ fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
         set(row, &refusal, Value::Null);
     });
     fails(&[strict_replay, strict_refusal], mislisted);
-    // Two prefills of one key: the pool and each outcome's verdicts and
-    // partner lists hold the first's entry twice, and then one thing more.
     let doubled = |then: &dyn Fn(&mut Value)| {
         defects_of(&|row| {
             twice(row, "/prefills");
@@ -1131,21 +1029,16 @@ fn a_pair_rows_refusal_is_held_to_the_rows_own_keys_and_verdicts() {
             then(row);
         })
     };
-    // The refusal names the key once, and one that names it twice is a
-    // defect.
+    // The refusal must list a shared prefill key only once.
     assert_eq!(doubled(&|_| ()), Vec::<String>::new());
     let key = format!("{strict}/refusal/prefill");
     let renamed = doubled(&|row| twice(row, &key));
     fails(&[strict_refusal], renamed);
-    // The second prefill's verdict with another word is the one defect.
     let cell = format!("{strict}/verdicts/1/0");
     let reworded = doubled(&|row| set(row, &cell, Value::from("version")));
     fails(&[strict_replay], reworded);
 }
 
-/// Every entry of the owed sheets has its one sheet in the directory, of
-/// the rows the entry counts: an entry whose sheet is gone is a defect, and
-/// so are a second sheet of its policy and a sheet of another count.
 #[test]
 fn an_owed_policy_with_no_sheet_is_a_defect_and_so_is_a_second_sheet() {
     let sheet = |owed: &OwedSheet, rows: usize, name: &str| {
@@ -1163,7 +1056,6 @@ fn an_owed_policy_with_no_sheet_is_a_defect_and_so_is_a_second_sheet() {
     let Some(first) = OWED_SHEETS.first() else {
         return;
     };
-    // A row more on an owed sheet is counted.
     let mut grown = sheets.clone();
     if let Some(one) = grown.first_mut() {
         *one = sheet(first, first.rows + 1, first.policy);
@@ -1192,10 +1084,6 @@ fn an_owed_policy_with_no_sheet_is_a_defect_and_so_is_a_second_sheet() {
     );
 }
 
-/// A copied row is held to the sheet's row of its name: a row the sheet
-/// lacks, another input, another number of draws, another sequence and
-/// another distribution are one defect each, and the sheet the rows were
-/// copied from is none.
 #[test]
 fn a_copied_row_is_held_to_the_sheets_row_of_its_name() {
     let inline = classic::manual::INLINE;
@@ -1238,8 +1126,7 @@ fn a_copied_row_is_held_to_the_sheets_row_of_its_name() {
         *drawn.get_mut("draws").expect("draws") = Value::from(draws + 1);
     })
     .contains("the sheet Counts"));
-    // Every draw on the worker the copy picked least: a share of zero on one
-    // side and not on the other.
+    // Force a zero share on just one side of the comparison.
     assert!(defect_of(&|rows| {
         let drawn = outcome(rows, "counts");
         let draws = drawn.get("draws").and_then(Value::as_u64).expect("draws");
@@ -1255,18 +1142,12 @@ fn a_copied_row_is_held_to_the_sheets_row_of_its_name() {
     .contains("the sheet Counts"));
 }
 
-/// A copied pair row names no runtime, transport or layout value: it is its
-/// sheet's row under one renaming of those names, one to one and in the
-/// sheet's order. The copy against itself and against a sheet whose names
-/// are others in the same order is no defect; a row the sheet lacks, a
-/// verdict's word, a partner list, two names made one and two names in the
-/// other order are one defect each.
+/// The renaming rule on [`Module`] applies to runtime names, transports and layout values.
 #[test]
 fn a_copied_pair_row_is_its_sheets_row_under_one_renaming() {
     let inline = classic::pair_index::INLINE;
     let held = classic::pair_index::copied_row_defects;
     assert_eq!(held(inline, inline, "sheet"), Vec::<String>::new());
-    // Other names in the same order: every `tx-a` and `tx-b` of the sheet.
     let renamed = inline
         .replace("tx-a", "m-first")
         .replace("tx-b", "n-second");
@@ -1288,8 +1169,6 @@ fn a_copied_pair_row_is_its_sheets_row_under_one_renaming() {
         defects.into_iter().next().unwrap_or_default()
     };
     assert!(one(defects_of(&edited(&|rows| drop(rows.remove(0))))).contains("is on no sheet"));
-    // One verdict's word, then one partner more, in the first row's strict
-    // outcome on the gRPC wire.
     assert!(one(defects_of(&edited(&|rows| {
         let verdict = rows
             .first_mut()
@@ -1307,8 +1186,6 @@ fn a_copied_pair_row_is_its_sheets_row_under_one_renaming() {
             .push(Value::from(9));
     })))
     .contains("under one renaming"));
-    // Two names made one in the first row; then the two in the other order
-    // on the whole sheet, a defect of every row that holds both.
     let merged = edited(&|rows| {
         let first = rows.first_mut().expect("a row");
         let text = first.to_string().replace("\"tx-a\"", "\"tx-b\"");
@@ -1325,9 +1202,6 @@ fn a_copied_pair_row_is_its_sheets_row_under_one_renaming() {
     assert!(!defects_of(&swapped).is_empty());
 }
 
-/// A row copied whole is its sheet's row whole: the copy against itself is
-/// no defect, and a row the sheet lacks, another input and another outcome
-/// are one defect each.
 #[test]
 fn a_row_copied_whole_is_its_sheets_row_whole() {
     let inline = classic::sticky_rank::INLINE;
@@ -1357,8 +1231,6 @@ fn a_row_copied_whole_is_its_sheets_row_whole() {
     assert!(defect_of(&|rows| first(rows, "outcome")).contains("is not the sheet's row"));
 }
 
-/// The copied rows of every module as the sheets of a directory, each under
-/// its policy's name.
 fn copied_sheets() -> Vec<(String, String)> {
     MODULES
         .iter()
@@ -1366,20 +1238,21 @@ fn copied_sheets() -> Vec<(String, String)> {
         .collect()
 }
 
-/// A policy with a module here and no sheet is a defect, and so is a second
-/// sheet of one policy; one sheet a policy holds its module's copied rows.
 #[test]
 fn a_policy_with_no_sheet_is_a_defect_and_so_is_a_second_sheet() {
     let sheets = copied_sheets();
     let (of_sheet, unheld) = replay_sheets(&sheets);
+    // The constraint decider's five inline rows are its entire sheet.
+    let whole = format!("{}.json", classic::constraint_decider::POLICY);
+    let floor = |name: &String| if *name == whole { 5 } else { 8 };
     assert!(
-        of_sheet
+        sheets
             .iter()
-            .all(|(rows, defects)| *rows >= 8 && defects.is_empty()),
+            .zip(&of_sheet)
+            .all(|((name, _), (rows, defects))| *rows >= floor(name) && defects.is_empty()),
         "{of_sheet:#?}"
     );
     assert_eq!(unheld, Vec::<String>::new());
-    // The table's first and last policies, whichever modules it holds.
     let first = MODULES.first().expect("a module").policy;
     let last = MODULES.last().expect("a module").policy;
     let (_, kept) = sheets.split_last().expect("a sheet a module");
@@ -1395,7 +1268,6 @@ fn a_policy_with_no_sheet_is_a_defect_and_so_is_a_second_sheet() {
         matches!(unheld.as_slice(), [one] if one.starts_with(&format!("2 sheets of {first}"))),
         "{unheld:#?}"
     );
-    // A sheet that lacks a copied row answers for it.
     let mut lacking = sheets.clone();
     for (_, text) in lacking.iter_mut().take(1) {
         let mut sheet: Value = serde_json::from_str(text).expect("the inline sheet");
@@ -1413,8 +1285,6 @@ fn a_policy_with_no_sheet_is_a_defect_and_so_is_a_second_sheet() {
     );
 }
 
-/// A sheet of a policy no module replays is a defect, read alone and among
-/// the sheets of a directory, where its line counts no row and the defect.
 #[test]
 fn a_sheet_of_a_policy_no_module_replays_is_a_defect() {
     let stray = r#"{"recorded_from": "a commit", "policy": "no_such_policy", "rows": []}"#;
@@ -1440,16 +1310,8 @@ fn a_sheet_of_a_policy_no_module_replays_is_a_defect() {
     );
 }
 
-/// An encode-pair row reads red on a list that is not the rule's and on
-/// an answer that is not the decision's. An offered list that leaves the
-/// class's ready encoders out is a defect of the rule's part, and so is an
-/// encoder offered to a request that carries no item. An offered encoder
-/// that is not ready, and a permanent gap's refusal beside a class that
-/// serves the request, are a defect of each part. A row in which the
-/// encoders of a prefill's runtime state two forms is one defect of its
-/// own, and none of its requests is replayed. A copied row is its
-/// sheet's row under one renaming of its runtimes: other names in the same
-/// order are no defect, two names made one are.
+/// Here an empty offer despite ready encoders or an offer without items fails only the rule.
+/// An unready encoder on offer or a permanent refusal despite a usable class fails both checks.
 #[test]
 fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
     let inline = classic::encode_pair::INLINE;
@@ -1504,8 +1366,7 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
         matches!(read.as_slice(), [one] if one.contains("carries no item")),
         "{read:#?}"
     );
-    // The second encoder of the first prefill's runtime, a push like the
-    // first, records a rendezvous.
+    // Conflicting handoff forms for one prefill runtime invalidate the row before replay.
     let two_forms = defects_of(placed, &|row| {
         let form = row.pointer_mut("/encoders/1/handoff");
         *form.expect("the second encoder's form") = Value::from("rendezvous");
@@ -1530,14 +1391,8 @@ fn an_encode_pair_row_is_held_to_the_rules_lists_and_the_decision() {
         .all(|defect| defect.contains("under one renaming")));
 }
 
-/// A row of the recorder's third form, a prepared input, replays, and is
-/// held to what it records of that form. An encoder that states the
-/// prefill's contract joins its class and a prefill of the other contract
-/// leaves it: each is a defect of the rule's part at every request. On the
-/// ring the row lends, an encoder whose limit is left out keeps the key the
-/// walk hands it first, and a walk in another order hands the key to
-/// another encoder: each is one defect of the decision, at the one request
-/// it moves.
+/// In the first row, either contract edit changes the prefill's class membership on every request.
+/// In the second, removing the limit or changing the lent ring's walk moves only the first key.
 #[test]
 fn a_prepared_input_row_is_held_to_its_contracts_its_walk_and_its_limit() {
     let inline = classic::encode_pair::INLINE;
@@ -1559,8 +1414,6 @@ fn a_prepared_input_row_is_held_to_its_contracts_its_walk_and_its_limit() {
         named.count()
     };
 
-    // The first and the third encoder state the prefill's contract, the
-    // second another: the prefill's class is the two.
     let classed = "prepared-a-prefill-is-offered-the-encoders-of-its-contract";
     let joined = defects_of(classed, &|row| {
         let contract = row.pointer("/prefills/0/contract").cloned();
@@ -1579,9 +1432,8 @@ fn a_prepared_input_row_is_held_to_its_contracts_its_walk_and_its_limit() {
     let on_the_one = "of the offered [0, 2], replayed [1]";
     assert!(naming(&left, on_the_one) >= 3, "{left:#?}");
 
-    // Three encoders that hold two requests each, under a ceiling of three.
-    // The second states a limit of two, and the first key's walk reaches it
-    // first, then the third, then the first.
+    // Each encoder holds two requests under a ceiling of three. Encoder 1 is at its own
+    // limit, so the first key passes to the next encoder in the recorded walk.
     let limited = "prepared-an-owner-at-its-own-limit-is-passed";
     let moved = |to: u32| {
         format!(
@@ -1604,8 +1456,6 @@ fn a_prepared_input_row_is_held_to_its_contracts_its_walk_and_its_limit() {
     assert_eq!(walked, [moved(0)]);
 }
 
-/// A sheet whose head names no commit it was recorded from is a defect by
-/// that name, though every row of it replays.
 #[test]
 fn a_sheet_that_names_no_commit_is_a_defect() {
     let mut sheet: Value = serde_json::from_str(classic::manual::INLINE).expect("the inline sheet");
@@ -1621,11 +1471,6 @@ fn a_sheet_that_names_no_commit_is_a_defect() {
     );
 }
 
-/// The walk of the sheets' directory, as the whole replay reads it: every
-/// `json` file is a sheet to answer for, whatever its name, and no other
-/// file is read. Beside the copied sheets, each under its policy's name, a
-/// sheet of a policy no module replays, a second sheet of one policy under
-/// another name and a text that is no sheet are each refused by name.
 #[test]
 fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
     let dir = tempfile::tempdir().expect("a scratch directory");
@@ -1635,8 +1480,6 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
     for (name, text) in copied_sheets() {
         write(&name, &text);
     }
-    // The notes on the rows and a file of another kind stand beside the
-    // sheets and are not read.
     write("README.md", "how the rows are recorded");
     write("rows.txt", "no sheet: not a json file");
     let (lines, defects) = replay_report(&sheets_under(dir.path()));
@@ -1662,8 +1505,10 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
             "broken.json",
             "bucket.json",
             "cache_aware.json",
+            "constraint-decider.json",
             "context-window.json",
             "encode_pair.json",
+            "least_load.json",
             "manual.json",
             "media-refs.json",
             "minimum_tokens.json",
@@ -1699,17 +1544,10 @@ fn every_json_file_of_the_directory_is_a_sheet_to_answer_for() {
     }
 }
 
-/// The report the whole replay prints and judges by, over sheets built
-/// here: a line a sheet, then a line a module of the table. The copied
-/// sheets give clean lines and no defect. Each planted defect is refused by
-/// name and shows in a line: a policy left with no sheet and a second sheet
-/// of one policy in the policy's line, a text that is no sheet in its own
-/// line, a recorded pick changed in its sheet's line and its policy's.
 #[test]
 fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     let sheets = copied_sheets();
-    // Each module's policy and the rows of its copied sheet, in the table's
-    // order: a module more moves no line of this case.
+    // Derive expectations in table order so adding a module needs no test change.
     let counted: Vec<(&str, usize)> = MODULES
         .iter()
         .map(|module| {
@@ -1719,14 +1557,10 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
         .collect();
     let (first, _) = *counted.first().expect("a module");
     let (last, kept_counted) = counted.split_last().expect("a module");
-    // The sheet this case changes last is the manual policy's, wherever the
-    // table holds it.
     let manual_at = counted
         .iter()
         .position(|(policy, _)| *policy == "manual")
         .expect("the manual module");
-    // The report's lines over the copied sheets, that sheet answering
-    // for `found` defects and every other for none.
     let lines_with = |found: usize| -> Vec<String> {
         let of = |at: usize| if at == manual_at { found } else { 0 };
         let sheet_lines = counted
@@ -1742,7 +1576,6 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     assert_eq!(lines, lines_with(0));
     assert_eq!(defects, Vec::<String>::new());
 
-    // Without its sheet the table's last policy has none.
     let (_, kept) = sheets.split_last().expect("a sheet a module");
     let (lines, defects) = replay_report(kept);
     let mut expected: Vec<String> = kept_counted
@@ -1761,8 +1594,6 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
         "{defects:#?}"
     );
 
-    // A second sheet of the first policy: its line is the first policy line,
-    // behind a line a sheet.
     let mut twice = sheets.clone();
     twice.extend(sheets.first().cloned());
     let (lines, defects) = replay_report(&twice);
@@ -1775,7 +1606,6 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
         "{defects:#?}"
     );
 
-    // A text that is no sheet has the last sheet line.
     let mut broken = sheets.clone();
     broken.push(("broken.json".to_string(), "no sheet".to_string()));
     let (lines, defects) = replay_report(&broken);
@@ -1788,7 +1618,6 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
         "{defects:#?}"
     );
 
-    // The first pick of a sequence row, moved by one, in the manual sheet.
     let mut changed = sheets.clone();
     let manual_sheet = |(name, _): &&mut (String, String)| name == "manual.json";
     for (_, text) in changed.iter_mut().filter(manual_sheet) {
@@ -1815,13 +1644,7 @@ fn the_report_holds_a_line_a_sheet_a_line_a_module_and_every_defect() {
     assert_eq!(lines, lines_with(defects.len()));
 }
 
-/// The whole replay, over the sheets beside this target: every row of each
-/// sheet under `tests/classic/sheets` that has a module here, and no row
-/// of an owed sheet. It fails when a policy with a module here has no
-/// sheet in the directory, when an owed policy has no sheet
-/// there or a second one, when a row copied into a module is not its
-/// sheet's row, and when a policy's line counts no row, so a run that
-/// replays nothing cannot pass.
+/// A clean report with zero rows for any registered policy must still fail.
 #[test]
 #[expect(
     clippy::print_stdout,

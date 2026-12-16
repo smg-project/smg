@@ -1,0 +1,18 @@
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  cache_aware:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - warmup-slice: { weight: 8.0, secs: 45, miss_share: 0.5 }
+      - prefix-affinity:
+          weight: 4.0
+          threshold: 0.5
+          temperature: 0.25
+          spill: { prefix_margin_tokens: 64 }
+      - kv-pressure
+      - least-load
+    pick: { best: { sample: 16 } }
+bindings:
+  - match: { model: "*" }
+    profile: cache_aware
