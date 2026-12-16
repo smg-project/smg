@@ -10029,15 +10029,15 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
 }
 
 /// Which walks ask by the folded key read and compare, counted where they
-/// run (`ShortPieceKey::at_folded`, `Entry::holds`): over every shape, on
-/// an all-ASCII text and on one whose units go by blocks, each encoded
-/// twice, with the thread's table as it grows and again past
-/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage` and the uncased block walk
-/// read by the folded form and, on a text they have encoded before,
-/// compare by `Entry::holds`; the uncased walk that asks ahead reads by the
-/// folded form and compares by the masked compare; the cased block walk,
-/// the cased walk that asks ahead, the chain and every walk not tagged do
-/// neither. Every tagged walk is reached.
+/// run (`ShortPieceKey::at_folded`, `ShortPieceKey::in_window`,
+/// `Entry::holds`): over every shape, on an all-ASCII text and on one whose
+/// units go by blocks, each encoded twice, with the thread's table as it
+/// grows and again past [`ASK_AHEAD_SLOTS`]. `encode_single_stage`, the
+/// uncased block walk, and the chain walk read by the folded form and, on a
+/// text they have encoded before, compare by `Entry::holds`; the uncased walk
+/// that asks ahead reads by the folded form and compares by the masked
+/// compare; the cased block walk, the cased walk that asks ahead, and every
+/// walk not tagged do neither. Every tagged walk is reached.
 #[test]
 fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
     let mut state = 0x5C0F_E000_0000_0001u64;
@@ -10088,7 +10088,6 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
             (Walks::NONE, "a walk not tagged"),
             (Walks::CASED_BLOCKS, "the cased block walk"),
             (Walks::CASED_ASKED_AHEAD, "the cased walk that asks ahead"),
-            (Walks::CHAIN, "the chain"),
         ] {
             assert_eq!(
                 (counted.folded_reads[walk], counted.folded_compares[walk]),
@@ -10117,6 +10116,7 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
     for (walk, name) in [
         (Walks::SINGLE_STAGE, "encode_single_stage"),
         (Walks::UNCASED_BLOCKS, "the uncased block walk"),
+        (Walks::CHAIN, "the chain"),
     ] {
         assert!(
             total.folded_reads[walk] > 0 && again[walk] > 0,
