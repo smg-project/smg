@@ -334,32 +334,34 @@ impl InProcess {
     }
 
     /// Evaluates `f` against one consistent in-force document snapshot for `model`:
-    /// active pair mode, reachable non-`single` rules at [`Phase::Prefill`], and a
-    /// label-mask resolver.
+    /// active pair mode, rules for each wire's first prefill model, and a
+    /// label-mask resolver. Matching still uses the requested model.
     pub fn with_epd_bindings<R>(
         &self,
         document: &super::SpecHandle,
         model: &str,
         f: impl FnOnce(
             Pairing,
-            &[EpdBindingRule],
+            &dyn Fn(&str) -> Vec<EpdBindingRule>,
             &dyn Fn(u64, LentList<'_>) -> Option<Vec<usize>>,
         ) -> R,
     ) -> R {
         let own = self.under(&document.0);
         let spec = &own.document.spec;
         let engine = spec.engine();
-        let block_size = self
-            .affinity
-            .block_size(model)
-            .unwrap_or_else(|| spec.block_size());
-        let view = EpdView {
-            priority_header: engine.priority_header_index(spec.view_headers()),
-            block_size,
-            depth: u32::try_from(spec.block_hashes_read(HashKind::Token, block_size))
-                .unwrap_or(u32::MAX),
+        let rules = |primary: &str| {
+            let block_size = self
+                .affinity
+                .block_size(primary)
+                .unwrap_or_else(|| spec.block_size());
+            let view = EpdView {
+                priority_header: engine.priority_header_index(spec.view_headers()),
+                block_size,
+                depth: u32::try_from(spec.block_hashes_read(HashKind::Token, block_size))
+                    .unwrap_or(u32::MAX),
+            };
+            engine.epd_binding_rules(model, view)
         };
-        let rules = engine.epd_binding_rules(model, view);
         let resolve = |mask: u64, list: LentList<'_>| {
             (mask != 0).then(|| {
                 let records = own.members_of(list).records(spec, &own.clock);

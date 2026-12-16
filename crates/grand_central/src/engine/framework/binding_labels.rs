@@ -270,6 +270,7 @@ impl Engine {
                     places_encode,
                     shed,
                     label_mask: entry.labels,
+                    encode_checks_health: encode.is_some_and(tests_health),
                     prefill_checks_health: tests_health(prefill),
                     decode_checks_health: tests_health(decode),
                     prefill_weighs_load: !shed && !prefill_ignores_overload && self.weighs(prefill),
@@ -321,6 +322,8 @@ pub struct EpdBindingRule {
     pub places_encode: bool,
     /// Whether this binding sheds when every routable worker is vetoed.
     pub shed: bool,
+    /// Whether the encode profile filters unhealthy rows before placement.
+    pub encode_checks_health: bool,
     /// Whether the prefill profile filters unhealthy rows before placement.
     pub prefill_checks_health: bool,
     /// Whether the decode profile filters unhealthy rows before placement.

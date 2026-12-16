@@ -1205,24 +1205,26 @@ fn epd_model_status(
         let d_allow = |w: &dyn Worker| has_url(&check.grpc_decode_allowed, w);
 
         let mode = check.mode;
-        let grpc_text_ok = placement::admitted_pd_pair(
-            &grpc_pairs,
-            check.shed,
-            mode,
-            p_allow,
-            d_allow,
-            pair_fits_text,
-        ) == Some(true);
-        let http_text_ok = http_pairs.as_deref().is_some_and(|http| {
-            placement::admitted_pd_pair(
-                http,
+        let grpc_text_ok = check.wire != Some(PdWire::Http)
+            && placement::admitted_pd_pair(
+                &grpc_pairs,
                 check.shed,
                 mode,
-                |w| has_url(&check.http_prefill_allowed, w),
-                |w| has_url(&check.http_decode_allowed, w),
-                |_, _| true,
-            ) == Some(true)
-        });
+                p_allow,
+                d_allow,
+                |p, d| Some(pair_fits_text(p, d)),
+            ) == Some(true);
+        let http_text_ok = check.wire != Some(PdWire::Grpc)
+            && http_pairs.as_deref().is_some_and(|http| {
+                placement::admitted_pd_pair(
+                    http,
+                    check.shed,
+                    mode,
+                    |w| has_url(&check.http_prefill_allowed, w),
+                    |w| has_url(&check.http_decode_allowed, w),
+                    |_, _| Some(true),
+                ) == Some(true)
+            });
         let binding_text_ok = grpc_text_ok || http_text_ok;
         text_ready |= binding_text_ok;
 
@@ -1235,7 +1237,8 @@ fn epd_model_status(
         }
 
         let grpc_full_ok = |require_sglang_refs: bool| -> bool {
-            if !grpc_pairs.can_pair() || grpc_encode.is_empty() {
+            if check.wire == Some(PdWire::Http) || !grpc_pairs.can_pair() || grpc_encode.is_empty()
+            {
                 return false;
             }
             let e_allow = |w: &dyn Worker| has_url(&check.grpc_encode_allowed, w);
@@ -1318,11 +1321,22 @@ fn epd_model_status(
                     |p, d| {
                         let prepared = encode::encode_handoff(p.metadata().spec.runtime_type)
                             == Some(EncodeHandoff::PreparedInput);
-                        prepared == sglang_epd
-                            && pair_fits_text(p, d)
-                            && open.iter().any(|e| {
-                                encoder_feeds(e.as_ref(), p) && encoder_feeds(e.as_ref(), d)
-                            })
+                        let mut serving = open.iter().filter(|e| encoder_feeds(e.as_ref(), p));
+                        if !check.encode_checks_health
+                            && !serving
+                                .clone()
+                                .any(|e| overload::routable_but_for_veto(e.as_ref()))
+                        {
+                            return None;
+                        }
+                        Some(
+                            prepared == sglang_epd
+                                && pair_fits_text(p, d)
+                                && serving.any(|e| {
+                                    overload::routable_but_for_veto(e.as_ref())
+                                        && encoder_feeds(e.as_ref(), d)
+                                }),
+                        )
                     },
                 )
             };
@@ -1340,12 +1354,12 @@ fn epd_model_status(
                         && e.prepared_input().is_none_or(|c| {
                             encode::prepared_contract(c, WorkerType::Encode).is_some()
                         })
-                        && (e.is_available()
-                            || ((!check.shed || ignores)
-                                && overload::vetoed_by_overload_alone(e.as_ref())))
+                        && (!check.encode_checks_health
+                            || e.is_available()
+                            || overload::vetoed_by_overload_alone(e.as_ref()))
                 })
-                .partition(|e| ignores || e.is_available());
-            if open.is_empty() {
+                .partition(|e| ignores || !e.is_overloaded());
+            if open.is_empty() && !check.shed {
                 open = overloaded;
             }
             if open.is_empty() {

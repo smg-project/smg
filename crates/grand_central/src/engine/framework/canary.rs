@@ -213,13 +213,26 @@ impl Canary {
                 }
             };
             let header = asks.header.as_ref();
-            if let (true, Some(CanaryBy::Header(h))) = (take, by) {
+            let selector = match by {
+                Some(CanaryBy::Header(h)) => Some(h),
+                _ => None,
+            };
+            if let (true, Some(h)) = (take, selector) {
                 return match header {
-                    None => h.any_value(|at, v| with(&[(at, v)])),
+                    None => h.any_distinct(earlier, None, view.priority_header, |at, v| {
+                        with(&[(at, v)])
+                    }),
                     Some(bound) => bound.any_pair(h, with),
                 };
             }
-            header.map_or_else(|| with(&[]), |h| h.any_value(|at, v| with(&[(at, v)])))
+            header.map_or_else(
+                || with(&[]),
+                |h| {
+                    h.any_distinct(earlier, selector, view.priority_header, |at, v| {
+                        with(&[(at, v)])
+                    })
+                },
+            )
         };
         let tenants = match by {
             Some(CanaryBy::Tenants(ts)) => Some(ts.as_ref()),

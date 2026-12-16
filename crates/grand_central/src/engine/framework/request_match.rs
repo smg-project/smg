@@ -60,6 +60,11 @@ impl EpdView {
     /// blocks within the token hash depth read by the request maker.
     fn feasible(self, start: u32, end: u32, low: u32, high: u32) -> bool {
         let size = self.block_size.max(1);
+        // A short prompt hashes as one block. A hit saturates the
+        // uncached count to zero even when fewer than size tokens exist.
+        if start <= end && low == 0 && self.depth != 0 && start < size {
+            return true;
+        }
         let blocks = start.saturating_sub(high).div_ceil(size);
         start <= end && end >= low && blocks <= self.depth.min((end - low) / size)
     }
@@ -168,6 +173,16 @@ impl HeaderAsked {
         };
         !few.iter().any(|value| many.binary_search(value).is_ok())
     }
+    /// A policy can also be used by non-HTTP hosts. Only consider values
+    /// that a gateway request can carry when probing EPD readiness.
+    #[cfg(feature = "in-process")]
+    fn http_values(&self) -> impl Iterator<Item = &str> {
+        self.values
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|v: &&str| v.bytes().all(|b| !b.is_ascii_control() || b == b'\t'))
+    }
+
     /// A header required by a binding or its canary can take any listed value.
     /// For presence alone, a value outside every finite list suffices.
     #[cfg(feature = "in-process")]
@@ -175,7 +190,34 @@ impl HeaderAsked {
         if self.values.is_empty() {
             test(self.at, None)
         } else {
-            self.values.iter().any(|v| test(self.at, Some(v)))
+            self.http_values().any(|v| test(self.at, Some(v)))
+        }
+    }
+
+    /// All listed values give the same answer if no earlier selector,
+    /// canary or priority table distinguishes them.
+    #[cfg(feature = "in-process")]
+    pub(super) fn any_distinct(
+        &self,
+        earlier: &[&RequestMatch],
+        canary: Option<&Self>,
+        priority_header: Option<u8>,
+        mut test: impl FnMut(u8, Option<&str>) -> bool,
+    ) -> bool {
+        let distinguishes = |h: &Self| self.at == h.at && !h.values.is_empty();
+        if Some(self.at) == priority_header
+            || canary.is_some_and(distinguishes)
+            || earlier
+                .iter()
+                .any(|r| r.header.as_ref().is_some_and(distinguishes))
+        {
+            self.any_value(test)
+        } else if self.values.is_empty() {
+            test(self.at, None)
+        } else {
+            self.http_values()
+                .next()
+                .is_some_and(|v| test(self.at, Some(v)))
         }
     }
 
@@ -324,29 +366,29 @@ impl RequestMatch {
             .copied()
             .filter(covers)
             .filter(|r| r.priority.is_none_or(|(a, b)| (a..=b).contains(&band)));
-        // Split at both ends of every earlier estimate range. Within one
-        // interval the same earlier bindings consume the same prompt sizes.
-        let mut cuts = vec![min];
-        for (a, b) in same.clone().filter_map(|r| r.uncached) {
-            if a > min && a <= max {
-                cuts.push(a);
+        // Sweep estimate boundaries. Keep active prompt ranges ordered
+        // instead of re-filtering and sorting every binding at each cut.
+        let mut events = Vec::new();
+        for (id, r) in same.enumerate() {
+            let (a, b) = r.uncached.unwrap_or((0, u32::MAX));
+            let (lo, hi) = r.prompt_size.unwrap_or((0, u32::MAX));
+            if a > max || b < min || lo > end || hi < start {
+                continue;
             }
-            if b >= min && b < max {
-                cuts.push(b + 1);
+            if a <= min && b >= max && lo <= start && hi >= end {
+                return false;
+            }
+            let range = (lo, hi, id);
+            events.push((a.max(min), true, range));
+            if b < max {
+                events.push((b + 1, false, range));
             }
         }
-        cuts.sort_unstable();
-        cuts.dedup();
-        cuts.iter().enumerate().any(|(i, &low)| {
-            let high = cuts.get(i + 1).map_or(max, |n| n - 1);
-            let mut ranges: Vec<_> = same
-                .clone()
-                .filter(|r| r.uncached.is_none_or(|(a, b)| (a..=b).contains(&low)))
-                .map(|r| r.prompt_size.unwrap_or((0, u32::MAX)))
-                .collect();
-            ranges.sort_unstable();
+        events.sort_unstable();
+        let mut active = std::collections::BTreeSet::new();
+        let gap = |ranges: &std::collections::BTreeSet<(u32, u32, usize)>, low, high| {
             let mut next = start;
-            for (a, b) in ranges {
+            for &(a, b, _) in ranges {
                 if a > next && view.feasible(next, end.min(a - 1), low, high) {
                     return true;
                 }
@@ -356,7 +398,20 @@ impl RequestMatch {
                 next = next.max(b + 1);
             }
             view.feasible(next, end, low, high)
-        })
+        };
+        let mut low = min;
+        for (at, add, range) in events {
+            if at > low && gap(&active, low, at - 1) {
+                return true;
+            }
+            low = at;
+            if add {
+                active.insert(range);
+            } else {
+                active.remove(&range);
+            }
+        }
+        gap(&active, low, max)
     }
 
     /// The prompt sizes and the priority bands this match takes, a range it

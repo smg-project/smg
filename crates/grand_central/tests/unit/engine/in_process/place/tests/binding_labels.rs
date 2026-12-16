@@ -1695,11 +1695,13 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
     ]));
     let engine = build(&doc);
     engine.with_epd_bindings(&engine.spec(), "single-1", |p, r, _| {
+        let r = r("single-1");
         assert!(p == crate::document::Pairing::Lenient && r.is_empty());
     });
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
     engine.with_epd_bindings(&engine.spec(), "healthy-1", |_, rules, _| {
+        let rules = rules("healthy-1");
         assert!(rules.len() == 1 && !rules[0].prefill_weighs_load);
         assert!(
             rules[0].prefill_ignores_overload
@@ -1708,6 +1710,7 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
         );
     });
     engine.with_epd_bindings(&engine.spec(), "ca-1", |_, rules, resolve| {
+        let rules = rules("ca-1");
         assert!(rules.len() == 1 && rules[0].places_encode && !rules[0].prefill_weighs_load);
         assert!(resolve(0, members.lent()).is_none());
         assert_eq!(
@@ -1724,12 +1727,14 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
         .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).unwrap())
         .unwrap();
     engine.with_epd_bindings(&pinned, "ca-2", |_, rules, resolve| {
+        let rules = rules("ca-2");
         assert_eq!(
             resolve(rules[0].label_mask, members.lent()),
             Some(vec![0, 1, 4])
         );
     });
     engine.with_epd_bindings(&engine.spec(), "ca-2", |_, rules, _| {
+        let rules = rules("ca-2");
         assert_eq!(rules[0].label_mask, 0);
     });
 
@@ -1743,6 +1748,7 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
     ]));
     let req_engine = build(&req_doc);
     req_engine.with_epd_bindings(&req_engine.spec(), GOLD, |_, rules, resolve| {
+        let rules = rules(GOLD);
         assert_eq!(rules.len(), 3);
         assert!(rules.iter().all(|r| !r.places_encode));
         assert!(rules[0].prefill_weighs_load && rules[1].prefill_weighs_load);
@@ -1753,6 +1759,7 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
         );
     });
     req_engine.with_epd_bindings(&req_engine.spec(), "unmatched", |_, r, _| {
+        let r = r("unmatched");
         assert_eq!(r.len(), 1);
     });
 
@@ -1766,6 +1773,7 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
     ]));
     let hdr = build(&hdr_doc);
     hdr.with_epd_bindings(&hdr.spec(), "m", |_, rules, _| {
+        let rules = rules("m");
         assert!(
             rules.len() == 1
                 && !rules[0].prefill_ignores_overload

@@ -1437,6 +1437,10 @@ fn shared_header_selectors_only_visit_common_values() {
                 .collect::<Vec<_>>(),
         )
     };
+    let invalid = HeaderAsked::of(0, &["\0".into(), "\r".into(), "\u{7f}".into()]);
+    assert!(!invalid.any_value(|_, _| true));
+    let mixed = HeaderAsked::of(0, &["\0".into(), "a\tb".into()]);
+    assert!(mixed.any_distinct(&[], None, None, |_, v| v == Some("a\tb")));
     let left = list(0);
     assert!(!left.any_pair(&list(1000), |_| panic!("disjoint selectors")));
     for right in [list(999), HeaderAsked::of(0, &[])] {
@@ -1529,6 +1533,8 @@ fn uncached_estimates_credit_only_whole_blocks_within_hash_depth() {
         };
         asks.remains(earlier, None, &[], 0, view)
     };
+    assert!(reaches(16, 0, &[]));
+    assert!(!reaches(129, 0, &[]));
     assert!(!reaches(100_000, 1000, &[]));
     assert!(reaches(33_768, 1000, &[]));
     assert!(!reaches(33_769, 1000, &[]));
@@ -1538,4 +1544,26 @@ fn uncached_estimates_credit_only_whole_blocks_within_hash_depth() {
     };
     assert!(!reaches(129, 100, &[&cached]));
     assert!(reaches(130, 100, &[&cached]));
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn equivalent_headers_share_one_estimate_sweep() {
+    let rules: Vec<_> = (1..=500)
+        .rev()
+        .map(|min| RequestMatch {
+            uncached: Some((min, u32::MAX)),
+            ..Default::default()
+        })
+        .collect();
+    let earlier: Vec<_> = rules.iter().collect();
+    let values: Vec<_> = (0..4000).map(|i| i.to_string()).collect();
+    let header = HeaderAsked::of(0, &values);
+    let mut calls = 0;
+    let asks = rules.last().unwrap();
+    assert!(!header.any_distinct(&earlier, None, None, |i, v| {
+        calls += 1;
+        asks.remains(&earlier, None, &[(i, v)], 0, EpdView::default())
+    }));
+    assert_eq!(calls, 1);
 }

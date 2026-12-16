@@ -302,6 +302,8 @@ pub(crate) struct EpdBindingCheck {
     pub(crate) shed: bool,
     pub(crate) grand_central: bool,
     pub(crate) mode: PdOverloadMode,
+    pub(crate) wire: Option<PdWire>,
+    pub(crate) encode_checks_health: bool,
     pub(crate) encode_ignores_overload: bool,
     pub(crate) grpc_prefill_allowed: Option<HashSet<String>>,
     pub(crate) grpc_decode_allowed: Option<HashSet<String>>,
@@ -317,6 +319,8 @@ impl EpdBindingCheck {
             shed,
             grand_central: false,
             mode: PdOverloadMode::classic(weighs),
+            wire: None,
+            encode_checks_health: true,
             encode_ignores_overload: false,
             grpc_prefill_allowed: None,
             grpc_decode_allowed: None,
@@ -1082,7 +1086,7 @@ impl PolicyRegistry {
         };
         let ge_pool = snapshot.pool(RoutingPool::GrpcEncode);
         let ge_lent = snapshot.lent(RoutingPool::GrpcEncode);
-        engine.with_epd_bindings(document, model, |doc_pairing, rules, resolve| {
+        engine.with_epd_bindings(document, model, |doc_pairing, rules_for, resolve| {
             let pairing = if self.under_controller {
                 RouterConfig::pd_pairing_of(doc_pairing)
             } else {
@@ -1103,9 +1107,23 @@ impl PolicyRegistry {
                         .collect(),
                 )
             };
+            // As in RequestMaker::hashes_of_call, each wire looks up cache
+            // geometry under the first prefill's primary model ID.
+            let grpc = gp_lent.workers.first().map_or(model, |w| w.model_id());
+            let http = hp_lent
+                .and_then(|[list, _]| list.workers.first())
+                .map(|w| w.model_id())
+                .filter(|id| *id != grpc);
+            let rules = rules_for(grpc)
+                .into_iter()
+                .map(|r| (http.map(|_| PdWire::Grpc), r));
+            let separate = http
+                .into_iter()
+                .flat_map(rules_for)
+                .map(|r| (Some(PdWire::Http), r));
             let checks = rules
-                .iter()
-                .map(|rule| {
+                .chain(separate)
+                .map(|(wire, rule)| {
                     let m = rule.label_mask;
                     EpdBindingCheck {
                         places_encode: rule.places_encode,
@@ -1118,6 +1136,8 @@ impl PolicyRegistry {
                             prefill_ignores_overload: rule.prefill_ignores_overload,
                             decode_ignores_overload: rule.decode_ignores_overload,
                         },
+                        wire,
+                        encode_checks_health: rule.encode_checks_health,
                         encode_ignores_overload: rule.encode_ignores_overload,
                         grpc_prefill_allowed: urls(m, &grpc_pairs.prefill_pool, gp_lent),
                         grpc_decode_allowed: urls(m, &grpc_pairs.decode_pool, gd_lent),

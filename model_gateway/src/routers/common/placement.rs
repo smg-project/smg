@@ -4788,7 +4788,7 @@ impl PairOverloadLift {
     }
 }
 
-/// The winning tier admits a pair (`Some`), or placement misses (`None`).
+/// A sendable winner (`Some`) or a placement miss, including a failed host check (`None`).
 /// Only a miss permits a retry. The boolean says whether a winner satisfies
 /// `pair_fits` under overload-lifting and liveness-fallback rules
 /// ([`pair_pass`] and [`relaxed_pair`]), restricting selectable candidates by
@@ -4800,7 +4800,7 @@ pub(crate) fn admitted_pd_pair(
     mode: PdOverloadMode,
     prefill_admitted: impl Fn(&dyn Worker) -> bool,
     decode_admitted: impl Fn(&dyn Worker) -> bool,
-    pair_fits: impl Fn(&dyn Worker, &dyn Worker) -> bool,
+    pair_fits: impl Fn(&dyn Worker, &dyn Worker) -> Option<bool>,
 ) -> Option<bool> {
     if !pairs.can_pair() {
         return None;
@@ -4840,59 +4840,44 @@ pub(crate) fn admitted_pd_pair(
     };
     // A row kept without a hard healthy filter can win and prevent
     // lifting. The host still checks health and the breaker before send.
-    let sendable = |p: &dyn Worker, d: &dyn Worker| {
-        (mode.prefill_checks_health || overload::routable_but_for_veto(p))
-            && (mode.decode_checks_health || overload::routable_but_for_veto(d))
-            && pair_fits(p, d)
+    let verdict = |p: &dyn Worker, d: &dyn Worker| {
+        if (!mode.prefill_checks_health && !overload::routable_but_for_veto(p))
+            || (!mode.decode_checks_health && !overload::routable_but_for_veto(d))
+        {
+            return None;
+        }
+        pair_fits(p, d)
     };
     let runtime_specific = pairs.wire.runtime_specific();
-    let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
-        decode_eligible(d.as_ref()) && runtime.is_none_or(|r| d.metadata().spec.runtime_type == r)
-    };
-
     let mut any_prefill_open = false;
     let mut on_own_runtime = false;
-    let mut open_any = false;
-    let mut open_fits = false;
-    for (i, prefill) in pairs.prefill.iter().enumerate() {
+    let mut placed = false;
+    let mut best = None;
+    for (prefill, partners) in pairs.prefill.iter().zip(&pairs.partners) {
         if !prefill_eligible(prefill.as_ref()) {
             continue;
         }
         any_prefill_open = true;
         let runtime = prefill.metadata().spec.runtime_type;
-        let has_own = runtime_specific
-            && runtime.is_specified()
-            && pairs.partners[i]
-                .iter()
-                .any(|d| partner_open(d, Some(runtime)));
-        if has_own {
-            if !on_own_runtime {
+        for d in partners.iter().filter(|d| decode_eligible(d.as_ref())) {
+            let own = runtime_specific
+                && runtime.is_specified()
+                && runtime == d.metadata().spec.runtime_type;
+            if own && !on_own_runtime {
                 on_own_runtime = true;
-                open_fits = false;
+                best = None;
             }
-            open_any = true;
-            open_fits |= pairs.partners[i]
-                .iter()
-                .any(|d| partner_open(d, Some(runtime)) && sendable(prefill.as_ref(), d.as_ref()));
-            if open_fits {
-                return Some(true);
-            }
-        } else if !on_own_runtime {
-            let mut paired = false;
-            for d in pairs.partners[i].iter().filter(|d| partner_open(d, None)) {
-                paired = true;
-                if sendable(prefill.as_ref(), d.as_ref()) {
-                    if !runtime_specific {
-                        return Some(true);
-                    }
-                    open_fits = true;
+            if own == on_own_runtime {
+                placed = true;
+                best = best.max(verdict(prefill.as_ref(), d.as_ref()));
+                if best == Some(true) && (own || !runtime_specific) {
+                    return best;
                 }
             }
-            open_any |= paired;
         }
     }
-    if open_any {
-        return Some(open_fits);
+    if placed {
+        return best;
     }
 
     let pool_veto_fallback =
@@ -4932,7 +4917,7 @@ pub(crate) fn admitted_pd_pair(
 
     let has_relaxed = |routable: &dyn Fn(&dyn Worker, bool) -> bool| {
         let mut any_wire = false;
-        let mut any_fits = false;
+        let mut best = None;
         for (i, prefill) in pairs.prefill.iter().enumerate() {
             if !prefill_admitted(prefill.as_ref())
                 || !routable(prefill.as_ref(), mode.prefill_ignores_overload)
@@ -4946,22 +4931,22 @@ pub(crate) fn admitted_pd_pair(
                     continue;
                 }
                 any_wire = true;
-                any_fits |= pair_fits(prefill.as_ref(), decode.as_ref());
+                best = best.max(pair_fits(prefill.as_ref(), decode.as_ref()));
             }
         }
-        (any_wire, any_fits)
+        (any_wire, best)
     };
     if !shedding {
         let (any_overloaded_wire, any_overloaded_fits) =
             has_relaxed(&|w, _| overload::routable_but_for_veto(w) && w.stall_reason().is_none());
         if any_overloaded_wire {
-            return Some(any_overloaded_fits);
+            return any_overloaded_fits;
         }
     }
-    let (placed, fits) = has_relaxed(&|w, ignores| {
+    let (_, fits) = has_relaxed(&|w, ignores| {
         overload::routable_but_for_veto(w) && !(shedding && !ignores && w.is_overloaded())
     });
-    placed.then_some(fits)
+    fits
 }
 
 /// One pass of the pair placement ([`select_pair`]). A miss says whether

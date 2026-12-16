@@ -1723,6 +1723,69 @@ fn grand_central_excludes_unserved_prepared_decodes_before_lifting_overload() {
 }
 
 #[test]
+fn grand_central_retries_an_unsendable_pair_with_the_available_encoder() {
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode, Encode, Prefill};
+
+    let cfg = strict_of(gc_of(prepared_config()));
+    let mut doc = epd_rr();
+    doc.plans.pd_pair.pairing = Pairing::Strict;
+    doc.profiles.insert(
+        "encode".into(),
+        jv(json!({"filter":["healthy"],"pick":"round-robin"})),
+    );
+    doc.profiles.insert(
+        "decode".into(),
+        jv(json!({"filter":["not-overloaded"],"pick":"round-robin"})),
+    );
+    let state = gc(&doc, &cfg);
+    let a = pr(9472, Decode, Ready, &[MC]);
+    a.set_overloaded(true);
+    let b = |port, role, status, labels: &[(&str, &str)]| {
+        cw(port, role, "nixl", None, Some("other"), status, labels)
+    };
+    let encoder = b(9473, Encode, Ready, &[MM, NX]);
+    encoder.set_overloaded(true);
+    let reg = rw([
+        pr(9470, Encode, Ready, &[MM, MC]),
+        pr(9471, Prefill, Ready, &[MC]),
+        a,
+        encoder,
+        b(9474, Prefill, Ready, &[NX]),
+        b(9475, Decode, NotReady, &[NX]),
+    ]);
+    reg.set_overload_shed(false);
+    epd_ok(&state, &reg, &cfg);
+}
+
+#[test]
+fn an_unhealthy_encoder_can_block_lifting_without_being_sendable() {
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode, Encode, Prefill};
+
+    let cfg = gc_of(prepared_config());
+    let mut doc = epd_rr();
+    doc.profiles.insert(
+        "encode".into(),
+        jv(json!({"filter":["not-overloaded"],"pick":"round-robin"})),
+    );
+    let state = gc(&doc, &cfg);
+    let encoder = pr(9480, Encode, Ready, &[MM]);
+    encoder.set_overloaded(true);
+    let reg = rw([
+        encoder,
+        pr(9481, Prefill, Ready, &[]),
+        pr(9482, Decode, Ready, &[]),
+    ]);
+    reg.set_overload_shed(false);
+    epd_ok(&state, &reg, &cfg);
+    let second = reg.register(pr(9483, Encode, NotReady, &[MM])).unwrap();
+    epd_txt(&state, &reg, &cfg);
+    reg.transition_status(&second, Ready);
+    epd_ok(&state, &reg, &cfg);
+}
+
+#[test]
 fn grand_central_checks_vision_before_prepared_decode_eligibility() {
     use WorkerStatus::Ready;
     use WorkerType::{Decode, Encode, Prefill};
