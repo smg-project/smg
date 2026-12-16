@@ -960,13 +960,17 @@ class TestVllmWorkerLauncher:
             (True, "uint8", ["--no-mm-device-do-normalize"], "--mm-device-do-normalize", True),
             (False, None, [], None, False),
             (False, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
-            (None, "uint8", [], None, False),
+            (False, "float32", [], None, False),
+            (False, "uint8", [], ValueError, False),
+            (False, "u8", ["--mm-device-do-normalize"], ValueError, False),
+            (None, None, [], None, False),
+            (None, "uint8", [], ValueError, False),
         ],
     )
     def test_a_zmq_engine_normalizes_pixels_on_device_exactly_when_the_gateway_sends_raw_bytes(
         self, monkeypatch, caplog, engine_has_flag, wire_dtype, operator_args, passed, warned
     ):
-        """`engine_has_flag` None is a vLLM that cannot be imported."""
+        """`engine_has_flag` None: vLLM cannot be imported. ValueError: the launch is refused."""
         import logging
         import sys
         import types
@@ -982,6 +986,10 @@ class TestVllmWorkerLauncher:
             monkeypatch.setenv("SMG_VLLM_ENCODER_INPUT_DTYPE", wire_dtype)
         args = argparse.Namespace(model="/tmp/model", connection_mode="zmq")
         backend_args = [*operator_args, "--max-model-len", "2048"]
+        if passed is ValueError:
+            with pytest.raises(ValueError, match="SMG_VLLM_ENCODER_INPUT_DTYPE"):
+                VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+            return
         with caplog.at_level(logging.WARNING, logger="smg.serve"):
             cmd = VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
         assert [arg for arg in cmd if "device-do-normalize" in arg] == ([passed] if passed else [])

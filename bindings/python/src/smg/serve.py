@@ -74,16 +74,25 @@ _DEVICE_NORMALIZE_FLAGS = ("--mm-device-do-normalize", "--no-mm-device-do-normal
 def _device_normalize_flag(backend_args: list[str]) -> str | None:
     """The flag that has a direct ZMQ vLLM engine normalize pixels on device exactly when
     the gateway sends their raw bytes (``SMG_VLLM_ENCODER_INPUT_DTYPE=uint8``), not
-    normalized floats; ``None`` from an engine without it. The handshake does not report
-    the engine's choice, so the launcher owns it."""
-    try:
-        from vllm.engine.arg_utils import EngineArgs
-    except ImportError:
-        return None
-    if not hasattr(EngineArgs, "mm_device_do_normalize"):
-        return None
+    normalized floats. An engine without the flag takes floats only: ``None`` for them, and
+    raw bytes are refused. The handshake does not report the engine's choice, so the
+    launcher owns it."""
     wire_dtype = os.environ.get("SMG_VLLM_ENCODER_INPUT_DTYPE", "").strip().lower()
     sends_raw_bytes = wire_dtype in ("uint8", "u8")
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+
+        engine_has_flag = hasattr(EngineArgs, "mm_device_do_normalize")
+    except ImportError:
+        engine_has_flag = False
+    if not engine_has_flag:
+        if sends_raw_bytes:
+            raise ValueError(
+                f"SMG_VLLM_ENCODER_INPUT_DTYPE={wire_dtype!r} has the gateway send raw pixel bytes "
+                "over ZMQ, but this vLLM has no --mm-device-do-normalize to normalize them; "
+                "unset it to send normalized floats"
+            )
+        return None
     flag = _DEVICE_NORMALIZE_FLAGS[0] if sends_raw_bytes else _DEVICE_NORMALIZE_FLAGS[1]
     for arg in backend_args:
         if arg.split("=", 1)[0] in _DEVICE_NORMALIZE_FLAGS and arg != flag:
