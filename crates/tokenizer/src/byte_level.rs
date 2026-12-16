@@ -950,27 +950,14 @@ impl ByteLevelIncremental {
         Err(anyhow!("unknown token id {token_id}"))
     }
 
-    /// Handles an `OVERFLOW_*` entry out of line: whole overflow text with
-    /// nothing pending appends straight to `out` without copying into
-    /// `pending` or revalidating UTF-8, so a stream retains no token-sized
-    /// scratch buffer.
+    /// Appends a whole `OVERFLOW_TEXT` / `OVERFLOW_SPECIAL_TEXT` span straight
+    /// to `out` when nothing is withheld, avoiding a `pending` copy and UTF-8
+    /// revalidation without adding a second `withhold_into` call site.
     #[cold]
     #[inline(never)]
-    fn step_overflow(&mut self, entry: Entry, out: &mut String) -> bool {
-        debug_assert!(!entry.is_absent());
-        if self.pending.bytes.is_empty() && entry.is_text() {
-            let span = self.table.overflow_span(entry);
-            out.push_str(&self.table.text[span]);
-            return true;
-        }
-        let bytes = self.table.overflow_bytes(entry);
-        let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
-        if emitted {
-            self.fast_limit = active_limit(self.skip_special_tokens);
-        } else if !self.pending.bytes.is_empty() {
-            self.fast_limit = 0;
-        }
-        emitted
+    fn push_overflow_text(&self, entry: Entry, out: &mut String) {
+        let span = self.table.overflow_span(entry);
+        out.push_str(&self.table.text[span]);
     }
 
     /// Handles byte pieces, tokens arriving while bytes are withheld, and every
@@ -994,7 +981,11 @@ impl ByteLevelIncremental {
             };
             &store[entry.span()]
         } else {
-            return self.step_overflow(entry, out);
+            if self.pending.bytes.is_empty() && entry.is_text() {
+                self.push_overflow_text(entry, out);
+                return true;
+            }
+            self.table.overflow_bytes(entry)
         };
         let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
         if emitted {
