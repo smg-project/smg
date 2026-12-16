@@ -2643,18 +2643,8 @@ mod tests {
             (
                 "CLIP",
                 PixelNorm {
-                    scale: 1.0,
-                    offset: [
-                        0.481_454_66_f64 as f32 * into_bytes,
-                        0.457_827_5_f64 as f32 * into_bytes,
-                        0.408_210_73_f64 as f32 * into_bytes,
-                    ],
-                    divisor: [
-                        0.268_629_54_f64 as f32 * into_bytes,
-                        0.261_302_58_f64 as f32 * into_bytes,
-                        0.275_777_11_f64 as f32 * into_bytes,
-                    ],
                     channel_block: 196,
+                    ..three_channel_norm()
                 },
             ),
             (
@@ -2749,6 +2739,27 @@ mod tests {
         }
     }
 
+    /// Expected `bfloat16` patch wire bytes built directly from `tables` via
+    /// [`PatchGrid::rows`], independent of any vector or three-op formula.
+    #[cfg(target_arch = "x86_64")]
+    fn expected_patches_from_tables(
+        layout: &PatchGrid,
+        rgb: &[u8],
+        tables: &[[u16; 256]; 3],
+    ) -> Vec<u8> {
+        let pad = [0, 1, 2].map(|c| tables[c][0].to_le_bytes());
+        let mut out = vec![0u8; layout.cells().unwrap() * 2];
+        layout.rows(&mut out, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (ch, row) in cells.into_iter().enumerate() {
+                for (dst, px) in row.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                    *dst = tables[ch][usize::from(px[ch])].to_le_bytes();
+                }
+            }
+        });
+        out
+    }
+
     /// Every run length 0..=67 plus 196, 256, 392, 512 and 8192 at aligned and
     /// unaligned output offsets (with guard canaries), and patch grids covering
     /// tiny images (1x1, 2x2, 15x15), patch sides (1..=32 including 14 and 16),
@@ -2760,20 +2771,9 @@ mod tests {
         if !vector::detected() {
             return;
         }
-        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
         let norm = PixelNorm {
-            scale: 1.0,
-            offset: [
-                0.481_454_66_f64 as f32 * into_bytes,
-                0.457_827_5_f64 as f32 * into_bytes,
-                0.408_210_73_f64 as f32 * into_bytes,
-            ],
-            divisor: [
-                0.268_629_54_f64 as f32 * into_bytes,
-                0.261_302_58_f64 as f32 * into_bytes,
-                0.275_777_11_f64 as f32 * into_bytes,
-            ],
             channel_block: 196,
+            ..three_channel_norm()
         };
         let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
         let formula = Bf16Formula::reproducing(&norm, &tables).unwrap();
@@ -2872,16 +2872,7 @@ mod tests {
                 .map(|i| ((i * 59 + 7) % 256) as u8)
                 .collect();
             let bytes = layout.cells().unwrap() * 2;
-            let mut expected = vec![0u8; bytes];
-            vector::write_bf16_patches_scalar(
-                &mut expected,
-                &rgb,
-                &layout,
-                pad,
-                norm.scale,
-                norm.offset,
-                recip,
-            );
+            let expected = expected_patches_from_tables(&layout, &rgb, &tables);
             let mut guarded = vec![0xA5u8; 3 + bytes + 16];
             formula.write_patches(&mut guarded[3..3 + bytes], &rgb, &layout, pad);
             assert!(guarded[..3].iter().all(|&b| b == 0xA5));
@@ -2919,17 +2910,18 @@ mod tests {
         let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
         let writer = WireWriter::new(&norm, EncoderDtype::BFloat16).unwrap();
 
-        // 4K reuse: write a 3840x2160 single-channel plane, then reuse for 15x15 and 1x1.
+        // 4K reuse: write a 3840x2160 single-channel plane, verify every word
+        // of the 16.6 MB output, then reuse for 15x15 and 1x1.
         let big_len = 3840 * 2160;
         let big_src: Vec<u8> = (0..big_len).map(|i| (i % 256) as u8).collect();
         let mut buf = vec![0u8; big_len * 2];
         writer.write_run(&mut buf, &big_src, 0);
-        assert_eq!(
-            &buf[..512],
-            &(0..256)
-                .flat_map(|v| tables[0][v].to_le_bytes())
-                .collect::<Vec<u8>>()[..]
-        );
+        assert!(buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&big_src)
+            .all(|(word, &v)| *word == tables[0][usize::from(v)].to_le_bytes()));
         for tiny in [225usize, 4, 1] {
             let src: Vec<u8> = (0..tiny).map(|i| ((i * 37 + 91) % 256) as u8).collect();
             let expected: Vec<u8> = src
@@ -2972,18 +2964,8 @@ mod tests {
                             .collect();
                         let mut patch_out = vec![0u8; layout.cells().unwrap() * 2];
                         assert!(writer.write_patches(&mut patch_out, &rgb, &layout));
-                        let pad = [0, 1, 2].map(|c| tables[c][0].to_le_bytes());
-                        let mut scalar_out = vec![0u8; layout.cells().unwrap() * 2];
-                        vector::write_bf16_patches_scalar(
-                            &mut scalar_out,
-                            &rgb,
-                            &layout,
-                            pad,
-                            norm.scale,
-                            norm.offset,
-                            norm.divisor.map(|d| 1.0 / d),
-                        );
-                        assert_eq!(patch_out, scalar_out);
+                        let expected_patch = expected_patches_from_tables(&layout, &rgb, tables);
+                        assert_eq!(patch_out, expected_patch);
                     });
                 }
             });
@@ -3004,18 +2986,8 @@ mod tests {
         }
         let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
         let clip = PixelNorm {
-            scale: 1.0,
-            offset: [
-                0.481_454_66_f64 as f32 * into_bytes,
-                0.457_827_5_f64 as f32 * into_bytes,
-                0.408_210_73_f64 as f32 * into_bytes,
-            ],
-            divisor: [
-                0.268_629_54_f64 as f32 * into_bytes,
-                0.261_302_58_f64 as f32 * into_bytes,
-                0.275_777_11_f64 as f32 * into_bytes,
-            ],
             channel_block: 196,
+            ..three_channel_norm()
         };
         let tables = clip.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
         assert!(Bf16Formula::reproducing(&clip, &tables).is_some_and(|f| f.uses_affine()));
@@ -3126,14 +3098,76 @@ mod tests {
         assert_eq!(patch_avx2, patch_scalar);
         assert_eq!(&patch_avx2[6..8], &sep_word(3).to_le_bytes());
 
-        if std::arch::is_x86_feature_detected!("fma") {
+        let mut dispatched = vec![0u8; 512];
+        vector::write_bf16_affine(&mut dispatched, &all_bytes, slope, intercept);
+        if std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2") {
             let expected_fma: Vec<u8> = all_bytes
                 .iter()
                 .flat_map(|&b| fma_word(b).to_le_bytes())
                 .collect();
-            let mut fma_out = vec![0u8; 512];
-            vector::write_bf16_affine(&mut fma_out, &all_bytes, slope, intercept);
-            assert_eq!(fma_out, expected_fma);
+            assert_eq!(dispatched, expected_fma);
+        } else {
+            assert_eq!(dispatched, expected_sep);
         }
+    }
+
+    /// When both affine variants miss the table (byte 128 gives `0x3a71`
+    /// instead of `0x3a70`) while the three-operation formula matches all 768
+    /// entries, `Bf16Formula::reproducing` falls back to `ThreeOp` and both
+    /// runs and patch grids match the table bit-for-bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_affine_mismatch_falls_back_to_three_op_road() {
+        if !vector::detected() {
+            return;
+        }
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [127.9; 3],
+            divisor: [109.0; 3],
+            channel_block: 16,
+        };
+        let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+        assert_eq!(tables[0][128], 0x3a70);
+        let recip = 1.0_f32 / 109.0;
+        let slope = norm.scale * recip;
+        let intercept = -127.9_f32 * recip;
+        let sep_128 = ((128.0_f32 * slope + intercept)
+            .to_bits()
+            .wrapping_add(0x8000)
+            >> 16) as u16;
+        let fma_128 = (128.0_f32
+            .mul_add(slope, intercept)
+            .to_bits()
+            .wrapping_add(0x8000)
+            >> 16) as u16;
+        assert_eq!(sep_128, 0x3a71);
+        assert_eq!(fma_128, 0x3a71);
+
+        let formula =
+            Bf16Formula::reproducing(&norm, &tables).expect("three-operation fallback must accept");
+        assert!(!formula.uses_affine(), "affine must reject byte 128");
+
+        let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let writer = WireWriter::new(&norm, EncoderDtype::BFloat16).unwrap();
+        for (ch, table) in tables.iter().enumerate() {
+            let expected: Vec<u8> = table.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut out = vec![0u8; 512];
+            writer.write_run(&mut out, &all_bytes, ch);
+            assert_eq!(out, expected, "ThreeOp run ch {ch}");
+        }
+
+        let layout = PatchGrid {
+            image: (17, 15),
+            grid: (2, 1),
+            patch: 16,
+        };
+        let rgb: Vec<u8> = (0..layout.image.0 * layout.image.1 * 3)
+            .map(|i| ((i * 37 + 11) % 256) as u8)
+            .collect();
+        let expected_patch = expected_patches_from_tables(&layout, &rgb, &tables);
+        let mut patch_out = vec![0u8; layout.cells().unwrap() * 2];
+        assert!(writer.write_patches(&mut patch_out, &rgb, &layout));
+        assert_eq!(patch_out, expected_patch);
     }
 }
