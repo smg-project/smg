@@ -11,8 +11,8 @@ script:
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
   # A queue of one million tokens for `a` and two million for `c`, so `a`
-  # keeps the better score. `b`'s eight waiting reach the default overload
-  # threshold, so has-capacity drops it.
+  # keeps the better score. `b`'s eight waiting reach the load limit of
+  # `rpm`, so has-capacity drops it.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 3, num_waiting_uncached_tokens: 2000000 } }
@@ -26,7 +26,7 @@ script:
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.078125 }
   - send: { as: burst, count: 5, at_once: true }
-  # The turn: `a` goes over the threshold and `b` empties, with two of the
+  # The turn: `a` goes over the load limit and `b` empties, with two of the
   # seven left in the budget.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 15 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }

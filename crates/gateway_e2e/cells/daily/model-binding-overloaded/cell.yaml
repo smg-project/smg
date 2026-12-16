@@ -11,10 +11,13 @@ script:
       as: code-before
       count: 2
       body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
-  # Eight waiting requests put plain at the default overload threshold.
+  # Eight waiting requests put plain at the spec's load limit.
   - state_load: { worker: plain, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: plain, waiting: 8 }
+  # The engine reads the report after the gateway shows it: 8 of 8.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, model: mock-model }, is: 1 }
   - send: { as: plain-over, count: 3 }
   - send:
       as: code-over
@@ -22,7 +25,9 @@ script:
       body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   - state_load: { worker: plain, load: { num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: plain, waiting: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, model: mock-model }, is: 0 }
   - send: { as: plain-after, count: 2 }
   - send:
       as: code-after

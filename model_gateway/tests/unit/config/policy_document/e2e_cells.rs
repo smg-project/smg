@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_yaml::Value;
+
 use super::*;
 
 /// The folders under `root` that hold a `spec.yaml`.
@@ -23,6 +25,22 @@ fn cell_specs(root: &Path) -> Vec<PathBuf> {
     }
     found.sort();
     found
+}
+
+/// Whether `node` holds a metric check on the overloaded-workers gauge
+/// that reads any value but 0.
+fn reads_the_overloaded_gauge_above_zero(node: &Value) -> bool {
+    match node {
+        Value::Mapping(fields) => {
+            let names_the_gauge =
+                fields.get("name").and_then(Value::as_str) == Some("smg_workers_overloaded");
+            let reads_zero = fields.get("is").and_then(Value::as_u64) == Some(0);
+            (names_the_gauge && !reads_zero)
+                || fields.values().any(reads_the_overloaded_gauge_above_zero)
+        }
+        Value::Sequence(items) => items.iter().any(reads_the_overloaded_gauge_above_zero),
+        _ => false,
+    }
 }
 
 /// The start's own check of the spec file at `path`, over the settings the
@@ -56,4 +74,20 @@ fn every_end_to_end_cell_spec_starts_the_gateway() {
         .filter_map(|path| started(path).err().map(|why| format!("{path:?}: {why}")))
         .collect();
     assert!(refused.is_empty(), "{refused:#?}");
+}
+
+/// Every cell runs under Grand Central with its own spec, where this gauge stays 0.
+#[test]
+fn no_cell_waits_for_the_overloaded_gauge_to_rise() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gateway_e2e/cells");
+    let rising: Vec<PathBuf> = cell_specs(&root)
+        .into_iter()
+        .map(|spec| spec.with_file_name("cell.yaml"))
+        .filter(|cell| {
+            let text = std::fs::read_to_string(cell).expect("a readable cell");
+            let script: Value = serde_yaml::from_str(&text).expect("a cell in YAML");
+            reads_the_overloaded_gauge_above_zero(&script)
+        })
+        .collect();
+    assert!(rising.is_empty(), "{rising:#?}");
 }

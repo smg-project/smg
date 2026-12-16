@@ -1,6 +1,7 @@
-# The picker draws two workers among those under the overload thresholds
-# and takes the one with the shorter expected wait. One shared budget of
-# seven requests a minute passes or refuses each request first.
+# The picker draws two workers among those under the load limit of 8
+# waiting requests and takes the one with the shorter expected wait. One
+# shared budget of seven requests a minute passes or refuses each request
+# first.
 # The setup binding's admission refuses nothing and spends no budget: its
 # load limit shows the queues the engine has read, and it rotates over the
 # workers.
@@ -21,6 +22,9 @@ admissions:
       - shared: true
         requests_per_minute: 7
         mode: enforce
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
   setup:
     load_limits:
       single:
