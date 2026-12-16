@@ -56,7 +56,7 @@ use crate::{
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
     python_chat::PythonChatRenderer,
-    token_text::{MetaspaceStream, TokenTextTable},
+    token_text::{TokenTextStream, TokenTextTable},
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
@@ -192,12 +192,12 @@ fn byte_level_sequence_stream(
 }
 
 #[cold]
-fn metaspace_sequence_stream(
+fn token_text_sequence_stream(
     tokenizer: &HuggingFaceTokenizer,
     skip_special_tokens: bool,
 ) -> Option<Box<dyn IncrementalDecoder>> {
     let table = tokenizer.token_texts.as_ref()?;
-    Some(Box::new(MetaspaceStream::new(
+    Some(Box::new(TokenTextStream::new(
         Arc::clone(table),
         skip_special_tokens,
     )))
@@ -209,8 +209,8 @@ fn sequence_stream_for(
 ) -> SequenceStreamFn {
     if byte_level.is_some() {
         byte_level_sequence_stream
-    } else if token_texts.is_some_and(|table| table.is_metaspace()) {
-        metaspace_sequence_stream
+    } else if token_texts.is_some() {
+        token_text_sequence_stream
     } else {
         no_sequence_stream
     }
