@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import errno
+import importlib
 import logging
 import os
 import random
@@ -20,7 +21,7 @@ import time
 from abc import ABC, abstractmethod
 
 from smg.launch_router import launch_router
-from smg.router_args import RouterArgs, _policy_name
+from smg.router_args import RouterArgs, _policy_name, _read_secret_file
 
 logger = logging.getLogger("smg.serve")
 
@@ -31,6 +32,18 @@ logger = logging.getLogger("smg.serve")
 # created 0700 (single-owner) so a shared /tmp cannot leak another user's
 # sockets into this router. Override with SMG_ZMQ_SOCKET_DIR.
 _ZMQ_SOCKET_DIR = os.environ.get("SMG_ZMQ_SOCKET_DIR", f"/tmp/smg-zmq-{os.getuid()}")
+
+
+def _launch_log_line(cmd: list[str]) -> str:
+    """Describe a worker command for the log: the program and module only.
+
+    The rest of the command carries the user's backend options verbatim, and
+    no token pattern tells an option name from a value (a value may itself
+    start with ``--``; argparse accepts abbreviations and ``--flag=value``), so
+    none of it is logged.
+    """
+    program = cmd[:3] if len(cmd) > 2 and cmd[1] == "-m" else cmd[:1]
+    return " ".join(program)
 
 
 def _bracket_if_ipv6(host: str) -> str:
@@ -230,7 +243,7 @@ class WorkerLauncher(ABC):
     ) -> subprocess.Popen:
         """Launch the worker subprocess."""
         cmd = self.build_command(args, backend_args, host, port)
-        logger.info("Launching worker with command: %s", " ".join(cmd))
+        logger.info("Launching worker: %s", _launch_log_line(cmd))
 
         return subprocess.Popen(
             cmd,
@@ -757,20 +770,86 @@ def _add_vllm_args(parser: argparse.ArgumentParser) -> None:
         parser.error("vllm is not installed. Install it with: pip install vllm")
 
 
-def _add_vllm_frontend_args(parser: argparse.ArgumentParser) -> None:
-    """Add vLLM OpenAI frontend arguments."""
-    try:
-        from vllm.entrypoints.openai import cli_args as vllm_openai_cli_args
-    except ImportError:
-        vllm_openai_cli_args = None
+# Worker server options that move the server off the plain-http TCP address
+# the launcher probes and routes to.
+_HTTP_WORKER_UNREACHABLE_OPTIONS = (
+    ("--ssl-keyfile", "ssl_keyfile"),
+    ("--ssl-certfile", "ssl_certfile"),
+    ("--uds", "uds"),
+    # SGLang's --grpc-mode (and its newer --smg-grpc-mode) starts the gRPC
+    # servicer in place of the HTTP server.
+    ("--grpc-mode", "grpc_mode"),
+    ("--smg-grpc-mode", "smg_grpc_mode"),
+)
 
-    frontend_args_cls = (
-        getattr(vllm_openai_cli_args, "FrontendArgs", None)
-        if vllm_openai_cli_args is not None
-        else None
-    )
-    if frontend_args_cls is not None:
-        frontend_args_cls.add_cli_args(parser)
+
+def _add_vllm_frontend_args(parser: argparse.ArgumentParser) -> None:
+    """Add vLLM OpenAI frontend arguments.
+
+    ``FrontendArgs`` has moved between vLLM releases: ``entrypoints.common``
+    (0.33+), ``entrypoints.launchers`` (0.31, 0.32), ``entrypoints.openai``
+    (older). Use the first module that defines it.
+    """
+    for module_name in (
+        "vllm.entrypoints.common.cli_args",
+        "vllm.entrypoints.launchers.cli_args",
+        "vllm.entrypoints.openai.cli_args",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as error:
+            # Only the candidate (or a package above it) being absent means
+            # "not this release"; a dependency missing inside it is a real fault.
+            missing = error.name or ""
+            if missing != module_name and not module_name.startswith(f"{missing}."):
+                raise
+            continue
+        frontend_args_cls = getattr(module, "FrontendArgs", None)
+        if frontend_args_cls is not None:
+            frontend_args_cls.add_cli_args(parser)
+            return
+
+
+def _check_http_worker_keys(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refuse a gateway key the HTTP workers would reject, or none at all.
+
+    The gateway sends its own key to the workers. When the worker requires
+    keys, one it does not accept passes the health check (unauthenticated) and
+    then fails every request with 401. With no key, the gateway's own read of
+    the worker's ``/v1/models`` at registration gets 401 too, and the model
+    registers as unknown (``crates/worker/src/workflow/metadata.rs``).
+
+    Both sides are resolved from every source: the worker's from ``--api-key``
+    (empty entries dropped) else ``VLLM_API_KEY``; the gateway's as
+    ``RouterArgs`` resolves it (flag, fallback, ``SMG_API_KEY``, key file).
+
+    The worker side follows the worker's own rule: vLLM takes the ``--api-key``
+    list when one is given, even one with no usable entry, and reads
+    ``VLLM_API_KEY`` only when none is; other backends read no such variable.
+    The key file stays the gateway's source (it reloads it on rotation); this
+    checks the key it holds now.
+    """
+    worker_keys = getattr(args, "api_key", None)
+    if isinstance(worker_keys, str):
+        worker_keys = [worker_keys]
+    if not worker_keys and args.backend == "vllm":
+        worker_keys = [os.environ.get("VLLM_API_KEY")]
+    worker_keys = [key for key in worker_keys or [] if key]
+    if not worker_keys:
+        return
+    try:
+        router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
+        gateway_key = router_args.api_key
+        if gateway_key is None and router_args.api_key_file is not None:
+            gateway_key = _read_secret_file(router_args.api_key_file, "--router-api-key-file")
+    except ValueError as error:
+        parser.error(str(error))
+    if gateway_key is None or gateway_key not in worker_keys:
+        parser.error(
+            "the workers require an API key (--api-key or VLLM_API_KEY): give the gateway"
+            " one of them (--router-api-key, SMG_API_KEY or its key file); the gateway"
+            " sends it to the workers"
+        )
 
 
 def _add_trtllm_stub_args(parser: argparse.ArgumentParser) -> None:
@@ -828,6 +907,12 @@ DEFAULT_BACKEND = os.getenv("SMG_DEFAULT_BACKEND", "sglang")
 # ---------------------------------------------------------------------------
 
 
+# The gateway's listener defaults. --host/--port are serve's (the gateway's);
+# the worker's address comes from --worker-host/--worker-base-port.
+_GATEWAY_DEFAULT_HOST = "127.0.0.1"
+_GATEWAY_DEFAULT_PORT = 8080
+
+
 def add_serve_args(parser: argparse.ArgumentParser) -> None:
     """Add serve-specific arguments (not from any backend)."""
     group = parser.add_argument_group("Serve Options")
@@ -860,17 +945,18 @@ def add_serve_args(parser: argparse.ArgumentParser) -> None:
             "--backend vllm --connection-mode grpc"
         ),
     )
-    # Router host/port - may be overridden by backend (e.g. sglang)
+    # Router host/port. A backend may declare the same names for its own
+    # server; parse_serve_args restores these defaults after it registers.
     group.add_argument(
         "--host",
-        default="127.0.0.1",
-        help="Host for the router (default: 127.0.0.1)",
+        default=_GATEWAY_DEFAULT_HOST,
+        help=f"Host for the router (default: {_GATEWAY_DEFAULT_HOST})",
     )
     group.add_argument(
         "--port",
         type=int,
-        default=8080,
-        help="Port for the router (default: 8080)",
+        default=_GATEWAY_DEFAULT_PORT,
+        help=f"Port for the router (default: {_GATEWAY_DEFAULT_PORT})",
     )
     # Data parallel size - may be overridden by backend
     group.add_argument(
@@ -1015,12 +1101,20 @@ def parse_serve_args(
         description=f"Launch {backend} worker(s) + gateway router",
         conflict_handler="resolve",
     )
-    add_serve_args(parser)
-    _import_backend_args(backend, parser)
+    # The vLLM frontend goes first: it declares --host/--port (and may declare
+    # other names serve owns) for its own server, and an option serve declares
+    # after it replaces the frontend's. Serve's --host/--port are the gateway's
+    # listener; the worker's address comes from --worker-host/--worker-base-port.
     if backend == "vllm" and serve_router_args.connection_mode == "http":
         logger.debug("Adding vLLM OpenAI frontend CLI arguments for HTTP workers.")
         _add_vllm_frontend_args(parser)
+    add_serve_args(parser)
+    _import_backend_args(backend, parser)
     RouterArgs.add_cli_args(parser, use_router_prefix=True, exclude_host_port=True)
+    # A backend (SGLang, the vLLM frontend) may redeclare --host/--port with its
+    # own server's defaults, replacing serve's under "resolve". The values given
+    # on the command line still parse; the defaults stay the gateway's.
+    parser.set_defaults(host=_GATEWAY_DEFAULT_HOST, port=_GATEWAY_DEFAULT_PORT)
 
     # trtllm/tokenspeed only declare stub args (no full engine parser); unknown
     # tokens stay in backend_args and are passed through to the worker command.
@@ -1028,6 +1122,24 @@ def parse_serve_args(
         args, _ = parser.parse_known_args(argv)
     else:
         args = parser.parse_args(argv)
+
+    # The launcher reaches HTTP workers over plain http on TCP
+    # (--worker-host/--worker-base-port) for the health check and the worker
+    # URL. A worker option that moves its server off that address would leave
+    # it unreachable, or be dropped from the command without notice.
+    if serve_router_args.connection_mode == "http":
+        unreachable = [
+            flag
+            for flag, dest in _HTTP_WORKER_UNREACHABLE_OPTIONS
+            if getattr(args, dest, None) not in (None, "", False)
+        ]
+        if unreachable:
+            parser.error(
+                f"{', '.join(unreachable)}: smg serve reaches HTTP workers over plain http"
+                " on TCP at --worker-host/--worker-base-port; for TLS, terminate it at the gateway"
+                " with --router-tls-cert-path/--router-tls-key-path"
+            )
+        _check_http_worker_keys(parser, args)
 
     return backend, args, backend_args
 
@@ -1107,6 +1219,10 @@ class ServeOrchestrator:
             for _, port in self.workers
         ]
         router_args = RouterArgs.from_cli_args(self.args, use_router_prefix=True)
+        # Serve's --host/--port are the gateway's listener and have no
+        # --router-* form, so they hold even under --router-disable-arg-fallback.
+        router_args.host = self.args.host
+        router_args.port = self.args.port
         router_args.worker_urls = worker_urls
         # The ZMQ handshake is shared across engine runtimes, so the router
         # cannot probe the wire protocol; forward the serve backend so the Rust

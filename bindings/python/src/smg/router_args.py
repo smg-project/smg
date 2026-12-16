@@ -3599,12 +3599,32 @@ class RouterArgs:
                 and cli_args_dict[attr.name] not in (None, "")
             ):
                 value = cli_args_dict[attr.name]
+                # A backend option may take several values (vLLM's --api-key
+                # does) where the gateway field holds one; the backend accepts
+                # any of them, so the gateway takes the first usable one (an
+                # empty entry is no key to the backend either).
+                if isinstance(value, list) and "list[" not in str(attr.type):
+                    value = next((v for v in value if v not in (None, "")), None)
+                    if value is None:
+                        continue
                 # A backend may use its own parser names. Only shared formats can
                 # supply an implicit gateway selector in the combined launcher.
                 if (
                     use_router_prefix
                     and attr.name in {"tool_call_parser", "reasoning_parser"}
                     and value not in get_available_tool_call_parsers()
+                ):
+                    continue
+                # The gateway reads its chat template from a file; a backend may
+                # also take a builtin name or inline Jinja. HTTP workers render
+                # prompts themselves, so such a value stays with the worker.
+                # Where the gateway renders (gRPC, ZMQ) it is kept, and config
+                # validation reports a value that is not a file.
+                if (
+                    use_router_prefix
+                    and attr.name == "chat_template"
+                    and cli_args_dict.get("connection_mode") == "http"
+                    and not os.path.isfile(value)
                 ):
                     continue
                 args_dict[attr.name] = value
