@@ -1,5 +1,5 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -42,79 +42,89 @@ const STATE_CLOSED: u8 = 0;
 const STATE_OPEN: u8 = 1;
 const STATE_HALF_OPEN: u8 = 2;
 
-/// The circuit's word, from its low bits: the state, the generation each move
-/// advances (so a word names one stretch of one state), the successes in a
-/// row, the failure streak's count, and in the high 32 bits the low 32 bits of
-/// the streak's last failure time in milliseconds: they tell a gap of up to 49
-/// days, and a longer one reads as its remainder. A count stops at its
-/// maximum: no streak reaches a failure threshold above it (`u32::MAX` is the
-/// threshold that never opens), and a trial closes at the maximum of successes.
+/// The circuit's word, from its low bits: the state; the count the state
+/// decides on, as wide as the thresholds it meets (the failure streak, which
+/// an open circuit keeps counting, or a trial's successes); and a time in
+/// milliseconds: when a closed circuit's streak last failed, or when an open
+/// circuit opened. The time tells a gap of up to 12 days, and a longer one
+/// reads as its remainder.
 const STATE_BITS: u32 = 2;
-const GENERATION_BITS: u32 = 6;
-const SUCCESS_BITS: u32 = 8;
-const FAILURE_BITS: u32 = 16;
-const GENERATION_SHIFT: u32 = STATE_BITS;
-const SUCCESS_SHIFT: u32 = GENERATION_SHIFT + GENERATION_BITS;
-const FAILURE_SHIFT: u32 = SUCCESS_SHIFT + SUCCESS_BITS;
-const FAILURE_TIME_SHIFT: u32 = FAILURE_SHIFT + FAILURE_BITS;
-const SUCCESS_COUNT_MAX: u32 = (1 << SUCCESS_BITS) - 1;
-const FAILURE_COUNT_MAX: u32 = (1 << FAILURE_BITS) - 1;
+const COUNT_BITS: u32 = 32;
+const TIME_BITS: u32 = 30;
+const COUNT_SHIFT: u32 = STATE_BITS;
+const TIME_SHIFT: u32 = COUNT_SHIFT + COUNT_BITS;
 
 /// The `bits` wide field of `word` that starts at bit `shift`.
 fn field(word: u64, shift: u32, bits: u32) -> u32 {
     ((word >> shift) & ((1 << bits) - 1)) as u32
 }
 
+/// `now` as the word's time field holds it.
+fn time_field(now: u64) -> u32 {
+    field(now, 0, TIME_BITS)
+}
+
+/// The time from `then`, a time field, to `now`.
+fn since(then: u32, now: u64) -> Duration {
+    let elapsed = time_field(now).wrapping_sub(then);
+    Duration::from_millis(time_field(elapsed.into()).into())
+}
+
 /// The circuit as its word holds it.
 #[derive(Clone, Copy)]
 struct Circuit {
     state: CircuitState,
-    generation: u32,
-    successes: u32,
-    failures: u32,
-    last_failure_ms: u32,
+    count: u32,
+    time_ms: u32,
 }
 
 impl Circuit {
     fn from_word(word: u64) -> Self {
         Self {
             state: CircuitState::from_int(field(word, 0, STATE_BITS)),
-            generation: field(word, GENERATION_SHIFT, GENERATION_BITS),
-            successes: field(word, SUCCESS_SHIFT, SUCCESS_BITS),
-            failures: field(word, FAILURE_SHIFT, FAILURE_BITS),
-            last_failure_ms: field(word, FAILURE_TIME_SHIFT, 32),
+            count: field(word, COUNT_SHIFT, COUNT_BITS),
+            time_ms: field(word, TIME_SHIFT, TIME_BITS),
         }
     }
 
     fn to_word(self) -> u64 {
         u64::from(self.state.as_int())
-            | (u64::from(self.generation) << GENERATION_SHIFT)
-            | (u64::from(self.successes) << SUCCESS_SHIFT)
-            | (u64::from(self.failures) << FAILURE_SHIFT)
-            | (u64::from(self.last_failure_ms) << FAILURE_TIME_SHIFT)
+            | (u64::from(self.count) << COUNT_SHIFT)
+            | (u64::from(self.time_ms) << TIME_SHIFT)
     }
 
-    /// The circuit a move to `to` leaves, in the next generation: a closed
-    /// circuit and a trial start clean, an open one keeps its failure streak.
-    fn moved(self, to: CircuitState) -> Self {
-        let kept = if to == CircuitState::Open {
-            self
-        } else {
-            self.without_streak()
-        };
+    /// A circuit opened at `now` on a streak of `failures`.
+    fn opened(failures: u32, now: u64) -> Self {
         Self {
-            state: to,
-            generation: (self.generation + 1) & ((1 << GENERATION_BITS) - 1),
-            successes: 0,
-            ..kept
+            state: CircuitState::Open,
+            count: failures,
+            time_ms: time_field(now),
         }
     }
 
-    fn without_streak(self) -> Self {
+    /// A closed circuit or a trial, started clean.
+    fn started(state: CircuitState) -> Self {
         Self {
-            failures: 0,
-            last_failure_ms: 0,
-            ..self
+            state,
+            count: 0,
+            time_ms: 0,
+        }
+    }
+
+    fn failures(self) -> u32 {
+        if self.state == CircuitState::HalfOpen {
+            0
+        } else {
+            self.count
+        }
+    }
+
+    #[cfg(test)]
+    fn trial_successes(self) -> u32 {
+        if self.state == CircuitState::HalfOpen {
+            self.count
+        } else {
+            0
         }
     }
 }
@@ -181,15 +191,19 @@ fn now_ms() -> u64 {
 ///
 /// This implementation avoids RwLock contention by using atomic operations
 /// for state checks (the most common operation). Every record and every
-/// transition is one compare-and-swap of one word, which is still lock-free. The one mutex serializes the state gauge writes a transition
-/// makes, so the gauge cannot end up behind the state; the check and record
-/// paths never take it.
+/// transition is one compare-and-swap of one word, which is still lock-free.
+/// The one mutex serializes the state gauge writes a transition makes, so the
+/// gauge cannot end up behind the state; the check and record paths never
+/// take it.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     /// The circuit's state and the counts it decides on, in one word
     /// (`Circuit`), so that a record never decides on a count read apart from
     /// the state it belongs to.
     word: AtomicU64,
+    /// Successes since the last failure or move, for the gauge: no decision
+    /// reads it.
+    successes_in_a_row: AtomicU32,
     total_failures: AtomicU64,
     total_successes: AtomicU64,
     /// Last failure time in milliseconds (from now_ms())
@@ -218,6 +232,7 @@ impl CircuitBreaker {
     pub fn with_config_and_label(config: CircuitBreakerConfig, metric_label: String) -> Self {
         Self {
             word: AtomicU64::new(0),
+            successes_in_a_row: AtomicU32::new(0),
             total_failures: AtomicU64::new(0),
             total_successes: AtomicU64::new(0),
             last_failure_time_ms: AtomicU64::new(0),
@@ -272,19 +287,13 @@ impl CircuitBreaker {
     #[inline]
     fn check_and_update_state_returning(&self) -> CircuitState {
         let seen = self.word.load(Ordering::Acquire);
-        let circuit = Circuit::from_word(seen);
-
-        if circuit.state == CircuitState::Open {
-            let last_change_ms = self.last_state_change_ms.load(Ordering::Acquire);
-            let elapsed_ms = now_ms().saturating_sub(last_change_ms);
-            let timeout_ms = self.config.timeout_duration.as_millis() as u64;
-
-            if elapsed_ms >= timeout_ms {
-                let (read, moved) = self.put_on_trial(seen, "timeout");
-                return moved.unwrap_or(read).state;
+        match Circuit::from_word(seen).state {
+            CircuitState::Open => {
+                let (read, moved) = self.put_on_trial_at_timeout(seen);
+                moved.unwrap_or(read).state
             }
+            state => state,
         }
-        circuit.state
     }
 
     /// Record the outcome of a request
@@ -300,6 +309,8 @@ impl CircuitBreaker {
     /// Record a successful request
     pub fn record_success(&self) {
         self.total_successes.fetch_add(1, Ordering::Relaxed);
+        // Before the record: a trial it closes zeroes the run behind it.
+        self.successes_in_a_row.fetch_add(1, Ordering::Relaxed);
         let (read, _) = self.update(self.word.load(Ordering::Acquire), None, |circuit| {
             Some(self.after_success(circuit))
         });
@@ -311,36 +322,38 @@ impl CircuitBreaker {
         }
     }
 
-    /// The circuit a success leaves: no failure streak, one more success in a
-    /// row, and a trial closed at its threshold.
+    /// The circuit a success leaves: no failure streak, and a trial one
+    /// success nearer its close, closed at its threshold.
     fn after_success(&self, circuit: Circuit) -> Circuit {
-        let successes = (circuit.successes + 1).min(SUCCESS_COUNT_MAX);
-        let counted = Circuit {
-            successes,
-            ..circuit.without_streak()
-        };
-        if circuit.state == CircuitState::HalfOpen
-            && successes >= self.config.success_threshold.min(SUCCESS_COUNT_MAX)
-        {
-            counted.moved(CircuitState::Closed)
-        } else {
-            counted
+        match circuit.state {
+            CircuitState::HalfOpen => {
+                let successes = circuit.count.saturating_add(1);
+                if successes >= self.config.success_threshold {
+                    Circuit::started(CircuitState::Closed)
+                } else {
+                    Circuit {
+                        count: successes,
+                        ..circuit
+                    }
+                }
+            }
+            CircuitState::Closed => Circuit::started(CircuitState::Closed),
+            // The opening time stays: the timeout runs from it.
+            CircuitState::Open => Circuit {
+                count: 0,
+                ..circuit
+            },
         }
     }
 
     /// Record a failed request
     pub fn record_failure(&self) {
         self.total_failures.fetch_add(1, Ordering::Relaxed);
+        self.successes_in_a_row.store(0, Ordering::Relaxed);
         let mut now = 0;
         self.update(self.word.load(Ordering::Acquire), None, |circuit| {
             now = now_ms();
-            Some(self.after_failure(
-                Circuit {
-                    successes: 0,
-                    ..circuit
-                },
-                now,
-            ))
+            Some(self.after_failure(circuit, now))
         });
         // The later time stays: a recorder that was delayed does not rewind it.
         self.last_failure_time_ms.fetch_max(now, Ordering::AcqRel);
@@ -350,30 +363,26 @@ impl CircuitBreaker {
     /// closed circuit starts anew after a gap longer than the window. A trial
     /// opens at once, a closed circuit at the threshold.
     fn after_failure(&self, circuit: Circuit, now: u64) -> Circuit {
-        let now = now as u32;
-        let gap = now.wrapping_sub(circuit.last_failure_ms);
         let failures = if circuit.state == CircuitState::Closed
             && !self.config.window_duration.is_zero()
-            && Duration::from_millis(gap.into()) > self.config.window_duration
+            && since(circuit.time_ms, now) > self.config.window_duration
         {
             1
         } else {
-            (circuit.failures + 1).min(FAILURE_COUNT_MAX)
+            circuit.failures().saturating_add(1)
         };
-        let counted = Circuit {
-            failures,
-            last_failure_ms: now,
-            ..circuit
-        };
-        let opens = match circuit.state {
-            CircuitState::Closed => failures >= self.config.failure_threshold,
-            CircuitState::HalfOpen => true,
-            CircuitState::Open => false,
-        };
-        if opens {
-            counted.moved(CircuitState::Open)
-        } else {
-            counted
+        match circuit.state {
+            CircuitState::Closed if failures < self.config.failure_threshold => Circuit {
+                count: failures,
+                time_ms: time_field(now),
+                ..circuit
+            },
+            CircuitState::Closed | CircuitState::HalfOpen => Circuit::opened(failures, now),
+            // The opening time stays: the timeout runs from it.
+            CircuitState::Open => Circuit {
+                count: failures,
+                ..circuit
+            },
         }
     }
 
@@ -387,8 +396,7 @@ impl CircuitBreaker {
     /// threshold. Where another thread moved the circuit behind the call's
     /// read, the call reads again, and a circuit no longer closed takes
     /// nothing from it: a circuit on trial is never reopened here. A success
-    /// forgets the streak. Neither outcome writes the successes in a row,
-    /// which are a trial's count toward its close.
+    /// forgets the streak. Neither outcome writes the successes in a row.
     ///
     /// The state is read as it is stored ([`Self::peek_state`]): the
     /// timeout's move to a trial stays a routing decision's read.
@@ -397,7 +405,7 @@ impl CircuitBreaker {
         let (_, recorded) = self.update(self.word.load(Ordering::Acquire), None, |circuit| {
             (circuit.state == CircuitState::Closed).then(|| {
                 if success {
-                    circuit.without_streak()
+                    Circuit::started(CircuitState::Closed)
                 } else {
                     now = now_ms();
                     self.after_failure(circuit, now)
@@ -417,11 +425,14 @@ impl CircuitBreaker {
         true
     }
 
-    /// Move to `new_state` in the next generation, from whatever state the
-    /// circuit is in: a reset. A move onto the same state leaves no trace.
+    /// Move to `new_state` from whatever state the circuit is in: a reset.
+    /// A move onto the same state leaves no trace.
     fn transition_to(&self, new_state: CircuitState) {
         self.update(self.word.load(Ordering::Acquire), None, |circuit| {
-            Some(circuit.moved(new_state))
+            Some(match new_state {
+                CircuitState::Open => Circuit::opened(circuit.failures(), now_ms()),
+                state => Circuit::started(state),
+            })
         });
     }
 
@@ -466,6 +477,7 @@ impl CircuitBreaker {
     /// circuit), the transition counter, and the gauges.
     fn entered(&self, from: CircuitState, to: CircuitState, cause: Option<&'static str>) {
         self.last_state_change_ms.store(now_ms(), Ordering::Release);
+        self.successes_in_a_row.store(0, Ordering::Relaxed);
 
         let (from, to) = (from.as_str(), to.as_str());
         // An absent `cause` records no field: the line reads as before.
@@ -483,12 +495,12 @@ impl CircuitBreaker {
 
     /// Get the number of consecutive failures
     pub fn consecutive_failures(&self) -> u32 {
-        self.circuit().failures
+        self.circuit().failures()
     }
 
     /// Get the number of consecutive successes
     pub fn consecutive_successes(&self) -> u32 {
-        self.circuit().successes
+        self.successes_in_a_row.load(Ordering::Relaxed)
     }
 
     /// Get total failures
@@ -530,13 +542,21 @@ impl CircuitBreaker {
     /// Put an open circuit on trial now instead of at its timeout, because
     /// the worker's health has returned: the failures that opened it belong
     /// to an outage the probes have seen end. The trial is the one the
-    /// timeout would have started (`Self::put_on_trial`):
+    /// timeout would have started (`Self::put_on_trial_at_timeout`):
     /// requests flow again, `success_threshold` successes close the circuit
     /// and one failure reopens it for a full timeout. A circuit that is not
     /// open is left alone. Returns whether the circuit moved.
     pub fn try_half_open(&self) -> bool {
-        let seen = self.word.load(Ordering::Acquire);
-        self.put_on_trial(seen, "health returned").1.is_some()
+        self.update(
+            self.word.load(Ordering::Acquire),
+            Some("health returned"),
+            |circuit| {
+                (circuit.state == CircuitState::Open)
+                    .then(|| Circuit::started(CircuitState::HalfOpen))
+            },
+        )
+        .1
+        .is_some()
     }
 
     /// Forget the failure streak a closed circuit has banked: the worker's
@@ -546,23 +566,22 @@ impl CircuitBreaker {
     pub fn clear_failure_streak(&self) {
         let seen = self.word.load(Ordering::Acquire);
         let (_, cleared) = self.update(seen, None, |circuit| {
-            (circuit.state == CircuitState::Closed).then(|| circuit.without_streak())
+            (circuit.state == CircuitState::Closed).then(|| Circuit::started(CircuitState::Closed))
         });
         if cleared.is_some() {
             self.publish_gauge_metrics();
         }
     }
 
-    /// The open -> half_open transition, by the timeout or by the worker's
-    /// health returning (`cause`), of the open stretch the word `seen` names:
-    /// the trial starts with clean counters, and a circuit that has moved
-    /// since, by another thread, stays as it is. Returns the circuit the last
-    /// round read and the trial it started.
-    fn put_on_trial(&self, seen: u64, cause: &'static str) -> (Circuit, Option<Circuit>) {
-        let generation = Circuit::from_word(seen).generation;
-        self.update(seen, Some(cause), |circuit| {
-            (circuit.state == CircuitState::Open && circuit.generation == generation)
-                .then(|| circuit.moved(CircuitState::HalfOpen))
+    /// The open -> half_open move by the timeout, measured from the opening
+    /// each round's word holds: a circuit opened again since `seen` keeps its
+    /// full timeout. Returns the circuit the last round read and the trial it
+    /// started.
+    fn put_on_trial_at_timeout(&self, seen: u64) -> (Circuit, Option<Circuit>) {
+        self.update(seen, Some("timeout"), |circuit| {
+            (circuit.state == CircuitState::Open
+                && since(circuit.time_ms, now_ms()) >= self.config.timeout_duration)
+                .then(|| Circuit::started(CircuitState::HalfOpen))
         })
     }
 
@@ -642,6 +661,7 @@ impl Clone for CircuitBreaker {
     fn clone(&self) -> Self {
         Self {
             word: AtomicU64::new(self.word.load(Ordering::Acquire)),
+            successes_in_a_row: AtomicU32::new(self.successes_in_a_row.load(Ordering::Relaxed)),
             total_failures: AtomicU64::new(self.total_failures.load(Ordering::Relaxed)),
             total_successes: AtomicU64::new(self.total_successes.load(Ordering::Relaxed)),
             last_failure_time_ms: AtomicU64::new(self.last_failure_time_ms.load(Ordering::Acquire)),
@@ -1438,7 +1458,7 @@ mod tests {
                 },
                 state: CircuitState::Open,
                 failures: 0,
-                successes: 1,
+                successes: 0,
             },
             Row {
                 name: "a trial's success read before a reset, a trip and a new trial",
@@ -1459,9 +1479,14 @@ mod tests {
                 successes: 1,
             },
             Row {
-                name: "a timeout read before a trial that failed",
+                name: "a timeout read past its opening before a trial that failed",
                 thresholds: (1, 1),
-                before: |cb| fail(cb, 1),
+                before: |cb| {
+                    fail(cb, 1);
+                    let opened_past_timeout = Circuit::opened(1, now_ms().wrapping_sub(3_600_001));
+                    cb.word
+                        .store(opened_past_timeout.to_word(), Ordering::Release);
+                },
                 stale: Stale::Timeout,
                 between: |cb| {
                     put_on_trial(cb);
@@ -1492,34 +1517,46 @@ mod tests {
             (row.between)(&cb);
             match row.stale {
                 Stale::Failure => cb.update(seen, None, |circuit| {
-                    Some(cb.after_failure(
-                        Circuit {
-                            successes: 0,
-                            ..circuit
-                        },
-                        now_ms(),
-                    ))
+                    Some(cb.after_failure(circuit, now_ms()))
                 }),
                 Stale::Success => cb.update(seen, None, |circuit| Some(cb.after_success(circuit))),
                 Stale::ClosedFailure => cb.update(seen, None, |circuit| {
                     (circuit.state == CircuitState::Closed)
                         .then(|| cb.after_failure(circuit, now_ms()))
                 }),
-                Stale::Timeout => cb.put_on_trial(seen, "timeout"),
+                Stale::Timeout => cb.put_on_trial_at_timeout(seen),
                 Stale::ClearStreak => cb.update(seen, None, |circuit| {
-                    (circuit.state == CircuitState::Closed).then(|| circuit.without_streak())
+                    (circuit.state == CircuitState::Closed)
+                        .then(|| Circuit::started(CircuitState::Closed))
                 }),
             };
+            let circuit = cb.circuit();
             assert_eq!(
-                (
-                    cb.peek_state(),
-                    cb.consecutive_failures(),
-                    cb.consecutive_successes()
-                ),
+                (circuit.state, circuit.failures(), circuit.trial_successes()),
                 (row.state, row.failures, row.successes),
                 "{}",
                 row.name
             );
         }
+    }
+
+    #[test]
+    fn every_threshold_a_u32_holds_opens_and_closes_at_its_count() {
+        let cb = breaker(65_536, 256);
+        fail(&cb, 65_535);
+        assert_eq!(cb.peek_state(), CircuitState::Closed);
+        fail(&cb, 1);
+        assert_eq!(cb.peek_state(), CircuitState::Open);
+        put_on_trial(&cb);
+        for _ in 0..255 {
+            cb.record_success();
+        }
+        assert_eq!(cb.peek_state(), CircuitState::HalfOpen);
+        cb.record_success();
+        assert_eq!(cb.peek_state(), CircuitState::Closed);
+        for _ in 0..300 {
+            cb.record_success();
+        }
+        assert_eq!(cb.consecutive_successes(), 300);
     }
 }
