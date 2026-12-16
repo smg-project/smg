@@ -82,6 +82,41 @@ const DIRECT_BF16_MAX_PIXELS: usize = 64;
 /// time.
 const DIRECT_F16_MAX_PIXELS: usize = 320;
 
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WireRoadCounts {
+    formula_patches: usize,
+    formula_planes: usize,
+    direct: usize,
+    u16_table: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIRE_ROAD_COUNTS: std::cell::Cell<WireRoadCounts> = const {
+        std::cell::Cell::new(WireRoadCounts {
+            formula_patches: 0,
+            formula_planes: 0,
+            direct: 0,
+            u16_table: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn record_wire_road(update: impl FnOnce(&mut WireRoadCounts)) {
+    WIRE_ROAD_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        update(&mut counts);
+        cell.set(counts);
+    });
+}
+
+#[cfg(test)]
+fn take_wire_road_counts() -> WireRoadCounts {
+    WIRE_ROAD_COUNTS.with(|cell| cell.replace(WireRoadCounts::default()))
+}
+
 /// The reference processor's default grid pinpoints, `[[336, 672], [672, 336],
 /// [672, 672], [1008, 336], [336, 1008]]` as `[height, width]`, here as
 /// `(width, height)` in the same order: an image that fits several pinpoints
@@ -717,6 +752,8 @@ impl LlavaProcessor {
                 });
             }
             if let Some(slot) = slots.next() {
+                #[cfg(test)]
+                record_wire_road(|c| c.formula_patches += 1);
                 let (_, _, raw) = rgb_bytes(&prepared);
                 formula.write(slot, &raw, &grid);
             }
@@ -758,6 +795,8 @@ impl LlavaProcessor {
             }
             if image_bytes > 0 {
                 if let Some(slot) = slots.next() {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.direct += 1);
                     let (_, _, raw) = rgb_bytes(&prepared);
                     let (rgb, _) = raw.as_chunks::<3>();
                     if !WireWriter::write_planes_from_table(
@@ -808,6 +847,8 @@ impl LlavaProcessor {
             }
             if image_bytes > 0 {
                 if let Some(slot) = slots.next() {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.formula_planes += 1);
                     let (_, _, raw) = rgb_bytes(&prepared);
                     formula.write_planes(slot, &raw);
                 }
@@ -877,6 +918,8 @@ impl LlavaProcessor {
             }
             if image_bytes > 0 {
                 if let Some(slot) = slots.next() {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.u16_table += 1);
                     let (_, _, raw) = rgb_bytes(&prepared);
                     let (rgb, _) = raw.as_chunks::<3>();
                     WireWriter::write_u16_planes(slot, rgb, &tables);
@@ -4894,5 +4937,108 @@ mod tests {
                 h.join().expect("worker thread");
             }
         });
+    }
+
+    /// Pins which writer road each LLaVA 1.5 wire class takes: square
+    /// multiples of 16 in `bfloat16` take the patch formula, non-formula
+    /// `bfloat16` images of at least 16 pixels take the flat plane formula
+    /// (never `write_u16_planes`), sub-16-pixel `bfloat16` and `float16` up to
+    /// 320 pixels take the direct table road, larger `float16` and no-formula
+    /// `bfloat16` take the packed `u16` table road, and `float32` takes direct.
+    #[test]
+    fn llava_wire_roads_pin_formula_planes_direct_and_u16_table() {
+        let cfg = PreProcessorConfig {
+            do_resize: Some(false),
+            do_center_crop: Some(false),
+            ..Default::default()
+        };
+        let passthrough = LlavaProcessor::new().with_preprocessor_config(&cfg);
+        let has_formula = passthrough.transforms.patch_formula.is_some();
+
+        let run = |proc: &LlavaProcessor, imgs: &[&DynamicImage], dtype: EncoderDtype| {
+            let _ = take_wire_road_counts();
+            let actual = proc
+                .preprocess_wire(imgs, dtype)
+                .expect("float wire")
+                .expect("wire ok")
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let counts = take_wire_road_counts();
+            let expected = proc
+                .preprocess(imgs)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert!(actual == expected, "bytes differ for {dtype}");
+            counts
+        };
+
+        if has_formula {
+            for side in [16u32, 336] {
+                let img = lcg_rgb_image(side, side, side);
+                let c = run(&passthrough, &[&img], EncoderDtype::BFloat16);
+                assert_eq!(c.formula_patches, 1, "{side}x{side} bf16: {c:?}");
+                assert_eq!(c.formula_planes, 0, "{side}x{side} bf16: {c:?}");
+                assert_eq!(c.u16_table, 0, "{side}x{side} bf16: {c:?}");
+            }
+            for (w, h) in [
+                (8u32, 8u32),
+                (64, 1),
+                (65, 1),
+                (256, 1),
+                (17, 17),
+                (33, 33),
+                (337, 337),
+                (320, 336),
+                (1000, 10),
+                (10, 1000),
+            ] {
+                let img = lcg_rgb_image(w, h, w * 31 + h);
+                let c = run(&passthrough, &[&img], EncoderDtype::BFloat16);
+                assert_eq!(c.formula_planes, 1, "{w}x{h} bf16: {c:?}");
+                assert_eq!(c.formula_patches, 0, "{w}x{h} bf16: {c:?}");
+                assert_eq!(c.direct, 0, "{w}x{h} bf16: {c:?}");
+                assert_eq!(c.u16_table, 0, "{w}x{h} bf16: {c:?}");
+            }
+            let img17 = lcg_rgb_image(17, 17, 77);
+            let batch2 = run(&passthrough, &[&img17, &img17], EncoderDtype::BFloat16);
+            assert_eq!(batch2.formula_planes, 2, "17x17 b2 bf16: {batch2:?}");
+            assert_eq!(batch2.u16_table, 0, "17x17 b2 bf16: {batch2:?}");
+        }
+
+        for (w, h) in [(1u32, 1u32), (3, 5)] {
+            let img = lcg_rgb_image(w, h, w * 13 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::BFloat16);
+            assert_eq!(c.direct, 1, "{w}x{h} bf16: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} bf16: {c:?}");
+        }
+
+        for (w, h) in [(1u32, 1u32), (65, 1), (256, 1), (257, 1), (17, 17)] {
+            let img = lcg_rgb_image(w, h, w * 17 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float16);
+            assert_eq!(c.direct, 1, "{w}x{h} f16: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} f16: {c:?}");
+        }
+        for (w, h) in [(512u32, 1u32), (336, 336), (337, 337)] {
+            let img = lcg_rgb_image(w, h, w * 19 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float16);
+            assert_eq!(c.u16_table, 1, "{w}x{h} f16: {c:?}");
+            assert_eq!(c.direct, 0, "{w}x{h} f16: {c:?}");
+        }
+        for (w, h) in [(1u32, 1u32), (17, 17), (337, 337)] {
+            let img = lcg_rgb_image(w, h, w * 23 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float32);
+            assert_eq!(c.direct, 1, "{w}x{h} f32: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} f32: {c:?}");
+        }
+
+        let mut no_formula = passthrough.clone();
+        no_formula.transforms.patch_formula = None;
+        let img337 = lcg_rgb_image(337, 337, 99);
+        let c = run(&no_formula, &[&img337], EncoderDtype::BFloat16);
+        assert_eq!(c.u16_table, 1, "no-formula 337x337 bf16: {c:?}");
+        assert_eq!(c.formula_planes, 0, "no-formula 337x337 bf16: {c:?}");
     }
 }
