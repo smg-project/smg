@@ -84,7 +84,8 @@ impl Checkpoint {
 /// They render without tools, with an empty tools list and with one tool:
 /// a declared list selects the template a request with tools renders
 /// through, and only a nonempty one reaches a template's branch for them.
-/// A tool message answers an assistant's call by its id, as in a request.
+/// A tool result is probed both answering an assistant's call by its id and
+/// answering none in the history, which the family's templates also render.
 fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &SpecialTokens) -> bool {
     let one_tool = [serde_json::json!({"type": "function", "function": {
         "name": "probe", "description": "A probe.",
@@ -98,7 +99,9 @@ fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &Specia
     } else {
         arguments
     };
-    let call = serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{
+    // A call without content reaches the template as no parts, as the
+    // gateway hands over an assistant message with no body.
+    let call = serde_json::json!({"role": "assistant", "content": [], "tool_calls": [{
         "id": "call_0", "type": "function",
         "function": {"name": "probe", "arguments": arguments},
     }]});
@@ -117,29 +120,39 @@ fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &Specia
                 "before<reminder>You are unable to process this {modality} because you don't \
                  have multi-modal input ability. Try different methods.</reminder>after"
             );
-            for role in ["user", "tool"] {
-                let conversation = |content: serde_json::Value| match role {
-                    "tool" => vec![
-                        call.clone(),
-                        serde_json::json!({
-                            "role": "tool", "tool_call_id": "call_0", "content": content
-                        }),
-                    ],
-                    _ => vec![serde_json::json!({"role": role, "content": content})],
-                };
-                let media = conversation(serde_json::json!([
-                    {"type": "text", "text": "before"}, {"type": modality},
-                    {"type": "text", "text": "after"}
-                ]));
-                let text = conversation(serde_json::json!([
-                    {"type": "text", "text": visible_text}
-                ]));
-                let actual = template.apply(&media, params());
-                let expected = template.apply(&text, params());
-                if !matches!((actual, expected), (Ok(actual), Ok(expected))
-                    if actual == expected && actual.contains(&visible_text))
-                {
-                    return false;
+            // A user turn; a tool result that answers the call; and one that
+            // answers no call in the history, which a template may refuse
+            // outright (no request renders it then) but must not render
+            // without its media.
+            let conversations = |content: serde_json::Value| {
+                let result = serde_json::json!({
+                    "role": "tool", "tool_call_id": "call_0", "content": content
+                });
+                [
+                    (
+                        vec![serde_json::json!({"role": "user", "content": content})],
+                        true,
+                    ),
+                    (vec![call.clone(), result.clone()], true),
+                    (vec![result], false),
+                ]
+            };
+            let media = conversations(serde_json::json!([
+                {"type": "text", "text": "before"}, {"type": modality},
+                {"type": "text", "text": "after"}
+            ]));
+            let text = conversations(serde_json::json!([
+                {"type": "text", "text": visible_text}
+            ]));
+            for ((media, required), (text, _)) in media.into_iter().zip(text) {
+                match (
+                    template.apply(&media, params()),
+                    template.apply(&text, params()),
+                ) {
+                    (Ok(actual), Ok(expected))
+                        if actual == expected && actual.contains(&visible_text) => {}
+                    (Err(_), Err(_)) if !required => {}
+                    _ => return false,
                 }
             }
         }
@@ -363,6 +376,31 @@ mod tests {
         assert_eq!(
             Checkpoint::Text.media_handling(&template(writes_time, "true"), &none),
             TemplateText
+        );
+        // A call without content reaches the template as no parts.
+        let content_beside_calls =
+            "{% for m in messages %}{% if m['tool_calls'] and m['content'] %}\
+                                    {{ raise_exception('content beside tool calls') }}\
+                                    {% endif %}{% endfor %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(content_beside_calls, "true"), &none),
+            TemplateText
+        );
+        // A tool result that answers no call in the history keeps its media too.
+        let answered_only = ChatTemplateState::new(Some(
+            REMINDERS
+                .replacen(
+                    "{%- for m in messages -%}",
+                    "{%- set ns = namespace(called=false) -%}{%- for m in messages -%}\
+                     {%- if m['tool_calls'] -%}{%- set ns.called = true -%}{%- endif -%}",
+                    1,
+                )
+                .replace("CONDITION", "m['role'] != 'tool' or ns.called"),
+        ))
+        .unwrap();
+        assert_eq!(
+            Checkpoint::Text.media_handling(&answered_only, &none),
+            Preprocess
         );
     }
 
