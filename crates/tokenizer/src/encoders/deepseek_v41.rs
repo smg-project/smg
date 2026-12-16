@@ -722,7 +722,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), None, thinking_mode, params)
+    render_messages(messages.to_vec(), None, None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -737,6 +737,7 @@ pub fn encode_messages(
 pub(crate) fn render_messages(
     mut messages: Vec<Value>,
     request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
@@ -746,18 +747,32 @@ pub(crate) fn render_messages(
     // The carrier keeps its rank among the system turns: no step below drops
     // or moves a system turn while tools are defined, and a turn that reads
     // as a system turn only once its marks (in a key or a value) are stripped
-    // stands ahead of it.
+    // stands ahead of it. The request's response format goes on the same
+    // message, as the message's own `response_format`, which the turn writes
+    // after the tools (DeepSeek's API writes it there); system turns survive
+    // the thinking drop, so it stays with them.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
+    let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
-    if request_tools.is_some() {
-        match messages.iter().position(|m| text(m, "role") == "system") {
+    if request_tools.is_some() || request_response_format.is_some() {
+        let carrier_index = match messages.iter().position(|m| text(m, "role") == "system") {
             Some(index) => {
                 carrier_rank = marks::without_marks(&messages[..index])
                     .iter()
                     .filter(|m| text(m, "role") == "system")
                     .count();
+                index
             }
-            None => messages.insert(0, json!({ "role": "system", "content": "" })),
+            None => {
+                messages.insert(0, json!({ "role": "system", "content": "" }));
+                0
+            }
+        };
+        if let (Some(format), Some(carrier)) = (
+            request_response_format,
+            messages[carrier_index].as_object_mut(),
+        ) {
+            carrier.insert("response_format".into(), format);
         }
     }
     let request_tools = request_tools.map(marks::without_marks);
@@ -1621,7 +1636,7 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, ThinkingMode::Chat, &params(None)).unwrap()
+        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None)).unwrap()
     }
 
     fn weather_tools() -> Vec<Value> {
