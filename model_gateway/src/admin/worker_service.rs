@@ -26,7 +26,7 @@ use smg_worker::{
         metadata::check_worker_key,
     },
     jobs::{queue::QueueJob, WorkerJobAsker},
-    labels::{has_control_character, ATTN_DP_SIZE_LABEL, ENABLE_DP_ATTENTION_LABEL},
+    labels::{has_control_character, validate_attention_dp_label},
     registry::WorkerId,
     workflow::find_workers_by_url,
 };
@@ -79,7 +79,7 @@ const WINDOW_LABELS: [&str; 2] = ["max_running_requests", "max_num_seqs"];
 const COUNT_LABELS: [&str; 1] = ["dp_size"];
 /// Labels the routers read as a boolean, spelled `"true"` or `"false"`; any
 /// other spelling is read as unset, silently.
-const BOOLEAN_LABELS: [&str; 3] = ["supports_vision", "realtime", ENABLE_DP_ATTENTION_LABEL];
+const BOOLEAN_LABELS: [&str; 2] = ["supports_vision", "realtime"];
 
 fn bad_request(message: String) -> WorkerServiceError {
     WorkerServiceError::BadRequest { message }
@@ -333,9 +333,8 @@ fn validate_labels(labels: &HashMap<String, String>) -> Result<(), WorkerService
                 "label '{key}' must be a positive count, not {value:?}"
             )));
         }
-        if (COUNT_LABELS.contains(&key_str) && !value.parse::<u64>().is_ok_and(|n| n >= 1))
-            || (key_str == ATTN_DP_SIZE_LABEL && value.parse::<std::num::NonZeroU32>().is_err())
-        {
+        validate_attention_dp_label(key, value).map_err(|why| bad_request(why.to_owned()))?;
+        if COUNT_LABELS.contains(&key_str) && !value.parse::<u64>().is_ok_and(|n| n >= 1) {
             return Err(bad_request(format!(
                 "label '{key}' must be a positive integer, not {value:?}"
             )));

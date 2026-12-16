@@ -240,6 +240,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
                     .overload_defaults(settings.overload_defaults)
                     .labels(labels_for_rank(&labels, dp, &config.labels))
+                    .engine_windows(&context.data.discovered_labels)
                     // Keep a copy of the report in this rank's space. A later
                     // refresh leaves every label in the spec as the operator set it.
                     .discovered_labels(

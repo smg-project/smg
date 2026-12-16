@@ -51,6 +51,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     revision,
                 })
                 .labels(labels_for_rank(labels, dp, &explicit))
+                .engine_windows(report)
                 .discovered_labels(report_for_rank(report, dp, labels))
                 .status(WorkerStatus::Pending)
                 .build();

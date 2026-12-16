@@ -1181,6 +1181,8 @@ pub struct BasicWorker {
     pub(crate) grpc_dial: OnceLock<Result<EngineDial, &'static str>>,
     pub(crate) key_check: WorkerKeyCheck,
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
+    /// Unrounded engine limits for recomputing a rank's share after a width change.
+    pub(crate) engine_windows: [Option<std::num::NonZeroU64>; WINDOW_LABELS.len()],
     pub metadata: WorkerMetadata,
     /// The prepared-input capability among the worker's labels, parsed once
     /// by the builder beside the pairing descriptor; `Worker::prepared_input`
@@ -1258,6 +1260,20 @@ pub struct BasicWorker {
     pub metric_handles: Arc<WorkerHandles>,
 }
 
+impl BasicWorker {
+    /// Restore the original engine limits on the discovered keys. A rounded
+    /// rank share cannot recover the remainder, or a limit below the width.
+    pub fn discovered_engine_labels(&self) -> HashMap<String, String> {
+        let mut report = (*self.metadata.discovered_labels).clone();
+        for (key, window) in WINDOW_LABELS.into_iter().zip(self.engine_windows) {
+            if let (Some(label), Some(limit)) = (report.get_mut(key), window) {
+                *label = limit.to_string();
+            }
+        }
+        report
+    }
+}
+
 impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
@@ -1265,6 +1281,7 @@ impl Clone for BasicWorker {
             key_check: self.key_check.clone(),
             metadata: self.metadata.clone(),
             zmq_rank_discovery: self.zmq_rank_discovery.clone(),
+            engine_windows: self.engine_windows,
             prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),

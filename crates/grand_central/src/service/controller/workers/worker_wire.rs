@@ -578,7 +578,7 @@ fn label(name: &str, value: &str, path: &'static str) -> Result<(), Refused> {
     if value.len() > VALUE_BYTES {
         return Err(refused(path, "a label's value is at most 4096 bytes"));
     }
-    Ok(())
+    smg_worker::labels::validate_attention_dp_label(name, value).map_err(|why| refused(path, why))
 }
 
 /// One page of a snapshot: `workers` as the write at `at` left them, and

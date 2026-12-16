@@ -224,6 +224,109 @@ fn refreshing_a_rank_preserves_the_operator_attention_dp_opt_out() {
     }
 }
 
+/// Changing a group's width updates admission and scoring in the same
+/// replacement. Neither repeated patches nor a refresh may lose a remainder.
+#[tokio::test]
+async fn patching_attention_dp_resizes_the_discovered_window_immediately() {
+    let raw = labels_of(&[("max_num_seqs", "128"), ("enable_dp_attention", "true")]);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode:8000")
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 4)
+            .labels(merge_labels(&raw, &labels_of(&[("attn_dp_size", "1")])))
+            .engine_windows(&raw)
+            .discovered_labels(raw)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let app = make_app_context(std::slice::from_ref(&worker));
+    let get = || app.worker_registry.get_by_url(worker.url()).unwrap();
+    for (width, expected) in [("4", 32), ("1", 129)] {
+        let mut patch = make_context(
+            Arc::clone(&app),
+            get(),
+            labels_of(&[("attn_dp_size", width)]),
+        );
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut patch).await);
+        assert_eq!(get().max_running_requests(), Some(expected));
+        assert_eq!(
+            get().metadata().discovered_labels["max_num_seqs"],
+            expected.to_string()
+        );
+        if width == "4" {
+            let fresh = labels_of(&[("max_num_seqs", "129"), ("enable_dp_attention", "true")]);
+            let mut refresh = make_refresh_context(Arc::clone(&app), get(), fresh);
+            step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+            assert_eq!(get().max_running_requests(), Some(32));
+        }
+    }
+    let mut patch = make_context(
+        Arc::clone(&app),
+        get(),
+        labels_of(&[("max_running_requests", "11")]),
+    );
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut patch).await);
+    let mut patch = make_context(Arc::clone(&app), get(), labels_of(&[("attn_dp_size", "4")]));
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut patch).await);
+    assert_eq!(get().max_running_requests(), Some(11));
+}
+
+/// Re-enabling attention DP must use the discovered subgroup, including
+/// changes hidden while the flag was off.
+#[tokio::test]
+async fn patching_attention_dp_back_on_recovers_the_discovered_subgroup() {
+    let report = |width| {
+        labels_of(&[
+            ("dp_size", "2"),
+            ("attn_dp_size", width),
+            ("max_num_seqs", "129"),
+        ])
+    };
+    let raw = report("4");
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode:8000")
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 8)
+            .labels(merge_labels(
+                &raw,
+                &labels_of(&[("enable_dp_attention", "false")]),
+            ))
+            .engine_windows(&raw)
+            .discovered_labels(raw)
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let app = make_app_context(std::slice::from_ref(&worker));
+    let get = || app.worker_registry.get_by_url(worker.url()).unwrap();
+    for (width, divisor, window) in [("4", 4, 32), ("2", 2, 64)] {
+        let mut refresh = make_refresh_context(Arc::clone(&app), get(), report(width));
+        step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+        for enabled in ["true", "false"] {
+            let mut patch = make_context(
+                Arc::clone(&app),
+                get(),
+                labels_of(&[("enable_dp_attention", enabled)]),
+            );
+            step_succeeds(UpdateWorkerPropertiesStep.execute(&mut patch).await);
+            let check = || {
+                let rank = get();
+                let on = enabled == "true";
+                assert_eq!(rank.metadata().attention_dp_width, on.then_some(divisor));
+                assert_eq!(
+                    rank.max_running_requests(),
+                    Some(if on { window } else { 129 })
+                );
+            };
+            check();
+            let mut refresh = make_refresh_context(Arc::clone(&app), get(), report(width));
+            step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);
+            check();
+        }
+    }
+}
+
 /// A DP flag only the operator set still sizes the engine's share on a
 /// refresh: the fresh window is mapped with the width the worker's labels
 /// use, so the rank follows the engine's new window and the record keeps

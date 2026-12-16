@@ -1462,7 +1462,8 @@ fn decode_prices_active_kv_scales_dp_drain_and_isolates_invalid_or_ratio_only_ro
     for row in &mut covered {
         row.decode_pool_counted = true;
     }
-    ll.score_front_with(
+    let mut front_scores = [0.0; 2];
+    let (_, result) = ll.score_front_with(
         &facts,
         &covered,
         &kept(3),
@@ -1473,6 +1474,7 @@ fn decode_prices_active_kv_scales_dp_drain_and_isolates_invalid_or_ratio_only_ro
             c.load.as_ref()
         },
     );
+    assert_eq!(result, ScoreFront::Unsaid);
     assert!(front_scores[1] > front_scores[0], "{front_scores:?}");
 
     // `active_kv_invalid` (NaN pressure) answers `ScoreFront::Whole` without disabling peers.

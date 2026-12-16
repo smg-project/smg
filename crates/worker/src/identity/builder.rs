@@ -10,7 +10,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{DecodingLabels, WorkerKeyCheck},
-    running_window::running_window,
+    running_window::{running_window, WINDOW_LABELS},
 };
 use crate::{
     connection::{
@@ -106,6 +106,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    engine_windows: [Option<std::num::NonZeroU64>; WINDOW_LABELS.len()],
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -140,6 +141,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            engine_windows: Default::default(),
         }
     }
 
@@ -177,6 +179,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // the registry's replacement adopts the live breaker and its state.
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
             builder.key_check = previous.key_check.clone();
+            builder.engine_windows = previous.engine_windows;
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
             builder
@@ -260,6 +263,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// replaces exactly these; `labels` stays the merged set the worker shows.
     pub fn discovered_labels(mut self, labels: HashMap<String, String>) -> Self {
         self.discovered_labels = labels;
+        self
+    }
+
+    /// Record the engine's running limits before rank projection.
+    pub fn engine_windows(mut self, report: &HashMap<String, String>) -> Self {
+        self.engine_windows = WINDOW_LABELS.map(|key| report.get(key)?.parse().ok());
         self
     }
 
@@ -591,6 +600,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             grpc_dial: Default::default(),
             key_check: self.key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
+            engine_windows: self.engine_windows,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),

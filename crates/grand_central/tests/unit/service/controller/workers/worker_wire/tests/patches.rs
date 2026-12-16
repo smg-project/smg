@@ -3,6 +3,30 @@
 
 use super::*;
 
+/// RegisterWorker and PatchWorker enforce the same routing label types.
+#[test]
+fn attention_dp_overrides_are_validated_before_they_enter_the_store() {
+    let standing = full().facts;
+    for (key, value) in [
+        ("attn_dp_size", "0"),
+        ("attn_dp_size", "bad"),
+        ("attn_dp_size", "4294967296"),
+        ("enable_dp_attention", "TRUE"),
+    ] {
+        let labels = [(key.to_owned(), value.to_owned())];
+        let register = proto::WorkerSpec {
+            labels: labels.clone().into(),
+            ..spec()
+        };
+        let update = proto::PatchWorkerRequest {
+            labels: labels.into(),
+            ..Default::default()
+        };
+        assert_eq!(facts(&register, None).unwrap_err().path, "spec.labels");
+        assert_eq!(patch(&update, &standing).unwrap_err().path, "labels");
+    }
+}
+
 #[test]
 fn a_patch_merges_the_labels_and_replaces_the_overload_block() {
     // A label the patch leaves unsaid stays: the patch is merged.

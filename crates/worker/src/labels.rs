@@ -70,6 +70,20 @@ pub const ATTN_DP_SIZE_LABEL: &str = "attn_dp_size";
 /// Legacy SGLang boolean label placing all DP schedulers in one attention-DP group.
 pub const ENABLE_DP_ATTENTION_LABEL: &str = "enable_dp_attention";
 
+/// Reject malformed operator overrides at either administration endpoint.
+/// Discovery may omit these labels and uses the runtime's own defaults.
+pub fn validate_attention_dp_label(name: &str, value: &str) -> Result<(), &'static str> {
+    match name {
+        ATTN_DP_SIZE_LABEL if value.parse::<std::num::NonZeroU32>().is_err() => {
+            Err("attn_dp_size must be a positive 32-bit integer")
+        }
+        ENABLE_DP_ATTENTION_LABEL if value.parse::<bool>().is_err() => {
+            Err("enable_dp_attention must be true or false")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The label that carries the media processor a worker advertises
 /// (`GetServerInfo.mm_processor`): how it processes the media a request
 /// hands it by reference. A worker with no such label processes none. The

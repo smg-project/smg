@@ -7,10 +7,10 @@ use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStat
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
-    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker, WINDOW_LABELS},
     workflow::{
         kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
-        validate_constrained_decoding_label,
+        validate_constrained_decoding_label, DP_WIDTH_LABELS,
     },
 };
 use tracing::{debug, info, warn};
@@ -88,14 +88,17 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             .iter()
             .map(|worker| {
                 let existing = &worker.metadata().spec.labels;
+                let before = &worker.metadata().discovered_labels;
+                let mut discovered = None;
                 let updated_labels = if let (true, Some(fresh)) =
                     (refresh, fresh_engine_labels.as_ref())
                 {
-                    let labels = refreshed_labels(
-                        existing,
-                        &worker.metadata().discovered_labels,
-                        &fresh_in_rank_space(worker, fresh),
-                    );
+                    let mut ranked = fresh_in_rank_space(worker, fresh);
+                    let labels = refreshed_labels(existing, before, &ranked);
+                    // Keep the operator's keys out of discovery, even when
+                    // the engine later reports exactly their values.
+                    ranked.retain(|key, _| !existing.contains_key(key) || before.get(key) == existing.get(key));
+                    discovered = Some(ranked);
                     // An engine that reports a `constrained_decoding` naming no
                     // policy is refused as at registration: the job fails with
                     // the reason and the worker keeps the labels it had.
@@ -126,7 +129,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                     ),
                                 });
                             }
-                            merge_labels(existing, new_labels)
+                            if DP_WIDTH_LABELS.iter().any(|key| new_labels.contains_key(*key)) {
+                                let (labels, report) = patch_rank_width(worker, new_labels);
+                                discovered = Some(report);
+                                labels
+                            } else {
+                                merge_labels(existing, new_labels)
+                            }
                         }
                         None => existing.clone(),
                     };
@@ -179,11 +188,11 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         );
                     }
                 }
-                Ok((updated_labels, models, card_fields))
+                Ok((updated_labels, discovered, models, card_fields))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        for (index, (worker, (updated_labels, models, card_fields))) in
+        for (index, (worker, (updated_labels, discovered, models, card_fields))) in
             workers_to_update.iter().zip(merged).enumerate()
         {
             if refresh {
@@ -196,6 +205,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             if refresh
                 && updated_labels == worker.metadata().spec.labels
                 && !fresh_kv.fills_a_field_of(&worker.metadata().spec)
+                && !fresh_engine_labels
+                    .as_ref()
+                    .is_some_and(|fresh| rank_inputs_changed(worker, fresh))
             {
                 debug!(
                     worker_url = %worker.redacted_url(),
@@ -217,33 +229,15 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             // A key an update sets is the operator's from then on, whatever
             // value it carries: it leaves the discovered set, so a later
             // refresh keeps it even when the engine reports another value.
-            let discovered_labels = match (refresh, fresh_engine_labels.as_ref()) {
-                // A refresh records the engine's report minus the keys the
-                // operator owns (a value that differs from the recorded report,
-                // or a key the report never had), so ownership survives the
-                // rebuilds between an operator's setting and the engine's next
-                // change of that value.
-                (true, Some(fresh)) => {
-                    let before = &worker.metadata().discovered_labels;
-                    let current = &worker.metadata().spec.labels;
-                    fresh_in_rank_space(worker, fresh)
-                        .into_iter()
-                        .filter(|(key, _)| {
-                            !current.contains_key(key) || before.get(key) == current.get(key)
-                        })
-                        .collect()
-                }
-                (false, _) => {
-                    let mut discovered_labels = (*worker.metadata().discovered_labels).clone();
-                    if let Some(labels) = &request.labels {
-                        for key in labels.keys() {
-                            discovered_labels.remove(key);
-                        }
+            let mut discovered_labels =
+                discovered.unwrap_or_else(|| (*worker.metadata().discovered_labels).clone());
+            if !refresh {
+                if let Some(labels) = &request.labels {
+                    for key in labels.keys() {
+                        discovered_labels.remove(key);
                     }
-                    discovered_labels
                 }
-                _ => (*worker.metadata().discovered_labels).clone(),
-            };
+            }
             // Resolve priority and cost: use update value if specified, otherwise keep existing
             let updated_priority = request.priority.unwrap_or_else(|| worker.priority());
             let updated_cost = request.cost.unwrap_or_else(|| worker.cost());
@@ -291,6 +285,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 // A connector or role the operator configured none of follows
                 // the engine's report; a configured one stands, as at
                 // registration.
+                if let Some(fresh) = &fresh_engine_labels {
+                    builder = builder.engine_windows(fresh);
+                }
                 builder = fresh_kv.fill_fields(builder, &worker.metadata().spec);
             }
 
@@ -528,6 +525,57 @@ impl EngineKvMetadata {
     }
 }
 
+/// Reapply the operator's overrides to the original engine report. This
+/// restores a subgroup hidden by an earlier opt-out and keeps a hand-set
+/// limit intact while resizing only the engine's share.
+fn patch_rank_width(
+    worker: &Arc<dyn Worker>,
+    patch: &HashMap<String, String>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let metadata = worker.metadata();
+    let current = operator_labels(&metadata.spec.labels, &metadata.discovered_labels);
+    let overrides = merge_labels(&current, patch);
+    let report = engine_report(worker);
+    let width_source = merge_labels(&report, &overrides);
+    let ranked = report_for_rank(
+        &report,
+        worker.dp_rank().zip(worker.dp_size()),
+        &width_source,
+    );
+    (merge_labels(&ranked, &overrides), ranked)
+}
+
+/// Recover the unsplit engine limits before applying new width overrides.
+fn engine_report(worker: &Arc<dyn Worker>) -> HashMap<String, String> {
+    worker.as_any().downcast_ref::<BasicWorker>().map_or_else(
+        || (*worker.metadata().discovered_labels).clone(),
+        BasicWorker::discovered_engine_labels,
+    )
+}
+
+/// A changed subgroup can be hidden by an opt-out. An updated engine
+/// limit can round to the same share. Keep both for the next PATCH.
+fn rank_inputs_changed(worker: &Arc<dyn Worker>, fresh: &HashMap<String, String>) -> bool {
+    let before = engine_report(worker);
+    let current = &worker.metadata().spec.labels;
+    DP_WIDTH_LABELS.into_iter().chain(WINDOW_LABELS).any(|key| {
+        (!current.contains_key(key) || before.contains_key(key))
+            && before.get(key) != fresh.get(key)
+    })
+}
+
+/// Operator-owned values survive a rediscovery or a rank projection.
+fn operator_labels(
+    current: &HashMap<String, String>,
+    discovered: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    current
+        .iter()
+        .filter(|(key, value)| discovered.get(*key) != Some(*value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// The engine's fresh report in the worker's rank space. The width comes
 /// from the labels the worker's own share was sized with: a DP label the
 /// operator set (its value differs from what discovery recorded, or
@@ -610,16 +658,13 @@ pub(crate) fn refreshed_labels(
         }
     }
     for (key, now) in fresh {
-        if !discovered_before.contains_key(key) && !current.contains_key(key) {
+        if !current.contains_key(key)
+            && (!discovered_before.contains_key(key) || DP_WIDTH_LABELS.contains(&key.as_str()))
+        {
             labels.insert(key.clone(), now.clone());
         }
     }
-    let by_hand: HashMap<String, String> = current
-        .iter()
-        .filter(|(key, value)| discovered_before.get(*key) != Some(*value))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    merge_labels(&labels, &by_hand)
+    merge_labels(&labels, &operator_labels(current, discovered_before))
 }
 
 #[cfg(test)]
