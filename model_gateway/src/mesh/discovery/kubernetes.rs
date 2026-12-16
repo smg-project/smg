@@ -125,6 +125,9 @@ struct WatchedPod {
     terminating: bool,
     /// The latest socket seen since its UID was first seen.
     socket: Option<SocketAddr>,
+    /// Took the name from a pod it waited behind before it had a socket, so it takes the
+    /// name at the first one it has.
+    takes_name_at_first_socket: bool,
     /// The latest sight of each pod of this name waiting in another namespace, in the
     /// order they came.
     namesakes: Vec<Pod>,
@@ -140,8 +143,22 @@ impl WatchedPod {
             listed: true,
             terminating: false,
             socket: None,
+            takes_name_at_first_socket: false,
             namesakes: Vec::new(),
             unlisted_namesakes: Vec::new(),
+        }
+    }
+
+    /// Tells the mesh the pod took its name at `socket` if it took the name before it had one.
+    fn take_name_at_first(
+        &mut self,
+        socket: Option<SocketAddr>,
+        name: &str,
+        members: &MemberTable,
+    ) {
+        if let Some(at) = socket.filter(|_| self.takes_name_at_first_socket) {
+            self.takes_name_at_first_socket = false;
+            members.pod_took_name(name, at.to_string());
         }
     }
 
@@ -382,9 +399,15 @@ impl RouterPods {
                     && pod_socket(seen, name, config, default_mesh_port)
                         .is_none_or(|at| Some(at) == socket)
             });
+            // It takes the name before the sight is reported, so an end reported there
+            // holds what it answered as while it waited.
+            let takes_name = waited_here && !deleted && !at_this_gateway;
+            if let Some(at) = socket.filter(|_| takes_name) {
+                members.pod_took_name(name, at.to_string());
+            }
             self.apply_router_event(event, config, members, default_mesh_port);
-            if waited_here {
-                self.took_name(name, Some(uid.as_str()), socket, members);
+            if takes_name && socket.is_none() {
+                self.took_name(name, Some(uid.as_str()), None, members);
             }
             match self.by_name.get_mut(name) {
                 Some(holder) => {
@@ -443,7 +466,7 @@ impl RouterPods {
                 namespace.as_deref().unwrap_or_default(),
                 holder.namespace.as_deref().unwrap_or_default()
             );
-            // The pod ends at a socket it leaves, for another or for none, and where it
+            // The pod ends at a socket it leaves for another, and where it
             // starts to terminate, when the watch sees it, so its latest sight alone is
             // replayed when the name is handed on.
             let seen = holder.namesakes.iter().position(waits);
@@ -452,14 +475,27 @@ impl RouterPods {
                 let seen_at = pod_socket(seen, name, config, default_mesh_port);
                 (seen_at, seen.metadata.deletion_timestamp.is_some())
             });
+            // A sight of the same UID with no IP tells of no move, so it keeps the IP seen last.
+            let mut sight = pod.clone();
+            let kept_ip = seen
+                .map(|at| &holder.namesakes[at])
+                .filter(|seen| socket.is_none() && seen.metadata.uid.as_ref() == Some(uid))
+                .and_then(|seen| seen.status.as_ref()?.pod_ip.clone());
+            let socket = match kept_ip {
+                Some(ip) => {
+                    sight.status.get_or_insert_with(Default::default).pod_ip = Some(ip);
+                    pod_socket(&sight, name, config, default_mesh_port)
+                }
+                None => socket,
+            };
             let left = seen_at.filter(|&at| socket != Some(at));
             let ending = pod.metadata.deletion_timestamp.is_some();
             let ends_here = socket.filter(|&at| ending && (seen_at != Some(at) || !was_ending));
             holder.end_namesake_at(left, false, name, members);
             holder.end_namesake_at(ends_here, true, name, members);
             match seen {
-                Some(at) => holder.namesakes[at].clone_from(pod),
-                None => holder.namesakes.push(pod.clone()),
+                Some(at) => holder.namesakes[at] = sight,
+                None => holder.namesakes.push(sight),
             }
             return;
         }
@@ -508,7 +544,9 @@ impl RouterPods {
                 ending.uid.clone_from(uid);
                 ending.terminating = false;
                 ending.socket = None;
+                ending.takes_name_at_first_socket = false;
             }
+            ending.take_name_at_first(socket, name, members);
             // A socket first seen while it terminates is reported too, so its end reaches it.
             let moved = socket.is_some() && socket != ending.socket;
             ending.take_socket(socket, name, config, members, default_mesh_port);
@@ -528,7 +566,9 @@ impl RouterPods {
             .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
         if replaced {
             held.socket = None;
+            held.takes_name_at_first_socket = false;
         }
+        held.take_name_at_first(socket, name, members);
         held.take_socket(socket, name, config, members, default_mesh_port);
         held.uid.clone_from(uid);
         held.listed = true;
@@ -608,20 +648,25 @@ impl RouterPods {
         self.took_name(name, pod_uid.as_deref(), socket, members);
     }
 
-    /// Tells the mesh that the waiting pod `uid` took `name` at `socket`, if it holds it now.
+    /// Tells the mesh that the waiting pod `uid` took `name` at `socket`, if it holds it now,
+    /// or at its first socket if it has none yet.
     fn took_name(
-        &self,
+        &mut self,
         name: &str,
         uid: Option<&str>,
         socket: Option<SocketAddr>,
         members: &MemberTable,
     ) {
-        let holds = self
+        let Some(held) = self
             .by_name
-            .get(name)
-            .is_some_and(|held| uid == Some(held.uid.as_str()));
-        if let Some(socket) = socket.filter(|_| holds) {
-            members.pod_took_name(name, socket.to_string());
+            .get_mut(name)
+            .filter(|held| uid == Some(held.uid.as_str()))
+        else {
+            return;
+        };
+        match socket {
+            Some(socket) => members.pod_took_name(name, socket.to_string()),
+            None => held.takes_name_at_first_socket = true,
         }
     }
 

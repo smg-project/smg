@@ -1697,20 +1697,7 @@ fn waiting_pod_takes_the_name_in_a_relist(queued: Pod) {
     let mut routers = RouterPods::default();
     routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
     routers.apply_router_event(&Apply(queued), &config, &table, 7000);
-    let claim: Vec<u8> = ["10.1.0.2:7100", "r1", ""].iter().fold(
-        3usize.to_le_bytes().to_vec(),
-        |mut bytes, text| {
-            bytes.extend(text.len().to_le_bytes());
-            bytes.extend(text.as_bytes());
-            bytes
-        },
-    );
-    state
-        .write()
-        .get_mut("this-gateway")
-        .expect("this gateway's entry")
-        .metadata
-        .insert("name-of:g".into(), claim);
+    hold_unfollowed_claim(&state, "g", "10.1.0.2:7100", "r1");
     let relist = [
         Init,
         InitApply(at_this_gateway),
@@ -1723,6 +1710,115 @@ fn waiting_pod_takes_the_name_in_a_relist(queued: Pod) {
     }
     let own = state.read()["this-gateway"].clone();
     assert!(!own.metadata.contains_key("name-of:g"));
+}
+
+/// A waiting pod seen terminating with no IP ends at the socket seen last, when it starts
+/// to terminate and again when it is gone.
+#[test]
+fn a_waiting_pod_seen_with_no_ip_ends_at_its_last_socket_until_it_is_gone() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = terminating(green.clone());
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    for event in [
+        Apply(blue),
+        Apply(green),
+        Apply(without_ip.clone()),
+        Delete(without_ip),
+    ] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let own = state.read()["this-gateway"].clone();
+    let socket = b"10.1.0.2:7100";
+    let ends_there = own
+        .metadata
+        .iter()
+        .filter(|(key, trace)| {
+            key.starts_with("pod-ended:") && trace.windows(socket.len()).any(|at| at == socket)
+        })
+        .count();
+    assert_eq!(
+        ends_there, 2,
+        "an end as it terminates and one as it is gone"
+    );
+}
+
+/// Green waits at its socket, where `g` answered for no pod, and is relisted terminating
+/// once the holder is gone: the end its termination reports holds `g`.
+#[test]
+fn a_waiting_pod_that_takes_the_name_in_a_relist_as_it_terminates_ends_what_it_answered_as() {
+    use Event::{Apply, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = blue.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut at_this_gateway = blue;
+    at_this_gateway.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
+    routers.apply_router_event(&Apply(green.clone()), &config, &table, 7000);
+    hold_unfollowed_claim(&state, "g", "10.1.0.2:7100", "r1");
+    let relist = [
+        Init,
+        InitApply(at_this_gateway),
+        InitApply(terminating(green)),
+        InitDone,
+    ];
+    for event in relist {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let own = state.read()["this-gateway"].clone();
+    let name_g: Vec<u8> = 1usize.to_le_bytes().into_iter().chain(*b"g").collect();
+    let ended_as_g = own.metadata.iter().any(|(key, trace)| {
+        key.starts_with("pod-ended:") && trace.windows(name_g.len()).any(|at| at == name_g)
+    });
+    assert!(ended_as_g, "the termination's end holds g");
+}
+
+/// Green, waiting with no IP, takes the name before it has a socket; at its first one it
+/// takes what was answered there for no pod, so its deletion ends `g`.
+#[test]
+fn a_waiting_pod_that_takes_the_name_before_its_first_ip_ends_what_was_answered_there() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut without_ip = green.clone();
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(blue.clone()), &config, &table, 7000);
+    routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
+    hold_unfollowed_claim(&state, "g", "10.1.0.2:7100", "r1");
+    for event in [Delete(blue), Apply(green.clone()), Delete(green)] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let own = state.read()["this-gateway"].clone();
+    assert!(!own.metadata.contains_key("name-of:g"));
+}
+
+/// Writes that `member` answered at `socket` for the pod name `under`, held by no pod.
+fn hold_unfollowed_claim(state: &ClusterState, member: &str, socket: &str, under: &str) {
+    let claim: Vec<u8> =
+        [socket, under, ""]
+            .iter()
+            .fold(3usize.to_le_bytes().to_vec(), |mut bytes, text| {
+                bytes.extend(text.len().to_le_bytes());
+                bytes.extend(text.as_bytes());
+                bytes
+            });
+    state
+        .write()
+        .get_mut("this-gateway")
+        .expect("this gateway's entry")
+        .metadata
+        .insert(format!("name-of:{member}"), claim);
 }
 
 fn table_with_this_gateway_at(address: &str) -> ClusterState {
@@ -1865,7 +1961,8 @@ fn a_namesake_that_takes_the_name_is_written_past_an_alias_at_its_socket() {
     }
 }
 
-/// A waiting pod ends at a socket it leaves for none, and at one its delete carries.
+/// A waiting pod ends at the socket seen last, also when seen next with none, and at one
+/// its delete carries.
 #[test]
 fn a_waiting_pod_ends_at_its_last_socket_and_at_its_deletes() {
     use Event::{Apply, Delete};
@@ -1875,12 +1972,16 @@ fn a_waiting_pod_ends_at_its_last_socket_and_at_its_deletes() {
     green_without_ip.status.as_mut().expect("pod status").pod_ip = None;
     let rows = [
         (
-            "seen next with no socket",
-            [Apply(green.clone()), Apply(green_without_ip.clone())],
+            "deleted with no socket after one",
+            vec![
+                Apply(green.clone()),
+                Apply(green_without_ip.clone()),
+                Delete(green_without_ip.clone()),
+            ],
         ),
         (
             "deleted at a socket first seen then",
-            [Apply(green_without_ip), Delete(green)],
+            vec![Apply(green_without_ip), Delete(green)],
         ),
     ];
     for (case, events) in rows {

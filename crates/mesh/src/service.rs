@@ -702,7 +702,8 @@ impl PodSight {
 /// Every reply at a pod's socket, and every alias a discovery binds, replaces it, so a
 /// pod's end takes only the names no later confirmation gave another pod. A claim no
 /// followed pod holds stays under the pod name it was made for: only events of that name
-/// at its socket take it, and once that pod ended, only a namesake taking the name does.
+/// at its socket take it, a namesake taking the name or ending there, a pod of that name
+/// answering there, or that pod coming back there until it ended.
 struct NameClaim {
     socket: String,
     pods: Vec<String>,
@@ -712,21 +713,25 @@ struct NameClaim {
 
 impl NameClaim {
     fn each(own: &NodeState) -> impl Iterator<Item = (&str, Self)> {
-        own.metadata.iter().filter_map(|(key, value)| {
-            let member = key.strip_prefix(NAME_OF)?;
-            let mut texts = take_texts(&mut value.as_slice())?.into_iter();
-            let socket = texts.next()?;
-            let under = texts.next()?;
-            let ended = !texts.next()?.is_empty();
-            Some((
-                member,
-                Self {
-                    socket,
-                    pods: texts.collect(),
-                    under,
-                    ended,
-                },
-            ))
+        own.metadata
+            .iter()
+            .filter_map(|(key, value)| Some((key.strip_prefix(NAME_OF)?, Self::read(value)?)))
+    }
+
+    fn of(own: &NodeState, member: &str) -> Option<Self> {
+        Self::read(own.metadata.get(&format!("{NAME_OF}{member}"))?)
+    }
+
+    fn read(mut bytes: &[u8]) -> Option<Self> {
+        let mut texts = take_texts(&mut bytes)?.into_iter();
+        let socket = texts.next()?;
+        let under = texts.next()?;
+        let ended = !texts.next()?.is_empty();
+        Some(Self {
+            socket,
+            pods: texts.collect(),
+            under,
+            ended,
         })
     }
 
@@ -742,6 +747,20 @@ impl NameClaim {
             .filter(|(pod, _)| PodSight::read(own, pod).is_some())
             .map(|(pod, _)| pod.clone())
             .collect()
+    }
+
+    /// Records that `pods` the watch follows at `socket` answered as `member`. Their answer
+    /// supersedes the claims no followed pod holds there for their names.
+    fn answered(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
+        let sockets = [socket.to_owned()];
+        let superseded: Vec<String> = Self::each(own)
+            .filter(|(_, claim)| pods.iter().any(|pod| claim.unfollowed_for(pod, &sockets)))
+            .map(|(earlier, _)| earlier.to_owned())
+            .collect();
+        for earlier in superseded {
+            Self::forget(own, &earlier);
+        }
+        Self::confirm(own, member, socket, pods);
     }
 
     /// Records that `pods` at `socket` confirmed `member` last.
@@ -793,21 +812,28 @@ impl NameClaim {
 
     /// Records the member a discovery's alias binds: the pods seen at its socket at the
     /// dial, else the discovery's own pod unless the watch saw that pod leave the socket, else
-    /// a pod it does not follow there.
+    /// a pod it does not follow there. With no pod seen at the dial, the answer names no
+    /// newer owner than a claim made there for a pod that has not ended, which stands.
     fn bind(own: &mut NodeState, probe: &Probe<'_>, member: &str) {
         let socket = probe.target.address.as_str();
-        let mut pods = Self::pods_at_dial(own, probe);
+        let pods = Self::pods_at_dial(own, probe);
+        if !pods.is_empty() {
+            Self::answered(own, member, socket, pods);
+            return;
+        }
+        let unowned_here = Self::of(own, member)
+            .is_some_and(|claim| claim.socket == socket && claim.pods.is_empty() && !claim.ended);
+        if unowned_here {
+            return;
+        }
         let pod = probe.target.name.as_str();
         let left = PodSight::read(own, pod)
             .is_some_and(|sight| sight.socket() != socket && sight.has_socket(socket));
-        if pods.is_empty() && left {
+        if left {
             Self::unfollowed(own, member, socket, pod, false);
-            return;
+        } else {
+            Self::confirm(own, member, socket, vec![pod.to_owned()]);
         }
-        if pods.is_empty() {
-            pods.push(pod.to_owned());
-        }
-        Self::confirm(own, member, socket, pods);
     }
 
     /// The members the pod `name` confirmed last at one of `sockets`.
@@ -1030,7 +1056,7 @@ fn note_probe_address(
             if rebinds {
                 NameClaim::bind(own, probe, &answer.name);
             } else if !pods.is_empty() {
-                NameClaim::confirm(own, &answer.name, &probe.target.address, pods);
+                NameClaim::answered(own, &answer.name, &probe.target.address, pods);
             }
         }
         Write::Retire {
