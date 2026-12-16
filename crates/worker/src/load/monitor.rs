@@ -1152,17 +1152,15 @@ impl PushedFile {
         for s in &self.samples {
             // A late batch can still be catching up to a polled row.
             // Only use it to measure progress, never to replace that row.
-            let timing = if s.rejected {
-                s.delayed_receipt.zip(s.explicit_width.map(|(_, at)| at))
-            } else {
-                s.received
-                    .zip(s.pushed_sample_at)
-                    .filter(|&(_, at)| s.last_pushed_at == Some(at))
-            };
-            let Some((receipt, at)) = timing else {
+            let timing = s.delayed.or_else(|| {
+                let (width, at) = s.explicit_width?;
+                (!s.rejected && s.pushed_sample_at == Some(at) && s.last_pushed_at == Some(at))
+                    .then_some((s.received?, width, at))
+            });
+            let Some((receipt, width, at)) = timing else {
                 return false;
             };
-            if receipt <= asked || s.explicit_width != Some((rows, at)) {
+            if receipt <= asked || width != rows {
                 return false;
             }
             oldest = oldest.min(at);
@@ -1439,7 +1437,7 @@ struct RankSample {
     rejected: bool,
     /// A push newer than the last push but older than a poll can
     /// advance the confirmation clock without voting or counting slots.
-    delayed_receipt: Option<Instant>,
+    delayed: Option<(Instant, usize, Instant)>, // receipt, width, sample time
     /// This sample has already contributed to a versioned clear.
     clear_counted: bool,
     width: RowWidth,
@@ -1491,7 +1489,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             rejected: false,
-            delayed_receipt: None,
+            delayed: None,
             clear_counted: false,
             width,
         }
@@ -1513,7 +1511,7 @@ impl RankSample {
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
-        self.delayed_receipt = None;
+        self.delayed = None;
         self.clear_counted = false;
         self.width = width;
         let kept = entry.kept;
@@ -2016,11 +2014,14 @@ impl<G: Generation> WorkerMonitor<G> {
             // current row, redate it, or clear its overload veto.
             let sample = &mut file.samples[at];
             sample.rejected = true;
-            sample.delayed_receipt = (!retired
-                && sample.pushed_sample_at.is_none()
-                && sample.last_pushed_at.is_none_or(|last| sampled_at > last)
-                && stated.is_some_and(|n| sample.explicit_width == Some((n, sampled_at))))
-            .then_some(received_at);
+            sample.delayed = stated
+                .filter(|&n| {
+                    !retired
+                        && sample.pushed_sample_at.is_none()
+                        && sample.last_pushed_at.is_none_or(|last| sampled_at > last)
+                        && sample.explicit_width == Some((n, sampled_at))
+                })
+                .map(|n| (received_at, n, sampled_at));
             let floor = sample.width.pushed_floor();
             sample.width = RowWidth::Unverified(if retired {
                 floor
@@ -2482,6 +2483,7 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             0
         };
+        let partial = !load.lists_every_rank();
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut replaced_push = false;
@@ -2530,6 +2532,11 @@ impl<G: Generation> WorkerMonitor<G> {
                         row_width(sample.width),
                         clear_floor,
                     );
+                    // Alternate partial polls can replace one row per tick.
+                    // Preserve progress only, never its load or width vote.
+                    if partial && sample.belongs_to(version) {
+                        next.delayed = sample.delayed;
+                    }
                     if let Some((n, _)) = racing {
                         next.explicit_width = racing;
                         next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
@@ -2950,10 +2957,11 @@ impl<G: Generation> WorkerMonitor<G> {
                             // A full legacy listing satisfies the one-shot
                             // follow-up without certifying a width. Preserve
                             // any active sample history across such replies.
-                            if load.verified_dp_rank_count().is_some()
-                                || (listed_all
-                                    && load.lists_every_rank()
-                                    && matches!(file.confirmation, Confirmation::Required))
+                            if listed_all
+                                && load.loads.len() == polled_rows
+                                && load.lists_every_rank()
+                                && (load.verified_dp_rank_count().is_some()
+                                    || matches!(file.confirmation, Confirmation::Required))
                             {
                                 file.confirmation = Confirmation::Idle;
                             } else if !load.lists_every_rank()
