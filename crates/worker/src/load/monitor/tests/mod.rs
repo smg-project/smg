@@ -7469,8 +7469,7 @@ async fn rank_width_replacing_a_retired_push_still_confirms_partial_polls() {
     );
 }
 
-#[tokio::test]
-async fn rank_width_versioned_remap_replaces_the_vote_from_retired_pushes() {
+fn versioned_monitor() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     struct Writer(Arc<WorkerRegistry>);
     impl OverloadWriter for Writer {
         fn version(&self) -> Option<(u64, u64)> {
@@ -7510,6 +7509,12 @@ async fn rank_width_versioned_remap_replaces_the_vote_from_retired_pushes() {
     );
     w.set_status(WorkerStatus::Ready);
     registry.register(Arc::clone(&w)).unwrap();
+    (monitor, w)
+}
+
+#[tokio::test]
+async fn rank_width_versioned_remap_replaces_the_vote_from_retired_pushes() {
+    let (monitor, w) = versioned_monitor();
     let t = Instant::now() - Duration::from_secs(3);
     let at = |ms| t + Duration::from_millis(ms);
     let poll = |asked, ranks, waiting| {
@@ -7812,4 +7817,128 @@ async fn rank_width_rejected_mixed_listing_requires_confirmation() {
         monitor.poll_mode_for(&w, now, Duration::from_secs(10)),
         PollMode::Suppressed
     );
+}
+
+#[tokio::test]
+async fn rank_width_steady_lag_can_change_which_rank_limits_confirmation() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://alternating-oldest:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let mut poll = poll_response(&[(0, 1000)], 1, false);
+    poll.loads[0].max_running_requests = 16;
+    polled_at(&monitor, &w, t, poll);
+    let mut record = pushed(1).dp_rank_count(2);
+    record.snapshot.max_running_requests = 4;
+    for i in 0..=2 {
+        let tick = t + Duration::from_secs(i);
+        for rank in [0, 1] {
+            record.age = Duration::from_millis(if rank == (i % 2) as i32 { 1000 } else { 960 });
+            monitor.apply_pushed_load(&w, rank, &record, tick + Duration::from_millis(30));
+        }
+        monitor.flush_pushed();
+        let interval = Duration::from_secs(1);
+        assert_eq!(
+            monitor.poll_mode_for(&w, tick + interval, interval),
+            PollMode::Suppressed
+        );
+    }
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_partial_poll_preserves_pending_lag_history() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://pending-lag:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let mut poll = poll_response(&[(0, 1000)], 1, false);
+    poll.loads[0].max_running_requests = 16;
+    polled_at(&monitor, &w, t, poll.clone());
+    poll.loads[0].max_running_requests = 4;
+    let mut record = pushed(1).dp_rank_count(2);
+    record.snapshot.max_running_requests = 4;
+    for i in 0..=2 {
+        let tick = t + Duration::from_secs(i);
+        let at = |ms| tick + Duration::from_millis(ms);
+        record.age = Duration::ZERO;
+        monitor.apply_pushed_load(&w, 1, &record, at(if i == 2 { 5 } else { 30 }));
+        if i == 2 {
+            polled_between(&monitor, &w, (tick, at(10)), poll.clone());
+            assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        }
+        record.age = Duration::from_millis(1000 + 999 * i);
+        monitor.apply_pushed_load(&w, 0, &record, at(30));
+        monitor.flush_pushed();
+        assert_eq!(
+            monitor.poll_mode_for(&w, at(1000), Duration::from_secs(10)),
+            if i == 0 {
+                PollMode::Suppressed
+            } else {
+                PollMode::Fallback
+            }
+        );
+    }
+}
+
+fn versioned_poll(
+    monitor: &WorkerMonitor,
+    w: &Arc<dyn Worker>,
+    asked: Instant,
+    answer: WorkerLoadResponse,
+) -> WorkerLoadResponse {
+    let mut engine = [(Arc::clone(w), Some(answer))];
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut engine,
+        (asked, asked + Duration::from_millis(60)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    engine[0].1.take().unwrap()
+}
+
+#[tokio::test]
+async fn rank_width_expansion_keeps_the_poll_reading_for_a_racing_newcomer() {
+    for (capacity, width) in [(1000, 2), (0, 3)] {
+        let (monitor, w) = versioned_monitor();
+        let t = Instant::now();
+        versioned_poll(&monitor, &w, t, poll_response(&[(0, 1000)], 1, false));
+        let asked = t + Duration::from_secs(1);
+        let mut record = pushed(1).with_requests(1, 8).dp_rank_count(width);
+        record.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 1, &record, asked + Duration::from_millis(10));
+        assert!(w.is_overloaded());
+        let mut full = poll_response(&[(0, capacity), (1, capacity)], 2, false);
+        full.loads[1].num_waiting_reqs = 8;
+        for row in &mut full.loads {
+            row.max_running_requests = 4;
+        }
+        let merged = versioned_poll(&monitor, &w, asked, full);
+        assert!(w.is_overloaded());
+        assert_eq!(merged.loads[1].max_running_requests, 4);
+        assert_eq!(merged.dp_rank_count, width as i32);
+        assert_eq!(merged.verified_dp_rank_count(), (width == 2).then_some(2));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_racing_placeholder_cannot_hide_a_busy_poll_row() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    monitor.apply_pushed_load(&w, 1, &pushed(1).with_requests(1, 8).dp_rank_count(2), t);
+    monitor.flush_pushed();
+    let asked = t + Duration::from_secs(1);
+    monitor.apply_pushed_load(
+        &w,
+        0,
+        &PushedRecord::default().dp_rank_count(0),
+        asked + Duration::from_millis(50),
+    );
+    assert!(w.is_overloaded());
+    let mut poll = poll_response(&[(0, 1000)], 1, false);
+    poll.loads[0].num_waiting_reqs = 8;
+    let merged = versioned_poll(&monitor, &w, asked, poll);
+    assert!(w.is_overloaded());
+    assert_eq!(merged.total_waiting_reqs(), 8);
 }

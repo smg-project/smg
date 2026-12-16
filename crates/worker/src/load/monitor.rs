@@ -556,6 +556,7 @@ enum Confirmation {
     Waiting {
         since: Option<Instant>,
         oldest: Instant,
+        limiting_age: Duration,
         last_receipt: Instant,
     },
 }
@@ -915,6 +916,7 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 #[derive(Default)]
 struct MergedPoll {
     pushed: usize,
+    polled_placeholders: usize,
     replaced_push: bool,
     dropped_from_verdict: bool,
 }
@@ -1059,7 +1061,7 @@ impl PushedFile {
         };
         let rows = self.samples.len();
         let mut oldest = now;
-        let mut falling_behind = false;
+        let mut limiting_age = Duration::ZERO;
         let mut latest_receipt = asked;
         for s in &self.samples {
             let (Some(at), Some(receipt)) = (s.pushed_sample_at, s.received) else {
@@ -1076,13 +1078,10 @@ impl PushedFile {
             // rank can arrive later and report a larger age while ahead.
             if at < oldest {
                 oldest = at;
-                falling_behind = false;
+                limiting_age = Duration::ZERO;
             }
             if at == oldest {
-                let age = receipt.saturating_duration_since(at);
-                falling_behind |= s
-                    .checked_age
-                    .is_some_and(|prev| age.saturating_sub(prev) > PUSHED_ONE_WAY_MARGIN);
+                limiting_age = limiting_age.max(receipt.saturating_duration_since(at));
             }
             latest_receipt = latest_receipt.max(receipt);
         }
@@ -1093,6 +1092,7 @@ impl PushedFile {
         if let Confirmation::Waiting {
             since,
             oldest: previous,
+            limiting_age: previous_age,
             last_receipt,
         } = self.confirmation
         {
@@ -1100,20 +1100,18 @@ impl PushedFile {
             if latest_receipt == last_receipt {
                 return since.is_some_and(|at| now.saturating_duration_since(at) < interval);
             }
-            defer = oldest > previous && !falling_behind;
+            // The limiting rank can change and a partial poll can replace
+            // its row. Compare the lag of the frontier across both events.
+            defer = oldest > previous
+                && limiting_age.saturating_sub(previous_age) <= PUSHED_ONE_WAY_MARGIN;
             oldest = oldest.max(previous);
         }
         // Even a stalled batch establishes the lag to compare against
         // when the stream recovers. Replays cannot earn a deferral.
-        for s in &mut self.samples {
-            s.checked_age = s
-                .received
-                .zip(s.pushed_sample_at)
-                .map(|(receipt, at)| receipt.saturating_duration_since(at));
-        }
         self.confirmation = Confirmation::Waiting {
             since: defer.then_some(now),
             oldest,
+            limiting_age,
             last_receipt: latest_receipt,
         };
         defer
@@ -1276,15 +1274,18 @@ impl PushedFile {
             .samples
             .iter()
             .all(|sample| sample.counts_for_verdict(version))
+            && !report.loads.iter().any(|row| row.is_placeholder)
         {
             return Cow::Borrowed(report);
         }
         let current = |row: &&SchedulerLoadSnapshot| {
-            self.report
-                .loads
-                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
-                .ok()
-                .is_none_or(|i| self.samples[i].counts_for_verdict(version))
+            !row.is_placeholder
+                && self
+                    .report
+                    .loads
+                    .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+                    .ok()
+                    .is_none_or(|i| self.samples[i].counts_for_verdict(version))
         };
         Cow::Owned(WorkerLoadResponse {
             loads: report.loads.iter().filter(current).cloned().collect(),
@@ -1332,8 +1333,6 @@ struct RankSample {
     verdict_excluded: bool,
     /// A retired receipt left the live reading intact pending confirmation.
     rejected: bool,
-    /// This rank's sample age at the previous confirmation decision.
-    checked_age: Option<Duration>,
     width: RowWidth,
 }
 
@@ -1376,7 +1375,6 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             rejected: false,
-            checked_age: None,
             width,
         }
     }
@@ -1918,7 +1916,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            if retired {
+            if retired || report.loads[at].is_placeholder {
                 classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
                 let reading = if worker.metadata().overload.is_enabled() {
@@ -2237,7 +2235,11 @@ impl<G: Generation> WorkerMonitor<G> {
         // still needs to reconcile a narrower concurrent advertisement.
         let anchor = file.width.clone();
         let previous = anchor.confirmed_mask;
-        let confirming = !stale && polled_verified.is_some() && (width.complete || can_remap);
+        // An unprofiled listing can confirm membership without lowering
+        // a wider push floor. Use the same join dates as observe_poll.
+        let confirming = !stale
+            && polled_verified.is_some()
+            && (width.complete || can_remap || rank_mask(&file.report) & !width.mask == 0);
         let remapped = confirming && previous & !width.mask != 0;
         let added = if confirming && previous != 0 {
             width.mask & !previous
@@ -2246,6 +2248,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut polled_placeholders = load.loads.iter().filter(|r| r.is_placeholder).count();
         let mut replaced_push = false;
         let mut excluded = false;
         // A versioned writer must not count the same pushes twice. Keep
@@ -2285,10 +2288,12 @@ impl<G: Generation> WorkerMonitor<G> {
             let newer =
                 newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked));
             let obsolete = !stale
-                && slot.is_some()
-                && sample.pushed_sample_at.is_some_and(|at| {
-                    anchor.retired(*rank, at)
-                        || (at < asked && (remapped || added & rank_bit(*rank) != 0))
+                && slot.is_some_and(|i| {
+                    (row.is_placeholder && !load.loads[i].is_placeholder)
+                        || sample.pushed_sample_at.is_some_and(|at| {
+                            anchor.retired(*rank, at)
+                                || (at < asked && (remapped || added & rank_bit(*rank) != 0))
+                        })
                 });
             if !sample.keeps_rank(version, newer && !obsolete) {
                 if let Some(i) = slot {
@@ -2344,6 +2349,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     RowWidth::Unverified(_) => false,
                 };
             if let Some(i) = slot {
+                polled_placeholders -= usize::from(load.loads[i].is_placeholder);
                 load.loads[i].clone_from(row);
             } else {
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
@@ -2404,7 +2410,7 @@ impl<G: Generation> WorkerMonitor<G> {
             excluded || retired_voter || departed
         } else {
             (retired_voter || departed)
-                && pushed == load.loads.len()
+                && pushed + polled_placeholders == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
                     before != thresholds.is_overloaded(&file.for_verdict(load, version))
                 })
@@ -2425,6 +2431,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         MergedPoll {
             pushed,
+            polled_placeholders,
             replaced_push,
             dropped_from_verdict: rejudge,
         }

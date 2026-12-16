@@ -454,6 +454,13 @@ async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
     ));
     let worker = overload_worker("http://no-voters:9000");
     registry.register(Arc::clone(&worker)).unwrap();
+    let cold = PushedRecord::default().dp_rank_count(0);
+    monitor.apply_pushed_load(&worker, 0, &cold, Instant::now());
+    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
+    let mut poll = answer_of(0, 0);
+    poll.loads[0].is_placeholder = true;
+    versioned_poll(&monitor, &worker, Instant::now(), poll);
+    assert_eq!(writer.0.load(Ordering::Relaxed), 0);
     monitor.apply_pushed_load(&worker, 0, &pushed(1), Instant::now());
     let mut reports = monitor.pushed_reports.lock();
     let file = reports.get_mut(worker.url()).unwrap();

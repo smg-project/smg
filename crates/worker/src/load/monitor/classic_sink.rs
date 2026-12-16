@@ -85,11 +85,18 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) {
-        if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
+        if merged.pushed + merged.polled_placeholders == report.loads.len()
+            && !merged.dropped_from_verdict
+        {
             return;
         }
         let reading = match file {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
+            _ if report.loads.iter().any(|r| r.is_placeholder) => {
+                let mut reading = report.clone();
+                reading.loads.retain(|r| !r.is_placeholder);
+                Cow::Owned(reading)
+            }
             _ => Cow::Borrowed(report),
         };
         // A versioned writer counts clear readings. No surviving row
