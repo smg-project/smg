@@ -3049,4 +3049,153 @@ mod tests {
             assert_eq!(dirty, baseline, "bytes mismatch for {w}x{h}");
         }
     }
+
+    /// Derives the largest `glm53_flash` picture at or under the literal
+    /// 16 MiB bound (`1,783` merged `28x28` blocks = `28x49,924`,
+    /// `16,774,464 B`) and the smallest over it (`1,784` blocks =
+    /// `224x6,244`, `16,783,872 B`), pins the constant to `16 << 20`, and
+    /// verifies the bound is applied per picture rather than per batch.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_bound_to_block_and_per_image_batch() {
+        const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+        assert_eq!(
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+            TWIN_MAX_WIRE_BYTES
+        );
+
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":true,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_image_tokens":16,"max_image_tokens":8000,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
+        )
+        .unwrap();
+        let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+        let params = proc.params_for(Modality::Image).unwrap();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        assert_eq!(
+            writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES),
+            has_twin
+        );
+        assert!(!writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES + 1));
+
+        let block_bytes = params.merge * params.merge * params.features() * writer.element_size();
+        assert_eq!(block_bytes, 9_408);
+        let max_blocks = TWIN_MAX_WIRE_BYTES / block_bytes;
+        let most_square = |blocks: usize| -> (u32, u32) {
+            let mut bw = (blocks as f64).sqrt() as usize;
+            while !blocks.is_multiple_of(bw) {
+                bw -= 1;
+            }
+            let bh = blocks / bw;
+            ((bw * params.factor) as u32, (bh * params.factor) as u32)
+        };
+        let (under_w, under_h) = most_square(max_blocks);
+        let (over_w, over_h) = most_square(max_blocks + 1);
+        assert_eq!((under_w, under_h), (28, 49_924));
+        assert_eq!((over_w, over_h), (224, 6_244));
+
+        let under_img = crate::test_support::lcg_rgb_image(under_w, under_h, 11);
+        let over_img = crate::test_support::lcg_rgb_image(over_w, over_h, 23);
+        for (label, img, expect_bytes, expect_twin) in [
+            (
+                "glm53_flash largest <= 16 MiB",
+                &under_img,
+                max_blocks * block_bytes,
+                usize::from(has_twin),
+            ),
+            (
+                "glm53_flash smallest > 16 MiB",
+                &over_img,
+                (max_blocks + 1) * block_bytes,
+                0,
+            ),
+        ] {
+            let want = proc
+                .preprocess(&[img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(want.len(), expect_bytes, "{label}");
+            let (calls, got) = execution::on_caller(|| {
+                let before = twin14_probe::count();
+                let wire = proc
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (
+                    twin14_probe::count() - before,
+                    wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                )
+            });
+            assert_eq!(calls, expect_twin, "road mismatch for {label}");
+            assert_eq!(got, want, "bytes mismatch for {label}");
+        }
+
+        // Batch 1: two pictures each under 16 MiB (9,633,792 B) whose sum
+        // exceeds 16 MiB (19,267,584 B) -> both take the twin road.
+        let half_side = 32 * params.factor as u32;
+        let half_bytes = 32 * 32 * block_bytes;
+        assert!(half_bytes <= TWIN_MAX_WIRE_BYTES);
+        assert!(2 * half_bytes > TWIN_MAX_WIRE_BYTES);
+        let half_a = crate::test_support::lcg_rgb_image(half_side, half_side, 31);
+        let half_b = crate::test_support::lcg_rgb_image(half_side, half_side, 47);
+        let want_all_under = proc
+            .preprocess(&[&half_a, &half_b])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_eq!(want_all_under.len(), 2 * half_bytes);
+        let (calls_all_under, got_all_under) = execution::on_caller(|| {
+            let before = twin14_probe::count();
+            let wire = proc
+                .preprocess_wire(&[&half_a, &half_b], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            (
+                twin14_probe::count() - before,
+                wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            )
+        });
+        assert_eq!(
+            calls_all_under,
+            2 * usize::from(has_twin),
+            "batch of under-bound pictures must dispatch per picture, not by batch total"
+        );
+        assert_eq!(got_all_under, want_all_under);
+
+        // Batch 2: one picture over 16 MiB and two small pictures under it ->
+        // only the two under-bound pictures take the twin road.
+        let small_a = crate::test_support::lcg_rgb_image(
+            4 * params.factor as u32,
+            4 * params.factor as u32,
+            53,
+        );
+        let small_b = crate::test_support::lcg_rgb_image(
+            5 * params.factor as u32,
+            4 * params.factor as u32,
+            59,
+        );
+        let mixed = [&small_a, &over_img, &small_b];
+        let want_mixed = proc
+            .preprocess(&mixed)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let (calls_mixed, got_mixed) = execution::on_caller(|| {
+            let before = twin14_probe::count();
+            let wire = proc
+                .preprocess_wire(&mixed, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            (
+                twin14_probe::count() - before,
+                wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            )
+        });
+        assert_eq!(
+            calls_mixed,
+            2 * usize::from(has_twin),
+            "mixed batch must take twin road only for the two under-bound pictures"
+        );
+        assert_eq!(got_mixed, want_mixed);
+    }
 }
