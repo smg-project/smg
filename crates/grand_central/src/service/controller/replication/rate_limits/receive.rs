@@ -80,7 +80,7 @@ impl Received {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Progress {
     drained_term: u64,
     term: u64,
@@ -126,11 +126,14 @@ impl Progress {
         }
     }
 
-    /// A policy landing ends a leader's word that it owes no copies of the one before.
-    pub(crate) fn policy_landed(&mut self) {
-        if self.copies.is_empty() {
-            self.generation = 0;
+    /// The spending once a policy lands, which ends a leader's word that it owes no copies of the
+    /// one before.
+    pub(crate) fn landed(&self) -> Self {
+        let mut after = self.clone();
+        if after.copies.is_empty() {
+            after.generation = 0;
         }
+        after
     }
 
     pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec, installed: usize) -> bool {
@@ -140,15 +143,15 @@ impl Progress {
         true
     }
 
-    pub(crate) fn apply(
-        &mut self,
+    /// A live copy checked against the standing policy in `world`; it lands by [`Checked::land`].
+    pub(crate) fn check<'w>(
+        &self,
         copy: &RateLimitCopy,
         at: Position,
         head: u64,
-        world: &StoreSnapshot,
+        world: &'w StoreSnapshot,
         received: Instant,
-        adopting: &AdoptionGuard<'_>,
-    ) -> Result<bool, Refused> {
+    ) -> Result<Checked<'w>, Refused> {
         let spec = world.spec();
         let same = (self.term, self.generation) == (at.term, copy.generation);
         if copy.source_seq != at.seq || at.seq > head || copy.page != 0 || !copy.last_page {
@@ -187,25 +190,64 @@ impl Progress {
         {
             return Err(LIVE);
         }
-        if !adopting.rate_limits(copy.generation, index, || {
-            replacement.is_none_or(|ready| install(ready, limit, world))
-        }) {
-            return Ok(false);
+        let mut after = self.clone();
+        if !same || after.copies.is_empty() {
+            after.term = at.term;
+            after.generation = copy.generation;
+            after.copies = vec![Received::Missing; limits(spec).count()];
         }
-        if !same || self.copies.is_empty() {
-            self.term = at.term;
-            self.generation = copy.generation;
-            self.copies = vec![Received::Missing; limits(spec).count()];
-        }
-        self.copies[index] = if next == 0 {
+        after.copies[index] = if next == 0 {
             Received::Installed
         } else {
             Received::Pointer {
-                covered: self.copies[index].through(at.seq - 1),
+                covered: after.copies[index].through(at.seq - 1),
                 replacement: next,
             }
         };
-        Ok(true)
+        Ok(Checked {
+            after,
+            generation: copy.generation,
+            index,
+            replacement,
+            limit,
+            world,
+        })
+    }
+}
+
+/// A live copy that passed [`Progress::check`], with the spending it leaves once it lands.
+pub(crate) struct Checked<'w> {
+    after: Progress,
+    generation: u64,
+    index: usize,
+    replacement: Option<Replacement>,
+    limit: &'w Limit,
+    world: &'w StoreSnapshot,
+}
+
+impl Checked<'_> {
+    pub(crate) fn after(&self) -> &Progress {
+        &self.after
+    }
+
+    /// Journals the copy and installs its counts, a pointer's none; `progress` takes the spending
+    /// after it. False where the place did not land.
+    pub(crate) fn land(self, progress: &mut Progress, adopting: &AdoptionGuard<'_>) -> bool {
+        let Self {
+            after,
+            generation,
+            index,
+            replacement,
+            limit,
+            world,
+        } = self;
+        if !adopting.rate_limits(generation, index, || {
+            replacement.is_none_or(|ready| install(ready, limit, world))
+        }) {
+            return false;
+        }
+        *progress = after;
+        true
     }
 }
 

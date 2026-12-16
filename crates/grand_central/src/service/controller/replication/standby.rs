@@ -48,6 +48,7 @@ use super::{
     stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH,
 };
 use crate::{
+    document::spec::AppliedSpec,
     engine::view::fingerprint,
     service::{
         elector::{Elector, Take},
@@ -122,7 +123,7 @@ pub(crate) struct Follower {
     /// ([`Follower::through`]).
     generations: Option<Arc<Generations>>,
     spending: Mutex<Option<Progress>>,
-    /// The sync frame a landing policy withdraws while a limit of it lacks its copy
+    /// The sync frame an event withdraws before it leaves a limit without its copy
     /// ([`Follower::withdrawing`]).
     lag: Option<Arc<Lag>>,
 }
@@ -154,8 +155,8 @@ impl Follower {
         self
     }
 
-    /// The same, withdrawing the frame `lag` publishes as a policy lands whose limits lack their
-    /// copies: no election reads this replica synced while the batch prepares them.
+    /// The same, withdrawing the frame `lag` publishes before an event of a batch takes effect
+    /// that leaves a limit without its installed copy: no election reads this replica synced then.
     #[must_use]
     pub(crate) fn withdrawing(mut self, lag: &LagWriter) -> Self {
         self.lag = Some(Arc::clone(&lag.lag));
@@ -285,6 +286,14 @@ impl Follower {
             .restore_limits(at, || prepared.install(&world, at, progress)))
     }
 
+    /// Withdraws the frame unless the spending `after` an event holds, under `term`, an installed
+    /// copy of every limit of `spec`. Runs before the event takes effect.
+    fn withdraw_unless_complete(&self, after: &Progress, term: u64, spec: &AppliedSpec) {
+        if let Some(lag) = self.lag.as_ref().filter(|_| !after.complete(term, spec)) {
+            lag.withdraw();
+        }
+    }
+
     fn awaiting_spending(&self, term: u64) -> bool {
         self.spending.lock().as_ref().is_some_and(|progress| {
             self.store
@@ -381,11 +390,14 @@ impl Follower {
                 Some(Sent::RateLimits(copy)) if self.generations.is_some() => {
                     let world = self.store.snapshot();
                     let progress = spending.as_mut().ok_or(Halt::Unread(UNAPPLIED))?;
-                    let landed = progress.can_install(&self.store, &self.log)
-                        && progress
-                            .apply(copy, at, batch.head_seq, &world, now, &adopting)
-                            .map_err(Halt::Unread)?;
-                    if !landed {
+                    if !progress.can_install(&self.store, &self.log) {
+                        return Err(Halt::Lost(at));
+                    }
+                    let checked = progress
+                        .check(copy, at, batch.head_seq, &world, now)
+                        .map_err(Halt::Unread)?;
+                    self.withdraw_unless_complete(checked.after(), at.term, world.spec());
+                    if !checked.land(progress, &adopting) {
                         return Err(Halt::Lost(at));
                     }
                 }
@@ -396,18 +408,17 @@ impl Follower {
                         return Err(Halt::Unread(UNAPPLIED));
                     };
                     let following = generations.following(told).map_err(Halt::Unread)?;
-                    let owes = spending.as_ref().is_some_and(|progress| {
-                        self.store.with_snapshot(|world| {
-                            !progress.complete(batch.term, following.spec(world.spec()))
-                        })
-                    });
-                    if let Some(lag) = self.lag.as_ref().filter(|_| owes) {
-                        lag.withdraw();
+                    let landed = spending.as_ref().map(Progress::landed);
+                    if let Some(after) = &landed {
+                        let world = self.store.snapshot();
+                        self.withdraw_unless_complete(
+                            after,
+                            batch.term,
+                            following.spec(world.spec()),
+                        );
                     }
                     following.land(Some(at)).map_err(Halt::Unread)?;
-                    if let Some(progress) = spending.as_mut() {
-                        progress.policy_landed();
-                    }
+                    *spending = landed;
                 }
                 // A kind this build does not apply, and one it does not know.
                 Some(_) | None => return Err(Halt::Unread(UNAPPLIED)),

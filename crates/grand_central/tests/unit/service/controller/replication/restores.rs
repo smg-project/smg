@@ -93,7 +93,7 @@ async fn a_queued_charge_survives_promotion_and_another_gateway_cannot_claim_the
         let copied = receive_baseline(&source, &leader, &follower, snapshot, stream_now());
         assert_eq!(copied, Ok(true));
         assert!(election::taken(store, leader.term + 1));
-        for (gateway, stated) in [(GATEWAY, None), (GatewayId(12), ticket)] {
+        for (gateway, stated) in [(GATEWAY, None), (GATEWAY, ticket), (GatewayId(12), ticket)] {
             let fresh = ask(&next, gateway, 2, stated);
             assert!(matches!(fresh, Decision::Shed(shed) if shed.reason == ShedReason::FlowLimit));
         }

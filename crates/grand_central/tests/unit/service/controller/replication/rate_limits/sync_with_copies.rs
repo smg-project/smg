@@ -1,6 +1,7 @@
 //! A standby's sync frame across a batch that stops short of its leader's head.
 
 use super::*;
+use crate::service::controller::replication::standby::LagWriter;
 
 /// What lands on a standby of `POLICY` before a batch short of the head.
 type Short = fn(&Leader, &mut Feed, &Follower) -> proto::ReplicationBatch;
@@ -71,9 +72,9 @@ fn a_batch_short_of_the_head_keeps_the_frame_while_each_limit_holds_its_copy() {
     }
 }
 
-/// A leader's word that it owes no copies ends when a policy lands, even one the standby already runs.
-#[test]
-fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_for_them() {
+/// A standby that runs `POLICY` restored from a leader that runs no limit, its own generation told
+/// next without a document.
+fn own_policy_after_a_snapshot(writer: &LagWriter) -> (Follower, proto::ReplicationBatch, Instant) {
     let leader = Leader::leading();
     let source = leader.replication().telling(policies(&leader.store));
     leader
@@ -91,7 +92,9 @@ fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_f
     let own = policies(&store);
     own.apply(POLICY.into(), Format::Yaml)
         .expect("the standby's own limits");
-    let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(own);
+    let follower = Follower::new(Arc::clone(&store), log, holder(&store))
+        .through(own)
+        .withdrawing(writer);
     follower.expect_copies(true);
     let (cut, told, spending) = follower
         .staging()
@@ -109,57 +112,104 @@ fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_f
             event: Some(Sent::Generation(worker_wire::generation_told(1))),
             ..proto::ReplicationEvent::default()
         }],
-        head_seq: place.seq + 1,
+        head_seq: place.seq + 2,
         ..proto::ReplicationBatch::default()
     };
-    assert!(matches!(
-        follower.apply(&landing, leader.at),
-        Err(Halt::Lost(_))
-    ));
+    (follower, landing, leader.at)
 }
 
-/// A policy landing withdraws the frame inside its batch, ahead of the batch's end, only where a
-/// limit of it lacks its copy.
+/// A leader's word that it owes no copies ends when a policy lands, even one the standby already runs.
 #[test]
-fn a_policy_landing_withdraws_the_frame_at_once_while_a_limit_lacks_its_copy() {
-    let more = POLICY.replace("requests_per_minute: 1,", "requests_per_minute: 2,");
-    let none = "apiVersion: smg.policy/v1
-profiles:
-  turns:
-    filter: [healthy]
-    pick: round-robin
-bindings:
-  - { match: { model: \"*\" }, profile: turns }
-";
-    for (what, next, withdrawn) in [
-        ("new limits", more.as_str(), true),
-        ("no limit", none, false),
-    ] {
-        let leader = Leader::leading();
-        let documents = policies(&leader.store);
-        documents
-            .apply(POLICY.into(), Format::Yaml)
-            .expect("the rate limits");
-        let source = leader.replication().telling(Arc::clone(&documents));
-        let mut feed = follows_from(&source, &leader, START, true);
+fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_for_them() {
+    let (writer, _) = Lag::new(3 * BEAT);
+    let (follower, mut landing, at) = own_policy_after_a_snapshot(&writer);
+    landing.head_seq = landing.first_seq;
+    assert!(matches!(follower.apply(&landing, at), Err(Halt::Lost(_))));
+}
+
+/// A standby of `POLICY` that withdraws `writer`'s frame, past its baseline, and what lands next.
+type Lands = fn(&LagWriter) -> (Follower, proto::ReplicationBatch, Instant);
+
+fn past_baseline(writer: &LagWriter, next: Short) -> (Follower, proto::ReplicationBatch, Instant) {
+    let leader = Leader::leading();
+    let source = source(&leader);
+    let mut feed = follows_from(&source, &leader, START, true);
+    let follower = standby().1.withdrawing(writer);
+    let sent = next(&leader, &mut feed, &follower);
+    (follower, sent, leader.at)
+}
+
+/// The leader's next policy past the baseline, its generation landing alone short of a worker
+/// written after it.
+fn policy(
+    leader: &Leader,
+    feed: &mut Feed,
+    follower: &Follower,
+    next: &str,
+) -> proto::ReplicationBatch {
+    baseline(leader, feed, follower);
+    let documents = Arc::clone(feed.source.documents.as_ref().expect("the door"));
+    documents
+        .apply(next.as_bytes().to_vec(), Format::Yaml)
+        .expect("the next policy");
+    let mut landing = batch(feed.look(leader.at));
+    landing.events.truncate(1);
+    assert!(matches!(landing.events[0].event, Some(Sent::Generation(_))));
+    leader.writes(0);
+    landing.head_seq = leader.log.head().seq;
+    landing
+}
+
+/// The frame is withdrawn before an event takes effect that leaves a limit without its installed copy.
+#[test]
+fn an_event_that_leaves_a_limit_without_its_copy_withdraws_the_frame_before_it_lands() {
+    let rows: [(&str, Lands, bool); 6] = [
+        (
+            "a later sample's copy",
+            |writer| past_baseline(writer, later_sample),
+            false,
+        ),
+        ("a pointer", |writer| past_baseline(writer, pointer), true),
+        (
+            "a policy's first copy alone",
+            |writer| past_baseline(writer, first_copies),
+            true,
+        ),
+        (
+            "a policy with a changed limit",
+            |writer| {
+                past_baseline(writer, |leader, feed, follower| {
+                    let changed =
+                        POLICY.replace("requests_per_minute: 1,", "requests_per_minute: 2,");
+                    policy(leader, feed, follower, &changed)
+                })
+            },
+            true,
+        ),
+        (
+            "a policy with no limit",
+            |writer| {
+                past_baseline(writer, |leader, feed, follower| {
+                    policy(leader, feed, follower, PLAIN)
+                })
+            },
+            false,
+        ),
+        (
+            "its own policy after a snapshot without copies",
+            own_policy_after_a_snapshot,
+            true,
+        ),
+    ];
+    for (what, lands, withdrawn) in rows {
         let (writer, lag) = Lag::new(3 * BEAT);
-        let follower = standby().1.withdrawing(&writer);
-        baseline(&leader, &mut feed, &follower);
+        let (follower, next, at) = lands(&writer);
         writer.follow();
         writer.of_one_take();
-        writer.applied(leader.at);
-        assert!(
-            !lag.unsynced_at(leader.at),
-            "{what}: synced at the baseline"
-        );
-        documents
-            .apply(next.as_bytes().to_vec(), Format::Yaml)
-            .expect(what);
-        let mut landing = batch(feed.look(leader.at));
-        landing.events.truncate(1);
-        let event = &landing.events[0].event;
-        assert!(matches!(event, Some(Sent::Generation(_))), "{what}");
-        follower.apply(&landing, leader.at).expect(what);
-        assert_eq!(lag.unsynced_at(leader.at), withdrawn, "{what}");
+        writer.applied(at);
+        assert!(!lag.unsynced_at(at), "{what}: synced before it");
+        follower.apply(&next, at).expect(what);
+        assert!(follower.place().seq < next.head_seq, "{what}");
+        assert_eq!(lag.unsynced_at(at), withdrawn, "{what}");
     }
 }
