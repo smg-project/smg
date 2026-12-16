@@ -260,16 +260,16 @@ impl TenantCharge for GenerateRequest {
     }
 }
 
-/// The instructions, and the function and custom tool calls in the history
-/// with their outputs, a function call's arguments by the words of their
-/// JSON. Images, files and the built-in tools' items are not counted.
+/// The function and custom tool calls in the history with their outputs, a
+/// function call's arguments by the words of their JSON. The instructions
+/// are in the routing text. Images, files and the built-in tools' items are
+/// not counted.
 impl TenantCharge for ResponsesRequest {
     fn unrouted_words(&self) -> usize {
-        let instructions = self.instructions.as_deref().map_or(0, word_count);
         let ResponseInput::Items(items) = &self.input else {
-            return instructions;
+            return 0;
         };
-        let history: usize = items
+        items
             .iter()
             .map(|item| match item {
                 ResponseInputOutputItem::FunctionToolCall {
@@ -296,8 +296,7 @@ impl TenantCharge for ResponsesRequest {
                 },
                 _ => 0,
             })
-            .sum();
-        instructions + history
+            .sum()
     }
 }
 

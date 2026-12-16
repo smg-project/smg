@@ -1397,8 +1397,10 @@ fn test_responses_request_creation() {
 
     assert!(!request.is_stream());
     assert_eq!(request.get_model(), Some("test-model"));
+    // The instructions lead the routing text, as the worker renders them
+    // ahead of the input.
     let routing_text = request.extract_text_for_routing();
-    assert_eq!(routing_text, "Hello, world!");
+    assert_eq!(routing_text, "Be helpful Hello, world!");
 }
 
 #[test]
