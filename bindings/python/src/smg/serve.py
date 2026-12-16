@@ -756,12 +756,14 @@ def _gateway_listener_ports(args: argparse.Namespace) -> frozenset[int]:
 _ADDRESS_PORT = re.compile(r":(\d{1,5})(?![\w.:])")
 
 
-def _worker_listener_ports(backend: str, backend_args: list[str]) -> frozenset[int]:
+def _worker_listener_ports(
+    backend: str, connection_mode: str, backend_args: list[str]
+) -> frozenset[int]:
     """The ports the worker's own listeners may bind: the value of a
     ``--*-port`` option, the port of an address in an option (a disaggregation
-    bootstrap server, a KV event publisher), and the gRPC servicer's metrics
-    port from the environment the worker inherits. A value read as a port
-    though it is none only costs the allocator a candidate."""
+    bootstrap server, a KV event publisher), and for a gRPC worker its
+    servicer's metrics port from the environment it inherits. A value read as
+    a port though it is none only costs the allocator a candidate."""
     values = [
         value for flag, value in zip(backend_args, backend_args[1:]) if flag.endswith("-port")
     ]
@@ -770,8 +772,9 @@ def _worker_listener_ports(backend: str, backend_args: list[str]) -> frozenset[i
         if has_value and flag.endswith("-port"):
             values.append(value)
         values.extend(_ADDRESS_PORT.findall(arg))
-    # METRICS_PORT_ENV of each engine in grpc_servicer/smg_grpc_servicer.
-    values.append(os.environ.get(f"SMG_{backend.upper()}_SERVICER_METRICS_PORT", "").strip())
+    if connection_mode == "grpc":
+        # METRICS_PORT_ENV of each engine in grpc_servicer/smg_grpc_servicer.
+        values.append(os.environ.get(f"SMG_{backend.upper()}_SERVICER_METRICS_PORT", "").strip())
     return frozenset(int(value) for value in values if value.isdigit() and 0 < int(value) <= 65535)
 
 
@@ -1362,7 +1365,9 @@ class ServeOrchestrator:
             self.args.worker_base_port,
             self.args.data_parallel_size,
             reserved=_gateway_listener_ports(self.args)
-            | _worker_listener_ports(self.backend, self.backend_args),
+            | _worker_listener_ports(
+                self.backend, getattr(self.args, "connection_mode", "grpc"), self.backend_args
+            ),
             command_ports=lambda port: self.launcher.command_ports(self.args, port),
             ipc_sockets=lambda port: self.launcher.command_ipc_sockets(self.args, port),
         )

@@ -44,9 +44,9 @@ from smg.serve import (
 
 
 @pytest.fixture(autouse=True)
-def _no_secret_environment(monkeypatch):
-    # Key and store URL variables from the developer's shell would change what
-    # parses and how the gateway's secrets resolve.
+def _no_inherited_environment(monkeypatch):
+    # Variables from the developer's shell would change what parses, how the
+    # gateway's secrets resolve and which ports the workers take.
     for name in (
         "SMG_API_KEY",
         "SMG_API_KEY_FILE",
@@ -57,6 +57,7 @@ def _no_secret_environment(monkeypatch):
         "SMG_REDIS_URL",
         "SMG_REDIS_URL_FILE",
         "REDIS_URL",
+        *(f"SMG_{backend.upper()}_SERVICER_METRICS_PORT" for backend in BACKEND_LAUNCHERS),
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -2448,6 +2449,10 @@ class TestServeOrchestrator:
             ("sglang", "zmq", ["--dist-init-addr", "127.0.0.1:31000"], {}, [31001]),
             ("sglang", "grpc", [], {"SMG_SGLANG_SERVICER_METRICS_PORT": "31000"}, [31001]),
             ("trtllm", "grpc", [], {"SMG_TRTLLM_SERVICER_METRICS_PORT": "31000"}, [31001]),
+            # Only a gRPC worker starts the servicer that binds the metrics port.
+            ("vllm", "http", [], {"SMG_VLLM_SERVICER_METRICS_PORT": "31000"}, [31000]),
+            ("sglang", "zmq", [], {"SMG_SGLANG_SERVICER_METRICS_PORT": "31000"}, [31000]),
+            ("tokenspeed", "zmq", [], {"SMG_TOKENSPEED_SERVICER_METRICS_PORT": "31000"}, [31000]),
             # A value read as a port though it is none only skips a candidate.
             (
                 "vllm",
