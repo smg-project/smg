@@ -25,7 +25,7 @@ use gateway_perf::{
 
 use crate::{
     bars::{self, Bars},
-    scaling::{width, Scaling},
+    scaling::{growth_markdown, width, Growth, GrowthRow, Scaling},
 };
 
 /// The gates this build of the harness carries.
@@ -571,8 +571,14 @@ fn fewer_runs(results: &Results, rows: &[Row]) -> String {
 }
 
 /// What fails the run: a line for each row, with the id (its cell, pool size and metric),
-/// the base's middle, the head's, the change and the gate; and a missed speed bar.
-fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String {
+/// the base's middle, the head's, the change and the gate; any growth bound over its limit;
+/// and a missed speed bar.
+fn failures(
+    rows: &[Row],
+    failing: &FailingMetrics,
+    bar_missed: bool,
+    growth: &[GrowthRow],
+) -> String {
     let lines: Vec<String> = rows
         .iter()
         .filter(|row| failing.fails_the_run(row))
@@ -594,6 +600,16 @@ fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String 
         page.push(String::new());
         page.extend(lines);
     }
+    let grown: Vec<String> = growth
+        .iter()
+        .filter(|row| row.fails())
+        .map(GrowthRow::failure_line)
+        .collect();
+    if !grown.is_empty() {
+        page.push(String::new());
+        page.push(format!("Growth gate ({} over bound):", grown.len()));
+        page.extend(grown);
+    }
     if bar_missed {
         page.push(String::new());
         page.push(
@@ -614,7 +630,7 @@ pub struct Pages {
     pub failures: String,
     /// The result lines, for `results.txt`.
     pub results: String,
-    /// 1 where a row fails the run or a bar is missed, else 0.
+    /// 1 where a row fails the run, a growth bound fails or a bar is missed, else 0.
     pub code: i32,
 }
 
@@ -636,7 +652,7 @@ impl Pages {
     }
 }
 
-/// The pages of a run's results: `gates` and `bars` name files in the place of the
+/// The pages of a run's results: `gates`, `bars` and `growth` name files in the place of the
 /// harness's own. `differing` names the cells that ran by a different line or program
 /// on the two sides: the Numbers and the gate's page end with them.
 pub fn pages(
@@ -645,6 +661,7 @@ pub fn pages(
     differing: &[String],
     gates: Option<&Path>,
     bars: Option<&Path>,
+    growth: Option<&Path>,
     failing: &FailingMetrics,
 ) -> Result<Pages> {
     let rows = verdicts(results, gates)?;
@@ -656,6 +673,10 @@ pub fn pages(
         None => Bars::builtin()?,
     };
     let (bars, bars_code) = bars::report(results, &bars);
+    let growth = match growth {
+        Some(path) => Growth::load(path)?,
+        None => Growth::builtin()?,
+    };
     let turned = if differing.is_empty() {
         String::new()
     } else {
@@ -670,19 +691,26 @@ pub fn pages(
         format!("\nSetup: {}.\n", results.note)
     };
     let scaling = Scaling::of(results);
+    let growth_rows = scaling.judge(&growth);
+    let growth_code = i32::from(growth_rows.iter().any(GrowthRow::fails));
+    let scaling_page = if growth.is_enabled() {
+        format!("{}\n{}", scaling.page(), growth_markdown(&growth_rows))
+    } else {
+        scaling.page()
+    };
     Ok(Pages {
         summary: summary(order, &rows) + &setup + &turned,
         numbers: numbers(results, order) + &turned,
-        scaling: scaling.page(),
+        scaling: scaling_page,
         gate: format!(
             "{gate}{}{turned}\n{}\n",
             fewer_runs(results, &rows),
             failing.sentence()
         ),
         bars,
-        failures: failures(&rows, failing, bars_code == 1),
+        failures: failures(&rows, failing, bars_code == 1, &growth_rows),
         results: result_lines(results, &scaling),
-        code: gate_code.max(bars_code),
+        code: gate_code.max(bars_code).max(growth_code),
     })
 }
 

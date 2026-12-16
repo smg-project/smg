@@ -204,6 +204,7 @@ fn settings(out: &Path, base: Side, head: Side) -> Settings {
         counts: None,
         counted_counts: None,
         counted_repeats: None,
+        confirm_counted: false,
         counted_jobs: None,
         cores: None,
         failing: FailingMetrics::default(),
@@ -240,7 +241,7 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     let gates = dir.path().join("gates.toml");
     let more = "[[gate]]\npattern = \"/allocation_calls_added_per_decision$\"\nthreshold = 0.01\n";
     fs::write(&gates, format!("{}\n{more}", report::GATES)).unwrap();
-    let code = run_cells(&asked, Some(&gates), None).unwrap();
+    let code = run_cells(&asked, Some(&gates), None, None).unwrap();
     // Three calls a decision against two, in every repeat: the gate's regression.
     assert_eq!(code, 1);
 
@@ -322,7 +323,8 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
 
     // The folder's two files give the run's pages and its code again, as `report` prints
     // them, under the run's own gate file.
-    let (again, warned) = finished(&out, Some(&gates), None, &FailingMetrics::default()).unwrap();
+    let (again, warned) =
+        finished(&out, Some(&gates), None, None, &FailingMetrics::default()).unwrap();
     assert_eq!((again.code, warned), (1, 0));
     assert_eq!(again.numbers, numbers);
     assert_eq!(again.gate, gate);
@@ -332,7 +334,7 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     assert_eq!(again.results, read("results.txt"));
 
     // The folder holds a finished run: a second run does not write over it.
-    let error = run_cells(&asked, None, None).unwrap_err();
+    let error = run_cells(&asked, None, None, None).unwrap_err();
     assert!(format!("{error:#}").contains("holds a finished run"));
 }
 
@@ -379,7 +381,7 @@ fn a_run_fails_on_a_count_over_its_gate_and_not_on_a_time() {
             failing,
             ..settings(&out, base, head)
         };
-        assert_eq!(run_cells(&asked, Some(&gates), None).unwrap(), code);
+        assert_eq!(run_cells(&asked, Some(&gates), None, None).unwrap(), code);
         let failures = fs::read_to_string(out.join("failures.md")).unwrap();
         assert!(failures.contains(said), "{failures}");
     }
@@ -404,7 +406,8 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     )
     .unwrap();
     let out = dir.path().join("out");
-    let refused = |asked: Settings| format!("{:#}", run_cells(&asked, None, None).unwrap_err());
+    let refused =
+        |asked: Settings| format!("{:#}", run_cells(&asked, None, None, None).unwrap_err());
 
     let head = Side::open("pr", &bare).unwrap();
     let error = refused(settings(&out, whole.clone(), head));
@@ -425,6 +428,32 @@ fn a_run_is_refused_before_its_first_process_by_what_is_wrong_with_it() {
     };
     assert!(refused(twice).contains("a pool size stands twice"));
     assert!(!out.exists());
+
+    let bad_growth = dir.path().join("bad-growth.toml");
+    fs::write(&bad_growth, "flat_under = 0\n").unwrap();
+    let error = format!(
+        "{:#}",
+        run_cells(
+            &settings(&out, whole.clone(), head.clone()),
+            None,
+            None,
+            Some(&bad_growth),
+        )
+        .unwrap_err()
+    );
+    assert!(error.contains("over zero"), "{error}");
+    assert!(!out.exists());
+
+    for counted_repeats in [None, Some(2)] {
+        let asked = Settings {
+            counted_repeats,
+            confirm_counted: true,
+            ..settings(&out, whole.clone(), head.clone())
+        };
+        let error = refused(asked);
+        assert!(error.contains("--confirm-counted"), "{error}");
+        assert!(!out.exists());
+    }
 
     // A folder that another run holds: a second run stops at its first look into it.
     fs::create_dir_all(&out).unwrap();
@@ -462,7 +491,7 @@ fn a_run_that_did_not_make_the_decisions_it_was_asked_fails() {
     let base = side("base", &dir.path().join("base"), &cells, deaf);
     let head = side("pr", &dir.path().join("head"), &cells, deaf);
     let asked = settings(&dir.path().join("out"), base, head);
-    let error = run_cells(&asked, None, None).unwrap_err();
+    let error = run_cells(&asked, None, None, None).unwrap_err();
     let error = format!("{error:#}");
     assert!(error.contains("cell base/plain/4/r1"), "{error}");
     assert!(
@@ -492,7 +521,7 @@ fn the_lengths_a_run_is_asked_leave_a_cells_own() {
         counts: Some([20, 40]),
         ..settings(&dir.path().join("out"), base, head)
     };
-    run_cells(&asked, None, None).unwrap();
+    run_cells(&asked, None, None, None).unwrap();
     let records = fs::read_to_string(asked.out.join(CELLS_FILE)).unwrap();
     let records: Vec<CellRecord> = serde_json::from_str(&records).unwrap();
     let ran = |record: &CellRecord| (record.cell.clone(), record.counts.clone());
@@ -559,7 +588,7 @@ fn a_control_that_the_head_drops_is_read_on_the_base_and_its_gate_fails() {
         };
         let gates = dir.path().join("gates.toml");
         fs::write(&gates, format!("{}\n{gate}", report::GATES)).unwrap();
-        let code = run_cells(&asked, Some(&gates), None).unwrap();
+        let code = run_cells(&asked, Some(&gates), None, None).unwrap();
         let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
         let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
         // The base read the cell beside its control, by the one table or the other.
@@ -606,7 +635,7 @@ fn a_dropped_control_comes_with_its_own_control_into_a_run_of_named_cells() {
         repeats: 1,
         ..settings(&out, base, head)
     };
-    run_cells(&asked, None, None).unwrap();
+    run_cells(&asked, None, None, None).unwrap();
     let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
     let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
     for (side, runs) in [("base", &results.base.runs), ("pr", &results.pr.runs)] {
@@ -649,7 +678,7 @@ fn a_control_that_the_head_replaced_is_read_by_neither_side() {
         repeats: 1,
         ..settings(&out, base, head)
     };
-    run_cells(&asked, None, None).unwrap();
+    run_cells(&asked, None, None, None).unwrap();
     let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
     let results: Results = serde_json::from_str(&read(RESULTS_FILE)).unwrap();
     for (side, runs) in [("base", &results.base.runs), ("pr", &results.pr.runs)] {
@@ -827,7 +856,7 @@ fn a_run_refuses_an_instruction_bar_it_counts_in_fewer_repeats() {
         counted_repeats: Some(1),
         ..settings(&out, base, head)
     };
-    let error = run_cells(&asked, None, Some(&bars)).unwrap_err();
+    let error = run_cells(&asked, None, Some(&bars), None).unwrap_err();
     let error = format!("{error:#}");
     assert!(
         error.contains("bar plain/valgrind_instructions_per_decision reads every repeat, and --counted-repeats 1"),
@@ -858,7 +887,7 @@ fn a_bar_on_a_cell_the_run_leaves_out_refuses_no_run() {
         counted_repeats: Some(1),
         ..settings(&dir.path().join("out"), base, head)
     };
-    assert_eq!(run_cells(&asked, None, Some(&bars)).unwrap(), 0);
+    assert_eq!(run_cells(&asked, None, Some(&bars), None).unwrap(), 0);
 }
 
 /// A counted run beside the plain runs names its cell in its error, as one in its
@@ -884,7 +913,7 @@ fn a_counted_runs_error_beside_the_plain_runs_names_its_cell() {
         counted_jobs: Some(1),
         ..settings(&dir.path().join("out"), base, head)
     };
-    let error = format!("{:#}", run_cells(&asked, None, None).unwrap_err());
+    let error = format!("{:#}", run_cells(&asked, None, None, None).unwrap_err());
     assert!(error.contains("/plain/4/r1"), "{error}");
 }
 
@@ -949,4 +978,116 @@ fn a_bar_is_counted_short_only_on_instructions_of_a_cell_the_head_runs() {
             "{bar:?} on {ran:?}, {first:?} of {repeats}"
         );
     }
+}
+
+#[test]
+fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [
+        cell("plain", "", ""),
+        cell("admitted", "", "control = \"plain\""),
+        cell("ticket", "", ""),
+        cell("canary-half", "", ""),
+        cell("turn-fifo", "", ""),
+    ]
+    .concat();
+    let program = stand_in("1.0000");
+    let base_side = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head_side = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let plan = head_side.table.plan(&base_side.table, &[]).unwrap();
+    let growth = Growth::builtin().unwrap();
+    let failing = FailingMetrics::new(vec![
+        "allocation_calls_per_decision".to_string(),
+        "valgrind_instructions_per_decision".to_string(),
+    ]);
+    let run = report::tests::results(
+        &[
+            ("plain/64/valgrind_instructions_per_decision", &[3_000.0]),
+            ("admitted/64/valgrind_instructions_per_decision", &[7_000.0]),
+            (
+                "turn-fifo/64/valgrind_instructions_per_decision",
+                &[10_000.0],
+            ),
+            ("retired/64/valgrind_instructions_per_decision", &[3_000.0]),
+            ("plain/64/allocation_calls_per_decision", &[1.0]),
+            ("ticket/64/valgrind_instructions_per_decision", &[4_000.0]),
+            ("ticket/512/valgrind_instructions_per_decision", &[4_200.0]),
+            (
+                "canary-half/64/valgrind_instructions_per_decision",
+                &[3_890.0],
+            ),
+            (
+                "canary-half/512/valgrind_instructions_per_decision",
+                &[5_915.0],
+            ),
+        ],
+        &[
+            // Steady +2% regression -> confirm plain at 64.
+            ("plain/64/valgrind_instructions_per_decision", &[3_062.0]),
+            // Steady within gate -> skip.
+            ("admitted/64/valgrind_instructions_per_decision", &[7_005.0]),
+            // Unsteady report-only +20% -> skip.
+            (
+                "turn-fifo/64/valgrind_instructions_per_decision",
+                &[12_000.0],
+            ),
+            // Allocation-only regression -> skip instruction confirm.
+            ("plain/64/allocation_calls_per_decision", &[2.0]),
+            // Flat growth over 1.02 on ticket -> confirm ticket at 64 and 512.
+            ("ticket/64/valgrind_instructions_per_decision", &[4_000.0]),
+            ("ticket/512/valgrind_instructions_per_decision", &[4_200.0]),
+            // Allowlisted offender -> skip.
+            (
+                "canary-half/64/valgrind_instructions_per_decision",
+                &[3_890.0],
+            ),
+            (
+                "canary-half/512/valgrind_instructions_per_decision",
+                &[5_915.0],
+            ),
+        ],
+    );
+    let targets = confirm_targets(&run, None, &growth, &failing, &plan).unwrap();
+    let expected: BTreeSet<(String, String, u32)> = [
+        ("base", "plain", 64),
+        ("pr", "plain", 64),
+        ("base", "ticket", 64),
+        ("base", "ticket", 512),
+        ("pr", "ticket", 64),
+        ("pr", "ticket", 512),
+    ]
+    .into_iter()
+    .map(|(s, c, w)| (s.to_string(), c.to_string(), w))
+    .collect();
+    assert_eq!(targets, expected);
+
+    // Match repeat-2 records into pending Count tasks.
+    let asked = Settings {
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        ..settings(&dir.path().join("out"), base_side, head_side)
+    };
+    let make_rec = |s: &str, c: &str, w: u32, r: usize| CellRecord {
+        side: s.to_string(),
+        cell: c.to_string(),
+        workers: w,
+        repeat: r,
+        ..CellRecord::default()
+    };
+    let records = vec![
+        make_rec("base", "plain", 64, 1),
+        make_rec("base", "plain", 64, 2),
+        make_rec("pr", "plain", 64, 2),
+        make_rec("pr", "admitted", 64, 2),
+    ];
+    let pending = pending_confirms(&asked, &records, &targets, Counter::Valgrind, 2);
+    let names: Vec<(usize, &str)> = pending
+        .iter()
+        .map(|(idx, count)| (*idx, count.name.as_str()))
+        .collect();
+    assert_eq!(names, [(1, "base/plain/64/r2"), (2, "pr/plain/64/r2")]);
+    assert!(asked
+        .setup_text()
+        .contains("(a failing cell confirmed by a second)"));
 }

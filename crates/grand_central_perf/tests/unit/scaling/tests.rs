@@ -1,5 +1,5 @@
 use super::*;
-use crate::report::tests::results;
+use crate::{report::tests::results, table::Table};
 
 const SMALL: &str = "plain/64/valgrind_instructions_per_decision";
 const LARGE: &str = "plain/512/valgrind_instructions_per_decision";
@@ -138,5 +138,217 @@ fn a_failed_repeat_leaves_the_ratio_to_the_counted_ones() {
     assert_eq!(
         Scaling::of(&results(&[], head)).lines()[0],
         "RESULT metric=gc_perf.plain.instructions_a_candidate_512_over_64 value=1.1250 unit=ratio"
+    );
+}
+
+#[test]
+fn the_harness_own_growth_file_names_cells_of_its_table() {
+    let (growth, table) = (Growth::builtin().unwrap(), Table::current().unwrap());
+    assert_eq!(growth.flat_under, Some(1.02));
+    assert_eq!(growth.per_candidate_under, Some(1.02));
+    assert_eq!(growth.allow.len(), 11);
+    for cell in &growth.full_pass {
+        assert!(
+            table.cell(cell).is_some(),
+            "full_pass cell {cell:?} not in cells.toml"
+        );
+    }
+    for entry in &growth.allow {
+        assert!(
+            table.cell(&entry.cell).is_some(),
+            "allow cell {:?} not in cells.toml",
+            entry.cell
+        );
+        assert!(
+            !entry.note.is_empty(),
+            "allow entry {} has no note",
+            entry.cell
+        );
+    }
+    for flat_cell in ["ticket", "scheduler-pass", "rate-limit-refused"] {
+        assert!(
+            growth
+                .allow_for(flat_cell, "valgrind_instructions_per_decision")
+                .is_none(),
+            "{flat_cell} must stay covered by the growth gate"
+        );
+    }
+    for cell in [
+        "eviction",
+        "turn-fifo",
+        "turn-first-fit",
+        "turn-best-fit",
+        "turn-smallest-first",
+        "turn-tenant-fair",
+    ] {
+        let allow = growth
+            .allow_for(cell, "valgrind_instructions_per_decision")
+            .unwrap();
+        assert_eq!(allow.issue, "#12016", "{cell}");
+    }
+}
+
+#[test]
+fn a_growth_file_is_refused_by_what_is_wrong_in_it() {
+    assert_eq!(Growth::parse("").unwrap(), Growth::default());
+    assert!(!Growth::default().is_enabled());
+    let cases = [
+        ("colour = 1\n", "unknown field"),
+        ("flat_under = 0\n", "over zero"),
+        ("flat_under = nan\n", "over zero"),
+        ("per_candidate_under = inf\n", "over zero"),
+        ("full_pass = [\"\"]\n", "invalid cell"),
+        ("full_pass = [\"pick-best \"]\n", "invalid cell"),
+        ("full_pass = [\"a\", \"a\"]\n", "stands twice"),
+        ("[[allow]]\ncell = \"\"\nissue = \"#1\"\n", "invalid cell"),
+        ("[[allow]]\ncell = \"   \"\nissue = \"#1\"\n", "invalid cell"),
+        ("[[allow]]\ncell = \"a\"\nissue = \"123\"\n", "#<digits>"),
+        ("[[allow]]\ncell = \"a\"\nissue = \"#\"\n", "#<digits>"),
+        ("[[allow]]\ncell = \"a\"\nissue = \"#0\"\n", "#<digits>"),
+        ("[[allow]]\ncell = \"a\"\nissue = \"#01\"\n", "#<digits>"),
+        (
+            "[[allow]]\ncell = \"a\"\nissue = \"#1\"\nmetric = \"ns_per_decision\"\n",
+            "unknown instruction metric",
+        ),
+        (
+            "[[allow]]\ncell = \"a\"\nissue = \"#1\"\n[[allow]]\ncell = \"a\"\nissue = \"#2\"\n",
+            "overlapping",
+        ),
+        (
+            "[[allow]]\ncell = \"a\"\nissue = \"#1\"\n[[allow]]\ncell = \"a\"\nissue = \"#2\"\nmetric = \"valgrind_instructions_per_decision\"\n",
+            "overlapping",
+        ),
+    ];
+    for (text, word) in cases {
+        let error = format!("{:#}", Growth::parse(text).unwrap_err());
+        assert!(error.contains(word), "{text:?} -> {error:?} lacks {word:?}");
+    }
+}
+
+#[test]
+fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
+    let growth = Growth::builtin().unwrap();
+    let head: &[(&str, &[f64])] = &[
+        (
+            "admitted/64/valgrind_instructions_per_decision",
+            &[7_000.0, 7_000.0],
+        ),
+        (
+            "admitted/512/valgrind_instructions_per_decision",
+            &[7_035.0, 7_035.0],
+        ),
+        (
+            "rate-limit/64/valgrind_instructions_per_decision",
+            &[5_000.0, 5_000.0],
+        ),
+        (
+            "rate-limit/512/valgrind_instructions_per_decision",
+            &[5_100.0, 5_100.0],
+        ),
+        (
+            "plain/64/valgrind_instructions_per_decision",
+            &[3_000.0, 3_000.0],
+        ),
+        (
+            "plain/512/valgrind_instructions_per_decision",
+            &[3_150.0, 3_150.0],
+        ),
+        (
+            "ticket/64/valgrind_instructions_per_decision",
+            &[4_000.0, 4_000.0],
+        ),
+        (
+            "ticket/512/valgrind_instructions_per_decision",
+            &[4_020.0, 4_200.0],
+        ),
+        (
+            "scheduler-pass/64/valgrind_instructions_per_decision",
+            &[8_000.0, 8_000.0],
+        ),
+        (
+            "scheduler-pass/512/valgrind_instructions_per_decision",
+            &[8_400.0, 8_400.0],
+        ),
+        (
+            "all-overloaded/64/valgrind_instructions_per_decision",
+            &[30_000.0, 30_000.0],
+        ),
+        (
+            "all-overloaded/512/valgrind_instructions_per_decision",
+            &[195_000.0, 195_000.0],
+        ),
+        (
+            "pick-best/64/valgrind_instructions_per_decision",
+            &[30_000.0, 30_000.0],
+        ),
+        (
+            "pick-best/512/valgrind_instructions_per_decision",
+            &[250_000.0, 250_000.0],
+        ),
+        (
+            "canary-half/64/valgrind_instructions_per_decision",
+            &[3_890.0, 3_890.0],
+        ),
+        (
+            "canary-half/512/valgrind_instructions_per_decision",
+            &[5_915.0, 5_915.0],
+        ),
+    ];
+    let rows = Scaling::of(&results(&[], head)).judge(&growth);
+    let by_cell = |name: &str| rows.iter().find(|row| row.cell == name).unwrap();
+    assert_eq!(by_cell("admitted").verdict, GrowthVerdict::Within);
+    assert_eq!(by_cell("rate-limit").verdict, GrowthVerdict::Within);
+    assert_eq!(by_cell("plain").verdict, GrowthVerdict::Over);
+    assert_eq!(by_cell("ticket").verdict, GrowthVerdict::Suspect);
+    assert_eq!(by_cell("scheduler-pass").verdict, GrowthVerdict::Over);
+    assert_eq!(by_cell("all-overloaded").verdict, GrowthVerdict::Within);
+    assert_eq!(by_cell("pick-best").verdict, GrowthVerdict::Over);
+    assert_eq!(by_cell("canary-half").verdict, GrowthVerdict::Allowed);
+    assert_eq!(by_cell("canary-half").allowed.as_deref(), Some("#11831"));
+
+    let md = growth_markdown(&rows);
+    assert!(md.starts_with("### Growth gate: FAIL"), "{md}");
+    assert!(
+        md.contains("8 cells judged, 3 over, 1 allowed, 1 suspect."),
+        "{md}"
+    );
+    assert!(
+        md.contains("| canary-half | flat | 3,890.0 | 5,915.0 | 1.5206 | 0.0000 | <= 1.02 | allowed (#11831) |"),
+        "{md}"
+    );
+    assert!(
+        by_cell("plain")
+            .failure_line()
+            .contains("- `plain` (flat, 512/64): 3,000.0 -> 3,150.0, ratio 1.0500 over bound 1.02"),
+        "{}",
+        by_cell("plain").failure_line()
+    );
+
+    let scoped = Growth::parse(
+        "flat_under = 1.02\n\
+         [[allow]]\ncell = \"plain\"\nissue = \"#42\"\nmetric = \"valgrind_instructions_per_decision\"\n",
+    )
+    .unwrap();
+    let valgrind = results(
+        &[],
+        &[
+            ("plain/64/valgrind_instructions_per_decision", &[3_000.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[3_300.0]),
+        ],
+    );
+    let perf = results(
+        &[],
+        &[
+            ("plain/64/user_instructions_per_decision", &[3_000.0]),
+            ("plain/512/user_instructions_per_decision", &[3_300.0]),
+        ],
+    );
+    assert_eq!(
+        Scaling::of(&valgrind).judge(&scoped)[0].verdict,
+        GrowthVerdict::Allowed
+    );
+    assert_eq!(
+        Scaling::of(&perf).judge(&scoped)[0].verdict,
+        GrowthVerdict::Over
     );
 }
