@@ -3354,3 +3354,96 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
         }
     }
 }
+
+/// On a single large grayscale image that requires RGB conversion and resizing,
+/// Pixtral's one-pass wire finishes converting and resizing the image before
+/// reserving the output wire buffer, so the RGB copy and the wire are never
+/// live together (`peak < rgb_bytes + wire_bytes`).
+#[test]
+fn pixtral_one_pass_wire_resizes_first_image_before_taking_wire() {
+    use common::counting_alloc::HELD_BYTES;
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    // 2048x1536 Luma8 -> 9 MiB RGB copy -> resizes to 1024x768 (4.5 MiB bf16 / 9 MiB f32 wire).
+    let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 1536));
+    let rgb_bytes = 2048 * 1536 * 3;
+    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let wire_bytes = 1024 * 768 * 3 * dtype.element_size();
+        let wire_cap = wire_bytes.next_power_of_two();
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, peak_bytes) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let [held, _] = HELD_BYTES.get();
+                    HELD_BYTES.set([held, held]);
+                    let out = processor
+                        .preprocess_wire(&[&gray], dtype)
+                        .expect("float dtype returns Some")
+                        .expect("grayscale resize succeeds");
+                    let [_, peak] = HELD_BYTES.get();
+                    (out, peak.saturating_sub(held))
+                })
+                .join()
+                .expect("wire thread")
+        });
+        returned(inputs);
+        assert!(
+            peak_bytes < rgb_bytes + wire_cap,
+            "2048x1536 gray ({dtype}): peak live {peak_bytes} >= rgb ({rgb_bytes}) + wire_cap ({wire_cap}); wire was allocated ahead of resize"
+        );
+    }
+}
+
+/// Images below the 256 KiB append threshold whose plane exceeds
+/// `WIRE_STRIP_PIXELS` (8,192 px: e.g. `160x128` in `bfloat16`/`float32` and
+/// `256x160` in `bfloat16`) route through the bounded writer so a cold thread
+/// never allocates more than `3 * 8,192` (24 KiB) of strip scratch alongside
+/// the output wire.
+#[test]
+fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    const SCRATCH_CAP_BYTES: usize = 3 * 8_192;
+    for (w, h, dtype) in [
+        (160u32, 128u32, EncoderDtype::BFloat16),
+        (160, 128, EncoderDtype::Float32),
+        (256, 160, EncoderDtype::BFloat16),
+    ] {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+        let wire_bytes = 3 * w as usize * h as usize * dtype.element_size();
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    counted(|| {
+                        processor
+                            .preprocess_wire(&[&img], dtype)
+                            .expect("float dtype returns Some")
+                            .expect("passthrough image succeeds")
+                    })
+                })
+                .join()
+                .expect("wire thread")
+        });
+        returned(inputs);
+        assert!(
+            count.bytes <= wire_bytes + SCRATCH_CAP_BYTES + 1_536,
+            "{w}x{h} ({dtype}): cold thread allocated {} bytes (wire {wire_bytes}, cap {SCRATCH_CAP_BYTES})",
+            count.bytes
+        );
+    }
+}

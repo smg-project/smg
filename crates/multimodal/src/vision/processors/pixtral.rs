@@ -1221,11 +1221,12 @@ mod tests {
     }
 
     /// One-pass `preprocess_wire` matches two-pass `preprocess` + `write_as`
-    /// bit-for-bit across all three roads (`direct <= 512 px`, `table <= 4,096
-    /// px` and `Float16`, `striped > 4,096 px`), passthrough (`patch_size = 1`)
+    /// bit-for-bit across all wire roads (`<= 15` batch pixels direct,
+    /// `< 256 KiB` append with `plane <= WIRE_STRIP_PIXELS`, and pooled
+    /// formula/striped writes above either bound), passthrough (`patch_size = 1`)
     /// and resized (`patch_size = 16`), every color type, batches of 1/2/10,
-    /// mixed-size fallback (`None`), `Uint8` fallback (`None`), and empty-image
-    /// refusals in the middle and at the end of a batch.
+    /// mixed-size fallback (`None`), `Float16`/`Uint8` decline (`None`), and
+    /// empty-image refusals in the middle and at the end of a batch.
     #[test]
     fn pixtral_one_pass_wire_matches_two_pass_across_sizes_color_types_dtypes_and_batches() {
         let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
@@ -1246,10 +1247,12 @@ mod tests {
                     );
                 }
                 for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
-                    let one_pass = proc
-                        .preprocess_wire(images, dtype)
-                        .expect("{label}: bfloat16/float32 returns Some")
-                        .expect(label);
+                    let wire_opt = proc.preprocess_wire(images, dtype);
+                    assert!(
+                        wire_opt.is_some(),
+                        "{label} ({dtype}): bfloat16/float32 returns Some"
+                    );
+                    let one_pass = wire_opt.expect("checked Some above").expect(label);
                     assert!(
                         matches!(one_pass.encoder_input, EncoderInput::Wire { .. }),
                         "{label} ({dtype}): must emit Wire"
@@ -1280,8 +1283,9 @@ mod tests {
                 }
             };
 
-        // Sizes hitting all three roads (direct, stack-table, striped AVX2),
-        // both passthrough (patch_size = 1) and default (patch_size = 16).
+        // Sizes hitting every road (direct <= 15 px, < 256 KiB append for
+        // plane <= 8,192 px, and bounded formula/striped writes above either
+        // threshold), both passthrough (patch_size = 1) and default (16).
         for (w, h) in [
             (1u32, 1u32),
             (8, 8),
@@ -1290,6 +1294,7 @@ mod tests {
             (32, 32),
             (64, 64),
             (96, 96),
+            (160, 128),
             (336, 336),
             (1000, 10),
             (10, 1000),
@@ -1372,7 +1377,9 @@ mod tests {
         }
 
         // Refusals: empty batch, single 0x0, zero-column 0x16, zero-row 16x0,
-        // middle 0x0, trailing 0x0 (including into a dirty destination).
+        // middle 0x0, trailing 0x0. Zero large allocation and zero pool leak on
+        // refusal are pinned by `a_refused_pixtral_batch_leaks_and_recycles_no_wire`
+        // in `tests/alloc_pins.rs`; here we also assert neither wire writer runs.
         let good = lcg_rgb_image(16, 16, 3);
         let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
         let zero_col = DynamicImage::ImageRgb8(RgbImage::new(0, 16));
@@ -1396,11 +1403,16 @@ mod tests {
                 "{label} (float16): declined so preprocess refuses"
             );
             for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
-                let mut dirty_dst = vec![0xAAu8; 64];
+                let before = wire_road_counts();
                 let got = default_proc
                     .preprocess_wire(batch, dtype)
                     .expect("same-size refusal returns Some")
                     .expect_err("preprocess_wire must refuse");
+                assert_eq!(
+                    wire_road_counts(),
+                    before,
+                    "{label} ({dtype}): refusal must not enter wire writers"
+                );
                 assert_eq!(
                     std::mem::discriminant(&got),
                     std::mem::discriminant(&expected),
@@ -1411,11 +1423,6 @@ mod tests {
                     expected.to_string(),
                     "{label} ({dtype}): error text"
                 );
-                assert!(
-                    dirty_dst.iter().all(|&b| b == 0xAA),
-                    "{label} ({dtype}): dirty destination untouched on refusal"
-                );
-                dirty_dst.clear();
             }
         }
     }
