@@ -30,6 +30,7 @@ so the suite needs no network. What it pins:
 
 from __future__ import annotations
 
+import collections
 import contextvars
 import copy
 import gc
@@ -1255,6 +1256,30 @@ def test_a_context_copied_during_a_restore_does_not_keep_its_tokenizer(tmp_path:
         assert fresh.provider_profile == "deepseek"
     finally:
         _CAPTURED.clear()
+
+
+class _BySpec(
+    Tokenizer,
+    collections.namedtuple("_Spec", "source chat_template model", defaults=(None, None)),
+):
+    """A tuple-backed tokenizer: it takes no weak reference."""
+
+
+def test_a_tuple_backed_subclass_round_trips(tmp_path: Path) -> None:
+    # A restore marks its candidate in a holder, which any class can be put
+    # in: a tuple-backed subclass, which takes no weak reference, restores,
+    # renders and holds its id's contract. An id unique to this test.
+    pickled = pickle.dumps(
+        _BySpec(
+            write_checkpoint(tmp_path, chat_template=None, config=V4_1_CONFIG),
+            model="opaque-name-of-a-tuple-backed-v4.1-tokenizer",
+        )
+    )
+    gc.collect()
+    restored = pickle.loads(pickled)
+    assert isinstance(restored, _BySpec)
+    assert restored.provider_profile == "deepseek"
+    assert restored.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
 
 
 # --- processes and threads -----------------------------------------------------

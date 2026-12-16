@@ -73,7 +73,6 @@ import contextvars
 import json
 import os
 import warnings
-import weakref
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, TypedDict, cast
 
@@ -218,9 +217,10 @@ def _rendered(
 # holds no contract for its model id until `_restore` has verified it. Any
 # other tokenizer constructed meanwhile (one its subclass's `__init__` loads,
 # of whatever class, before or after `super().__init__()`) holds as usual.
-# A weak reference: a context copied while it runs (a callback its
-# `__init__` schedules) must not keep the tokenizer, and its hold, alive.
-_UNVERIFIED: contextvars.ContextVar[weakref.ref[Tokenizer] | None] = contextvars.ContextVar(
+# It is kept in a holder `_restore` empties once the `__init__` returns: a
+# context copied while it runs (a callback its `__init__` schedules) keeps
+# only the emptied holder, not the tokenizer and its hold.
+_UNVERIFIED: contextvars.ContextVar[list[Tokenizer] | None] = contextvars.ContextVar(
     "smg_tokenizer_unverified", default=None
 )
 
@@ -238,10 +238,12 @@ def _candidate(
     # class that overrides `__init__` and not `__new__`, as `Tokenizer` does,
     # and a subclass's own `__new__` gets them as it would from `cls(...)`.
     tokenizer = cls.__new__(cls, source, chat_template=chat_template, model=model)  # type: ignore[call-arg]
-    unverified = _UNVERIFIED.set(weakref.ref(tokenizer))
+    holder = [tokenizer]
+    unverified = _UNVERIFIED.set(holder)
     try:
         cls.__init__(tokenizer, source, chat_template=chat_template, model=model)
     finally:
+        holder.clear()
         _UNVERIFIED.reset(unverified)
     return tokenizer
 
@@ -360,7 +362,7 @@ class Tokenizer:
             os.fspath(source),
             None if chat_template is None else os.fspath(chat_template),
             model,
-            unverified is None or unverified() is not self,
+            not unverified or unverified[0] is not self,
         )
         # Read once: they never change, and each read from Rust sorts them anew.
         special: dict[str, Any] = self._inner.special_tokens()
