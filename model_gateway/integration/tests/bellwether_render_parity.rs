@@ -43,7 +43,9 @@ use llm_tokenizer::{
     traits::{ChatRenderer, Tokenizer},
     MockTokenizer,
 };
-use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};
+use openai_protocol::{
+    chat::ChatCompletionRequest, profile::ProviderProfile, validated::Normalizable,
+};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use smg::routers::grpc::utils::{
@@ -1469,7 +1471,7 @@ struct Thinking {
 /// opens none with thinking on, and the model writes `<think>` itself. Each request's switch
 /// and prompt end go to `lines`, the per-case report.
 fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str, lines: &mut String) -> Thinking {
-    let requests = thinking_requests(tok);
+    let requests = thinking_requests(tok, model);
     let switch = tok.thinking_key_name().map_or_else(
         || "no thinking switch".to_string(),
         |key| format!("thinking switch {}", key.as_kwarg()),
@@ -1512,13 +1514,14 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str, lines: &mut Str
 }
 
 /// What a client sends this model, each as one user turn: no switch; the model's own switch on
-/// and off (its template's boolean key, or MiniMax M3's `thinking_mode` words); `enable_thinking`
+/// and off (its template's boolean key, or MiniMax's documented `thinking_mode` words for a
+/// MiniMax model keyed on `thinking_mode`); `enable_thinking`
 /// on and off where the renderer takes it as its key's alias (DeepSeek-V3.2's, V4's, V4.1's,
 /// Kimi K3's); DeepSeek-V4.1's `thinking_mode` words where the renderer takes them; the gateway's
 /// typed `thinking.type`
 /// where the model has a switch; and the renderer's own first `reasoning_effort` words where it
 /// declares them (Hy4's, DeepSeek-V4's, Kimi K3's).
-fn thinking_requests(tok: &dyn Tokenizer) -> Vec<(String, Value)> {
+fn thinking_requests(tok: &dyn Tokenizer, model: &str) -> Vec<(String, Value)> {
     let kwarg = |name: &str, value: Value| {
         let mut kwargs = serde_json::Map::new();
         kwargs.insert(name.to_string(), value);
@@ -1526,7 +1529,13 @@ fn thinking_requests(tok: &dyn Tokenizer) -> Vec<(String, Value)> {
     };
     let mut requests = vec![("default".to_string(), json!({}))];
     let words: &[&str] = match tok.thinking_key_name() {
-        Some(ThinkingKeyName::ThinkingMode) => &["enabled", "disabled"],
+        // MiniMax documents its `thinking_mode` words; another model keyed on `thinking_mode`
+        // (Kanana 2's, with words of its own) is asked through `thinking.type` alone.
+        Some(ThinkingKeyName::ThinkingMode)
+            if ProviderProfile::for_model(model) == ProviderProfile::Minimax =>
+        {
+            &["enabled", "disabled"]
+        }
         _ if tok.renderer_capabilities().thinking_mode_words => &["thinking", "chat"],
         _ => &[],
     };
@@ -2692,7 +2701,7 @@ fn the_thinking_check_holds_each_generation_prompt_to_the_gateway_s_switch() {
             enable_thinking_alias: true,
             ..Default::default()
         });
-    let asked: Vec<String> = thinking_requests(&alias)
+    let asked: Vec<String> = thinking_requests(&alias, "org/m")
         .into_iter()
         .map(|(name, _)| name)
         .collect();
