@@ -2878,4 +2878,89 @@ pub(crate) mod tests {
             assert_eq!(out, "");
         }
     }
+
+    /// Direct `ByteLevelIncremental::seed` leaves the exact same `pending`,
+    /// `fed`, `reported`, and follow-on stream output as stepping every seed
+    /// id and discarding its text across multi-byte UTF-8 splits, invalid
+    /// bytes straddling the seed end, skipped specials, and dropped unknowns.
+    #[test]
+    fn direct_byte_level_seed_matches_stepping_on_utf8_and_invalid_boundaries() {
+        let mut b = ByteLevelTableBuilder::with_capacity(10);
+        b.push(b"hi", false); // 0: plain text
+        b.push(b"<sp>", true); // 1: special text
+        b.push(&[0xC3], false); // 2: 2-byte UTF-8 lead ('é')
+        b.push(&[0xA9], false); // 3: continuation
+        b.push(&[0xF0, 0x9F], false); // 4: 4-byte UTF-8 head ('😀')
+        b.push(&[0x98, 0x80], false); // 5: 4-byte UTF-8 tail
+        b.push(&[0xFF], false); // 6: lone invalid byte
+        b.push(&[0x80], false); // 7: stray continuation
+        b.push(&[0xE2, 0x82], false); // 8: 3-byte UTF-8 head ('€')
+        b.push(&[0xAC], false); // 9: 3-byte UTF-8 tail
+        let table = b.finish();
+
+        let cases: &[(&[u32], &[u32])] = &[
+            (&[0, 1, 99, 0], &[0, 2, 3]),
+            (&[0, 2], &[3, 0]),
+            (&[1, 4, 1], &[5, 0]),
+            (&[0, 8, 99], &[9, 6, 0]),
+            (&[6], &[7, 0]),
+            (&[6, 0, 6], &[0]),
+            (&[2, 6], &[3, 0]),
+            (&[4, 7], &[5, 0]),
+            (&[6, 1, 99], &[6, 7]),
+            (&[1, 1, 99], &[2, 3]),
+        ];
+
+        for skip in [false, true] {
+            for &(seed, steps) in cases {
+                let mut seeded =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+                seeded.seed(seed).expect("seed");
+
+                let mut stepped =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+                let mut discard = String::new();
+                for &id in seed {
+                    discard.clear();
+                    stepped.step_into(id, &mut discard).expect("ref step");
+                }
+                assert_eq!(
+                    seeded.pending(),
+                    stepped.pending(),
+                    "pending skip={skip} seed={seed:?}"
+                );
+                assert_eq!(seeded.fed, stepped.fed, "fed skip={skip} seed={seed:?}");
+                assert_eq!(
+                    seeded.reported, stepped.reported,
+                    "reported skip={skip} seed={seed:?}"
+                );
+
+                // Continuing steps + finish must match byte-for-byte.
+                let (mut s_out, mut r_out) = (String::new(), String::new());
+                for &id in steps {
+                    let s_app = seeded.step_into(id, &mut s_out).expect("seeded step");
+                    let r_app = stepped.step_into(id, &mut r_out).expect("ref step");
+                    assert_eq!(
+                        (s_app, &s_out),
+                        (r_app, &r_out),
+                        "step id={id} skip={skip} seed={seed:?}"
+                    );
+                }
+                let s_fin = seeded.finish_into(&mut s_out).expect("seeded finish");
+                let r_fin = stepped.finish_into(&mut r_out).expect("ref finish");
+                assert_eq!(
+                    (s_fin, s_out),
+                    (r_fin, r_out),
+                    "finish skip={skip} seed={seed:?}"
+                );
+
+                // Immediate finish right after seed releases nothing.
+                let mut imm = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+                imm.seed(seed).expect("imm seed");
+                let mut imm_out = String::new();
+                assert!(!imm.finish_into(&mut imm_out).expect("imm finish"));
+                assert!(imm_out.is_empty());
+            }
+        }
+    }
 }
