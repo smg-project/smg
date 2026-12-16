@@ -1670,6 +1670,21 @@ fn this_gateways_own_pod_leaves_its_name_to_a_namesake() {
 /// while it waited, so its end ends that too.
 #[test]
 fn a_waiting_pod_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
+    let (_, _, green) = router_namesakes();
+    waiting_pod_takes_the_name_in_a_relist(green);
+}
+
+#[test]
+fn a_waiting_pod_first_seen_with_no_ip_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
+    let (_, _, green) = router_namesakes();
+    let mut without_ip = green;
+    without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    waiting_pod_takes_the_name_in_a_relist(without_ip);
+}
+
+/// Green waits as `queued`, the mesh holds `g` answered at green's socket for no pod it
+/// follows, and a relist hands green the name there; green's deletion ends `g`.
+fn waiting_pod_takes_the_name_in_a_relist(queued: Pod) {
     use Event::{Apply, Delete, Init, InitApply, InitDone};
 
     let (config, blue, green) = router_namesakes();
@@ -1681,15 +1696,15 @@ fn a_waiting_pod_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
     let table = members(&state);
     let mut routers = RouterPods::default();
     routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
-    routers.apply_router_event(&Apply(green.clone()), &config, &table, 7000);
-    // The mesh's record of `g` answering at green's socket for no pod it follows.
-    let socket = "10.1.0.2:7100";
-    let claim = [
-        &1usize.to_le_bytes()[..],
-        &socket.len().to_le_bytes()[..],
-        socket.as_bytes(),
-    ]
-    .concat();
+    routers.apply_router_event(&Apply(queued), &config, &table, 7000);
+    let claim: Vec<u8> = ["10.1.0.2:7100", "r1", ""].iter().fold(
+        3usize.to_le_bytes().to_vec(),
+        |mut bytes, text| {
+            bytes.extend(text.len().to_le_bytes());
+            bytes.extend(text.as_bytes());
+            bytes
+        },
+    );
     state
         .write()
         .get_mut("this-gateway")

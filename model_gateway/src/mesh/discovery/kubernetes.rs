@@ -376,9 +376,11 @@ impl RouterPods {
             if let Some(seen) = ended_waiting {
                 self.promote(name, seen.clone(), config, members, default_mesh_port);
             }
+            // A waiting pod first seen with no socket waited at the first one it has.
             let waited_here = own.iter().any(|seen| {
                 seen.metadata.uid.as_ref() == Some(uid)
-                    && pod_socket(seen, name, config, default_mesh_port) == socket
+                    && pod_socket(seen, name, config, default_mesh_port)
+                        .is_none_or(|at| Some(at) == socket)
             });
             self.apply_router_event(event, config, members, default_mesh_port);
             if waited_here {
