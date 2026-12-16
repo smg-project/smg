@@ -1696,6 +1696,8 @@ mod tests {
     #[test]
     fn an_image_takes_the_split_its_patch_side_chooses() {
         use crate::vision::rgb_runs::split_counts;
+        let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+            && RgbSplitter::detect().is_vector();
         for patch in 0..=20 {
             assert_eq!(
                 splits_short_rows(patch),
@@ -1755,6 +1757,21 @@ mod tests {
                 expected,
                 "{label}: (short, whole) splits of the band writer"
             );
+            if kernels && (8..16).contains(&patch) {
+                // At patch 14 the 140x84 content leaves only the bottom-right
+                // sub-patch's final row with fewer than 48 bytes (2 steps);
+                // slicing at each sub-patch's last pixel would take 120 steps.
+                let expected_steps = if patch == 14 {
+                    2
+                } else {
+                    whole * patch * if patch > 8 { 2 } else { 1 }
+                };
+                assert_eq!(
+                    after.eight_steps - before.eight_steps,
+                    expected_steps,
+                    "{label}: in-place eight-pixel steps of the band writer"
+                );
+            }
             let mut wire = vec![0; len];
             write_image_wire_in_bands_of::<false>(&rgb, geometry, params, &writer, &mut wire, 1)
                 .unwrap();

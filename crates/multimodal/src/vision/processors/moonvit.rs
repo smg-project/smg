@@ -1567,6 +1567,8 @@ mod tests {
     #[test]
     fn a_request_splits_its_patches_into_planes_where_its_patch_side_and_dtype_choose() {
         use crate::vision::{execution, rgb_runs::split_counts};
+        let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+            && RgbSplitter::detect().is_vector();
         let formula =
             WireWriter::for_patches(&wire_norm(&params_with_patch(14)), EncoderDtype::BFloat16)
                 .is_some();
@@ -1620,6 +1622,21 @@ mod tests {
                     (if planes { whole } else { 0 }, 0),
                     "{label}: (short, whole) splits"
                 );
+                if kernels && planes {
+                    // The 5 * patch + 3 width leaves at least 51 bytes on the
+                    // rightmost whole patch's last row at patch 14 (0 tails);
+                    // slicing at each patch's last pixel would take whole * 2.
+                    let expected_steps = if patch == 14 {
+                        0
+                    } else {
+                        whole * patch * if patch > 8 { 2 } else { 1 }
+                    };
+                    assert_eq!(
+                        after.eight_steps - before.eight_steps,
+                        expected_steps,
+                        "{label}: in-place eight-pixel steps"
+                    );
+                }
                 assert!(
                     wire.encoder_input.write_as(dtype) == floats.encoder_input.write_as(dtype),
                     "{label}"

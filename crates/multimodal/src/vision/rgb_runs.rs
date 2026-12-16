@@ -761,6 +761,10 @@ mod tests {
             after.eight_steps - before.eight_steps
         };
 
+        // 0) Empty output with an empty input exercises the r.is_empty() guard.
+        vector.split_rows_short(&[], 14, &mut [], &mut [], &mut [], 14);
+        scalar.split_rows_short(&[], 14, &mut [], &mut [], &mut [], 14);
+
         // 1) One 14x14 patch (exact fit, 0 trailing bytes behind the last pixel)
         //    and canvases whose row count is not a multiple of 14.
         for rows in [1usize, 2, 3, 5, 13, 14, 15, 29] {
