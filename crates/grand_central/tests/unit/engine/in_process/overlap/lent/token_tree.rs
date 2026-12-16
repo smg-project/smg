@@ -455,8 +455,8 @@ fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree()
     }
 }
 
-/// A table read again over an unchanged list builds neither of the list's indexes again: it
-/// shares the rows by address and by id the first table built.
+/// A list makes its rows at its first table read, not when it is published: a list no affinity
+/// stage reads allocates nothing for them.
 #[test]
 fn a_list_makes_its_rows_at_its_first_table_read() {
     let (affinity, _tree) = lending_by(BLOCK as usize, false);
@@ -472,6 +472,8 @@ fn a_list_makes_its_rows_at_its_first_table_read() {
     );
 }
 
+/// A table read again over an unchanged list builds neither of the list's indexes again: it
+/// shares the rows by address and by id the first table built.
 #[test]
 fn a_table_read_again_over_one_list_shares_its_indexes() {
     let (affinity, _tree) = lending_by(BLOCK as usize, false);
