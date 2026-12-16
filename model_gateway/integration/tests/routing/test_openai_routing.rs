@@ -628,6 +628,7 @@ async fn test_unsupported_endpoints() {
         top_logprobs_num: None,
         token_ids_logprob: None,
         return_text_in_logprobs: false,
+        return_prompt_token_ids: false,
         stream: false,
         log_metrics: true,
         return_hidden_states: false,

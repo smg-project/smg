@@ -144,7 +144,7 @@ fn a_collected_generate_answer_counts_its_prompt_and_cache_hit_once_per_request(
                     },
                     dispatch,
                     &mut decoder,
-                    false,
+                    None,
                     Instant::now(),
                     metrics_labels::ENDPOINT_GENERATE,
                 )

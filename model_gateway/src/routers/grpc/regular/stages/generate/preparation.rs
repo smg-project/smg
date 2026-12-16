@@ -44,6 +44,19 @@ impl GeneratePreparationStage {
         ctx: &mut RequestContext,
         request: &GenerateRequest,
     ) -> Result<(), Response> {
+        if request.other.contains_key("token_ids_logprob_rows") {
+            return Err(error::bad_request(
+                "invalid_request",
+                "token_ids_logprob_rows is not supported yet.",
+            ));
+        }
+        if request.return_prompt_token_ids && request.stream {
+            return Err(error::bad_request(
+                "invalid_request",
+                "return_prompt_token_ids requires stream=false.",
+            ));
+        }
+
         // The route declares media fields, and the paths that forward the
         // body as given carry them to the engine; this pipeline sends text
         // and token ids only. A request that names media is refused as the

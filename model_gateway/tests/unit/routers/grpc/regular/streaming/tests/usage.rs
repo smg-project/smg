@@ -427,7 +427,7 @@ async fn non_streamed_generate(
             },
             dispatch(),
             &mut decoder,
-            false,
+            None,
             Instant::now(),
             metrics_endpoint,
         )

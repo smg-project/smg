@@ -33,7 +33,10 @@ use crate::{
                 telemetry::{self, Who},
                 Assignment, Delta, Reader, SymphonyError,
             },
-            spec::{ChatResponseSpec, CompletionResponseSpec, MessagesResponseSpec},
+            spec::{
+                ChatResponseSpec, CompletionResponseSpec, GenerateResponseSpec,
+                MessagesResponseSpec,
+            },
             utils::{
                 self,
                 isolation::{isolated, Panicked, READER_PANICKED_CODE},
@@ -379,11 +382,13 @@ impl ResponseProcessor {
         execution_result: ExecutionResult,
         dispatch: DispatchMetadata,
         stop_decoder: &mut StopSequenceDecoder,
-        request_logprobs: bool,
+        spec: Option<&GenerateResponseSpec>,
         start_time: Instant,
         metrics_endpoint: &'static str,
     ) -> Result<Vec<GenerateResponse>, axum::response::Response> {
         let started = generation_start(&execution_result);
+        let request_logprobs = spec.is_some_and(|spec| spec.return_logprob);
+        let input_ids = spec.and_then(|spec| spec.input_ids.as_deref());
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
@@ -444,6 +449,7 @@ impl ResponseProcessor {
             result_array.push(GenerateResponse {
                 text: decoded_text,
                 output_ids,
+                prompt_token_ids: input_ids.map(<[u32]>::to_vec),
                 meta_info,
             });
         }

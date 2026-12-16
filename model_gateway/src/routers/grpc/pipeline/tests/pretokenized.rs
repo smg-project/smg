@@ -268,7 +268,11 @@ fn sse_events(body: &bytes::Bytes) -> Vec<Value> {
 async fn ids_reach_the_worker_as_sent_without_an_encode() {
     let bed = Bed::new(Endpoint::Chat).await;
 
-    let (status, body) = bed.generate(ids_request(false)).await;
+    let mut request = ids_request(false);
+    request["return_prompt_token_ids"] = json!(true);
+    request["return_logprob"] = json!(true);
+    request["logprob_start_len"] = json!(2);
+    let (status, body) = bed.generate(request).await;
 
     answered_ok(status, &body);
     let body = json_body(&body);
@@ -278,6 +282,7 @@ async fn ids_reach_the_worker_as_sent_without_an_encode() {
         vec![IDS.to_vec()],
         "the ids ride the wire as sent"
     );
+    assert_eq!(body["prompt_token_ids"], json!(bed.seen_ids()[0]));
     assert_eq!(
         bed.seen_texts(),
         vec![String::new()],
@@ -301,6 +306,7 @@ async fn a_text_request_on_the_same_path_encodes_once() {
         .generate(json!({
             "model": MODEL,
             "text": "Hello world",
+            "return_prompt_token_ids": true,
             "sampling_params": {"max_new_tokens": 4},
             "stream": false,
         }))
@@ -318,6 +324,7 @@ async fn a_text_request_on_the_same_path_encodes_once() {
         vec![vec![1, 2]],
         "the encoded ids ride the wire"
     );
+    assert_eq!(body["prompt_token_ids"], json!(bed.seen_ids()[0]));
     assert_eq!(body["meta_info"]["prompt_tokens"], json!(2), "{body}");
     assert_eq!(body["output_ids"], json!([100]), "{body}");
     assert_eq!(body["text"], "Paris", "{body}");
@@ -348,6 +355,29 @@ async fn a_streamed_ids_request_reports_the_ids_count_on_every_event() {
     );
     assert_eq!(bed.seen_ids(), vec![IDS.to_vec()]);
     assert_eq!(bed.tokenizer.encodes(), 0);
+}
+
+#[tokio::test]
+async fn unsupported_prompt_options_are_refused_before_tokenization() {
+    let bed = Bed::new(Endpoint::Chat).await;
+    for (request, message) in [
+        (
+            json!({"text": "Hello world", "token_ids_logprob_rows": []}),
+            "token_ids_logprob_rows is not supported yet.",
+        ),
+        (
+            json!({"text": "Hello world", "return_prompt_token_ids": true, "stream": true}),
+            "return_prompt_token_ids requires stream=false.",
+        ),
+    ] {
+        let (status, body) = bed.generate(request).await;
+        let body = json_body(&body);
+        assert_eq!(status, http::StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+        assert_eq!(body["error"]["message"], message, "{body}");
+    }
+    assert_eq!(bed.tokenizer.encodes(), 0);
+    assert!(bed.seen_ids().is_empty());
 }
 
 #[tokio::test]
@@ -490,6 +520,7 @@ async fn an_id_inside_the_reported_embedding_table_reaches_the_worker() {
         .await;
 
     answered_ok(status, &body);
+    assert!(json_body(&body).get("prompt_token_ids").is_none());
     assert_eq!(
         bed.seen_ids(),
         vec![ids],

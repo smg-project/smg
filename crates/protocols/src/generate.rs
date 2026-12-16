@@ -89,6 +89,10 @@ pub struct GenerateRequest {
     #[serde(default)]
     pub return_text_in_logprobs: bool,
 
+    /// Return the full prompt token ids with each non-streaming response.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub return_prompt_token_ids: bool,
+
     /// Whether to stream the response
     #[serde(default, deserialize_with = "deserialize_null_as_false")]
     pub stream: bool,
@@ -413,6 +417,9 @@ impl GenerationRequest for GenerateRequest {
 pub struct GenerateResponse {
     pub text: String,
     pub output_ids: Vec<u32>,
+    /// The prompt token ids sent to the engine, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_token_ids: Option<Vec<u32>>,
     pub meta_info: GenerateMetaInfo,
 }
 
@@ -467,24 +474,29 @@ mod tests {
     }
 
     #[test]
-    fn return_hidden_states_false_is_omitted_and_absent_reads_false() {
+    fn false_return_flags_are_omitted_and_absent_flags_read_false() {
         let r = req();
         let v = serde_json::to_value(&r).expect("serialize");
         assert!(v.get("return_hidden_states").is_none());
+        assert!(v.get("return_prompt_token_ids").is_none());
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(!back.return_hidden_states);
+        assert!(!back.return_prompt_token_ids);
     }
 
     #[test]
-    fn return_hidden_states_true_round_trips() {
+    fn true_return_flags_round_trip() {
         let mut r = req();
         r.return_hidden_states = true;
+        r.return_prompt_token_ids = true;
         let v = serde_json::to_value(&r).expect("serialize");
         assert_eq!(v["return_hidden_states"], true);
+        assert_eq!(v["return_prompt_token_ids"], true);
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(back.return_hidden_states);
+        assert!(back.return_prompt_token_ids);
     }
 
     #[test]

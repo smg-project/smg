@@ -44,6 +44,10 @@ impl GenerateRequestBuildingStage {
         let clients = stage_output(ctx.state.clients.as_ref(), FUNCTION)?;
 
         let generate_request = ctx.generate_request_arc();
+        let mut spec = GenerateResponseSpec::from(generate_request.as_ref());
+        if generate_request.return_prompt_token_ids {
+            spec.input_ids = Some(token_ids.as_slice().into());
+        }
 
         // Get client for building request (use prefill client in disaggregated mode)
         let builder_client = match clients {
@@ -97,7 +101,7 @@ impl GenerateRequestBuildingStage {
 
         Ok(BuildOutput {
             plan: ExecutionPlan::generate(self.settings.plan_kind, proto_request),
-            spec: ResponseSpec::Generate(GenerateResponseSpec::from(generate_request.as_ref())),
+            spec: ResponseSpec::Generate(spec),
             stamp: AttemptStamp {
                 id: id_stamp,
                 sampling_mask,

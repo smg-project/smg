@@ -86,8 +86,6 @@ impl GenerateResponseProcessingStage {
         }
 
         // Non-streaming: Delegate to ResponseProcessor
-        let request_logprobs = generate_request.return_logprob;
-
         let stop_decoder = stage_output(ctx.response.stop_decoder.as_mut(), FUNCTION)?;
 
         let result_array = self
@@ -96,7 +94,7 @@ impl GenerateResponseProcessingStage {
                 execution_result,
                 dispatch,
                 stop_decoder,
-                request_logprobs,
+                Some(&generate_request),
                 start_time,
                 metrics_labels::ENDPOINT_GENERATE,
             )
