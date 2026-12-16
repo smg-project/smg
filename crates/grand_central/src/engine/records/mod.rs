@@ -25,6 +25,7 @@
 mod held_places;
 mod kinds;
 mod pair_drawn;
+mod places;
 mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
@@ -54,7 +55,6 @@ use smg_worker::{
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
-use self::kinds::Kinds;
 pub use self::single::decide;
 pub(crate) use self::{
     held_places::HeldPlaces,
@@ -63,6 +63,7 @@ pub(crate) use self::{
         pick_drawn_ruled,
     },
 };
+use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
 use super::decision::PairSide;
 use super::{
@@ -917,10 +918,8 @@ pub struct PoolRecords {
     /// ([`Self::meeting`]). None for a list of one kind, which the entry
     /// above judges, or of more kinds than a judgement's word holds.
     kinds: Option<Kinds>,
-    /// The ids in their own order, each with its worker's position
-    /// ([`Self::place_of`]). Empty where two rows of the list carry one
-    /// id.
-    places: Box<[(WorkerId, u32)]>,
+    /// Each id with its worker's position ([`Self::place_of`]).
+    places: Places,
     /// The list's cut for each mask of label selectors a binding of the
     /// spec holds its workers to ([`Cut`]), in the spec's mask order. Empty
     /// under a spec with no binding to labels.
@@ -1092,15 +1091,7 @@ impl PoolRecords {
             })
             .collect();
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
-        let mut places: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
-        places.sort_unstable();
-        // An id two rows carry names neither of them.
-        if places
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
-        {
-            places.clear();
-        }
+        let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         // The rows that carry each mask a binding of the spec holds
         // its workers to, by position.
@@ -1148,7 +1139,7 @@ impl PoolRecords {
             demand_facts,
             least,
             kinds,
-            places: places.into(),
+            places,
             carrying,
             engine_rows,
             engine_ends,
@@ -1317,27 +1308,23 @@ impl PoolRecords {
 
     /// The place in the list of the worker whose id is `id`
     /// ([`Self::ids`]), and `None` where the list holds none: finds the
-    /// record an id names ([`Self::read`]) by one binary search over ids
-    /// sorted once a list, allocating nothing.
+    /// record an id names ([`Self::read`]) by one read of a map built once
+    /// a list, allocating nothing.
     ///
     /// Where two rows of the list carry one id (one address listed twice,
     /// or two addresses of one fingerprint), no id of the list has a place.
     #[must_use]
     pub fn place_of(&self, id: WorkerId) -> Option<u32> {
-        let at = self
-            .places
-            .binary_search_by_key(&id, |&(listed, _)| listed)
-            .ok()?;
-        self.places.get(at).map(|&(_, place)| place)
+        self.places.of_id(id)
     }
 
-    /// The list's ids in rising order, each with its place: what
-    /// [`Self::place_of`] searches. A reader that holds ids in rising
+    /// The list's ids in rising order, each with the place
+    /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list
     /// carry one id.
     #[cfg(feature = "controller")]
     pub(crate) fn by_id(&self) -> &[(WorkerId, u32)] {
-        &self.places
+        self.places.ascending()
     }
 
     /// Whether an engine of the list holds several rows, as a data-parallel
