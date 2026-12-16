@@ -1578,15 +1578,16 @@ struct Thinking {
 ///   order sets its reading: a request that sets the model's own key ([`key_requests`]), whose
 ///   value a template follows wherever it is given and the parser reads as given; then the one
 ///   that sets no switch; then the rest, in their order;
-/// - a generation prompt leaves `<think>` open ([`leaves_think_open`]) and the parser starts
+/// - a generation prompt leaves `<think>` open ([`think_after_turn`]) and the parser starts
 ///   outside reasoning;
+/// - a generation prompt closes the think block and the parser starts in reasoning;
 /// - a model whose parser reads no switch (no default, `ThinkingToggle::None`: the parser
 ///   follows the template's prefill alone) starts the parser in reasoning on a prompt that
 ///   leaves no `<think>` open.
 ///
-/// The parser in reasoning on a prompt that opens no `<think>` is no disagreement where the
-/// parser reads a switch: Qwen3's templates open nothing with thinking on, and the model writes
-/// `<think>` itself.
+/// The parser in reasoning on a generation prompt with no think tag at all is no disagreement
+/// where the parser reads a switch: Qwen3's templates open nothing with thinking on, and the
+/// model writes `<think>` itself.
 fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
     let asked: Vec<(String, Asked)> = thinking_requests(tok)
         .into_iter()
@@ -1641,12 +1642,16 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
                 starts(*reasoning)
             ));
         }
-        let open = leaves_think_open(prompt);
-        if open && !reasoning {
+        let think = think_after_turn(prompt);
+        if think == Some(true) && !reasoning {
             why.push(
                 "the prompt leaves <think> open, but the parser starts outside reasoning".into(),
             );
-        } else if switchless && *reasoning && !open {
+        } else if think == Some(false) && *reasoning {
+            why.push(
+                "the prompt closes the think block, but the parser starts in reasoning".into(),
+            );
+        } else if switchless && *reasoning && think.is_none() {
             why.push(
                 "the parser reads no switch and starts in reasoning, but the prompt leaves no \
                  <think> open"
@@ -1801,16 +1806,20 @@ fn switch_of(tok: &dyn Tokenizer) -> String {
     format!("thinking switch {} ({})", key.as_kwarg(), traits.join(", "))
 }
 
-/// Whether the generation prompt of `prompt`, the text after its one turn ([`THINKING_TURN`]),
-/// leaves a `<think>` block open: its last `<think>` after its last `</think>`, the test the
-/// tokenizer gives a generation prompt's text. A system preamble that names `<think>` is not read.
-fn leaves_think_open(prompt: &str) -> bool {
+/// Where the generation prompt of `prompt`, the text after its one turn ([`THINKING_TURN`]),
+/// leaves the think block: `Some(true)` open (its last `<think>` after its last `</think>`, the
+/// test the tokenizer gives a generation prompt's text), `Some(false)` closed (a `</think>`
+/// after its last `<think>`, or a `</think>` alone, as DeepSeek V3.1's off prompt writes it),
+/// `None` with no think tag (Qwen3's on prompt). A system preamble that names `<think>` is not
+/// read.
+fn think_after_turn(prompt: &str) -> Option<bool> {
     let generation = prompt
         .rfind(THINKING_TURN)
         .map_or(prompt, |at| &prompt[at + THINKING_TURN.len()..]);
     match (generation.rfind("<think>"), generation.rfind("</think>")) {
-        (Some(open), Some(close)) => open > close,
-        (open, _) => open.is_some(),
+        (None, None) => None,
+        (Some(open), Some(close)) => Some(open > close),
+        (open, _) => Some(open.is_some()),
     }
 }
 
@@ -2880,7 +2889,8 @@ fn templated(template: &str) -> Result<(tempfile::TempDir, Arc<dyn Tokenizer>), 
 
 /// A template keyed on `enable_thinking` that follows `thinking` where its key is not given
 /// agrees with the parser on every request. One that opens `<think>` whatever its `thinking`
-/// switch says disagrees wherever the parser starts outside reasoning.
+/// switch says disagrees wherever the parser starts outside reasoning, and one whose second
+/// boolean closes the think block disagrees where the parser starts in reasoning on it.
 #[test]
 fn the_thinking_check_holds_each_prompt_to_where_the_parser_starts() {
     let turns = "{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}";
@@ -2936,6 +2946,28 @@ fn the_thinking_check_holds_each_prompt_to_where_the_parser_starts() {
             == "the prompt leaves <think> open, but the parser starts outside reasoning"),
         "{:?}",
         checked.differences
+    );
+
+    // An `enable_thinking` that switches the template and loses to its `thinking` key, but
+    // closes the think block where the key's off prompt has no tag, is no alias: the parser
+    // reads none, takes the default (on), and starts in reasoning on a closed prompt.
+    let (_dir, closes) = templated(&format!(
+        "{turns}{{%- if add_generation_prompt -%}}<A>\
+         {{%- if thinking is defined -%}}{{%- if thinking -%}}<think>{{%- endif -%}}\
+         {{%- elif enable_thinking is defined and not enable_thinking -%}}<think></think>\
+         {{%- else -%}}<think>{{%- endif -%}}{{%- endif -%}}"
+    ))
+    .unwrap();
+    let checked = thinking_switch(closes.as_ref(), "m", "org/m");
+    assert_eq!(checked.switch, "thinking switch thinking (on by default)");
+    assert_eq!(
+        checked.differences,
+        [(
+            "m/thinking/enable_thinking-off".to_string(),
+            "the prompt closes the think block, but the parser starts in reasoning".to_string()
+        )],
+        "{}",
+        checked.lines
     );
 }
 

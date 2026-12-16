@@ -895,8 +895,9 @@ struct RenderedKey {
     /// The default the text gives the boolean key, where the renders set a
     /// tri-state text answer aside.
     toggle: Option<ThinkingToggle>,
-    /// The other boolean, where it switches the template too and the key
-    /// wins where both are given (see `ChatTemplateState::alias`).
+    /// The other boolean, where it switches the template too, the key wins
+    /// where both are given, and it renders the key's own on and off prompts
+    /// (see `ChatTemplateState::alias`).
     alias: Option<ThinkingKeyName>,
     thinking_mode_words: bool,
 }
