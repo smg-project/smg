@@ -10,6 +10,8 @@
 //! parameterized over the [`EngineProtocol`] trait and each engine family
 //! provides one implementation.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 
 use self::{handshake::EngineCoreReadyResponse, kv_transfer::KvTransferStats};
@@ -39,6 +41,9 @@ pub struct EngineLoad {
     pub num_waiting: u64,
     /// KV-cache usage ratio (`1.0` == 100%).
     pub kv_cache_usage: f64,
+    /// Non-evictable active KV occupancy when distinct from `kv_cache_usage`
+    /// (for example `Some(0.0)` once engine-confirmed completion empties the rank).
+    pub active_kv_usage: Option<f64>,
     /// Prompt plus committed output tokens held by this rank, when reported.
     pub num_resident_tokens: Option<u64>,
     /// Prompt tokens still to compute, excluding cached prefixes, when reported.
@@ -79,6 +84,22 @@ pub trait EngineOutput {
     fn request_id(&self) -> &str;
     /// Whether this output is terminal for the request.
     fn finished(&self) -> bool;
+    /// Whether this terminal output completed normally (as opposed to a client
+    /// abort or validation/request error that freed blocks immediately without
+    /// a KV handoff).
+    fn completed_normally(&self) -> bool {
+        self.finished()
+    }
+    /// Generated tokens prove the engine finished receiving the remote prompt.
+    fn generated_tokens(&self) -> bool {
+        false
+    }
+    /// Whether a terminal output leaves KV blocks pinned in the engine past
+    /// this output (for example, vLLM disaggregated prefill handing off
+    /// `kv_transfer_params` to a remote decode worker).
+    fn retains_kv_on_finish(&self) -> bool {
+        false
+    }
     /// Replace the id with the request's own copy, shared by every output
     /// of the request: an output waiting in its stream then keeps no view of
     /// the step frame it was decoded from.
@@ -174,6 +195,11 @@ pub trait EngineProtocol: Send + Sync + 'static {
 
     /// The request's id (the registry routing key).
     fn request_id(request: &Self::Request) -> &str;
+    /// Wire id to replace when a retry could receive a previous attempt's outputs.
+    /// Protocols with an immutable id reject reuse until the abort is reconciled.
+    fn retry_id_mut(_request: &mut Self::Request) -> Option<&mut String> {
+        None
+    }
     /// The prompt tokens of an add-request: what the engine has to prefill
     /// before the request's first output.
     fn prompt_tokens(request: &Self::Request) -> u64;
@@ -187,6 +213,29 @@ pub trait EngineProtocol: Send + Sync + 'static {
     fn reported_every_step(request: &Self::Request) -> bool;
     /// SMG-pinned DP rank, if any (else the sole engine is used).
     fn data_parallel_rank(request: &Self::Request) -> Option<u32>;
+    /// Whether `request` can leave KV blocks pinned in the engine past its
+    /// terminal output (for example, vLLM disaggregated prefill with
+    /// `do_remote_decode: true` or TensorRT-LLM `context_only` requests).
+    fn retains_kv_on_finish(_request: &Self::Request) -> bool {
+        false
+    }
+    /// Whether cancelling a request can leave an asynchronous KV receive in flight.
+    fn retains_kv_on_abort(_request: &Self::Request) -> bool {
+        false
+    }
+    /// Whether load snapshots attached to terminal output batches still count
+    /// requests finishing in that batch (pre-commit counts, such as TokenSpeed).
+    /// Backends that publish post-commit counts (vLLM v1) or cached load tails
+    /// (SGLang) return `false`, requiring explicit `(0, 0)` idle snapshots to
+    /// reconcile unacknowledged local aborts.
+    fn stats_count_finishing() -> bool {
+        false
+    }
+    /// Maximum staleness of a backend's cached load snapshot; aborts within
+    /// this window cannot be reconciled by `raw_counts` alone.
+    fn load_stats_cache_window() -> Duration {
+        Duration::ZERO
+    }
     /// Reject fields this client cannot represent on the wire.
     fn validate(request: &Self::Request) -> Result<()>;
     /// Encode the add payload plus any aux tensor frames (empty on the text

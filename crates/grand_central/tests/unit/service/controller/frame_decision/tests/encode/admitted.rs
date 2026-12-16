@@ -1,9 +1,7 @@
-//! An encode request's frame under an admission of its `epd` binding, in
-//! the standalone service. The deciding thread's entry asks the admission
-//! ahead of the decision. Under `count-only` the request is counted, and
-//! decided all the same. Under `enforce` the request takes the pair's
-//! step by its gateway's word: it books its pair's parts, or it takes a
-//! ticket and no encoder.
+//! The deciding thread checks `epd` admission once per request before placement.
+//! `count-only` records the result and proceeds. Under `enforce`, a request that would wait
+//! is shed if the frame declares no hold support or the session cannot accept tickets.
+//! A queued request books neither side and gets no encoder.
 
 use super::{
     super::held::{booked_on, ticket_of},
@@ -21,8 +19,7 @@ use crate::{
     tracking::lease::Lease,
 };
 
-/// What the store's admission counted of band 0: the requests that
-/// passed, then those it would hold.
+/// Priority 0 counts in `passed`, `would hold` order.
 fn judged(store: &MemoryStore) -> [u64; 2] {
     let mut judged = [0; 2];
     store.deciding(|world| {
@@ -37,11 +34,6 @@ fn judged(store: &MemoryStore) -> [u64; 2] {
     judged
 }
 
-/// A frame with items under an `epd` binding whose admission is on. The
-/// service asks the admission once a request, at the deciding thread's
-/// entry, and decides the request for its pair and its item's encoder.
-/// The load limit counts the prefills' sends against a limit the case does
-/// not reach, so each request is counted `passed`.
 #[test]
 fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
     let line = r#"{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }"#;
@@ -64,9 +56,7 @@ fn an_encode_requests_frame_is_asked_of_its_bindings_admission() {
     assert_eq!(judged(&store), [2, 0], "each request is asked once");
 }
 
-/// A document of generation 1 whose `epd` binding names the admission
-/// `batch`: on under `enforce`, holding band 0 and every band under it,
-/// with one load limit a side of the pair, of `capacity` sends a worker.
+/// The queue covers priorities at or below zero. Each pair side allows `capacity` sends per worker.
 fn holding_document(capacity: u32) -> PolicySpec {
     let document = format!(
         r#"{{
@@ -100,19 +90,14 @@ fn holding_document(capacity: u32) -> PolicySpec {
     serde_json::from_str(&document).expect("a document of this build")
 }
 
-/// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
-/// A store under [`holding_document`] of `capacity`, validated over the
-/// catalog a controller serves, which mints its leases under term 1. It
-/// holds one prefill, one decode and one encoder, in that order: as many
-/// requests as `capacity` fit a pool.
+/// One worker per pool makes the per-worker limit the pool limit.
 fn holding(capacity: u32) -> (Bed, [WorkerId; 3]) {
     holding_under(&holding_document(capacity))
 }
 
-/// [`holding`] under `document`, whose `epd` binding names an admission
-/// under `enforce`.
+/// Use an `epd` binding with `enforce`. IDs are in prefill, decode, encode order.
 fn holding_under(document: &PolicySpec) -> (Bed, [WorkerId; 3]) {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let applied = AppliedSpec::validate_in(document, &served, &[]);
@@ -127,8 +112,7 @@ fn holding_under(document: &PolicySpec) -> (Bed, [WorkerId; 3]) {
     ((store, objects), [p, d, e])
 }
 
-/// The frame of the encode request `n` with one item, in band 0, which
-/// says that its host holds requests and states `ticket`.
+/// The frame defaults to priority 0.
 fn held_frame(n: u8, ticket: Option<u64>) -> proto::DecideRequest {
     let mut frame = encode_frame(n, 1);
     frame.holds_requests = true;
@@ -136,8 +120,6 @@ fn held_frame(n: u8, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// What `frame` is answered as [`GATEWAY`]'s, and where its answer puts
-/// its items.
 fn answered(
     (store, objects): &Bed,
     frame: proto::DecideRequest,
@@ -145,7 +127,6 @@ fn answered(
     served_encode(store, objects, frame, GATEWAY, Instant::now())
 }
 
-/// What `frame` is answered over a session that takes no ticket.
 fn answered_older((store, objects): &Bed, frame: proto::DecideRequest) -> Decision {
     let mut request = Checked::new(frame).expect("a frame the record holds");
     request.say_no_ticket();
@@ -158,9 +139,7 @@ fn answered_older((store, objects): &Bed, frame: proto::DecideRequest) -> Decisi
     decided.expect("the engine decides").0
 }
 
-/// The request of `frame` decided and filed under term 1, as a deciding
-/// thread does behind [`decide_encode`]: the prefill side's lease of its
-/// pair.
+/// Requires a pick under term 1. Returns its prefill lease.
 fn filed((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
@@ -176,10 +155,6 @@ fn filed((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     filed.expect("a pick").0
 }
 
-/// The service's door takes an admission with a load limit under `enforce` on
-/// an `epd` binding, as a host that holds requests in its own process
-/// takes it. A frame with an item takes the pair's step at the deciding
-/// thread's entry, so the service keeps the hold of such a spec.
 #[test]
 fn the_services_door_takes_enforce_on_an_epd_binding() {
     let document = holding_document(1);
@@ -191,12 +166,8 @@ fn the_services_door_takes_enforce_on_an_epd_binding() {
     assert!(taken.is_ok(), "a host's own process holds such a request");
 }
 
-/// An encode request that fits books its part on the load limits of its
-/// prefills and of its decodes, under its pair's lease from the filing
-/// on. The decode issued with its prefill is in the count of sends from
-/// that issue, so the decodes' part ends at the filing. A release of the
-/// lease ends the prefills' part. A request that is decided and not yet
-/// filed books both parts: the booking stands under its seed.
+/// Both sides book under the seed until filing. A decode issued with its prefill counts as
+/// a send from then on. Here the prefill booking stays under the lease until release.
 #[test]
 fn an_encode_request_that_fits_books_its_pairs_parts_under_its_lease() {
     let (bed, _) = holding(4);
@@ -222,11 +193,6 @@ fn an_encode_request_that_fits_books_its_pairs_parts_under_its_lease() {
     );
 }
 
-/// An encode request with no room on a pool is answered a queue ticket,
-/// and the same ticket while it waits. No encoder is placed for it, and
-/// it books no part. Over a session that takes no ticket the request is
-/// shed where it would be held, under the admission's name, and so is one
-/// whose frame states no hold.
 #[test]
 fn a_held_encode_request_takes_a_ticket_and_no_encoder() {
     let (bed, [p, d, e]) = holding(1);
@@ -254,10 +220,6 @@ fn a_held_encode_request_takes_a_ticket_and_no_encoder() {
     assert_eq!(shed_of(&unheld), shed, "a host that holds no request");
 }
 
-/// A held encode request is placed at its ticket's turn. The turn comes
-/// where the part of the request ahead of it ends, at the controller's
-/// tick. Asked again with its ticket, the request takes its pair and its
-/// item's encoder, and books its part.
 #[test]
 fn a_held_encode_request_is_placed_at_its_tickets_turn() {
     let (bed, [p, d, e]) = holding(1);
@@ -275,10 +237,6 @@ fn a_held_encode_request_is_placed_at_its_tickets_turn() {
     assert_eq!(booked_on(store).1, 1, "the turn's part books");
 }
 
-/// A request with no item is held the same way. It is its pair's one
-/// request, asked over its pair's two lists: it books its part where the
-/// pools have room, and takes a ticket where one has none. No encoder is
-/// placed for it at either answer.
 #[test]
 fn a_held_encode_request_with_no_item_takes_a_ticket_too() {
     let (bed, [p, d, _]) = holding(1);
@@ -298,10 +256,7 @@ fn a_held_encode_request_with_no_item_takes_a_ticket_too() {
     assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
 }
 
-/// The admission's cap bounds an encode request's tickets as it bounds a
-/// pair's. A request that would wait where the admission holds its two
-/// tickets is shed, under the admission's name. A request that states the
-/// ticket it holds is answered that ticket still.
+/// At the cap, a retry that presents its existing ticket keeps it.
 #[test]
 fn an_encode_request_that_would_wait_at_the_admissions_cap_is_shed() {
     let (bed, _) = holding(1);
@@ -316,14 +271,10 @@ fn an_encode_request_that_would_wait_at_the_admissions_cap_is_shed() {
     assert_eq!(ticket_of(&stands), tickets[0], "a ticket it holds stands");
 }
 
-/// The plain hash ring's preset.
 const RING: &str = "consistent_hashing";
 
-/// [`holding`] of one request a pool, under the encode plan whose pair's
-/// two sides are the presets `prefill` and `decode`. A side that is the
-/// plain hash ring's sets the view's target source, and reads the
-/// number a frame names its worker by. The admission is the one of
-/// [`holding_document`].
+/// A plain hash ring sets the view's target source. Two rings target the pair. With just
+/// a decode ring the number indexes the decodes. Both paths honor the gateway's hold settings.
 fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
     let document = PolicySpec::epd_presets("random", prefill, decode);
     let mut document = document.expect("presets of this build");
@@ -336,16 +287,8 @@ fn holding_under_pair(prefill: &str, decode: &str) -> (Bed, [WorkerId; 3]) {
     holding_under(&document)
 }
 
-/// A frame that names its worker is asked of its admission as one that
-/// names none is, whichever entry decides it: each decision the frame is
-/// given states what its gateway says of the admission step. Under a
-/// binding no side of which reads the number, the frame is decided as one
-/// that names no worker. Under two hash rings a frame with a key is held
-/// to the pair its number reaches by the entry for three lists, and a
-/// frame with no key by its pair's entry. Under a ring on the decode's
-/// side alone a frame with a key is lent the decodes its number counts,
-/// by the entry for three lists too. On each road one request fits a
-/// pool. The next takes a ticket and no encoder, and books no part.
+/// These named frames with keys use three lists. Without keys they use the pair entry.
+/// Neither side reads the number in the case without a ring.
 #[test]
 fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
     let roads = [
@@ -378,13 +321,8 @@ fn a_held_frame_that_names_its_worker_takes_a_ticket_too() {
     }
 }
 
-/// A named frame of `keys` keys under the pair's presets `prefill` and the
-/// hash ring, whose number is left unread once its one prefill is over
-/// its thresholds: the frame is then decided as one that names no worker.
-/// With no key that is its pair's entry, over the pair's two lists, and
-/// with a key the entry for three lists. One request fits a pool while
-/// the prefill is under its thresholds. The next finds the pools full: it
-/// takes a ticket and no encoder, and books no part.
+/// Once the only prefill exceeds its thresholds, both ring configurations below leave
+/// the number unread and handle admission as for an unnamed frame.
 fn left_unread_takes_a_ticket(prefill: &str, keys: u64) {
     let (bed, [p, d, _]) = holding_under_pair(prefill, RING);
     let named = |n: u8| {
@@ -406,29 +344,21 @@ fn left_unread_takes_a_ticket(prefill: &str, keys: u64) {
     assert_eq!(booked_on(&bed.0).1, 1, "a held request books none");
 }
 
-/// A named frame the encode pass is not laid for is asked of its admission
-/// where no prefill is counted: under two hash rings, with its one prefill
-/// over its thresholds ([`left_unread_takes_a_ticket`]).
+/// With two rings the overloaded prefill drops out of the count.
 #[test]
 fn a_held_frame_no_prefill_is_counted_for_takes_a_ticket_too() {
     left_unread_takes_a_ticket(RING, 0);
 }
 
-/// So is one whose pair no prefill opens: under a ring on the decode's
-/// side alone, with its one prefill over its thresholds
-/// ([`left_unread_takes_a_ticket`]). A frame with a key is asked there
-/// too, by the entry for three lists.
+/// With a decode ring alone, no prefill opens the pair here.
 #[test]
 fn a_held_frame_whose_pair_no_prefill_opens_takes_a_ticket_too() {
     left_unread_takes_a_ticket("round_robin", 0);
     left_unread_takes_a_ticket("round_robin", 1);
 }
 
-/// [`holding_document`] of one send a worker, whose admission holds the
-/// bands under 0. Its first queue gives bands -10 to -1 the right to put
-/// a placed request of a lower queue out (`can_preempt`), and its second
-/// holds every band under -10.
-/// Two requests wait at the most.
+/// Both queues share two waiting places for priorities below zero.
+/// Priorities -10 through -1 may preempt a placed request below -10 before its first byte.
 fn granting_document() -> PolicySpec {
     let mut document = holding_document(1);
     let written = serde_json::json!({
@@ -456,12 +386,8 @@ fn granting_document() -> PolicySpec {
     document
 }
 
-/// An encode request stands on its controller's list as its pair does,
-/// under its pair's one lease, from its prefill's send. The word that its
-/// items went out to their encoder comes first, and the file tells it to
-/// nobody: it lists nothing. An arrival of a band with the right that
-/// finds the prefills full names the lease, once, to the gateway that
-/// holds it.
+/// The prefill send puts this pair on the preemption list. The earlier encode send does not.
+/// When prefills are full, an eligible arrival names the lease once to the gateway holding it.
 #[test]
 fn an_encode_request_is_named_by_its_pairs_one_lease() {
     let (bed, _) = holding_under(&granting_document());

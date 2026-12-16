@@ -1,9 +1,3 @@
-//! Context types for the Gemini Interactions router.
-//!
-//! Two-level context design:
-//! - `SharedComponents`: created once per router, `Arc`-cloned for each request.
-//! - `RequestContext`: created fresh per request, owned and mutated by steps.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::http::HeaderMap;
@@ -16,61 +10,33 @@ use crate::{
     worker::{ExternalWorker, WorkerSource},
 };
 
-// ============================================================================
-// SharedComponents (per-router)
-// ============================================================================
-
-/// Immutable state shared across all requests.
-///
-/// Created once during `GeminiRouter::new()` and cheaply `Arc`-cloned
-/// into every `RequestContext`.
-///
-/// TODO: Create InteractionsStorage and add in context
+/// `GeminiRouter::new` creates these immutable components once. Requests share the
+/// worker registry and the router's configured per-request timeout via `Arc`.
 pub(crate) struct SharedComponents {
-    /// Worker registry for model → worker resolution.
     pub workers: Arc<dyn WorkerSource>,
 
-    /// Per-request timeout from router config.
     pub request_timeout: Duration,
 }
 
-// ============================================================================
-// RequestContext (per-request)
-// ============================================================================
-
-/// Per-request mutable state passed through the state machine.
-///
-/// Steps read and write fields on this struct. The `state` field
-/// determines which step the driver executes next.
-///
-/// Streaming-specific state (SSE channel, event counters) is **not** stored
-/// here — it lives inside the background task spawned by the terminal
-/// streaming step, following the same pattern as `process_streaming_response`
-/// in the gRPC router.
+/// Each attempt starts at `SelectWorker` with fresh processing state. Steps set `state` to
+/// select the next step. The planned SSE channel and counters belong to the streaming task.
 pub(crate) struct RequestContext {
-    /// Immutable request data from the client.
     pub input: RequestInput,
 
-    /// Reference to the per-router shared components.
     pub components: Arc<SharedComponents>,
 
-    /// Current position in the state machine.
     pub state: RequestState,
 
-    /// Mutable processing state populated incrementally by steps.
     pub processing: ProcessingState,
 }
 
-/// Immutable request data captured at the start of processing.
+/// Immutable client input. The `Arc` lets tasks share the original request cheaply.
 pub(crate) struct RequestInput {
-    /// Original client request (`Arc` for cheap cloning into spawned tasks).
     pub original_request: Arc<InteractionsRequest>,
 
-    /// HTTP headers forwarded from the client.
     pub headers: Option<HeaderMap>,
 
-    /// Optional model ID override (e.g. from URL path or query parameter).
-    /// When set, takes precedence over `original_request.model`.
+    /// When set, overrides `original_request.model` in worker selection and model payloads.
     pub model_id: Option<String>,
     #[expect(
         dead_code,
@@ -79,24 +45,21 @@ pub(crate) struct RequestInput {
     pub tenant_request_meta: TenantRequestMeta,
 }
 
-/// Mutable processing state populated incrementally by steps.
+/// `worker_selection` sets both the worker and its `/v1beta/interactions` URL.
 #[derive(Default)]
 pub(crate) struct ProcessingState {
-    /// Selected upstream worker (set by `WorkerSelection`).
     pub worker: Option<Arc<dyn ExternalWorker>>,
 
-    /// Upstream URL: `{worker.url()}/v1beta/interactions` (set by `WorkerSelection`).
     pub upstream_url: Option<String>,
 
-    /// JSON payload to POST upstream (set by `RequestBuilding`, mutated on tool-loop resume).
+    /// `request_building` sets the POST body. Resuming after tool calls would update it.
     pub payload: Option<Value>,
 
-    /// Latest upstream response JSON (set by execution steps).
+    /// Latest response JSON from an execution step.
     pub upstream_response: Option<Value>,
 }
 
 impl RequestContext {
-    /// Create a new `RequestContext` in the `SelectWorker` state.
     pub fn new(
         original_request: Arc<InteractionsRequest>,
         headers: Option<HeaderMap>,

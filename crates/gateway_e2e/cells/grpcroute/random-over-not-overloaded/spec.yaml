@@ -1,0 +1,9 @@
+# A random pick over the workers the overload filter leaves.
+apiVersion: smg.policy/v1
+profiles:
+  draw:
+    filter: [healthy, not-overloaded]
+    pick: random
+bindings:
+  - match: { model: "*" }
+    profile: draw
