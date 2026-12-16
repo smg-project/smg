@@ -76,11 +76,11 @@ impl EngineOutput for EngineCoreOutput {
 /// How the engine of a connection reads the prompt token ids of an
 /// add-request, told by the release its ready response reports
 /// ([`EngineCoreReadyResponse::vllm_version`]). The add-request of 0.31 to
-/// 0.34 was read against the engine's source, where nothing else this client
+/// 0.35 was read against the engine's source, where nothing else this client
 /// writes differs but a filled adapter request (see [`lora::LoraRequest`]);
 /// an older release, and a version that names none, keep the list every
-/// engine has been sent so far. A release above 0.34 is sent the array of
-/// 0.34, and warned about as its engine connects.
+/// engine has been sent so far. A release above 0.35 is sent the array of
+/// 0.34 and 0.35, and warned about as its engine connects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VllmLayout {
     /// A list of integers: every release before 0.34.
@@ -93,7 +93,7 @@ pub enum VllmLayout {
 
 impl VllmLayout {
     /// The newest release whose add-request this client was read against.
-    const NEWEST_READ: (u32, u32) = (0, 34);
+    const NEWEST_READ: (u32, u32) = (0, 35);
 
     /// The release `version` names by its first two parts between dots, each
     /// a number (`0.34.0rc1` names 0.34). `None` for a version that names no
@@ -492,8 +492,8 @@ mod tests {
         assert!(frames.is_empty());
     }
 
-    /// A release above the newest this client was read against is not
-    /// refused: its engine connects and is sent the bytes of 0.34.
+    /// A release above 0.34 is not refused: its engine connects and is sent
+    /// the bytes of 0.34.
     #[test]
     fn a_release_above_0_34_connects_and_is_sent_the_array_of_0_34() {
         let request = EngineCoreRequest {

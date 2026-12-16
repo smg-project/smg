@@ -67,7 +67,7 @@ pub(super) fn standby_reading_stream(lease: &MemoryLease, lag: &Arc<Lag>) -> (El
     let ahead = Duration::from_secs(3_600);
     let mut standby = standby_reading(lease, lag);
     let read = Arc::clone(lag);
-    standby.unsynced_at(move |at| read.unsynced_at(at - ahead));
+    standby.unsynced_at(move |at| read.follows().then(|| read.unsynced_at(at - ahead)));
     (standby, lag.origin + ahead)
 }
 

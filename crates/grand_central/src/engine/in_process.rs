@@ -4264,9 +4264,9 @@ impl Loaded<'_, '_> {
                     counted,
                     &lends,
                     unread,
-                    // An admission's road reads off the call's request
-                    // whether the decision is its first ask, and the
-                    // ticket its host hands back.
+                    // The decision reads off the call's request whether its
+                    // controller passed it, and an admission's road whether it
+                    // is its first ask and the ticket its host hands back.
                     late,
                     answer,
                 );
