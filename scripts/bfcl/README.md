@@ -97,11 +97,11 @@ a GitHub Actions matrix — one leg per model, `fail-fast: false`, each on its o
 - `8-gpu-mi300x` (AMD Instinct MI300X; label overridable with the repo variable
   `SMG_RUNNER_AMD_GPU_8`) — `gpt-oss-amd` and `qwen3.8-amd`: the H100 legs'
   models and parsers, TP=1 per arm, both arms concurrent on GPUs 0 and 1. The
-  legs run in vLLM's ROCm image of the same CI pin
-  (`vllm/vllm-openai-rocm:v0.31.0`, set up by
-  `scripts/ci_setup_vllm_rocm_image.sh`), so an AMD leg and its H100 counterpart
-  differ only in hardware, and the runner needs only Docker and the GPUs, not a
-  particular ROCm release. These legs need an AMD-provided self-hosted runner
+  legs run in vLLM's ROCm image, held at `vllm/vllm-openai-rocm:v0.31.0` (set up
+  by `scripts/ci_setup_vllm_rocm_image.sh`) while the H100 legs run the CUDA pin
+  in `scripts/ci_install_vllm.sh`, so an AMD leg and its H100 counterpart differ
+  in hardware and in vLLM release. The runner needs only Docker and the GPUs, not
+  a particular ROCm release. These legs need an AMD-provided self-hosted runner
   and `SMG_RUN_AMD_BFCL=true`, including explicit `workflow_dispatch` requests.
   With that gate enabled, `SMG_RUN_AMD_LEGS=true` selects AMD automatically;
   otherwise a dispatch must ask for it with `only` or `hardware: amd`.
@@ -151,8 +151,9 @@ A leg whose model the pinned vLLM release (`scripts/ci_install_vllm.sh`) cannot 
 sets `vllm_commit` + `vllm_version` in its matrix entry; the job then swaps in that
 per-commit main wheel from `wheels.vllm.ai/<commit>` for **both** arms (the A/B stays
 engine-identical). `deepseek-v4.1` takes vLLM 0.35.0's wheel, the first release whose
-encoder matches the 1214 checkpoint's, and `glm-5.3-flash` a main wheel; drop the keys
-once the CI pin reaches them. The AMD legs
+encoder matches the 1214 checkpoint's, and `glm-5.3-flash` a main wheel; drop a leg's
+keys once the CI pin carries what it needs and the leg has run on the pin (the pin
+is now 0.35.0, so `deepseek-v4.1`'s keys can go after its next clean run). The AMD legs
 cannot take these wheels (they are CUDA builds); an AMD leg sets its own `image` instead.
 
 ## Gotchas discovered while bringing this up (read before debugging)
