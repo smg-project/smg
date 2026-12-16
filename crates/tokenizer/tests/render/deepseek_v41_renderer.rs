@@ -123,6 +123,54 @@ fn as_the_generator_folded(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// `text`, a recorded prompt, with each line of its tools sections written
+/// as DeepSeek's API writes it: `name`, `description` (`""` when absent or
+/// null) and `parameters` (`{}` when absent or null), in that order and
+/// nothing else. The renderer writes the API's line where the checkpoint's
+/// `encoding.py` wrote the function object whole: the one place where it
+/// departs from the recordings. Each value keeps its recorded spelling.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a recorded tool line that is not JSON is a loud failure"
+)]
+fn with_the_apis_tool_lines(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    use serde_json::value::RawValue;
+
+    const SECTION: &str = "### Available Tool Schemas\n\n";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SECTION) {
+        let (before, section) = rest.split_at(at + SECTION.len());
+        out.push_str(before);
+        let end = section.find("\n\n").unwrap_or(section.len());
+        for (index, line) in section[..end].split('\n').enumerate() {
+            let fields: HashMap<String, &RawValue> =
+                serde_json::from_str(line).expect("a recorded tool line is a JSON object");
+            let field = |key: &str| {
+                fields
+                    .get(key)
+                    .map(|raw| raw.get())
+                    .filter(|raw| *raw != "null")
+            };
+            if index > 0 {
+                out.push('\n');
+            }
+            let _ = write!(
+                out,
+                "{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                field("name").unwrap_or("null"),
+                field("description").unwrap_or("\"\""),
+                field("parameters").unwrap_or("{}"),
+            );
+        }
+        rest = &section[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The template kwargs the gateway forwards for a case. `reasoning_effort`
 /// is passed exactly as recorded (an effort name or an integer budget, which
 /// the renderer refuses) and omitted when the fixture has none.
@@ -185,8 +233,10 @@ fn load(dir: &Path) -> HuggingFaceTokenizer {
 }
 
 /// Byte-level and token-id parity with the reference encoder, case by case:
-/// the rendered text equals the fixture text, the renderer reports a flat
-/// encode, and encoding that text yields the recorded ids. Each case renders
+/// the rendered text equals the fixture text with its tool lines as
+/// DeepSeek's API writes them (`with_the_apis_tool_lines`), the renderer
+/// reports a flat encode, and encoding the fixture text yields the recorded
+/// ids. Each case renders
 /// through the tokenizer files beside the encoder table of the revision that
 /// recorded it. Thinking-mode cases with a native effort name render again
 /// without the `thinking` kwarg and must reproduce the text. A case recorded
@@ -302,8 +352,9 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
         }
 
         let rendered = render(&kwargs);
+        let expected_text = with_the_apis_tool_lines(&case.text);
         assert_eq!(
-            rendered.text, case.text,
+            rendered.text, expected_text,
             "case {name}: text differs from the reference encoder (oracle {:?})",
             case.oracle
         );
@@ -325,14 +376,16 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
             without_toggle.remove("thinking");
             assert_eq!(
                 render(&without_toggle).text,
-                case.text,
+                expected_text,
                 "case {name}: a native effort name alone must switch thinking on"
             );
             effort_name_second_renders += 1;
         }
 
+        // The recorded ids are those of the recorded text, which the render
+        // equals but for the tool lines.
         let encoded = tok
-            .encode(&rendered.text, false)
+            .encode(&case.text, false)
             .unwrap_or_else(|e| panic!("case {name}: encode failed: {e}"));
         assert_eq!(
             encoded.token_ids(),

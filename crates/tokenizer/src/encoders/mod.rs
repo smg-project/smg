@@ -24,6 +24,9 @@ pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
 
+#[cfg(test)]
+pub(crate) use deepseek_common::with_the_apis_tool_lines;
+
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
 /// allow_special }`; the DeepSeek reference's special ranges). Each backend

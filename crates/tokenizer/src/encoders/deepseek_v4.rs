@@ -26,7 +26,7 @@ use super::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, encode_arguments_to_dsml,
         find_last_user_index, merge_tool_messages, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
-        task_sp_token, to_json, tool_schemas, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
+        task_sp_token, to_json, DsmlTags, IncomingBlocks, Turn, KEPT_ROLES,
     },
     RendererProfile,
 };
@@ -146,7 +146,7 @@ const REASONING_EFFORT_BEYOND_MAXIMUM: &str = "Reasoning Effort: Beyond maximum 
 /// Mirrors V4's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name (`tool_calls`, not `function_calls` like V3.2) and bare tags.
 fn render_tools(tools: &[&Value]) -> String {
-    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
+    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, tools)
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +626,25 @@ mod tests {
         object_arguments_render_one_parameter_per_key_through(
             |msgs| encode_messages(msgs, ThinkingMode::Chat, &EncodeParams::default()),
             "parameter",
+        );
+    }
+
+    /// Each tool is written as DeepSeek's API writes it, not as the
+    /// checkpoint's script does: `name`, `description` (`""` when absent or
+    /// null) and `parameters` (`{}` when absent or null), in that order, with
+    /// no `strict` and no other key.
+    #[test]
+    fn a_tool_is_written_as_deepseeks_api_writes_it() {
+        use super::super::deepseek_common::{
+            tool_lines_through, TOOL_LINES_AS_THE_API_WRITES_THEM,
+        };
+        assert_eq!(
+            tool_lines_through(|msgs| encode_messages(
+                msgs,
+                ThinkingMode::Chat,
+                &EncodeParams::default()
+            )),
+            TOOL_LINES_AS_THE_API_WRITES_THEM
         );
     }
     /// A system message after the first renders as the serving engine's copy

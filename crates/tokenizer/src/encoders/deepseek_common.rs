@@ -14,11 +14,17 @@
 //! V3.2's tool-message handling, drop-thinking role set, DSML argument
 //! rendering and tools template are different algorithms and texts under
 //! some of the same names; they stay in `deepseek_v32.rs`.
+//!
+//! The V4 family's tool lines follow DeepSeek's API, not the checkpoints'
+//! `encoding.py`: each tool is written as the API writes it
+//! (`push_tool_line`), where the script writes the function object whole.
+//! V3.2, which the API does not serve, keeps the script's line
+//! (`tool_schemas`).
 
 use std::{borrow::Cow, fmt::Write as _, sync::OnceLock};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use thiserror::Error;
 
 use super::{
@@ -612,8 +618,8 @@ pub(super) fn text<'m>(msg: &'m Value, key: &str) -> &'m str {
     msg.get(key).and_then(|v| v.as_str()).unwrap_or("")
 }
 
-/// The tool schemas as the tools templates take them: each tool's JSON, one
-/// per line.
+/// The tool schemas as V3.2's tools template takes them: each tool's JSON,
+/// one per line, as its `encoding.py` writes them.
 pub(super) fn tool_schemas(tools: &[&Value]) -> String {
     let schemas: Vec<String> = tools.iter().copied().map(to_json).collect();
     schemas.join("\n")
@@ -628,8 +634,16 @@ pub(super) fn has_tools(msg: &Value) -> bool {
 
 /// The V4 family's `TOOLS_TEMPLATE`, one text for both dialects: `block` is
 /// the tool-calls block name (`tool_calls` for V4, ` calls` for V4.1) and
-/// `tags` the invoke and parameter tags, around the `tool_schemas` lines.
-pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tool_schemas: &str) -> String {
+/// `tags` the invoke and parameter tags, around one line per tool of `tools`
+/// (`push_tool_line`).
+pub(super) fn render_v4_tools_template(block: &str, tags: &DsmlTags, tools: &[&Value]) -> String {
+    let mut tool_schemas = String::new();
+    for (index, function) in tools.iter().enumerate() {
+        if index > 0 {
+            tool_schemas.push('\n');
+        }
+        push_tool_line(&mut tool_schemas, function);
+    }
     let dsml = DSML;
     let invoke = tags.invoke;
     let parameter = tags.parameter;
@@ -663,6 +677,45 @@ Otherwise, output directly after {tend} with tool calls or final response.
 You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 "
     )
+}
+
+/// One tool's line in a V4 or V4.1 tools section, as DeepSeek's API writes
+/// it: the function's `name`, its `description` (`""` when absent or null)
+/// and its `parameters` (`{}` when absent or null), in that order, and no
+/// other key. The checkpoints' `encoding.py` writes the function object
+/// whole instead, as V3.2's line still does (`tool_schemas`). The API's own
+/// request conversion writes this line
+/// (<https://github.com/sgl-project/deepseek-recipe/blob/c925f6e495dde0e76cf098c4db5b76626da01e55/deepseek-recipe-encoding/src/v4/mod.rs#L45-L52>),
+/// and the live API agrees on both versions (`/chat/completions`):
+/// - a tool with `"strict": false` counts 244 prompt tokens on V4.1 and 253
+///   on V4, where the line with the flag counts 249 and 258 (2026-12-15);
+/// - a tool without a description counts 242 and 251, where the line
+///   without the empty description counts 238 and 247 (2026-12-15);
+/// - a function's `response` key leaves the count at 272 and 281, the count
+///   without it (2026-12-16).
+///
+/// Asked to copy back a tool declared without parameters, both models write
+/// `"parameters": {}` (2026-12-15); `{}` and `null` count the same.
+fn push_tool_line(out: &mut String, function: &Value) {
+    /// The line's fields in the API's order, borrowed from the function:
+    /// serialized in one pass, as the whole object was.
+    #[derive(serde::Serialize)]
+    struct ToolLine<'a> {
+        name: &'a Value,
+        description: &'a Value,
+        parameters: &'a Value,
+    }
+    let (null, no_description, no_parameters) = (
+        Value::Null,
+        Value::String(String::new()),
+        Value::Object(Map::new()),
+    );
+    let field = |key: &str| function.get(key).filter(|value| !value.is_null());
+    out.push_str(&json_dumps::to_string(&ToolLine {
+        name: function.get("name").unwrap_or(&null),
+        description: field("description").unwrap_or(&no_description),
+        parameters: field("parameters").unwrap_or(&no_parameters),
+    }));
 }
 
 /// The tools template and the response format a system or developer turn
@@ -737,6 +790,89 @@ pub(super) fn object_arguments_render_one_parameter_per_key_through<F, E>(
         assert!(out.contains(&line), "{line} is not in {out}");
     }
 }
+
+/// The tool lines `encode` writes for one system turn's tools, the lines of
+/// the prompt that open a JSON object. The tools list their keys in another
+/// order than the API's line: `strict` set both ways, a `response` key beside
+/// the schema, and a description and parameters that are absent or null.
+#[cfg(test)]
+pub(super) fn tool_lines_through<F, E>(encode: F) -> Vec<String>
+where
+    F: FnOnce(&[Value]) -> Result<String, E>,
+    E: std::fmt::Debug,
+{
+    let msgs = [
+        json!({ "role": "system", "content": "", "tools": [
+            { "type": "function", "function": {
+                "parameters": { "type": "object", "properties": { "city": { "type": "string" } } },
+                "strict": true,
+                "description": "Get the weather.",
+                "response": { "type": "object" },
+                "name": "get_weather" } },
+            { "type": "function", "function": { "name": "get_time", "strict": false } },
+            { "type": "function", "function": {
+                "name": "ping", "description": null, "parameters": null } },
+        ] }),
+        json!({ "role": "user", "content": "hi" }),
+    ];
+    let out = encode(&msgs).unwrap();
+    out.lines()
+        .filter(|line| line.starts_with('{'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `text`, a prompt a checkpoint's `encoding.py` recorded, with each line of
+/// its tools sections written as DeepSeek's API writes it, as the V4 and
+/// V4.1 renderers write it in its place (`push_tool_line`): the one place
+/// where they depart from the recordings, which keep the script's lines.
+/// Each value keeps its recorded spelling.
+#[cfg(test)]
+pub(crate) fn with_the_apis_tool_lines(text: &str) -> String {
+    use std::collections::HashMap;
+
+    use serde_json::value::RawValue;
+
+    const SECTION: &str = "### Available Tool Schemas\n\n";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SECTION) {
+        let (before, section) = rest.split_at(at + SECTION.len());
+        out.push_str(before);
+        let end = section.find("\n\n").unwrap_or(section.len());
+        for (index, line) in section[..end].split('\n').enumerate() {
+            let fields: HashMap<String, &RawValue> = serde_json::from_str(line).unwrap();
+            let field = |key: &str| {
+                fields
+                    .get(key)
+                    .map(|raw| raw.get())
+                    .filter(|raw| *raw != "null")
+            };
+            if index > 0 {
+                out.push('\n');
+            }
+            let _ = write!(
+                out,
+                "{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                field("name").unwrap_or("null"),
+                field("description").unwrap_or("\"\""),
+                field("parameters").unwrap_or("{}"),
+            );
+        }
+        rest = &section[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The lines DeepSeek's API writes for `tool_lines_through`'s tools: the V4
+/// and V4.1 renderers' (`push_tool_line`).
+#[cfg(test)]
+pub(super) const TOOL_LINES_AS_THE_API_WRITES_THEM: [&str; 3] = [
+    r#"{"name": "get_weather", "description": "Get the weather.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}"#,
+    r#"{"name": "get_time", "description": "", "parameters": {}}"#,
+    r#"{"name": "ping", "description": "", "parameters": {}}"#,
+];
 
 #[cfg(test)]
 mod tests {

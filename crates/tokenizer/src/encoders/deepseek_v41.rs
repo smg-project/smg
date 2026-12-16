@@ -32,8 +32,8 @@ use super::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, has_tools,
         merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
-        task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
-        IncomingBlocks, Turn, KEPT_ROLES,
+        task_sp_token, text, to_json, tools_from_openai_format, DsmlTags, IncomingBlocks, Turn,
+        KEPT_ROLES,
     },
     truthy, RendererProfile,
 };
@@ -266,7 +266,7 @@ fn render_reasoning_effort(
 /// Mirrors V4.1's `TOOLS_TEMPLATE`: the V4 family's text with this dialect's
 /// block name and spaced tags.
 fn render_tools(tools: &[&Value]) -> String {
-    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, &tool_schemas(tools))
+    render_v4_tools_template(TOOL_CALLS_BLOCK_NAME, &DSML_TAGS, tools)
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,7 +1311,8 @@ mod tests {
     /// Acceptance oracle: every prompt recorded from the reference encoder,
     /// under the effort table of the revision that recorded it (the file's
     /// `revision` for the cases without an `encoder_revision` of their own,
-    /// its `current_revision` for the others).
+    /// its `current_revision` for the others), with its tool lines as
+    /// DeepSeek's API writes them (`with_the_apis_tool_lines`).
     #[test]
     fn render_fixtures_match_recorded_text() {
         const FIXTURES: &str =
@@ -1386,12 +1387,12 @@ mod tests {
             };
 
             let out = encode_messages(&messages, thinking_mode, &encode_params).unwrap();
-            let expected = case["text"].as_str().unwrap();
+            let expected = super::super::with_the_apis_tool_lines(case["text"].as_str().unwrap());
             assert_eq!(
                 out,
                 expected,
                 "case {name}\n{}",
-                diff_excerpt(expected, &out)
+                diff_excerpt(&expected, &out)
             );
         }
     }
@@ -1442,6 +1443,21 @@ mod tests {
         object_arguments_render_one_parameter_per_key_through(
             |msgs| encode_messages(msgs, ThinkingMode::Chat, &params(None)),
             " parameter",
+        );
+    }
+
+    /// Each tool is written as DeepSeek's API writes it, not as the
+    /// checkpoint's script does: `name`, `description` (`""` when absent or
+    /// null) and `parameters` (`{}` when absent or null), in that order, with
+    /// no `strict` and no other key.
+    #[test]
+    fn a_tool_is_written_as_deepseeks_api_writes_it() {
+        use super::super::deepseek_common::{
+            tool_lines_through, TOOL_LINES_AS_THE_API_WRITES_THEM,
+        };
+        assert_eq!(
+            tool_lines_through(|msgs| encode_messages(msgs, ThinkingMode::Chat, &params(None))),
+            TOOL_LINES_AS_THE_API_WRITES_THEM
         );
     }
 
