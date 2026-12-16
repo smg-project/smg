@@ -570,8 +570,9 @@ fn twice_negated(negation: &Value) -> Option<&Value> {
     inner.as_object()?.keys().all(plain).then_some(inner)
 }
 
-/// The one member of a join beside which a schema asserts nothing, and which
-/// therefore means the same as the schema, whichever join holds it.
+/// The one member of a join, or the schema a `not` of a `not` negates,
+/// beside which a schema asserts nothing, and which therefore means the same
+/// as the schema.
 fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
     let mut asserted = schema.iter().filter(|(key, _)| !annotation(key));
     match (asserted.next(), asserted.next()) {
@@ -580,6 +581,16 @@ fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
         {
             match list.as_slice() {
                 [member] => Some(member),
+                _ => None,
+            }
+        }
+        // A negation with its own `$id` would move the base of what it negates.
+        (Some((key, Value::Object(negation))), None)
+            if key == "not" && !negation.contains_key("$id") =>
+        {
+            let mut asserted = negation.iter().filter(|(key, _)| !annotation(key));
+            match (asserted.next(), asserted.next()) {
+                (Some((key, negated)), None) if key == "not" => Some(negated),
                 _ => None,
             }
         }
@@ -854,7 +865,6 @@ fn patterns(part: &Keywords) -> Option<&Keywords> {
         .filter(|map| !map.is_empty())
 }
 
-/// The keywords `object_fields` takes from a part about its names.
 /// Whether a schema asserts no more than a least number of items. Such a
 /// schema rules out no child of a value that must exist: every longer value
 /// it allowed stays.
@@ -871,6 +881,7 @@ fn only_raises_a_length(schema: &Value, dialect: Dialect) -> bool {
     }
 }
 
+/// The keywords `object_fields` takes from a part about its names.
 fn names_part_keyword(word: &str, dialect: Dialect) -> bool {
     matches!(word, "required" | "minProperties" | "maxProperties")
         || matches!(

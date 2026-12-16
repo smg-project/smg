@@ -2071,6 +2071,11 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"type": "array", "minItems": 1,
+                   "prefixItems": [{"not": {"not": {"$ref": "#"}}}]}),
+            true,
+        ),
+        (
             json!({"type": "array", "not": {"not": {"maxItems": 0}},
                    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
             false,
