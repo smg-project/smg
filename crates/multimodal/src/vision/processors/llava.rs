@@ -65,15 +65,57 @@ pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 /// CLIP normalization std values used by LLaVA models.
 pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
+/// Minimum per-image pixel count for non-square or non-multiple-of-16
+/// `bfloat16` images to use the flat 16-pixel AVX2 plane formula
+/// (`PatchFormula::write_planes`): one full vector step beats both per-pixel
+/// scalar rounding and a stack table walk on time and instruction count.
+const FORMULA_PLANES_MIN_PIXELS: usize = 16;
+
 /// Maximum batch pixel count written directly from `LlavaTransforms::table`
-/// for `bfloat16` (above this, converting the 768-entry stack table once in a
-/// vectorizable loop beats per-pixel scalar rounding).
+/// for `bfloat16` when the vector formula is unavailable or the image is
+/// smaller than [`FORMULA_PLANES_MIN_PIXELS`].
 const DIRECT_BF16_MAX_PIXELS: usize = 64;
 
 /// Maximum batch pixel count written directly from `LlavaTransforms::table`
-/// for `float16`: at 256 pixels (768 channels) or fewer, per-pixel conversion
-/// does no more conversions than populating a 768-entry stack table.
-const DIRECT_F16_MAX_PIXELS: usize = 256;
+/// for `float16`: up to 296 pixels, per-pixel conversion beats building and
+/// reading back a 768-entry stack table on both instruction count and wall
+/// time; from 297 pixels the packed table road is cheaper.
+const DIRECT_F16_MAX_PIXELS: usize = 296;
+
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WireRoadCounts {
+    formula_patches: usize,
+    formula_planes: usize,
+    direct: usize,
+    u16_table: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WIRE_ROAD_COUNTS: std::cell::Cell<WireRoadCounts> = const {
+        std::cell::Cell::new(WireRoadCounts {
+            formula_patches: 0,
+            formula_planes: 0,
+            direct: 0,
+            u16_table: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn record_wire_road(update: impl FnOnce(&mut WireRoadCounts)) {
+    WIRE_ROAD_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        update(&mut counts);
+        cell.set(counts);
+    });
+}
+
+#[cfg(test)]
+fn take_wire_road_counts() -> WireRoadCounts {
+    WIRE_ROAD_COUNTS.with(|cell| cell.replace(WireRoadCounts::default()))
+}
 
 /// The reference processor's default grid pinpoints, `[[336, 672], [672, 336],
 /// [672, 672], [1008, 336], [336, 1008]]` as `[height, width]`, here as
@@ -710,6 +752,8 @@ impl LlavaProcessor {
                 });
             }
             if let Some(slot) = slots.next() {
+                #[cfg(test)]
+                record_wire_road(|c| c.formula_patches += 1);
                 let (_, _, raw) = rgb_bytes(&prepared);
                 formula.write(slot, &raw, &grid);
             }
@@ -717,10 +761,11 @@ impl LlavaProcessor {
         Ok(())
     }
 
-    // Keep the three per-image loops (`write_wire_images_by_formula`,
-    // `write_wire_images_direct`, `write_wire_images_by_table`) separate:
-    // unifying them behind a closure helper grew `write_wire_images_by_formula`
-    // by 496 bytes (+323 bytes across the three) and added +6 instructions on
+    // Keep the four per-image loops (`write_wire_images_by_formula`,
+    // `write_wire_images_direct`, `write_wire_images_by_formula_planes`,
+    // `write_wire_images_by_table`) separate: unifying the per-image loops
+    // behind a closure helper grew `write_wire_images_by_formula` by 496 bytes
+    // (+323 bytes across the three earlier loops) and added +6 instructions on
     // `336x336` `bfloat16` (b1) and +7 on `336x336` `float32` (b10).
 
     /// Writes each image's `[3, h, w]` planes directly from
@@ -751,6 +796,8 @@ impl LlavaProcessor {
             }
             if image_bytes > 0 {
                 if let Some(slot) = slots.next() {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.direct += 1);
                     let (_, _, raw) = rgb_bytes(&prepared);
                     let (rgb, _) = raw.as_chunks::<3>();
                     if !WireWriter::write_planes_from_table(
@@ -769,38 +816,22 @@ impl LlavaProcessor {
         Ok(())
     }
 
-    /// Writes each image's `[3, h, w]` planes into `wire` in one pass over its
-    /// RGB bytes. `Float32` and small `bfloat16`/`float16` batches convert per
-    /// pixel directly from `self.transforms.table`; larger 16-bit batches
-    /// populate a 1,536-byte stack table once with no heap allocation.
+    /// Writes each image's `[3, h, w]` `bfloat16` planes directly into `wire`
+    /// through `formula` for non-square or non-multiple-of-16 shapes of at
+    /// least [`FORMULA_PLANES_MIN_PIXELS`] pixels, using 16-pixel vector steps
+    /// across the image's contiguous RGB bytes with at most one tail step per
+    /// image. Out of line so [`Self::write_wire_images_by_formula`] stays
+    /// unchanged.
     #[inline(never)]
-    fn write_wire_images_by_table(
+    fn write_wire_images_by_formula_planes(
         &self,
         images: &[&DynamicImage],
         first: Cow<'_, DynamicImage>,
         (w, h): (u32, u32),
         wire: &mut [u8],
         image_bytes: usize,
-        dtype: EncoderDtype,
+        formula: &PatchFormula,
     ) -> Result<(), TransformError> {
-        let total_pixels = images
-            .len()
-            .saturating_mul(w as usize)
-            .saturating_mul(h as usize);
-        let direct = match dtype {
-            EncoderDtype::Float32 => true,
-            EncoderDtype::BFloat16 => total_pixels <= DIRECT_BF16_MAX_PIXELS,
-            EncoderDtype::Float16 => total_pixels <= DIRECT_F16_MAX_PIXELS,
-            EncoderDtype::Uint8 => false,
-        };
-        if direct {
-            return self.write_wire_images_direct(images, first, (w, h), wire, image_bytes, dtype);
-        }
-        let Some(tables) = WireWriter::u16_table(&self.transforms.table, dtype) else {
-            return Err(TransformError::ShapeError(format!(
-                "unsupported LLaVA wire dtype {dtype}"
-            )));
-        };
         let mut first = Some(first);
         let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
         for image in images {
@@ -817,6 +848,79 @@ impl LlavaProcessor {
             }
             if image_bytes > 0 {
                 if let Some(slot) = slots.next() {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.formula_planes += 1);
+                    let (_, _, raw) = rgb_bytes(&prepared);
+                    formula.write_planes(slot, &raw);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes each image's `[3, h, w]` planes into `wire` in one pass over its
+    /// RGB bytes. Non-formula `bfloat16` images of at least
+    /// [`FORMULA_PLANES_MIN_PIXELS`] pixels use the vector plane formula when
+    /// available; `Float32` and small `bfloat16`/`float16` batches convert per
+    /// pixel directly from `self.transforms.table`; larger 16-bit table batches
+    /// populate a 1,536-byte stack table in place with no heap allocation.
+    #[inline(never)]
+    fn write_wire_images_by_table(
+        &self,
+        images: &[&DynamicImage],
+        first: Cow<'_, DynamicImage>,
+        (w, h): (u32, u32),
+        wire: &mut [u8],
+        image_bytes: usize,
+        dtype: EncoderDtype,
+    ) -> Result<(), TransformError> {
+        let image_pixels = (w as usize).saturating_mul(h as usize);
+        if dtype == EncoderDtype::BFloat16 && image_pixels >= FORMULA_PLANES_MIN_PIXELS {
+            if let Some(formula) = &self.transforms.patch_formula {
+                return self.write_wire_images_by_formula_planes(
+                    images,
+                    first,
+                    (w, h),
+                    wire,
+                    image_bytes,
+                    formula,
+                );
+            }
+        }
+        let total_pixels = images.len().saturating_mul(image_pixels);
+        let direct = match dtype {
+            EncoderDtype::Float32 => true,
+            EncoderDtype::BFloat16 => total_pixels <= DIRECT_BF16_MAX_PIXELS,
+            EncoderDtype::Float16 => total_pixels <= DIRECT_F16_MAX_PIXELS,
+            EncoderDtype::Uint8 => false,
+        };
+        if direct {
+            return self.write_wire_images_direct(images, first, (w, h), wire, image_bytes, dtype);
+        }
+        let mut tables = [[0u16; 256]; 3];
+        if !WireWriter::fill_u16_table(&mut tables, &self.transforms.table, dtype) {
+            return Err(TransformError::ShapeError(format!(
+                "unsupported LLaVA wire dtype {dtype}"
+            )));
+        }
+        let mut first = Some(first);
+        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+        for image in images {
+            let prepared = match first.take() {
+                Some(prepared) => prepared,
+                None => self.prepared_image(image)?,
+            };
+            let (pw, ph) = prepared.dimensions();
+            if (pw, ph) != (w, h) {
+                return Err(TransformError::InvalidShape {
+                    expected: format!("[3, {h}, {w}]"),
+                    actual: vec![3, ph as usize, pw as usize],
+                });
+            }
+            if image_bytes > 0 {
+                if let Some(slot) = slots.next() {
+                    #[cfg(test)]
+                    record_wire_road(|c| c.u16_table += 1);
                     let (_, _, raw) = rgb_bytes(&prepared);
                     let (rgb, _) = raw.as_chunks::<3>();
                     WireWriter::write_u16_planes(slot, rgb, &tables);
@@ -4188,8 +4292,11 @@ mod tests {
         assert_llava_wire_matches_float_tensor(&square, &[&a, &b, &c], "square batch 3");
         assert_llava_wire_matches_float_tensor(&pad, &[&a, &b, &c], "pad batch 3");
 
-        // Non-formula shapes (rectangular and non-multiple-of-16 sides) take
-        // the table road and still match bit for bit.
+        // Shapes outside the square patch-formula road (rectangular and
+        // non-multiple-of-16 sides) dispatch through `write_wire_images_by_table`
+        // (plane formula for >= 16 px bfloat16 when AVX2 is available, direct
+        // for float32 / <= 64 px bfloat16 / <= 296 px float16, packed u16 table
+        // above those limits) and still match bit for bit.
         let has_formula = square.transforms.patch_formula.is_some();
         assert_eq!(
             square.uses_patch_formula(336, 336, EncoderDtype::BFloat16),
@@ -4213,17 +4320,20 @@ mod tests {
                 &format!("passthrough {w}x{h}"),
             );
         }
-        // Multi-image batches straddling the direct-vs-table pixel thresholds
-        // (`DIRECT_BF16_MAX_PIXELS = 64` and `DIRECT_F16_MAX_PIXELS = 256`).
-        let px8 = lcg_rgb_image(8, 8, 54);
+        // Multi-image batches straddling the direct-vs-table thresholds
+        // (`DIRECT_BF16_MAX_PIXELS` without a formula; `DIRECT_F16_MAX_PIXELS`
+        // in float16: 128 px direct, 512 px packed table).
+        let px8_a = lcg_rgb_image(8, 8, 54);
+        let px8_b = lcg_rgb_image(8, 8, 55);
         assert_llava_wire_matches_float_tensor(
             &passthrough,
-            &[&px8, &px8],
+            &[&px8_a, &px8_b],
             "passthrough 8x8 batch 2 (128 px)",
         );
+        let one_step_b = lcg_rgb_image(16, 16, 56);
         assert_llava_wire_matches_float_tensor(
             &passthrough,
-            &[&one_step, &one_step],
+            &[&one_step, &one_step_b],
             "passthrough 16x16 batch 2 (512 px)",
         );
         // Empty spatial dimension (0x16 with resize and crop disabled) succeeds.
@@ -4231,10 +4341,11 @@ mod tests {
         assert_llava_wire_matches_float_tensor(&passthrough, &[&zero], "zero width");
     }
 
-    /// Every byte value `0..=255` of every channel through both the formula
-    /// road (336x336) and the table road (15x18, and 336x336 with no formula),
-    /// plus processors with custom normalizations and disabled rescale or
-    /// normalize.
+    /// Every byte value `0..=255` of every channel through every wire road:
+    /// square patch formula (`336x336` bfloat16), plane formula and direct
+    /// (`15x18` = 270 px), packed `u16` table (`17x18` = 306 px float16, and
+    /// `336x336` with no formula), plus processors with custom normalizations
+    /// and disabled rescale or normalize.
     #[test]
     fn llava_one_pass_wire_writes_every_byte_value_in_every_channel_and_custom_norm() {
         let ramp_image = |w: u32, h: u32| {
@@ -4246,7 +4357,8 @@ mod tests {
             DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw).unwrap())
         };
         let square_ramp = ramp_image(336, 336);
-        let odd_ramp = ramp_image(15, 18);
+        let direct_ramp = ramp_image(15, 18);
+        let table_ramp = ramp_image(17, 18);
 
         let configs = [
             (
@@ -4309,7 +4421,16 @@ mod tests {
         for (label, cfg) in &configs {
             let proc = LlavaProcessor::new().with_preprocessor_config(cfg);
             assert_llava_wire_matches_float_tensor(&proc, &[&square_ramp], &format!("{label} 336"));
-            assert_llava_wire_matches_float_tensor(&proc, &[&odd_ramp], &format!("{label} 15x18"));
+            assert_llava_wire_matches_float_tensor(
+                &proc,
+                &[&direct_ramp],
+                &format!("{label} 15x18"),
+            );
+            assert_llava_wire_matches_float_tensor(
+                &proc,
+                &[&table_ramp],
+                &format!("{label} 17x18"),
+            );
             if *label != "clip_passthrough" {
                 let other_bf16 = proc
                     .preprocess_wire(&[&square_ramp], EncoderDtype::BFloat16)
@@ -4601,13 +4722,13 @@ mod tests {
         // A later image whose emitted size matches the first's but whose own
         // preparation fails the decoder limit: sizes agree, so the wire is
         // reserved and then freed when the write loop's `prepared_image` arm
-        // refuses it (formula road for square bf16; table road for f16, f32,
-        // and non-square bf16).
+        // refuses it (patch-formula road for square bf16; plane-formula/table
+        // for non-square bf16, packed table for f16, and direct for f32).
         let thin = DynamicImage::new_rgb8(1, 1_586);
         assert_llava_wire_refusal_matches_float_tensor(
             &processor,
             &[&small_b, &thin],
-            "later image refused after wire reserved (default square: formula bf16 + table f16/f32)",
+            "later image refused after wire reserved (default square: formula bf16, table f16, direct f32)",
         );
         let rect_crop_cfg = PreProcessorConfig {
             crop_size: Some(std::collections::HashMap::from([
@@ -4620,7 +4741,7 @@ mod tests {
         assert_llava_wire_refusal_matches_float_tensor(
             &rect_crop,
             &[&small_b, &thin],
-            "later image refused after wire reserved (rectangular crop: table bf16/f16/f32)",
+            "later image refused after wire reserved (rectangular crop: plane-formula/table bf16, table f16, direct f32)",
         );
         static MATCH_REFUSAL_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&MATCH_REFUSAL_POOL, || {
@@ -4681,9 +4802,10 @@ mod tests {
         }
     }
 
-    /// All three per-image wire walks (`write_wire_images_by_formula`,
-    /// `write_wire_images_direct`, and `write_wire_images_by_table`) return the
-    /// exact `TransformError::InvalidShape` variant and text that `stack_batch`
+    /// All four per-image wire walks (`write_wire_images_by_formula`,
+    /// `write_wire_images_direct`, `write_wire_images_by_formula_planes`, and
+    /// `write_wire_images_by_table`) return the exact
+    /// `TransformError::InvalidShape` variant and text that `stack_batch`
     /// returns when a trailing image's prepared dimensions differ from the
     /// first image's.
     #[test]
@@ -4740,7 +4862,11 @@ mod tests {
             );
         }
 
-        // Table road (17x19 = 323 px > 256, rectangular so w != h, bfloat16 and float16).
+        // Plane-formula and packed-table roads via `write_wire_images_by_table`
+        // (17x19 = 323 px > DIRECT_F16_MAX_PIXELS, rectangular so w != h:
+        // bfloat16 delegates to `write_wire_images_by_formula_planes` when a
+        // formula is present and uses the packed table otherwise; float16 uses
+        // the packed table).
         let a17 = lcg_rgb_image(17, 19, 95);
         let b15 = lcg_rgb_image(15, 13, 96);
         let expected_table = passthrough.preprocess(&[&a17, &b15]).unwrap_err();
@@ -4761,12 +4887,12 @@ mod tests {
             assert_eq!(
                 std::mem::discriminant(&actual),
                 std::mem::discriminant(&expected_table),
-                "table road ({dtype})"
+                "table/plane-formula road ({dtype})"
             );
             assert_eq!(
                 actual.to_string(),
                 expected_table.to_string(),
-                "table road ({dtype})"
+                "table/plane-formula road ({dtype})"
             );
         }
     }
@@ -4834,5 +4960,132 @@ mod tests {
                 h.join().expect("worker thread");
             }
         });
+    }
+
+    /// Pins which writer road each LLaVA 1.5 wire class takes: square
+    /// multiples of 16 in `bfloat16` take the patch formula, non-formula
+    /// `bfloat16` images of at least 16 pixels take the flat plane formula
+    /// (never `write_u16_planes`), sub-16-pixel `bfloat16` and `float16` up to
+    /// 296 pixels take the direct table road, larger `float16` and no-formula
+    /// `bfloat16` take the packed `u16` table road, and `float32` takes direct.
+    #[test]
+    fn llava_wire_roads_pin_formula_planes_direct_and_u16_table() {
+        let cfg = PreProcessorConfig {
+            do_resize: Some(false),
+            do_center_crop: Some(false),
+            ..Default::default()
+        };
+        let passthrough = LlavaProcessor::new().with_preprocessor_config(&cfg);
+        let has_formula = passthrough.transforms.patch_formula.is_some();
+
+        let run = |proc: &LlavaProcessor, imgs: &[&DynamicImage], dtype: EncoderDtype| {
+            let _ = take_wire_road_counts();
+            let actual = proc
+                .preprocess_wire(imgs, dtype)
+                .expect("float wire")
+                .expect("wire ok")
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let counts = take_wire_road_counts();
+            let expected = proc
+                .preprocess(imgs)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert!(actual == expected, "bytes differ for {dtype}");
+            counts
+        };
+
+        if has_formula {
+            for side in [16u32, 336] {
+                let img = lcg_rgb_image(side, side, side);
+                let c = run(&passthrough, &[&img], EncoderDtype::BFloat16);
+                assert_eq!(c.formula_patches, 1, "{side}x{side} bf16: {c:?}");
+                assert_eq!(c.formula_planes, 0, "{side}x{side} bf16: {c:?}");
+                assert_eq!(c.u16_table, 0, "{side}x{side} bf16: {c:?}");
+            }
+            for (w, h) in [
+                (8u32, 8u32),
+                (64, 1),
+                (65, 1),
+                (256, 1),
+                (17, 17),
+                (33, 33),
+                (337, 337),
+                (320, 336),
+                (1000, 10),
+                (10, 1000),
+            ] {
+                let img = lcg_rgb_image(w, h, w * 31 + h);
+                let c = run(&passthrough, &[&img], EncoderDtype::BFloat16);
+                assert_eq!(c.formula_planes, 1, "{w}x{h} bf16: {c:?}");
+                assert_eq!(c.formula_patches, 0, "{w}x{h} bf16: {c:?}");
+                assert_eq!(c.direct, 0, "{w}x{h} bf16: {c:?}");
+                assert_eq!(c.u16_table, 0, "{w}x{h} bf16: {c:?}");
+            }
+            let img17_a = lcg_rgb_image(17, 17, 77);
+            let img17_b = lcg_rgb_image(17, 17, 78);
+            let img17_c = lcg_rgb_image(17, 17, 79);
+            let batch2 = run(&passthrough, &[&img17_a, &img17_b], EncoderDtype::BFloat16);
+            assert_eq!(batch2.formula_planes, 2, "17x17 b2 bf16: {batch2:?}");
+            assert_eq!(batch2.u16_table, 0, "17x17 b2 bf16: {batch2:?}");
+            let batch3 = run(
+                &passthrough,
+                &[&img17_a, &img17_b, &img17_c],
+                EncoderDtype::BFloat16,
+            );
+            assert_eq!(batch3.formula_planes, 3, "17x17 b3 bf16: {batch3:?}");
+            assert_eq!(batch3.u16_table, 0, "17x17 b3 bf16: {batch3:?}");
+        }
+
+        for (w, h) in [(1u32, 1u32), (3, 5)] {
+            let img = lcg_rgb_image(w, h, w * 13 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::BFloat16);
+            assert_eq!(c.direct, 1, "{w}x{h} bf16: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} bf16: {c:?}");
+        }
+
+        for (w, h) in [
+            (1u32, 1u32),
+            (65, 1),
+            (256, 1),
+            (257, 1),
+            (17, 17),
+            (296, 1),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 17 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float16);
+            assert_eq!(c.direct, 1, "{w}x{h} f16: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} f16: {c:?}");
+        }
+        for (w, h) in [
+            (297u32, 1u32),
+            (298, 1),
+            (299, 1),
+            (320, 1),
+            (512, 1),
+            (336, 336),
+            (337, 337),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 19 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float16);
+            assert_eq!(c.u16_table, 1, "{w}x{h} f16: {c:?}");
+            assert_eq!(c.direct, 0, "{w}x{h} f16: {c:?}");
+        }
+        for (w, h) in [(1u32, 1u32), (17, 17), (337, 337)] {
+            let img = lcg_rgb_image(w, h, w * 23 + h);
+            let c = run(&passthrough, &[&img], EncoderDtype::Float32);
+            assert_eq!(c.direct, 1, "{w}x{h} f32: {c:?}");
+            assert_eq!(c.u16_table, 0, "{w}x{h} f32: {c:?}");
+        }
+
+        let mut no_formula = passthrough.clone();
+        no_formula.transforms.patch_formula = None;
+        let img337 = lcg_rgb_image(337, 337, 99);
+        let c = run(&no_formula, &[&img337], EncoderDtype::BFloat16);
+        assert_eq!(c.u16_table, 1, "no-formula 337x337 bf16: {c:?}");
+        assert_eq!(c.formula_planes, 0, "no-formula 337x337 bf16: {c:?}");
     }
 }
