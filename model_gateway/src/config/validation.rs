@@ -293,7 +293,7 @@ pub fn validate_encode_policy(policy: &PolicyConfig) -> ConfigResult<()> {
     }
 }
 
-/// HTTP, metrics, probe and mesh listeners share this rule. Bind to an IP literal,
+/// HTTP, metrics, probe, admin and mesh listeners share this rule. Bind to an IP literal,
 /// with optional brackets around IPv6. Hostnames are invalid.
 pub fn parse_bind_host(host: &str) -> Result<IpAddr, String> {
     let bare = host
