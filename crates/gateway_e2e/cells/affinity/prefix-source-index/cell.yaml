@@ -1,0 +1,57 @@
+shows: Under prefix-affinity reading the index alone, a repeat of a head follows load, since mock workers send no cache events and the record of sent heads is not read.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # `b` is busy: the first prompt goes to `a` by load. The engine restates
+  # the load limit as it takes a report. Its workers less its use,
+  # 2 - 3/128, holds only once both reports are read.
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9765625
+  - send:
+      as: first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Now `a` is busy. The default source would bring the prompt back to `a`.
+  # A total of 2 running, which no mix of old and new reports gives, marks
+  # both new reports read.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.984375
+  - send:
+      as: repeat
+      count: 3
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # New heads, which no worker holds, go to the idle `b`.
+  - send:
+      as: fresh
+      count: 2
+      headers: { x-smg-routing-tokens: "50${n},2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # The index holds no block of either worker: least-load alone places
+  # the repeats.
+  - answers: { of: repeat, status: 200, worker: { b: 3 } }
+  - answers: { of: fresh, status: 200, worker: { b: 2 } }
+  - received: { a: 2, b: 6 }

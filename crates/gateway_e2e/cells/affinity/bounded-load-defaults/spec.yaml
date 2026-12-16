@@ -1,5 +1,7 @@
 # A ring whose bounded-load rule writes no number: an owner is held to the
 # larger of 1.25 times and 10 more than the mean of the requests in flight.
+# At these counts the margin is the larger, so the cell reads the default
+# margin alone; `bounded-load-default-factor` reads the default factor.
 # The rule reads the gateway's own count in flight, so requests labelled
 # `x-pin: a` hold that count up on `a`. A ring that passes its owner over
 # scores every worker 0, and resident-work then sends the key to the worker
