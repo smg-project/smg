@@ -1730,8 +1730,10 @@ struct FourStarts {
 const NEAR_STEPS: usize = u8::MAX as usize;
 
 /// The largest group count (groups of four taps) that [`avx2::h_split_fours`]
-/// runs in a fixed-group form reading [`SplitTaps`]' `fours`; longer split
-/// windows loop with `G = 0`, which discards `near` and never reads `fours`.
+/// and [`avx2::h_whole_fours`] run in a fixed-group form reading [`SplitTaps`]'
+/// `fours`; longer three- and four-channel split windows loop with `G = 0`, and
+/// longer three- and four-channel whole-tap windows dispatch to
+/// [`avx2::h_whole_band_long`], neither reading `fours`.
 #[cfg(target_arch = "x86_64")]
 const SPLIT_FOURS_MAX_GROUPS: usize = 6;
 
@@ -2302,11 +2304,13 @@ mod avx2 {
     const PADDING_PIXELS: usize = 4;
 
     /// Output rows `[y0, y0 + band.len() / (out_w * C))` of the width pass:
-    /// whole taps go to [`h_whole_band`], split taps over three or four
-    /// channels go to [`h_split_band`], and split taps over one channel spread
-    /// two rows per step to four bytes per pixel in a zero-padded scratch row
-    /// and sum them in [`h_outputs`]. A band's odd last row runs alone in both
-    /// halves.
+    /// whole taps over three or four channels with more than
+    /// [`super::SPLIT_FOURS_MAX_GROUPS`] four-tap groups go to
+    /// [`h_whole_band_long`], all other whole-tap windows go to
+    /// [`h_whole_band`], split taps over three or four channels go to
+    /// [`h_split_band`], and split taps over one channel spread two rows per
+    /// step to four bytes per pixel in a zero-padded scratch row and sum them
+    /// in [`h_outputs`]. A band's odd last row runs alone in both halves.
     #[target_feature(enable = "avx2")]
     #[expect(
         clippy::too_many_arguments,
@@ -2928,9 +2932,9 @@ mod avx2 {
     }
 
     /// Out-of-line whole-tap width pass for long three- or four-channel windows
-    /// (`split.pairs / 2 > SPLIT_FOURS_MAX_GROUPS`), kept completely outside
+    /// (`split.pairs / 2 > SPLIT_FOURS_MAX_GROUPS`), kept outside
     /// [`h_whole_band`] so short-window (`G = 1..=6`) codegen and register
-    /// allocation stay identical to the base path. Guards `fours > 0`,
+    /// allocation stay unaffected by the long-window loops. Guards `fours > 0`,
     /// `fours < safe`, and `safe < out_w` so narrow one-row windows skip empty
     /// sub-passes and unused tail buffers.
     #[target_feature(enable = "avx2")]
@@ -3115,6 +3119,42 @@ mod avx2 {
         );
     }
 
+    /// Unrolled 1/2/3-group remainder over three-channel 48-byte chunks: one
+    /// `first_chunk::<16/28/40>()` check per window covers all remaining groups
+    /// without per-group bounds tests (measured 2.5–3.0 % faster on `G = 7`
+    /// than a bounds-checked loop).
+    macro_rules! whole_rem_3ch {
+        ($t_rem:expr, ($($w:expr),+), |$($c:ident),+; $t:ident| $body:expr) => {
+            match $t_rem {
+                [t0] => {
+                    if let ($(Some($c)),+) = ($($w.first_chunk::<16>()),+) {
+                        let $t = t0;
+                        $body
+                    }
+                }
+                [t0, t1] => {
+                    if let ($(Some($c)),+) = ($($w.first_chunk::<28>()),+) {
+                        for (off, $t) in [(0, t0), (12, t1)] {
+                            if let ($(Some($c)),+) = ($($c[off..].first_chunk::<16>()),+) {
+                                $body
+                            }
+                        }
+                    }
+                }
+                [t0, t1, t2] => {
+                    if let ($(Some($c)),+) = ($($w.first_chunk::<40>()),+) {
+                        for (off, $t) in [(0, t0), (12, t1), (24, t2)] {
+                            if let ($(Some($c)),+) = ($($c[off..].first_chunk::<16>()),+) {
+                                $body
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+    }
+
     /// Sums of one output across two rows over whole taps whose group count is
     /// read from `taps` (two `i32` tap pairs per group). Each window holds
     /// exactly the bytes its taps read (`4 * C * (groups - 1) + 16`): a longer
@@ -3175,38 +3215,9 @@ mod avx2 {
                 whole_output_madd(a, b, tg[3], shuffles_hi, &mut sum01, &mut sum23);
             }
         }
-        match *t_rem.as_chunks::<2>().0 {
-            [p0] => {
-                if let (Some(a), Some(b)) = (a_rem.first_chunk::<16>(), b_rem.first_chunk::<16>()) {
-                    whole_output_madd(a, b, p0, shuffles, &mut sum01, &mut sum23);
-                }
-            }
-            [p0, p1] => {
-                if let (Some(ra), Some(rb)) = (a_rem.first_chunk::<28>(), b_rem.first_chunk::<28>())
-                {
-                    for (off, pair) in [(0, p0), (12, p1)] {
-                        if let (Some(a), Some(b)) =
-                            (ra[off..].first_chunk::<16>(), rb[off..].first_chunk::<16>())
-                        {
-                            whole_output_madd(a, b, pair, shuffles, &mut sum01, &mut sum23);
-                        }
-                    }
-                }
-            }
-            [p0, p1, p2] => {
-                if let (Some(ra), Some(rb)) = (a_rem.first_chunk::<40>(), b_rem.first_chunk::<40>())
-                {
-                    for (off, pair) in [(0, p0), (12, p1), (24, p2)] {
-                        if let (Some(a), Some(b)) =
-                            (ra[off..].first_chunk::<16>(), rb[off..].first_chunk::<16>())
-                        {
-                            whole_output_madd(a, b, pair, shuffles, &mut sum01, &mut sum23);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        whole_rem_3ch!(t_rem.as_chunks::<2>().0, (a_rem, b_rem), |a, b; pair| {
+            whole_output_madd(a, b, *pair, shuffles, &mut sum01, &mut sum23);
+        });
         _mm256_add_epi32(sum01, sum23)
     }
 
@@ -3333,13 +3344,15 @@ mod avx2 {
     }
 
     /// Outputs `outputs` (from an even output, four at a time) of one row of
-    /// three- or four-channel pixels over whole taps, into `out`. A vector
+    /// three- or four-channel pixels over whole taps of up to
+    /// [`super::SPLIT_FOURS_MAX_GROUPS`] four-tap groups, into `out`. A vector
     /// sums two outputs, one per 128-bit half, against their taps as
     /// [`SplitTaps`] lays them `wide`; the sums of four outputs then take
-    /// one shift, one pack and one store between them
-    /// ([`h_whole_fours_of`]). A window of up to six groups of four taps
-    /// (what a downscale by up to twelve takes under the bilinear filter)
-    /// runs in the form built for its length; a longer one loops.
+    /// one shift, one pack and one store between them ([`h_whole_fours_of`]).
+    /// Longer three- and four-channel windows dispatch to
+    /// [`h_whole_band_long`] in [`h_band`]; the `_ =>` fallback is retained for
+    /// short-window codegen stability (removing it added +0.09..+0.21 % to
+    /// `G = 1, 2, 3, 5` in fat-LTO release) and guarded by `debug_assert!`.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn h_whole_fours<const C: usize>(
@@ -3350,6 +3363,7 @@ mod avx2 {
         split: &SplitTaps,
         out: &mut [u8],
     ) {
+        const _: () = assert!(super::SPLIT_FOURS_MAX_GROUPS == 6);
         match split.pairs / 2 {
             1 => h_whole_fours_of::<C, 1>(row, outputs, near, kernel, split, out),
             2 => h_whole_fours_of::<C, 2>(row, outputs, near, kernel, split, out),
@@ -3357,12 +3371,19 @@ mod avx2 {
             4 => h_whole_fours_of::<C, 4>(row, outputs, near, kernel, split, out),
             5 => h_whole_fours_of::<C, 5>(row, outputs, near, kernel, split, out),
             6 => h_whole_fours_of::<C, 6>(row, outputs, near, kernel, split, out),
-            _ => h_whole_fours_of::<C, 0>(row, outputs, near, kernel, split, out),
+            _ => {
+                debug_assert!(
+                    false,
+                    "long 3/4-channel whole-tap windows dispatch to h_whole_band_long"
+                );
+                h_whole_fours_of::<C, 0>(row, outputs, near, kernel, split, out);
+            }
         }
     }
 
-    /// [`h_whole_fours`] over windows of `G` groups of four taps; `0` reads
-    /// the count from the taps and loops over it ([`pair_sums`]). With `G`
+    /// [`h_whole_fours`] over windows of `G` groups of four taps (`1..=6` for
+    /// all three- and four-channel callers; `0` is an unreachable fallback kept
+    /// only to preserve the fixed-group codegen of `h_whole_fours`). With `G`
     /// a constant a window's loads share one bounds test and its groups run
     /// without a loop ([`pair_sums_of`]). The windows' bounds, the taps and
     /// the place of the outputs are walked in step, so a turn indexes
@@ -3371,8 +3392,7 @@ mod avx2 {
     /// The outputs before `near` read the row by [`SplitTaps`]' `fours`:
     /// one slice of the row holds the windows of four outputs, so the four
     /// share one bounds test and a window costs the load of its distance.
-    /// The fours behind them, and every four where `G` is `0`, test each
-    /// window by itself.
+    /// The fours behind them test each window by itself.
     ///
     /// Rows of three- or four-channel pixels alone: a one-channel row takes
     /// [`h_whole_levels`].
@@ -3440,8 +3460,8 @@ mod avx2 {
     }
 
     /// The bytes of four outputs from their sums, two outputs a vector
-    /// ([`pair_sums`]): one shift each, then one pack between them. Pixels of
-    /// three or four channels alone, as in [`h_whole_fours_of`].
+    /// ([`pair_sums_of`]): one shift each, then one pack between them. Pixels
+    /// of three or four channels alone, as in [`h_whole_fours_of`].
     #[target_feature(enable = "avx2")]
     #[inline]
     fn four_pixels<const C: usize>(sums01: __m256i, sums23: __m256i, shift: __m128i) -> __m128i {
@@ -3483,7 +3503,8 @@ mod avx2 {
         &mut place[4 * C..]
     }
 
-    /// [`pair_sums`] over windows of `G` groups: the caller's slices hold
+    /// Whole-tap sums of two outputs of one row over windows of `G` groups: the
+    /// caller's slices hold
     /// `4 * C * (G - 1) + 16` bytes a window and sixteen lanes of `taps` a
     /// group, lengths the compiler reads from the constant, so no load here
     /// tests a bound and the groups run without a loop. The group body is
@@ -3587,13 +3608,9 @@ mod avx2 {
         );
     }
 
-    /// The sums of two outputs of one row over whole taps, an output per
-    /// 128-bit half and a channel per 32-bit lane, each from `half` on:
-    /// `window_a` and `window_b` hold the outputs' source bytes and `taps`
-    /// their pairs as [`SplitTaps`] lays them `wide`. Every four source
-    /// pixels of the two windows load as one vector, two shuffles pair the
-    /// bytes of pixels (0, 1) and (2, 3) channel by channel, and one
-    /// multiply-add per pair sums them against each output's own taps.
+    /// Unreachable dynamic-length whole-tap pair loop retained only for the
+    /// `G = 0` arm of [`h_whole_fours_of`] so `h_whole_fours::<3|4>` keep
+    /// identical fixed-group codegen.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn pair_sums<const C: usize>(
@@ -3625,7 +3642,7 @@ mod avx2 {
         _mm256_add_epi32(sum01, sum23)
     }
 
-    /// Chunked [`pair_sums`] for a single row over long whole-tap windows
+    /// Chunked whole-tap sums of two outputs of one row over long windows
     /// (`split.pairs / 2 > SPLIT_FOURS_MAX_GROUPS`). Each window holds exactly
     /// `4 * C * (groups - 1) + 16` bytes so the three-channel 48-byte remainder
     /// aligns with the remaining tap groups.
@@ -3693,40 +3710,13 @@ mod avx2 {
                 );
             }
         }
-        match t_rem.as_chunks::<8>().0.as_chunks::<2>().0 {
-            [[t01, t23]] => {
-                if let (Some(a), Some(b)) = (a_rem.first_chunk::<16>(), b_rem.first_chunk::<16>()) {
-                    whole_pair_madd(a, b, t01, t23, shuffles, &mut sum01, &mut sum23);
-                }
+        whole_rem_3ch!(
+            t_rem.as_chunks::<8>().0.as_chunks::<2>().0,
+            (a_rem, b_rem),
+            |a, b; pair| {
+                whole_pair_madd(a, b, &pair[0], &pair[1], shuffles, &mut sum01, &mut sum23);
             }
-            [[t01a, t23a], [t01b, t23b]] => {
-                if let (Some(ra), Some(rb)) = (a_rem.first_chunk::<28>(), b_rem.first_chunk::<28>())
-                {
-                    for (off, (t01, t23)) in [(0, (t01a, t23a)), (12, (t01b, t23b))] {
-                        if let (Some(a), Some(b)) =
-                            (ra[off..].first_chunk::<16>(), rb[off..].first_chunk::<16>())
-                        {
-                            whole_pair_madd(a, b, t01, t23, shuffles, &mut sum01, &mut sum23);
-                        }
-                    }
-                }
-            }
-            [[t01a, t23a], [t01b, t23b], [t01c, t23c]] => {
-                if let (Some(ra), Some(rb)) = (a_rem.first_chunk::<40>(), b_rem.first_chunk::<40>())
-                {
-                    for (off, (t01, t23)) in
-                        [(0, (t01a, t23a)), (12, (t01b, t23b)), (24, (t01c, t23c))]
-                    {
-                        if let (Some(a), Some(b)) =
-                            (ra[off..].first_chunk::<16>(), rb[off..].first_chunk::<16>())
-                        {
-                            whole_pair_madd(a, b, t01, t23, shuffles, &mut sum01, &mut sum23);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        );
         _mm256_add_epi32(sum01, sum23)
     }
 
@@ -3784,7 +3774,8 @@ mod avx2 {
         }
     }
 
-    /// [`pair_sums`] for two source rows sharing the same wide taps. Each
+    /// Whole-tap sums of two outputs across two source rows sharing the same
+    /// wide taps over long windows (`split.pairs / 2 > SPLIT_FOURS_MAX_GROUPS`). Each
     /// window holds exactly `4 * C * (groups - 1) + 16` bytes so the
     /// three-channel 48-byte remainder aligns with the remaining tap groups.
     #[target_feature(enable = "avx2")]
@@ -3890,68 +3881,16 @@ mod avx2 {
                 );
             }
         }
-        match t_r.as_chunks::<8>().0.as_chunks::<2>().0 {
-            [[t01, t23]] => {
-                if let (Some(ca0), Some(ca1), Some(cb0), Some(cb1)) = (
-                    a0_r.first_chunk::<16>(),
-                    a1_r.first_chunk::<16>(),
-                    b0_r.first_chunk::<16>(),
-                    b1_r.first_chunk::<16>(),
-                ) {
-                    whole_pair_madd_two(
-                        ca0, ca1, cb0, cb1, t01, t23, shuffles, &mut sa01, &mut sa23, &mut sb01,
-                        &mut sb23,
-                    );
-                }
+        whole_rem_3ch!(
+            t_r.as_chunks::<8>().0.as_chunks::<2>().0,
+            (a0_r, a1_r, b0_r, b1_r),
+            |ca0, ca1, cb0, cb1; pair| {
+                whole_pair_madd_two(
+                    ca0, ca1, cb0, cb1, &pair[0], &pair[1], shuffles, &mut sa01, &mut sa23,
+                    &mut sb01, &mut sb23,
+                );
             }
-            [[t01a, t23a], [t01b, t23b]] => {
-                if let (Some(ra0), Some(ra1), Some(rb0), Some(rb1)) = (
-                    a0_r.first_chunk::<28>(),
-                    a1_r.first_chunk::<28>(),
-                    b0_r.first_chunk::<28>(),
-                    b1_r.first_chunk::<28>(),
-                ) {
-                    for (off, (t01, t23)) in [(0, (t01a, t23a)), (12, (t01b, t23b))] {
-                        if let (Some(ca0), Some(ca1), Some(cb0), Some(cb1)) = (
-                            ra0[off..].first_chunk::<16>(),
-                            ra1[off..].first_chunk::<16>(),
-                            rb0[off..].first_chunk::<16>(),
-                            rb1[off..].first_chunk::<16>(),
-                        ) {
-                            whole_pair_madd_two(
-                                ca0, ca1, cb0, cb1, t01, t23, shuffles, &mut sa01, &mut sa23,
-                                &mut sb01, &mut sb23,
-                            );
-                        }
-                    }
-                }
-            }
-            [[t01a, t23a], [t01b, t23b], [t01c, t23c]] => {
-                if let (Some(ra0), Some(ra1), Some(rb0), Some(rb1)) = (
-                    a0_r.first_chunk::<40>(),
-                    a1_r.first_chunk::<40>(),
-                    b0_r.first_chunk::<40>(),
-                    b1_r.first_chunk::<40>(),
-                ) {
-                    for (off, (t01, t23)) in
-                        [(0, (t01a, t23a)), (12, (t01b, t23b)), (24, (t01c, t23c))]
-                    {
-                        if let (Some(ca0), Some(ca1), Some(cb0), Some(cb1)) = (
-                            ra0[off..].first_chunk::<16>(),
-                            ra1[off..].first_chunk::<16>(),
-                            rb0[off..].first_chunk::<16>(),
-                            rb1[off..].first_chunk::<16>(),
-                        ) {
-                            whole_pair_madd_two(
-                                ca0, ca1, cb0, cb1, t01, t23, shuffles, &mut sa01, &mut sa23,
-                                &mut sb01, &mut sb23,
-                            );
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        );
         (_mm256_add_epi32(sa01, sa23), _mm256_add_epi32(sb01, sb23))
     }
 
