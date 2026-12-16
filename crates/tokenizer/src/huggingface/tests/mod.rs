@@ -993,8 +993,9 @@ fn a_glm53_replacement_template_follows_the_chat_renderer_choice() {
 }
 
 /// `template` refuses at load a checkpoint whose configuration names only a
-/// `tool_use` template: a request without tools would have no template to
-/// render through. With a default template beside it, the choice stands.
+/// `tool_use` template and that ships no processor template: a request
+/// without tools would have no template to render through. With a default
+/// template beside it, the choice stands.
 #[test]
 fn the_template_choice_refuses_a_checkpoint_with_only_a_tool_use_template() {
     for (templates, refused) in [
@@ -1026,6 +1027,68 @@ fn the_template_choice_refuses_a_checkpoint_with_only_a_tool_use_template() {
             );
         }
     }
+}
+
+/// A configuration that names only a `tool_use` template takes the
+/// processor's `chat_template.json` beside it as its default: the engine's
+/// server renders a request without tools through the processor's template
+/// and one with tools through `tool_use`, so either choice loads the
+/// checkpoint and renders each request through the template the engine
+/// would. Without the processor's file, `template` still refuses it.
+#[test]
+fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "tool_use", "template": "tool_use:{{ tools | length }}"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let processor_path = temp.path().join("chat_template.json");
+    fs::write(
+        &processor_path,
+        json!({"chat_template": "processor:{{ messages[0]['content'] }}"}).to_string(),
+    )
+    .unwrap();
+    let messages = [json!({"role": "user", "content": "Hi"})];
+    let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+    let with_tools = || ChatTemplateParams {
+        tools: Some(&tools),
+        ..Default::default()
+    };
+    let load = || HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+
+    for choice in [ChatRenderer::Auto, ChatRenderer::Template] {
+        let mut tokenizer = load();
+        tokenizer.select_chat_renderer(choice).unwrap();
+        assert_eq!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "processor:Hi",
+            "{choice}"
+        );
+        assert_eq!(
+            tokenizer
+                .apply_chat_template(&messages, with_tools())
+                .unwrap(),
+            "tool_use:1",
+            "{choice}"
+        );
+    }
+
+    fs::remove_file(&processor_path).unwrap();
+    let err = load()
+        .select_chat_renderer(ChatRenderer::Template)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("for a request without tools"),
+        "{err}"
+    );
 }
 
 /// The loader reads a configuration's named templates: `default` renders
