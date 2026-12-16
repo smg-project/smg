@@ -7957,6 +7957,9 @@ fn interactions_with_distinct_images_spread_across_workers_and_keep_affinity() {
             },
         )
         .unwrap();
+    // Hold 1 in-flight request on `first_worker` (below balance_abs_threshold = 32)
+    // so a cache hit still selects `first_worker`, while a miss would pick an idle worker.
+    workers[first_worker].increment_load();
     let repeat_worker = policy
         .select_worker(
             &workers,
@@ -7966,6 +7969,7 @@ fn interactions_with_distinct_images_spread_across_workers_and_keep_affinity() {
             },
         )
         .unwrap();
+    workers[first_worker].decrement_load();
     assert_eq!(repeat_worker, first_worker);
 
     let turn2 = make(json!([
@@ -7986,6 +7990,7 @@ fn interactions_with_distinct_images_spread_across_workers_and_keep_affinity() {
         }
     ]));
     let turn2_key = turn2.routing_text();
+    workers[first_worker].increment_load();
     let followup_worker = policy
         .select_worker(
             &workers,
@@ -7995,5 +8000,6 @@ fn interactions_with_distinct_images_spread_across_workers_and_keep_affinity() {
             },
         )
         .unwrap();
+    workers[first_worker].decrement_load();
     assert_eq!(followup_worker, first_worker);
 }
