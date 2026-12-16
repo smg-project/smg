@@ -771,6 +771,8 @@ pub(crate) fn render_messages(
         }
     }
     let request_tools = request_tools.map(marks::without_marks);
+    let request_response_format =
+        request_response_format.map(|format| marks::without_marks(std::slice::from_ref(format)));
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
@@ -812,7 +814,10 @@ pub(crate) fn render_messages(
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
-            request_response_format.filter(|_| carrier == Some(idx)),
+            request_response_format
+                .as_deref()
+                .and_then(<[Value]>::first)
+                .filter(|_| carrier == Some(idx)),
             thinking_mode,
             effective_drop_thinking,
             last_user_idx,
