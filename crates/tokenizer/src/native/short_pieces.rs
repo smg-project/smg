@@ -722,6 +722,8 @@ impl ShortPieceTable {
     // on single-word and short-batch encodes (`llama-2` `one-qzx` +0.137 %,
     // `256/cold` +0.032 %, `2k/cold` +0.014 %). Both bodies are held to the
     // same refusals by `keep_and_keep_empty_share_every_refusal_and_store`.
+    // That test knows only the three refusals they share today: a refusal
+    // added to one body goes into the other and into the test as well.
     #[inline(always)]
     pub(super) fn keep(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;
