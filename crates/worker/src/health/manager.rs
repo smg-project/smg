@@ -2199,6 +2199,7 @@ impl WorkerManager {
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
             sampled_at: None,
+            dp_rank_count_unverified: false,
         }
     }
 

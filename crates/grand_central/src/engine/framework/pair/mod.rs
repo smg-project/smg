@@ -507,6 +507,7 @@ impl Engine {
                 Set::side(prefills, None, Some(shown)).folded(prefill_fold()),
                 run_cx,
                 &mut scratch.single,
+                self.set_turns[usize::from(prefill_index)],
                 &mut prefill,
             );
         }
@@ -567,6 +568,7 @@ impl Engine {
                         Set::side(prefills, None, Some(&scratch.classes)).folded(prefill_fold()),
                         run_cx,
                         &mut scratch.single,
+                        self.set_turns[usize::from(prefill_index)],
                         &mut prefill,
                     );
                 }
@@ -831,6 +833,7 @@ impl Engine {
                     partners.folded(fold),
                     decode_cx,
                     &mut scratch.decode,
+                    self.set_turns[usize::from(decode_index)],
                     room,
                 );
             }
@@ -1534,6 +1537,7 @@ impl Engine {
                 decode_cx,
                 &mut scratch.decode,
                 first_decode.filter(|_| keeps_its_first(profile)),
+                false,
                 &mut decision,
             );
         }

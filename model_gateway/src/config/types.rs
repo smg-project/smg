@@ -2,7 +2,6 @@ use std::{collections::HashMap, time::Duration};
 
 use clap::ValueEnum;
 pub use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
-use llm_tokenizer::ChatRenderer;
 use openai_protocol::worker::HealthCheckConfig as ProtocolHealthCheckConfig;
 pub use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -609,16 +608,6 @@ pub struct RouterConfig {
     /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
     #[serde(default)]
     pub trust_remote_code: bool,
-    /// What renders chat prompts: the model's own prompt encoder where the
-    /// tokenizer has one (`auto`, the default: for DeepSeek's checkpoints the
-    /// prompt DeepSeek's API serves), always the encoder (`encoder`), or the
-    /// Jinja chat template (`template`, the checkpoint's or `chat_template`).
-    /// Under `auto`, `chat_template` does not reach a checkpoint the encoder
-    /// renders, except Kimi K2.5, whose encoder renders through it, and
-    /// GLM-5.3, whose encoder renders only GLM-5.3's own template (another
-    /// one renders as given).
-    #[serde(default)]
-    pub chat_renderer: ChatRenderer,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -2195,7 +2184,6 @@ impl Default for RouterConfig {
             tokenizer_path: None,
             chat_template: None,
             trust_remote_code: false,
-            chat_renderer: ChatRenderer::Auto,
             disable_tokenizer_autoload: false,
             model_aliases: HashMap::new(),
             history_backend: default_history_backend(),
@@ -2771,26 +2759,6 @@ mod tests {
         let with: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(with.admin_port, Some(9001));
         assert_eq!(with.admin_host.as_deref(), Some("127.0.0.1"));
-    }
-
-    #[test]
-    fn test_chat_renderer_serde_roundtrip_and_backward_compat() {
-        // A config file that predates the field reads as `auto`.
-        let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
-        assert_eq!(json["chat_renderer"], "auto");
-        json.as_object_mut().unwrap().remove("chat_renderer");
-        let without: RouterConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(without.chat_renderer, ChatRenderer::Auto);
-
-        // A choice round-trips under its command-line spelling.
-        let config = RouterConfig::builder()
-            .regular_mode(vec![])
-            .chat_renderer(ChatRenderer::Template)
-            .build_unchecked();
-        let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["chat_renderer"], "template");
-        let with: RouterConfig = serde_json::from_value(json).unwrap();
-        assert_eq!(with.chat_renderer, ChatRenderer::Template);
     }
 
     #[test]
