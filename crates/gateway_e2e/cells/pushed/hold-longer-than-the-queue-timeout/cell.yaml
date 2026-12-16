@@ -20,7 +20,7 @@ script:
       report_read: { worker: a, running: 1 }
   # The engine takes each report on a task of its own: wait until it counts this one.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
   # The limit is full, so a plain send is held; an open send could not read its refusal.
   - send: { as: held }
 
