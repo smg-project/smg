@@ -291,8 +291,9 @@ fn reported_entry(
         token_usage: figures.usage,
         utilization: figures.usage,
         // The direct TokenSpeed wire reports active pages, excluding
-        // retained cache (unlike the Python legacy GetLoad projection).
-        active_token_usage: Some(figures.usage),
+        // retained cache (unlike the Python legacy GetLoad projection); prefer
+        // the connector's idle-KV override once the rank drains.
+        active_token_usage: Some(load.active_token_usage.unwrap_or(figures.usage)),
         num_resident_tokens: load.num_resident_tokens,
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
