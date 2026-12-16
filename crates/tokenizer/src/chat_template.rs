@@ -133,15 +133,116 @@ pub enum ThinkingToggle {
     DefaultOff,
 }
 
-/// Whether a template's `thinking_mode` takes the words `"thinking"` and
-/// `"chat"`, as DeepSeek-V4.1's templates do.
-fn names_chat_and_thinking_modes(template: &str) -> bool {
-    ["\"chat\"", "'chat'"]
-        .iter()
-        .any(|word| template.contains(word))
-        && ["\"thinking\"", "'thinking'"]
-            .iter()
-            .any(|word| template.contains(word))
+/// What a template's code says of its thinking switches, read from
+/// minijinja's own tokens, which comments and printed text never reach.
+#[derive(Debug, Default)]
+struct ThinkingReads {
+    /// The string literals `thinking_mode` takes: those of an assignment to
+    /// it (`set thinking_mode = "thinking" if thinking else "chat"`), and
+    /// those it is compared with (`thinking_mode == "chat"`) or tested for
+    /// membership in (`thinking_mode not in ["chat", "thinking"]`).
+    mode_words: Vec<String>,
+    /// The offset of the first read of the `thinking` variable.
+    thinking_at: Option<usize>,
+    /// The offset of the first read of the `enable_thinking` variable.
+    enable_thinking_at: Option<usize>,
+}
+
+impl ThinkingReads {
+    /// Read `template`; a template the lexer refuses reads as one with no
+    /// such expression.
+    fn of(template: &str) -> Self {
+        let mut tokens = Vec::new();
+        for item in tokenize(template, false, SyntaxConfig, WhitespaceConfig::default()) {
+            match item {
+                Ok((token, span)) => tokens.push((token, span.start_offset as usize)),
+                Err(_) => return Self::default(),
+            }
+        }
+        let mut reads = Self::default();
+        let words = |tokens: &[(Token<'_>, usize)], ends: fn(&Token<'_>) -> bool| {
+            tokens
+                .iter()
+                .map(|(token, _)| token)
+                .take_while(|token| !ends(token))
+                .filter_map(|token| match token {
+                    Token::Str(text) => Some((*text).to_string()),
+                    Token::String(text) => Some(text.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for (index, (token, at)) in tokens.iter().enumerate() {
+            let Token::Ident(name) = token else {
+                continue;
+            };
+            // `message.thinking` is a field, not the variable.
+            if index > 0 && matches!(tokens[index - 1].0, Token::Dot) {
+                continue;
+            }
+            let rest = &tokens[index + 1..];
+            match *name {
+                "thinking" => {
+                    reads.thinking_at.get_or_insert(*at);
+                }
+                "enable_thinking" => {
+                    reads.enable_thinking_at.get_or_insert(*at);
+                }
+                "thinking_mode" => {
+                    let assigned = index > 0
+                        && matches!(tokens[index - 1].0, Token::Ident("set"))
+                        && matches!(rest.first(), Some((Token::Assign, _)));
+                    let compared = matches!(rest.first(), Some((Token::Eq | Token::Ne, _)));
+                    let member = match rest {
+                        [(Token::Ident("in"), _), ..] => Some(&rest[1..]),
+                        [(Token::Ident("not"), _), (Token::Ident("in"), _), ..] => Some(&rest[2..]),
+                        _ => None,
+                    };
+                    if assigned {
+                        reads
+                            .mode_words
+                            .extend(words(&rest[1..], |token| matches!(token, Token::BlockEnd)));
+                    } else if compared {
+                        reads
+                            .mode_words
+                            .extend(words(rest.get(1..2).unwrap_or_default(), |_| false));
+                    } else if let Some(list) = member {
+                        reads.mode_words.extend(words(list, |token| {
+                            matches!(
+                                token,
+                                Token::BracketClose
+                                    | Token::ParenClose
+                                    | Token::BlockEnd
+                                    | Token::VariableEnd
+                            )
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        reads
+    }
+
+    /// Whether `thinking_mode` takes the words `"thinking"` and `"chat"` and
+    /// the template reads a thinking boolean, as DeepSeek-V4.1's templates
+    /// do: such a mode is set from the boolean, not a tri-state switch.
+    fn names_chat_and_thinking_modes(&self) -> bool {
+        let takes = |word: &str| self.mode_words.iter().any(|taken| taken == word);
+        takes("chat")
+            && takes("thinking")
+            && (self.thinking_at.is_some() || self.enable_thinking_at.is_some())
+    }
+
+    /// Whether the template reads both booleans and `thinking` first, as
+    /// DeepSeek-V4.1's does (`enable_thinking` only where `thinking` is not
+    /// given).
+    fn checks_thinking_first(&self) -> bool {
+        matches!(
+            (self.thinking_at, self.enable_thinking_at),
+            (Some(thinking), Some(enable_thinking)) if thinking < enable_thinking
+        )
+    }
 }
 
 /// Detect whether the chat template supports a thinking/reasoning toggle
@@ -163,13 +264,14 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
     // Tri-state string toggle, detected only when the template actually
     // branches on the variable: only `thinking_mode == "enabled"` prefills
     // the think-start token, so the toggle defaults OFF. A template whose
-    // modes are `"thinking"` and `"chat"` (DeepSeek-V4.1's) is not this
-    // switch: it refuses `"enabled"` and `"disabled"` and takes the
-    // `thinking` / `enable_thinking` booleans read below.
+    // code sets or tests the modes `"thinking"` and `"chat"` and reads a
+    // thinking boolean (DeepSeek-V4.1's) is not this switch: it refuses
+    // `"enabled"` and `"disabled"` and takes the booleans read below.
+    let reads = ThinkingReads::of(template);
     if (template.contains("thinking_mode ==")
         || template.contains("thinking_mode is defined")
         || template.contains("if thinking_mode"))
-        && !names_chat_and_thinking_modes(template)
+        && !reads.names_chat_and_thinking_modes()
     {
         return (
             ThinkingToggle::DefaultOff,
@@ -184,8 +286,11 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
         return (ThinkingToggle::None, None);
     }
 
-    // At least one must be true — both false returned ThinkingToggle::None above.
-    let key_name = if has_enable_thinking {
+    // At least one must be true — both false returned ThinkingToggle::None
+    // above. A template that reads both booleans and checks `thinking` first
+    // (DeepSeek-V4.1's) is keyed on `thinking`, and takes `enable_thinking`
+    // as its alias (`ChatTemplateState::takes_enable_thinking_alias`).
+    let key_name = if has_enable_thinking && !(has_thinking_var && reads.checks_thinking_first()) {
         ThinkingKeyName::EnableThinking
     } else {
         ThinkingKeyName::Thinking
@@ -5645,6 +5750,18 @@ impl ChatTemplateState {
 
     pub fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
         self.thinking_key_name
+    }
+
+    /// Whether the template takes `enable_thinking` as the alias of the
+    /// `thinking` switch it is keyed on: it reads both, `thinking` first
+    /// (DeepSeek-V4.1's), so a request's `enable_thinking` switches it where
+    /// `thinking` is not given.
+    pub(crate) fn takes_enable_thinking_alias(&self) -> bool {
+        self.thinking_key_name == Some(ThinkingKeyName::Thinking)
+            && self
+                .names_read
+                .as_ref()
+                .is_some_and(|names| names.contains("enable_thinking"))
     }
 
     /// `reasoning_effort` values that turn thinking on for this template.

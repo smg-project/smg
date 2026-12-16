@@ -2859,8 +2859,11 @@ fn the_text_matcher_answers_where_the_renders_do_not_say() {
 /// DeepSeek-V4.1's templates (1017, 1214) branch on a `thinking_mode` whose
 /// words are `"thinking"` and `"chat"`, and take the `thinking` and
 /// `enable_thinking` booleans too. They are read through the boolean, so a
-/// switched-off request renders chat mode instead of a refused `"disabled"`.
-/// The excerpt is the switch of DeepSeek-V4.1-Flash-1214's template.
+/// switched-off request renders chat mode instead of a refused `"disabled"`:
+/// keyed on `thinking`, the one they check first, on by default, with
+/// `enable_thinking` read as its alias, so the gateway reads either kwarg
+/// as the template does. The excerpt is the switch of
+/// DeepSeek-V4.1-Flash-1214's template.
 #[test]
 fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
     let excerpt = r#"{%- if thinking_mode is not defined -%}
@@ -2876,15 +2879,27 @@ fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
     {{- raise_exception("Invalid thinking_mode `" ~ thinking_mode ~ "`, should be \"chat\" or \"thinking\"") -}}
 {%- endif -%}
 {{- thinking_mode -}}"#;
-    let (_, key) = detect_thinking_toggle(excerpt);
-    assert!(
-        matches!(
-            key,
-            Some(ThinkingKeyName::EnableThinking | ThinkingKeyName::Thinking)
-        ),
-        "{key:?}"
+    assert_eq!(
+        detect_thinking_toggle(excerpt),
+        (ThinkingToggle::DefaultOn, Some(ThinkingKeyName::Thinking))
     );
     let state = ChatTemplateState::new(Some(excerpt.to_string())).unwrap();
+    assert_eq!(state.thinking_toggle(), ThinkingToggle::DefaultOn);
+    assert_eq!(state.thinking_key_name(), Some(ThinkingKeyName::Thinking));
+    assert!(state.takes_enable_thinking_alias());
+    for key in ["thinking", "enable_thinking"] {
+        let kwargs = HashMap::from([(key.to_string(), serde_json::json!(false))]);
+        let out = state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .expect("the template renders the switch");
+        assert_eq!(out, "chat", "{key}");
+    }
     for (thinking, rendered) in [(true, "thinking"), (false, "chat")] {
         let out = state
             .apply(
@@ -2897,6 +2912,45 @@ fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
             .expect("the template renders the switch");
         assert_eq!(out, rendered, "{thinking}");
     }
+}
+
+/// A tri-state `thinking_mode` switch stays one when the words `"chat"`
+/// and `"thinking"` stand only in a comment or in the text it prints:
+/// MiniMax M3's template with such a comment ahead of it keeps its switch.
+/// Only a `thinking_mode` the code sets or tests with both words, in a
+/// template that reads a thinking boolean, is read through the boolean.
+#[test]
+fn chat_and_thinking_words_outside_the_modes_code_keep_the_tristate_switch() {
+    let m3 = include_str!("../../../tests/fixtures/minimax_m3/chat_template.jinja");
+    let tristate = (
+        ThinkingToggle::DefaultOff,
+        Some(ThinkingKeyName::ThinkingMode),
+    );
+    assert_eq!(detect_thinking_toggle(m3), tristate);
+    for preface in [
+        "{# \"chat\" and \"thinking\" #}",
+        "{# thinking_mode not in [\"chat\", \"thinking\"] #}",
+        "Modes: \"chat\" and \"thinking\".",
+    ] {
+        let template = format!("{preface}{m3}");
+        assert_eq!(detect_thinking_toggle(&template), tristate, "{preface}");
+        let state = ChatTemplateState::new(Some(template)).unwrap();
+        assert_eq!(
+            state.thinking_key_name(),
+            Some(ThinkingKeyName::ThinkingMode),
+            "{preface}"
+        );
+        assert_eq!(
+            state.thinking_toggle(),
+            ThinkingToggle::DefaultOff,
+            "{preface}"
+        );
+    }
+
+    // The words in the mode's own code, but no thinking boolean read: the
+    // tri-state switch still.
+    let without_boolean = r#"{%- if thinking_mode == "thinking" -%}<think>{%- elif thinking_mode == "chat" -%}</think>{%- endif -%}"#;
+    assert_eq!(detect_thinking_toggle(without_boolean), tristate);
 }
 
 #[test]

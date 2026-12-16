@@ -213,9 +213,10 @@ impl TemplateAnswers<'_> {
     /// The profile's capabilities, or the Jinja template's: it continues a
     /// trailing assistant message the way the reference's
     /// `continue_final_message` does, takes a history call's arguments as the
-    /// text the request sent when it writes them that way, and handles media
-    /// as `media_handling` says (resolved by the tokenizer that owns the
-    /// template).
+    /// text the request sent when it writes them that way, reads
+    /// `enable_thinking` as the alias of its `thinking` switch when it reads
+    /// both, and handles media as `media_handling` says (resolved by the
+    /// tokenizer that owns the template).
     pub(crate) fn renderer_capabilities(
         &self,
         media_handling: MediaHandling,
@@ -231,6 +232,7 @@ impl TemplateAnswers<'_> {
             || RendererCapabilities {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
+                enable_thinking_alias: self.template.takes_enable_thinking_alias(),
                 ..RendererProfile::TEMPLATE_CAPABILITIES
             },
             |profile| profile.capabilities,

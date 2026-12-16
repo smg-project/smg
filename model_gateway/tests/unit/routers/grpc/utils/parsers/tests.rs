@@ -964,6 +964,78 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
     assert!(armed_like_the_prompt(serde_json::json!({})));
 }
 
+/// A chat template of DeepSeek-V4.1-Flash-1214's shape renders through
+/// Jinja: it checks `thinking` first, then `enable_thinking`, and sets its
+/// `"thinking"` / `"chat"` mode from the one given. The gateway reads either
+/// kwarg as the template does: `thinking: false` and `enable_thinking:
+/// false` each render chat mode and leave the parser unarmed, and no kwarg
+/// renders the template's default, thinking.
+#[test]
+fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let template = r#"{%- if thinking_mode is not defined -%}
+    {%- if thinking is defined and thinking is not none -%}
+        {%- set thinking_mode = "thinking" if thinking else "chat" -%}
+    {%- elif enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if thinking_mode not in ["chat", "thinking"] -%}
+    {{- raise_exception("Invalid thinking_mode") -}}
+{%- endif -%}
+{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}<A>{%- if thinking_mode == "thinking" -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%}"#;
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"q":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        tokenizer.thinking_key_name(),
+        Some(ThinkingKeyName::Thinking)
+    );
+    assert_eq!(tokenizer.thinking_toggle(), ThinkingToggle::DefaultOn);
+
+    for (kwargs, thinks) in [
+        (serde_json::json!({"thinking": false}), false),
+        (serde_json::json!({"enable_thinking": false}), false),
+        (
+            serde_json::json!({"thinking": true, "enable_thinking": false}),
+            true,
+        ),
+        (serde_json::json!({}), true),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+            "chat_template_kwargs": kwargs,
+        }))
+        .expect("chat request");
+        let read =
+            extract_thinking_from_kwargs(request.chat_template_kwargs.as_ref(), None, &tokenizer);
+        assert_eq!(read.unwrap_or(true), thinks, "{kwargs}: read {read:?}");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let tail = if thinks { "<A><think>" } else { "<A></think>" };
+        assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            thinks,
+            "{kwargs}: prompt {prompt:?}"
+        );
+    }
+}
+
 /// A K3 directory with a byte-complete stub vocabulary (every byte one
 /// token, no merges) and the real renderer: prompts render and encode
 /// without the checkpoint's files.
