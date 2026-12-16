@@ -1292,6 +1292,8 @@ fn finite_schemas_are_served_on_the_work_they_need() {
             )
         })
         .collect();
+    let null_at_most_once =
+        json!({"contains": {"type": "null"}, "minContains": 0, "maxContains": 1});
     let one_name_each: Vec<_> = (0..150)
         .map(|i| json!({"required": [format!("k{i}")]}))
         .collect();
@@ -1472,6 +1474,11 @@ fn finite_schemas_are_served_on_the_work_they_need() {
             json!({"type": "array", "prefixItems": vec![json!({"type": "object"}); 512],
                    "contains": {"$ref": "#/$defs/r0"}, "minContains": 0, "maxContains": 0,
                    "$defs": alias_ring}),
+        ),
+        (
+            "many positions beside many bounded clauses of one kind",
+            json!({"type": "array", "prefixItems": vec![json!({}); 512], "items": {"$ref": "#"},
+                   "allOf": vec![null_at_most_once; 512]}),
         ),
     ];
     let refused: Vec<_> = cases
@@ -2032,14 +2039,45 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             false,
         ),
         (
-            json!({"type": "object", "required": ["x"], "properties": {"head": {"$ref": "#"}},
+            json!({"type": "object", "required": ["x"],
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link},
                    "dependentSchemas": {"x": {"not": {"not": {"const": {"x": 0}}}}}}),
             false,
         ),
         (
-            json!({"type": "object", "required": ["x"], "properties": {"head": {"$ref": "#"}},
+            json!({"type": "object", "required": ["x"],
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link},
                    "dependentSchemas": {"x": {"const": {"x": 0}}}}),
             false,
+        ),
+        (
+            json!({"type": "object", "required": ["x"],
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["x"],
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link},
+                   "dependentSchemas": {"x": {"properties": {"other": {}}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "additionalProperties": false,
+                   "not": {"properties": {"r": {"type": "string"}}},
+                   "dependentSchemas": {"a": {"maxProperties": 1}, "b": {"maxProperties": 2},
+                                        "r": {"minProperties": 2, "maxProperties": 2}},
+                   "properties": {"r": {}, "a": {}, "b": {"$ref": "#/$defs/Link"}},
+                   "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "additionalProperties": false,
+                   "not": {"properties": {"r": {"type": "string"}}},
+                   "dependentSchemas": {"r": {"minProperties": 2, "maxProperties": 2},
+                                        "a": {"maxProperties": 1}, "b": {"maxProperties": 2}},
+                   "properties": {"r": {}, "a": {}, "b": {"$ref": "#/$defs/Link"}},
+                   "$defs": {"Link": link}}),
+            true,
         ),
     ] {
         let mut graph = read(&schema);
@@ -2082,4 +2120,18 @@ fn optional_declarations_read_each_shared_branch_once_on_the_budget() {
     assert!(!graph.has_endless_schema());
     let spent = before - graph.left;
     assert!((1..=8 * FIELDS).contains(&spent), "{spent}");
+}
+
+#[test]
+fn a_list_many_values_read_is_scanned_once_on_the_budget() {
+    const COPIES: usize = 512;
+    let wrapper = json!({"$ref": "#/$defs/A", "maxItems": 0});
+    let mut sizes = vec![json!({})];
+    sizes.extend((1..=COPIES).map(|least| json!({"minItems": least})));
+    let schema = json!({"type": "array", "minItems": COPIES, "prefixItems": vec![wrapper; COPIES],
+                        "$defs": {"A": {"type": "array", "items": {"$ref": "#"}, "anyOf": sizes,
+                                        "oneOf": [false, {"$ref": "#/$defs/A/anyOf/0"}]}}});
+    let mut graph = read(&schema);
+    assert!(!graph.stopped);
+    assert!(!graph.has_endless_schema());
 }

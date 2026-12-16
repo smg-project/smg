@@ -638,6 +638,8 @@ struct SchemaGraph<'a> {
     aliases: HashMap<*const Value, &'a Value>,
     branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
     siblings: HashMap<(*const Branches<'a>, Kinds), Rc<[&'a Value]>>,
+    /// Up to two members of a list a value may take, by list, kind and size.
+    fitting: HashMap<FittingKey<'a>, Rc<[&'a Value]>>,
     required: VecDeque<NodeToRead<'a>>,
     deferred: [VecDeque<Deferred<'a>>; PHASES],
     left: usize,
@@ -717,6 +719,8 @@ struct Branches<'a> {
     members: IndexMap<*const Value, &'a Value>,
     one_of: Option<&'a [Value]>,
 }
+/// A list, the kinds a value may take, and the value's size interval.
+type FittingKey<'a> = (*const Branches<'a>, Kinds, (u64, u64));
 type IdKey = (Vec<*const Value>, Kinds, Vec<*const Value>);
 
 #[derive(Clone)]
@@ -845,6 +849,16 @@ fn patterns(part: &Keywords) -> Option<&Keywords> {
     part.get("patternProperties")?
         .as_object()
         .filter(|map| !map.is_empty())
+}
+
+/// The keywords `object_fields` takes from a part about its names.
+fn names_part_keyword(word: &str, dialect: Dialect) -> bool {
+    matches!(word, "required" | "minProperties" | "maxProperties")
+        || matches!(
+            word,
+            "properties" | "patternProperties" | "additionalProperties"
+        )
+        || dialect.dependency_keywords().contains(&word)
 }
 
 /// A `propertyNames` the walk does not read may forbid any name.
@@ -1237,7 +1251,7 @@ impl<'a> SchemaGraph<'a> {
         match named {
             OBJECT => {
                 let missed = (missed_properties.as_slice(), absent.as_slice());
-                self.properties(index, &parts, size, missed)?;
+                self.properties(index, &parts, size, missed, &held.held)?;
             }
             ARRAY => self.array(index, &parts, size)?,
             _ => {}
@@ -1427,32 +1441,10 @@ impl<'a> SchemaGraph<'a> {
                 }
                 continue;
             }
-            let mut fitting = Vec::with_capacity(2);
-            for &branch in list.members.values() {
-                self.spend(1)?;
-                if node.named & self.bounds_of(branch).kinds.possible == 0 {
-                    continue;
-                }
-                if !forbidden.is_empty() {
-                    let target = self.resolved(branch)?;
-                    if forbidden.contains(&self.index_literal(target)?) {
-                        continue;
-                    }
-                }
-                if size != (0, u64::MAX) {
-                    let (minimum, maximum) = narrowed(size, self.settled_hold(branch, node.named)?);
-                    if minimum > maximum {
-                        continue;
-                    }
-                }
-                fitting.push(branch);
-                if fitting.len() == 2 {
-                    break;
-                }
-            }
-            match fitting.as_slice() {
+            let fitting = self.fitting_branches(&list, node.named, forbidden, size)?;
+            match fitting[..] {
                 [] => self.nodes[node.index].impossible = true,
-                &[branch] => {
+                [branch] => {
                     forced.push(branch);
                     let siblings = self.rival_siblings(&list, node.named)?;
                     let others = siblings
@@ -1471,6 +1463,50 @@ impl<'a> SchemaGraph<'a> {
             return Ok(None);
         }
         Ok(Some(choices))
+    }
+
+    /// Up to two members of `list` a value of kind `named` within `size` may
+    /// take. Without forbidden literals the answer is shared by every value
+    /// that reads the list, so the members are scanned once.
+    fn fitting_branches(
+        &mut self,
+        list: &Rc<Branches<'a>>,
+        named: Kinds,
+        forbidden: &HashSet<Literal>,
+        size: (u64, u64),
+    ) -> WalkResult<Rc<[&'a Value]>> {
+        let key = (Rc::as_ptr(list), named, size);
+        if let Some(fitting) = self.fitting.get(&key).filter(|_| forbidden.is_empty()) {
+            return Ok(Rc::clone(fitting));
+        }
+        let mut fitting = Vec::with_capacity(2);
+        for &branch in list.members.values() {
+            self.spend(1)?;
+            if named & self.bounds_of(branch).kinds.possible == 0 {
+                continue;
+            }
+            if !forbidden.is_empty() {
+                let target = self.resolved(branch)?;
+                if forbidden.contains(&self.index_literal(target)?) {
+                    continue;
+                }
+            }
+            if size != (0, u64::MAX) {
+                let (minimum, maximum) = narrowed(size, self.settled_hold(branch, named)?);
+                if minimum > maximum {
+                    continue;
+                }
+            }
+            fitting.push(branch);
+            if fitting.len() == 2 {
+                break;
+            }
+        }
+        let fitting: Rc<[&'a Value]> = fitting.into();
+        if forbidden.is_empty() {
+            self.fitting.insert(key, Rc::clone(&fitting));
+        }
+        Ok(fitting)
     }
 
     fn array(
@@ -1720,13 +1756,16 @@ impl<'a> SchemaGraph<'a> {
         let single = clauses.len() == 1;
         let (mut hits, mut misses) = (Vec::new(), Vec::new());
         let mut excluded = positions.excluded;
-        // Each bounded clause's kinds, and how many positions so far may match it.
-        let mut caps = Vec::new();
+        // By the kinds of bounded clauses: the tightest bound, and how many
+        // positions so far may match. Clauses of one kind count alike.
+        let mut caps: HashMap<Kinds, (u64, u64)> = HashMap::new();
         for &(_, max, schema) in clauses
             .iter()
             .filter(|&&(_, max, _)| max < positions.maximum)
         {
-            caps.push((self.named_bounds(schema)?.kinds.possible, max, 0));
+            let kinds = self.named_bounds(schema)?.kinds.possible;
+            let (tightest, _) = caps.entry(kinds).or_insert((max, 0));
+            *tightest = (*tightest).min(max);
         }
         for (at, entry) in positions.entries.iter().enumerate() {
             let mut schemas = self.at_position(&mut active, entry)?;
@@ -1739,7 +1778,7 @@ impl<'a> SchemaGraph<'a> {
                 for &schema in &schemas {
                     kinds &= self.named_bounds(schema)?.kinds.possible;
                 }
-                for (clause_kinds, _, may_match) in &mut caps {
+                for (clause_kinds, (_, may_match)) in &mut caps {
                     *may_match += u64::from(kinds & *clause_kinds != 0);
                 }
             }
@@ -1749,7 +1788,7 @@ impl<'a> SchemaGraph<'a> {
                 let reached = self.require_both(prefix, child);
                 // Positions that may match a bounded clause more often than it
                 // allows may keep this one out of every value.
-                if caps.iter().all(|&(_, max, may_match)| may_match <= max) {
+                if caps.values().all(|&(max, may_match)| may_match <= max) {
                     self.nodes[owner].optional.push(reached);
                 }
                 if !last {
@@ -2086,7 +2125,7 @@ impl<'a> SchemaGraph<'a> {
     fn object_fields(
         &mut self,
         parts: &[&'a Keywords],
-        required: IndexSet<usize>,
+        (required, held): (IndexSet<usize>, &HashSet<usize>),
         (minimum, maximum): (u64, u64),
     ) -> WalkResult<ObjectFields<'a>> {
         let mut object = ObjectFields {
@@ -2161,7 +2200,15 @@ impl<'a> SchemaGraph<'a> {
                         if !read || asks_more || sizes != (0, u64::MAX) {
                             object.maybe_forbidden.insert(id);
                         }
-                        dependent_sizes.push((id, sizes, asks_more));
+                        // The node reads a held trigger's schema as one of its
+                        // parts, all but the keywords that say nothing of names.
+                        let unread = if held.contains(&id) {
+                            (self.dialect.asserted(rule))
+                                .any(|(word, _)| !names_part_keyword(word, self.dialect))
+                        } else {
+                            asks_more
+                        };
+                        dependent_sizes.push((id, sizes, unread));
                         object.fields.entry(field).or_default().extend(own);
                     }
                 }
@@ -2178,17 +2225,22 @@ impl<'a> SchemaGraph<'a> {
             }
         }
         self.expand_names(&mut object.required, &object.dependencies)?;
-        // A trigger's dependent schema holds of every object with the trigger,
-        // so its size limits rule the trigger out or, once required, bound the object.
-        self.spend(dependent_sizes.len())?;
-        for (id, sizes, asks_more) in dependent_sizes {
+        // A trigger's dependent schema holds of every object with the trigger:
+        // every required trigger bounds the object before any trigger is judged,
+        // and limits the object cannot meet rule a trigger out.
+        self.spend(2 * dependent_sizes.len())?;
+        for &(id, sizes, unread) in &dependent_sizes {
+            if object.required.contains(&id) {
+                let bounds = (object.minimum, object.maximum);
+                (object.minimum, object.maximum) = overlap(bounds, sizes);
+                object.unread_dependent |= unread;
+            }
+        }
+        for (id, sizes, _) in dependent_sizes {
             let (least, most) = overlap((object.minimum, object.maximum), sizes);
             if least > most {
                 let field = object.fields.entry(Property::Named(id)).or_default();
                 field.push(&NEVER);
-            } else if object.required.contains(&id) {
-                (object.minimum, object.maximum) = (least, most);
-                object.unread_dependent |= asks_more;
             }
         }
         Ok(object)
@@ -2238,6 +2290,7 @@ impl<'a> SchemaGraph<'a> {
         parts: &[&'a Keywords],
         (minimum, maximum): (u64, u64),
         (missed, absent): (&[(&'a str, &'a Value)], &[&'a str]),
+        held: &HashSet<usize>,
     ) -> WalkResult {
         let mut misses: IndexMap<usize, Vec<&'a Value>> = IndexMap::new();
         for &(name, schema) in missed {
@@ -2247,7 +2300,7 @@ impl<'a> SchemaGraph<'a> {
                 .push(schema);
         }
         let required = misses.keys().copied().collect();
-        let mut object = self.object_fields(parts, required, (minimum, maximum))?;
+        let mut object = self.object_fields(parts, (required, held), (minimum, maximum))?;
         if object.unread_dependent {
             self.nodes[owner].unsettled_miss = true;
         }
@@ -3117,7 +3170,8 @@ impl<'a> SchemaGraph<'a> {
                 Value::Object(map) => {
                     self.spend(map.len())?;
                     let names = map.keys().map(|name| self.property_id(name)).collect();
-                    let mut object = self.object_fields(&[part], names, (0, u64::MAX))?;
+                    let none = HashSet::new();
+                    let mut object = self.object_fields(&[part], (names, &none), (0, u64::MAX))?;
                     for (name, child) in map {
                         let field = Property::Named(self.property_id(name));
                         let mut schemas = object.fields.swap_remove(&field).unwrap_or_default();
