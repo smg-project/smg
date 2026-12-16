@@ -709,4 +709,326 @@ pub(crate) mod tests {
             "a byte-level decoder"
         );
     }
+
+    #[test]
+    fn piece_entry_bounds_pack_exact_limits_and_reject_one_byte_past() {
+        for flag in [TEXT_PLAIN, TEXT_ODD, SPECIAL_PLAIN, SPECIAL_ODD] {
+            let empty = Entry::try_text(flag, 0, 0).expect("empty fits");
+            assert_eq!(empty.flag(), flag);
+            assert_eq!(empty.span(), 0..0);
+
+            let at_len = Entry::try_text(flag, 0, MAX_ENTRY_LEN).expect("MAX_ENTRY_LEN fits");
+            assert_eq!(at_len.flag(), flag);
+            assert_eq!(at_len.len(), MAX_ENTRY_LEN);
+            assert_eq!(at_len.span(), 0..MAX_ENTRY_LEN);
+            assert!(Entry::try_text(flag, 0, MAX_ENTRY_LEN + 1).is_none());
+
+            let max_end = u32::MAX as usize;
+            let at_end = Entry::try_text(flag, max_end - 16, max_end).expect("u32::MAX end fits");
+            assert_eq!(at_end.span(), (max_end - 16)..max_end);
+            assert!(Entry::try_text(flag, max_end - 15, max_end + 1).is_none());
+        }
+        for byte in 0u8..=u8::MAX {
+            let entry = Entry::byte(byte);
+            assert_eq!(entry.flag(), BYTE);
+            assert_eq!(entry.byte_value(), byte);
+            assert!(!entry.is_special());
+            assert!(!entry.is_overflow());
+        }
+        let ov_text = Entry::overflow(false, 7).expect("text overflow");
+        assert_eq!(ov_text.flag(), TEXT_OVERFLOW);
+        assert!(ov_text.is_overflow());
+        assert!(!ov_text.is_special());
+        assert_eq!(ov_text.start(), 7);
+
+        let ov_spec = Entry::overflow(true, 9).expect("special overflow");
+        assert_eq!(ov_spec.flag(), SPECIAL_OVERFLOW);
+        assert!(ov_spec.is_overflow());
+        assert!(ov_spec.is_special());
+        assert_eq!(ov_spec.start(), 9);
+        assert_eq!(Entry::ABSENT.flag(), ABSENT);
+    }
+
+    #[test]
+    fn overflow_spans_render_plain_text_skips_and_fffd_match_unbounded_table() {
+        let mut tok = synthetic(true);
+        tok.add_special_tokens([
+            AddedToken::from("<0x42>", true),
+            AddedToken::from("<|fffd\u{FFFD}|>", true),
+        ])
+        .expect("specials");
+        let full = PieceTable::build(&tok).expect("unbounded table");
+        assert!(full.overflow.is_empty());
+
+        // Exact max_len=6 packs `" hello"` (6 bytes) inline without spilling;
+        // max_len=5 spills `" hello"` into overflow (1 byte shorter).
+        let exact_fit = PieceTable::build_with_limits(&tok, u32::MAX as usize, 6).expect("fit6");
+        assert_eq!(exact_fit.entry(4).flag(), TEXT_PLAIN);
+        assert_eq!(exact_fit.plain_text(4, false), Some(" hello"));
+        assert_eq!(exact_fit.render(&[4], true), "hello");
+
+        let one_short = PieceTable::build_with_limits(&tok, u32::MAX as usize, 5).expect("fit5");
+        assert_eq!(one_short.entry(4).flag(), TEXT_OVERFLOW);
+        assert!(!one_short.overflow.is_empty());
+
+        for (label, max_end, max_len) in [
+            ("len_4", u32::MAX as usize, 4usize),
+            ("end_12", 12usize, MAX_ENTRY_LEN),
+            ("both_small", 8usize, 3usize),
+        ] {
+            let table = PieceTable::build_with_limits(&tok, max_end, max_len).expect(label);
+            assert!(
+                !table.overflow.is_empty(),
+                "{label} should populate overflow"
+            );
+            let max_id = tok.get_vocab_size(true) as u32 + 2;
+            for id in 0..max_id {
+                assert_eq!(table.is_special(id), full.is_special(id), "{label} id {id}");
+                for skip in [false, true] {
+                    assert_eq!(
+                        table.skips(id, skip),
+                        full.skips(id, skip),
+                        "{label} skips id {id} skip {skip}"
+                    );
+                    assert_eq!(
+                        table.plain_text(id, skip),
+                        full.plain_text(id, skip),
+                        "{label} plain_text id {id} skip {skip}"
+                    );
+                    assert_eq!(
+                        table.ends_in_replacement(id, skip),
+                        full.ends_in_replacement(id, skip),
+                        "{label} fffd id {id} skip {skip}"
+                    );
+                    assert_eq!(
+                        table.render(&[id], skip),
+                        full.render(&[id], skip),
+                        "{label} single render id {id} skip {skip}"
+                    );
+                }
+            }
+            let special_byte_id = tok.token_to_id("<0x42>").expect("special byte");
+            let special_fffd_id = tok.token_to_id("<|fffd\u{FFFD}|>").expect("special fffd");
+            let seq = [
+                4,
+                1,
+                special_byte_id,
+                8,
+                1,
+                9,
+                10,
+                16,
+                special_fffd_id,
+                5,
+                999,
+            ];
+            for skip in [false, true] {
+                assert_eq!(
+                    table.render(&seq, skip),
+                    tok.decode(&seq, skip).expect("hf decode"),
+                    "{label} combined skip {skip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_16_mib_oversized_token_keeps_piece_table_and_decodes_cleanly() {
+        let big_len = MAX_ENTRY_LEN + 1;
+        let big_tok = format!("\u{2581}{}", "x".repeat(big_len - 1));
+        let definition = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{
+                "id": 3,
+                "content": "<s>",
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {
+                    "<unk>": 0,
+                    "\u{2581}hello": 1,
+                    "<0x41>": 2,
+                    "<s>": 3,
+                    big_tok: 4
+                }
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            }
+        });
+        let hf = HfTokenizer::from_bytes(serde_json::to_vec(&definition).expect("json"))
+            .expect("wordlevel byte-fallback");
+        let table = PieceTable::build(&hf).expect("16 MiB entry must keep PieceTable");
+        assert_eq!(table.overflow.len(), 1);
+        assert_eq!(table.entry(4).flag(), TEXT_OVERFLOW);
+        assert_eq!(table.entry(1).flag(), TEXT_PLAIN);
+        assert_eq!(table.plain_text(4, true).expect("big plain").len(), big_len);
+        assert_eq!(table.render(&[1, 3, 2], true), "helloA");
+        assert_eq!(table.render(&[1, 3, 2], false), "hello<s>A");
+
+        let rendered_big = table.render(&[4], true);
+        assert_eq!(rendered_big.len(), big_len - 1);
+        assert!(rendered_big.bytes().all(|b| b == b'x'));
+        assert!(!table.ends_in_replacement(4, true));
+        assert!(!table.skips(4, true));
+
+        let smg = Arc::new(crate::huggingface::HuggingFaceTokenizer::from_tokenizer(hf));
+        let mut seq = crate::sequence::Sequence::new_with_options(smg, true);
+        let mut out = String::new();
+        assert!(seq.append_token_into(1, &mut out).expect("step 1"));
+        assert!(!seq.append_token_into(3, &mut out).expect("skip special"));
+        assert!(seq.append_token_into(2, &mut out).expect("step byte"));
+        assert_eq!(out, "helloA");
+        assert!(seq.append_token_into(4, &mut out).expect("step big"));
+        assert_eq!(out.len(), "helloA".len() + big_len);
+    }
+
+    #[test]
+    fn packed_table_pins_specials_skip_render_lengths_and_invalid_byte_runs() {
+        let mut tok = synthetic(true);
+        tok.add_special_tokens([AddedToken::from("<0x42>", true)])
+            .expect("special byte");
+        let special_byte = tok.token_to_id("<0x42>").expect("special byte id");
+        let table = PieceTable::build(&tok).expect("table");
+
+        // Exact packed length and skip/keep semantics on specials and absent ids.
+        assert_eq!(table.plain_text(4, false), Some(" hello"));
+        assert_eq!(table.plain_text(4, true), Some(" hello"));
+        assert_eq!(table.render(&[4, 1, 5], true), "hello world");
+        assert_eq!(table.render(&[4, 1, 5], false), "hello<s> world");
+        assert_eq!(table.render(&[8, 1, 9, 10], true), "日");
+        assert_eq!(
+            table.render(&[8, 1, 9, 10], false),
+            "\u{FFFD}<s>\u{FFFD}\u{FFFD}"
+        );
+        assert_eq!(table.render(&[special_byte], true), "");
+        assert_eq!(table.render(&[special_byte], false), "B");
+        assert_eq!(table.plain_text(special_byte, false), None);
+
+        assert!(!table.skips(4, true));
+        assert!(!table.skips(4, false));
+        assert!(!table.skips(8, true));
+        assert!(!table.skips(8, false));
+        assert!(table.skips(1, true));
+        assert!(!table.skips(1, false));
+        assert!(table.skips(special_byte, true));
+        assert!(!table.skips(special_byte, false));
+        assert!(table.skips(999, true));
+        assert!(table.skips(999, false));
+
+        // Invalid byte runs of 1..=40 bytes match hf.decode on both unseeded
+        // and seeded Sequences through the stepped window road.
+        let smg: Arc<dyn crate::traits::Tokenizer> = Arc::new(
+            crate::huggingface::HuggingFaceTokenizer::from_tokenizer(tok.clone()),
+        );
+        for run_len in [1usize, 2, 3, 4, 15, 16, 17, 40] {
+            let mut ids = vec![4u32];
+            ids.extend(std::iter::repeat_n(14u32, run_len)); // <0xFF>
+            ids.push(5);
+            for skip in [false, true] {
+                let want = tok.decode(&ids, skip).expect("hf decode");
+                assert_eq!(table.render(&ids, skip), want, "render run {run_len}");
+
+                let mut seq = crate::sequence::Sequence::new_with_options(Arc::clone(&smg), skip);
+                let mut got = String::new();
+                for &id in &ids {
+                    seq.append_token_into(id, &mut got).expect("step");
+                }
+                got.push_str(&seq.finish().expect("finish"));
+                assert_eq!(got, want, "unseeded step run {run_len} skip {skip}");
+
+                let seed = vec![4u32];
+                let mut seeded = crate::sequence::Sequence::with_tokens_and_options(
+                    Arc::clone(&smg),
+                    seed.clone(),
+                    skip,
+                );
+                let mut tail = String::new();
+                for &id in &ids[1..] {
+                    seeded
+                        .append_token_into(id, &mut tail)
+                        .expect("seeded step");
+                }
+                tail.push_str(&seeded.finish().expect("seeded finish"));
+                let seed_text = tok.decode(&seed, skip).expect("seed decode");
+                assert_eq!(
+                    format!("{seed_text}{tail}"),
+                    want,
+                    "seeded step run {run_len} skip {skip}"
+                );
+
+                // Also step after a seed that ends inside the invalid byte run itself.
+                let mut bad_seeded = crate::sequence::Sequence::with_tokens_and_options(
+                    Arc::clone(&smg),
+                    ids[..ids.len() - 1].to_vec(),
+                    skip,
+                );
+                let mut after = String::new();
+                bad_seeded
+                    .append_token_into(5, &mut after)
+                    .expect("bad-seed step");
+                after.push_str(&bad_seeded.finish().expect("bad-seed finish"));
+                assert_eq!(
+                    after,
+                    format!("{} world", "\u{FFFD}".repeat(run_len)),
+                    "seed ending in {run_len} invalid bytes skip {skip}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skips_matches_three_arm_table_for_every_entry_flag_and_mode() {
+        let all_flags = [
+            TEXT_OVERFLOW,
+            TEXT_ODD,
+            BYTE,
+            TEXT_PLAIN,
+            SPECIAL_PLAIN,
+            SPECIAL_ODD,
+            SPECIAL_OVERFLOW,
+            ABSENT,
+        ];
+        let table = PieceTable {
+            entries: all_flags
+                .iter()
+                .map(|&flag| Entry {
+                    flag_len: flag as u32,
+                    start: 0,
+                })
+                .collect(),
+            text: String::new(),
+            overflow: Box::new([]),
+            strips_leading_space: false,
+            has_special_byte: false,
+        };
+        for (id, &flag) in all_flags.iter().enumerate() {
+            for skip in [false, true] {
+                let expected = match flag {
+                    ABSENT => true,
+                    SPECIAL_PLAIN | SPECIAL_ODD | SPECIAL_OVERFLOW => skip,
+                    _ => false,
+                };
+                assert_eq!(
+                    table.skips(id as TokenIdType, skip),
+                    expected,
+                    "flag {flag} skip {skip}"
+                );
+            }
+        }
+        assert!(table.skips(all_flags.len() as TokenIdType, false));
+        assert!(table.skips(all_flags.len() as TokenIdType, true));
+    }
 }
