@@ -5400,9 +5400,10 @@ impl NativeEncoder {
     /// the ids behind each hole move to their place once, and the holes
     /// before it stay where they are. (Spliced in one at a time, each such
     /// answer moved every id behind its hole: with new words in front of a
-    /// long text the thread knows, that text moved once for each word.) A
-    /// piece the seed does not hold asks the thread's table once more
-    /// before it is merged: one met twice while it waited is merged once.
+    /// long text the thread knows, that text moved once for each word.) Each
+    /// piece reads the thread's table first at its recorded vacancy slot
+    /// before asking the seed: one met twice while it waited is answered from
+    /// that hit with no second seed probe, no merge, and no `keep` or insert.
     /// A thread that shares (`PieceCache::shares`) then asks what the
     /// threads have merged
     /// ([`Self::learned_pieces`], its lines read early behind the seed's):
@@ -5441,6 +5442,10 @@ impl NativeEncoder {
         let batch_fits = cache.batch_fits(cache.share, waiting.len());
         answer.clear();
         for piece in waiting.iter().rev() {
+            debug_assert!(
+                !batch_fits || !cache.short_full(cache.share),
+                "batch_fits promised the count-bounded tiers stay under the share for the whole batch"
+            );
             let key = piece.vacancy.key();
             let mut one = None;
             let from = answer.len();
@@ -5504,6 +5509,9 @@ impl NativeEncoder {
                 std::hint::cold_path();
                 let mut answered_from_learned = false;
                 if let Some(learned) = learned {
+                    // A writer needs the part to itself: this read ends with the
+                    // block, before `learned.learn` below takes the write lock
+                    // (its `try_write` would skip the piece silently otherwise).
                     let part = learned.read(key);
                     let held = part
                         .as_deref()

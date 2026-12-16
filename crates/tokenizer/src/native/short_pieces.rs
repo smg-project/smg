@@ -716,6 +716,12 @@ impl ShortPieceTable {
     /// the vacancy must be of this table as it is, with no [`Self::clear`]
     /// between the probe that made it and this call: a cleared table keeps
     /// its slots, and the copy would sit off its key's probe path.
+    // Keep this body separate from `Self::keep_empty`: delegating moves the
+    // `tags[slot]` check ahead of the inline-count and fill-bound checks,
+    // which grows `NativeEncoder::seeded` by 23 B and adds +1..+7 instructions
+    // on single-word and short-batch encodes (`llama-2` `one-qzx` +0.137 %,
+    // `256/cold` +0.032 %, `2k/cold` +0.014 %). Both bodies are held to the
+    // same refusals by `keep_and_keep_empty_share_every_refusal_and_store`.
     #[inline(always)]
     pub(super) fn keep(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;
@@ -739,7 +745,9 @@ impl ShortPieceTable {
 
     /// [`Self::keep`] where the caller already verified `vacancy.mask ==
     /// self.mask` and `self.tags[vacancy.slot] == EMPTY_TAG` via
-    /// [`Self::vacancy_state`].
+    /// [`Self::vacancy_state`]. Kept separate from [`Self::keep`] for code
+    /// layout (see its comment) and pinned to the same refusals by
+    /// `keep_and_keep_empty_share_every_refusal_and_store`.
     #[inline(always)]
     pub(super) fn keep_empty(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
         let slot = vacancy.slot as usize;
