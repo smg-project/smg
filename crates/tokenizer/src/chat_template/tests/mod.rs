@@ -35,10 +35,11 @@ fn a_template_that_concatenates_tool_call_arguments_takes_them_as_text() {
 
 /// A history call's turn reaches a template with no content, in the
 /// template's own format (an empty parts list under the OpenAI format, not a
-/// string the render wraps into a one-item list), or with text beside the
-/// call. A template that refuses one of the two answers how it writes the
-/// arguments by the other, and of the conversations its control marks are
-/// checked on it refuses only the tool round of that shape.
+/// string the render wraps into a one-item list), with an empty text part
+/// under the OpenAI format, or with text beside the call. A template that
+/// refuses a call without content answers how it writes the arguments by the
+/// next shape, and of the conversations its control marks are checked on it
+/// refuses only the tool rounds of the shapes it refuses.
 #[test]
 fn a_template_that_refuses_one_shape_of_call_turn_takes_its_arguments_as_text() {
     let template = "{% for m in messages %}{% if m.tool_calls %}\
@@ -47,39 +48,85 @@ fn a_template_that_refuses_one_shape_of_call_turn_takes_its_arguments_as_text() 
                     {% else %}BODY{% endif %}{% endfor %}";
     let special_tokens = SpecialTokens::default();
     let now = render_instant();
-    for (body, format, no_content) in [
+    let string = ChatTemplateContentFormat::String;
+    let openai = ChatTemplateContentFormat::OpenAI;
+    let string_body = "{{ m.content }}";
+    let parts_body = "{% for part in m.content %}{{ part.text }}{% endfor %}";
+    // Content beside a call refused, then a call without content. An empty
+    // string under the OpenAI format is one empty text part: content.
+    for (body, format, guard, refused) in [
         (
-            "{{ m.content }}",
-            ChatTemplateContentFormat::String,
-            serde_json::json!(""),
+            string_body,
+            string,
+            "m.content",
+            vec![serde_json::json!("probe")],
         ),
         (
-            "{% for part in m.content %}{{ part.text }}{% endfor %}",
-            ChatTemplateContentFormat::OpenAI,
-            serde_json::json!([]),
+            string_body,
+            string,
+            "not m.content",
+            vec![serde_json::json!("")],
+        ),
+        (
+            parts_body,
+            openai,
+            "m.content",
+            vec![serde_json::json!(""), serde_json::json!("probe")],
+        ),
+        (
+            parts_body,
+            openai,
+            "not m.content",
+            vec![serde_json::json!([])],
         ),
     ] {
-        // Content beside a call refused, then a call without content.
-        for (guard, refused) in [
-            ("m.content", serde_json::json!("probe")),
-            ("not m.content", no_content),
-        ] {
-            let template = template.replace("GUARD", guard).replace("BODY", body);
-            let state = ChatTemplateState::new(Some(template.clone())).unwrap();
-            assert_eq!(state.content_format(), format, "{template}");
-            assert!(state.raw_tool_call_arguments(), "{template}");
+        let template = template.replace("GUARD", guard).replace("BODY", body);
+        let state = ChatTemplateState::new(Some(template.clone())).unwrap();
+        assert_eq!(state.content_format(), format, "{template}");
+        assert!(state.raw_tool_call_arguments(), "{template}");
 
-            let refusals: Vec<_> = probes(state.raw_tool_call_arguments(), format)
-                .iter()
-                .filter(|probe| {
-                    let params = probe.params(&special_tokens, now, (false, None));
-                    state
-                        .apply_with_continuation(&probe.messages, params)
-                        .is_err()
-                })
-                .map(|probe| probe.messages.get(1).map(|call| call["content"].clone()))
-                .collect();
-            assert_eq!(refusals, [Some(refused)], "{template}");
+        let refusals: Vec<_> = probes(state.raw_tool_call_arguments(), format)
+            .iter()
+            .filter(|probe| {
+                let params = probe.params(&special_tokens, now, (false, None));
+                state
+                    .apply_with_continuation(&probe.messages, params)
+                    .is_err()
+            })
+            .map(|probe| probe.messages.get(1).map(|call| call["content"].clone()))
+            .collect();
+        let refused: Vec<_> = refused.into_iter().map(Some).collect();
+        assert_eq!(refusals, refused, "{template}");
+    }
+}
+
+/// A template that writes the arguments in one form for a call without
+/// content and in the other beside text answers by the call without
+/// content, the shape the gateway hands a tool-call-only turn: such a turn
+/// is never written in the other branch's form (the text through `tojson`,
+/// quoted twice).
+#[test]
+fn a_call_without_content_decides_the_arguments_of_a_template_with_a_branch_per_shape() {
+    let concatenates =
+        "{% for c in m.tool_calls %}{{ 'args=' + c.function.arguments }}{% endfor %}";
+    let serializes = "{% for c in m.tool_calls %}{{ c.function.arguments | tojson }}{% endfor %}";
+    let template = "{% for m in messages %}{% if m.tool_calls %}\
+                    {% if m.content %}BESIDE_TEXT{% else %}WITHOUT_CONTENT{% endif %}\
+                    {% else %}BODY{% endif %}{% endfor %}";
+    for body in [
+        "{{ m.content }}",
+        "{% for part in m.content %}{{ part.text }}{% endfor %}",
+    ] {
+        for (beside_text, without_content, raw) in [
+            (concatenates, serializes, false),
+            (serializes, concatenates, true),
+        ] {
+            let template = template
+                .replace("BESIDE_TEXT", beside_text)
+                .replace("WITHOUT_CONTENT", without_content)
+                .replace("BODY", body);
+            let state = ChatTemplateState::new(Some(template.clone())).unwrap();
+            assert_eq!(state.raw_tool_call_arguments(), raw, "{template}");
         }
     }
 }

@@ -3010,26 +3010,30 @@ impl Probe {
     }
 }
 
-/// The contents a history call's turn reaches a template with, the two
-/// shapes a request brings: none, as the gateway hands a tool-call-only turn
-/// (`empty_content` in the gateway's gRPC chat utils: the empty string under
-/// the string format, the empty parts list under the OpenAI format), and
-/// `text` beside the call. A template may refuse either shape. An empty
-/// string under the OpenAI format would be wrapped into a one-item text part
-/// list before the render, the second shape and not the first.
-fn call_contents(content_format: ChatTemplateContentFormat, text: &str) -> [JsonValue; 2] {
-    let none = match content_format {
-        ChatTemplateContentFormat::String => JsonValue::String(String::new()),
-        ChatTemplateContentFormat::OpenAI => JsonValue::Array(Vec::new()),
-    };
-    [none, JsonValue::String(text.to_owned())]
+/// The contents a history call's turn reaches a template with, in the order
+/// the probes try them: the empty content the gateway hands a tool-call-only
+/// turn (`empty_content` in the gateway's gRPC chat utils: the empty string
+/// under the string format, the empty parts list under the OpenAI format);
+/// under the OpenAI format, an empty string sent beside the call, which the
+/// render wraps into one empty text part; and `text` beside the call. A
+/// template may refuse any of them.
+fn call_contents(content_format: ChatTemplateContentFormat, text: &str) -> Vec<JsonValue> {
+    let text = JsonValue::String(text.to_owned());
+    match content_format {
+        ChatTemplateContentFormat::String => vec![JsonValue::String(String::new()), text],
+        ChatTemplateContentFormat::OpenAI => vec![
+            JsonValue::Array(Vec::new()),
+            JsonValue::String(String::new()),
+            text,
+        ],
+    }
 }
 
 /// The probe conversations, the bare turn first: a system message and a
 /// second turn, a history message with reasoning, a tool round with its
 /// tools for each content of the call's turn ([`call_contents`]; the call's
 /// arguments as the template takes them), a document.
-fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentFormat) -> [Probe; 6] {
+fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentFormat) -> Vec<Probe> {
     let text = "probe";
     let message = |role: &str| serde_json::json!({"role": role, "content": text});
     let conversation = |messages: Vec<JsonValue>| Probe {
@@ -3064,8 +3068,7 @@ fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentForm
             message("user"),
         ])
     };
-    let [no_content, beside_text] = call_contents(content_format, text);
-    [
+    let mut conversations = vec![
         conversation(vec![message("user")]),
         conversation(vec![
             message("system"),
@@ -3080,13 +3083,17 @@ fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentForm
             }),
             message("user"),
         ]),
-        tool_round(no_content),
-        tool_round(beside_text),
-        Probe {
-            documents: Some(vec![serde_json::json!({"title": text, "text": text})]),
-            ..conversation(vec![message("user")])
-        },
-    ]
+    ];
+    conversations.extend(
+        call_contents(content_format, text)
+            .into_iter()
+            .map(tool_round),
+    );
+    conversations.push(Probe {
+        documents: Some(vec![serde_json::json!({"title": text, "text": text})]),
+        ..conversation(vec![message("user")])
+    });
+    conversations
 }
 
 /// Build a pre-configured `Environment<'static>` with the given template string,
@@ -5847,14 +5854,17 @@ impl ChatTemplateState {
 
     /// Decide [`Self::raw_tool_call_arguments`] by the template's behaviour,
     /// not its source: one history call rendered with the arguments as the
-    /// string and as the object, under each content its turn may reach the
-    /// template with ([`call_contents`]: none, and a text beside the call).
-    /// The template takes the text when one content renders the string and
-    /// not the object, and none renders the object and not the string. A
-    /// template that takes the object (`tojson`, indexing, an `is string`
-    /// branch) and one that renders neither keep the parsed form the gateway
-    /// hands every template today; one that refuses either content answers
-    /// by the other.
+    /// string and as the object. The template takes the text only when the
+    /// object fails to render and the string renders, so a template that
+    /// takes the object (`tojson`, indexing, an `is string` branch) and one
+    /// that renders neither keep the parsed form the gateway hands every
+    /// template today. The call is rendered with each content its turn may
+    /// reach the template with, in turn ([`call_contents`]), and the first
+    /// under which either form renders decides: a call without content first,
+    /// as the gateway hands a tool-call-only turn. A template that refuses
+    /// that shape answers by the next, and one that renders it keeps its
+    /// answer, so a template that writes the two forms in two branches never
+    /// has a call without content written in the other branch's form.
     fn writes_tool_call_arguments_as_text(&self) -> bool {
         if self.env.is_none() {
             return false;
@@ -5875,14 +5885,14 @@ impl ChatTemplateState {
             ];
             self.apply(&messages, ChatTemplateParams::default()).is_ok()
         };
-        let (mut text_only, mut object_only) = (false, false);
         for content in call_contents(self.content_format, "probe") {
             let text = renders(&content, serde_json::json!("{\"probe\": 1}"));
             let object = renders(&content, serde_json::json!({"probe": 1}));
-            text_only |= text && !object;
-            object_only |= object && !text;
+            if text || object {
+                return text && !object;
+            }
         }
-        text_only && !object_only
+        false
     }
 
     /// Decide the thinking switch's default by the template's behaviour, not

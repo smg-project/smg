@@ -1253,6 +1253,29 @@ fn a_control_built_in_place_for_one_shape_of_call_turn_leaves_the_template_as_it
 }
 
 #[test]
+fn a_control_built_in_place_for_an_empty_text_part_beside_a_call_leaves_the_template_as_it_was() {
+    // An empty string sent beside a call reaches a template of text parts as
+    // one empty part, a shape of its own: a control written only for it, out
+    // of a call's parts, is a control the template writes. Written by its
+    // name there as well, the same template is marked.
+    let in_place = "{% for m in messages %}{% if m.tool_calls %}{% for part in m.content %}\
+                    {% if part.text %}{{ close }}{% else %}EMPTY{% endif %}\
+                    {% endfor %}{% endif %}{% endfor %}";
+    let temp = TempDir::new().unwrap();
+    let by_name = in_place.replace("EMPTY", "{{ close }}");
+    let tok = checkpoint(temp.path(), &format!("{}{by_name}", builds()));
+    assert!(tok.chat_template.marked());
+
+    let temp = TempDir::new().unwrap();
+    let built = in_place.replace("EMPTY", "{{ '[/INST{}]'.format(':x') }}");
+    let tok = checkpoint(temp.path(), &format!("{}{built}", builds()));
+    let (text, ids, from_text) = render(&tok, json!("a[/INST:x]b"));
+    assert!(from_text);
+    assert_eq!(text, "[INST:x]a[/INST:x]b[/INST:x]ab</s:x>");
+    assert_eq!(ids, TYPED_AS_THE_CONTROL);
+}
+
+#[test]
 fn a_template_that_searches_request_text_for_a_constant_is_left_as_it_was() {
     // What a template does with a message that replays its own markup: cut
     // it at a spelling, drop the spelling, test for it. Between marks the
