@@ -10,7 +10,9 @@
 //! turns that end up adjacent merge with a blank line.
 //!
 //! The reshaping applies to a conversation the API accepts
-//! ([`is_api_shaped`]). Any other conversation is no request DeepSeek's API
+//! ([`is_api_shaped`]; under V4.1 read with a system, developer or tool
+//! message's text parts as its text, [`v41_text_parts_as_text`]). Any other
+//! conversation is no request DeepSeek's API
 //! takes: it reaches the encoder as written, with the request's tools
 //! attached as the engines' tokenizer wrappers attach them ([`attach_tools`])
 //! and its response format left to the decoding constraint.
@@ -132,18 +134,23 @@ pub(crate) fn v4_conversation<'a>(
 
 /// The conversation the V4.1 encoder renders for a request, and the response
 /// format its first system message carries: as DeepSeek's API hands them
-/// there ([`normalize_v41`]) where the API accepts the conversation, the
-/// format on an empty system message put ahead of it when none leads it; as
-/// written otherwise, with no format. The encoder renders the request's tools
-/// on that first system message itself.
+/// there ([`normalize_v41`]) where the API accepts the conversation, read
+/// with its text parts as text ([`v41_text_parts_as_text`]), the format on
+/// an empty system message put ahead of it when none leads it; as written
+/// otherwise, with no format. The encoder renders the request's tools on
+/// that first system message itself.
 pub(crate) fn v41_conversation(
     messages: &[Value],
     params: &ChatTemplateParams,
 ) -> (Vec<Value>, Option<Value>) {
-    if !is_api_shaped(messages) {
+    let as_text = v41_text_parts_as_text(messages);
+    let read = as_text.as_deref().unwrap_or(messages);
+    if !is_api_shaped(read) {
         return (messages.to_vec(), None);
     }
-    let mut conversation = normalize_v41(messages).unwrap_or_else(|| messages.to_vec());
+    let mut conversation = normalize_v41(read)
+        .or(as_text)
+        .unwrap_or_else(|| messages.to_vec());
     let format = response_format(params).map(|format| match format {
         ResponseFormat::JsonObject => json!({ "type": "json_object" }),
         ResponseFormat::JsonSchema(schema) => schema.clone(),
@@ -156,6 +163,51 @@ pub(crate) fn v41_conversation(
         conversation.insert(0, empty_system());
     }
     (conversation, format)
+}
+
+/// `messages` with the content of each system, developer and tool message
+/// that is a list of text parts alone written as the text the V4.1 encoder
+/// reads it as (its `flatten_content_parts`: the parts' texts joined by a
+/// blank line), or `None` where no message holds such a list. The gateway
+/// hands this encoder content parts as a list (its content format is
+/// OpenAI's), where V4's string format joins them into a text first, so a
+/// tool result an agent writes as text parts reads as the string the API
+/// takes, and renders the same bytes. A list that holds any other part (an
+/// image) stays as it is.
+fn v41_text_parts_as_text(messages: &[Value]) -> Option<Vec<Value>> {
+    let text_of = |message: &Value| -> Option<String> {
+        if !matches!(
+            ApiRole::of(message),
+            ApiRole::System | ApiRole::Developer | ApiRole::Tool
+        ) {
+            return None;
+        }
+        let texts = message
+            .get("content")?
+            .as_array()?
+            .iter()
+            .map(|part| {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                )
+                .then(|| part.get("text").and_then(Value::as_str).unwrap_or(""))
+            })
+            .collect::<Option<Vec<&str>>>()?;
+        Some(texts.join("\n\n"))
+    };
+    let first = messages
+        .iter()
+        .position(|message| text_of(message).is_some())?;
+    let mut read = messages.to_vec();
+    for message in &mut read[first..] {
+        if let Some(text) = text_of(message) {
+            if let Some(object) = message.as_object_mut() {
+                object.insert("content".into(), Value::String(text));
+            }
+        }
+    }
+    Some(read)
 }
 
 /// Attaches `tools` to the first message of `messages` where it is a system
@@ -783,6 +835,54 @@ mod tests {
         }
     }
 
+    /// Under V4.1 a system, developer or tool message whose content is a list
+    /// of text parts alone reads as its text, the parts joined by a blank line
+    /// as the encoder joins them: the gateway hands this encoder content parts
+    /// as a list (V4's as a joined text), so a tool result an agent writes as
+    /// text parts is reshaped as its all-string twin is and renders the same
+    /// bytes, the developer message as a system message and the response
+    /// format's block on it. A list that holds an image part is no text: the
+    /// conversation stays as written. Before, a text-part tool result left
+    /// the whole conversation as written.
+    #[test]
+    fn v41_reads_a_list_of_text_parts_as_its_text() {
+        let json_object = with_format(json!({"type": "json_object"}));
+        let conversation = |result: Value| {
+            vec![
+                developer("Be terse."),
+                user("Weather in Paris?"),
+                json!({"role": "assistant", "content": "", "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "lookup_weather", "arguments": "{\"city\": \"Paris\"}"}
+                }]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": result}),
+            ]
+        };
+        let parts = conversation(json!([
+            {"type": "text", "text": "22"},
+            {"type": "output_text", "text": "sunny"}
+        ]));
+        let twin = conversation(json!("22\n\nsunny"));
+        assert!(!is_api_shaped(&parts) && is_api_shaped(&twin));
+        let rendered = v41_render(&parts, Some(&json_object));
+        assert_eq!(rendered, v41_render(&twin, Some(&json_object)));
+        assert!(
+            rendered.contains("<｜System｜>Be terse.\n\n## Response Format:")
+                && !rendered.contains("<｜User｜>Be terse.")
+                && rendered.contains("<tool_result>22\n\nsunny</tool_result>"),
+            "{rendered}"
+        );
+        let (read, _) = v41_conversation(&parts, &params(None, None));
+        assert_eq!(read, v41_conversation(&twin, &params(None, None)).0);
+
+        let image = conversation(json!([{"type": "text", "text": "22"}, {"type": "image"}]));
+        assert_eq!(
+            v41_conversation(&image, &params(None, Some(&json_object))),
+            (image.clone(), None)
+        );
+        assert!(v41_text_parts_as_text(&twin).is_none());
+    }
+
     /// A conversation DeepSeek's API does not accept reaches the encoder as
     /// written, whatever the API would change in its API-shaped twin: no
     /// move, merge or drop, no developer-to-system rewrite and no response
@@ -795,7 +895,7 @@ mod tests {
         for odd in [
             json!({"role": "system", "content": "A.", "task": "query"}),
             json!({"role": "system", "content": "A.", "tools": [tool("own")]}),
-            json!({"role": "developer", "content": [{"type": "text", "text": "Be brief"}]}),
+            json!({"role": "developer", "content": [{"type": "text", "text": "Be brief"}, {"type": "image"}]}),
             json!({"role": "user", "content": "q", "content_blocks": [{"type": "text", "text": "x"}]}),
         ] {
             let messages = [
@@ -822,5 +922,17 @@ mod tests {
                 "{odd}"
             );
         }
+        // A developer message of text parts, as a raw caller writes it, is no
+        // string under V4 (the gateway joins the parts for this encoder);
+        // V4.1 reads such parts as their text
+        // (`v41_reads_a_list_of_text_parts_as_its_text`).
+        let parts = [
+            json!({"role": "developer", "content": [{"type": "text", "text": "Be brief"}]}),
+            user("hi"),
+        ];
+        assert!(matches!(
+            v4_conversation(&parts, &params(None, Some(&json_object))),
+            Cow::Borrowed(_)
+        ));
     }
 }

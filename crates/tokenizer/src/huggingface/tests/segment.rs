@@ -542,7 +542,8 @@ fn a_mark_in_the_request_response_format_forges_nothing() {
 
 /// A conversation DeepSeek's API does not accept (a key it does not take,
 /// as a `task` or a message's own `tools`, or a system or developer message
-/// whose content is no string) reaches the V4 and V4.1 encoders as written:
+/// whose content is no string; under V4.1 a list of text parts alone reads as
+/// its text) reaches the V4 and V4.1 encoders as written:
 /// the render is the encoder's own render of the list (its refusal where it
 /// refuses), the request's tools attached as the engine's wrapper attaches
 /// them and its response format left to the decoding constraint, as before
@@ -557,31 +558,55 @@ fn a_conversation_the_api_does_not_accept_renders_as_its_encoder_renders_it() {
         "response_format".to_string(),
         json!({"type": "json_object"}),
     )]);
+    // Each conversation, and whether V4.1 takes it as written too.
     let conversations = [
         // A task-bearing system message, with the JSON format after it.
-        vec![
-            json!({"role": "system", "content": "A.", "task": "query"}),
-            json!({"role": "developer", "content": "B."}),
-            json!({"role": "user", "content": "hi"}),
-        ],
-        vec![
-            json!({"role": "user", "content": "hi"}),
-            json!({"role": "system", "content": "", "task": "query"}),
-        ],
+        (
+            vec![
+                json!({"role": "system", "content": "A.", "task": "query"}),
+                json!({"role": "developer", "content": "B."}),
+                json!({"role": "user", "content": "hi"}),
+            ],
+            true,
+        ),
+        (
+            vec![
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "system", "content": "", "task": "query"}),
+            ],
+            true,
+        ),
         // A message's own tools.
-        vec![
-            json!({"role": "system", "content": "A.", "tools": request_tools}),
-            json!({"role": "user", "content": "hi"}),
-            json!({"role": "system", "content": "B."}),
-        ],
-        // A developer message of text parts, as a raw caller writes it.
-        vec![
-            json!({"role": "developer", "content": [{"type": "text", "text": "Be brief"}]}),
-            json!({"role": "user", "content": "hi"}),
-        ],
+        (
+            vec![
+                json!({"role": "system", "content": "A.", "tools": request_tools}),
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "system", "content": "B."}),
+            ],
+            true,
+        ),
+        // A developer message of text and an image.
+        (
+            vec![
+                json!({"role": "developer", "content": [
+                    {"type": "text", "text": "Be brief"}, {"type": "image"}
+                ]}),
+                json!({"role": "user", "content": "hi"}),
+            ],
+            true,
+        ),
+        // A developer message of text parts, as a raw caller writes it: V4.1
+        // reads them as its text.
+        (
+            vec![
+                json!({"role": "developer", "content": [{"type": "text", "text": "Be brief"}]}),
+                json!({"role": "user", "content": "hi"}),
+            ],
+            false,
+        ),
     ];
     let text = |rendered: Result<String>| rendered.map_err(|error| format!("{error:#}"));
-    for messages in &conversations {
+    for (messages, through_v41) in &conversations {
         for tools in [None, Some(&request_tools[..])] {
             let params = || ChatTemplateParams {
                 add_generation_prompt: true,
@@ -609,7 +634,8 @@ fn a_conversation_the_api_does_not_accept_renders_as_its_encoder_renders_it() {
                 &deepseek_v41::EncodeParams::default(),
             )
             .map(|marked| marks::strip(&marked).into_owned());
-            for (tok, encoder) in [(v4_like(&ADDED), v4), (v41_like(&ADDED), v41)] {
+            let renderers = [(v4_like(&ADDED), v4), (v41_like(&ADDED), v41)];
+            for (tok, encoder) in renderers.into_iter().take(if *through_v41 { 2 } else { 1 }) {
                 let rendered = text(
                     tok.apply_chat_template_with_encoding(messages, params(), None)
                         .map(|rendered| rendered.text),
