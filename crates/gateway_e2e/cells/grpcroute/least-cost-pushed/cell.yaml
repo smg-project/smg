@@ -20,22 +20,23 @@ script:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
   # Costs of 400, 300 and 250. The queue alone picks `a`, the KV usage
   # alone `b`. The running counts are no term: they mark each report read.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.4 } }
+  # A setup request puts one on a worker, so no mark is 1.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 0, token_usage: 0.4 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 3, token_usage: 0.0 } }
   - state_load: { worker: c, load: { num_running_reqs: 3, num_waiting_reqs: 1, token_usage: 0.15 } }
   - until:
-      report_read: { worker: a, running: 1, waiting: 0 }
+      report_read: { worker: a, running: 4, waiting: 0 }
   - until:
       report_read: { worker: b, running: 2, waiting: 3 }
   - until:
       report_read: { worker: c, running: 3, waiting: 1 }
   # The engine takes each report on a task of its own. Its workers less its
-  # use, 3 - 6/192, holds once it has taken all three.
+  # use, 3 - 9/192, holds once it has taken all three.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 2.96875
+        is: 2.953125
   - send: { as: burst, count: 10 }
 
 expect:

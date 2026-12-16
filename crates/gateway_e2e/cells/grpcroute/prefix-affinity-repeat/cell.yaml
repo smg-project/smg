@@ -21,20 +21,21 @@ script:
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # The first ask goes to `a`, the one worker not busy. The running counts,
-  # the same on both, mark the reports stated here.
-  - state_load: { worker: a, load: { num_running_reqs: 1 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  # the same on both, mark the reports stated here: a setup request puts
+  # one on a worker, and each mark is above any stated before it.
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
   - until:
-      report_read: { worker: a, running: 1, waiting: 0 }
+      report_read: { worker: a, running: 2, waiting: 0 }
   - until:
-      report_read: { worker: b, running: 1, waiting: 4 }
+      report_read: { worker: b, running: 2, waiting: 4 }
   # The engine takes each report on a task of its own. Its workers less its
-  # use, 2 - 2/128, holds once it has taken both.
+  # use, 2 - 4/128, holds once it has taken both.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.984375
+        is: 1.96875
   - send:
       as: first
       body:
@@ -42,17 +43,17 @@ script:
         max_tokens: 1
         messages: [{ role: user, content: "hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }]
   # Now `b` is the one worker not busy.
-  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
-  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      report_read: { worker: a, running: 2, waiting: 4 }
+      report_read: { worker: a, running: 3, waiting: 4 }
   - until:
-      report_read: { worker: b, running: 2, waiting: 0 }
+      report_read: { worker: b, running: 3, waiting: 0 }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.96875
+        is: 1.953125
   - send:
       as: repeat
       count: 4

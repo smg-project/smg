@@ -10,6 +10,9 @@ script:
   - until:
       metric: { name: smg_worker_selection_total, labels: { policy: next }, is: 10 }
   - send: { as: again, count: 20, headers: { x-conv: "key-${n}" } }
+  # Ten again, counted before the single keys add theirs.
+  - until:
+      metric: { name: smg_worker_selection_total, labels: { policy: next }, is: 20 }
   # One key of each side, repeated: a replay that swapped every key's side
   # would keep the totals. `key-2` is the canary's, `key-0` the binding's.
   - send: { as: canary-key, count: 5, headers: { x-conv: key-2 } }

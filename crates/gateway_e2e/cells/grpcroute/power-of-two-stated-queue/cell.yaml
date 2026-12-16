@@ -18,20 +18,21 @@ script:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # Five waiting prompts of 16,000 tokens: their 80,000 tokens outweigh the
   # one-word prompts of the twenty, sent one after the other. The running
-  # counts, the same on both, mark the reports stated here.
-  - state_load: { worker: idle, load: { num_running_reqs: 1 } }
-  - state_load: { worker: busy, load: { num_running_reqs: 1, num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  # counts, the same on both, mark the reports stated here: a setup
+  # request puts one on a worker, so the mark is 2.
+  - state_load: { worker: idle, load: { num_running_reqs: 2 } }
+  - state_load: { worker: busy, load: { num_running_reqs: 2, num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
   - until:
-      report_read: { worker: idle, running: 1, waiting: 0 }
+      report_read: { worker: idle, running: 2, waiting: 0 }
   - until:
-      report_read: { worker: busy, running: 1, waiting: 5 }
+      report_read: { worker: busy, running: 2, waiting: 5 }
   # The engine takes each report on a task of its own. Its workers less its
-  # use, 2 - 2/128, holds once it has taken both.
+  # use, 2 - 4/128, holds once it has taken both.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.984375
+        is: 1.96875
   - send: { as: draws, count: 20 }
 
 expect:
