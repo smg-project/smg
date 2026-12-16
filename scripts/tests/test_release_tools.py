@@ -2809,6 +2809,21 @@ SYMPHONY_LIB = "crates/symphony/src/lib.rs"
             "0.6.0",
             None,
         ),
+        # an older line's crate takes the workspace's version, which the version checker reads as no version at all
+        (
+            "1.14.0",
+            [
+                {
+                    SYMPHONY_MANIFEST: '[package]\nname = "smg-symphony"\n'
+                    'version.workspace = true\n\n[dependencies.serde]\nversion = "0.6.0"\n'
+                },
+                "v1.13.1",
+                {SYMPHONY_MANIFEST: None},
+            ],
+            3,
+            "0.6.0",
+            None,
+        ),
     ],
     ids=[
         "back-to-the-tag",
@@ -2819,6 +2834,7 @@ SYMPHONY_LIB = "crates/symphony/src/lib.rs"
         "alias-tag",
         "older-line-tagged-after-publishing",
         "dependency-requirement-on-an-older-tag",
+        "workspace-version-on-an-older-tag",
     ],
 )
 def test_a_version_a_final_tag_published_is_compared_with_that_tag(
@@ -2898,7 +2914,7 @@ TAG_UNCOMPARED = "crates/symphony could not be compared with v1.14.0"
         ("git", "rev-list --no-walk --before=* v1.14.0", 128, TAGS_UNREAD),
         ("git", "ls-tree --name-only v1.14.0 -- crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
         ("git", "cat-file blob v1.14.0:crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
-        ("python3", "- crates/symphony/Cargo.toml 0.6.0 *", 1, TAGS_UNREAD),
+        ("python3", "- crate crates/symphony/Cargo.toml 0.6.0 *", 1, TAGS_UNREAD),
         ("git", "diff --name-only * v1.14.0 *", 128, TAG_UNCOMPARED),
         ("git", "diff * -U0 v1.14.0 *", 128, TAG_UNCOMPARED),
         ("awk", "*version*", 2, TAG_UNCOMPARED),
@@ -2988,6 +3004,18 @@ def test_publish_plan_marks_the_versions_the_registries_hold(repo: Sandbox) -> N
         "     smg-symphony 0.6.0\n" in plain
         and "(the registries were not read: REGISTRY=0)" in plain
     )
+    # the next patch's plan, read at the branch head before its tag: v1.14.0's dispatch published 0.6.0
+    tagged = repo.git("log", "-1", "--format=%cI", "v1.14.0")
+    held = f"smg-symphony=0.6.0@{utc_second_after(tagged)}"
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("pull", "--quiet", "--ff-only", "origin", "release/1.14")
+    repo.put("model_gateway/Cargo.toml", versioned("smg", "1.14.1"))
+    repo.put(SYMPHONY_LIB, "pub fn later() {}\n")
+    repo.git("commit", "--quiet", "-am", "fix(symphony): later")
+    repo.land_on_release()
+    patch = repo.tool("publish-plan", "1.14.1", CRATES_STUB=held).stdout
+    mark = "(on crates.io already: the dispatch skips it; 1 file(s) changed since v1.14.0)"
+    assert f"     smg-symphony 0.6.0 {mark}\n" in patch
 
 
 def test_check_without_gh_names_the_branch_page(repo: Sandbox) -> None:

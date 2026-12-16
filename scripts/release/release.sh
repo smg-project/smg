@@ -917,7 +917,7 @@ lock_changes() { # reads a -U0 diff of lock files, a merge's combined diff too: 
     columns && substr($0, 1, columns) ~ /[-+]/ && substr($0, columns + 1) !~ /^[ \t]*version[ \t]*=/ &&
       !seen[file]++ { print file }'
 }
-publishing_tag() { # <manifest> <version> <publish time>: the release tag whose dispatch published <version>, if one did
+publishing_tag() { # <kind> <manifest> <version> <publish time>: the release tag whose dispatch published <version>, if one did
   # The first final tag vX.Y.Z, in version order, committed by <publish time>, whose <manifest> the version checker
   # reads as <version>. A failed read fails the search: an unread tag must not pass for one that reads another version.
   PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$@" <<'PYEOF'
@@ -926,7 +926,8 @@ import sys
 
 from check_release_versions import FINAL_TAG, Fatal, read_version, version_kind
 
-manifest, version, published = sys.argv[1:]
+component_kind, manifest, version, published = sys.argv[1:]
+kind = "cargo" if component_kind == "crate" else version_kind(manifest)
 
 
 def git(*args: str) -> str:
@@ -942,7 +943,7 @@ for tag in git("tag", "--list", "v[0-9]*", "--sort=version:refname").split():
     if not git("ls-tree", "--name-only", tag, "--", manifest):
         continue
     try:
-        carried = read_version(version_kind(manifest), git("cat-file", "blob", f"{tag}:{manifest}"), manifest)
+        carried = read_version(kind, git("cat-file", "blob", f"{tag}:{manifest}"), manifest)
     except Fatal:  # no version line the checker reads, so not <version>
         continue
     if carried == version:
@@ -1000,7 +1001,7 @@ print(" ".join(TEXT_DIFF_OPTIONS))') || { note "the release diff options could n
       done < <(registry_versions "$kind" "$name")
     fi
     from=${published:-bump}; tag=""
-    [ -z "$published" ] || tag=$(publishing_tag "$manifest" "$version" "$published") || die "the release tags could not be read"
+    [ -z "$published" ] || tag=$(publishing_tag "$kind" "$manifest" "$version" "$published") || die "the release tags could not be read"
     if [ -n "$tag" ]; then
       after=$(files_changed_since "$tag" "$ref" "$path" "${diff_options[@]}") || die "$path could not be compared with $tag"
       from=$tag
