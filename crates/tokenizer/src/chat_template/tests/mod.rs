@@ -3680,10 +3680,11 @@ fn a_thinking_mode_switched_off_takes_the_template_s_own_off_word() {
 
 /// Kanana 2's off word is read from its renders and its code: a comment or a
 /// string literal that names a word, a quoted `{#` or an echo of the mode
-/// changes nothing, and `enabled`, which the gateway
-/// writes for thinking on, is never the off word. A template whose off word
-/// differs prepares thinking differently, so a processor template that names
-/// `disabled` where the tokenizer's writes `no_think` is not taken for it.
+/// changes nothing; `enabled`, which the gateway writes for thinking on, is
+/// never the off word; and a `disabled` that writes no thought stays the off
+/// word. A template whose off word differs prepares thinking differently, so
+/// a processor template that names `disabled` where the tokenizer's writes
+/// `no_think` is not taken for it.
 #[test]
 fn kanana_s_off_word_comes_from_its_renders_and_is_compared_across_templates() {
     let kanana = include_str!("../../../tests/fixtures/kanana2/chat_template.jinja");
