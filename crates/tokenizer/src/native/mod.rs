@@ -820,8 +820,9 @@ struct PieceCache {
 
 /// In test builds, which walk asks by the folded key read and compare: the
 /// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
-/// the units it took, the keys read by `ShortPieceKey::at_folded` and the
-/// compares `Entry::holds` made (in `ShortPieceTable::probe_folded`).
+/// the units it took, the keys read by `ShortPieceKey::at_folded` or
+/// `ShortPieceKey::in_window`, and the compares `Entry::holds` made (in
+/// `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
@@ -886,7 +887,8 @@ impl Walks {
         WalkTag(before)
     }
 
-    /// Counts a key read by `ShortPieceKey::at_folded` for the walk running.
+    /// Counts a key read by `ShortPieceKey::at_folded` or
+    /// `ShortPieceKey::in_window` for the walk running.
     fn count_folded_read() {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
     }
@@ -5225,10 +5227,12 @@ impl NativeEncoder {
     /// ([`ShortPieceKey::at_folded`], [`ShortPieceTable::lookup_folded`]):
     /// one range test, and the count shifted out of the stored key in place
     /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
-    /// [`Self::tokenize_piece_at_by`]) call it, the uncased walk that asks
-    /// ahead reads its keys by [`ShortPieceKey::at_folded`], and the chain and
-    /// sentencepiece inline loops use [`ShortPieceKey::in_window`] with
-    /// [`ShortPieceTable::lookup_inline`] (also folded); the cased block walk
+    /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
+    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]. The chain's
+    /// inline loop reads by [`ShortPieceKey::in_window`] and probes by
+    /// [`ShortPieceTable::lookup_inline`], both folded; a long sentencepiece
+    /// unit's loop reads by [`ShortPieceKey::in_window`] and probes by
+    /// [`ShortPieceTable::lookup`] (the masked compare); the cased block walk
     /// keeps [`ShortPieceKey::at`] and the masked compare. It and
     /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
     /// forms: written as one, the uncased block walk ran more instructions
