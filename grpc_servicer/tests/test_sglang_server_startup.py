@@ -26,7 +26,11 @@ def test_object_storage_metadata_is_prepared_before_native_publish(server_mod, m
     class Published(Exception):
         pass
 
-    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
+    monkeypatch.setattr(
+        server_mod,
+        "default_kv_events_config",
+        lambda _args, exclude=(), **_kwargs: None,
+    )
     monkeypatch.setattr(
         server_mod, "prepare_model_metadata", lambda args: calls.append(args.model_path)
     )
@@ -48,7 +52,11 @@ def test_object_storage_download_failure_is_a_startup_configuration_error(server
     def denied(_args):
         raise ServicerConfigError("object storage access denied")
 
-    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
+    monkeypatch.setattr(
+        server_mod,
+        "default_kv_events_config",
+        lambda _args, exclude=(), **_kwargs: None,
+    )
     monkeypatch.setattr(server_mod, "prepare_model_metadata", denied)
     args = SimpleNamespace(model_path="s3://bucket/checkpoint", disaggregation_mode="null")
     with pytest.raises(SystemExit) as error:
@@ -877,8 +885,8 @@ def test_the_python_path_draws_the_publishers_clear_of_sglangs_http_sidecar(
 
     asked: list = []
 
-    def recorded(server_args, exclude=()):
-        asked.append(set(exclude))
+    def recorded(server_args, exclude=(), *, skip_multinode=False):
+        asked.append((set(exclude), skip_multinode))
         raise rust_lifecycle.ServicerConfigError("the draw is where this test stops")
 
     monkeypatch.setattr(server_mod, "default_kv_events_config", recorded)
@@ -891,7 +899,101 @@ def test_the_python_path_draws_the_publishers_clear_of_sglangs_http_sidecar(
         asyncio.run(
             server_mod.serve_grpc(server_args, model_info={}, on_request_manager_ready=callback)
         )
-    assert asked == [excluded]
+    assert asked == [(excluded, True)]
+
+
+def test_the_python_path_leaves_kv_events_off_on_sealed_multinode_attention_dp(
+    monkeypatch, server_mod
+):
+    """Multi-node attention DP runs remote ranks on other hosts; the Python servicer leaves
+    automatic KV events off on sealed ServerArgs instead of declaring a loopback relay."""
+
+    class _SealedArgs:
+        def __init__(self, **fields):
+            object.__setattr__(self, "_resolution_finished", False)
+            for key, value in fields.items():
+                object.__setattr__(self, key, value)
+            object.__setattr__(self, "_resolved_overrides", [])
+            object.__setattr__(self, "_resolution_finished", True)
+
+        def __setattr__(self, name, value):
+            if not name.startswith("_") and getattr(self, "_resolution_finished", False):
+                raise AttributeError(f"server_args.{name} assigned after resolution")
+            object.__setattr__(self, name, value)
+
+    class _ResolvedView:
+        def __init__(self, server_args):
+            overlay = {}
+            for _source, declared in getattr(server_args, "_resolved_overrides", ()):
+                overlay.update(declared)
+            object.__setattr__(self, "_server_args", server_args)
+            object.__setattr__(self, "_overlay", overlay)
+
+        def __getattr__(self, name):
+            overlay = object.__getattribute__(self, "_overlay")
+            if name in overlay:
+                return overlay[name]
+            return getattr(object.__getattribute__(self, "_server_args"), name)
+
+    def _declare_resolution(server_args, source, **fields):
+        server_args._resolved_overrides.append((source, dict(fields)))
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.arg_groups", _module("sglang.srt.arg_groups"))
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.arg_groups.model_override_base",
+        _module("sglang.srt.arg_groups.model_override_base", resolved_view=_ResolvedView),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.arg_groups.overrides",
+        _module("sglang.srt.arg_groups.overrides", declare_resolution=_declare_resolution),
+    )
+    monkeypatch.delenv("SMG_SGLANG_SERVICER_KV_EVENTS", raising=False)
+    monkeypatch.setattr(server_mod, "prepare_model_metadata", lambda _args: None)
+
+    class _Published(Exception):
+        pass
+
+    def _publish(_args, *, role):
+        raise _Published
+
+    monkeypatch.setattr(server_mod, "publish", _publish)
+    multi = _SealedArgs(
+        model_path="org/model",
+        nnodes=2,
+        node_rank=0,
+        tp_size=2,
+        dp_size=1,
+        attn_dp_size=2,
+        enable_dp_attention=False,
+        kv_events_config=None,
+        disaggregation_mode="null",
+        host="127.0.0.1",
+        port=30011,
+    )
+    with pytest.raises(_Published):
+        asyncio.run(server_mod.serve_grpc(multi))
+    assert multi._resolved_overrides == []
+    assert _ResolvedView(multi).kv_events_config is None
+
+    single = _SealedArgs(
+        model_path="org/model",
+        nnodes=1,
+        node_rank=0,
+        tp_size=2,
+        dp_size=1,
+        attn_dp_size=2,
+        enable_dp_attention=False,
+        kv_events_config=None,
+        disaggregation_mode="null",
+        host="127.0.0.1",
+        port=30011,
+    )
+    with pytest.raises(_Published):
+        asyncio.run(server_mod.serve_grpc(single))
+    assert len(single._resolved_overrides) == 1
+    assert _ResolvedView(single).kv_events_config is not None
 
 
 def test_the_sidecar_note_on_the_rust_servicer_names_metrics_and_warns_when_asked_for(

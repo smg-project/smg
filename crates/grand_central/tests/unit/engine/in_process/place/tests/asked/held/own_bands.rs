@@ -48,6 +48,10 @@ async fn the_hosts_own_ticket_waits_its_bands_own_longest_wait() {
     let ticket = own_ticket(&host, &mut peer, &request).await;
     let told = Duration::from_micros(ticket.max_wait_micros.into());
     assert!(told <= OWN_WAIT, "the band's own wait: {told:?}");
+    // The ticket's deadline is on the process clock: the paused clock is brought up to it,
+    // so the wait reads from the ticket and not from the test's start.
+    let paused = tokio::time::Instant::now().into_std();
+    tokio::time::advance(Instant::now().saturating_duration_since(paused)).await;
     let began = tokio::time::Instant::now();
     let waited = Turn::Waited {
         retry_after_secs: HINT,

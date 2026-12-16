@@ -925,6 +925,7 @@ def apply_kv_events_default(
     unless: Callable[[], str | None] | None = None,
     exclude: Iterable[int | None] = (),
     endpoint_under_tls: str | None = KV_EVENTS_ENDPOINT_UNDER_TLS,
+    assign: Callable[[Any, Any], bool] | None = None,
 ) -> Any | None:
     """Turn the engine's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or ``None``.
@@ -946,7 +947,10 @@ def apply_kv_events_default(
     empty string, is kept as given, its endpoint and off included; ``env_name``
     set to one of ``KV_EVENTS_OFF_VALUES`` keeps the publisher off without one;
     a ``target`` that cannot be written (frozen server args) is left as it is,
-    with a warning. ``unless`` is the engine's own word on whether its
+    with a warning. ``assign(target, config)``, when given, replaces the plain
+    attribute write (SGLang declares the field on its sealed server args) and
+    returns ``False`` when the target cannot be written; exceptions from
+    ``assign`` propagate. ``unless`` is the engine's own word on whether its
     publisher can serve the model this process loads: a reason it cannot, or
     ``None``; it is asked only once a default would otherwise apply, and a
     reason keeps the publisher off, said once with what turns it on, before
@@ -999,9 +1003,16 @@ def apply_kv_events_default(
             ranks, exclude=(grpc_port if isinstance(grpc_port, int) else None, *exclude)
         )
     )
-    try:
-        target.kv_events_config = config
-    except AttributeError:  # frozen server args: left as they are
+    if assign is None:
+        try:
+            target.kv_events_config = config
+        except AttributeError:  # frozen server args: left as they are
+            written = False
+        else:
+            written = True
+    else:
+        written = assign(target, config)
+    if not written:
         logger.warning(
             "kv_events_config cannot be set on %s; KV event publishing stays as configured",
             type(target).__name__,

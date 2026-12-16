@@ -333,9 +333,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         # Parse KV events config for SubscribeKvEvents support
         self._kv_events_config: KVEventsConfig | None = None
-        if server_args.kv_events_config:
+        kv_events_config = getattr(resolved_server_args(server_args), "kv_events_config", None)
+        if kv_events_config:
             try:
-                self._kv_events_config = KVEventsConfig.from_cli(server_args.kv_events_config)
+                self._kv_events_config = KVEventsConfig.from_cli(kv_events_config)
                 if self._kv_events_config.publisher != "zmq":
                     logger.info(
                         "KV events publisher is '%s', SubscribeKvEvents disabled",
@@ -720,6 +721,14 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         # extras and none of the fields the gateway reads. msgspec's own
         # asdict is the conversion upstream uses on this type.
         server_args_dict = msgspec.structs.asdict(self.server_args)
+        resolved_kv_events = getattr(
+            resolved_server_args(self.server_args), "kv_events_config", None
+        )
+        if (
+            resolved_kv_events is not None
+            and server_args_dict.get("kv_events_config") != resolved_kv_events
+        ):
+            server_args_dict["kv_events_config"] = resolved_kv_events
         server_args_struct = Struct()
 
         def make_serializable(obj):

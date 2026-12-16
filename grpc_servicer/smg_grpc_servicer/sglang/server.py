@@ -228,7 +228,8 @@ async def serve_grpc(
             *bootstrap_ports(server_args),
             *_http_sidecar_ports(server_args, on_request_manager_ready),
         )
-        if default_kv_events_config(server_args, exclude=beside) is not None:
+        # Declare before publish() below; SGLang refuses post-publish declarations.
+        if default_kv_events_config(server_args, exclude=beside, skip_multinode=True) is not None:
             announce_kv_events_default("SGLang", KV_EVENTS_ENV, logger)
         prepare_model_metadata(server_args)
     except ServicerConfigError as error:
