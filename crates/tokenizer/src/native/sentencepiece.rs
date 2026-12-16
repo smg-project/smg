@@ -1300,9 +1300,11 @@ mod tests {
         }
         // Only one CJK character ('中') is in the vocabulary; the remaining CJK,
         // Hangul, Thai, Devanagari, and emoji characters fall back to UTF-8 bytes.
-        // Adding "ab华" without a merge keeps the mixed piece uncut across `b|华`
-        // so `merge_raw_ascii_or_mixed_stack` hands `华` to `push_non_ascii`.
+        // Adding "ba" and "ab华" without merges keeps mixed pieces uncut across
+        // `b|a` and `b|华`, reaching both `merge_raw_ascii_or_mixed_stack` (<= 32 B)
+        // and `merge_raw_ascii_or_mixed_vec` (> 32 B) into `push_non_ascii`.
         add("中");
+        add("ba");
         add("ab华");
         let merge_pairs = [("\u{2581}", "a"), ("a", "b")];
         for &(l, r) in &merge_pairs {
@@ -1324,6 +1326,15 @@ mod tests {
             .expect("normalizer");
         let direct = crate::native::NativeEncoder::from_tokenizer(&hf)
             .expect("native sentencepiece encoder");
+        let chars = direct.chars.as_deref().expect("sentencepiece chars");
+        let long_mixed = format!("{}华", "ab".repeat(18));
+        assert!(long_mixed.len() > STACK_SYMBOLS);
+        for uncut in ["ab华", long_mixed.as_str()] {
+            assert!(
+                (1..uncut.len()).all(|p| !chars.cuts_at(uncut.as_bytes(), p)),
+                "mixed piece must stay uncut to reach push_non_ascii: {uncut:?}"
+            );
+        }
         let native = HuggingFaceTokenizer::from_tokenizer(hf.clone());
         #[cfg(not(feature = "tokenizers-v1"))]
         assert_eq!(native.encode_path(), crate::encode_path::EncodePath::Native);
@@ -1335,6 +1346,7 @@ mod tests {
             " 中华人民共和国现代化".to_owned(),
             "a华".to_owned(),
             "ab华".to_owned(),
+            long_mixed,
             "abc中华人民共和国现代化".to_owned(),
             "华ab".to_owned(),
             "ab 华 cd 现代化".to_owned(),
@@ -1415,6 +1427,8 @@ mod tests {
             CharSymbols::from_model(&model, Marker::Never, None).expect("sentencepiece chars")
         };
 
+        let long_ascii = "ab".repeat(20);
+        let long_mixed = format!("{}华🚀!", "ab".repeat(20));
         let cases = [
             " ",
             " a!b ",
@@ -1422,7 +1436,8 @@ mod tests {
             " è华🚀 ",
             "abé中😀!è华🚀",
             " 中华人民共和国现代化",
-            &format!("{}华🚀!", "ab".repeat(20)),
+            long_ascii.as_str(),
+            long_mixed.as_str(),
         ];
         for with_marker in [true, false] {
             let chars = build(with_marker);

@@ -9506,9 +9506,15 @@ fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
         ))
         .expect("normalizer");
     let native = seeded(&tokenizer);
+    let chars = native.chars.as_deref().expect("sentencepiece chars");
 
-    // 1. `merge_raw_non_ascii`: uncut CJK piece with marker in vocab.
+    // 1. `merge_raw_non_ascii`: uncut CJK piece (> 2 * PARALLEL_CHUNK_BYTES) with marker in vocab.
     let long_cjk = "\u{4e2d}\u{6587}".repeat(4 * MERGE_SCRATCH_SYMBOLS);
+    assert!(long_cjk.len() > 2 * PARALLEL_CHUNK_BYTES);
+    assert!(
+        (1..long_cjk.len()).all(|p| !chars.cuts_at(long_cjk.as_bytes(), p)),
+        "nothing cuts the CJK text"
+    );
     assert_eq!(native.units(&long_cjk, true, true).as_slice().len(), 1);
     let exp_cjk = tokenizer
         .encode(long_cjk.as_str(), false)
@@ -9525,8 +9531,15 @@ fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
         "merge_raw_non_ascii kept {cap_non_ascii} symbols"
     );
 
-    // 2. `merge_raw_ascii_or_mixed_vec`: uncut ASCII piece with marker in vocab.
-    let long_ascii = "ab".repeat(4 * MERGE_SCRATCH_SYMBOLS);
+    // 2. `merge_raw_ascii_or_mixed_vec`: uncut ASCII piece (> 2 * PARALLEL_CHUNK_BYTES)
+    //    with marker in vocab so `units` actually runs the cut search and every
+    //    interior byte pair is proven bridged.
+    let long_ascii = "ab".repeat(10 * MERGE_SCRATCH_SYMBOLS);
+    assert!(long_ascii.len() > 2 * PARALLEL_CHUNK_BYTES);
+    assert!(
+        (1..long_ascii.len()).all(|p| !chars.cuts_at(long_ascii.as_bytes(), p)),
+        "nothing cuts the ASCII text"
+    );
     assert_eq!(native.units(&long_ascii, true, true).as_slice().len(), 1);
     let exp_ascii = tokenizer
         .encode(long_ascii.as_str(), false)
@@ -9544,7 +9557,6 @@ fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
     );
 
     // 3. `merge_raw_bytes` long-ASCII road and `merge` (`merge_chars`) directly.
-    let chars = native.chars.as_deref().expect("sentencepiece chars");
     let mut scratch = Vec::new();
     let mut out = Vec::new();
     chars.merge_raw_bytes(long_ascii.as_bytes(), &mut scratch, &mut out);
