@@ -1094,6 +1094,40 @@ async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() 
     );
 }
 
+/// A model's alias card is read again once its workers change, whichever alias read it first.
+#[test]
+fn an_alias_card_is_read_again_once_its_models_workers_change() {
+    let registry = registry_with(vec![
+        ModelCard::new("m")
+            .with_alias("x")
+            .with_context_length(32_768),
+        ModelCard::new("n")
+            .with_alias("y")
+            .with_context_length(4_096),
+    ]);
+    let captured = registry.global_generation();
+    let served = captured.routing().served_cards();
+    let mut alias_cards = AliasCards::default();
+    let limit = |alias_cards: &mut AliasCards| {
+        alias_cards
+            .card(&registry, served, &Arc::from("m"))
+            .map(|card| card.context_length)
+    };
+    let before = limit(&mut alias_cards);
+    registry.register_or_replace(Arc::new(
+        BasicWorkerBuilder::new("http://internal.invalid:8000")
+            .worker_type(WorkerType::Regular)
+            .models(vec![ModelCard::new("m")
+                .with_alias("x")
+                .with_alias("y")
+                .with_context_length(4_096)])
+            .health_config(no_health_check())
+            .build(),
+    ));
+    let after = limit(&mut alias_cards);
+    assert_eq!((before, after), (Some(Some(32_768)), Some(Some(4_096))));
+}
+
 /// An alias that only an external card declares retrieves the card its model does, whichever of
 /// the model's self-hosted workers registered first.
 #[tokio::test]

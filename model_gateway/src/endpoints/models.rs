@@ -31,7 +31,10 @@ use crate::{
     app_context::AppContext,
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
-        common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
+        common::{
+            header_utils::apply_provider_headers,
+            snapshot::{ModelWorkerSnapshot, WorkerRegistry},
+        },
         error,
     },
 };
@@ -245,7 +248,9 @@ pub(crate) async fn retrieve_model_with(
     let fleet = registry.global_generation();
     let served = fleet.routing().served_cards();
     let card = match answer(registry, model_id) {
-        Answer::Alias(model) => alias_card(registry, served, &model),
+        Answer::Alias(model) => registry
+            .model_generation(&model)
+            .and_then(|live| alias_card(live.routing(), served, &model)),
         Answer::Model => model_card(registry, served, model_id),
     };
     let shape = ModelShape::from_headers(headers);
@@ -343,16 +348,14 @@ fn model_card<'a>(
     })
 }
 
-/// The card an alias of `model` answers with while a self-hosted worker serves the model in the
-/// live index: the model's published card while such a worker holds it as it is, so the alias
-/// answers as the model does; else the live index's.
+/// The card an alias of `model` answers with while a self-hosted worker of `live`, the model's
+/// live generation, serves it: the model's published card while such a worker holds it as it is,
+/// so the alias answers as the model does; else the live generation's.
 fn alias_card<'a>(
-    registry: &WorkerRegistry,
+    live: &RoutingSnapshot,
     served: &'a ServedCards,
     model: &str,
 ) -> Option<Cow<'a, ModelCard>> {
-    let generation = registry.model_generation(model)?;
-    let live = generation.routing();
     match served.card(model) {
         Some(published) if live.holds_self_hosted(published) => Some(Cow::Borrowed(published)),
         _ => live.self_hosted_card(model).map(Cow::Owned),
@@ -370,8 +373,7 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
     let served = fleet.served_cards();
     let mut cards = Vec::with_capacity(served.cards().len());
     let mut aliases = Vec::new();
-    // Each model's alias card, without its own aliases, read once however many aliases name it.
-    let mut alias_cards = FxHashMap::<Arc<str>, Option<ModelCard>>::default();
+    let mut alias_cards = AliasCards::default();
     let ids = served.cards().iter().map(|card| &card.id);
     // An alias several ids declare comes once: its name answers one card whoever declares it.
     let mut last = None;
@@ -383,16 +385,14 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
         match answer(registry, name) {
             Answer::Model => cards.extend(model_card(registry, served, name).map(Cow::into_owned)),
             Answer::Alias(model) => {
-                let card = alias_cards.entry(model).or_insert_with_key(|model| {
-                    alias_card(registry, served, model).map(|card| ModelCard {
-                        aliases: Vec::new(),
-                        ..card.into_owned()
-                    })
-                });
-                aliases.extend(card.as_ref().map(|card| ModelCard {
-                    id: name.clone(),
-                    ..card.clone()
-                }));
+                aliases.extend(
+                    alias_cards
+                        .card(registry, served, &model)
+                        .map(|card| ModelCard {
+                            id: name.clone(),
+                            ..card.clone()
+                        }),
+                );
             }
         }
     }
@@ -402,6 +402,41 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
     aliases.dedup_by(|a, b| a.id == b.id);
     cards.extend(aliases);
     cards
+}
+
+/// Each model's alias card without its own aliases, read once for the aliases that name the model
+/// while its live generation stands, so each alias is listed with the card it retrieves.
+#[derive(Default)]
+struct AliasCards(FxHashMap<Arc<str>, AliasCard>);
+
+/// A model's alias card, as read from its live generation `live`.
+#[derive(Default)]
+struct AliasCard {
+    live: Option<Arc<ModelWorkerSnapshot>>,
+    card: Option<ModelCard>,
+}
+
+impl AliasCards {
+    fn card(
+        &mut self,
+        registry: &WorkerRegistry,
+        served: &ServedCards,
+        model: &Arc<str>,
+    ) -> Option<&ModelCard> {
+        let live = registry.model_generation(model);
+        let read = self.0.entry(Arc::clone(model)).or_default();
+        if read.live.as_ref().map(Arc::as_ptr) != live.as_ref().map(Arc::as_ptr) {
+            read.card = live
+                .as_ref()
+                .and_then(|live| alias_card(live.routing(), served, model))
+                .map(|card| ModelCard {
+                    aliases: Vec::new(),
+                    ..card.into_owned()
+                });
+            read.live = live;
+        }
+        read.card.as_ref()
+    }
 }
 
 /// Relay Anthropic pages with their lifecycle, token limits and page markers intact.

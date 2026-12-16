@@ -86,9 +86,9 @@ impl ModelsRead {
         }
     }
 
-    /// Whether one of `read`, the workers read, listed `model_id` and is still in `members`,
-    /// sorted by handle, holding no card. A worker with cards answers by them, which a later
-    /// refresh may have replaced since this read.
+    /// Whether one of `read`, the workers read, listed `model_id` and still serves it in
+    /// `members`, sorted by handle: by holding no card, or a card for it. Its cards are read
+    /// once, as a later refresh may replace them.
     fn listed_on(
         &self,
         model_id: &str,
@@ -97,7 +97,12 @@ impl ModelsRead {
     ) -> bool {
         self.listed_by.get(model_id).is_some_and(|listers| {
             listers.iter().filter_map(|&at| read.get(at)).any(|lister| {
-                !lister.any_model(&mut |_| true)
+                let mut holds_none = true;
+                let holds_it = lister.any_model(&mut |card| {
+                    holds_none = false;
+                    card.matches(model_id)
+                });
+                (holds_none || holds_it)
                     && members
                         .binary_search_by_key(&handle(lister), handle)
                         .is_ok()
@@ -1072,11 +1077,13 @@ mod tests {
         assert_eq!(seen.lock().len(), 2, "one read of two pages");
     }
 
-    /// A read's listing counts while its worker is still a member and holds no card.
+    /// A read's listing counts while its worker is still a member serving the model, by no card
+    /// or its own.
     #[test]
-    fn a_listing_counts_from_a_member_that_holds_no_card() {
+    fn a_listing_counts_from_a_member_that_still_serves_the_model() {
         for (holds, member, counts) in [
             (vec![], true, true),
+            (vec![ModelCard::new("a")], true, true),
             (vec![ModelCard::new("b")], true, false),
             (vec![], false, false),
         ] {
