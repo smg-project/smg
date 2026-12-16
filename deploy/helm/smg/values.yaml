@@ -201,6 +201,7 @@ router:
   model: ""                # HuggingFace model ID or local path
   tokenizerPath: ""        # override tokenizer (defaults to model)
   chatTemplate: ""         # custom chat template path
+  chatRenderer: ""         # auto (default) | encoder | template: what renders chat prompts
 
   # -- Cache-aware routing tuning
   cacheThreshold: 0.3
