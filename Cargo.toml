@@ -32,7 +32,7 @@ engine-zmq-client = { version = "0.6.1", path = "crates/engine_zmq_client" }
 engine-zmq-adapter = { version = "0.5.0", path = "crates/engine_zmq_adapter" }
 engine-servicer = { version = "2.0.0", path = "crates/engine_servicer" }
 smg-rl = { version = "2.0.0", path = "crates/rl" }
-smg-grand-central = { version = "1.0.0", path = "crates/grand_central", default-features = false }
+smg-grand-central = { version = "0.2.0", path = "crates/grand_central", default-features = false }
 smg-gateway-api = { version = "0.1.0", path = "crates/gateway_api" }
 
 # Shared dependencies

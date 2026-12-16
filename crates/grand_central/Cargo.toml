@@ -1,6 +1,6 @@
 [package]
 name = "smg-grand-central"
-version = "1.0.0"
+version = "0.2.0"
 edition = "2021"
 description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and the standalone controller's store, election, replication and gRPC API"
 license = "Apache-2.0"
