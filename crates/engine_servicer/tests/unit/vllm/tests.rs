@@ -3405,9 +3405,52 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
+    assert!(
+        !answer.dp_rank_count_verified,
+        "unpinned GetLoads stays unverified while rank 0 is still an unreported placeholder"
+    );
+    assert_eq!(answer.dp_rank_count, 2);
     let ranks: Vec<i32> = answer.loads.iter().map(|load| load.dp_rank).collect();
     assert_eq!(ranks, [0, 1], "rank 0 is listed before its first step");
+    assert!(answer.loads[0].is_placeholder);
+    assert!(!answer.loads[1].is_placeholder);
+    // Pinned polls distinguish a reported rank from an unreported placeholder.
+    let pinned_reported = h
+        .client
+        .get_loads(vllm::GetLoadsRequest {
+            dp_rank: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 1 GetLoads")
+        .into_inner();
+    assert!(pinned_reported.dp_rank_count_verified);
+    let pinned_unreported = h
+        .client
+        .get_loads(vllm::GetLoadsRequest {
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 0 GetLoads")
+        .into_inner();
+    assert!(!pinned_unreported.dp_rank_count_verified);
+
     let state = &h.server.state;
+    let source = kv_events::LoadFromState(Arc::downgrade(state));
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .expect("rank 0 placeholder")
+            .dp_rank_count,
+        Some(0),
+        "unreported placeholder marks dp_rank_count = 0 on the push path"
+    );
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(1))
+            .expect("rank 1 reported")
+            .dp_rank_count,
+        Some(2)
+    );
     for load in &answer.loads {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =
@@ -3421,6 +3464,44 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     }
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(2)).is_none());
+
+    // Once rank 0 publishes its first snapshot, unpinned GetLoads and rank 0's
+    // pushed record both report verified managed width 2.
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let verified = h
+            .client
+            .get_loads(vllm::GetLoadsRequest::default())
+            .await
+            .expect("GetLoads answers")
+            .into_inner();
+        if verified.dp_rank_count_verified {
+            assert_eq!(verified.dp_rank_count, 2);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "all ranks reported in time: {verified:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .expect("rank 0 reported")
+            .dp_rank_count,
+        Some(2)
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

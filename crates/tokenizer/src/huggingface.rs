@@ -56,13 +56,13 @@ use crate::{
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
     python_chat::PythonChatRenderer,
-    token_text::TokenTextTable,
+    token_text::{MetaspaceStream, TokenTextTable},
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
         SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
-    unigram::UnigramEncoder,
+    unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
     wordpiece::WordPieceEncoder,
 };
@@ -134,6 +134,10 @@ pub struct HuggingFaceTokenizer {
     /// read it instead of running the `tokenizers` decode. `None` for
     /// another decoder.
     token_texts: Option<Arc<TokenTextTable>>,
+    /// Constructor for [`Decoder::sequence_decoder`], chosen once at load time
+    /// so every family dispatches in one indirect tail call without branching
+    /// on unrelated tables.
+    sequence_stream: SequenceStreamFn,
     /// The opt-in v1 pipeline, when the choice took it (then the core's
     /// `native` is `None`).
     #[cfg(feature = "tokenizers-v1")]
@@ -171,6 +175,45 @@ pub struct HuggingFaceTokenizer {
     /// the prompt: a renderer with an encoder of its own writes controls
     /// no template holds.
     kept: Option<Box<[u32]>>,
+}
+
+/// Load-time constructor for [`Decoder::sequence_decoder`].
+type SequenceStreamFn = fn(&HuggingFaceTokenizer, bool) -> Option<Box<dyn IncrementalDecoder>>;
+
+fn no_sequence_stream(_: &HuggingFaceTokenizer, _: bool) -> Option<Box<dyn IncrementalDecoder>> {
+    None
+}
+
+fn byte_level_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    tokenizer.incremental_decoder(skip_special_tokens)
+}
+
+#[cold]
+fn metaspace_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    let table = tokenizer.token_texts.as_ref()?;
+    Some(Box::new(MetaspaceStream::new(
+        Arc::clone(table),
+        skip_special_tokens,
+    )))
+}
+
+fn sequence_stream_for(
+    byte_level: Option<&Arc<ByteLevelTable>>,
+    token_texts: Option<&Arc<TokenTextTable>>,
+) -> SequenceStreamFn {
+    if byte_level.is_some() {
+        byte_level_sequence_stream
+    } else if token_texts.is_some_and(|table| table.is_metaspace()) {
+        metaspace_sequence_stream
+    } else {
+        no_sequence_stream
+    }
 }
 
 /// Logs, once per load, which path a tokenizer's full decode takes: the
@@ -469,7 +512,7 @@ struct DirectEncoders {
     #[cfg(feature = "tokenizers-v1")]
     v1: Option<V1Encoder>,
     native: Option<NativeEncoder>,
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     unigram: Option<UnigramEncoder>,
 }
 
@@ -477,10 +520,14 @@ impl DirectEncoders {
     /// The first path, in order of preference, that takes `tokenizer`: the
     /// opt-in v1 pipeline (behind its feature), the direct byte-level
     /// encoder, the direct WordPiece encoder, the direct Unigram encoder,
-    /// else none and `tokenizers` encodes. The choice is logged once, with
-    /// the reasons the paths before it declined, and counted per path
-    /// ([`encode_path::encode_path_loads`]).
-    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Self {
+    /// else none and `tokenizers` encodes. Returns an error when a Unigram
+    /// tokenizer's precompiled character map is corrupt on its header or on
+    /// an ASCII lookup ([`UnigramLoadError::CorruptCharsmap`]) rather than
+    /// falling back to `tokenizers`; a map corrupt only on a non-ASCII
+    /// candidate declines like an unsupported configuration. The choice is
+    /// logged once, with the reasons the paths before it declined, and
+    /// counted per path ([`encode_path::encode_path_loads`]).
+    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Result<Self> {
         #[cfg(feature = "tokenizers-v1")]
         let v1_declined = match V1Encoder::from_tokenizer(
             tokenizer,
@@ -489,12 +536,12 @@ impl DirectEncoders {
             Ok(v1) => {
                 encode_path::note_load(EncodePath::V1);
                 tracing::info!(path = %EncodePath::V1, "tokenizer encode path");
-                return Self {
+                return Ok(Self {
                     v1: Some(v1),
                     native: None,
                     wordpiece: None,
                     unigram: None,
-                };
+                });
             }
             Err(declined) => declined,
         };
@@ -505,10 +552,21 @@ impl DirectEncoders {
             match NativeEncoder::from_tokenizer(tokenizer) {
                 Ok(native) => (Some(native), None, None, EncodePath::Native, None),
                 Err(byte_level) => match WordPieceEncoder::from_tokenizer(tokenizer) {
-                    Ok(wordpiece) => (None, Some(wordpiece), None, EncodePath::Native, None),
+                    Ok(wordpiece) => (
+                        None,
+                        Some(Box::new(wordpiece)),
+                        None,
+                        EncodePath::Native,
+                        None,
+                    ),
                     Err(wordpiece) => match UnigramEncoder::from_tokenizer(tokenizer) {
                         Ok(unigram) => (None, None, Some(unigram), EncodePath::Native, None),
-                        Err(unigram) => {
+                        Err(UnigramLoadError::CorruptCharsmap(reason)) => {
+                            return Err(Error::msg(format!(
+                                "Failed to load tokenizer: invalid precompiled character map: {reason}"
+                            )));
+                        }
+                        Err(UnigramLoadError::Declined(unigram)) => {
                             let declined = match tokenizer.get_model().wrapper() {
                                 ModelWrapper::WordPiece(_) => wordpiece.to_string(),
                                 ModelWrapper::Unigram(_) => unigram.to_string(),
@@ -545,13 +603,13 @@ impl DirectEncoders {
             native_declined = native_declined.as_deref(),
             "tokenizer encode path"
         );
-        Self {
+        Ok(Self {
             #[cfg(feature = "tokenizers-v1")]
             v1: None,
             native,
             wordpiece,
             unigram,
-        }
+        })
     }
 
     /// Words the `tokenizers` model may cache per thread: none behind the
@@ -610,7 +668,7 @@ struct EncoderCore {
     /// The crate's direct WordPiece encoder (see `wordpiece`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer `native` does
     /// not serve.
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     /// The crate's direct Unigram encoder (see `unigram`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer neither encoder
     /// above serves.
@@ -676,7 +734,7 @@ impl EncoderCore {
     fn new(
         tokenizer: HfTokenizer,
         native: Option<NativeEncoder>,
-        wordpiece: Option<WordPieceEncoder>,
+        wordpiece: Option<Box<WordPieceEncoder>>,
         unigram: Option<UnigramEncoder>,
         vocabulary: Option<Vocabulary>,
         model_max_id: Option<TokenIdType>,
@@ -1617,7 +1675,7 @@ impl HuggingFaceTokenizer {
             }
         }
 
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        let mut encoders = DirectEncoders::choose(&tokenizer)?;
         let model_max_id = tokenizer.get_model().read().and_then(|read| read.max_id);
         let listing = tokenizer
             .get_model()
@@ -1706,7 +1764,7 @@ impl HuggingFaceTokenizer {
             processor_template,
         )?;
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template)
+            checkpoint.media_handling(&chat_template, &special_tokens)
         });
         let deepseek_v31 = tokenizer_path
             .parent()
@@ -1793,10 +1851,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         Ok(HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core,
@@ -2476,9 +2536,22 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    /// Create from an existing HuggingFace tokenizer
+    /// Create from an existing HuggingFace tokenizer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tokenizer's precompiled character map cannot be read or
+    /// holds a corrupt entry on a single-byte ASCII (including `\r`) or
+    /// `"\r\n"` lookup (one `tokenizers` itself would panic on at the first
+    /// text holding it). Use a fallible loader such as [`Self::from_file`] or
+    /// [`crate::create_tokenizer_from_file`] to receive this as an error
+    /// instead.
     pub fn from_tokenizer(mut tokenizer: HfTokenizer) -> Self {
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        #[expect(
+            clippy::panic,
+            reason = "infallible constructor matches the library's load-time panic on a corrupt precompiled character map"
+        )]
+        let mut encoders = DirectEncoders::choose(&tokenizer).unwrap_or_else(|err| panic!("{err}"));
         Self::bound_bpe_cache(&mut tokenizer, encoders.bpe_words_cached());
         encoders.seed_native(tokenizer.get_model(), None, None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
@@ -2513,10 +2586,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core: Arc::new(core),
@@ -3944,6 +4019,10 @@ impl Decoder for HuggingFaceTokenizer {
         )))
     }
 
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        (self.sequence_stream)(self, skip_special_tokens)
+    }
+
     fn finish_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
@@ -4373,7 +4452,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .glm
             .as_ref()
             .map_or_else(Default::default, |checkpoint| {
-                checkpoint.media_handling(&self.chat_template)
+                checkpoint.media_handling(&self.chat_template, &self.special_tokens)
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
@@ -4387,12 +4466,15 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// Inspect the sibling `config.json` to decide which chat-template renderer to
 /// use. A missing or malformed file falls back to [`Renderer::Jinja`] without
 /// erroring (debug-logged), preserving backward compatibility for every model
-/// not in the architecture list. `has_chat_template` says whether the
-/// checkpoint (its configuration or a template file) or the operator gave a
-/// chat template: the DeepSeek V4 port stands in for the encoder module those
-/// checkpoints ship in place of one, so a checkpoint of that architecture
-/// with a template renders through the template, as the engine's own
-/// renderer does.
+/// not in the architecture list. The architecture alone decides, as it does
+/// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
+/// renders with it whatever chat template it carries or is given. GLM-5.3
+/// is decided beside this, by its architecture and its active template.
+/// `has_chat_template` (the checkpoint's configuration, a template file
+/// beside it, or the operator's) only names the case worth a warning: the
+/// DeepSeek V4 checkpoints ship no template, so a V4-architecture checkpoint
+/// with one (`HuggingFaceTB/nanowhale-100m`, which writes DeepSeek-V3's turn
+/// format) may have been trained on it.
 fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer {
     let path = dir.join("config.json");
     if !path.exists() {
@@ -4438,11 +4520,11 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
     }
     if arch_strs.contains(&"DeepseekV4ForCausalLM") {
         if has_chat_template {
-            debug!(
+            warn!(
                 ?path,
-                "DeepseekV4 architecture with a chat template of its own; using Jinja renderer"
+                "DeepseekV4 architecture with a chat template: the V4 encoder renders its \
+                 prompts, not the template"
             );
-            return Renderer::Jinja;
         }
         debug!(?path, "selected DeepseekV4 chat-template renderer");
         return Renderer::DeepseekV4;

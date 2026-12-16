@@ -1,47 +1,7 @@
-//! An audit's document: the standing spec with another spec's profiles
-//! beside its bindings as shadows.
-//!
-//! An apply in audit mode hands over a spec that is to serve no request
-//! yet. The door composes it into the standing one ([`composed`]): the
-//! standing spec as it stands, and beside each binding whose twin in the
-//! audited spec names another profile, that profile copied in under a name
-//! of the audit's own ([`AUDIT_PREFIX`]) and named as the binding's shadow.
-//! The live decisions stay the standing spec's, and each shadow's word
-//! beside them is counted by its binding.
-//!
-//! A twin is the binding at the same place. It states the standing
-//! binding's fields as they stand and differs in its profiles alone. The
-//! two specs state every other block alike (`view`, `index`, `signals`,
-//! `sessions`, `admissions`, `plans`, `explain`), and each `plugins` entry
-//! both name: an audit changes nothing of the live decisions. A `plugins`
-//! entry is the one thing an audit adds beside its profiles, where a
-//! copied profile names it.
-//!
-//! A profile the audited spec states for itself runs as the shadow of a
-//! binding that names it for its live decisions, and nowhere else. One
-//! that no binding names so, or that a canary or a binding's own shadow
-//! names, refuses the audit by its name: an audit leaves no change out in
-//! silence.
-//!
-//! The composed document is its own mark ([`marked`]): it is an audit's
-//! where a binding's shadow names a profile under the audit's prefix. No
-//! document an operator hands this build writes a profile under that
-//! prefix ([`PolicySpec::writes_no_audit_profile`]). A record of an older
-//! build may: a spec store's file whose binding names such a profile as
-//! its shadow bears the mark from this build's start on, until another
-//! spec is enforced, and the next audit replaces that shadow. An audit
-//! over a standing audit starts from the standing spec less the first
-//! audit ([`base`]): its shadows, its profiles, and the `plugins` entries
-//! they alone named.
-//!
-//! That base is the document a file holds where an audit runs beside the
-//! file's own. Every pass of a composed document takes the base by its
-//! digests ([`based`]), and a controller under a file holds its file to
-//! them ([`Base`]).
-//!
-//! The door writes the composed spec out as YAML ([`written`]): the one
-//! place this crate writes a spec as text. What it writes reads back to the
-//! digest of what was composed, which the door holds its write to.
+//! An audit leaves live decisions to the standing spec. In a successful audit, [`composed`]
+//! adds a shadow where a binding's profile or its name differs. Pairs get shadows only on
+//! the sides that differ. Shadow decisions count per binding.
+//! Each audit starts from [`base`] so it replaces any previous audit.
 
 use std::{
     borrow::Cow,
@@ -72,7 +32,6 @@ const BESIDE: &str =
 const UNRUN: &str =
     "no binding names this profile for its live decisions, so an audit runs it nowhere: write it as the standing spec states it, or leave it out";
 
-/// An audit's refusal at `path`.
 fn refused(path: impl Into<String>, reason: &'static str) -> SpecRejected {
     SpecRejected::Audit {
         path: path.into(),
@@ -80,7 +39,6 @@ fn refused(path: impl Into<String>, reason: &'static str) -> SpecRejected {
     }
 }
 
-/// Whether `shadow` names a profile an audit added.
 fn of_an_audit(shadow: &ShadowSpec) -> bool {
     match shadow {
         ShadowSpec::Profile(name) => name.starts_with(AUDIT_PREFIX),
@@ -88,24 +46,22 @@ fn of_an_audit(shadow: &ShadowSpec) -> bool {
     }
 }
 
-/// Whether `spec` is an audit's composed document: a binding's shadow
-/// names a profile under the audit's prefix.
+/// A binding shadow under [`AUDIT_PREFIX`] marks an audit. [`PolicySpec::writes_no_audit_profile`]
+/// bars such profile names in operator input. An older store record may contain such a shadow.
+/// It counts as an audit from startup until another spec is enforced. The next audit replaces it.
 pub(super) fn marked(spec: &PolicySpec) -> bool {
     let mut shadows = spec.bindings.iter().filter_map(|b| b.shadow.as_ref());
     shadows.any(of_an_audit)
 }
 
-/// Whether `profile` names `stage` under `filter`, `score` or `pick`.
 fn names(profile: &ProfileSpec, stage: &str) -> bool {
     profile.filter.iter().any(|filter| filter.name() == stage)
         || profile.score.iter().any(|scorer| scorer.name() == stage)
         || profile.pick.name() == stage
 }
 
-/// `standing` less the audit it holds: the shadows that name an audit's
-/// profiles, those profiles, and the `plugins` entries no profile left
-/// names. A spec that holds no audit is itself: its validator refuses an
-/// entry no profile names.
+/// Remove audit shadows, all profiles under the audit prefix and any plugins left unused.
+/// Validation rejects unused plugins, so pruning plugins leaves an unaudited spec intact.
 fn base(standing: &PolicySpec) -> PolicySpec {
     let mut base = standing.clone();
     for binding in &mut base.bindings {
@@ -121,9 +77,8 @@ fn base(standing: &PolicySpec) -> PolicySpec {
     base
 }
 
-/// The binding a spec of one profile decides by where it writes none: that
-/// profile bound to every request that takes one worker, as its validator
-/// builds it.
+/// For a spec with one profile and no bindings, match the validator's implicit binding
+/// to every single-worker request.
 fn built(spec: &PolicySpec) -> BindingSpec {
     BindingSpec {
         profile: spec.profiles.keys().next().cloned().map(ProfileNames::One),
@@ -131,8 +86,6 @@ fn built(spec: &PolicySpec) -> BindingSpec {
     }
 }
 
-/// The bindings `spec` decides by: the ones it writes, or where it writes
-/// none the one its validator builds ([`built`]).
 fn bindings(spec: &PolicySpec) -> Cow<'_, [BindingSpec]> {
     if !spec.bindings.is_empty() {
         return Cow::Borrowed(&spec.bindings);
@@ -140,14 +93,9 @@ fn bindings(spec: &PolicySpec) -> Cow<'_, [BindingSpec]> {
     Cow::Owned(vec![built(spec)])
 }
 
-/// An audit's base by its digests: the document a file holds where the
-/// audit runs beside the file's own.
-///
-/// A composed spec writes its bindings out ([`bindings`]). A spec of one
-/// profile that writes no binding, and that spec with the binding its
-/// validator builds written out ([`built`]), compose into one spec. So
-/// where the base's one binding is that binding, a file may hold either
-/// spec, and the base has two digests.
+/// The controller checks its file against the base with explicit bindings (`written`).
+/// If the base has one profile and only the binding from [`built`], omitting it (`bare`)
+/// yields the same composition, so either digest matches.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(any(test, feature = "controller")),
@@ -157,23 +105,18 @@ fn bindings(spec: &PolicySpec) -> Cow<'_, [BindingSpec]> {
     )
 )]
 pub(crate) struct Base {
-    /// The base as the composed spec writes its bindings.
     written: Digest,
-    /// The base with no binding written, where a spec of one profile may
-    /// write none.
     bare: Option<Digest>,
 }
 
 impl Base {
-    /// Whether a document of `digest` is this base.
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn is(&self, digest: Digest) -> bool {
         self.written == digest || self.bare == Some(digest)
     }
 }
 
-/// The base of `spec` by its digests ([`Base`]) where `spec` is an audit's
-/// composed document ([`marked`]), and none for any other spec.
+/// Only a [`marked`] spec has audit base digests ([`Base`]).
 pub(super) fn based(spec: &PolicySpec) -> Result<Option<Base>, SpecError> {
     if !marked(spec) {
         return Ok(None);
@@ -188,13 +131,11 @@ pub(super) fn based(spec: &PolicySpec) -> Result<Option<Base>, SpecError> {
     Ok(Some(Base { written, bare }))
 }
 
-/// The blocks an audit reads for itself: the generation, which the door
-/// reads, the plugins, which are held alike entry by entry, and the
-/// profiles and the bindings, which an audit is read for.
+/// The document manager checks generation separately. [`composed`] sets the rules for
+/// shared plugins, profiles and bindings.
 const READ_APART: [&str; 4] = ["generation", "plugins", "profiles", "bindings"];
 
-/// The keys under a block as a spec writes it, where the block is keyed.
-/// A block the spec leaves out is read as one with no key, `none`.
+/// Treat an omitted block as an empty map when locating a differing key.
 fn keyed<'a>(
     block: Option<&'a Value>,
     none: &'a Map<String, Value>,
@@ -206,16 +147,8 @@ fn keyed<'a>(
     }
 }
 
-/// Refuses an audited spec by the first block it states unlike the
-/// standing one, as a document names the block, with the key under it
-/// that differs where the block is keyed. Every block is the standing
-/// spec's alone to state but the ones an audit reads for itself
-/// ([`READ_APART`]), and a `plugins` entry both specs name is stated
-/// alike.
-///
-/// The two specs are compared as they write themselves, block by block
-/// in a document's order. So a block the spec gains later is held here
-/// by its name, with no line of this function changed.
+/// Compare serialized blocks in document order so new blocks must also match unless listed
+/// in [`READ_APART`]. Report the first mismatch by block and, if a key differs, by key.
 fn blocks_alike(stands: &PolicySpec, audited: &PolicySpec) -> Result<(), SpecRejected> {
     let written = |spec: &PolicySpec| match serde_json::to_value(spec) {
         Ok(Value::Object(blocks)) => Ok(blocks),
@@ -253,12 +186,10 @@ fn blocks_alike(stands: &PolicySpec, audited: &PolicySpec) -> Result<(), SpecRej
     Ok(())
 }
 
-/// The first field of `twin`, beside its `profile`, that differs from the
-/// standing binding's, as a document names the field. A plan left out is
-/// the plan of one profile.
+/// Report the first differing field outside `profile` by its document name.
+/// An omitted plan means `single`.
 fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
-    // Every field by its name and no rest: a field added later does not
-    // build until an audit compares it or leaves it out by name.
+    // Keep this exhaustive so every new field requires an explicit comparison or exclusion.
     let BindingSpec {
         matcher,
         profile: _,
@@ -289,8 +220,6 @@ fn differs(stands: &BindingSpec, twin: &BindingSpec) -> Option<&'static str> {
     fields.find_map(|(field, differs)| differs.then_some(field))
 }
 
-/// The profiles a binding names for its live decisions, by side: `single`
-/// for a binding of one profile.
 fn sides(binding: &BindingSpec) -> BTreeMap<&str, &str> {
     match &binding.profile {
         Some(ProfileNames::One(name)) => BTreeMap::from([("single", name.as_str())]),
@@ -299,8 +228,6 @@ fn sides(binding: &BindingSpec) -> BTreeMap<&str, &str> {
     }
 }
 
-/// The profiles a binding names beside the ones of its live decisions:
-/// its canary's and its own shadow's.
 fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
     let canary = binding.canary.iter();
     let canary = canary.flat_map(|canary| canary.profile.names());
@@ -311,28 +238,18 @@ fn beside(binding: &BindingSpec) -> impl Iterator<Item = &str> {
     canary.chain(shadow)
 }
 
-/// The spec an audit of `audited` writes over `standing`: the standing
-/// spec, less an audit it holds, with a shadow beside each binding whose
-/// twin names another profile. Both specs passed their validator. The
-/// result did not: its write does, and refuses what a shadow cannot do in
-/// this build.
-///
-/// A copied profile stands under the audit's prefix and its own name in
-/// the audited spec, once, however many bindings it shadows. A binding of
-/// one profile names it as its `shadow`. A pair names its shadows by side,
-/// for the sides that differ: in their profile, or in its name.
+/// Both inputs must pass validation. Validate the result on write to catch unsupported shadows.
+/// Bindings share one prefixed copy per shadowed profile name. Add missing plugins it names.
 ///
 /// # Errors
 ///
-/// [`SpecRejected::Audit`], by the first path that keeps the audit from
-/// running beside the standing spec: a block beside the profiles and the
-/// bindings that the two state unlike, a plugin both name and state unlike,
-/// bindings that are not the standing ones place by place, a binding that
-/// differs in more than its profiles, a standing binding that names a
-/// shadow of its own where the audit's is due, an encode side that
-/// differs, a profile of the audit's own that no binding names for its
-/// live decisions or that a canary or a shadow names, and an audit that
-/// differs in no profile.
+/// [`SpecRejected::Audit`] names the first path that prevents composition with the base.
+/// - A block outside [`READ_APART`] differs or the specs disagree on a shared plugin.
+/// - Binding counts differ or bindings at the same position differ outside `profile`.
+/// - A binding needing an audit shadow already has one of its own, or the encode side changes.
+/// - A new or changed profile in `audited` has no live binding or a canary or shadow names it.
+///   Report the profile by name so the audit cannot silently skip it.
+/// - No binding changes a profile or its name.
 pub(super) fn composed(
     standing: &PolicySpec,
     audited: &PolicySpec,
@@ -382,8 +299,6 @@ pub(super) fn composed(
             let Some(profile) = audited.profiles.get(name) else {
                 continue;
             };
-            // An entry both specs name is stated alike: the one this
-            // profile names is added where the standing spec has none.
             for (plugin, entry) in &audited.plugins {
                 if names(profile, plugin) {
                     let stated = composed.plugins.entry(plugin.clone());
@@ -429,16 +344,12 @@ pub(super) fn composed(
     Ok(composed)
 }
 
-/// `composed` as the document an audit writes: YAML, under the line
-/// `number`, the generation its write mints, with the digest of what was
-/// composed. The line is no claim: the write reads the document as its own
-/// and mints the number again.
+/// Only here does the crate serialize a spec as text. The write must read the YAML back
+/// with the same digest and assign the generation again. `number` makes no generation claim.
 ///
 /// # Errors
 ///
-/// [`SpecRejected::AuditTooLarge`] where the text is over the bound a
-/// source hands over: the standing spec and the audit's profiles are one
-/// document.
+/// [`SpecRejected::AuditTooLarge`] if the composed YAML exceeds the source document size limit.
 pub(super) fn written(
     mut composed: PolicySpec,
     number: u64,
