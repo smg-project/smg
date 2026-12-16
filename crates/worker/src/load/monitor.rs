@@ -589,6 +589,9 @@ struct WidthAnchor {
     /// invalidate samples predating it even without a mask to compare.
     needs_confirmation: bool,
     barrier: Option<Instant>,
+    /// Only an explicit retraction retires every pre-poll reading. A
+    /// contradictory narrow poll can invalidate verification alone.
+    retracted_at: Option<Instant>,
 }
 
 impl WidthAnchor {
@@ -641,6 +644,7 @@ impl WidthAnchor {
         (departed, ranks, floor_before): (bool, u64, usize),
     ) {
         if w.retraction {
+            self.retracted_at = Some(asked);
             self.coverage = RankCoverage {
                 expected: w.declared,
                 // A retraction covers only rows older than the poll.
@@ -927,6 +931,25 @@ impl PushedFile {
             == poll.polled
     }
 
+    /// Exclude readings sampled before a retraction until the row is
+    /// refreshed or a later poll confirms its rank.
+    fn retracted_ranks(&self) -> u64 {
+        let Some(barrier) = self.width.retracted_at else {
+            return 0;
+        };
+        self.report
+            .loads
+            .iter()
+            .zip(&self.samples)
+            .filter(|(_, sample)| sample.pushed_sample_at.is_some_and(|t| t < barrier))
+            .fold(0, |mask, (row, _)| mask | rank_bit(row.dp_rank))
+            & !self.width.polled_mask
+    }
+
+    fn outside_polled_set(&self) -> bool {
+        self.width.polled_mask != 0 && rank_mask(&self.report) & !self.width.polled_mask != 0
+    }
+
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
     fn refresh_verification(&mut self) {
         let (rows, pinned) = (self.report.loads.len(), self.pusher.dp_rank().is_some());
@@ -965,18 +988,16 @@ impl PushedFile {
                 };
             }
         }
+        let w = &self.width;
         let polled_w = w.polled.map(|(p, ..)| p);
-        // Admission sums even unverified listings when they are numerically
-        // complete. A union wider than the announced set can include retired
-        // ranks, so keep it partial until membership is reconciled.
-        // A stale push can raise the numeric floor but cannot announce
-        // growth, even if its width happens to equal the union.
-        let announced = match advertised.max(polled_w.unwrap_or(0)) {
-            0 => observed,
-            n => n,
-        };
+        // Admission also sums unverified listings. Only current advertisements
+        // or a polled set establish membership. A stale bound can raise the
+        // floor, but cannot limit a declared group or attest a larger set.
+        let announced = advertised.max(polled_w.unwrap_or(0));
         if !pinned
             && ((announced > 0 && rows > announced)
+                || self.outside_polled_set()
+                || self.retracted_ranks() != 0
                 || self.report.loads.iter().any(|row| row.is_placeholder))
         {
             observed = observed.max(rows.saturating_add(1));
@@ -1775,11 +1796,12 @@ impl<G: Generation> WorkerMonitor<G> {
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
         let advertised = file.samples.iter().map(|s| s.advertised).max().unwrap_or(0);
-        if file.report.dp_rank_count_unverified
-            && advertised > 0
+        let excess_ids = advertised > 0
             && file.report.loads.len() >= advertised
-            && file.width.coverage.observed.count_ones() as usize > advertised
-        {
+            && file.width.coverage.observed.count_ones() as usize > advertised;
+        // Widthless streams can grow too. Do not suppress the only poll
+        // that can reconcile ranks outside the last complete listing.
+        if file.report.dp_rank_count_unverified && (excess_ids || file.outside_polled_set()) {
             return PollMode::Fallback;
         }
         mode
@@ -1878,7 +1900,8 @@ impl<G: Generation> WorkerMonitor<G> {
             let overfull = load.dp_rank_count > 0
                 && load.loads.len() > load.dp_rank_count as usize
                 && file.is_none_or(|f| f.width.polled_mask != rank_mask(load));
-            if overfull || load.loads.iter().any(|row| row.is_placeholder) {
+            let retracted = file.is_some_and(|f| f.retracted_ranks() & rank_mask(load) != 0);
+            if overfull || retracted || load.loads.iter().any(|row| row.is_placeholder) {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
             }
         }
