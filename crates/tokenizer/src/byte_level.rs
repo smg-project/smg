@@ -60,17 +60,25 @@ static CHAR_BYTES: LazyLock<[Option<u8>; ALPHABET_END]> = LazyLock::new(|| {
 /// Per-id classification in the low byte of [`Entry`].
 ///
 /// Ordered so the hot stream step tests whole-text eligibility, skip policy,
-/// and empty pending state with one unsigned range compare:
-/// `entry.flag().wrapping_sub(TEXT) < fast_limit`, where `fast_limit` is `0`
+/// and empty pending state with one unsigned range compare
+/// (`entry.flag().wrapping_sub(TEXT) < fast_limit`, where `fast_limit` is `0`
 /// while bytes are withheld, `1` when skipping special tokens, and `2` when
-/// keeping them.
-const BYTES: u8 = 0;
-const TEXT: u8 = 1;
-const SPECIAL_TEXT: u8 = 2;
-const SPECIAL_BYTES: u8 = 3;
-const ABSENT: u8 = 4;
+/// keeping them), and so the inline skip/absent check (`flag >= SPECIAL_TEXT`)
+/// handles packed and overflow special tokens identically without touching the
+/// fast road. Entries whose length exceeds 24 bits or whose store offset passes
+/// `u32::MAX` take one of the `OVERFLOW_*` flags and store their `(start, end)`
+/// span in [`ByteLevelTable::overflow`], routing through `step_withheld`.
+const OVERFLOW_BYTES: u8 = 0;
+const OVERFLOW_TEXT: u8 = 1;
+const BYTES: u8 = 2;
+const TEXT: u8 = 3;
+const SPECIAL_TEXT: u8 = 4;
+const SPECIAL_BYTES: u8 = 5;
+const OVERFLOW_SPECIAL_TEXT: u8 = 6;
+const OVERFLOW_SPECIAL_BYTES: u8 = 7;
+const ABSENT: u8 = 8;
 
-/// Longest single token byte length [`Entry`] encodes (24 bits, 16 MiB - 1).
+/// Longest single token byte length [`Entry`] encodes inline (24 bits, 16 MiB - 1).
 const MAX_ENTRY_LEN: usize = 0xFF_FFFF;
 
 #[inline(always)]
@@ -82,9 +90,12 @@ const fn active_limit(skip_special_tokens: bool) -> u8 {
     }
 }
 
-/// One id's classification and store span packed into one 64-bit word:
-/// bits `0..8` hold the flag, bits `8..32` the byte length (up to 16 MiB - 1),
-/// and bits `32..64` the store start offset (with `start + len <= u32::MAX`).
+/// One id's classification and store span packed into one 64-bit word.
+///
+/// For packed flags (`BYTES..=SPECIAL_BYTES`), bits `0..8` hold the flag, bits
+/// `8..32` the byte length (up to 16 MiB - 1), and bits `32..64` the store
+/// start offset (with `start + len <= u32::MAX`). For `OVERFLOW_*` flags, bits
+/// `8..64` hold the index into [`ByteLevelTable::overflow`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Entry(u64);
 
@@ -93,12 +104,25 @@ impl Entry {
 
     fn try_new(flag: u8, start: usize, end: usize) -> Option<Self> {
         let len = end.checked_sub(start)?;
-        if end > u32::MAX as usize || len > MAX_ENTRY_LEN {
+        if u32::try_from(end).is_err() || len > MAX_ENTRY_LEN {
             return None;
         }
         Some(Self(
             u64::from(flag) | ((len as u64) << 8) | ((start as u64) << 32),
         ))
+    }
+
+    fn overflow(flag: u8, side_index: usize) -> Self {
+        debug_assert!(matches!(
+            flag,
+            OVERFLOW_BYTES | OVERFLOW_TEXT | OVERFLOW_SPECIAL_TEXT | OVERFLOW_SPECIAL_BYTES
+        ));
+        let idx = u64::try_from(side_index).expect("byte-level overflow index fits u64");
+        assert!(
+            idx <= (u64::MAX >> 8),
+            "byte-level overflow list exceeds 56-bit index"
+        );
+        Self(u64::from(flag) | (idx << 8))
     }
 
     #[inline(always)]
@@ -112,13 +136,21 @@ impl Entry {
     }
 
     #[inline(always)]
+    const fn is_overflow(self) -> bool {
+        self.flag().wrapping_sub(BYTES) >= 4 && self.flag() != ABSENT
+    }
+
+    #[inline(always)]
     const fn is_text(self) -> bool {
-        self.flag().wrapping_sub(TEXT) < 2
+        matches!(
+            self.flag(),
+            OVERFLOW_TEXT | TEXT | SPECIAL_TEXT | OVERFLOW_SPECIAL_TEXT
+        )
     }
 
     #[inline(always)]
     const fn is_special(self) -> bool {
-        self.flag().wrapping_sub(SPECIAL_TEXT) < 2
+        self.flag().wrapping_sub(SPECIAL_TEXT) < 4
     }
 
     #[inline(always)]
@@ -129,6 +161,11 @@ impl Entry {
     #[inline(always)]
     const fn len(self) -> usize {
         ((self.0 as u32) >> 8) as usize
+    }
+
+    #[inline(always)]
+    const fn overflow_index(self) -> usize {
+        (self.0 >> 8) as usize
     }
 
     #[inline(always)]
@@ -173,6 +210,10 @@ pub(crate) struct ByteLevelTable {
     entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
+    /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
+    /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
+    /// ordinary vocabularies.
+    overflow: Box<[(usize, usize)]>,
 }
 
 /// The largest id of the vocabulary, added tokens included: the model's as
@@ -199,9 +240,11 @@ pub(crate) struct ByteLevelTableBuilder {
     entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
-    /// Set when any token exceeds [`Entry`]'s length or store-offset bounds,
-    /// causing [`Self::finish`] to decline the table so the loader falls back.
-    overflowed: bool,
+    overflow: Vec<(usize, usize)>,
+    #[cfg(test)]
+    max_end: usize,
+    #[cfg(test)]
+    max_len: usize,
 }
 
 impl ByteLevelTableBuilder {
@@ -210,73 +253,90 @@ impl ByteLevelTableBuilder {
             entries: Vec::with_capacity(ids),
             text: String::with_capacity(ids * 4),
             bytes: Vec::new(),
-            overflowed: false,
+            overflow: Vec::new(),
+            #[cfg(test)]
+            max_end: u32::MAX as usize,
+            #[cfg(test)]
+            max_len: MAX_ENTRY_LEN,
         }
+    }
+
+    /// Test constructor with configurable inline packing limits so the store
+    /// offset bound (`u32::MAX`) and entry length bound (`MAX_ENTRY_LEN`) can
+    /// be exercised end to end without allocating 4 GiB.
+    #[cfg(test)]
+    fn with_limits(ids: usize, max_end: usize, max_len: usize) -> Self {
+        Self {
+            max_end,
+            max_len,
+            ..Self::with_capacity(ids)
+        }
+    }
+
+    #[inline]
+    fn try_pack(&self, flag: u8, start: usize, end: usize) -> Option<Entry> {
+        #[cfg(test)]
+        if end > self.max_end || end.checked_sub(start)? > self.max_len {
+            return None;
+        }
+        Entry::try_new(flag, start, end)
     }
 
     /// The next id decodes to `bytes`; `special` marks a token that
     /// `skip_special_tokens` strips. A token that is whole on its own goes to
     /// the text store, classified here once rather than on every step.
     pub(crate) fn push(&mut self, bytes: &[u8], special: bool) {
-        if self.overflowed {
-            return;
-        }
-        let entry = match std::str::from_utf8(bytes) {
-            Ok(text) if settled(text) => {
-                let start = self.text.len();
-                let flag = if special { SPECIAL_TEXT } else { TEXT };
-                match start
-                    .checked_add(text.len())
-                    .and_then(|end| Entry::try_new(flag, start, end))
-                {
-                    Some(entry) => {
-                        self.text.push_str(text);
-                        Some(entry)
-                    }
-                    None => None,
-                }
-            }
-            _ => {
-                let start = self.bytes.len();
-                let flag = if special { SPECIAL_BYTES } else { BYTES };
-                match start
-                    .checked_add(bytes.len())
-                    .and_then(|end| Entry::try_new(flag, start, end))
-                {
-                    Some(entry) => {
-                        self.bytes.extend_from_slice(bytes);
-                        Some(entry)
-                    }
-                    None => None,
-                }
-            }
+        let (start, flag, overflow_flag, text) = match std::str::from_utf8(bytes) {
+            Ok(text) if settled(text) => (
+                self.text.len(),
+                if special { SPECIAL_TEXT } else { TEXT },
+                if special {
+                    OVERFLOW_SPECIAL_TEXT
+                } else {
+                    OVERFLOW_TEXT
+                },
+                Some(text),
+            ),
+            _ => (
+                self.bytes.len(),
+                if special { SPECIAL_BYTES } else { BYTES },
+                if special {
+                    OVERFLOW_SPECIAL_BYTES
+                } else {
+                    OVERFLOW_BYTES
+                },
+                None,
+            ),
         };
-        match entry {
-            Some(entry) => self.entries.push(entry),
-            None => self.overflowed = true,
+        let end = start
+            .checked_add(bytes.len())
+            .expect("byte-level store length exceeds usize::MAX");
+        match text {
+            Some(text) => self.text.push_str(text),
+            None => self.bytes.extend_from_slice(bytes),
         }
+        let entry = self.try_pack(flag, start, end).unwrap_or_else(|| {
+            let index = self.overflow.len();
+            self.overflow.push((start, end));
+            Entry::overflow(overflow_flag, index)
+        });
+        self.entries.push(entry);
     }
 
     /// The next id is not in the vocabulary.
     pub(crate) fn push_absent(&mut self) {
-        if !self.overflowed {
-            self.entries.push(Entry::ABSENT);
-        }
+        self.entries.push(Entry::ABSENT);
     }
 
-    /// Returns `None` if any token exceeds [`Entry`]'s 24-bit length or
-    /// 32-bit store-offset limit so the caller falls back without truncating.
-    pub(crate) fn finish(mut self) -> Option<Arc<ByteLevelTable>> {
-        if self.overflowed {
-            return None;
-        }
+    pub(crate) fn finish(mut self) -> Arc<ByteLevelTable> {
         self.text.shrink_to_fit();
         self.bytes.shrink_to_fit();
-        Some(Arc::new(ByteLevelTable {
+        Arc::new(ByteLevelTable {
             entries: self.entries,
             text: self.text,
             bytes: self.bytes,
-        }))
+            overflow: self.overflow.into_boxed_slice(),
+        })
     }
 }
 
@@ -330,7 +390,7 @@ impl ByteLevelTable {
                 None => table.push_absent(),
             }
         }
-        table.finish()
+        Some(table.finish())
     }
 
     /// Decode a complete HF sequence using the same bytes as incremental decode.
@@ -422,7 +482,7 @@ impl ByteLevelTable {
             if skip && entry.is_special() {
                 continue;
             }
-            let span = entry.span();
+            let span = self.span_of(entry);
             if !entry.is_text() {
                 run.extend_from_slice(&self.bytes[span]);
                 continue;
@@ -456,6 +516,18 @@ impl ByteLevelTable {
         (!entry.is_absent()).then_some(entry)
     }
 
+    /// The store range of `entry`, reading [`Self::overflow`] for oversized
+    /// entries and the inline packed span otherwise.
+    #[inline]
+    fn span_of(&self, entry: Entry) -> Range<usize> {
+        if entry.is_overflow() {
+            let (start, end) = self.overflow[entry.overflow_index()];
+            start..end
+        } else {
+            entry.span()
+        }
+    }
+
     /// The raw bytes of a packed [`Entry`], from whichever store its flag names,
     /// without the UTF-8 boundary checks of slicing `text`.
     #[inline]
@@ -465,7 +537,7 @@ impl ByteLevelTable {
         } else {
             self.bytes.as_slice()
         };
-        &store[entry.span()]
+        &store[self.span_of(entry)]
     }
 
     /// The bytes of `id` from whichever store holds them, and whether it is
@@ -484,7 +556,7 @@ impl ByteLevelTable {
     #[cfg(test)]
     fn entry(&self, id: TokenIdType) -> Option<(Piece<'_>, bool)> {
         let entry = self.locate(id)?;
-        let span = entry.span();
+        let span = self.span_of(entry);
         let piece = if entry.is_text() {
             Piece::Text(&self.text[span])
         } else {
@@ -1289,7 +1361,7 @@ pub(crate) mod tests {
                 builder.push(&bytes, false);
                 lowest.entry(bytes).or_insert(id);
             }
-            let table = builder.finish().expect("table fits");
+            let table = builder.finish();
             let (index, _) = TextIndex::build(&*table);
             for (bytes, &id) in &lowest {
                 assert_eq!(index.get(&*table, bytes), Some(id), "of {ids} ids");
@@ -1599,30 +1671,29 @@ pub(crate) mod tests {
         }
 
         // A builder pushed a token past MAX_ENTRY_LEN (both text and bytes)
-        // declines the table so the loader falls back to the library decoder.
+        // keeps the table by storing the oversized entry's span in `overflow`.
         for special in [false, true] {
             let mut text_over = ByteLevelTableBuilder::with_capacity(2);
             text_over.push(b"ok", false);
             text_over.push(&vec![b'a'; MAX_ENTRY_LEN + 1], special);
-            assert!(
-                text_over.finish().is_none(),
-                "text overflow, special={special}"
-            );
+            let t = text_over.finish();
+            assert_eq!(t.token_bytes(1).expect("id 1").0.len(), MAX_ENTRY_LEN + 1);
+            assert_eq!(t.token_bytes(1).expect("id 1").1, special);
 
             let mut byte_over = ByteLevelTableBuilder::with_capacity(2);
             byte_over.push(b"ok", false);
             let mut invalid = vec![b'a'; MAX_ENTRY_LEN + 1];
             invalid[0] = 0xFF;
             byte_over.push(&invalid, special);
-            assert!(
-                byte_over.finish().is_none(),
-                "byte overflow, special={special}"
-            );
+            let b = byte_over.finish();
+            assert_eq!(b.token_bytes(1).expect("id 1").0.len(), MAX_ENTRY_LEN + 1);
+            assert_eq!(b.token_bytes(1).expect("id 1").1, special);
 
-            // Exact MAX_ENTRY_LEN fits without truncation.
+            // Exact MAX_ENTRY_LEN fits inline without touching `overflow`.
             let mut at_limit = ByteLevelTableBuilder::with_capacity(1);
             at_limit.push(&vec![b'x'; MAX_ENTRY_LEN], special);
-            let table = at_limit.finish().expect("exact MAX_ENTRY_LEN fits");
+            let table = at_limit.finish();
+            assert!(table.overflow.is_empty());
             assert_eq!(table.token_bytes(0).expect("id 0").0.len(), MAX_ENTRY_LEN);
         }
     }
@@ -2204,7 +2275,7 @@ pub(crate) mod tests {
         b.push(&[0xA9], false); // 3: BYTES (continuation byte)
         b.push_absent(); // 4: ABSENT hole inside table
         b.push(&[0xE2], true); // 5: SPECIAL_BYTES
-        let table = b.finish().expect("fits");
+        let table = b.finish();
         let absent_past = 99u32;
 
         // 1. Skipped special emits nothing and preserves withheld bytes on both APIs.
