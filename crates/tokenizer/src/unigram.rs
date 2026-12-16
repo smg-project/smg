@@ -47,13 +47,13 @@ struct Best {
 }
 
 /// Minimum characters of [`UnigramEncoder::unit`] counted by the scan
-/// (three-byte CJK characters beyond ASCII, or unkept ASCII bytes other than
-/// a carriage return) seen before a stopping character for
+/// (admitted characters beyond ASCII, or unkept ASCII bytes other than a
+/// carriage return) seen before a stopping character for
 /// [`UnigramEncoder::mapped`] to split a non-empty taken prefix instead of
 /// handing the stretch whole to the library.
 const SPLIT_UNITS: usize = 1;
-// `mapped` reads `bytes[at - 1]` and `at - 3` only once a counted character
-// stands before `at`.
+// `mapped` reads `bytes[at - 1]` (and `bytes[at - 2]` when that byte is a
+// UTF-8 continuation byte) only once a counted character stands before `at`.
 const _: () = assert!(SPLIT_UNITS >= 1);
 
 #[cfg(test)]
@@ -74,6 +74,61 @@ const fn utf8_b1(code: u32) -> u8 {
 const fn utf8_b2(code: u32) -> u8 {
     0x80 | (code & 0x3F) as u8
 }
+
+/// First scalar value covered by [`Admitted::two_byte`]: two-byte UTF-8 lead `0xC2`.
+const TWO_BYTE_FIRST: u32 = 0x0080;
+/// Last scalar value covered by [`Admitted::two_byte`]: end of the Arabic block
+/// (`U+06FF`, UTF-8 lead `0xDB`).
+const TWO_BYTE_LAST: u32 = 0x06FF;
+/// First UTF-8 lead byte covered by [`Admitted::two_byte`].
+const TWO_BYTE_FIRST_LEAD: u8 = 0xC2;
+/// Last UTF-8 lead byte covered by [`Admitted::two_byte`].
+const TWO_BYTE_LAST_LEAD: u8 = 0xDB;
+/// 64-bit words of [`Admitted::two_byte`], one per UTF-8 lead byte `0xC2..=0xDB`.
+const TWO_BYTE_WORDS: usize = (TWO_BYTE_LAST - TWO_BYTE_FIRST + 1) as usize / 64;
+
+/// First scalar value covered by [`Admitted::punct`]: start of General Punctuation
+/// (`U+2000`, UTF-8 `0xE2 0x80 0x80`).
+const PUNCT_FIRST: u32 = 0x2000;
+
+/// Two-byte BMP ranges (Latin-1, Latin Extended-A/B, IPA, Spacing Modifiers,
+/// Greek and Coptic, Cyrillic and Supplement, Armenian, Hebrew letters, and
+/// Arabic letters, punctuation and digits) whose every code point has Unicode
+/// grapheme-break class Other and is not `Extended_Pictographic`. Excluded:
+/// C1 controls (`U+0080..=U+009F`), `U+00A0` (no-break space), `U+00A9`/`U+00AE`
+/// (pictographic), `U+00AD` (soft hyphen, Control), Combining Diacritical Marks
+/// (`U+0300..=U+036F`), Cyrillic combining marks (`U+0483..=U+0489`), Hebrew
+/// points (`U+0590..=U+05C7`), and Arabic Prepend/Control/Extend code points
+/// (`U+0600..=U+0605`, `U+0610..=U+061A`, `U+061C`, `U+064B..=U+065F`,
+/// `U+0670`, `U+06D6..=U+06ED`). Each code point is admitted for a loaded model
+/// only when its own character map leaves that code point unchanged.
+const TWO_BYTE_CANDIDATES: &[std::ops::RangeInclusive<u32>] = &[
+    0x00A1..=0x00A8,
+    0x00AA..=0x00AC,
+    0x00AF..=0x02FF,
+    0x0370..=0x0482,
+    0x048A..=0x058F,
+    0x05C8..=0x05FF,
+    0x0606..=0x060F,
+    0x061B..=0x061B,
+    0x061D..=0x064A,
+    0x0660..=0x066F,
+    0x0671..=0x06D5,
+    0x06EE..=0x06FF,
+];
+
+/// General Punctuation ranges whose every code point has Unicode grapheme-break
+/// class Other and is not `Extended_Pictographic`. Excluded: folded spaces
+/// (`U+2000..=U+200A`), `U+200B..=U+200F` (ZWSP/ZWNJ/ZWJ/LRM/RLM),
+/// `U+2028..=U+202E` (Control), `U+203C`/`U+2049` (pictographic), and
+/// `U+2060..=U+206F` (Control). Each code point is admitted for a loaded model
+/// only when its own character map leaves that code point unchanged.
+const PUNCT_CANDIDATES: &[std::ops::RangeInclusive<u32>] = &[
+    0x2010..=0x2027,
+    0x202F..=0x203B,
+    0x203D..=0x2048,
+    0x204A..=0x205F,
+];
 
 /// CJK Symbols and Punctuation, up to the tone marks U+302A to U+302F
 /// (class Extend).
@@ -239,6 +294,66 @@ impl Candidates {
     }
 }
 
+/// Non-ASCII characters in [`TWO_BYTE_CANDIDATES`] and [`PUNCT_CANDIDATES`]
+/// that the loaded model's precompiled map leaves unchanged.
+struct Admitted {
+    /// Bitset over `U+0080..=U+06FF`, one 64-bit word per UTF-8 lead byte
+    /// `0xC2..=0xDB`: bit `b1 & 0x3F` is set iff the code point belongs to
+    /// [`TWO_BYTE_CANDIDATES`] and the map leaves it unchanged.
+    two_byte: [u64; TWO_BYTE_WORDS],
+    /// Bitset over `U+2000..=U+207F`, word 0 for `0xE2 0x80` and word 1 for
+    /// `0xE2 0x81`: bit `b2 & 0x3F` is set iff the code point belongs to
+    /// [`PUNCT_CANDIDATES`] and the map leaves it unchanged.
+    punct: [u64; 2],
+}
+
+impl Admitted {
+    /// Builds the admitted non-ASCII bitsets by querying `map` once per
+    /// candidate code point.
+    fn of(map: &Precompiled) -> Self {
+        let mut buffer = [0u8; 4];
+        let mut two_byte = [0u64; TWO_BYTE_WORDS];
+        for range in TWO_BYTE_CANDIDATES {
+            for code in range.clone() {
+                if let Some(c) = char::from_u32(code) {
+                    let text: &str = c.encode_utf8(&mut buffer);
+                    if map.transform(text).is_none_or(|to| to == text) {
+                        let offset = (code - TWO_BYTE_FIRST) as usize;
+                        two_byte[offset >> 6] |= 1u64 << (offset & 63);
+                    }
+                }
+            }
+        }
+        let mut punct = [0u64; 2];
+        for range in PUNCT_CANDIDATES {
+            for code in range.clone() {
+                if let Some(c) = char::from_u32(code) {
+                    let text: &str = c.encode_utf8(&mut buffer);
+                    if map.transform(text).is_none_or(|to| to == text) {
+                        let offset = (code - PUNCT_FIRST) as usize;
+                        punct[offset >> 6] |= 1u64 << (offset & 63);
+                    }
+                }
+            }
+        }
+        Self { two_byte, punct }
+    }
+
+    /// Whether the two-byte UTF-8 sequence `(first, second)` is admitted.
+    #[inline(always)]
+    fn keeps_two_byte(&self, first: u8, second: u8) -> bool {
+        (TWO_BYTE_FIRST_LEAD..=TWO_BYTE_LAST_LEAD).contains(&first)
+            && (self.two_byte[usize::from(first - TWO_BYTE_FIRST_LEAD)] >> (second & 0x3F)) & 1 != 0
+    }
+
+    /// Whether the `0xE2` three-byte UTF-8 sequence `(0xE2, second, third)` is
+    /// admitted.
+    #[inline(always)]
+    fn keeps_punct(&self, second: u8, third: u8) -> bool {
+        (second & 0xFE) == 0x80 && (self.punct[usize::from(second & 1)] >> (third & 0x3F)) & 1 != 0
+    }
+}
+
 /// The direct encoder of one Unigram tokenizer.
 pub(crate) struct UnigramEncoder {
     /// The word marker of the `Metaspace` pre-tokenizer.
@@ -257,6 +372,9 @@ pub(crate) struct UnigramEncoder {
     unknown_score: f64,
     /// Which bytes of ASCII the character map leaves as they are.
     kept: [bool; 128],
+    /// Admitted two-byte BMP and General Punctuation characters left unchanged
+    /// by the loaded character map.
+    admitted: Box<Admitted>,
 }
 
 impl UnigramEncoder {
@@ -305,6 +423,7 @@ impl UnigramEncoder {
             score,
             candidates,
             kept: Self::kept(normalizer),
+            admitted: Box::new(Admitted::of(normalizer)),
         })
     }
 
@@ -377,22 +496,23 @@ impl UnigramEncoder {
     /// each run of bytes the map keeps is copied, and each stretch between
     /// runs is mapped according to what the scan saw in it. A stretch with
     /// no stopping character (neither a carriage return nor a character
-    /// beyond ASCII for which [`Self::unit`] is false) is mapped one
-    /// character at a time by [`Self::map_taken`], with no library call. A
-    /// stretch with a stopping character after at least [`SPLIT_UNITS`]
-    /// counted characters (a character of [`Self::unit`] beyond ASCII, or an
-    /// unkept ASCII byte other than a carriage return — line feeds, tabs,
-    /// controls, and map-changed ASCII) and a non-empty taken prefix maps
-    /// that prefix by [`Self::map_taken`] and hands the rest to the library
-    /// in one call. Any other stretch with a stopping character goes to the
-    /// library whole, scanned in a tight loop to the next copied run. Every
-    /// character taken by [`Self::map_taken`] has the stretch's start or a
-    /// taken character on its left (never a carriage return, for
-    /// [`Self::kept`] holds none) and either a line feed's right edge, a
-    /// character of [`Self::unit`], or the stretch's end on its right, so
-    /// under the property [`Self::unit`] states each is a cluster of its
-    /// own. `#[inline(never)]`: a text the map keeps whole pays its check in
-    /// [`Self::normalized`] and nothing of this function.
+    /// beyond ASCII outside [`Self::cjk_unit`] and [`Admitted`]) is mapped
+    /// by [`Self::map_taken`], with no library call. A stretch with a
+    /// stopping character after at least [`SPLIT_UNITS`] counted characters
+    /// (an admitted character beyond ASCII, or an unkept ASCII byte other
+    /// than a carriage return — line feeds, tabs, controls, and map-changed
+    /// ASCII) and a non-empty taken prefix maps that prefix by
+    /// [`Self::map_taken`] and hands the rest to the library in one call.
+    /// Any other stretch with a stopping character goes to the library whole,
+    /// scanned in a tight loop to the next copied run. Every character taken
+    /// by [`Self::map_taken`] has the stretch's start or a taken character
+    /// on its left (never a carriage return, for [`Self::kept`] holds none)
+    /// and either a line feed's right edge, an admitted character, or the
+    /// stretch's end on its right, so under the grapheme-break Other property
+    /// held by [`TWO_BYTE_CANDIDATES`], [`PUNCT_CANDIDATES`], and
+    /// [`Self::cjk_unit`] each is a cluster of its own. `#[inline(never)]`: a
+    /// text the map keeps whole pays its check in [`Self::normalized`] and
+    /// nothing of this function.
     #[inline(never)]
     fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
         let bytes = text.as_bytes();
@@ -400,126 +520,167 @@ impl UnigramEncoder {
         let mut done = 0;
         let mut at = 0;
         // Whether `bytes[done..at]` has met a stopping character, how many
-        // counted `unit` characters (CJK beyond ASCII, or unkept ASCII other
-        // than `\r`) appeared before it, whether `at` sits right after a
-        // three-byte CJK character, and the byte offset where the taken
-        // prefix ends when `stopped` is true and `units >= SPLIT_UNITS`.
-        let mut stopped = false;
+        // counted `unit` characters (admitted non-ASCII, or unkept ASCII
+        // other than `\r`) appeared before it, and the byte offset where the
+        // taken prefix ends when `stopped` is true and `units >= SPLIT_UNITS`.
+        const E9_IDEO_LAST_B0: u8 = 0xE0 | (IDEOGRAPHS_LAST >> 12) as u8;
+        let admitted = &*self.admitted;
         let mut units = 0usize;
-        let mut last_cjk = false;
         let mut taken_end = 0usize;
+        let mut stopped = false;
         while at < bytes.len() {
             let byte = bytes[at];
-            if byte >= 0x80 {
-                if Self::unit(bytes, at) {
+            let step = if byte >= 0x80 {
+                if (0xE5..=E9_IDEO_LAST_B0).contains(&byte) {
                     units += 1;
-                    last_cjk = true;
                     at += 3;
                     continue;
                 }
-                if units >= SPLIT_UNITS {
-                    taken_end = if last_cjk {
-                        at - 3
-                    } else if bytes[at - 1] != b'\n' {
-                        at - 1
+                if byte >= 0xE3 {
+                    if Self::cjk_unit(bytes, at) {
+                        units += 1;
+                        at += 3;
+                        continue;
+                    }
+                    if byte < 0xF0 {
+                        3
                     } else {
-                        at
-                    };
-                }
-                stopped = true;
-                at += byte.leading_ones() as usize;
-            } else if !self.keeps(byte) {
-                if byte == b'\r' {
-                    taken_end = at;
-                    stopped = true;
+                        4
+                    }
+                } else if byte < 0xE0 {
+                    if let &[_, b1, ..] = &bytes[at..] {
+                        if admitted.keeps_two_byte(byte, b1) {
+                            units += 1;
+                            at += 2;
+                            continue;
+                        }
+                    }
+                    2
                 } else {
+                    if byte == 0xE2 {
+                        if let &[_, b1, b2, ..] = &bytes[at..] {
+                            if admitted.keeps_punct(b1, b2) {
+                                units += 1;
+                                at += 3;
+                                continue;
+                            }
+                        }
+                    }
+                    3
+                }
+            } else if !self.keeps(byte) {
+                if byte != b'\r' {
                     units += 1;
-                    last_cjk = false;
                     at += 1;
                     continue;
                 }
+                taken_end = at;
+                1
+            } else {
+                // Kept ASCII run while not stopped; `bytes[at]` is already kept.
+                // Kept inline with its twin in the stopped scan below so the scan
+                // stays flat inside `mapped` without extra reloads; a mismatch
+                // fails `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
+                let mut start = at;
                 at += 1;
-            }
-            if stopped {
-                // Tight scan to the next kept run once the stretch has stopped:
-                // no per-byte `stopped` or `unit` checks until the stretch ends.
+                let mut trim_end = 0usize;
                 while at < bytes.len() {
-                    if !self.keeps(bytes[at]) {
-                        at += 1;
-                        continue;
-                    }
-                    // Kept inline with its twin in the not-stopped path below so the
-                    // scan stays flat inside `mapped` without extra reloads; a mismatch
-                    // fails `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
-                    let mut start = at;
-                    while at < bytes.len() && self.keeps(bytes[at]) {
-                        at += 1;
-                    }
-                    let mut end = at;
-                    if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
-                        start += 1;
-                    }
-                    if end < bytes.len() && bytes[end] >= 0x80 {
-                        end -= 1;
-                    }
-                    if start < end {
-                        if done < start {
-                            // Kept inline with its twin in the end-of-text tail below so the
-                            // scan stays flat inside `mapped` without extra reloads; a mismatch
-                            // fails `line_feed_and_every_split_class_splits_before_a_stop`.
-                            if units >= SPLIT_UNITS && taken_end > done {
-                                let rest = map.normalize_string(&text[taken_end..start]);
-                                out.reserve((taken_end - done) + rest.len());
-                                Self::map_taken(map, &text[done..taken_end], out);
-                                out.push_str(&rest);
-                            } else {
-                                out.push_str(&map.normalize_string(&text[done..start]));
-                            }
-                        }
-                        out.push_str(&text[start..end]);
-                        done = end;
-                        stopped = false;
-                        units = 0;
-                        last_cjk = false;
+                    let b = bytes[at];
+                    if !self.keeps(b) {
+                        trim_end = usize::from(b >= 0x80);
                         break;
                     }
+                    at += 1;
+                }
+                let end = at - trim_end;
+                if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
+                    start += 1;
+                }
+                if start < end {
+                    if done < start {
+                        self.map_taken(map, &text[done..start], out);
+                    }
+                    out.push_str(&text[start..end]);
+                    done = end;
+                    units = 0;
                 }
                 continue;
+            };
+
+            // Stopping character (`byte >= 0x80` not admitted, or `byte == b'\r'`).
+            if byte >= 0x80 && units >= SPLIT_UNITS {
+                let prev = bytes[at - 1];
+                taken_end = if prev < 0x80 {
+                    if prev == b'\n' {
+                        at
+                    } else {
+                        at - 1
+                    }
+                } else if bytes[at - 2] >= 0xC0 {
+                    at - 2
+                } else {
+                    at - 3
+                };
             }
-            // Kept inline with its twin in the stopped scan above so the scan
-            // stays flat inside `mapped` without extra reloads; a mismatch fails
-            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
-            let mut start = at;
-            while at < bytes.len() && self.keeps(bytes[at]) {
-                at += 1;
-            }
-            let mut end = at;
-            if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
-                start += 1;
-            }
-            if end < bytes.len() && bytes[end] >= 0x80 {
-                end -= 1;
-            }
-            last_cjk = false;
-            if start < end {
-                if done < start {
-                    Self::map_taken(map, &text[done..start], out);
+            at += step;
+
+            // Tight scan to the next kept run once the stretch has stopped:
+            // no per-byte `stopped` or `unit` checks until the stretch ends.
+            stopped = true;
+            while at < bytes.len() {
+                if !self.keeps(bytes[at]) {
+                    at += 1;
+                    continue;
                 }
-                out.push_str(&text[start..end]);
-                done = end;
-                units = 0;
+                // Kept inline with its twin in the not-stopped path above so the
+                // scan stays flat inside `mapped` without extra reloads; a mismatch
+                // fails `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
+                let mut start = at;
+                at += 1;
+                let mut trim_end = 0usize;
+                while at < bytes.len() {
+                    let b = bytes[at];
+                    if !self.keeps(b) {
+                        trim_end = usize::from(b >= 0x80);
+                        break;
+                    }
+                    at += 1;
+                }
+                let end = at - trim_end;
+                if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
+                    start += 1;
+                }
+                if start < end {
+                    debug_assert!(done < start, "a stopped stretch holds at least one stop");
+                    // Kept inline with its twin in the end-of-text tail below so the
+                    // scan stays flat inside `mapped` without extra reloads; a mismatch
+                    // fails `line_feed_and_every_split_class_splits_before_a_stop`.
+                    if units >= SPLIT_UNITS && taken_end > done {
+                        let rest = map.normalize_string(&text[taken_end..start]);
+                        out.reserve((taken_end - done) + rest.len());
+                        self.map_taken(map, &text[done..taken_end], out);
+                        out.push_str(&rest);
+                    } else {
+                        out.push_str(&map.normalize_string(&text[done..start]));
+                    }
+                    out.push_str(&text[start..end]);
+                    done = end;
+                    stopped = false;
+                    units = 0;
+                    break;
+                }
             }
         }
         if done < bytes.len() {
             if !stopped {
-                Self::map_taken(map, &text[done..], out);
+                self.map_taken(map, &text[done..], out);
             // Kept inline with its twin in the stopped scan above so the scan
             // stays flat inside `mapped` without extra reloads; a mismatch fails
             // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
             } else if units >= SPLIT_UNITS && taken_end > done {
                 let rest = map.normalize_string(&text[taken_end..]);
                 out.reserve((taken_end - done) + rest.len());
-                Self::map_taken(map, &text[done..taken_end], out);
+                self.map_taken(map, &text[done..taken_end], out);
                 out.push_str(&rest);
             } else {
                 out.push_str(&map.normalize_string(&text[done..]));
@@ -528,19 +689,70 @@ impl UnigramEncoder {
         out
     }
 
-    /// `stretch`, every character of which is a byte of ASCII or a
-    /// three-byte character of [`Self::unit`] taken alone, as the character
-    /// map leaves it, written to `out`.
-    fn map_taken(map: &Precompiled, stretch: &str, out: &mut String) {
+    /// `stretch`, every character of which is a byte of ASCII or an admitted
+    /// character of [`Admitted`] or [`Self::cjk_unit`] taken alone, as the
+    /// character map leaves it, written to `out`. Runs of kept ASCII, admitted
+    /// two-byte characters, and admitted General Punctuation characters are
+    /// copied in place because [`Admitted::of`] proved `map` leaves each
+    /// unchanged; unkept ASCII and CJK characters query `map.transform`.
+    fn map_taken(&self, map: &Precompiled, stretch: &str, out: &mut String) {
         let bytes = stretch.as_bytes();
         #[cfg(test)]
         TAKEN_BYTES.with(|count| count.set(count.get() + bytes.len()));
         let mut at = 0;
         while at < bytes.len() {
-            let end = if bytes[at] < 0x80 { at + 1 } else { at + 3 };
-            let character = &stretch[at..end];
-            out.push_str(map.transform(character).unwrap_or(character));
-            at = end;
+            let byte = bytes[at];
+            if byte >= 0xE3 {
+                let character = &stretch[at..at + 3];
+                out.push_str(map.transform(character).unwrap_or(character));
+                at += 3;
+            } else if byte < 0x80 && !self.kept[usize::from(byte)] {
+                let character = &stretch[at..at + 1];
+                out.push_str(map.transform(character).unwrap_or(character));
+                at += 1;
+            } else {
+                let start = at;
+                at += if byte < 0x80 {
+                    1
+                } else if byte < 0xE0 {
+                    debug_assert!(
+                        self.admitted.keeps_two_byte(byte, bytes[at + 1]),
+                        "two-byte character in map_taken must be an admitted kept unit"
+                    );
+                    2
+                } else {
+                    debug_assert!(
+                        byte == 0xE2 && self.admitted.keeps_punct(bytes[at + 1], bytes[at + 2]),
+                        "General Punctuation character in map_taken must be an admitted kept unit"
+                    );
+                    3
+                };
+                while at < bytes.len() {
+                    let next = bytes[at];
+                    if next >= 0xE3 {
+                        break;
+                    }
+                    if next < 0x80 {
+                        if !self.kept[usize::from(next)] {
+                            break;
+                        }
+                        at += 1;
+                    } else if next < 0xE0 {
+                        debug_assert!(
+                            self.admitted.keeps_two_byte(next, bytes[at + 1]),
+                            "two-byte character in map_taken must be an admitted kept unit"
+                        );
+                        at += 2;
+                    } else {
+                        debug_assert!(
+                            next == 0xE2 && self.admitted.keeps_punct(bytes[at + 1], bytes[at + 2]),
+                            "General Punctuation character in map_taken must be an admitted kept unit"
+                        );
+                        at += 3;
+                    }
+                }
+                out.push_str(&stretch[start..at]);
+            }
         }
     }
 
@@ -550,7 +762,7 @@ impl UnigramEncoder {
     /// with a kept line feed right before a stopping character (no counted
     /// character before the stop) goes to the library whole.
     #[cfg(test)]
-    fn taken(bytes: &[u8]) -> usize {
+    fn taken(&self, bytes: &[u8]) -> usize {
         let mut at = 0;
         while at < bytes.len() {
             let byte = bytes[at];
@@ -559,12 +771,14 @@ impl UnigramEncoder {
                     break;
                 }
                 at + 1
-            } else if Self::unit(bytes, at) {
-                at + 3
             } else {
-                break;
+                let len = self.non_ascii_unit_len(bytes, at);
+                if len == 0 {
+                    break;
+                }
+                at + len
             };
-            if end < bytes.len() && !Self::unit(bytes, end) && byte != b'\n' {
+            if end < bytes.len() && !self.unit(bytes, end) && byte != b'\n' {
                 break;
             }
             at = end;
@@ -572,27 +786,11 @@ impl UnigramEncoder {
         at
     }
 
-    /// Whether the character that starts at `at` of `bytes`, valid UTF-8,
-    /// is a byte of ASCII or a character of the ranges from
-    /// [`CJK_PUNCTUATION_FIRST`] to [`FULLWIDTH_FORMS_LAST`], each a part of
-    /// the Unicode block its constant names: two such characters side by
-    /// side are two clusters, a carriage return before a line feed apart.
-    /// Characters of two and four bytes are not, planes 2 and 3 among them.
-    /// The encoder relies on one property of the characters of the ranges:
-    /// the library's grapheme segmenter cuts each of them from a byte of
-    /// ASCII on either side and from a character of the ranges on either
-    /// side, so one with such neighbors, or a stretch's edge, is a cluster
-    /// of its own. Under the segmentation rules of Unicode that holds for
-    /// the class Other, which every one of them has in the data of
-    /// `unicode-segmentation` 1.13 (Unicode 17). The crate does not depend
-    /// on `unicode-segmentation` and cannot read the version the library is
-    /// built with: the test
-    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` holds every
-    /// code point of the ranges to the property in every build. Hangul is
-    /// not taken: its syllables join the jamo after them, and the ranges
-    /// hold characters of the class Other only.
-    #[inline]
-    fn unit(bytes: &[u8], at: usize) -> bool {
+    /// Whether the three-byte character at `at` of `bytes` (`bytes[at] >= 0xE3`)
+    /// belongs to the static CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
+    /// [`FULLWIDTH_FORMS_LAST`].
+    #[inline(always)]
+    fn cjk_unit(bytes: &[u8], at: usize) -> bool {
         const E3_PUNC_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_FIRST);
         const E3_PUNC_LAST: u8 = utf8_b2(CJK_PUNCTUATION_LAST);
         const E3_MID_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_MIDDLE_FIRST);
@@ -617,9 +815,8 @@ impl UnigramEncoder {
         const EF_FULL_LAST_B1: u8 = utf8_b1(FULLWIDTH_FORMS_LAST);
         const EF_FULL_LAST_B2: u8 = utf8_b2(FULLWIDTH_FORMS_LAST);
 
-        let first = bytes[at];
-        match first {
-            ..0x80 | 0xE5..=E9_IDEO_LAST_B0 => true,
+        match bytes[at] {
+            0xE5..=E9_IDEO_LAST_B0 => true,
             0xE4 => {
                 let b1 = bytes[at + 1];
                 b1 <= E4_EXT_A_LAST_B1 || b1 >= E4_IDEO_FIRST_B1
@@ -653,8 +850,51 @@ impl UnigramEncoder {
         }
     }
 
-    /// Whether `code`, a code point of three bytes in UTF-8, is of the
-    /// ranges [`Self::unit`] takes alone.
+    /// UTF-8 byte length (2 or 3) of the non-ASCII character at `at` when
+    /// this encoder admits it alone, or 0 when the character stops the walk.
+    ///
+    /// Admitted characters are:
+    /// - code points in [`TWO_BYTE_CANDIDATES`] (`0xC2..=0xDB`) and
+    ///   [`PUNCT_CANDIDATES`] (`0xE2 0x80..=0x81`) that the loaded model's
+    ///   character map leaves unchanged (recorded in [`Admitted`]); and
+    /// - the three-byte CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
+    ///   [`FULLWIDTH_FORMS_LAST`] (mapped through `map.transform`).
+    ///
+    /// Every admitted code point has Unicode grapheme-break class Other and is
+    /// not `Extended_Pictographic` in `unicode-segmentation` 1.13 (Unicode 17),
+    /// so any two admitted characters (or an admitted character beside ASCII,
+    /// `\r\n` apart) are separate clusters. The test
+    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` holds every
+    /// candidate code point to that property in every build.
+    #[cfg(test)]
+    #[inline]
+    fn non_ascii_unit_len(&self, bytes: &[u8], at: usize) -> usize {
+        let first = bytes[at];
+        if first >= 0xE3 {
+            if Self::cjk_unit(bytes, at) {
+                3
+            } else {
+                0
+            }
+        } else if self.admitted.keeps_two_byte(first, bytes[at + 1]) {
+            2
+        } else if first == 0xE2 && self.admitted.keeps_punct(bytes[at + 1], bytes[at + 2]) {
+            3
+        } else {
+            0
+        }
+    }
+
+    /// Whether the character starting at `at` of `bytes`, valid UTF-8, is
+    /// ASCII or admitted by [`Self::non_ascii_unit_len`].
+    #[cfg(test)]
+    #[inline]
+    fn unit(&self, bytes: &[u8], at: usize) -> bool {
+        bytes[at] < 0x80 || self.non_ascii_unit_len(bytes, at) != 0
+    }
+
+    /// Whether `code`, a code point beyond ASCII, belongs to the static
+    /// CJK ranges taken unconditionally by [`Self::non_ascii_unit_len`].
     #[cfg(test)]
     fn alone(code: u32) -> bool {
         matches!(code, IDEOGRAPHS_FIRST..=IDEOGRAPHS_LAST)
