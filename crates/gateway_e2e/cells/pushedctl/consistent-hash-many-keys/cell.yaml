@@ -1,4 +1,4 @@
-shows: Under the controller, a consistent-hash ring keeps each of eight routing keys on one of three gRPC workers for all three of its requests.
+shows: Under the controller, a consistent-hash ring keeps each of eight routing keys on one of three gRPC workers for all three of its requests, and forty keys reach all three.
 
 controller: { replicas: [lead] }
 
@@ -17,8 +17,8 @@ workers:
     wire: grpc
 
 script:
-  # Each key's three requests one after the other: the first places the
-  # key, and the two repeats must go where it went.
+  # Each key's three requests one after the other. No sessions rule is
+  # bound: the ring places each request by the key's hash alone.
   - send: { as: key-1, count: 3, headers: { x-conv: key-1 } }
   - send: { as: key-2, count: 3, headers: { x-conv: key-2 } }
   - send: { as: key-3, count: 3, headers: { x-conv: key-3 } }
@@ -27,6 +27,8 @@ script:
   - send: { as: key-6, count: 3, headers: { x-conv: key-6 } }
   - send: { as: key-7, count: 3, headers: { x-conv: key-7 } }
   - send: { as: key-8, count: 3, headers: { x-conv: key-8 } }
+  # Forty keys, one request each. The prefix keeps them apart from key-1 to key-8.
+  - send: { as: spread, count: 40, headers: { x-conv: "spread-${n}" } }
 
 expect:
   # Any other pick would take three workers in turn, or by load.
@@ -38,9 +40,16 @@ expect:
   - answers: { of: key-6, status: 200, one_worker: true }
   - answers: { of: key-7, status: 200, one_worker: true }
   - answers: { of: key-8, status: 200, one_worker: true }
+  # A key that reaches the controller as one value for every request would
+  # put all forty on one worker. With even shares, one of the three misses
+  # all forty keys about once in four million runs.
+  - answers:
+      of: spread
+      status: 200
+      worker: { a: { min: 1 }, b: { min: 1 }, c: { min: 1 } }
   # A gRPC placement the controller answered counts under `controller`; one
   # the gateway made by itself would count under its profile.
   - metric:
       name: smg_worker_selection_total
       labels: { policy: controller, connection_mode: grpc }
-      is: 24
+      is: 64
