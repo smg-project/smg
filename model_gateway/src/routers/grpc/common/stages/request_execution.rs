@@ -8718,7 +8718,13 @@ pub(crate) mod tests {
                 pd_timing.decode_sent >= before_call,
                 "per-RPC decode_sent clock stays independent of batch origin"
             );
-            while decode.next().await.is_some() {}
+            let mut output = false;
+            while let Some(item) = decode.next().await {
+                output |= item
+                    .expect("each decode streams clean")
+                    .carries_output_tokens();
+            }
+            assert!(output, "each prompt decodes an output token");
         }
         drop((batch, guard));
         engine.abort();

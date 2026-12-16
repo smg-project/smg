@@ -12,7 +12,7 @@
 
 #[cfg(feature = "follower")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, fmt, ops::Deref, sync::Arc, time::Duration};
+use std::{any::Any, fmt, ops::Deref, sync::Arc, time::Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
@@ -337,19 +337,19 @@ impl RequestEnd {
         self.0.add_cached_tokens(tokens_cached);
     }
 
-    /// The answer this handle's holder read gave its first output token
-    /// `ttft` after its dispatch: the time to a first token of the outcome
-    /// the engine hears ([`Outcome::ttft_micros`]). A host that streams
-    /// states it ahead of its end's report. The least time stated stands,
-    /// at least one microsecond and saturating at `u32::MAX`. A zero states
-    /// none.
+    /// The answer this handle's holder read gave its first output token at
+    /// `read_at`, to a dispatch at `dispatched_at`: the time to a first token
+    /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
+    /// that streams states it ahead of its end's report. The least time
+    /// stated stands, at least one microsecond and saturating at `u32::MAX`.
+    /// A zero span states none, and the end carrying one spans `read_at`.
     /// An end with no outcome reported, a client that left, is a cancel
     /// that carries it and none of the stated tokens.
     ///
     /// An empty handle pays its one test, and nothing is stated for it.
     #[inline]
-    pub fn state_ttft(&self, ttft: Duration) {
-        self.0.state_ttft(ttft);
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.state_ttft(dispatched_at, read_at);
     }
 
     /// Whether the handle is empty. A reader that would hold something for
@@ -431,8 +431,8 @@ impl SharedEnd {
     /// state stands while any reader stays open, even behind a sibling's
     /// failure taking the handle. Once every reader has ended, a later time
     /// is dropped.
-    pub fn state_ttft(&self, ttft: Duration) {
-        self.0.lock().ttft.state_ttft(ttft);
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
