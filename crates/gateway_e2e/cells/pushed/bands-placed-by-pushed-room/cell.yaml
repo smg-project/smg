@@ -1,7 +1,7 @@
 shows: Of two requests held behind a gRPC worker's pushed load, the higher band is placed first once the worker's pushed record frees room, though it was sent second.
 
 workers:
-  # One decode pass a second: a request of four output tokens runs 4 seconds.
+  # The prefill gives the first of four tokens, then one decode pass a second.
   - name: a
     wire: grpc
     args: [--engine, realistic, --timing, linear, --decode-base-ms, "1000", --decode-per-req-ms, "0"]
@@ -16,7 +16,7 @@ script:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
-  # `ahead` runs 4 seconds, and the worker's pushed record counts it.
+  # `ahead` runs 3 seconds, and the worker's pushed record counts it.
   - send: { as: ahead, open: true, prompt_tokens: 16 }
   - until:
       report_read: { worker: a, running: 1 }
@@ -45,7 +45,7 @@ script:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "100", end: turn }
         is: 1
-  # `high` runs 4 seconds, so `low` has had no turn yet.
+  # `high` runs 3 seconds, so `low` has had no turn yet.
   - until:
       metric:
         name: smg_policy_admission_tickets_total
