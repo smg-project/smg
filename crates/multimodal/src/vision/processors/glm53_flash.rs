@@ -2799,6 +2799,57 @@ mod tests {
             }
         }
 
+        // A `bfloat16` norm whose table contains exact round-to-nearest-even
+        // ties (`(1.0 - (-256.0)) / 1.0 = 257.0 = 0x4380_8000` rounds down to
+        // `0x4380` in the table, whereas the half-up vector formulas produce
+        // `0x4381`) defeats both `Affine` and `ThreeOp` on every target, so the
+        // formula-less `bfloat16` arm of `half_table_only` is exercised on CI.
+        for (patch, w, h) in [(14usize, 56u32, 56u32), (16, 64, 64)] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":false,"do_rescale":false,"patch_size":{patch},"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304,"image_mean":[-256.0,-256.0,-256.0],"image_std":[1.0,1.0,1.0]}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            assert!(
+                matches!(
+                    WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16),
+                    Some(WireWriter::Half { formula: None, .. })
+                ),
+                "patch={patch}: norm must defeat the bfloat16 vector formula"
+            );
+            let img = make_rgb(w, h, (patch * 131 + 7) as u32);
+            let ref_bytes = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+
+            TOOK_SHORT_HALF_TABLE.set(0);
+            let wire_bytes = buffer_pool::with_pool(&DIRTY_POOL, || {
+                let mut dirty = vec![0xA5_u8; 512 * 1024];
+                dirty.clear();
+                buffer_pool::recycle(dirty);
+                proc.preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap()
+            });
+            let took = TOOK_SHORT_HALF_TABLE.get();
+            assert_eq!(
+                took,
+                usize::from(splits_short_rows(patch)),
+                "patch={patch} {w}x{h} formula-less bf16 took={took}"
+            );
+            assert_eq!(
+                wire_bytes, ref_bytes,
+                "patch={patch} {w}x{h} formula-less bf16 bytes differ"
+            );
+        }
+
         // Zero-sided inputs refuse identically on preprocess_wire and preprocess.
         let proc = Glm53FlashProcessor::new();
         for (w, h) in [(0u32, 0u32), (0, 56), (56, 0)] {
