@@ -540,8 +540,8 @@ pub(crate) enum Admitted {
         /// Whether the request had a ticket here that a take of the lead dropped, its end still
         /// owed ([`Paid::owed`]).
         returned: bool,
-        /// Whether the request had a ticket here that a take of the lead dropped, and its turn
-        /// never came starved ([`Paid::starved`]): it may be put out, though it states a ticket.
+        /// Whether the request may be offered for eviction: it states no ticket, or one a take of
+        /// the lead dropped here whose turn never came starved ([`Paid::starved`]).
         listable: bool,
     },
     /// The request takes a ticket.
@@ -911,6 +911,9 @@ struct Ticket {
     /// What its end still counts. One byte: a larger record grows every entry of the file's
     /// map, so the rings keep each ticket's tenant instead ([`tenant_fair::Rings`]).
     counts: Counts,
+    /// Whether its request's turn came starved, here or before a take of the lead dropped its
+    /// ticket: never listed for eviction, whatever its end still counts.
+    starved: bool,
     /// Whether this ticket has sought, or deferred seeking, a lower-band
     /// request to evict.
     seek: Seek,
@@ -933,6 +936,16 @@ impl Ticket {
     /// `end`, with a turn counted as aged if the turn came to it starved ([`Counts::Aged`]).
     fn counted_as(&self, end: TicketEnd) -> TicketEnd {
         self.counts.end_as(end)
+    }
+
+    /// Lists its request for eviction where `listed` ([`Counts::Listed`]), or unlists it, unless
+    /// its turn came starved. For a ticket whose end counts as it comes.
+    fn listed(&mut self, listed: bool) {
+        self.counts = if listed && !self.starved {
+            Counts::Listed
+        } else {
+            Counts::End
+        };
     }
 
     /// From when the sweep counts the ticket's age ([`DISPATCH_TTL`]): its turn, or the end of
@@ -1289,6 +1302,7 @@ impl File {
                     return false;
                 }
                 ticket.counts = Counts::Aged;
+                ticket.starved = true;
                 ticket.turn(now, Some(room.number()));
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
@@ -1360,7 +1374,7 @@ impl File {
     ) -> Option<(u64, (Part, u8, i32))> {
         let ticket = self.tickets.get_mut(&id)?;
         if listed && ticket.counts == Counts::End {
-            ticket.counts = Counts::Listed;
+            ticket.listed(true);
         }
         if !looks {
             return None;
@@ -2404,7 +2418,7 @@ impl Tickets {
         // A request an earlier lead held keeps the charge it paid there, and was counted held
         // there unless a later spec counted its end.
         let returned = paid.as_ref().is_some_and(Paid::owed);
-        let listable = paid.as_ref().is_some_and(|paid| !paid.starved());
+        let listable = asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
         let mut deferred_left = None;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
@@ -2574,12 +2588,12 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            // A dropped ticket's request files with the charge it paid and the end still owed.
-            // Its issue is this filing's, as every ticket's is: the orders read issue order as
-            // number order.
-            let (under, charged_cached, held_blocks, counts) = paid.take().map_or_else(
-                || (rooms.number(), 0, asked.held_blocks, Counts::End),
-                |paid| (paid.under, paid.cached, paid.held_blocks, paid.counts()),
+            // A dropped ticket's request files with the charge it paid, the end still owed and
+            // its starved turn. Its issue is this filing's, as every ticket's is: the orders read
+            // issue order as number order.
+            let (under, charged_cached, held_blocks, starved) = paid.take().map_or_else(
+                || (rooms.number(), 0, asked.held_blocks, false),
+                |paid| (paid.under, paid.cached, paid.held_blocks, paid.starved()),
             );
             let held = file.held.entry(Arc::clone(&admission)).or_default();
             held.waiting += 1;
@@ -2611,7 +2625,8 @@ impl Tickets {
                     stands: Stands::Waiting,
                     issued: now,
                     under,
-                    counts,
+                    counts: Counts::End,
+                    starved,
                     seek: Seek::Idle,
                     held_blocks,
                     charged_cached,
@@ -3553,7 +3568,7 @@ impl Tickets {
             if let Some(room) = room.filter(|room| room.holds(ticket.stated)) {
                 if matches!(ticket.counts, Counts::End | Counts::Listed) && !put_back(id) {
                     let (listed, _) = room.sought(ticket.stated);
-                    ticket.counts = if listed { Counts::Listed } else { Counts::End };
+                    ticket.listed(listed);
                 }
                 // The later document may give the request's number another
                 // queue: a ticket that waits is filed under that one, and

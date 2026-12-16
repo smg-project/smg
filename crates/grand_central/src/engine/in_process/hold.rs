@@ -1028,12 +1028,7 @@ fn filed<'m>(
             // part booked, having not fit at the step, is offered to the list as one that fits at the
             // step is ([`offered`]).
             if booked.is_some() && room.hold().entries.puts_out() {
-                offered(
-                    room,
-                    asker.ticket.is_none() || listable,
-                    (part, booked_on),
-                    facts,
-                );
+                offered(room, listable, (part, booked_on), facts);
             }
             passed(
                 load_limits,
@@ -1115,19 +1110,19 @@ fn filed<'m>(
 
 /// Offers to the list, under its own seed, an arrival that passed at the file with its part booked
 /// under entries that may put a placed request out (`can_preempt`), having not fit at the step, as
-/// [`under_right`] offers one that fits there. It offers only one that states no ticket, or whose
-/// ticket a take of the lead dropped here with no starved turn (`unlisted`), and whose part weighs
-/// on a load limit ([`LoadLimits::prices_sends`]); a part that weighs on none is no booking
-/// ([`passed`]). Cold: only the arrived arm of [`filed`] calls it.
+/// [`under_right`] offers one that fits there. It offers only one the file calls `listable`
+/// ([`tickets::Admitted::Arrived`]) whose part weighs on a load limit
+/// ([`LoadLimits::prices_sends`]); a part that weighs on none is no booking ([`passed`]). Cold:
+/// only the arrived arm of [`filed`] calls it.
 #[cold]
 #[inline(never)]
 fn offered(
     load_limits: &LoadLimits,
-    unlisted: bool,
+    listable: bool,
     (part, pools): (Part, u8),
     facts: &RequestFacts<'_>,
 ) {
-    if unlisted && load_limits.prices_sends() {
+    if listable && load_limits.prices_sends() {
         put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
     }
 }

@@ -3,7 +3,7 @@
 //! asks again stands ahead of no request that did nor fills the hold.
 
 use super::*;
-use crate::engine::framework::admission::BandTerms;
+use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
 
 const NORTH: GatewayId = GatewayId(7);
 const SOUTH: GatewayId = GatewayId(8);
@@ -641,11 +641,19 @@ fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec
     }
 }
 
-/// A later spec that counts a dropped ticket's end leaves the charge and the starved turn of its
-/// request: asked again, held or fitting at once, it is kept from eviction only if it starved.
+/// When a spec that holds the admission no more counts a dropped ticket's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counted {
+    Never,
+    BeforeTheTake,
+    AfterTheTake,
+}
+
+/// A request whose turn came starved before a take is never put out, however its end was counted
+/// and however it is answered again; it keeps its charge, and filed again it takes an ordinary turn.
 #[cfg(feature = "controller")]
 #[test]
-fn a_dropped_tickets_charge_and_starved_turn_outlive_a_spec_that_counts_its_end() {
+fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
     let ages = BandTerms {
         bands: (-100, -100),
         queue_timeout_ms: 10_000,
@@ -655,13 +663,24 @@ fn a_dropped_tickets_charge_and_starved_turn_outlive_a_spec_that_counts_its_end(
         reserved_share: 0.0,
     };
     let spec = || {
+        let entries = BandEntries::of([ages]).putting_out([(true, QueuePreemptible::Never)]);
         let pool = Pool {
-            entries: BandEntries::of([ages]),
+            entries,
             ..Pool::with_room(0)
         };
         Spec::default().with(ADMISSION, MODEL, pool)
     };
-    for (starved, fits) in [(false, false), (false, true), (true, false), (true, true)] {
+    let counted = [
+        Counted::Never,
+        Counted::BeforeTheTake,
+        Counted::AfterTheTake,
+    ];
+    let rows = counted.into_iter().flat_map(|counted| {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(starved, fits)| (counted, starved, fits))
+    });
+    for (counted, starved, fits) in rows {
+        let case = format!("{counted:?}, starved {starved}, fits {fits}");
         let (tickets, before, now) = (Tickets::default(), spec(), Instant::now());
         let id = held(tickets.admit(&under(1, NORTH, 1), before.pool(), &before, now));
         let aged = now + Duration::from_millis(500);
@@ -672,15 +691,24 @@ fn a_dropped_tickets_charge_and_starved_turn_outlive_a_spec_that_counts_its_end(
                 ..under(1, SOUTH, 2)
             };
             tickets.admit(&higher, before.pool(), &before, aged);
-            assert_eq!(stands(&tickets, id), Some(Wait::Now));
+            assert_eq!(stands(&tickets, id), Some(Wait::Now), "{case}");
         }
-        assert!(tickets.lead_taken(&before, led(3), aged));
-        tickets.pushing().applied(&Spec::default().later(), aged);
+        let gone = Spec::default().later();
+        if counted == Counted::BeforeTheTake {
+            tickets.pushing().applied(&gone, aged);
+            assert!(tickets.lead_taken(&gone, led(3), aged));
+        } else {
+            assert!(tickets.lead_taken(&before, led(3), aged));
+        }
+        if counted == Counted::AfterTheTake {
+            tickets.pushing().applied(&gone, aged);
+        }
         let back = spec().later().later();
         tickets.pushing().applied(&back, aged);
         let charged = || tickets.own_under(id, NORTH, ADMISSION, MODEL, 1);
-        assert_eq!(charged(), Some(before.number()), "{starved} {fits}");
+        assert_eq!(charged(), Some(before.number()), "{case}");
 
+        let owed = counted == Counted::Never;
         back.pool().free.set(if fits { 10 } else { 0 });
         let again = Asked {
             ticket: Some(id),
@@ -688,27 +716,30 @@ fn a_dropped_tickets_charge_and_starved_turn_outlive_a_spec_that_counts_its_end(
         };
         let answer = tickets.admit(&again, back.pool(), &back, aged);
         if fits {
-            let (booked, listable) = (Some((PART, 1)), !starved);
             let arrived = Admitted::Arrived {
-                booked,
-                returned: false,
-                listable,
+                booked: Some((PART, 1)),
+                returned: owed,
+                listable: !starved,
             };
-            assert_eq!(answer, arrived);
-        } else {
-            assert!(
-                matches!(answer, Admitted::Held { filed: true, .. }),
-                "{answer:?}"
-            );
-            let counts = tickets
-                .file
-                .lock()
-                .tickets
-                .get(&id)
-                .map(|ticket| ticket.counts);
-            let starved_turn = if starved { Counts::Aged } else { Counts::End };
-            assert_eq!(counts, Some(starved_turn));
-            assert_eq!(charged(), Some(before.number()), "{starved} {fits}");
+            assert_eq!(answer, arrived, "{case}");
+            continue;
         }
+        let filed = matches!(answer, Admitted::Held { filed, .. } if filed != owed);
+        assert!(filed, "{case}: {answer:?}");
+        back.pool().free.set(1);
+        wake(&tickets, ADMISSION, MODEL, back.pool(), aged);
+        assert_eq!(tickets.reserved_room(id, NORTH), None, "{case}");
+        let passed = tickets.admit(&again, back.pool(), &back, aged);
+        assert!(
+            matches!(passed, Admitted::Passed { .. }),
+            "{case}: {passed:?}"
+        );
+        let told = back.pool().turns.borrow().clone();
+        assert_eq!(told, if starved { vec![] } else { vec![-100] }, "{case}");
+        let ends: Vec<_> = ended(back.pool())
+            .into_iter()
+            .map(|(_, end, _)| end)
+            .collect();
+        assert_eq!(ends, [TicketEnd::Turn], "{case}");
     }
 }

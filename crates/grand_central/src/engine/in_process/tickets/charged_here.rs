@@ -25,7 +25,8 @@ pub(super) struct Paid {
     /// When its turn came; `None` for a waiting ticket, which stands under its admission alone.
     turned: Option<Instant>,
     deadline: Instant,
-    owed: bool,
+    /// What its end still counts; [`Counts::Nothing`] once counted.
+    counts: Counts,
     /// Kept when its end is counted: a request whose turn came starved is never put out.
     starved: bool,
 }
@@ -40,20 +41,10 @@ impl Paid {
     /// Whether this replica still owes the ticket's end: [`ChargedHere::applied`] counts it
     /// where a later spec holds the ticket no more.
     pub(super) fn owed(&self) -> bool {
-        self.owed
+        self.counts != Counts::Nothing
     }
 
-    /// What the ticket's end counts where its request files again: its starved turn keeps it
-    /// off the list of requests to evict.
-    pub(super) fn counts(&self) -> Counts {
-        if self.starved() {
-            Counts::Aged
-        } else {
-            Counts::End
-        }
-    }
-
-    /// Whether the ticket's turn came starved ([`Counts::Aged`]).
+    /// Whether its request's turn came starved ([`Ticket::starved`]).
     pub(super) fn starved(&self) -> bool {
         self.starved
     }
@@ -66,19 +57,15 @@ impl Paid {
     /// Counts the ticket's end by `end`, its wait running to its turn or to `until`, unless it
     /// was counted already: every end of a dropped ticket is counted here, once.
     pub(super) fn ended(&mut self, rooms: &impl Rooms, end: TicketEnd, until: Instant) {
-        if !mem::take(&mut self.owed) {
+        let counts = mem::replace(&mut self.counts, Counts::Nothing);
+        if counts == Counts::Nothing {
             return;
         }
         let waited = self
             .turned
             .unwrap_or(until)
             .saturating_duration_since(self.issued);
-        rooms.unheld(
-            &self.admission,
-            self.band,
-            self.counts().end_as(end),
-            waited,
-        );
+        rooms.unheld(&self.admission, self.band, counts.end_as(end), waited);
     }
 }
 
@@ -118,8 +105,8 @@ impl ChargedHere {
                 pools: ticket.pools,
                 turned,
                 deadline: ticket.waiter.deadline,
-                owed: ticket.counts != Counts::Nothing,
-                starved: ticket.counts == Counts::Aged,
+                counts: ticket.counts,
+                starved: ticket.starved,
             };
             Some((id, paid))
         };
