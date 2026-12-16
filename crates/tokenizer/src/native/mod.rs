@@ -821,9 +821,10 @@ struct PieceCache {
 /// In test builds, which walk asks by the folded key read and compare: the
 /// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
 /// the units it took, the keys read by `ShortPieceKey::at_folded`,
-/// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split`, the split
-/// reads of `ShortPieceKey::in_window_split`, and the compares `Entry::holds`
-/// made (in `ShortPieceTable::probe_folded`).
+/// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split`, the
+/// per-arm classifications (`Hit`, `Long`, `Edge`) of
+/// `ShortPieceKey::in_window_split`, and the compares `Entry::holds` made (in
+/// `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
@@ -831,6 +832,9 @@ struct Walks {
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
     split_reads: [usize; Walks::COUNT],
+    split_hits: [usize; Walks::COUNT],
+    split_longs: [usize; Walks::COUNT],
+    split_edges: [usize; Walks::COUNT],
     folded_compares: [usize; Walks::COUNT],
 }
 
@@ -857,6 +861,9 @@ impl Walks {
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
         split_reads: [0; Self::COUNT],
+        split_hits: [0; Self::COUNT],
+        split_longs: [0; Self::COUNT],
+        split_edges: [0; Self::COUNT],
         folded_compares: [0; Self::COUNT],
     };
 
@@ -897,10 +904,17 @@ impl Walks {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
     }
 
-    /// Counts a key classification by `ShortPieceKey::in_window_split` for the
-    /// walk running.
-    fn count_split_read() {
-        Self::update(|walks| walks.split_reads[walks.walk] += 1);
+    /// Counts a key classification by `ShortPieceKey::in_window_split` and
+    /// which [`WindowKey`] arm it returned for the walk running.
+    fn count_split_arm(arm: WindowKey) {
+        Self::update(|walks| {
+            walks.split_reads[walks.walk] += 1;
+            match arm {
+                WindowKey::Hit(_) => walks.split_hits[walks.walk] += 1,
+                WindowKey::Long => walks.split_longs[walks.walk] += 1,
+                WindowKey::Edge => walks.split_edges[walks.walk] += 1,
+            }
+        });
     }
 
     /// Counts a compare by `Entry::holds` for the walk running.

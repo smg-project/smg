@@ -217,10 +217,8 @@ impl ShortPieceKey {
     pub(super) fn in_window_split(text: &[u8], start: usize, end: usize) -> WindowKey {
         #[cfg(test)]
         super::Walks::count_folded_read();
-        #[cfg(test)]
-        super::Walks::count_split_read();
         let len = end.wrapping_sub(start);
-        if len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES {
+        let out = if len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES {
             match text.get(start..).and_then(|rest| rest.first_chunk::<16>()) {
                 Some(window) => WindowKey::Hit(Self::of_window(window, len)),
                 None => WindowKey::Edge,
@@ -229,7 +227,10 @@ impl ShortPieceKey {
             WindowKey::Long
         } else {
             WindowKey::Edge
-        }
+        };
+        #[cfg(test)]
+        super::Walks::count_split_arm(out);
+        out
     }
 
     /// [`Self::at_folded`] by its sixteen-byte read alone: `None` also for a
