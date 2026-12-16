@@ -74,3 +74,20 @@ async fn a_kept_pick_leaves_the_requests_latest_pick_as_it_was() {
     .await;
     assert_eq!(read, (Some(DEEPEST), None));
 }
+
+/// The scope wraps the request's future once: it adds the slot, not a second
+/// copy of the future (the gRPC pipeline boxes the scoped future per request).
+#[test]
+fn a_scope_holds_its_future_once() {
+    let future = async {
+        let held = [7u8; 4096];
+        tokio::task::yield_now().await;
+        held.len()
+    };
+    let alone = size_of_val(&future);
+    let scoped = size_of_val(&scope(future));
+    assert!(
+        scoped < alone + 256,
+        "a future of {alone} bytes scoped takes {scoped}"
+    );
+}

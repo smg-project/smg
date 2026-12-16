@@ -64,9 +64,11 @@ tokio::task_local! {
     static LATEST: RefCell<Option<Noted>>;
 }
 
-/// Run `future` with a slot for the picks it makes.
-pub(crate) async fn scope<F: Future>(future: F) -> F::Output {
-    LATEST.scope(RefCell::new(None), future).await
+/// Run `future` with a slot for the picks it makes. Not an `async fn`: that
+/// would keep `future` as its argument beside the scope that holds it, twice
+/// its size in the box the pipeline allocates per request.
+pub(crate) fn scope<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    LATEST.scope(RefCell::new(None), future)
 }
 
 /// Note `worker` as the request's latest pick, of class `class`; outside a
