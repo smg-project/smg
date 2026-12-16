@@ -570,8 +570,9 @@ impl RouterPods {
         self.hand_on(name, config, members, default_mesh_port);
     }
 
-    /// Hands `name` to the waiting pod `pod`. One that terminated while it waited ended at
-    /// its socket then, so the mesh is told where it is, not that it ends again.
+    /// Hands `name` to the waiting pod `pod`, with what it answered as at its socket while it
+    /// waited. One that terminated while it waited ended at its socket then, so the mesh is
+    /// told where it is, not that it ends again.
     fn promote(
         &mut self,
         name: &str,
@@ -583,6 +584,7 @@ impl RouterPods {
         let socket = pod_socket(&pod, name, config, default_mesh_port);
         let at_this_gateway =
             socket.is_some_and(|socket| members.is_own_address(&socket.to_string()));
+        let pod_uid = pod.metadata.uid.clone();
         match &pod.metadata.uid {
             Some(uid) if pod.metadata.deletion_timestamp.is_some() && !at_this_gateway => {
                 let mut ended = WatchedPod::new(uid.clone(), pod.metadata.namespace.clone());
@@ -593,6 +595,13 @@ impl RouterPods {
                 log_pod_change(name, members.pod_seen_terminating(name, socket));
             }
             _ => self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port),
+        }
+        let took_name = self
+            .by_name
+            .get(name)
+            .is_some_and(|held| pod_uid.as_ref() == Some(&held.uid));
+        if let Some(socket) = socket.filter(|_| took_name) {
+            members.pod_took_name(name, socket.to_string());
         }
     }
 

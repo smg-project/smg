@@ -600,9 +600,6 @@ impl PodSight {
         let mut seen = vec![phase];
         put_texts(&mut seen, &self.sockets);
         own.metadata.insert(format!("{POD_SEEN}{name}"), seen);
-        if !self.socket().is_empty() {
-            NameClaim::adopt(own, name, self.socket());
-        }
     }
 
     /// Sees the pod again. A sight with no socket keeps the one seen last.
@@ -726,14 +723,8 @@ impl NameClaim {
     }
 
     /// Records that `pods` at `socket` confirmed `member` last; with none, a pod the watch
-    /// does not follow there did, such as a namesake waiting for the name. A pod answers
-    /// as one member at a socket, so this ends its other claims there.
+    /// does not follow there did, such as a namesake waiting for the name.
     fn confirm(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
-        Self::drop_pods(own, &pods, &[socket.to_owned()]);
-        Self::store(own, member, socket, pods);
-    }
-
-    fn store(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
         let key = format!("{NAME_OF}{member}");
         let texts: Vec<String> = std::iter::once(socket.to_owned()).chain(pods).collect();
         let mut bytes = Vec::new();
@@ -741,10 +732,11 @@ impl NameClaim {
         own.metadata.insert(key, bytes);
     }
 
-    /// Gives the pod `name` the claims no followed pod made at `socket`, its own now.
+    /// Gives the namesake that takes the name `name` at `socket` the claims no followed pod
+    /// made there: its own, made while it waited.
     fn adopt(own: &mut NodeState, name: &str, socket: &str) {
         for member in Self::unfollowed_at(own, &[socket.to_owned()]) {
-            Self::store(own, &member, socket, vec![name.to_owned()]);
+            Self::confirm(own, &member, socket, vec![name.to_owned()]);
         }
     }
 
@@ -786,7 +778,7 @@ impl NameClaim {
     }
 
     /// Leaves the claims the pod `name` was only credited with at `socket`, as its watch
-    /// never saw it there, to no pod: the next pod followed there, or a namesake's end
+    /// never saw it there, to no pod: a namesake that takes the name there, or one's end
     /// there, takes them.
     fn unfollow(own: &mut NodeState, name: &str, socket: &str) {
         let guessed: Vec<String> = Self::each(own)
@@ -794,7 +786,7 @@ impl NameClaim {
             .map(|(member, _)| member.to_owned())
             .collect();
         for member in guessed {
-            Self::store(own, &member, socket, Vec::new());
+            Self::confirm(own, &member, socket, Vec::new());
         }
     }
 
@@ -809,7 +801,7 @@ impl NameClaim {
             if claim.pods.is_empty() {
                 Self::forget(own, &member);
             } else {
-                Self::store(own, &member, &claim.socket, claim.pods);
+                Self::confirm(own, &member, &claim.socket, claim.pods);
             }
         }
     }
@@ -1035,6 +1027,7 @@ fn note_probe_address(
             let phase = PodPhase::Terminating;
             PodSight::seen(own, name, phase, socket.as_deref()).write(own, name);
         }
+        Write::TookName { socket, .. } => NameClaim::adopt(own, name, socket),
         // Under the members confirmed at its sockets alone: the name and the members its
         // holder confirmed are the holder's, whose probes stand.
         Write::NamesakeEnded {
@@ -1492,6 +1485,12 @@ pub(crate) enum Write<'a> {
         name: &'a str,
         socket: Option<String>,
     },
+    /// A watch's pod `name` that waited while another pod held the name and takes it at
+    /// `socket`: what it answered as there while it waited ends with it.
+    TookName {
+        name: &'a str,
+        socket: String,
+    },
     /// A watch's pod `name`, gone.
     Deleted(&'a str),
     /// A watch's pod `name`, replaced by a new pod of that name: as deleted,
@@ -1518,6 +1517,7 @@ impl Write<'_> {
             | Self::NotReady { name, .. }
             | Self::Terminating { name, .. }
             | Self::SeenTerminating { name, .. }
+            | Self::TookName { name, .. }
             | Self::Deleted(name)
             | Self::Replaced(name)
             | Self::NamesakeEnded { name, .. } => name,
@@ -1637,6 +1637,7 @@ fn ruled(
                 ..held.clone()
             }
         }
+        Write::TookName { .. } => return None,
         Write::Leave => {
             let own = own?;
             return Some(NodeState {
@@ -1817,6 +1818,12 @@ impl MemberTable {
     /// rule lets it, and its removal or replacement ends it there again.
     pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::SeenTerminating { name, socket })
+    }
+
+    /// Gives the pod `name`, which waited while another pod held the name and takes it at
+    /// `socket`, the members it answered as there while it waited, so its end ends them.
+    pub fn pod_took_name(&self, name: &str, socket: String) {
+        self.write(Write::TookName { name, socket });
     }
 
     /// Writes the pod `name` gone, where the rule lets it.
