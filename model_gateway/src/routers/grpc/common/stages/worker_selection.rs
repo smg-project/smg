@@ -972,11 +972,10 @@ impl WorkerSelectionStage {
                     Err(miss) => {
                         let scope = scope_of_meta(ctx.input.tenant_request_meta.as_ref());
                         if let Some(pool) = scope {
-                            let drawn = self.worker_registry.get_routing_pool(
-                                inputs.model_id,
-                                RoutingPool::GrpcPipelineRegular,
-                            );
-                            if !drawn.iter().any(|w| pool.accepts(w.as_ref())) {
+                            let snapshot =
+                                self.worker_registry.get_routing_snapshot(inputs.model_id);
+                            let counts = snapshot.routing().inference_pool(pool.key());
+                            if counts.is_none_or(|counts| counts.grpc() == 0) {
                                 return Err(pool_unavailable(format!(
                                     "No eligible workers in InferencePool {pool} for model '{}'",
                                     inputs.model_id
@@ -1374,10 +1373,9 @@ impl WorkerSelectionStage {
                     }
                     Err(miss) => {
                         if let Some(pool) = scope {
-                            let drawn = self
-                                .worker_registry
-                                .get_routing_pool(model_id, RoutingPool::GrpcPipelineRegular);
-                            if !drawn.iter().any(|w| pool.accepts(w.as_ref())) {
+                            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+                            let counts = snapshot.routing().inference_pool(pool.key());
+                            if counts.is_none_or(|counts| counts.grpc() == 0) {
                                 return Err(pool_unavailable(format!(
                                     "No eligible workers in InferencePool {pool} for model '{model_id}'"
                                 )));

@@ -716,16 +716,13 @@ it over its in-process engine with its health service holding NOT_SERVING
 meanwhile. Under data parallelism every
 rank is a scheduler of its own: the plan runs the staircase once per rank and
 every prefill shape on every rank at once, each request pinned to its rank
-(`data_parallel_rank`), so the log's step count is per rank. The prefill side
-of a prefill/decode pair plans one small request per rank by default (and the
-media step when the launcher asks for one) and neither the decode staircase nor
-the full ladder (its decode steps run on its peer, and an engine release that
-gave no stand-in's slots back ran the side's pool dry under a ladder of them):
-the first forward and the transfer path are paid before SERVING. On SGLang
-releases known to free stand-in KV slots,
-`SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on` adds one admission-step shape per
-rank so the admission step's own shape (the eager large-chunk path when the
-step is above the prefill graph-capture cap) is paid before SERVING too.
+(`data_parallel_rank`), so the log's step count is per rank. The SGLang prefill side skips the
+decode staircase. With `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=auto` (default),
+it runs the prefill ladder when the stand-in sender accepts an empty final
+chunk. This warms aligned and unaligned batches and input logprobs before
+SERVING. Other senders get one short text request per rank to limit held KV.
+Use `off` for that minimal plan or `on` to force the ladder only on engines that
+release stand-in KV. The optional media step follows either plan.
 
 Worker-side media processing uses the same `--mm-processor` /
 `SMG_VLLM_MM_PROCESSOR` setting as the Python servicer, with one more choice:
@@ -1630,9 +1627,8 @@ and the encoder forward before SERVING under the same knob; under
 data parallelism the Rust path (including managed EPD) pins each shape to every rank
 (dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
 routes a request by load, not by rank, so each prefill shape warms one rank and the log says so;
-on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=on` opts into a second shape at the
-admission step after the default 8-token stand-in request on releases known to free stand-in KV
-slots, defaulting to `off`),
+on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP` selects the prefill
+ladder automatically by default, with explicit `on` and `off` overrides),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each

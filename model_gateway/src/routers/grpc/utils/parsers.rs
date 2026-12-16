@@ -343,15 +343,33 @@ pub fn should_mark_reasoning_started(
 /// for Qwen3, `thinking` for Kimi-K2.5), plus vLLM's `enable_thinking` alias
 /// for renderers that declare it (`RendererCapabilities::enable_thinking_alias`).
 /// This prevents mismatches where the user passes a key name the template
-/// ignores. A template keyed on `reasoning_effort` is read from the value it
-/// sees: the request-level field written over a kwargs entry, as the render's
-/// merge does.
+/// ignores. A renderer that takes a `thinking_mode` of `"thinking"` or
+/// `"chat"` ahead of its boolean key (`RendererCapabilities::thinking_mode_words`,
+/// DeepSeek-V4.1's templates) is read from that word first, as it renders. A
+/// template keyed on `reasoning_effort` is read from the value it sees: the
+/// request-level field written over a kwargs entry, as the render's merge
+/// does.
 pub(crate) fn extract_thinking_from_kwargs(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,
     tokenizer: &dyn Tokenizer,
 ) -> Option<bool> {
-    match tokenizer.thinking_key_name() {
+    let key = tokenizer.thinking_key_name();
+    if matches!(
+        key,
+        Some(ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking)
+    ) && tokenizer.renderer_capabilities().thinking_mode_words
+    {
+        match kwargs
+            .and_then(|kwargs| kwargs.get("thinking_mode"))
+            .and_then(Value::as_str)
+        {
+            Some("thinking") => return Some(true),
+            Some("chat") => return Some(false),
+            _ => {}
+        }
+    }
+    match key {
         Some(ThinkingKeyName::EnableThinking) => {
             kwargs?.get("enable_thinking").and_then(Value::as_bool)
         }
@@ -429,11 +447,12 @@ fn reasoning_effort_as_rendered<'a>(
 
 /// What a `reasoning_effort` value means to this renderer, wherever it
 /// arrives (kwargs or top-level; the gateway forwards both to the template).
-/// A renderer that declares its own off words (Hy4's `no_think`) is read by
-/// those alone: an off word disarms the parser and every other value renders
-/// the template's default, so the protocol switch must not apply. One that
-/// declares none is switched off by the protocol's `"none"`/`"minimal"`,
-/// which the DeepSeek renderers render as chat mode, and armed by an on word.
+/// A renderer that declares its own off words (Hy4's `no_think`, DeepSeek
+/// V4's and V4.1's `none`) is read by those alone: an off word disarms the
+/// parser and every other value renders the template's default (thinking,
+/// for the DeepSeek renderers), so the protocol switch must not apply. One
+/// that declares none is switched off by the protocol's `"none"`/`"minimal"`
+/// and armed by an on word.
 fn native_effort_thinking(effort: &str, tokenizer: &dyn Tokenizer) -> Option<bool> {
     let off_values = tokenizer.native_reasoning_effort_off_values();
     let on_values = tokenizer.native_reasoning_effort_values();
@@ -458,9 +477,8 @@ fn native_effort_thinking(effort: &str, tokenizer: &dyn Tokenizer) -> Option<boo
 /// profile's reading of `reasoning_effort`
 /// ([`ProviderProfile::thinking_from_reasoning_effort`]: the OpenAI mapping
 /// for every profile but MiniMax, where `none` alone switches off).
-/// The typed rank matches where K3, V3.2 and V4.1 read `params.thinking`;
-/// V4 ranks it above its native effort, so a typed `disabled` plus a native
-/// effort disagrees there.
+/// The typed rank matches where K3, V3.2, V4 and V4.1 read `params.thinking`:
+/// each ranks its native effort above it, as here.
 fn resolve_thinking_pref(
     explicit: Option<bool>,
     template_effort: Option<bool>,
@@ -573,12 +591,14 @@ pub fn chat_reasoning_starts_in_rendered_prefill_for(
 #[cfg(test)]
 pub fn messages_reasoning_starts_in_prefill(
     request: &openai_protocol::messages::CreateMessageRequest,
+    generation_prompt: bool,
     continued_final_message: bool,
     tokenizer: &dyn Tokenizer,
 ) -> bool {
     messages_reasoning_starts_in_prefill_for(
         request,
         ProviderProfile::for_model(&request.model),
+        generation_prompt,
         continued_final_message,
         tokenizer,
     )
@@ -588,23 +608,48 @@ pub fn messages_reasoning_starts_in_prefill(
 /// model's provider profile already derived (the preparation stage derives it
 /// once per request): the `thinking` block is the user's preference
 /// (`enabled`/`adaptive` on, `disabled` off, absent → the template's default),
-/// and `continued_final_message` is the rendered prompt's (a trailing
-/// assistant message with text and no tool call is continued where the
-/// template can). `output_config.effort` is the `reasoning_effort` the
-/// template renders, as a Chat request's effective effort is. The tests ask
-/// through `messages_reasoning_starts_in_prefill`, which derives the profile
-/// first.
+/// and `generation_prompt` and `continued_final_message` are the rendered
+/// prompt's (a trailing assistant message with text and no tool call is
+/// continued where the template can; one left closed gets no generation
+/// header and opens no `<think>`). `output_config.effort` is the
+/// `reasoning_effort` the template renders, as a Chat request's effective
+/// effort is. The tests ask through `messages_reasoning_starts_in_prefill`,
+/// which derives the profile first.
 pub fn messages_reasoning_starts_in_prefill_for(
     request: &openai_protocol::messages::CreateMessageRequest,
     provider: ProviderProfile,
+    generation_prompt: bool,
     continued_final_message: bool,
     tokenizer: &dyn Tokenizer,
 ) -> bool {
+    if !generation_prompt && !continued_final_message {
+        return false;
+    }
+    let kwargs =
+        super::message_utils::messages_thinking_kwargs(request.thinking_toggle(), tokenizer);
     reasoning_starts_in_prefill(
-        None,
+        kwargs.as_ref(),
         request.reasoning_effort(),
         request.thinking_toggle(),
         continued_final_message,
+        tokenizer,
+        provider,
+    )
+}
+
+/// [`resolve_user_thinking`] for a Messages API request, its `thinking` block
+/// handed to the renderer as the prompt is rendered with it.
+pub fn messages_user_thinking_for(
+    request: &openai_protocol::messages::CreateMessageRequest,
+    provider: ProviderProfile,
+    tokenizer: &dyn Tokenizer,
+) -> Option<bool> {
+    let kwargs =
+        super::message_utils::messages_thinking_kwargs(request.thinking_toggle(), tokenizer);
+    resolve_user_thinking(
+        kwargs.as_ref(),
+        request.reasoning_effort(),
+        request.thinking_toggle(),
         tokenizer,
         provider,
     )

@@ -56,6 +56,49 @@ fn building_and_adopting_leave_a_live_breakers_state_gauge_as_it_stood() {
     });
 }
 
+/// Requests that end at once leave the running-requests gauge at the
+/// count the worker holds.
+#[test]
+fn the_running_requests_gauge_reads_zero_after_requests_end_at_once() {
+    const ENDING: usize = 16;
+    const ROUNDS: usize = 1000;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = BasicWorkerBuilder::new("http://worker:8000")
+        .health_config(no_health_check())
+        .build();
+    let turn = std::sync::Barrier::new(ENDING + 1);
+    let mut stale_rounds = 0;
+    thread::scope(|scope| {
+        for _ in 0..ENDING {
+            scope.spawn(|| {
+                metrics::with_local_recorder(&recorder, || {
+                    for _ in 0..ROUNDS {
+                        turn.wait();
+                        worker.decrement_load();
+                        turn.wait();
+                    }
+                });
+            });
+        }
+        metrics::with_local_recorder(&recorder, || {
+            for _ in 0..ROUNDS {
+                for _ in 0..ENDING {
+                    worker.increment_load();
+                }
+                turn.wait();
+                turn.wait();
+                let reads_zero = handle
+                    .render()
+                    .contains("smg_worker_requests_active{worker=\"http://worker:8000\"} 0\n");
+                stale_rounds += usize::from(!reads_zero);
+            }
+        });
+    });
+    assert_eq!(worker.load(), 0);
+    assert_eq!(stale_rounds, 0, "rounds that ended with the gauge off");
+}
+
 #[test]
 fn rediscovered_worker_keeps_its_own_kv_engine_state() {
     let old = BasicWorkerBuilder::new("grpc://worker:8080")

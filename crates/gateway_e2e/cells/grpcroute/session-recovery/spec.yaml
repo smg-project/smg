@@ -1,0 +1,17 @@
+# A sessions rule under recovery latest: once a key's first worker is
+# routable again, the pin it moved to keeps it.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    recovery: latest
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

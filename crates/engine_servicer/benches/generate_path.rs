@@ -61,7 +61,8 @@ use engine_servicer::{
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
     mock_engine::{
-        connect_to_frontend, default_ready_response, EngineInbound, MockEngine, MockEngineInput,
+        connect_to_frontend, default_ready_response, sglang_ready_response, EngineInbound,
+        MockEngine, MockEngineInput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -145,7 +146,8 @@ impl Wire {
 
     /// The handshake the mock engine answers with: the shim of the
     /// TensorRT-LLM wire declares the field order of the two structs it
-    /// decodes, the others take the default.
+    /// decodes, the SGLang plugin reports its release, the others take the
+    /// default.
     fn ready_response(self) -> EngineCoreReadyResponse {
         match self {
             Self::Trtllm => {
@@ -162,7 +164,14 @@ impl Wire {
                     ..default_ready_response()
                 }
             }
-            _ => default_ready_response(),
+            Self::Sglang => sglang_ready_response(),
+            // A release before the stop-id cap: the shell's
+            // `VLLM_MAX_STOP_TOKEN_IDS` is not read.
+            Self::Vllm => EngineCoreReadyResponse {
+                vllm_version: "0.33.0".to_string(),
+                ..default_ready_response()
+            },
+            Self::TokenSpeed => default_ready_response(),
         }
     }
 }

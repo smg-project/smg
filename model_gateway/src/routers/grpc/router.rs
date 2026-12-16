@@ -670,10 +670,11 @@ impl GrpcRouter {
                 "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
             )));
         }
-        let drawn = self
+        let snapshot = self
             .worker_registry
-            .get_routing_pool(canonical_model_id, RoutingPool::GrpcPipelineRegular);
-        if !drawn.iter().any(|w| scope.accepts(w.as_ref())) {
+            .get_routing_snapshot(canonical_model_id);
+        let counts = snapshot.routing().inference_pool(scope.key());
+        if counts.is_none_or(|pool| pool.grpc() == 0) {
             return Err(pool_unavailable(format!(
                 "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
             )));
@@ -749,16 +750,11 @@ impl GrpcRouter {
     /// returned. No worker takes part, so every worker type is covered.
     /// Takes the request by reference: an async fn that takes it by value
     /// and borrows it across the await holds two copies of it in its task,
-    /// the captured argument and the re-bound local.
-    async fn route_messages_count_tokens_impl(
-        &self,
-        body: &CountMessageTokensRequest,
-        model_id: &str,
-    ) -> Response {
-        let model_id = self.resolve_canonical_model_id(model_id);
+    /// the captured argument and the re-bound local. The body's `model` is
+    /// canonical, as on `/v1/messages`.
+    async fn route_messages_count_tokens_impl(&self, body: &CountMessageTokensRequest) -> Response {
         match self
             .count_prompt_tokens(
-                &model_id,
                 &body.model,
                 message_utils::MessagesPrompt::from(body),
                 &body.chat_tools(),
@@ -792,7 +788,6 @@ impl GrpcRouter {
     async fn count_prompt_tokens(
         &self,
         model_id: &str,
-        model: &str,
         prompt: message_utils::MessagesPrompt<'_>,
         chat_tools: &[ChatTool],
         tool_choice: Option<&ToolChoice>,
@@ -831,8 +826,8 @@ impl GrpcRouter {
             &tools,
             media.placeholders(),
             media.media_order,
-            &|| reading::call_turns(&self.shared_components, model_id, model),
-            &|| reading::needs_tool_descriptions(&self.shared_components, model_id, model),
+            &|| reading::call_turns(&self.shared_components, model_id, model_id),
+            &|| reading::needs_tool_descriptions(&self.shared_components, model_id, model_id),
         )
         .await
         .map_err(|e| match e {
@@ -883,7 +878,6 @@ impl GrpcRouter {
         let input_tokens = match self
             .count_prompt_tokens(
                 model_id,
-                &body.model,
                 message_utils::MessagesPrompt::from(&*body),
                 &tools.chat_tools,
                 body.tool_choice.as_ref(),
@@ -1279,15 +1273,14 @@ impl RouterTrait for GrpcRouter {
         &self,
         _headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: CountMessageTokensRequest,
+        mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        let canonical_model_id = self.resolve_canonical_model_id(model_id);
-        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &canonical_model_id) {
+        body.model = self.resolve_canonical_model_id(model_id);
+        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &body.model) {
             return refusal;
         }
-        self.route_messages_count_tokens_impl(&body, &canonical_model_id)
-            .await
+        self.route_messages_count_tokens_impl(&body).await
     }
 
     fn router_type(&self) -> &'static str {
@@ -1338,6 +1331,9 @@ fn clear_unapplied_reasoning_keys(body: &mut ResponsesRequest) {
     }
 }
 
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/router/reads_by_key.rs"]
+mod reads_by_key;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/router/tests.rs"]
 mod tests;

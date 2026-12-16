@@ -443,13 +443,19 @@ pub struct Elector {
     held_take: Option<(Take, bool, Instant)>,
     started: bool,
     at_take: Option<Box<dyn Fn() + Send>>,
-    unsynced: Option<Box<dyn Fn(Instant) -> bool + Send>>,
+    unsynced: Option<Box<dyn Fn(Instant) -> Option<bool> + Send>>,
     tell: Option<Teller>,
     /// A failed read, a regressed term or an unmatched release
     /// prevents inferring a take until an eligible holder is seen again.
     take_in_doubt: bool,
-    /// Whether this run's last take waited for its sync, set at the attempt.
+    /// Whether this run's last take waited for its sync, set by an attempt that may have landed.
     took_unsynced: bool,
+    /// Whether this run's last take replaced a record another replica wrote, and if so
+    /// whether this replica's standby was synced, as that take judged it.
+    took_over: Option<bool>,
+    /// Whether another replica wrote the last record this run read that named a writer. A
+    /// lost or emptied record keeps the answer.
+    read_other_record: bool,
     /// Whether this run's last step waited out a release for its sync alone.
     waits_out_of_sync: bool,
     pace: Option<Pace>,
@@ -546,6 +552,8 @@ impl Elector {
             tell: None,
             take_in_doubt: false,
             took_unsynced: false,
+            took_over: None,
+            read_other_record: false,
             waits_out_of_sync: false,
             pace: None,
             clock_wait: None,
@@ -589,10 +597,13 @@ impl Elector {
     }
 
     /// Check the kept frame against the last take reported by `tells_take`, using the
-    /// first sight of the record or its loss. An unsynced candidate normally waits two
-    /// extra renew periods (see `named_successor_under`).
+    /// first sight of the record or its loss; `None` where no standby runs. An unsynced
+    /// candidate normally waits two extra renew periods (see `named_successor_under`).
     #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn unsynced_at(&mut self, unsynced: impl Fn(Instant) -> bool + Send + 'static) {
+    pub(crate) fn unsynced_at(
+        &mut self,
+        unsynced: impl Fn(Instant) -> Option<bool> + Send + 'static,
+    ) {
         self.unsynced = Some(Box::new(unsynced));
     }
 
@@ -643,6 +654,13 @@ impl Elector {
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn took_unsynced(&self) -> bool {
         self.took_unsynced
+    }
+
+    /// `Some(synced)` where this run's last take replaced a record another replica wrote.
+    /// A replica that runs no standby is not synced.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn took_over(&self) -> Option<bool> {
+        self.took_over
     }
 
     #[cfg(feature = "controller")]
@@ -1018,6 +1036,22 @@ impl Elector {
         Ok(self.lose(mine.term, current.filter(|record| record != mine)))
     }
 
+    /// Whether this replica wrote `record`: its holder, or the replica a release names. A release
+    /// naming none is this replica's if it ends the last take this run saw held, and that take
+    /// was this replica's.
+    fn wrote(&self, record: &LeaseRecord) -> bool {
+        match &record.released_by {
+            _ if !record.is_released() => record.holder == self.identity,
+            Some((holder, _)) => *holder == self.identity,
+            None => {
+                self.last_held.is_some_and(|(term, _)| term == record.term)
+                    && self.held_take.as_ref().is_some_and(|(take, ..)| {
+                        take.holder == self.identity && take.stamp == record.acquired_at_micros
+                    })
+            }
+        }
+    }
+
     fn gone(&self, current: Option<&LeaseRecord>) -> Option<(u64, Duration)> {
         let (term, duration) = self.last_held?;
         match current {
@@ -1030,6 +1064,13 @@ impl Elector {
     /// keeps its first sight time.
     #[inline(always)]
     fn observe(&mut self, current: Option<&LeaseRecord>, now: Instant) {
+        // An emptied record names no writer: the one before it stays the last read.
+        let names_writer = |record: &&LeaseRecord| {
+            record.term > 0 || !record.is_released() || record.released_by.is_some()
+        };
+        if let Some(record) = current.filter(names_writer) {
+            self.read_other_record = !self.wrote(record);
+        }
         if self.gone(current).is_some() {
             self.gone_since.get_or_insert(now);
         } else {
@@ -1207,7 +1248,7 @@ impl Elector {
         }
     }
 
-    fn unsynced_since(&self, current: Option<&LeaseRecord>) -> bool {
+    fn unsynced_since(&self, current: Option<&LeaseRecord>) -> Option<bool> {
         let since = if self.gone(current).is_some() {
             self.gone_since.filter(|_| self.held_take.is_some())
         } else {
@@ -1216,8 +1257,8 @@ impl Elector {
                 .filter(|seen| seen.record.term > 0 && !seen.pending)
                 .map(|seen| seen.since)
         };
-        let unsynced = self.unsynced.as_ref();
-        since.is_some_and(|since| unsynced.is_some_and(|unsynced| unsynced(since)))
+        let unsynced = self.unsynced.as_ref()?;
+        unsynced(since?)
     }
 
     /// A run that cannot read the saved term, or saw a lower take held last, tells no take.
@@ -1271,13 +1312,15 @@ impl Elector {
             self.held = Some(mine.clone());
             self.took();
             self.took_unsynced = false;
+            self.took_over = None;
             self.hold = (!self.alone).then_some(now + mine.duration());
             self.opens = Some(self.opening(self.waits, now));
             return self.leave(current.clone(), mine);
         }
         // Read the saved term before waiting or following unless returning a take below the floor.
         let last = self.last_issued()?;
-        let mut unsynced = self.unsynced_since(current.as_ref());
+        let sync = self.unsynced_since(current.as_ref());
+        let mut unsynced = sync == Some(true);
         let behind = if unsynced {
             self.settings
                 .renew_period
@@ -1401,11 +1444,14 @@ impl Elector {
                     .is_none_or(|(_, term)| *term != last.term),
             };
             self.waits = !self.alone && (gone.is_some() || uncertain);
-            self.took_unsynced = unsynced;
         }
-        let written = self
-            .write(current.as_ref(), &record, Some(&last))
-            .inspect_err(|_| self.attempted = Some(record.clone()))?;
+        let written = self.write(current.as_ref(), &record, Some(&last));
+        // A refused write cannot land, so an earlier attempt that still may keeps its judgement.
+        if !landed && !matches!(written, Ok(ConditionalWriteOutcome::Moved)) {
+            self.took_unsynced = unsynced;
+            self.took_over = self.read_other_record.then_some(sync == Some(false));
+        }
+        let written = written.inspect_err(|_| self.attempted = Some(record.clone()))?;
         match written {
             ConditionalWriteOutcome::Done => {
                 self.attempted = None;
@@ -1417,6 +1463,7 @@ impl Elector {
                 // Invalidate the old leader's frames before updating the store and fence.
                 self.hold_take(record.take(), term, true, now);
                 self.gone_since = None;
+                self.read_other_record = false;
                 self.observed = Some(Observation {
                     record: record.clone(),
                     since: now,

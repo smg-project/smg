@@ -1,0 +1,18 @@
+# A round-robin profile; the sessions rule places a new key on the worker
+# with the fewest requests in flight, among those under the host's
+# overload thresholds.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    assignment: min_load
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

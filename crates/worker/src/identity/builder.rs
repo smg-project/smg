@@ -5,11 +5,12 @@ use tokio::sync::mpsc;
 
 use super::{
     basic::{
-        running_window, BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
-        WorkerType, ZmqRankDiscovery,
+        BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime, WorkerType,
+        ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::{DecodingLabels, WorkerKeyCheck},
+    running_window::running_window,
 };
 use crate::{
     connection::{
@@ -606,6 +607,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
             http_client,

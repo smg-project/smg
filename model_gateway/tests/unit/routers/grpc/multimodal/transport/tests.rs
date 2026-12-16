@@ -168,7 +168,7 @@ fn sglang_mixed_precision_fleet_defers_the_wire_write() {
 #[tokio::test]
 async fn sglang_zmq_dtype_comes_from_the_handshake_unless_overridden() {
     use engine_zmq_client::{
-        mock_engine::{connect_to_frontend, default_ready_response},
+        mock_engine::{connect_to_frontend, sglang_ready_response},
         protocol::handshake::EngineCoreReadyResponse,
         EngineId,
     };
@@ -219,7 +219,7 @@ async fn sglang_zmq_dtype_comes_from_the_handshake_unless_overridden() {
                 EngineId::from_engine_index(rank as u32),
                 EngineCoreReadyResponse {
                     multimodal_encoder_dtype: dtype.map(str::to_string),
-                    ..default_ready_response()
+                    ..sglang_ready_response()
                 },
             )
         });

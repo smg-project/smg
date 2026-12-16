@@ -1,3 +1,4 @@
+mod base64_decoder;
 mod client_file_input;
 mod cut_jpeg;
 mod decode_limit;

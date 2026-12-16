@@ -1,0 +1,12 @@
+# Prefix affinity counts a holder only where it holds 80% of the request.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, threshold: 0.8 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

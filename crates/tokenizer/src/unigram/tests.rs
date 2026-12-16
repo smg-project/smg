@@ -1475,6 +1475,343 @@ fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
     assert_eq!(UnigramEncoder::taken(joined.as_bytes()), 12);
 }
 
+/// The byte-dispatched [`UnigramEncoder::unit`] used by both the scan and
+/// the prefix walk agrees with [`UnigramEncoder::alone`] and `ALONE` on
+/// every Unicode scalar value, and `taken` agrees with `unit` on each.
+#[test]
+fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
+    let mut buf = [0u8; 4];
+    let mut pair = String::with_capacity(8);
+    for code in 0..=0x10_FFFFu32 {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        let utf8 = c.encode_utf8(&mut buf).as_bytes();
+        let in_ranges = ALONE.iter().any(|range| range.contains(&code));
+        assert_eq!(UnigramEncoder::alone(code), in_ranges, "U+{code:04X}");
+        let expected = c.is_ascii() || in_ranges;
+        assert_eq!(UnigramEncoder::unit(utf8, 0), expected, "U+{code:04X}");
+        if !c.is_ascii() {
+            assert_eq!(
+                UnigramEncoder::taken(utf8),
+                if in_ranges { 3 } else { 0 },
+                "U+{code:04X}"
+            );
+            pair.clear();
+            pair.push('\u{4e2d}');
+            pair.push(c);
+            assert_eq!(
+                UnigramEncoder::taken(pair.as_bytes()),
+                if in_ranges { 6 } else { 0 },
+                "after ideograph: U+{code:04X}"
+            );
+        }
+    }
+}
+
+/// Every class of stopping character — alone after ASCII, after 0 and 1
+/// walk-taken CJK characters (both sides of `SPLIT_UNITS`), after an
+/// ideograph and an ASCII byte or line feed, and on a long stretch that
+/// triggers `reserve` on a split — normalizes as the library does under
+/// every map of `compared_maps`.
+#[test]
+fn stopping_classes_and_split_threshold_map_as_the_library_does() {
+    let stops = [
+        "\u{e9}",    // 0xC3 (Latin diacritic)
+        "\u{e01}",   // 0xE0 (Thai)
+        "\u{2014}",  // 0xE2 (em dash)
+        "\u{302a}",  // 0xE3 excluded (tone mark, Extend)
+        "\u{3030}",  // 0xE3 excluded (wavy dash, pictographic)
+        "\u{303d}",  // 0xE3 excluded (part alternation mark)
+        "\u{3099}",  // 0xE3 excluded (kana voicing mark)
+        "\u{4dc0}",  // 0xE4 excluded (Yijing hexagram)
+        "\u{d55c}",  // 0xED (Hangul)
+        "\u{e000}",  // 0xEE (PUA)
+        "\u{f8ff}",  // 0xEF excluded (PUA)
+        "\u{fe0f}",  // 0xEF excluded (VS16)
+        "\u{feff}",  // 0xEF excluded (BOM)
+        "\u{ff00}",  // 0xEF excluded (unassigned)
+        "\u{ff61}",  // 0xEF excluded (halfwidth punctuation)
+        "\u{ff71}",  // 0xEF excluded (halfwidth katakana)
+        "\u{ff9e}",  // 0xEF excluded (halfwidth voicing mark)
+        "\u{1f600}", // 0xF0 (emoji)
+        "\r",        // carriage return
+    ];
+    let mut texts = Vec::new();
+    for stop in stops {
+        // 0 walk-taken CJK before the stop: whole stretch to library.
+        texts.push(format!("abc{stop} "));
+        texts.push(format!("\u{4e2d}{stop} "));
+        texts.push(format!("a\u{4e2d}{stop} "));
+        // 1 walk-taken CJK before the stop (= SPLIT_UNITS): split prefix + rest.
+        texts.push(format!("\u{4e2d}\u{6587}{stop} "));
+        texts.push(format!("\u{4e2d}a{stop} "));
+        texts.push(format!("\u{4e2d}\n{stop} "));
+        texts.push(format!("a\u{4e2d}\u{6587}{stop}bc "));
+        // Two stretches in one text, separated by a copied ASCII run.
+        texts.push(format!("\u{4e2d}\u{6587} xyz abc{stop} "));
+        texts.push(format!("abc{stop} xyz \u{4e2d}\u{6587}"));
+        // Kept ASCII prefix before one CJK character and a stop (split keeps
+        // the ASCII byte whose right neighbor is in `unit`).
+        texts.push(format!("abc\u{4e2d}{stop}def"));
+        texts.push(format!("abc\u{4e2d}{stop}def").repeat(4));
+        // One and two kept ASCII bytes between stopping characters (stays in
+        // the tight stopped scan without splitting the stretch).
+        texts.push(format!("{stop}a{stop}b").repeat(8));
+        texts.push(format!("{stop}ab{stop}cd").repeat(8));
+    }
+    // Carriage-return + line-feed stretches between every pair of kinds.
+    for left in [
+        "abc",
+        "\u{4e2d}\u{6587}",
+        "\u{e9}",
+        "\u{d55c}",
+        "\u{1f600}",
+        "\u{ff71}",
+    ] {
+        for right in [
+            "abc",
+            "\u{4e2d}\u{6587}",
+            "\u{e9}",
+            "\u{d55c}",
+            "\u{1f600}",
+            "\u{ff71}",
+        ] {
+            texts.push(format!("{left}\r\n{right}\r\n{left}"));
+        }
+    }
+    // Long stretch that splits (exercises `out.reserve` on the split path),
+    // and stretches whose normal form expands past the input length.
+    texts.push(format!("\u{4e2d}\u{6587}{}", "\u{e9}\u{f1} ".repeat(700)));
+    texts.push(format!(
+        "prefix \u{4e2d}\u{6587}{}",
+        "\u{e9}\u{f1} ".repeat(700)
+    ));
+    for expanding in [
+        "\u{e33}", "\u{fdfa}", "\u{bd}", "\u{338f}", "\u{2026}", "\u{fb03}",
+    ] {
+        texts.push(format!("\u{4e2d}\u{6587}{}", expanding.repeat(40)));
+        texts.push(format!(
+            "\u{4e2d}\u{6587}{} xyz \u{4e2d}\u{6587}{}",
+            expanding.repeat(20),
+            expanding.repeat(20)
+        ));
+    }
+    // Stretch with no stopping character: walked whole.
+    texts.push("\u{4e2d}\u{6587}\n\u{304b}\u{306a}\n\u{ff21}\u{ff60}\u{3400}\u{f900}".to_owned());
+
+    let expanding_map: &[(&str, &str)] = &[
+        ("\u{e33}", "\u{e4d}\u{e32}"),
+        ("\u{fdfa}", "123456789012345678"),
+        ("\u{bd}", " 1/2"),
+        ("\u{338f}", "kg"),
+        ("\u{2026}", "..."),
+        ("\u{fb03}", "ffi"),
+    ];
+    let mut maps = compared_maps();
+    maps.push(("expanding", json!(character_map(expanding_map))));
+
+    for (name, charsmap) in maps {
+        let (encoder, map) = with_map(&charsmap);
+        let mut out = String::new();
+        for text in &texts {
+            assert_eq!(
+                encoder.normalized(&map, text, &mut out),
+                map.normalize_string(text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+/// Counts total bytes that `UnigramEncoder::taken` would walk across the
+/// non-copied stretches of `text` under `encoder`. When `count_leading_kept_lf`
+/// is false, a stretch starting with a single kept `\n` immediately before a
+/// stopping non-ASCII byte (the sole case where a kept-LF map has `units == 0`
+/// at the stop) is counted as 0 because `mapped` sends that stretch whole to
+/// the library rather than checking `bytes[at - 1] == b'\n'` when `units == 0`.
+fn expected_mapped_taken_bytes(
+    encoder: &UnigramEncoder,
+    text: &str,
+    count_leading_kept_lf: bool,
+) -> usize {
+    let bytes = text.as_bytes();
+    if bytes.iter().all(|&byte| encoder.keeps(byte)) {
+        return 0;
+    }
+    let mut done = 0;
+    let mut at = 0;
+    let mut total = 0;
+    let mut add_stretch = |stretch: &[u8]| {
+        let k = UnigramEncoder::taken(stretch);
+        if !count_leading_kept_lf
+            && k == 1
+            && stretch.len() >= 2
+            && stretch[0] == b'\n'
+            && encoder.keeps(b'\n')
+            && !UnigramEncoder::unit(stretch, 1)
+        {
+            return;
+        }
+        total += k;
+    };
+    while at < bytes.len() {
+        if !encoder.keeps(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let mut start = at;
+        while at < bytes.len() && encoder.keeps(bytes[at]) {
+            at += 1;
+        }
+        let mut end = at;
+        if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
+            start += 1;
+        }
+        if end < bytes.len() && bytes[end] >= 0x80 {
+            end -= 1;
+        }
+        if start < end {
+            if done < start {
+                add_stretch(&bytes[done..start]);
+            }
+            done = end;
+        }
+    }
+    if done < bytes.len() {
+        add_stretch(&bytes[done..]);
+    }
+    total
+}
+
+/// Every class that splits on the prefix walk — CJK `unit`, unkept `\n`,
+/// kept `\n` after a counted character, unkept `\t` and ASCII controls,
+/// map-changed ASCII, and kept ASCII before a CJK character — passes the
+/// exact prefix to `map_taken` before a stopping character and normalizes
+/// identically to the library.
+#[test]
+fn line_feed_and_every_split_class_splits_before_a_stop() {
+    let unkept_ctrl: &[(&str, &str)] = &[
+        ("\n", " "),
+        ("\t", " "),
+        ("\x01", ""),
+        ("\r", " "),
+        ("z", "Z"),
+    ];
+    let (enc_unkept, map_unkept) = with_map(&json!(character_map(unkept_ctrl)));
+    let kept_lf: &[(&str, &str)] = &[("\t", " "), ("\x01", "")];
+    let (enc_kept_lf, map_kept_lf) = with_map(&json!(character_map(kept_lf)));
+
+    let cases: &[(&str, usize)] = &[
+        ("\n\u{e9}", 1),
+        ("\n\u{302a}", 1),
+        ("\n\n\n\n\u{302a}ab", 4),
+        ("\t\t\u{e9}", 1),
+        ("\t\u{61}\u{e9}", 1),
+        ("\t\r", 1),
+        ("\x01\x01\u{e9}", 1),
+        ("zz\u{e9}", 1),
+        ("z\r", 1),
+        ("z\u{e9}", 0),
+        ("\u{4e2d}\u{6587}\u{e9}", 3),
+        ("abc\u{4e2d}\u{e9}def", 1),
+        ("abc\u{4e2d}\u{302a}def", 1),
+    ];
+    let mut out = String::new();
+    for &(text, expected_taken) in cases {
+        super::TAKEN_BYTES.with(|count| count.set(0));
+        let got = enc_unkept.normalized(&map_unkept, text, &mut out);
+        let taken = super::TAKEN_BYTES.with(Cell::get);
+        assert_eq!(taken, expected_taken, "taken bytes for {text:?}");
+        assert_eq!(got, map_unkept.normalize_string(text), "{text:?}");
+    }
+
+    // Kept \n after a counted character splits (taken_end preserves \n); a
+    // lone kept \n before a stop still normalizes identically to the library.
+    for &(text, expected_taken) in &[
+        ("\u{4e2d}\n\u{e9}", 4),
+        ("\t\n\u{e9}", 2),
+        ("\n\u{e9}", 0),
+        ("abc\n\u{e9}", 0),
+        ("abc\n\u{302a}def", 0),
+    ] {
+        super::TAKEN_BYTES.with(|count| count.set(0));
+        let got = enc_kept_lf.normalized(&map_kept_lf, text, &mut out);
+        let taken = super::TAKEN_BYTES.with(Cell::get);
+        assert_eq!(taken, expected_taken, "kept-LF taken bytes for {text:?}");
+        assert_eq!(got, map_kept_lf.normalize_string(text), "kept-LF: {text:?}");
+    }
+}
+
+/// `UnigramEncoder::mapped` takes the prefix `UnigramEncoder::taken` names
+/// (with the kept-`\n` exception handled by `expected_mapped_taken_bytes`)
+/// and normalizes identically to the library on every ordered pair and
+/// triple of all nine byte/character classes (kept ASCII, `\n`, unkept `\t`,
+/// `\r`, CJK `unit`, and four non-ASCII stops: 2-byte, excluded `0xE3`,
+/// excluded `0xEF`, and 4-byte), with 0, 1, or 2 kept ASCII bytes between
+/// them (1,944 cases across both an unkept-LF map and a kept-LF map).
+#[test]
+fn mapped_matches_taken_on_every_pair_and_triple_of_classes() {
+    let classes = [
+        "a",         // kept ASCII
+        "\n",        // line feed
+        "\t",        // unkept ASCII control (!= \r, != \n)
+        "\r",        // carriage return
+        "\u{4e2d}",  // CJK unit (0xE4)
+        "\u{e9}",    // 2-byte stop (0xC3)
+        "\u{302a}",  // 3-byte excluded 0xE3 stop
+        "\u{ff71}",  // 3-byte excluded 0xEF stop (halfwidth katakana)
+        "\u{1f600}", // 4-byte stop (0xF0)
+    ];
+    let unkept_ctrl: &[(&str, &str)] = &[("\n", " "), ("\t", " "), ("\r", " ")];
+    let kept_lf: &[(&str, &str)] = &[("\t", " ")];
+    let encoders = [
+        (
+            "unkept-lf",
+            with_map(&json!(character_map(unkept_ctrl))),
+            true,
+        ),
+        ("kept-lf", with_map(&json!(character_map(kept_lf))), false),
+    ];
+
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut cases = 0usize;
+    for (name, (enc, map), count_leading_kept_lf) in &encoders {
+        let mut check = |sample: &str| {
+            cases += 1;
+            super::TAKEN_BYTES.with(|count| count.set(0));
+            let got = enc.normalized(map, sample, &mut out);
+            let actual_taken = super::TAKEN_BYTES.with(Cell::get);
+            let expected_taken = expected_mapped_taken_bytes(enc, sample, *count_leading_kept_lf);
+            assert_eq!(
+                actual_taken, expected_taken,
+                "{name}: taken mismatch for {sample:?}"
+            );
+            assert_eq!(got, map.normalize_string(sample), "{name}: {sample:?}");
+        };
+        for &a in &classes {
+            for &b in &classes {
+                for sep in ["", "x", "xy"] {
+                    text.clear();
+                    text.push_str(a);
+                    text.push_str(sep);
+                    text.push_str(b);
+                    check(&text);
+                }
+                for &c in &classes {
+                    text.clear();
+                    text.push_str(a);
+                    text.push_str(b);
+                    text.push_str(c);
+                    check(&text);
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 1944);
+}
+
 #[test]
 fn every_short_text_of_neighbors_of_each_kind_maps_as_the_library_does() {
     // Every text of up to four characters from a letter, a carriage return

@@ -112,6 +112,7 @@ from smg_grpc_servicer.sglang.compat import (
     kv_events_supports_bind,
     parse_kv_bind,
     redact_engine_secrets,
+    resolve_server_args,
     resolved_server_args,
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
@@ -127,6 +128,7 @@ from smg_grpc_servicer.sglang.scheduler_metrics import (
     sidecar_port,
 )
 from smg_grpc_servicer.sglang.warmup import (
+    DEFAULT_PREFILL_STEP,
     PREFILL_STEP_ENV,
     WARMUP_ENV,
     media_warmup,
@@ -649,7 +651,7 @@ def refuse_a_tcp_plan_under_tls(
         )
 
 
-def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> bool:
+def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
     """The prefill-step warm-up knob's setting from ``environ[PREFILL_STEP_ENV]``
     (:func:`~smg_grpc_servicer.sglang.warmup.parse_prefill_step`; the process
     environment by default). A value the knob does not take is a
@@ -1365,7 +1367,7 @@ class SglangLauncher(RustLauncher):
 
     # The prefill-step warm-up knob's setting (:func:`read_prefill_step_setting`),
     # read in ``prepare`` with the launcher's other knobs.
-    _prefill_step: bool = False
+    _prefill_step: str = DEFAULT_PREFILL_STEP
 
     def __init__(self) -> None:
         self.multinode_handshake_address: str | None = None
@@ -1435,6 +1437,9 @@ class SglangLauncher(RustLauncher):
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""
+        # Resolve after kv_events_default mutated args (if unsealed) so both
+        # advertised facts and warmup_inputs see SGLang's resolved values.
+        resolve_server_args(args)
         model_config = _model_config(args)
         return {**model_facts(args, model_config), **server_facts(args, model_config)}
 

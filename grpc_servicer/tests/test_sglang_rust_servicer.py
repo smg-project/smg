@@ -1406,19 +1406,34 @@ def test_a_language_only_launch_ends_its_warm_up_with_one_image_through_the_enco
 def test_the_sglang_launcher_reads_and_validates_the_prefill_step_warmup_knob(monkeypatch):
     """SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP is validated in prepare before
     any engine work and flows into WarmupInputs.prefill_only_step on a prefill
-    side."""
+    side (probe the sender by default, with on/off overrides)."""
     from smg_grpc_servicer.sglang import compat
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
 
     monkeypatch.setattr(compat, "get_disaggregation_types", lambda: (object, "2.2.2.2"))
     monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
     facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
     prefill_args = _server_args(disaggregation_mode="prefill", chunked_prefill_size=4096)
 
+    # Unset (auto) stays minimal when standin_kv_freed is False, and enables the
+    # prefill ladder when standin_kv_freed is True.
     monkeypatch.delenv(rust.PREFILL_STEP_ENV, raising=False)
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: False)
     default_launcher = rust.SglangLauncher()
     default_launcher.prepare(prefill_args)
     assert default_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is False
 
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: True)
+    auto_launcher = rust.SglangLauncher()
+    auto_launcher.prepare(prefill_args)
+    assert auto_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is True
+
+    monkeypatch.setenv(rust.PREFILL_STEP_ENV, "off")
+    off_launcher = rust.SglangLauncher()
+    off_launcher.prepare(prefill_args)
+    assert off_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is False
+
+    monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: False)
     monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
     opted_launcher = rust.SglangLauncher()
     opted_launcher.prepare(prefill_args)
@@ -1427,6 +1442,37 @@ def test_the_sglang_launcher_reads_and_validates_the_prefill_step_warmup_knob(mo
     monkeypatch.setenv(rust.PREFILL_STEP_ENV, "bogus")
     with pytest.raises(rust.ServicerConfigError, match=rust.PREFILL_STEP_ENV):
         rust.SglangLauncher().prepare(prefill_args)
+
+
+def test_the_sglang_launcher_resolves_server_args_before_reading_warmup_step(monkeypatch):
+    """SglangLauncher.warmup_inputs triggers resolve_once() when unresolved so
+    resolved chunked_prefill_size reaches the warm-up planner, and skips re-running
+    once _resolution_finished is set."""
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
+
+    monkeypatch.setattr(
+        sglang_warmup, "resolved_server_args", lambda args: getattr(args, "resolved", args)
+    )
+    calls = []
+    args = _server_args(chunked_prefill_size=None, max_prefill_tokens=None)
+
+    def resolve_once():
+        calls.append("resolve_once")
+        args.resolved = _server_args(chunked_prefill_size=8192)
+        args._resolution_finished = True
+
+    args.resolve_once = resolve_once
+    facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
+
+    launcher = rust.SglangLauncher()
+    inputs = launcher.warmup_inputs(args, facts)
+    assert inputs is not None and inputs.max_num_batched_tokens == 8192
+    assert calls == ["resolve_once"]
+
+    # Second call is a no-op once _resolution_finished is set.
+    inputs_again = launcher.warmup_inputs(args, facts)
+    assert inputs_again is not None and inputs_again.max_num_batched_tokens == 8192
+    assert calls == ["resolve_once"]
 
 
 def test_serve_rust_serves_a_prefill_decode_launch(monkeypatch, tmp_path):
