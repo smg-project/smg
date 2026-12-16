@@ -87,6 +87,9 @@ ENV_MM_PROCESSING = (
 ENV_MOCK_WIRE = (
     "E2E_MOCK_WIRE"  # The scheduler wire the mock's gRPC workers speak — see get_mock_wire
 )
+ENV_GRAND_CENTRAL = (
+    "E2E_GRAND_CENTRAL"  # Run every gateway with --grand-central on — see get_grand_central
+)
 ENV_VLLM_MM_PROCESSOR = "E2E_VLLM_MM_PROCESSOR"  # Worker-lane processor — see get_vllm_mm_processor
 ENV_STARTUP_TIMEOUT = (
     "E2E_STARTUP_TIMEOUT"  # Floor on every startup wait — see effective_startup_timeout
@@ -254,6 +257,24 @@ def get_mock_wire() -> str | None:
     if value not in MOCK_WIRES:
         raise ValueError(
             f"{ENV_MOCK_WIRE}={value!r} is not a scheduler wire; use one of {MOCK_WIRES}"
+        )
+    return value
+
+
+GRAND_CENTRAL_MODES = ("off", "on")
+
+
+def get_grand_central() -> str:
+    """Whether this lane runs every gateway with Grand Central on (``E2E_GRAND_CENTRAL``).
+
+    Accepts ``on`` or ``off`` (unset or blank defaults to ``off``), matching
+    the gateway's ``--grand-central`` flag. A set-but-unrecognized value raises.
+    """
+    value = os.environ.get(ENV_GRAND_CENTRAL, "").strip().lower() or "off"
+    if value not in GRAND_CENTRAL_MODES:
+        raise ValueError(
+            f"{ENV_GRAND_CENTRAL}={value!r} is not a valid Grand Central mode; "
+            f"use one of {GRAND_CENTRAL_MODES}"
         )
     return value
 

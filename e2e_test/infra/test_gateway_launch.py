@@ -20,9 +20,11 @@ from pathlib import Path
 import pytest
 from infra.constants import (
     CLOUD_REQUEST_TIMEOUT_SECS,
+    ENV_GRAND_CENTRAL,
     ENV_SHOW_ROUTER_LOGS,
     ENV_SHOW_WORKER_LOGS,
     ConnectionMode,
+    get_grand_central,
 )
 from infra.gateway import Gateway
 from infra.no_startup_profile import no_startup_profile  # noqa: F401
@@ -479,3 +481,88 @@ def test_a_cloud_gateway_gets_a_budget_for_each_call_to_its_provider(monkeypatch
     args = Gateway()._build_cloud_args("openai", "memory")
 
     assert args[args.index("--request-timeout-secs") + 1] == str(CLOUD_REQUEST_TIMEOUT_SECS)
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "off", " OFF "])
+def test_grand_central_off_or_unset_omits_flag(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(ENV_GRAND_CENTRAL, raising=False)
+    else:
+        monkeypatch.setenv(ENV_GRAND_CENTRAL, value)
+
+    assert get_grand_central() == "off"
+    assert "--grand-central" not in Gateway()._build_base_cmd()
+
+
+@pytest.mark.parametrize("value", ["on", " ON "])
+def test_grand_central_on_passes_flag_for_every_mode_before_extra_args(monkeypatch, value):
+    monkeypatch.setenv(ENV_GRAND_CENTRAL, value)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    assert get_grand_central() == "on"
+    cmd = Gateway()._build_base_cmd()
+    assert cmd[cmd.index("--grand-central") + 1] == "on"
+
+    seen: list[list[str]] = []
+
+    class _StubProc:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    def _fake_popen(argv, **_kwargs):
+        seen.append(list(argv))
+        return _StubProc()
+
+    monkeypatch.setattr("infra.gateway.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr("infra.gateway.wait_for_health", lambda *_a, **_kw: None)
+    monkeypatch.setattr("infra.gateway.wait_for_workers_ready", lambda *_a, **_kw: None)
+
+    starts = [
+        {"worker_urls": WORKERS, "model_path": "m"},
+        {"prefill_workers": [_Started(WORKERS[0], 8998)], "decode_workers": [_Started(WORKERS[1])]},
+        {
+            "encode_workers": [_Started("http://127.0.0.1:3")],
+            "prefill_workers": [_Started(WORKERS[0], 8998)],
+            "decode_workers": [_Started(WORKERS[1])],
+        },
+        {"igw_mode": True},
+        {"cloud_backend": "openai"},
+    ]
+    for kwargs in starts:
+        gateway = Gateway()
+        try:
+            gateway.start(**kwargs, show_output=True)
+        finally:
+            gateway.process = None
+            gateway.shutdown()
+
+    assert len(seen) == len(starts)
+    for argv in seen:
+        assert argv[argv.index("--grand-central") + 1] == "on"
+
+    seen.clear()
+    gateway = Gateway()
+    try:
+        gateway.start(
+            worker_urls=WORKERS,
+            model_path="m",
+            show_output=True,
+            extra_args=["--grand-central", "off"],
+        )
+    finally:
+        gateway.process = None
+        gateway.shutdown()
+    flags = [seen[0][i + 1] for i, arg in enumerate(seen[0][:-1]) if arg == "--grand-central"]
+    assert flags == ["on", "off"], "lane switch first, test extra_args last"
+
+
+@pytest.mark.parametrize("value", ["1", "true", "yes", "bogus"])
+def test_grand_central_unknown_value_raises(monkeypatch, value):
+    monkeypatch.setenv(ENV_GRAND_CENTRAL, value)
+
+    with pytest.raises(ValueError, match=f"{ENV_GRAND_CENTRAL}={value!r}"):
+        get_grand_central()
+    with pytest.raises(ValueError, match=f"{ENV_GRAND_CENTRAL}={value!r}"):
+        Gateway()._build_base_cmd()

@@ -12,6 +12,11 @@ import pytest
 
 LOG_FLUSH_TIMEOUT_S = 15.0
 
+# Classic placement logs "Selected PD pair"; Grand Central logs "Grand Central placed a PD pair".
+PD_PAIR_MARKERS = ("Selected PD pair", "Grand Central placed a PD pair")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+_PAIR_RE = re.compile(r"prefill=(\S+)\s+decode=(\S+)")
+
 
 def assert_worker_logs_captured(worker_logs: str, what: str) -> None:
     """Empty worker logs are a broken-capture signal in CI, a skip locally.
@@ -39,6 +44,23 @@ def read_logs(log_dir: Path, pattern: str) -> str:
         for path in sorted(log_dir.glob(pattern))
         if path.is_file()
     )
+
+
+def parse_pd_pairs(logs: str) -> list[tuple[str, str]]:
+    """Return ``(prefill, decode)`` URL pairs logged in ``logs``, in order."""
+    pairs: list[tuple[str, str]] = []
+    for raw in logs.splitlines():
+        if not any(marker in raw for marker in PD_PAIR_MARKERS):
+            continue
+        match = _PAIR_RE.search(_ANSI.sub("", raw))
+        if match:
+            pairs.append((match.group(1), match.group(2)))
+    return pairs
+
+
+def pd_pairs_logged(log_dir: Path, pattern: str = "smg*") -> list[tuple[str, str]]:
+    """Return ``(prefill, decode)`` URL pairs logged under ``log_dir``, in order."""
+    return parse_pd_pairs(read_logs(log_dir, pattern))
 
 
 def wait_for_marker(log_dir: Path, pattern: str, marker: str | tuple[str, ...]) -> str:

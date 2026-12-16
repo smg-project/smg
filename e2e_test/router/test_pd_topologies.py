@@ -75,6 +75,7 @@ from infra.model_specs import get_model_spec
 from infra.pd_logs import (
     LOG_FLUSH_TIMEOUT_S,
     assert_worker_logs_captured,
+    pd_pairs_logged,
     read_logs,
     worker_log_dir,
 )
@@ -84,9 +85,7 @@ logger = logging.getLogger(__name__)
 
 # Router logs land here via the gateway marker (rolling files named smg.YYYY-MM-DD)
 _LOG_DIR = Path(tempfile.gettempdir()) / f"smg-e2e-pd-topologies-{os.getpid()}"
-PAIR_MARKER = "Selected PD pair"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_PAIR_RE = re.compile(r"prefill=(\S+)\s+decode=(\S+)")
 
 _MODEL = "meta-llama/Llama-3.1-8B-Instruct"
 # The mock engine reads the model's tokenizer and template from an ungated twin.
@@ -258,14 +257,7 @@ _WORDS = [
 
 def _pairs_logged() -> list[tuple[str, str]]:
     """(prefill, decode) URL pairs the gateway has logged so far, in order."""
-    pairs: list[tuple[str, str]] = []
-    for raw in read_logs(_LOG_DIR, "smg*").splitlines():
-        if PAIR_MARKER not in raw:
-            continue
-        match = _PAIR_RE.search(_ANSI.sub("", raw))
-        if match:
-            pairs.append((match.group(1), match.group(2)))
-    return pairs
+    return pd_pairs_logged(_LOG_DIR)
 
 
 def _wait_for_pairs(minimum: int, timeout: float = LOG_FLUSH_TIMEOUT_S) -> list[tuple[str, str]]:
@@ -1010,20 +1002,24 @@ class TestPDTopology:
         victim = workers[-1]
         peers = {w.base_url for w in workers[:-1]}
 
-        victim.stop()
-        _wait_for_status(gateway, victim.base_url, "unhealthy", timeout=30.0)
-        before = len(_pairs_logged())
-        for i in range(6):
-            _ask(client, model, f"Reply with the number {i}.", max_tokens=8)
-        pairs = _wait_for_pairs(before + 6)[before:]
-        used = {p for p, _ in pairs} if role == "prefill" else {d for _, d in pairs}
-        assert victim.base_url not in used, f"gateway kept routing to the dead {role} worker"
-        assert used <= peers, f"unknown {role} workers in placement: {used - peers}"
-
-        victim.start(timeout=_RESTART_TIMEOUT)
-        # start() blocked on the worker's own health; the gateway's monitor
-        # notices within a few of its 1 s intervals.
-        _wait_for_status(gateway, victim.base_url, "healthy", timeout=60.0)
+        stopped = False
+        try:
+            victim.stop()
+            stopped = True
+            _wait_for_status(gateway, victim.base_url, "unhealthy", timeout=30.0)
+            before = len(_pairs_logged())
+            for i in range(6):
+                _ask(client, model, f"Reply with the number {i}.", max_tokens=8)
+            pairs = _wait_for_pairs(before + 6)[before:]
+            used = {p for p, _ in pairs} if role == "prefill" else {d for _, d in pairs}
+            assert victim.base_url not in used, f"gateway kept routing to the dead {role} worker"
+            assert used <= peers, f"unknown {role} workers in placement: {used - peers}"
+        finally:
+            if stopped and not victim.is_alive():
+                victim.start(timeout=_RESTART_TIMEOUT)
+                # start() blocked on the worker's own health; the gateway's monitor
+                # notices within a few of its 1 s intervals.
+                _wait_for_status(gateway, victim.base_url, "healthy", timeout=60.0)
         before = len(_pairs_logged())
         count = 4 * len(workers)
         for i in range(count):
