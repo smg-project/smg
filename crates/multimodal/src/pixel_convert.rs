@@ -3520,5 +3520,51 @@ mod tests {
             PatchFormula::of_table(&bad, &clip).is_none(),
             "mismatched table must return None"
         );
+
+        // 5. Fused vs separate multiply-add rounding separation on plane writers:
+        // for byte 3, separate mul+add yields `0x3f81` while fused FMA yields
+        // `0x3f80` (checked in both the 16-pixel step at index 3 and the tail
+        // at index 16 across all three channels).
+        let split_slope = f32::from_bits(0x3f80_0001);
+        let split_intercept = f32::from_bits(0x3f80_8000) - (3.0_f32 * split_slope);
+        let split_affine = ([split_slope; 3], [split_intercept; 3]);
+        let mut split_rgb = vec![0u8; 17 * 3];
+        for px in 0..17 {
+            let b = if px == 16 { 3 } else { px as u8 };
+            split_rgb[3 * px] = b;
+            split_rgb[3 * px + 1] = b;
+            split_rgb[3 * px + 2] = b;
+        }
+        let mut split_nofma = vec![0xA5u8; 17 * 6];
+        vector::write_bf16_planes_nofma_for_test(&mut split_nofma, &split_rgb, split_affine);
+        let mut split_scalar = vec![0xA5u8; 17 * 6];
+        vector::write_bf16_planes_affine_scalar(&mut split_scalar, &split_rgb, split_affine);
+        let mut split_disp = vec![0xA5u8; 17 * 6];
+        vector::write_bf16_planes_affine(&mut split_disp, &split_rgb, split_affine);
+
+        let sep_bytes = 0x3f81_u16.to_le_bytes();
+        let fma_bytes = 0x3f80_u16.to_le_bytes();
+        let uses_fma = std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2");
+        let want_disp = if uses_fma { fma_bytes } else { sep_bytes };
+        for ch in 0..3 {
+            for px in [3usize, 16] {
+                let off = (ch * 17 + px) * 2;
+                assert_eq!(
+                    &split_nofma[off..off + 2],
+                    &sep_bytes,
+                    "no-FMA plane writer must use separate mul+add (0x3f81) ch={ch} px={px}"
+                );
+                assert_eq!(
+                    &split_scalar[off..off + 2],
+                    &sep_bytes,
+                    "scalar plane writer must use separate mul+add (0x3f81) ch={ch} px={px}"
+                );
+                assert_eq!(
+                    &split_disp[off..off + 2],
+                    &want_disp,
+                    "dispatched plane writer rounding mismatch (uses_fma={uses_fma}) ch={ch} px={px}"
+                );
+            }
+        }
     }
 }
