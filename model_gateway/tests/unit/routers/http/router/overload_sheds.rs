@@ -55,10 +55,16 @@ use crate::{
     tenant::TenantKey,
 };
 
-async fn under_spec(workers: Vec<BasicWorker>, shedding: bool, document: &PolicySpec) -> Router {
+/// A router over `workers` with no engine yet.
+fn unplaced(workers: Vec<BasicWorker>, shedding: bool) -> Router {
     let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     router.worker_registry.set_overload_shed(shedding);
+    router
+}
+
+async fn under_spec(workers: Vec<BasicWorker>, shedding: bool, document: &PolicySpec) -> Router {
+    let router = unplaced(workers, shedding);
     let engine = engine_under(&router.worker_registry, document);
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
@@ -74,6 +80,10 @@ fn overload_all(router: &Router) {
 /// Starts `router`'s engine under `document` with each worker at 8 waiting requests, the flags'
 /// queue limit, so the load limits of the flags' spec find every worker overloaded.
 async fn at_queue_limit(router: &Router, document: &PolicySpec) {
+    assert!(
+        router.policy_registry.engine().is_none(),
+        "the registry takes one engine: a second is not placing"
+    );
     let workers = router.worker_registry.get_all();
     let queued = workers
         .iter()
@@ -152,7 +162,7 @@ async fn overloaded_fleet(
     first_go.notify_one();
     second_go.notify_one();
     let workers = vec![worker_of(&first, "m"), worker_of(&second, "m")];
-    let router = under_spec(workers, shedding, document).await;
+    let router = unplaced(workers, shedding);
     overload_all(&router);
     at_queue_limit(&router, document).await;
     (router, [first_taken, second_taken])
@@ -674,7 +684,7 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
                 .build(),
             pool_member(&busy, "ml/busy").build(),
         ];
-        let mut router = under_spec(workers, true, &document).await;
+        let mut router = unplaced(workers, true);
         router.retry_config.max_retries = 2;
         let router = Arc::new(router);
         overload_all(&router);

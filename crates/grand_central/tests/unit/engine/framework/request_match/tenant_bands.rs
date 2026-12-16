@@ -1,5 +1,6 @@
 //! The engine keeps a priority table for tenant priorities or caps, `view.priority`, priority
-//! matches or bindings to admissions with load limits. Otherwise bands pass through.
+//! matches, admissions that queue, plugins or a host that holds requests. Otherwise bands pass
+//! through.
 
 use super::super::*;
 use crate::{
@@ -65,6 +66,15 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     let matched = engine(r#","priority":{"max":-1}"#, "");
     assert!(matched.cuts_bands());
     assert_eq!(matched.cut_band(Identity::NONE, 3), 0);
+    let plain = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
+        "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#;
+    let plain: PolicySpec = serde_json::from_str(plain).expect("a well-formed document");
+    let held = plain.validate_in(&StageRegistry::builtin().holding_requests(), &[]);
+    assert!(
+        held.expect("the document validates").cuts_bands(),
+        "a host that holds requests"
+    );
     for more in ["", r#","tenants":{"acme":{}}"#] {
         let free = engine("", more);
         assert!(!free.cuts_bands(), "{more}");

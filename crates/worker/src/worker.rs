@@ -1950,6 +1950,12 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// A newer poll of the worker left this rank out, and the rank has not
+    /// pushed since: its counts stay on file, and no overload verdict
+    /// reads them. The load monitor sets it. Not serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub verdict_excluded: bool,
 }
 
 impl SchedulerLoadSnapshot {
