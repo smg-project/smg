@@ -1461,11 +1461,12 @@ fn a_side_that_ends_with_no_outcome_states_no_tokens() {
 fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
     let host = Host::of_singles();
     let good = Outcome::reported(200, TransportClass::Ok);
+    let dispatched = Instant::now();
 
     let mut side = host.single();
     side.sent();
     let end = side.side_end();
-    end.state_ttft(Duration::from_micros(1500));
+    end.state_ttft(dispatched, dispatched + Duration::from_micros(1500));
     end.reported(good);
     drop((side, end));
     assert_eq!(one_end(&host).ttft_micros, 1500);
@@ -1473,7 +1474,7 @@ fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
     let mut side = host.single();
     side.sent();
     let end = side.side_end();
-    end.state_ttft(Duration::MAX);
+    end.state_ttft(dispatched, dispatched + Duration::from_secs(5_000));
     end.reported(good);
     drop((side, end));
     assert_eq!(one_end(&host).ttft_micros, u32::MAX);
@@ -1483,7 +1484,7 @@ fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
     let end = side.side_end();
     end.add_tokens(5, 3);
     end.add_cached_tokens(2);
-    end.state_ttft(Duration::from_micros(1500));
+    end.state_ttft(dispatched, dispatched + Duration::from_micros(1500));
     drop((side, end));
     let heard = one_end(&host);
     let tokens = (heard.tokens_in, heard.tokens_out, heard.tokens_cached);
@@ -1502,8 +1503,9 @@ fn the_least_time_to_a_first_token_stated_stands_and_no_positive_one_reads_as_no
         let mut side = host.single();
         side.sent();
         let end = side.side_end();
+        let dispatched = Instant::now();
         for &ttft in times {
-            end.state_ttft(ttft);
+            end.state_ttft(dispatched, dispatched + ttft);
         }
         end.reported(Outcome::reported(200, TransportClass::Ok));
         drop((side, end));
@@ -1513,6 +1515,48 @@ fn the_least_time_to_a_first_token_stated_stands_and_no_positive_one_reads_as_no
     assert_eq!(ended_stating(&[ms(500), ms(10)]), 10_000);
     assert_eq!(ended_stating(&[Duration::ZERO, us(300)]), 300);
     assert_eq!(ended_stating(&[Duration::from_nanos(500), us(300)]), 1);
+}
+
+/// An end carrying a stated time to a first token is said no earlier than that token's read, so
+/// its span covers the time: a failure or a good end reported before the read, or a cancel.
+#[test]
+fn an_end_carrying_a_stated_first_token_spans_that_tokens_read() {
+    let host = Host::of_singles();
+    let good = Outcome::reported(200, TransportClass::Ok);
+    let a_minute = 60_000_000;
+    // (row, the outcome reported ahead of the read, the time the end carries)
+    let rows = [
+        (
+            "failure",
+            Some(Outcome::reported(500, TransportClass::ServerError)),
+            a_minute,
+        ),
+        ("good", Some(good), a_minute),
+        ("cancel", None, a_minute),
+        (
+            "the reporter's own time",
+            Some(Outcome {
+                ttft_micros: 7,
+                ..good
+            }),
+            7,
+        ),
+    ];
+    for (row, reported, ttft_micros) in rows {
+        let mut side = host.single();
+        side.sent();
+        let dispatched = Instant::now();
+        let end = side.side_end();
+        if let Some(outcome) = reported {
+            end.reported(outcome);
+        }
+        end.state_ttft(dispatched, dispatched + Duration::from_secs(60));
+        drop((side, end));
+        let heard = one_end(&host);
+        assert_eq!(heard.ttft_micros, ttft_micros, "{row}");
+        let spans_the_read = heard.duration_micros >= a_minute;
+        assert_eq!(spans_the_read, ttft_micros == a_minute, "{row}");
+    }
 }
 
 /// Cached tokens follow the same saturating addition rule and are not clamped to input.
@@ -1578,11 +1622,14 @@ fn a_side_with_no_cached_part_stated_or_no_outcome_states_none() {
     assert_eq!(stated, (TransportClass::Cancelled, 0));
 }
 
-/// The side, its three sums and its time to a first token must fit in three words.
+/// The side and its three sums must fit in two words beside its first token.
 #[test]
-fn a_sides_shared_state_holds_its_sums_and_its_first_token_in_three_words() {
-    let rest = size_of::<Of>() + size_of::<Option<End>>() + size_of::<Option<Instant>>();
-    assert_eq!(size_of::<Told>(), rest + 24);
+fn a_sides_shared_state_holds_its_side_and_sums_in_two_words() {
+    let rest = size_of::<Of>()
+        + size_of::<Option<End>>()
+        + size_of::<Option<Instant>>()
+        + size_of::<Option<(u32, Instant)>>();
+    assert_eq!(size_of::<Told>(), rest + 16);
 }
 
 /// The host states pair totals on the decode, leaving the prefill's counts empty.
@@ -1700,9 +1747,10 @@ fn a_shared_ends_time_to_a_first_token_stands_behind_a_siblings_failure() {
     let (first, second) = (shared.reader(), shared.reader());
     let end = first.take(true);
     end.report(500, || true);
-    second.state_ttft(Duration::from_micros(1500));
+    let dispatched = Instant::now();
+    second.state_ttft(dispatched, dispatched + Duration::from_micros(1500));
     assert!(second.take(false).is_empty());
-    shared.state_ttft(Duration::from_micros(200));
+    shared.state_ttft(dispatched, dispatched + Duration::from_micros(200));
     drop((end, guard));
     let heard = one_end(&host);
     assert_eq!(

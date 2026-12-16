@@ -24,14 +24,9 @@
 //! send, the call that takes its decode again, or its own end. It is then
 //! said as it stood when held, so the span a stage reads is the prefill's.
 
+use std::{any::Any, fmt, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
-use std::future::Future;
-use std::{
-    any::Any,
-    fmt,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
 use smg_worker::identity::basic::{GuardKept, Worker};
@@ -130,9 +125,9 @@ struct Told {
     /// The cached part of the request's tokens, as the side's readers
     /// stated it ([`SideEnd::add_cached_tokens`]), summed.
     tokens_cached: u32,
-    /// The least time to a first token a reader stated
-    /// ([`SideEnd::state_ttft`]); 0 while none is.
-    ttft_micros: u32,
+    /// The least time to a first token a reader stated, in microseconds,
+    /// and that token's read ([`SideEnd::state_ttft`]).
+    first_token: Option<(u32, Instant)>,
     /// The instant the side was dropped at, where its placement still owed
     /// an event then.
     dropped: Option<Instant>,
@@ -294,35 +289,29 @@ impl Drop for Told {
     /// the outcome last reported, or at the instant the side was dropped
     /// at. A reported outcome carries the tokens the side's readers stated,
     /// added to what its reporter wrote there, and the time to a first token
-    /// they stated where its reporter wrote none. An unreported side ends
-    /// with no outcome, or with a cancel carrying that time alone where a
-    /// reader stated one. Nothing is said where the placement owed no event
-    /// at that drop.
+    /// they stated where its reporter wrote none; an unreported side ends
+    /// with a cancel carrying that time alone, or with no outcome. An end
+    /// that carries a stated time spans that token's read. Nothing is said
+    /// where the placement owed no event at that drop.
     fn drop(&mut self) {
         let Some(at) = self.dropped else {
             return;
         };
-        let end = match self.reported {
-            Some(mut end) => {
-                if let Some(outcome) = &mut end.outcome {
-                    outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
-                    outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
-                    outcome.tokens_cached =
-                        outcome.tokens_cached.saturating_add(self.tokens_cached);
-                    if outcome.ttft_micros == 0 {
-                        outcome.ttft_micros = self.ttft_micros;
-                    }
-                }
-                end
+        let mut end = self.reported.unwrap_or(End { at, outcome: None });
+        if let Some(outcome) = &mut end.outcome {
+            outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
+            outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
+            outcome.tokens_cached = outcome.tokens_cached.saturating_add(self.tokens_cached);
+        }
+        if let Some((ttft_micros, read_at)) = self.first_token {
+            let outcome = end
+                .outcome
+                .get_or_insert_with(|| Outcome::reported(0, TransportClass::Cancelled));
+            if outcome.ttft_micros == 0 {
+                outcome.ttft_micros = ttft_micros;
+                end.at = end.at.max(read_at);
             }
-            None => End {
-                at,
-                outcome: (self.ttft_micros != 0).then_some(Outcome {
-                    ttft_micros: self.ttft_micros,
-                    ..Outcome::reported(0, TransportClass::Cancelled)
-                }),
-            },
-        };
+        }
         self.of.ended(self.side, end);
     }
 }
@@ -456,7 +445,7 @@ impl PlacementSide {
             tokens_in: 0,
             tokens_out: 0,
             tokens_cached: 0,
-            ttft_micros: 0,
+            first_token: None,
             dropped: None,
         }));
         Self {
@@ -880,46 +869,24 @@ impl SideEnd {
         told.tokens_cached = told.tokens_cached.saturating_add(tokens_cached);
     }
 
-    /// The answer this handle's holder read gave its first token `ttft`
-    /// after its dispatch: what a host says through its own handle
-    /// ([`RequestEnd::state_ttft`](super::RequestEnd::state_ttft)). The
-    /// least time stated stands, at least one microsecond and saturating at
-    /// `u32::MAX`. The side's reported outcome carries it, and an unreported
-    /// side ends with a cancel that does. A zero states none.
-    pub(crate) fn state_ttft(&self, ttft: Duration) {
-        self.record_ttft(ttft, None);
-    }
-
-    /// [`Self::state_ttft`], stating `read_at` as the instant that token was
-    /// read ([`RequestEnd::state_ttft_at`](super::RequestEnd::state_ttft_at)).
-    pub(crate) fn state_ttft_at(&self, ttft: Duration, read_at: Instant) {
-        self.record_ttft(ttft, Some(read_at));
-    }
-
-    fn record_ttft(&self, ttft: Duration, read_at: Option<Instant>) {
+    /// The answer this handle's holder read gave its first token at
+    /// `read_at`, to a dispatch at `dispatched_at`: what a host says through
+    /// its own handle ([`RequestEnd::state_ttft`](super::RequestEnd::state_ttft)).
+    /// The least time stated stands, at least one microsecond and saturating
+    /// at `u32::MAX`. The side's reported outcome carries it, and an
+    /// unreported side ends with a cancel that does. A zero span states none.
+    pub(crate) fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
         let Some(told) = &self.0 else {
             return;
         };
+        let ttft = read_at.saturating_duration_since(dispatched_at);
         if ttft.is_zero() {
             return;
         }
         let micros = u32::try_from(ttft.as_micros()).unwrap_or(u32::MAX).max(1);
         let mut told = told.lock();
-        if told.ttft_micros == 0 || micros < told.ttft_micros {
-            told.ttft_micros = micros;
-            if let Some(end) = &mut told.reported {
-                if end.outcome.is_some_and(|outcome| outcome.ttft_micros == 0) {
-                    let at = read_at.unwrap_or_else(Instant::now);
-                    if at > end.at {
-                        end.at = at;
-                    }
-                }
-            } else if let Some(dropped) = &mut told.dropped {
-                let at = read_at.unwrap_or_else(Instant::now);
-                if at > *dropped {
-                    *dropped = at;
-                }
-            }
+        if told.first_token.is_none_or(|(least, _)| micros < least) {
+            told.first_token = Some((micros, read_at));
         }
     }
 }

@@ -967,11 +967,7 @@ impl ReportedStream {
                         && response.carries_output_tokens()
                     {
                         let read_at = read_ahead.unwrap_or_else(Instant::now);
-                        self.first_token(
-                            read_at.saturating_duration_since(from),
-                            read_at,
-                            more_ahead,
-                        );
+                        self.first_token(from, read_at, more_ahead);
                     } else if self.end.ttft_stated && !more_ahead {
                         self.end.ttft_from = None;
                     }
@@ -991,19 +987,19 @@ impl ReportedStream {
         }
     }
 
-    /// An output token passed `ttft` after the dispatch: stated at once, so
-    /// a stream dropped before its end still carries it. Keeps `ttft_from`
-    /// while `more_ahead` says a fan-out sibling still holds a read-ahead
-    /// item.
+    /// An output token read at `read_at` passed, from a dispatch at `from`:
+    /// stated at once, so a stream dropped before its end still carries it.
+    /// Keeps `ttft_from` while `more_ahead` says a fan-out sibling still
+    /// holds a read-ahead item.
     #[inline(never)]
-    fn first_token(&mut self, ttft: Duration, read_at: Instant, more_ahead: bool) {
+    fn first_token(&mut self, from: Instant, read_at: Instant, more_ahead: bool) {
         self.end.ttft_stated = true;
         if !more_ahead {
             self.end.ttft_from = None;
         }
         match &self.among {
-            Some(shared) => shared.state_ttft_at(ttft, read_at),
-            None => self.end.handle.state_ttft_at(ttft, read_at),
+            Some(shared) => shared.state_ttft(from, read_at),
+            None => self.end.handle.state_ttft(from, read_at),
         }
     }
 
@@ -1284,9 +1280,9 @@ pub struct TrackedStream {
     /// times the first output token from; `None` on any other stream, and
     /// once the layer or a held first token took it.
     ttft_from: Option<Instant>,
-    /// The time to the first output token of the held item and the instant it
-    /// was read, stated through the report layer as the item is replayed.
-    held_ttft: Option<(Duration, Instant)>,
+    /// The dispatch and read instants of the held item's first output
+    /// token, stated through the report layer as the item is replayed.
+    held_ttft: Option<(Instant, Instant)>,
 }
 
 impl TrackedStream {
@@ -1725,7 +1721,7 @@ impl ProtoStream {
                     if !tracked.inner.holds_ahead() {
                         tracked.ttft_from = None;
                     }
-                    tracked.held_ttft = Some((read_at.saturating_duration_since(from), read_at));
+                    tracked.held_ttft = Some((from, read_at));
                 }
             }
             tracked.replay = Some(item);
@@ -2176,11 +2172,11 @@ impl ProtoStream {
             return self.next_untracked().await;
         };
         if let Some(item) = tracked.replay.take() {
-            if let (Some((ttft, read_at)), Self::Reported(layer)) =
+            if let (Some((from, read_at)), Self::Reported(layer)) =
                 (tracked.held_ttft.take(), &mut tracked.inner)
             {
                 let more_ahead = layer.inner.holds_ahead();
-                layer.first_token(ttft, read_at, more_ahead);
+                layer.first_token(from, read_at, more_ahead);
             }
             return item;
         }

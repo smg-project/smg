@@ -58,8 +58,8 @@ A supplied spec's record carries none.
 - Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
   It is a part of the request's tokens, and a zero says that the whole counts as uncached.
 
-- A host that streams states the time from its dispatch to the first output token: `RequestEnd::state_ttft`, or `SharedEnd::state_ttft`.
-  The least time stated stands, and a zero says that none was stated.
+- A host that streams states when it dispatched and when it read the first output token: `RequestEnd::state_ttft`, or `SharedEnd::state_ttft`.
+  The least span stands, and its end falls no earlier than that read.
   Under a controller, a cancelled end that states one is not counted as put out.
 
 - Of a pick with no lease the host owes the engine no word.
