@@ -13550,9 +13550,10 @@ mod tests {
     /// marker bytes behind.
     #[test]
     fn height_pass_zero_tap_window_writes_every_byte_like_reference() {
-        // The AVX-512 height pass (not changed here) subtracts from a window's
-        // tap count before it tests for an empty window, which overflows in a
-        // debug build: the native entries are left out on a host that takes it.
+        // The AVX-512 height pass (not changed here) takes a window's last row
+        // as `start + n - 1` with no test for an empty window, which overflows
+        // in a debug build: the native entries are left out on a host that
+        // takes it.
         #[cfg(target_arch = "x86_64")]
         let native_takes_empty_windows = !avx512::detected();
         #[cfg(not(target_arch = "x86_64"))]
@@ -13645,8 +13646,9 @@ mod tests {
                 KernelQuantization::Pillow,
             ), // 0 taps
         ];
-        // The AVX-512 height pass (not changed here) overflows on a window of
-        // no taps in a debug build: that case is left out on a host that takes it.
+        // The AVX-512 height pass (not changed here) takes a window's last row
+        // as `start + n - 1` with no test for an empty window, which overflows
+        // in a debug build: that case is left out on a host that takes it.
         #[cfg(target_arch = "x86_64")]
         let native_takes_empty_windows = !avx512::detected();
         #[cfg(not(target_arch = "x86_64"))]
