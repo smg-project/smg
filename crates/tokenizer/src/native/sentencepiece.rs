@@ -1367,4 +1367,85 @@ mod tests {
             );
         }
     }
+
+    /// Holds all three byte-fallback symbol loops (`merge_chars`,
+    /// `push_non_ascii`, and `merge_raw_no_marker`) to the exact same token
+    /// ids across spaces, ASCII hits/misses, and 2/3/4-byte non-ASCII
+    /// vocabulary hits and byte-fallback misses.
+    #[test]
+    fn all_three_fallback_loops_agree_on_every_piece_class() {
+        use tokenizers::models::bpe::{Merges, Vocab, BPE};
+
+        let build = |with_marker: bool| -> CharSymbols {
+            let mut vocab = Vocab::default();
+            let mut add = |token: &str| {
+                let id = vocab.len() as u32;
+                vocab.entry(token.to_owned()).or_insert(id);
+            };
+            add("<unk>");
+            for byte in 0..=255u8 {
+                add(&format!("<0x{byte:02X}>"));
+            }
+            // Present ASCII subset ('a', 'b', literal ' '); '!' falls back to byte token.
+            add(" ");
+            add("a");
+            add("b");
+            // Present 2-, 3-, and 4-byte non-ASCII tokens; adjacent codepoints miss to bytes.
+            for tok in ["é", "中", "😀"] {
+                add(tok);
+            }
+            if with_marker {
+                add(&WORD_MARKER.to_string());
+            }
+            let merge_pairs = [("a", "b"), ("é", "中"), ("中", "😀")];
+            for &(l, r) in &merge_pairs {
+                add(&format!("{l}{r}"));
+            }
+            let merges: Merges = merge_pairs
+                .iter()
+                .map(|&(l, r)| (l.to_owned(), r.to_owned()))
+                .collect();
+            let bpe = BPE::builder()
+                .vocab_and_merges(vocab, merges)
+                .byte_fallback(true)
+                .unk_token("<unk>".to_owned())
+                .build()
+                .expect("byte-fallback BPE");
+            let model = ModelWrapper::BPE(bpe);
+            CharSymbols::from_model(&model, Marker::Never, None).expect("sentencepiece chars")
+        };
+
+        let cases = [
+            " ",
+            " a!b ",
+            "é中😀",
+            " è华🚀 ",
+            "abé中😀!è华🚀",
+            " 中华人民共和国现代化",
+            &format!("{}华🚀!", "ab".repeat(20)),
+        ];
+        for with_marker in [true, false] {
+            let chars = build(with_marker);
+            let mut scratch = Vec::new();
+            for piece in cases {
+                let vocab_form = piece.replace(' ', &WORD_MARKER.to_string());
+                let mut via_merge_chars = Vec::new();
+                chars.merge(&vocab_form, &mut scratch, &mut via_merge_chars);
+
+                let mut via_raw = Vec::new();
+                chars.merge_raw(piece, &mut scratch, &mut via_raw);
+                assert_eq!(
+                    via_raw, via_merge_chars,
+                    "merge_raw != merge_chars (with_marker={with_marker}) on {piece:?}"
+                );
+
+                let mut via_raw_bytes = Vec::new();
+                chars.merge_raw_bytes(piece.as_bytes(), &mut scratch, &mut via_raw_bytes);
+                assert_eq!(
+                    via_raw_bytes, via_merge_chars,
+                    "merge_raw_bytes != merge_chars (with_marker={with_marker}) on {piece:?}"
+                );
+            }
+        }
+    }
 }

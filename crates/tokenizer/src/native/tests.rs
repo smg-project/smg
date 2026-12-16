@@ -9457,6 +9457,113 @@ fn a_long_uncut_piece_leaves_the_thread_a_bounded_scratch() {
     );
 }
 
+/// Every SentencePiece raw-merge road that can grow the scratch vector past
+/// `MERGE_SCRATCH_SYMBOLS` shrinks it back when the vocabulary carries the
+/// word marker (`merge_raw_non_ascii`, `merge_raw_ascii_or_mixed_vec`,
+/// `merge_raw_bytes` on long ASCII, and `merge` / `merge_chars`).
+#[test]
+fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
+    let mut vocab = Vocab::default();
+    let add = |vocab: &mut Vocab, token: String| {
+        if !vocab.contains_key(&token) {
+            let id = vocab.len() as u32;
+            vocab.insert(token, id);
+        }
+    };
+    add(&mut vocab, "<unk>".to_owned());
+    for byte in 0..=255u8 {
+        add(&mut vocab, format!("<0x{byte:02X}>"));
+    }
+    for token in [
+        "\u{2581}",
+        "a",
+        "b",
+        "ab",
+        "ba",
+        "\u{4e2d}",
+        "\u{6587}",
+        "\u{4e2d}\u{6587}",
+        "\u{6587}\u{4e2d}",
+    ] {
+        add(&mut vocab, token.to_owned());
+    }
+    let merges: Merges = vec![
+        ("a".to_owned(), "b".to_owned()),
+        ("b".to_owned(), "a".to_owned()),
+        ("\u{4e2d}".to_owned(), "\u{6587}".to_owned()),
+        ("\u{6587}".to_owned(), "\u{4e2d}".to_owned()),
+    ];
+    let model = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .byte_fallback(true)
+        .unk_token("<unk>".to_owned())
+        .build()
+        .expect("a byte-fallback BPE");
+    let mut tokenizer = HfTokenizer::new(model);
+    tokenizer
+        .with_normalizer(Some(
+            Replace::new(" ", "\u{2581}").expect("a Replace normalizer"),
+        ))
+        .expect("normalizer");
+    let native = seeded(&tokenizer);
+
+    // 1. `merge_raw_non_ascii`: uncut CJK piece with marker in vocab.
+    let long_cjk = "\u{4e2d}\u{6587}".repeat(4 * MERGE_SCRATCH_SYMBOLS);
+    assert_eq!(native.units(&long_cjk, true, true).as_slice().len(), 1);
+    let exp_cjk = tokenizer
+        .encode(long_cjk.as_str(), false)
+        .expect("hf cjk")
+        .get_ids()
+        .to_vec();
+    assert_eq!(
+        native.encode(Some(tokenizer.get_model()), &long_cjk, false),
+        Ok(exp_cjk)
+    );
+    let cap_non_ascii = native.thread_piece_cache().borrow().symbols.capacity();
+    assert!(
+        cap_non_ascii <= MERGE_SCRATCH_SYMBOLS,
+        "merge_raw_non_ascii kept {cap_non_ascii} symbols"
+    );
+
+    // 2. `merge_raw_ascii_or_mixed_vec`: uncut ASCII piece with marker in vocab.
+    let long_ascii = "ab".repeat(4 * MERGE_SCRATCH_SYMBOLS);
+    assert_eq!(native.units(&long_ascii, true, true).as_slice().len(), 1);
+    let exp_ascii = tokenizer
+        .encode(long_ascii.as_str(), false)
+        .expect("hf ascii")
+        .get_ids()
+        .to_vec();
+    assert_eq!(
+        native.encode(Some(tokenizer.get_model()), &long_ascii, false),
+        Ok(exp_ascii.clone())
+    );
+    let cap_ascii_vec = native.thread_piece_cache().borrow().symbols.capacity();
+    assert!(
+        cap_ascii_vec <= MERGE_SCRATCH_SYMBOLS,
+        "merge_raw_ascii_or_mixed_vec kept {cap_ascii_vec} symbols"
+    );
+
+    // 3. `merge_raw_bytes` long-ASCII road and `merge` (`merge_chars`) directly.
+    let chars = native.chars.as_deref().expect("sentencepiece chars");
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+    chars.merge_raw_bytes(long_ascii.as_bytes(), &mut scratch, &mut out);
+    assert_eq!(out, exp_ascii);
+    assert!(
+        scratch.capacity() <= MERGE_SCRATCH_SYMBOLS,
+        "merge_raw_bytes long-ASCII kept {} symbols",
+        scratch.capacity()
+    );
+
+    out.clear();
+    chars.merge(&long_cjk, &mut scratch, &mut out);
+    assert!(
+        scratch.capacity() <= MERGE_SCRATCH_SYMBOLS,
+        "merge (merge_chars) kept {} symbols",
+        scratch.capacity()
+    );
+}
+
 /// A greedy class run before a character that never comes used to cost half
 /// the square of the run's length: each start inside the run scanned to its
 /// end and failed, and the search moved on by one character. Over the
