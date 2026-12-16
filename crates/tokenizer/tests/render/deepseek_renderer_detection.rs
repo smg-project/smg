@@ -234,6 +234,33 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_v4_developer_message_with_tools_renders_as_a_system_message() {
+        // The developer message is rewritten to a system message and the tools
+        // are attached to that same (already owned) conversation.
+        let (_tmp, tok) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
+        let tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let tools = vec![json!({
+            "type": "function",
+            "function": { "name": "ping", "description": "ping", "parameters": {} }
+        })];
+        let render = |role: &str| {
+            let messages = vec![
+                json!({ "role": role, "content": "Be concise." }),
+                json!({ "role": "user", "content": "Hi" }),
+            ];
+            let params = ChatTemplateParams {
+                tools: Some(&tools),
+                add_generation_prompt: true,
+                ..Default::default()
+            };
+            tokenizer.apply_chat_template(&messages, params).unwrap()
+        };
+        let developer = render("developer");
+        assert!(developer.contains("ping"), "tool not attached: {developer}");
+        assert_eq!(developer, render("system"));
+    }
+
+    #[test]
     fn deepseek_renderers_report_thinking_introspection() {
         // V3.2 / V4 inject `<think>` in the prefill when thinking is on, and
         // gate thinking on the `thinking` kwarg. The trait methods must

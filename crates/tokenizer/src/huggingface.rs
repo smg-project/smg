@@ -4713,17 +4713,24 @@ fn inject_tools_into_messages(
         return None;
     }
     let mut owned: Vec<serde_json::Value> = messages.to_vec();
-    let first_role = owned
+    attach_tools(&mut owned, tools);
+    Some(owned)
+}
+
+/// Attaches `tools` to the first system message of `messages` in place,
+/// inserting an empty system message first when the conversation does not
+/// open with one.
+fn attach_tools(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Value]) {
+    let first_role = messages
         .first()
         .and_then(|m| m.get("role"))
         .and_then(|r| r.as_str());
     if first_role != Some("system") {
-        owned.insert(0, serde_json::json!({ "role": "system", "content": "" }));
+        messages.insert(0, serde_json::json!({ "role": "system", "content": "" }));
     }
-    if let Some(obj) = owned[0].as_object_mut() {
+    if let Some(obj) = messages[0].as_object_mut() {
         obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
     }
-    Some(owned)
 }
 
 fn apply_deepseek_v32(
@@ -4809,8 +4816,10 @@ fn apply_deepseek_v4(
         Some(normalized) => Cow::Owned(normalized),
         None => Cow::Borrowed(messages),
     };
-    if let Some(with_tools) = inject_tools_into_messages(&msgs, params.tools) {
-        msgs = Cow::Owned(with_tools);
+    if let Some(tools) = params.tools.filter(|tools| !tools.is_empty()) {
+        // In place: `to_mut` copies once when the conversation is still
+        // borrowed and not at all when normalization already owns it.
+        attach_tools(msgs.to_mut(), tools);
     }
     if let Some(format) = deepseek_api_response_format(params) {
         let msgs = msgs.to_mut();
