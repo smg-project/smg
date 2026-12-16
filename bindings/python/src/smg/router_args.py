@@ -2936,8 +2936,10 @@ class RouterArgs:
             "the prompt DeepSeek's API serves) and the chat template otherwise; `encoder` "
             "requires the encoder; `template` renders through the chat template (--chat-template "
             "or the checkpoint's). Under `auto`, --chat-template does not reach a checkpoint the "
-            "encoder renders. One choice for every model the gateway loads: `encoder` refuses a "
-            "model without an encoder and `template` one without a template",
+            "encoder renders, except Kimi K2.5, whose encoder renders through it, and GLM-5.3, "
+            "whose encoder renders only GLM-5.3's own template (another one renders as given). "
+            "One choice for every model the gateway loads: `encoder` refuses a model without an "
+            "encoder and `template` one without a template",
         )
         tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",

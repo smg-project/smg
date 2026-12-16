@@ -614,7 +614,9 @@ pub struct RouterConfig {
     /// prompt DeepSeek's API serves), always the encoder (`encoder`), or the
     /// Jinja chat template (`template`, the checkpoint's or `chat_template`).
     /// Under `auto`, `chat_template` does not reach a checkpoint the encoder
-    /// renders.
+    /// renders, except Kimi K2.5, whose encoder renders through it, and
+    /// GLM-5.3, whose encoder renders only GLM-5.3's own template (another
+    /// one renders as given).
     #[serde(default)]
     pub chat_renderer: ChatRenderer,
     /// Alias → canonical model ID map. At worker creation, every alias whose
