@@ -509,6 +509,19 @@ impl MetaspaceStream {
         self.fast_limit = active_limit(self.skip_special_tokens);
         true
     }
+
+    /// The last kept token in `ids[..end]`, as `(position, table_index)`.
+    #[inline]
+    fn prev_kept(&self, ids: &[TokenIdType], end: usize) -> Option<(usize, usize)> {
+        let mut pos = end;
+        while pos > 0 {
+            pos -= 1;
+            if let Some(index) = self.table.kept(ids[pos], self.skip_special_tokens) {
+                return Some((pos, index));
+            }
+        }
+        None
+    }
 }
 
 impl IncrementalDecoder for MetaspaceStream {
@@ -552,23 +565,43 @@ impl IncrementalDecoder for MetaspaceStream {
     /// held in `pending` and released once a generated token settles it (or on
     /// `finish` after at least one generated token); otherwise the seed is
     /// prompt context and only `seen_kept` carries forward.
+    ///
+    /// Both facts live at the tail of `ids`: scanning backward finds the last
+    /// kept token and whether any kept token precedes it (choosing `later` vs
+    /// `first`), continuing further back only while the piece is empty. Plain
+    /// tails finish in two lookups without touching `self.table.text`; the
+    /// whole seed is rendered only when the last non-empty piece ends in
+    /// U+FFFD.
     #[cold]
     #[inline(never)]
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         let mut seen_kept = false;
         let mut ends_fffd = false;
-        for &id in ids {
-            let Some(index) = self.table.kept(id, self.skip_special_tokens) else {
-                continue;
-            };
-            let piece = if seen_kept {
-                self.table.later_text(self.table.later[index])
-            } else {
-                seen_kept = true;
-                self.table.text_of(self.table.first[index])
-            };
-            if !piece.is_empty() {
-                ends_fffd = piece.ends_with('\u{FFFD}');
+        if let Some((mut pos, mut index)) = self.prev_kept(ids, ids.len()) {
+            seen_kept = true;
+            loop {
+                match self.prev_kept(ids, pos) {
+                    Some((prev_pos, prev_index)) => {
+                        let entry = self.table.later[index];
+                        if entry.flag().wrapping_sub(TEXT_PLAIN)
+                            < active_limit(self.skip_special_tokens)
+                        {
+                            break;
+                        }
+                        let piece = self.table.later_text(entry);
+                        if !piece.is_empty() {
+                            ends_fffd = piece.ends_with('\u{FFFD}');
+                            break;
+                        }
+                        pos = prev_pos;
+                        index = prev_index;
+                    }
+                    None => {
+                        let piece = self.table.text_of(self.table.first[index]);
+                        ends_fffd = piece.ends_with('\u{FFFD}');
+                        break;
+                    }
+                }
             }
         }
         self.seen_kept = seen_kept;
