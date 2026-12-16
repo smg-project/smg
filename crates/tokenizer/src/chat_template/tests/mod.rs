@@ -3624,3 +3624,52 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         "<system>[Be terse.]{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"Be terse.\"}]}",
     );
 }
+
+/// Kanana 2's template switches its `thinking_mode` with words of its own:
+/// `no_think`, its default, writes an empty thought, and `auto` or any other
+/// word opens one, MiniMax M3's `disabled` included. A request whose thinking
+/// is switched off (`thinking.type: disabled`) gets the template's own off
+/// word, so its prompt closes the thought as the parser reads it. MiniMax M3's
+/// template closes its thought for its own `disabled`, and keeps it.
+#[test]
+fn a_thinking_mode_switched_off_takes_the_template_s_own_off_word() {
+    let messages = [serde_json::json!({"role": "user", "content": "q"})];
+    let render = |state: &ChatTemplateState, thinking: Option<bool>, kwargs: serde_json::Value| {
+        let kwargs: HashMap<String, serde_json::Value> = serde_json::from_value(kwargs).unwrap();
+        state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    thinking,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let kanana = ChatTemplateState::new(Some(
+        include_str!("../../../tests/fixtures/kanana2/chat_template.jinja").to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        kanana.thinking_key_name(),
+        Some(ThinkingKeyName::ThinkingMode)
+    );
+    let off = render(&kanana, Some(false), serde_json::json!({}));
+    assert!(
+        off.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+        "{off:?}"
+    );
+    let on = render(&kanana, Some(true), serde_json::json!({}));
+    assert!(on.ends_with("<|im_start|>assistant\n<think>\n"), "{on:?}");
+
+    let m3 = ChatTemplateState::new(Some(
+        include_str!("../../../tests/fixtures/minimax_m3/chat_template.jinja").to_string(),
+    ))
+    .unwrap();
+    assert_eq!(
+        render(&m3, Some(false), serde_json::json!({})),
+        render(&m3, None, serde_json::json!({"thinking_mode": "disabled"}))
+    );
+}
