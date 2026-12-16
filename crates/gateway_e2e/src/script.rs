@@ -99,9 +99,26 @@ pub struct Seen {
     /// Decision origin summary when under a controller or with `explain.sample`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<Trace>,
-    /// The gateway's metrics page once the script has ended.
+    /// The first gateway's metrics page once the script has ended.
     #[serde(skip)]
     pub metrics: Vec<Sample>,
+    /// Every other program's metrics page once the script has ended, by name.
+    #[serde(skip)]
+    pub metrics_of: BTreeMap<String, Vec<Sample>>,
+    /// The gateways' names, in the cell's order.
+    #[serde(skip)]
+    pub gateways: Vec<String>,
+}
+
+impl Seen {
+    /// The metrics page of `name`.
+    pub fn page(&self, name: &str) -> Option<&[Sample]> {
+        if self.gateways.first().map(String::as_str) == Some(name) {
+            Some(&self.metrics)
+        } else {
+            self.metrics_of.get(name).map(Vec::as_slice)
+        }
+    }
 }
 
 /// Runs the cell's script against its bed, draining open requests on any exit.
@@ -219,7 +236,23 @@ async fn finish_seen(
             .insert(worker.name.clone(), gateways_share(&worker.name, all, own)?);
         seen.own.insert(worker.name.clone(), own);
     }
-    seen.metrics = page_beside(open, client, bed).await?;
+    let gateways = bed.gateway_names();
+    if gateways.is_empty() {
+        bail!("the bed has no gateway");
+    }
+    seen.gateways = gateways.clone();
+    for (index, name) in gateways.iter().enumerate() {
+        let page = page_beside(open, client, bed, Some(name)).await?;
+        if index == 0 {
+            seen.metrics = page;
+        } else {
+            seen.metrics_of.insert(name.clone(), page);
+        }
+    }
+    if let Some(controller) = bed.controller_name().map(str::to_string) {
+        let page = page_beside(open, client, bed, Some(&controller)).await?;
+        seen.metrics_of.insert(controller, page);
+    }
     Ok(())
 }
 
@@ -285,13 +318,15 @@ async fn beside_open<T>(
     }
 }
 
-/// The gateway's metrics page, read beside the open requests.
+/// The metrics page of `of`, or of the first gateway where none is named,
+/// read beside the open requests.
 async fn page_beside(
     open: &mut JoinSet<Result<()>>,
     client: &Client,
     bed: &Bed,
+    of: Option<&str>,
 ) -> Result<Vec<Sample>> {
-    let page = beside_open(open, http::get_text(client, bed.metrics_page(None)?)).await??;
+    let page = beside_open(open, http::get_text(client, bed.metrics_page(of)?)).await??;
     Ok(metrics::parse(&page))
 }
 

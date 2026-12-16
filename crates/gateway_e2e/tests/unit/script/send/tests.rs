@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bed::tests::{hanging_up, serving, with_admin},
+    bed::tests::{add_gateway, hanging_up, serving, with_admin},
     script::tests::bed,
 };
 
@@ -36,12 +36,12 @@ fn the_chat_the_harness_writes_holds_a_prompt_of_the_tokens_asked() {
 
 #[test]
 fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
-    let bed = bed();
+    let one = bed();
     let client = http::client().unwrap();
     let send = |text: &str| -> SendStep { serde_yaml::from_str(text).unwrap() };
     let built = |text: &str| -> Vec<reqwest::Request> {
         let mut receipts = Receipts::default();
-        requests(&send(text), &bed, &client, &mut receipts)
+        requests(&send(text), &one, &client, &mut receipts)
             .unwrap()
             .into_iter()
             .map(|(_, request)| request.build().unwrap())
@@ -68,7 +68,37 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     assert_eq!(body, br#"{"prompt":"0"}"#);
     assert!(requests(
         &send("{ as: lost, to: gone }"),
-        &bed,
+        &one,
+        &client,
+        &mut Receipts::default()
+    )
+    .is_err());
+
+    let mut two = bed();
+    add_gateway(
+        &mut two,
+        "g2",
+        "http://127.0.0.1:7100",
+        "http://127.0.0.1:7101/metrics",
+    );
+    let (_, via_g2) = requests(
+        &send("{ as: second, via: g2 }"),
+        &two,
+        &client,
+        &mut Receipts::default(),
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    let via_g2 = via_g2.build().unwrap();
+    assert_eq!(
+        via_g2.url().as_str(),
+        "http://127.0.0.1:7100/v1/chat/completions"
+    );
+    assert!(requests(
+        &send("{ as: lost, via: gone }"),
+        &two,
         &client,
         &mut Receipts::default()
     )

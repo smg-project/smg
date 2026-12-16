@@ -499,3 +499,43 @@ fn shared_echoed_id_does_not_merge_receipts_or_pass_attempts() {
     assert_eq!(seen.receipts.attempts(&seen.receipts.sent[0].id), 1);
     assert_eq!(seen.receipts.attempts(&seen.receipts.sent[1].id), 1);
 }
+
+#[test]
+fn a_metric_with_of_reads_the_named_program_or_each_gateway_alone() {
+    let seen = Seen {
+        gateways: vec!["g1".to_string(), "g2".to_string()],
+        metrics: metrics::parse("smg_picks 2\nsmg_sheds 1\n"),
+        metrics_of: BTreeMap::from([
+            (
+                "g2".to_string(),
+                metrics::parse("smg_picks 1\nsmg_sheds 1\n"),
+            ),
+            ("lead".to_string(), metrics::parse("smg_sheds 2\n")),
+        ]),
+        ..Seen::default()
+    };
+    let held = findings_of(
+        &seen,
+        "
+  - metric: { of: g1, name: smg_picks, is: 2 }
+  - metric: { of: g2, name: smg_picks, is: 1 }
+  - metric: { of: each, name: smg_sheds, is: 1 }
+  - metric: { of: lead, name: smg_sheds, is: 2 }
+",
+    );
+    assert_eq!(held, Vec::<String>::new());
+    let wrong = findings_of(
+        &seen,
+        "
+  - metric: { of: each, name: smg_picks, is: 2 }
+  - metric: { of: gone, name: smg_picks, is: 1 }
+",
+    );
+    assert_eq!(
+        wrong,
+        [
+            "`g2`: smg_picks{} reads 1, where the cell expects 2",
+            "`gone`: no metrics page was read",
+        ]
+    );
+}

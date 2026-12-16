@@ -216,4 +216,90 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         findings[0].starts_with("the rules finished no reading at rest"),
         "{findings:?}"
     );
+    let broken = || ready(Err::<Vec<Sample>, _>(anyhow::anyhow!("connection refused")));
+    assert_eq!(
+        settle(pending(), broken, rules).await.0,
+        ["the rules could not read the bed at rest: connection refused"]
+    );
+}
+
+#[test]
+fn two_gateways_count_their_own_sends_and_share_booked_workers_at_rest() {
+    let cell = crate::cell::parse(
+        "
+shows: Two gateways.
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+workers: [{ name: a }, { name: b }]
+script:
+  - send: { as: first, via: g1, count: 2 }
+  - send: { as: second, via: g2, count: 3 }
+  - send: { as: default, count: 1 }
+  - send: { as: direct, to: a, count: 4 }
+expect:
+  - answers: { of: first, status: 200 }
+  - answers: { of: second, status: 200 }
+  - answers: { of: default, status: 200 }
+  - answers: { of: direct, status: 200 }
+",
+    )
+    .unwrap();
+    let sent = sent_by_gateway(&cell);
+    assert_eq!(sent.get("g1"), Some(&3));
+    assert_eq!(sent.get("g2"), Some(&3));
+
+    // `g1` booked worker `a`, `g2` booked worker `b`; both answered their own sends.
+    let read = AtRest {
+        booked: vec![
+            series(BOOKED, "worker", "http://127.0.0.1:1"),
+            series(BOOKED, "worker", "http://127.0.0.1:2"),
+        ],
+        gateways: vec![
+            (
+                "g1".to_string(),
+                vec![
+                    sample(BOOKED, &[("worker", "http://127.0.0.1:1")], 0.0),
+                    sample(HELD, &[("admission", "gate")], 0.0),
+                    sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 3.0),
+                ],
+            ),
+            (
+                "g2".to_string(),
+                vec![
+                    sample(BOOKED, &[("worker", "http://127.0.0.1:2")], 0.0),
+                    sample(HELD, &[("admission", "gate")], 0.0),
+                    sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 3.0),
+                ],
+            ),
+        ],
+        controller: Some((
+            "lead".to_string(),
+            vec![sample(HELD, &[("admission", "gate")], 0.0)],
+        )),
+    };
+    let holds = [series(HELD, "admission", "gate")];
+    assert_eq!(rules_at_rest(&read, &holds, &sent), Vec::<String>::new());
+
+    // A count short on `g2` and a held ticket on `lead` each produce a finding named by program.
+    let mut broken = read;
+    broken.gateways[1].1[2].value = 2.0;
+    broken.controller.as_mut().unwrap().1[0].value = 1.0;
+    let findings = rules_at_rest(&broken, &holds, &sent);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: metrics add up:"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].starts_with("`lead`: nothing held at rest:"),
+        "{findings:?}"
+    );
+
+    // A missing series on `lead` uses neutral wording rather than naming a gateway.
+    broken.gateways[1].1[2].value = 3.0;
+    broken.controller.as_mut().unwrap().1.clear();
+    assert_eq!(
+        rules_at_rest(&broken, &holds, &sent),
+        ["`lead`: nothing held at rest: the page shows no `smg_policy_admission_held` of admission `gate`"]
+    );
 }
