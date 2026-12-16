@@ -1796,10 +1796,13 @@ impl SplitTaps {
             }));
             split.wide = wide;
         }
-        // Whole taps of every width pass and split taps over three or four
-        // channels up to `SPLIT_FOURS_MAX_GROUPS` groups read `fours`; longer
-        // split kernels loop with `G = 0` and leave `fours` empty.
-        if split.whole || (C != 1 && split.pairs / 2 <= SPLIT_FOURS_MAX_GROUPS) {
+        // Whole taps over one channel up to four sixteens (`h_near_levels`),
+        // and whole or split taps over three or four channels up to
+        // `SPLIT_FOURS_MAX_GROUPS` groups (`h_whole_fours` / `h_split_fours`),
+        // read `fours`; longer kernels leave it empty.
+        if (C == 1 && split.whole && split.pairs / 8 <= 4)
+            || (C != 1 && split.pairs / 2 <= SPLIT_FOURS_MAX_GROUPS)
+        {
             split.fours = four_starts::<C>(&kernel.bounds);
         }
         split
