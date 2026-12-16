@@ -342,7 +342,8 @@ impl RequestEnd {
     /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
     /// that streams states it ahead of its end's report. The least time
     /// stated stands, at least one microsecond and saturating at `u32::MAX`.
-    /// A zero span states none, and the end carrying one spans `read_at`.
+    /// A zero span states none; an end carrying a stated time falls no
+    /// earlier than `read_at`.
     /// An end with no outcome reported, a client that left, is a cancel
     /// that carries it and none of the stated tokens.
     ///

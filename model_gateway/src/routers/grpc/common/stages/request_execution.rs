@@ -999,10 +999,15 @@ fn pd_batch_refusal(
 /// unsent.
 // Out of line: a batch of a classic answer never comes here.
 #[inline(never)]
-fn batch_decode_sent(behind: &mut Option<DecodeBehindPrefill<'_>>, workers: &WorkerSelection) {
-    if let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) {
-        behind.guards.map_decode(|ahead| decode.sent(ahead));
-    }
+fn batch_decode_sent(
+    behind: &mut Option<DecodeBehindPrefill<'_>>,
+    workers: &WorkerSelection,
+) -> Option<Instant> {
+    let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) else {
+        return None;
+    };
+    behind.guards.map_decode(|ahead| decode.sent(ahead));
+    Some(Instant::now())
 }
 
 /// Dispatch one disaggregated request in its runtime's shape.
@@ -1670,6 +1675,7 @@ pub(super) async fn execute_batch_dispatch(
     // made ahead of it ([`batch_decode_sent`]). A classic answer's send
     // says nothing and asks nothing here: its sub-requests make their
     // refusals as before.
+    let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
         ExecutionPlanKind::Single => (
             requests.iter().map(|_| None).collect(),
@@ -1682,7 +1688,9 @@ pub(super) async fn execute_batch_dispatch(
             if let Some(load) = prefill_guard.as_ref() {
                 load.ahead_of_its_send(|| -> Result<(), Response> {
                     pd_batch_refusal(&requests, workers, language_model_reads_grids)?;
-                    batch_decode_sent(behind, workers);
+                    if let Some(sent_at) = batch_decode_sent(behind, workers) {
+                        decode_dispatched_at = sent_at;
+                    }
                     Ok(())
                 })?;
             }
@@ -1729,7 +1737,7 @@ pub(super) async fn execute_batch_dispatch(
                             &mut clients,
                             workers,
                             model,
-                            SubRequestLoad(load, count, dispatched_at),
+                            SubRequestLoad(load, count, decode_dispatched_at),
                             ledger,
                             None, // the room as minted: no sticky prefill rank
                             None, // no encode dispatch on this path
@@ -8732,6 +8740,313 @@ pub(crate) mod tests {
         assert!(
             matches!(ttfts[..], [ttft] if ttft >= 1_000_000),
             "expected shared outcome TTFT from batch dispatch (>= 1s), heard {ttfts:?}"
+        );
+    }
+
+    /// A behind-prefill sequential PD batch placed by Grand Central anchors shared TTFT
+    /// at or after `batch_decode_sent` so `ttft_micros` never exceeds `duration_micros`.
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded test fixture; mock engine task is explicitly aborted"
+    )]
+    async fn a_behind_prefill_pd_batch_times_ttft_at_or_after_its_decode_send() {
+        use std::sync::Mutex;
+
+        use mock_worker::{
+            config::{Config as MockConfig, SchedulerWire},
+            grpc::serve_with_listener,
+            overrides::fresh_for_port,
+        };
+        use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::{Candidate, RequestFacts, Scorer, TieBand},
+            stages::{Lifecycle, StageRegistry},
+            tracking::{EventSet, Lease, Outcome, Side, TransportClass},
+        };
+        use smg_grpc_client::{
+            vllm_proto::{
+                generate_request::Input, GenerateRequest, SamplingParams, TokenizedInput,
+            },
+            VllmEngineClient,
+        };
+        use tokio::net::TcpListener;
+
+        use crate::{
+            config::types::PolicyConfig,
+            policies::PolicyRegistry,
+            routers::{
+                common::{
+                    pair_index::PdWire,
+                    placement::{
+                        select_pair, tests::engine_on, PipelinePin, PlacementInputs, Stated,
+                        WireConstraint,
+                    },
+                    prefill_admission::hold_unbounded,
+                    snapshot::{WorkerRegistry, WorkerRegistryExt},
+                },
+                grpc::{
+                    backend_client::BackendClient,
+                    client::GrpcClient,
+                    common::stages::{
+                        cache_partition::CachePartitionDemand,
+                        worker_selection::{WorkerSelectionMode, WorkerSelectionStage},
+                        ContextRequirements,
+                    },
+                    context::{LoadGuards, RoutingSnapshot},
+                },
+            },
+        };
+
+        #[derive(Debug)]
+        struct HearsOutcomes(Arc<Mutex<Vec<Outcome>>>);
+
+        impl Scorer for HearsOutcomes {
+            fn name(&self) -> &'static str {
+                "batch_outcomes"
+            }
+
+            fn score(
+                &self,
+                _: &RequestFacts<'_>,
+                _: &[Candidate],
+                _: &[u32],
+                out: &mut [f32],
+            ) -> TieBand {
+                out.fill(0.0);
+                TieBand::NORMALIZED
+            }
+        }
+
+        impl Lifecycle for HearsOutcomes {
+            fn hears(&self) -> EventSet {
+                EventSet::LEASE
+            }
+
+            fn on_completed(&self, _: &Lease, outcome: &Outcome) {
+                self.0.lock().expect("the stage heard").push(*outcome);
+            }
+        }
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&heard);
+        let mut stages = StageRegistry::builtin();
+        stages
+            .scorer("batch_outcomes", move || {
+                Box::new(HearsOutcomes(Arc::clone(&kept)))
+            })
+            .expect("a free name");
+        let mut document =
+            PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+        document.generation = 1;
+        let decode_profile = document.profiles.get_mut("decode").expect("decode profile");
+        decode_profile.score = vec!["batch_outcomes".into()];
+        decode_profile.pick = "best".into();
+        let spec = AppliedSpec::validate_in(&document, &stages, &[]).expect("valid");
+        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        engine_on(&policies, spec);
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let side = |url, worker_type| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new("m"))
+                    .worker_type(worker_type)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .build(),
+            )
+        };
+        registry
+            .register(side("grpc://p:30001", WorkerType::Prefill))
+            .expect("register prefill");
+        registry
+            .register(side("grpc://d:30002", WorkerType::Decode))
+            .expect("register decode");
+        let pairs = registry
+            .get_routing_snapshot("m")
+            .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
+        let pair = select_pair(
+            &registry,
+            &policies,
+            "m",
+            &pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("places pair");
+        let ((prefill, decode), ahead) = hold_unbounded(
+            pair,
+            None,
+            |pair| &pair.prefill,
+            |pair| {
+                let (prefill, unsent, count) = pair.prefill.unsent();
+                ((prefill, pair.decode), unsent, count)
+            },
+        );
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill,
+            decode,
+            runtime_type: RuntimeType::Vllm,
+        };
+        assert!(
+            workers.decode().is_some_and(Placed::owed_behind_prefill),
+            "grand central pair decodes are owed behind prefill"
+        );
+        let mut guards = LoadGuards::behind_prefill(&workers, None, 2);
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::clone(&policies),
+            WorkerSelectionMode::PrefillDecode,
+            None,
+        );
+        let routing = RoutingSnapshot {
+            context_requirements: ContextRequirements::default(),
+            routing_text: None,
+            prefill_image_prefix: None,
+            rid: None,
+            cache_namespace: None,
+            needs_vision: false,
+            decode_needs_vision: false,
+            language_model_reads_grids: false,
+            cache_partition: CachePartitionDemand::default(),
+            runtime_pin: None,
+        };
+        let wire = WireConstraint {
+            runtime: RuntimeType::Vllm,
+            connection: ConnectionMode::Grpc,
+            requires_media_refs: false,
+            pipeline: PipelinePin::Any,
+            hints: false,
+            detail: false,
+        };
+        let mut moved = None;
+        let mut behind = Some(DecodeBehindPrefill {
+            stage: &stage,
+            model_id: "m",
+            routing: &routing,
+            headers: None,
+            wire,
+            tried: &[],
+            guards: &mut guards,
+            moved: &mut moved,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock worker");
+        let port = listener.local_addr().expect("mock worker address").port();
+        let config = Arc::new(MockConfig {
+            admin_port: None,
+            host: "127.0.0.1".to_owned(),
+            http_base_port: 0,
+            http_count: 0,
+            grpc_base_port: port,
+            grpc_count: 1,
+            grpc_wire: SchedulerWire::Vllm,
+            zmq_handshake: None,
+            zmq_count: 0,
+            zmq_start_index: 0,
+            model_id: "m".to_owned(),
+            tokenizer_path: "m".to_owned(),
+            gen_delay: Duration::ZERO,
+            output_tokens: 2,
+            realistic: false,
+            ..MockConfig::default()
+        });
+        fresh_for_port(port);
+        let engine = tokio::spawn(serve_with_listener(config, listener));
+        let url = format!("http://127.0.0.1:{port}");
+        let vllm = VllmEngineClient::connect(&url)
+            .await
+            .expect("connect mock vllm");
+        let client = BackendClient::Grpc(GrpcClient::Vllm(vllm));
+        let clients = ClientSelection::Disaggregated {
+            prefill: client.clone(),
+            decode: client,
+        };
+        let req = |id: &str| {
+            ProtoGenerateRequest::Vllm(Box::new(GenerateRequest {
+                request_id: id.to_owned(),
+                stream: true,
+                input: Some(Input::Tokenized(TokenizedInput {
+                    original_text: "hi".to_owned(),
+                    input_ids: vec![1, 2],
+                })),
+                sampling_params: Some(SamplingParams {
+                    max_tokens: Some(4),
+                    n: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        };
+        // Simulate plan dispatch taken ahead of `batch_decode_sent`.
+        let dispatched_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a second of uptime");
+        let mut batch = execute_batch_dispatch(
+            ExecutionPlanKind::PrefillDecode,
+            vec![req("bp-0"), req("bp-1")],
+            &clients,
+            &workers,
+            "m",
+            Some(ahead),
+            &AttemptLedger::default(),
+            dispatched_at,
+            &CacheSessionHeaders::new(None),
+            &mut behind,
+            false,
+        )
+        .await
+        .expect("batch dispatches");
+        assert!(behind.is_none(), "batch_decode_sent consumed behind");
+        let decode_end = workers.decode_end(Some(&guards));
+        batch.report_through(decode_end);
+        let ExecutionResult::Batch { results } = &mut batch else {
+            panic!("a batch");
+        };
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let ExecutionResult::PrefillDecode { decode, .. } = result else {
+                panic!("a PD sub-result");
+            };
+            let mut output = false;
+            while let Some(item) = decode.next().await {
+                output |= item
+                    .expect("each decode streams clean")
+                    .carries_output_tokens();
+            }
+            assert!(output, "each prompt decodes an output token");
+        }
+        drop((batch, guards));
+        engine.abort();
+        let outcomes = heard.lock().expect("the stage heard").clone();
+        let decode = outcomes
+            .iter()
+            .find(|outcome| outcome.side == Side::Decode)
+            .copied()
+            .expect("decode outcome recorded");
+        assert_eq!(
+            (decode.class, decode.status),
+            (TransportClass::Ok, 200),
+            "decode outcome {decode:?}"
+        );
+        assert!(decode.ttft_micros > 0, "decode outcome {decode:?}");
+        assert!(
+            decode.ttft_micros <= decode.duration_micros,
+            "behind-prefill PD batch ttft {} > duration {}",
+            decode.ttft_micros,
+            decode.duration_micros
         );
     }
 

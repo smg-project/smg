@@ -801,7 +801,8 @@ impl SideEnd {
     /// ([`Outcome::reported`]); the clock is read here. The outcome is said
     /// once the side and every handle are gone, as [`Placement::ended`] says
     /// one, with the side, the serving worker and the span from the side's
-    /// dispatch to this report written over the holder's. A send never said
+    /// dispatch to this report (or to a later stated first-token read)
+    /// written over the holder's. A send never said
     /// is said first; a pair's prefill reported so is held back as a sent
     /// one, so its chosen decode may still be sent or asked again. A later
     /// report writes an earlier one over, with its own instant.
