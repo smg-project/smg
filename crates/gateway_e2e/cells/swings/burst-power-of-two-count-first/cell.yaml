@@ -1,0 +1,49 @@
+shows: Under a power-of-two-count-first profile a burst of forty sent at once gives none to the worker holding forty in flight, though its score is the lowest.
+
+workers:
+  # Answers each request after a minute: what it takes stays in flight
+  # for the cell's whole length.
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: a
+  - name: b
+
+script:
+  # a and b state they are overloaded, so the forty requests held open go
+  # to slow.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: slow, waiting: 0 }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
+  - send: { as: hold, count: 40, open: true }
+  # 100 running each, under the overload thresholds: by score alone slow,
+  # with its 40, is the lighter of any pair it is drawn in.
+  - state_load: { worker: a, load: { num_running_reqs: 100, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 100, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 100, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 100, waiting: 0 }
+  - wait: { ms: 200 }
+  - send: { as: burst, count: 40, at_once: true }
+
+expect:
+  # slow wins a draw only against a worker with 40 in flight, and a and b
+  # hold at most 39 of the burst while one is decided. A pick by score
+  # alone would give slow about 27 of 40. a and b each win about half; 7
+  # lies over four standard deviations below 20.
+  - answers:
+      of: burst
+      status: 200
+      worker: { slow: 0, a: { min: 7 }, b: { min: 7 } }
+  - received: { slow: 40, a: { min: 7 }, b: { min: 7 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 80

@@ -23,10 +23,9 @@ fn replica() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     (store, objects)
 }
 
-/// Takes the lead under `term`, as the election's take does.
+/// Takes the lead under `term` through the election's take.
 fn leads(store: &MemoryStore, term: u64) {
-    store.lead_taken();
-    store.set_term(term);
+    assert!(taken(store, term), "the log follows no term yet");
 }
 
 /// Whether request `id`, decided at `at` under the store's term, passes

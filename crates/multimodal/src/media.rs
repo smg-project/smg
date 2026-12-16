@@ -7179,9 +7179,13 @@ pub(crate) fn apply_transparency(
     }
     let flattened = match policy {
         TransparencyPolicy::KeepAlpha => return image,
-        TransparencyPolicy::DropAlpha => image.to_rgb8(),
+        TransparencyPolicy::DropAlpha => match &image {
+            image::DynamicImage::ImageLumaA8(la) => drop_luma_a_alpha(la),
+            _ => image.to_rgb8(),
+        },
         TransparencyPolicy::CompositeOverWhite => match &image {
             image::DynamicImage::ImageRgba8(rgba) => composite_over_white(rgba),
+            image::DynamicImage::ImageLumaA8(la) => composite_luma_a_over_white(la),
             other => composite_over_white(&other.to_rgba8()),
         },
     };
@@ -7595,9 +7599,9 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
 )]
 mod blend_avx2 {
     use core::arch::x86_64::{
-        __m256i, _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set1_epi16,
-        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_sub_epi16,
-        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
+        __m256i, _mm256_and_si256, _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_packus_epi16,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
+        _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
     };
 
     /// [`blend_eights`] for the tests, selected as
@@ -7705,6 +7709,64 @@ mod blend_avx2 {
         }
         done
     }
+
+    /// [`blend_luma_a_sixteens`] for the tests, selected as
+    /// [`blend_luma_a_over_white`](super::blend_luma_a_over_white) selects its
+    /// clone: the pixels done on a core with AVX2; zero otherwise.
+    #[cfg(test)]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn luma_a_in_sixteens(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(blend_luma_a_sixteens(pixels, out), {
+            let _ = (pixels, out);
+            0
+        })
+    }
+
+    /// Spreads the first six blended grey levels of each 128-bit half (bytes
+    /// 0, 2, 4, 6, 8, 10) into the first sixteen RGB bytes (pixels 0-4 whole
+    /// and the first byte of pixel 5).
+    const SPREAD_LO: [u8; 32] = [
+        0, 0, 0, 2, 2, 2, 4, 4, 4, 6, 6, 6, 8, 8, 8, 10, 0, 0, 0, 2, 2, 2, 4, 4, 4, 6, 6, 6, 8, 8,
+        8, 10,
+    ];
+
+    /// Spreads the remaining bytes of each half's eight grey levels (the last
+    /// two bytes of pixel 5 and pixels 6-7, in bytes 10, 12, 14) into eight
+    /// RGB bytes at the front of each half.
+    const SPREAD_HI: [u8; 32] = [
+        10, 10, 12, 12, 12, 14, 14, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 10, 10, 12,
+        12, 12, 14, 14, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
+
+    /// The leading whole groups of sixteen `[luma, alpha]` pixels blended over
+    /// white into `out`, three equal RGB bytes a pixel; returns the pixels
+    /// done, leaving fewer than sixteen for the caller.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn blend_luma_a_sixteens(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+        debug_assert_eq!(out.len(), 3 * pixels.len());
+        let (groups, _) = pixels.as_chunks::<16>();
+        let (outs, _) = out.as_chunks_mut::<48>();
+        let lo_byte = _mm256_set1_epi16(0x00ff);
+        let spread_lo: __m256i = bytemuck::must_cast(SPREAD_LO);
+        let spread_hi: __m256i = bytemuck::must_cast(SPREAD_HI);
+        let mut done = 0;
+        for (group, rgb) in groups.iter().zip(outs) {
+            let word: __m256i = bytemuck::must_cast(*group);
+            let luma = _mm256_and_si256(word, lo_byte);
+            let alpha = _mm256_srli_epi16::<8>(word);
+            let blended = over_white(luma, alpha);
+            let [lo0, lo1]: [[u8; 16]; 2] =
+                bytemuck::must_cast(_mm256_shuffle_epi8(blended, spread_lo));
+            let [hi0, hi1]: [[u8; 16]; 2] =
+                bytemuck::must_cast(_mm256_shuffle_epi8(blended, spread_hi));
+            rgb[..16].copy_from_slice(&lo0);
+            rgb[16..24].copy_from_slice(&hi0[..8]);
+            rgb[24..40].copy_from_slice(&lo1);
+            rgb[40..48].copy_from_slice(&hi1[..8]);
+            done += 16;
+        }
+        done
+    }
 }
 
 /// The blend of [`composite_over_white`] on an architecture where the
@@ -7771,6 +7833,130 @@ fn opaque_lead(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
         lead += block.len();
     }
     lead
+}
+
+/// Writes each `[luma, alpha]` pixel composited over opaque white into `out`
+/// (three equal RGB bytes per pixel) via [`OVER_WHITE`].
+#[cfg_attr(
+    all(target_arch = "x86_64", target_feature = "avx2", not(test)),
+    expect(
+        dead_code,
+        reason = "with AVX2 on for all of the build only the tests call this loop"
+    )
+)]
+fn blend_luma_a_by_table(pixels: &[[u8; 2]], out: &mut [u8]) {
+    for (rgb, &[luma, alpha]) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let v = OVER_WHITE[usize::from(alpha)][usize::from(luma)];
+        *rgb = [v, v, v];
+    }
+}
+
+/// The bytes of [`blend_luma_a_by_table`] without the table: exact sixteen-bit
+/// quotient `(sum + 1 + (sum >> 8)) >> 8` for `sum = luma * alpha + 255 * (255 - alpha) + 127`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn blend_luma_a_by_arithmetic(pixels: &[[u8; 2]], out: &mut [u8]) {
+    for (rgb, &[luma, alpha]) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        let a = u16::from(alpha);
+        let sum = u16::from(luma) * a + 255 * (255 - a) + 127;
+        let v = ((sum + 1 + (sum >> 8)) >> 8) as u8;
+        *rgb = [v, v, v];
+    }
+}
+
+/// The blend of [`composite_luma_a_over_white`]: sixteen-pixel AVX2 groups
+/// plus the exact arithmetic tail on AVX2 cores, or [`OVER_WHITE`] without
+/// AVX2.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn blend_luma_a_over_white(pixels: &[[u8; 2]], out: &mut [u8]) {
+    multiversion::target::match_target! {
+        "x86_64+avx2" => {
+            if pixels.len() < 16 {
+                blend_luma_a_by_arithmetic(pixels, out);
+                return;
+            }
+            let done = crate::vision::rgb_runs::avx2::kernel_or_plain!(
+                blend_avx2::blend_luma_a_sixteens(pixels, out),
+                0
+            );
+            let (_, rest) = pixels.split_at(done);
+            let (_, rest_out) = out.split_at_mut(3 * done);
+            blend_luma_a_by_arithmetic(rest, rest_out);
+        },
+        _ => blend_luma_a_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`composite_luma_a_over_white`] on targets without the AVX2
+/// kernel: [`OVER_WHITE`].
+#[cfg(not(target_arch = "x86_64"))]
+fn blend_luma_a_over_white(pixels: &[[u8; 2]], out: &mut [u8]) {
+    blend_luma_a_by_table(pixels, out);
+}
+
+/// Writes the stored grey level (three equal RGB bytes) of leading blocks of
+/// `pixels` whose every pixel has full alpha (255), returning how many pixels
+/// those blocks hold.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn opaque_lead_luma_a(pixels: &[[u8; 2]], out: &mut [u8]) -> usize {
+    let mut lead = 0;
+    for (block, stored) in pixels
+        .chunks(OPAQUE_BLOCK)
+        .zip(out.chunks_mut(3 * OPAQUE_BLOCK))
+    {
+        let [_, alpha] = block
+            .iter()
+            .fold(u16::MAX, |all, px| all & u16::from_ne_bytes(*px))
+            .to_ne_bytes();
+        if alpha != u8::MAX {
+            break;
+        }
+        for (rgb, &[luma, _]) in stored.as_chunks_mut::<3>().0.iter_mut().zip(block) {
+            *rgb = [luma, luma, luma];
+        }
+        lead += block.len();
+    }
+    lead
+}
+
+/// Composite straight-alpha `ImageLumaA8` over opaque white directly into a
+/// pooled `RgbImage` without expanding to `RGBA8`: identical bytes to
+/// `composite_over_white(&la.to_rgba8())` for every `(luma, alpha)` pair.
+fn composite_luma_a_over_white(la: &image::GrayAlphaImage) -> image::RgbImage {
+    let (width, height) = la.dimensions();
+    let (pixels, _) = la.as_raw()[..2 * width as usize * height as usize].as_chunks::<2>();
+    let mut out = buffer_pool::take(3 * pixels.len());
+    let lead = opaque_lead_luma_a(pixels, &mut out);
+    let (_, blended) = pixels.split_at(lead);
+    let (_, rest) = out.split_at_mut(3 * lead);
+    if !blended.is_empty() {
+        blend_luma_a_over_white(blended, rest);
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "out holds exactly width * height * 3 bytes by construction"
+    )]
+    image::RgbImage::from_raw(width, height, out).expect("buffer matches image dimensions")
+}
+
+/// Drop the alpha channel of `ImageLumaA8` directly into a pooled `RgbImage`
+/// without going through `image::DynamicImage::to_rgb8()`.
+fn drop_luma_a_alpha(la: &image::GrayAlphaImage) -> image::RgbImage {
+    let (width, height) = la.dimensions();
+    let (pixels, _) = la.as_raw()[..2 * width as usize * height as usize].as_chunks::<2>();
+    let mut out = buffer_pool::take(3 * pixels.len());
+    for (rgb, &[luma, _]) in out.as_chunks_mut::<3>().0.iter_mut().zip(pixels) {
+        *rgb = [luma, luma, luma];
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "out holds exactly width * height * 3 bytes by construction"
+    )]
+    image::RgbImage::from_raw(width, height, out).expect("buffer matches image dimensions")
 }
 
 /// [`decode_frame_bytes`] for bytes whose header nobody read first.
@@ -7871,7 +8057,11 @@ fn read_image_header(
         } else if transparency == TransparencyPolicy::CompositeOverWhite
             && !matches!(color, image::ColorType::Rgba8 | image::ColorType::Rgba16)
         {
-            // Other alpha layouts first expand to RGBA8 before compositing.
+            // Other alpha layouts are charged as if they expanded to RGBA8
+            // first. `La8` and `La16` do not (`composite_luma_a_over_white`), but
+            // keep the charge: its slack stands in for what `scratch` misses for
+            // them (pinned by
+            // `gray_alpha_and_keyed_16bit_gray_reservations_match_main`).
             pixel_bytes(width, height, 7)
         } else {
             pixel_bytes(width, height, 3)
