@@ -491,7 +491,7 @@ def test_grand_central_off_or_unset_omits_flag(monkeypatch, value):
         monkeypatch.setenv(ENV_GRAND_CENTRAL, value)
 
     assert get_grand_central() == "off"
-    assert "--grand-central" not in Gateway()._build_base_cmd()
+    assert "--grand-central" not in Gateway(port=1, prometheus_port=2)._build_base_cmd()
 
 
 @pytest.mark.parametrize("value", ["on", " ON "])
@@ -500,7 +500,7 @@ def test_grand_central_on_passes_flag_for_every_mode_before_extra_args(monkeypat
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     assert get_grand_central() == "on"
-    cmd = Gateway()._build_base_cmd()
+    cmd = Gateway(port=1, prometheus_port=2)._build_base_cmd()
     assert cmd[cmd.index("--grand-central") + 1] == "on"
 
     seen: list[list[str]] = []
@@ -565,4 +565,4 @@ def test_grand_central_unknown_value_raises(monkeypatch, value):
     with pytest.raises(ValueError, match=f"{ENV_GRAND_CENTRAL}={value!r}"):
         get_grand_central()
     with pytest.raises(ValueError, match=f"{ENV_GRAND_CENTRAL}={value!r}"):
-        Gateway()._build_base_cmd()
+        Gateway(port=1, prometheus_port=2)._build_base_cmd()

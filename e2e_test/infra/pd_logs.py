@@ -47,7 +47,12 @@ def read_logs(log_dir: Path, pattern: str) -> str:
 
 
 def parse_pd_pairs(logs: str) -> list[tuple[str, str]]:
-    """Return ``(prefill, decode)`` URL pairs logged in ``logs``, in order."""
+    """Return ``(prefill, decode)`` URL pairs logged in ``logs``, in order.
+
+    Under Grand Central, the decode URL is the initial placement's; later
+    after-prefill decode moves (``A pair's decode moved behind its prefill``)
+    carry no prefill or request id and are not folded into these pairs.
+    """
     pairs: list[tuple[str, str]] = []
     for raw in logs.splitlines():
         if not any(marker in raw for marker in PD_PAIR_MARKERS):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import logging
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,7 +103,8 @@ def test_pool_survives_losing_one_restarts_victim_on_failure(monkeypatch):
     assert status_waits == [(victim.base_url, "unhealthy"), (victim.base_url, "healthy")]
 
 
-def test_pool_survives_losing_one_does_not_restart_if_stop_fails_while_alive(monkeypatch):
+@pytest.mark.parametrize("alive", [True, False])
+def test_pool_survives_losing_one_does_not_restart_if_stop_fails(monkeypatch, alive):
     sweep = importlib.import_module("router.test_pd_topologies")
     started = False
 
@@ -110,7 +113,7 @@ def test_pool_survives_losing_one_does_not_restart_if_stop_fails_while_alive(mon
             self.base_url = url
 
         def is_alive(self) -> bool:
-            return True
+            return alive
 
         def stop(self) -> None:
             raise RuntimeError("stop failed")
@@ -132,3 +135,94 @@ def test_pool_survives_losing_one_does_not_restart_if_stop_fails_while_alive(mon
         sweep.TestPDTopology()._pool_survives_losing_one(("pd_grpc", "m", None, gateway), "decode")
 
     assert not started
+
+
+def test_pool_survives_losing_one_preserves_placement_failure_when_restart_fails(monkeypatch):
+    sweep = importlib.import_module("router.test_pd_topologies")
+
+    class _DyingOnRestartWorker:
+        def __init__(self, url: str) -> None:
+            self.base_url = url
+            self._alive = True
+
+        def is_alive(self) -> bool:
+            return self._alive
+
+        def stop(self) -> None:
+            self._alive = False
+
+        def start(self, timeout: int = 0) -> None:
+            try:
+                raise OSError("worker process exited")
+            except OSError:
+                raise RuntimeError("worker died during startup") from None
+
+    gateway = SimpleNamespace(
+        prefill_workers=[_DyingOnRestartWorker("http://127.0.0.1:20000")],
+        decode_workers=[
+            _DyingOnRestartWorker("http://127.0.0.1:20001"),
+            _DyingOnRestartWorker("http://127.0.0.1:20002"),
+        ],
+    )
+    monkeypatch.setattr(sweep, "_moriio_holds_memory_of", lambda _role: False)
+    monkeypatch.setattr(sweep, "_wait_for_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sweep, "_pairs_logged", lambda: [])
+    monkeypatch.setattr(sweep, "_ask", lambda *_a, **_kw: None)
+
+    def _fail_pairs(*_a, **_kw):
+        raise AssertionError("router logged 0 PD pair selections")
+
+    monkeypatch.setattr(sweep, "_wait_for_pairs", _fail_pairs)
+
+    with pytest.raises(ExceptionGroup) as exc_info:
+        sweep.TestPDTopology()._pool_survives_losing_one(("pd_http", "m", None, gateway), "decode")
+
+    assert [type(e) for e in exc_info.value.exceptions] == [AssertionError, RuntimeError]
+    formatted = "".join(traceback.format_exception(exc_info.value))
+    assert "0 PD pair selections" in formatted
+    assert "worker died during startup" in formatted
+
+
+def test_pool_survives_losing_one_logs_and_skips_restart_when_victim_outlives_stop(
+    monkeypatch, caplog
+):
+    sweep = importlib.import_module("router.test_pd_topologies")
+    started = False
+
+    class _ImmortalWorker:
+        def __init__(self, url: str) -> None:
+            self.base_url = url
+
+        def is_alive(self) -> bool:
+            return True
+
+        def stop(self) -> None:
+            return None
+
+        def start(self, timeout: int = 0) -> None:
+            nonlocal started
+            started = True
+
+    victim = _ImmortalWorker("grpc://127.0.0.1:20002")
+    gateway = SimpleNamespace(
+        prefill_workers=[_ImmortalWorker("grpc://127.0.0.1:20000")],
+        decode_workers=[_ImmortalWorker("grpc://127.0.0.1:20001"), victim],
+    )
+    monkeypatch.setattr(sweep, "_moriio_holds_memory_of", lambda _role: False)
+    monkeypatch.setattr(sweep, "_wait_for_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sweep, "_pairs_logged", lambda: [])
+    monkeypatch.setattr(sweep, "_ask", lambda *_a, **_kw: None)
+
+    def _fail_pairs(*_a, **_kw):
+        raise AssertionError("router logged 0 PD pair selections")
+
+    monkeypatch.setattr(sweep, "_wait_for_pairs", _fail_pairs)
+
+    with (
+        caplog.at_level(logging.WARNING, logger=sweep.logger.name),
+        pytest.raises(AssertionError, match="0 PD pair selections"),
+    ):
+        sweep.TestPDTopology()._pool_survives_losing_one(("pd_grpc", "m", None, gateway), "decode")
+
+    assert not started
+    assert f"{victim.base_url} outlived stop(); not restarted" in caplog.text

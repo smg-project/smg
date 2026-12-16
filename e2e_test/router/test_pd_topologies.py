@@ -1003,6 +1003,7 @@ class TestPDTopology:
         peers = {w.base_url for w in workers[:-1]}
 
         stopped = False
+        primary: BaseException | None = None
         try:
             victim.stop()
             stopped = True
@@ -1014,12 +1015,25 @@ class TestPDTopology:
             used = {p for p, _ in pairs} if role == "prefill" else {d for _, d in pairs}
             assert victim.base_url not in used, f"gateway kept routing to the dead {role} worker"
             assert used <= peers, f"unknown {role} workers in placement: {used - peers}"
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             if stopped and not victim.is_alive():
-                victim.start(timeout=_RESTART_TIMEOUT)
-                # start() blocked on the worker's own health; the gateway's monitor
-                # notices within a few of its 1 s intervals.
-                _wait_for_status(gateway, victim.base_url, "healthy", timeout=60.0)
+                try:
+                    victim.start(timeout=_RESTART_TIMEOUT)
+                    # start() blocked on the worker's own health; the gateway's monitor
+                    # notices within a few of its 1 s intervals.
+                    _wait_for_status(gateway, victim.base_url, "healthy", timeout=60.0)
+                except BaseException as cleanup_exc:
+                    if primary is not None:
+                        raise BaseExceptionGroup(
+                            f"{role} pool check failed and victim restart also failed",
+                            [primary, cleanup_exc],
+                        ) from None
+                    raise
+            elif stopped:
+                logger.warning("%s worker %s outlived stop(); not restarted", role, victim.base_url)
         before = len(_pairs_logged())
         count = 4 * len(workers)
         for i in range(count):
