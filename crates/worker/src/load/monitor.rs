@@ -65,11 +65,13 @@
 //! answer is not told to the sink and nothing of it is published; a fetch
 //! that failed is said as one, as at any tick.
 //!
-//! A worker that joins a group whose loop stands is asked at once and not
-//! at the next tick, so it holds a report ahead of that tick. It joins at
-//! its registration or in another worker's place where it is `Ready` by
-//! then, and else at its turn from `Pending` to `Ready`. A worker that
-//! comes back into the ready set is no join: the next tick picks it up.
+//! A gRPC worker's load comes only from the records its stream pushes: no
+//! tick and no join asks it. Another worker that joins a group whose loop
+//! stands is asked at once and not at the next tick, so it holds a report
+//! ahead of that tick. It joins at its registration or in another worker's
+//! place where it is `Ready` by then, and else at its turn from `Pending`
+//! to `Ready`. A worker that comes back into the ready set is no join: the
+//! next tick picks it up.
 //! A worker registered `NotReady`, as one imported from the mesh while
 //! unhealthy, is no join at its first turn to `Ready` either: the next
 //! tick picks it up. The loop runs a tick for the engines of the workers
@@ -2149,8 +2151,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// Ready is still judged by its stream. The next push marks it again.
     ///
     /// A stopped or never-started monitor still accepts pushes
-    /// ([`Self::apply_pushed_load`]). Without one the next start polls the
-    /// worker as one that never pushed. With one the worker can carry an
+    /// ([`Self::apply_pushed_load`]). Without one the worker reads as idle
+    /// until its next push. With one the worker can carry an
     /// overload veto until the next start resets the sink.
     ///
     /// A stop dropped at its first wait puts the event task's handle back.
@@ -2587,13 +2589,17 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// A registration, replacement or turn from `Pending` can come between
     /// ticks. Publish its queued push or start before waking existing loops.
-    /// A new loop asks its workers at its first tick.
+    /// A new loop asks its workers at its first tick; a gRPC worker is not
+    /// asked.
     fn ask_joined(&self, worker: &Arc<dyn Worker>) {
         if worker.status() != WorkerStatus::Ready {
             return;
         }
         if self.loads_wanted(std::slice::from_ref(worker)) {
             self.publish_ready([Arc::clone(worker)], false);
+        }
+        if *worker.connection_mode() == ConnectionMode::Grpc {
+            return;
         }
         let handles = self.group_handles.lock();
         for key in group_keys_for_worker(worker) {
@@ -3893,7 +3899,7 @@ impl OpenFetches {
 
     /// Asks the engines of `workers` at `now`: the poll decision per worker,
     /// and one fetch an engine for its members that their stream does not
-    /// serve.
+    /// serve. A gRPC worker pushes its load on its stream and is never asked.
     fn ask<G: Generation>(
         &mut self,
         monitor: &Arc<WorkerMonitor<G>>,
@@ -3902,23 +3908,16 @@ impl OpenFetches {
         now: Instant,
         workers: &[Arc<dyn Worker>],
     ) {
+        if group_key.connection_mode == ConnectionMode::Grpc {
+            return;
+        }
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
         let version = monitor.classic.as_ref().and_then(|sink| sink.version());
         for engine in polled_engines(workers) {
             // A member asked in another group is asked behind that answer.
             let mut members = self.claims.claim(engine);
             members.retain(|worker| {
-                let mut mode = monitor.sink.poll_mode(worker, now, interval);
-                // A replacement can be polled before eviction drops its predecessor's receipts.
-                if mode != PollMode::Poll && monitor.classic.is_some() {
-                    let reports = monitor.pushed_reports.lock();
-                    if reports
-                        .get(worker.url())
-                        .is_none_or(|file| !file.pushed_by(worker))
-                    {
-                        mode = PollMode::Poll;
-                    }
-                }
+                let mode = monitor.sink.poll_mode(worker, now, interval);
                 monitor
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);
@@ -4029,15 +4028,13 @@ async fn poll_group<G: Generation>(
         return;
     }
 
-    // A worker whose stream pushed a load record on every pushing rank
-    // within the interval is served by that stream: its report, verdicts
-    // and gauges are already current from `apply_pushed_load`, and nothing
-    // here touches its entry. The others are polled: no record ever
-    // (`poll`) or records gone quiet (`fallback`). A worker whose engine
-    // has not answered an earlier tick has no decision at this one, nor
-    // has a worker that took its URL since. The answer that comes is
-    // published for a worker that holds its URL still, and the engine is
-    // asked again behind it.
+    // A gRPC worker is served by its stream alone: its report, verdicts and
+    // gauges are current from `apply_pushed_load`, and nothing here touches
+    // its entry. The others are polled. A worker whose engine has not
+    // answered an earlier tick has no decision at this one, nor has a
+    // worker that took its URL since. The answer that comes is published
+    // for a worker that holds its URL still, and the engine is asked again
+    // behind it.
     if asks {
         // A beat's tick asks the group. A join's asks the engines of the
         // workers that joined and are members of the tick, alone, and is no
@@ -4064,9 +4061,7 @@ async fn poll_group<G: Generation>(
             if joined.is_some() {
                 return;
             }
-            debug!(
-                "Every worker in group {group_key} pushed its load within {interval:?}; no poll"
-            );
+            debug!("No worker in group {group_key} is polled");
         }
     }
 
@@ -5363,6 +5358,22 @@ mod native_loads_tests {
         }
     }
 
+    /// A `Ready` ZMQ worker of `model` whose load read never answers.
+    fn unanswering_worker(url: &str, model: &str) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .model(ModelCard::new(model))
+                .engine_connection(poll_counts::Scripted(Mutex::default()))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    }
+
     /// A gRPC worker of `model` whose connect never returns.
     fn silent_worker(url: &str, model: &str) -> Arc<dyn Worker> {
         Arc::new(
@@ -5389,10 +5400,10 @@ mod native_loads_tests {
     async fn a_stop_ends_a_monitor_that_its_own_polls_keep_past_its_drop() {
         let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
         for (url, model) in [
-            ("grpc://engine-a.invalid:50051", "a"),
-            ("grpc://engine-b.invalid:50051", "b"),
+            ("tcp://engine-a.invalid:5555", "a"),
+            ("tcp://engine-b.invalid:5555", "b"),
         ] {
-            registry.register(silent_worker(url, model)).unwrap();
+            registry.register(unanswering_worker(url, model)).unwrap();
         }
         monitor.start_event_loop();
         // Each group's first poll is out.
@@ -5421,10 +5432,10 @@ mod native_loads_tests {
     async fn a_stop_dropped_at_a_wait_leaves_no_task_running() {
         let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
         for (url, model) in [
-            ("grpc://engine-a.invalid:50051", "a"),
-            ("grpc://engine-b.invalid:50051", "b"),
+            ("tcp://engine-a.invalid:5555", "a"),
+            ("tcp://engine-b.invalid:5555", "b"),
         ] {
-            registry.register(silent_worker(url, model)).unwrap();
+            registry.register(unanswering_worker(url, model)).unwrap();
         }
         monitor.start_event_loop();
         // Each group's first poll is out, and holds the monitor.
@@ -5597,91 +5608,32 @@ mod native_loads_tests {
         monitor.stop().await;
     }
 
-    /// A host's connector whose gRPC connect never returns, and that runs a
-    /// case's step where the connect is dropped unanswered, as a stop drops
-    /// a poll in flight.
-    #[derive(Default)]
-    struct CutConnect {
-        at_cut: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    }
-
-    impl Debug for CutConnect {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("CutConnect")
-        }
-    }
-
-    /// A connect in flight: dropped, it runs its connector's step.
-    struct InFlight<'a>(&'a CutConnect);
-
-    impl Drop for InFlight<'_> {
-        fn drop(&mut self) {
-            if let Some(step) = self.0.at_cut.lock().as_ref() {
-                step();
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl EngineConnector for CutConnect {
-        async fn connect_grpc(
-            &self,
-            _base_url: &str,
-            _runtime: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
-            let _in_flight = InFlight(self);
-            std::future::pending().await
-        }
-
-        async fn connect_zmq(&self, _link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
-            Err("a gRPC worker runs no handshake".to_string())
-        }
-
-        async fn dial_grpc(&self, _base_url: &str, _timeout: Duration) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
     /// A stop takes what a record leaves that comes inside its wait for the
     /// tasks' end: the eviction and the mark's clearing stand behind that
-    /// wait. A poll is in flight where the stop begins, and the record
-    /// comes where the stop drops it. Behind the stop its worker has no
-    /// report on file, no publish queued and no mark of a stream that
-    /// pushes.
+    /// wait. The stop is polled until it has taken the groups' loops, and
+    /// the record comes there. Behind the stop its worker has no report on
+    /// file, no publish queued and no mark of a stream that pushes.
     #[tokio::test(start_paused = true)]
     async fn a_record_inside_a_stops_wait_leaves_no_file_and_no_mark() {
         let (registry, monitor) = monitor_with_readers(LoadReaders::Aware);
-        let connector = Arc::new(CutConnect::default());
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://engine-a.invalid:50051")
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .model(ModelCard::new("a"))
-                .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
-                .health_config(HealthCheckConfig {
-                    disable_health_check: true,
-                    ..Default::default()
-                })
-                .build(),
-        );
+        let worker = silent_worker("grpc://engine-a.invalid:50051", "a");
         registry.register(Arc::clone(&worker)).unwrap();
         monitor.start_event_loop();
-        // The start's poll is in flight.
         tokio::time::sleep(Duration::from_millis(1)).await;
-        let came = Arc::new(AtomicUsize::new(0));
-        let (records, taker, pusher) = (
-            Arc::clone(&came),
-            Arc::downgrade(&monitor),
-            Arc::clone(&worker),
-        );
-        *connector.at_cut.lock() = Some(Box::new(move || {
-            let monitor = taker.upgrade().expect("the monitor stands in its stop");
-            monitor.apply_pushed_load(&pusher, 0, &PushedRecord::requests(8, 0), Instant::now());
-            records.fetch_add(1, Ordering::SeqCst);
-        }));
+        assert!(!monitor.group_handles.lock().is_empty(), "the group's loop");
 
-        monitor.stop().await;
-        assert_eq!(came.load(Ordering::SeqCst), 1, "the record inside the stop");
+        let stop = monitor.stop();
+        tokio::pin!(stop);
+        while !monitor.group_handles.lock().is_empty() {
+            let ended = tokio::select! {
+                biased;
+                () = &mut stop => true,
+                () = tokio::task::yield_now() => false,
+            };
+            assert!(!ended, "the stop ended ahead of the record");
+        }
+        monitor.apply_pushed_load(&worker, 0, &PushedRecord::requests(8, 0), Instant::now());
+        stop.await;
         let runtime = worker.runtime_state().expect("the worker's running state");
         assert!(
             !runtime.pushes_load_records(),
@@ -5692,8 +5644,6 @@ mod native_loads_tests {
             "the file of a record that came inside the stop"
         );
         assert_eq!(monitor.pending_pushed_len(), 0, "its queued publish");
-        // The step holds the worker, and the worker's connector the step.
-        connector.at_cut.lock().take();
     }
 
     /// A stop takes the mark off a registered worker that has no report on

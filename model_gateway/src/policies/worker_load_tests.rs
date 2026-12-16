@@ -89,57 +89,40 @@ async fn one_engine_of_two_ranks() -> (
     (port, monitor, workers, key)
 }
 
-/// The rank workers of one gRPC engine share one `GetLoads` per tick: the
-/// engine answers once, and every rank worker gets its contact and its
-/// own rank's part of the answer, as its own poll would have had it (the
-/// canned engine names rank 0 only, so rank 1 has no report).
+/// A gRPC engine pushes its load on its stream: a tick sends it no
+/// `GetLoads`, and none of its rank workers has a report from the tick.
 #[tokio::test]
-async fn the_rank_workers_of_one_grpc_engine_share_one_poll() {
+async fn the_rank_workers_of_one_grpc_engine_are_not_polled() {
     let (port, monitor, workers, key) = one_engine_of_two_ranks().await;
     let polls_before = mock_worker::overrides::for_port(port).loads_polls();
-    // A transport failure noted on each rank worker: the one GetLoads'
-    // contact must clear it on both.
-    for worker in &workers {
-        worker.runtime_state().unwrap().note_transport_failure();
-    }
     poll_group_once_for_test(&monitor, &key, Duration::from_secs(10), Instant::now()).await;
     assert_eq!(
         mock_worker::overrides::for_port(port).loads_polls() - polls_before,
-        1,
-        "one GetLoads for the engine's two rank workers"
+        0,
+        "no GetLoads for a gRPC engine"
     );
 
     let snapshot = monitor.load_snapshot();
-    let report = snapshot
-        .get(workers[0].url())
-        .expect("the rank the answer names has its report");
-    assert_eq!((report.loads.len(), report.loads[0].dp_rank), (1, 0));
-    assert!(
-        snapshot.get(workers[1].url()).is_none(),
-        "a rank the answer does not name has no report, as its own poll would have had it"
-    );
     for worker in &workers {
         assert!(
-            !worker.runtime_state().unwrap().transport_failure_pending(),
-            "the contact is every member's: {}",
+            snapshot.get(worker.url()).is_none(),
+            "a tick gives no report: {}",
             worker.url()
         );
     }
 }
 
-/// The minimum-tokens policy forwards its pick to the monitor's rank cache:
-/// after a poll the rank the answer names is its worker's pick, a rank the
-/// answer does not name has none, and a policy with no cache picks nothing.
+/// The minimum-tokens policy forwards its pick to the monitor's rank cache,
+/// which only a poll feeds: a gRPC engine's rank workers have no entry
+/// after a tick, so no rank is picked, as with a policy that has no cache.
 #[tokio::test]
-async fn the_minimum_tokens_policy_picks_from_the_monitors_rank_cache() {
+async fn the_minimum_tokens_policy_finds_no_rank_of_a_grpc_engine() {
     let (_port, monitor, workers, key) = one_engine_of_two_ranks().await;
     let policy = MinimumTokensPolicy::new(Some(Arc::clone(&monitor.worker_load_manager)));
     let pick = |rank: usize| policy.select_dp_rank(workers[rank].as_ref(), 100);
-    assert_eq!(pick(0), None, "nothing polled yet");
 
     poll_group_once_for_test(&monitor, &key, Duration::from_secs(10), Instant::now()).await;
-    assert_eq!(pick(0), Some(0));
-    assert_eq!(pick(1), None);
+    assert_eq!((pick(0), pick(1)), (None, None));
     let blind = MinimumTokensPolicy::new(None);
     assert_eq!(blind.select_dp_rank(workers[0].as_ref(), 100), None);
 }

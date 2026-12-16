@@ -596,9 +596,9 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_engine_load_polls_total",
-        "Load-monitor tick decisions by worker and mode: poll (no pushed load record on file), \
-         fallback (pushed records older than the tick interval), skipped_fresh_push (the \
-         worker's KV-event stream pushed its load within the interval; no GetLoads RPC)"
+        "Load-monitor GetLoads polls by worker and mode. Only HTTP and ZMQ workers are polled \
+         (mode poll); a gRPC worker's load comes from the records its KV-event stream pushes, \
+         and it is never polled"
     );
     describe_counter!(
         "smg_engine_load_values_dropped_total",

@@ -394,9 +394,11 @@ impl Rounds {
     /// worker) it says to the sink what the stream brings and, on exit, that
     /// the worker left; without one it streams the worker's load records
     /// alone. Exits when `shutdown_rx` fires or the backend returns
-    /// `Unimplemented`. A panic inside a round is an exit too: the sink
-    /// hears that the worker left, then the panic goes on to the task that
-    /// runs the loop. This is the one place that ends the task.
+    /// `Unimplemented`; an events subscription refused so goes on to the
+    /// load records alone where the monitor wants them. A panic inside a
+    /// round is an exit too: the sink hears that the worker left, then the
+    /// panic goes on to the task that runs the loop. This is the one place
+    /// that ends the task.
     pub(super) async fn subscription_loop<S>(
         worker: Arc<dyn Worker>,
         worker_url: String,
@@ -443,11 +445,22 @@ impl Rounds {
             // On to the task that runs the loop, which reports it.
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        // The gauge is the events subscription's: a loads-only one a backend
-        // refuses leaves the worker on the poll, which is the designed
-        // fallback.
+        // The gauge is the events subscription's. A servicer that serves no
+        // events still streams the load records, and a gRPC worker's load
+        // comes from no poll: its load stream follows the refusal.
         if unsupported && events {
             Metrics::set_kv_events_unavailable(&worker_url, true);
+            if load_sink.is_some() {
+                let loads = WorkerSubscription::<S> {
+                    worker: &worker,
+                    worker_url: &worker_url,
+                    role: Role::Loads,
+                    model_id: &model_id,
+                    load_sink: load_sink.as_ref(),
+                    wake: wake.as_ref(),
+                };
+                Self::rounds_to_end(&loads, &mut shutdown_rx).await;
+            }
         }
     }
 
@@ -580,11 +593,12 @@ impl Rounds {
                              prefix tree only when no worker of it publishes \
                              events"
                         ),
-                        Role::Loads => info!(
+                        Role::Loads => warn!(
                             worker_url = %Endpoint::redacted_str(worker_url),
                             "Backend does not implement SubscribeKvEvents, \
-                             disabling the load stream for this worker; its load \
-                             stays polled"
+                             disabling the load stream for this worker; this host \
+                             gets no load for it, so load-aware routing and \
+                             overload protection read it as idle"
                         ),
                     }
                     return Round::Unsupported;
@@ -1745,6 +1759,64 @@ mod tests {
             .filter(|call| !call.starts_with("cursor"))
             .collect();
         assert_eq!(said, ["reconnected 7", "admit 7 rank 0 seq 1", "removed 7"]);
+    }
+
+    /// A servicer whose engine publishes no events refuses the events
+    /// subscription and still streams the load records: the worker's load
+    /// stream follows the refusal, since its load comes from no poll.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_events_refusal_goes_on_to_the_load_records_stream() {
+        let (worker, engine) = connected(Script::RefuseEvents(Status::unimplemented(
+            "the engine publishes no events",
+        )));
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker));
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let loads = Arc::downgrade(&monitor);
+        let loads: Weak<dyn PushedLoadSink> = loads;
+        let sink = Arc::new(Said::default());
+        let (leave, leaving) = oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let task = tokio::spawn(Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            Some((Arc::clone(&sink), 7)),
+            "m".to_string(),
+            leaving,
+            Some(loads),
+        ));
+
+        let asked = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let asked: Vec<bool> = engine
+                    .calls()
+                    .iter()
+                    .map(|(request, _)| request.loads_only)
+                    .collect();
+                if asked.len() >= 2 {
+                    return asked;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the load records are asked for after the refusal");
+        assert_eq!(asked, [false, true], "the events, then the load records");
+        leave.send(()).expect("the task holds its end");
+        task.await.expect("the task ends at the removal");
+        assert!(
+            sink.calls().iter().any(|call| call == "removed 7"),
+            "the sink hears that the worker left before the load stream"
+        );
     }
 
     /// A connector whose connect never answers, as a dial does to an address

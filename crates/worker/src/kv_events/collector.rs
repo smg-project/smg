@@ -241,12 +241,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
     /// place (an upsert of a changed spec, a replacement by id, a label
     /// refresh; the host calls this at each, for the object the registry
     /// holds), and the records on the stream must reach that object, since
-    /// the load snapshot fences the pushed loads of any other object out and
-    /// its receipts suppress the poll of the URL. The restart waits for the
-    /// old task to end; a caller whose timeout drops this call in that wait
-    /// leaves the removal to the old task's own exit path and the URL
-    /// without a stream until the next add, the worker's next registration
-    /// or label refresh.
+    /// the load snapshot fences the pushed loads of any other object out.
+    /// The restart waits for the old task to end; a caller whose timeout
+    /// drops this call in that wait leaves the removal to the old task's own
+    /// exit path and the URL without a stream until the next add, the
+    /// worker's next registration or label refresh.
     ///
     /// The add reads the registry it was given (`set_worker_registry`)
     /// under the slot lock on every turn, before it stops a stream for

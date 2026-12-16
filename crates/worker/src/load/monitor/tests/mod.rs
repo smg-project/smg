@@ -1,3 +1,4 @@
+mod grpc_pushed_not_polled;
 mod joined;
 mod prom_scrape;
 mod worker_load_manager;
@@ -2475,8 +2476,8 @@ async fn a_connections_named_values_reach_the_load_sink_and_fleet_response() {
     let mut answer = answer_of(2, 3);
     answer.loads[0].values.clone_from(&expected);
     let worker: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("grpc://worker:9132")
-            .connection_mode(ConnectionMode::Grpc)
+        BasicWorkerBuilder::new("tcp://worker:9132")
+            .connection_mode(ConnectionMode::Zmq)
             .model(ModelCard::new("m"))
             .engine_connection(ScriptedAnswers::answering_loads(answer))
             .build(),
@@ -2486,7 +2487,7 @@ async fn a_connections_named_values_reach_the_load_sink_and_fleet_response() {
     let group = WorkerGroupKey {
         model_id: "m".into(),
         worker_type: WorkerType::Regular,
-        connection_mode: ConnectionMode::Grpc,
+        connection_mode: ConnectionMode::Zmq,
     };
     poll_group_once(&monitor, &group, Duration::from_secs(5), Instant::now()).await;
     assert_eq!(*sink.polled_values.lock(), expected);

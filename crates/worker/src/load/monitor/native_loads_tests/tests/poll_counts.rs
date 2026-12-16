@@ -19,12 +19,12 @@ use crate::{
 
 /// What a scripted load read does at one call: it answers a report, it
 /// refuses with a status of the engine's, or it never returns.
-type Step = Option<Result<WorkerLoadResponse, tonic::Code>>;
+pub(super) type Step = Option<Result<WorkerLoadResponse, tonic::Code>>;
 
 /// An engine on a connection whose load read follows a script, one step a
 /// call. Past the script it never returns. It answers no other call.
 #[derive(Debug)]
-struct Scripted(Mutex<VecDeque<Step>>);
+pub(super) struct Scripted(pub(super) Mutex<VecDeque<Step>>);
 
 fn unscripted<T>() -> Result<T, tonic::Status> {
     Err(tonic::Status::unimplemented(
@@ -715,11 +715,6 @@ async fn a_poll_retracts_a_quiet_ranks_receipt_only_when_it_retracts_the_row() {
     use tokio::time;
 
     let interval = Duration::from_secs(10);
-    let key = WorkerGroupKey {
-        model_id: "a".to_owned(),
-        worker_type: WorkerType::Regular,
-        connection_mode: ConnectionMode::Grpc,
-    };
     for (version, keep) in [((1, 2), true), ((2, 1), true), ((2, 2), false)] {
         for listed in [0, 1] {
             let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
@@ -759,32 +754,33 @@ async fn a_poll_retracts_a_quiet_ranks_receipt_only_when_it_retracts_the_row() {
                 assert_eq!(report.loads.iter().any(|row| row.dp_rank == rank), present);
                 assert_eq!(monitor.has_receipt(worker.url(), rank), present);
             }
-            poll_group_once(&monitor, &key, interval, tick).await;
-            let counts = monitor.poll_totals();
-            assert_eq!(
-                (counts.fallbacks, counts.suppressed),
-                if keep { (1, 0) } else { (0, 1) }
-            );
         }
     }
 }
 
-/// A group's tick counts each worker's poll decision where the group is on
-/// a connection: polled with no record on file, polled behind records that
-/// went quiet, and left to its stream. It counts the rank rows it hands
-/// the publish and the named values the bounds took out of the answers.
-/// The tick of a group over HTTP counts no decision: its read is counted
-/// by its outcome.
+/// A group's tick counts each worker it polls where the group is on a
+/// connection, the rank rows it hands the publish and the named values the
+/// bounds took out of the answers. The tick of a group over HTTP counts no
+/// poll: its read is counted by its outcome.
 #[tokio::test]
-async fn a_tick_counts_the_decisions_of_a_group_on_a_connection_and_its_rows() {
+async fn a_tick_counts_the_polls_of_a_group_on_a_connection_and_its_rows() {
     let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
-    let answering = || scripted([Some(Ok(host_answer(1)))]);
-    let polled = connected("grpc://engine-a.invalid:50051", answering());
-    let quiet = connected("grpc://engine-b.invalid:50051", answering());
-    let pushing = connected("grpc://engine-c.invalid:50051", scripted([]));
+    let over_zmq = |url| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::Vllm)
+                .model(ModelCard::new("a"))
+                .engine_connection(Scripted(Mutex::new([Some(Ok(host_answer(1)))].into())))
+                .build(),
+        )
+    };
+    let first = over_zmq("tcp://engine-a.invalid:5555");
+    let second = over_zmq("tcp://engine-b.invalid:5555");
     let page = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
     let over_http = gauge_worker(&page.url);
-    for worker in [&polled, &quiet, &pushing, &over_http] {
+    for worker in [&first, &second, &over_http] {
         worker.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(worker)).unwrap();
     }
@@ -795,19 +791,11 @@ async fn a_tick_counts_the_decisions_of_a_group_on_a_connection_and_its_rows() {
     };
     let interval = Duration::from_secs(10);
     let tick = Instant::now();
-    let long_ago = tick
-        .checked_sub(3 * interval)
-        .expect("the clock is older than three intervals");
-    let record = PushedRecord::requests(1, 0);
-    monitor.apply_pushed_load(&quiet, 0, &record, long_ago);
-    monitor.apply_pushed_load(&pushing, 0, &record, tick);
     assert_eq!(monitor.poll_totals(), PollTotals::default(), "no tick yet");
 
-    poll_group_once(&monitor, &key(ConnectionMode::Grpc), interval, tick).await;
+    poll_group_once(&monitor, &key(ConnectionMode::Zmq), interval, tick).await;
     let on_connection = PollTotals {
-        polls: 1,
-        fallbacks: 1,
-        suppressed: 1,
+        polls: 2,
         rows: 2,
         values_dropped: 2,
         ..PollTotals::default()
