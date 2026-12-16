@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{Asked, Counts, GatewayId, Rooms, TicketEnd, DISPATCH_TTL};
+use super::{Asked, Counts, GatewayId, Room, Rooms, TicketEnd, DISPATCH_TTL};
 #[cfg(any(test, feature = "controller"))]
 use super::{Stands, Ticket};
 
@@ -14,8 +14,8 @@ pub(super) struct Paid {
     pub(super) under: u64,
     pub(super) cached: u32,
     pub(super) held_blocks: u16,
-    /// When the ticket was issued: its wait and its age run from here.
-    pub(super) issued: Instant,
+    /// When the ticket was issued: the wait its end counts runs from here.
+    issued: Instant,
     gateway: GatewayId,
     admission: Arc<str>,
     /// The band the request stated, under which its end is counted.
@@ -35,12 +35,19 @@ impl Paid {
         self.gateway == gateway && *self.model == *model && self.pools == pools && named
     }
 
+    /// Whether this replica still owes the ticket's end: [`ChargedHere::applied`] counts it
+    /// where a later spec holds the ticket no more.
+    pub(super) fn owed(&self) -> bool {
+        self.counts != Counts::Nothing
+    }
+
     /// What the ticket's end counts where its request files again: its starved turn keeps it
     /// off the list of requests to evict.
     pub(super) fn counts(&self) -> Counts {
-        match self.counts {
-            Counts::Aged | Counts::Nothing => self.counts,
-            Counts::End | Counts::Listed => Counts::End,
+        if self.starved() {
+            Counts::Aged
+        } else {
+            Counts::End
         }
     }
 
@@ -72,7 +79,7 @@ impl Paid {
 /// charged on counters that outlive a take, so asked again they are charged no second time. An
 /// entry goes when its gateway asks again or gives it up, or when the sweep would have ended
 /// its ticket ([`DISPATCH_TTL`]). Its ticket's end is counted once: as the ticket its request
-/// files again, or else when the entry goes.
+/// files again, at a spec that holds it no more, or else when the entry goes.
 #[derive(Debug, Default)]
 pub(super) struct ChargedHere(FxHashMap<u64, Paid>);
 
@@ -127,6 +134,18 @@ impl ChargedHere {
             }
             live
         });
+    }
+
+    /// Counts as a turn the end of each entry whose admission `rooms` no longer holds at its
+    /// band, as `Tickets::applied` does a ticket's on file. The entry keeps its charge.
+    pub(super) fn applied(&mut self, rooms: &impl Rooms, now: Instant) {
+        for paid in self.0.values_mut() {
+            let room = rooms.room(&paid.admission, &paid.model, paid.pools);
+            if paid.owed() && !room.is_some_and(|room| room.holds(paid.band)) {
+                paid.ended(rooms, TicketEnd::Turn, now);
+                paid.counts = Counts::Nothing;
+            }
+        }
     }
 
     /// The gateway gave request `id` up: its charge is no one's to claim.

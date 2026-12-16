@@ -441,7 +441,8 @@ fn a_charge_of_a_dropped_ticket_goes_when_its_gateway_gives_it_up_or_lets_go() {
     assert!(tickets.own_for(theirs, SOUTH, ADMISSION, MODEL, 1));
 }
 
-/// A dropped ticket ends once, its wait from its first issue, whichever way its request goes on.
+/// A dropped ticket ends once, whichever way its request goes on: its wait runs from its first
+/// issue, or from its filing again where its request is held again.
 #[cfg(feature = "controller")]
 #[test]
 fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
@@ -475,6 +476,18 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
         held(asks_again(tickets, spec, id, at));
         assert!(tickets.give_up_of(NORTH, id, spec, at));
     };
+    let held_again_then_swept: GoesOn = |tickets, spec, id, at| {
+        held(asks_again(tickets, spec, id, at));
+        tickets.sweep(spec, at + TERMS.queue_timeout + DISPATCH_TTL);
+    };
+    let another_model: GoesOn = |tickets, spec, id, at| {
+        let again = Asked {
+            ticket: Some(id),
+            model: "model-b",
+            ..under(3, NORTH, 1)
+        };
+        held(tickets.admit(&again, spec.pool(), spec, at));
+    };
     let given_up: GoesOn = |tickets, spec, id, at| {
         assert!(tickets.give_up_of(NORTH, id, spec, at));
     };
@@ -486,7 +499,7 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
     };
     let nothing: GoesOn = |_, _, _, _| {};
     let later = Duration::from_millis(30);
-    let cases: [Case; 8] = [
+    let cases: [Case; 10] = [
         ("fits", fits, Some((TicketEnd::Turn, later))),
         (
             "full",
@@ -501,6 +514,16 @@ fn a_ticket_a_take_drops_ends_once_by_how_its_request_goes_on() {
         (
             "held again",
             held_again_then_given_up,
+            Some((TicketEnd::Client, Duration::ZERO)),
+        ),
+        (
+            "held again, swept",
+            held_again_then_swept,
+            Some((TicketEnd::Waited, TERMS.queue_timeout)),
+        ),
+        (
+            "another model",
+            another_model,
             Some((TicketEnd::Client, later)),
         ),
         ("given up", given_up, Some((TicketEnd::Client, later))),
@@ -573,4 +596,36 @@ fn a_turn_that_came_starved_before_a_take_keeps_its_request_starved() {
     );
     let ends: Vec<_> = by_name(&spec).into_iter().map(|(.., end, _)| end).collect();
     assert_eq!(ends, [TicketEnd::Aged]);
+}
+
+/// A later spec that holds a dropped ticket's admission no more counts its end, as it does a
+/// ticket's on file: its request asked again is counted held as a new arrival.
+#[cfg(feature = "controller")]
+#[test]
+fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec() {
+    for asks_again in [false, true] {
+        let (tickets, before, now) = (Tickets::default(), Spec::of(0), Instant::now());
+        let id = held(tickets.admit(&under(1, NORTH, 1), before.pool(), &before, now));
+        assert!(tickets.lead_taken(&before, led(3), now));
+        let (gone, applied) = (Spec::default().later(), now + Duration::from_secs(2));
+        tickets.pushing().applied(&gone, applied);
+        let turn = (ADMISSION.to_owned(), -100, TicketEnd::Turn, applied - now);
+        assert_eq!(by_name(&gone), [turn]);
+
+        let back = Spec::of(0).later();
+        if asks_again {
+            let again = Asked {
+                ticket: Some(id),
+                ..under(3, NORTH, 1)
+            };
+            let answer = tickets.admit(&again, back.pool(), &back, applied);
+            assert!(
+                matches!(answer, Admitted::Held { filed: true, .. }),
+                "{answer:?}"
+            );
+        } else {
+            assert!(tickets.give_up_of(NORTH, id, &back, applied));
+            assert!(by_name(&back).is_empty(), "its end was counted at the spec");
+        }
+    }
 }
