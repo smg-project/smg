@@ -1573,8 +1573,10 @@ struct Thinking {
 /// Ask each of the model's thinking requests ([`thinking_requests`]) as the gateway does: the
 /// prompt `process_chat_messages` renders, and the gateway's thinking switch for it
 /// (`chat_reasoning_starts_in_rendered_prefill`, the gateway's thinking resolution). The switch
-/// is where the reasoning parser starts unless a Symphony table's replay of the prompt decides:
-/// a table that reads a closed think block overrides it, and this check does not replay.
+/// is where the reasoning parser starts unless a Symphony table's replay of the prompt decides
+/// (`PromptThought::or_switch`): a table that reads the think block open starts the parser in
+/// reasoning, and one that reads it closed starts it outside reasoning, whatever the switch
+/// says. This check does not replay.
 /// The two disagree where:
 /// - requests that render one prompt read the switch apart. The prompt's first request in this
 ///   order sets its reading: a request that sets the model's own key ([`key_requests`]), whose
