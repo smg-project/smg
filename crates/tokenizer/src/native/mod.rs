@@ -823,8 +823,9 @@ struct PieceCache {
 /// the units it took, the keys read by `ShortPieceKey::at_folded`,
 /// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split`, the
 /// per-arm classifications (`Hit`, `Long`, `Edge`) of
-/// `ShortPieceKey::in_window_split`, and the compares `Entry::holds` made (in
-/// `ShortPieceTable::probe_folded`).
+/// `ShortPieceKey::in_window_split`, the four `chain::Scanner` loop entries
+/// (`pieces_by_blocks` and `pieces_as`, per `WORDS`), and the compares
+/// `Entry::holds` made (in `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
@@ -835,6 +836,10 @@ struct Walks {
     split_hits: [usize; Walks::COUNT],
     split_longs: [usize; Walks::COUNT],
     split_edges: [usize; Walks::COUNT],
+    chain_block_words: usize,
+    chain_block_non_words: usize,
+    chain_as_words: usize,
+    chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
 
@@ -864,6 +869,10 @@ impl Walks {
         split_hits: [0; Self::COUNT],
         split_longs: [0; Self::COUNT],
         split_edges: [0; Self::COUNT],
+        chain_block_words: 0,
+        chain_block_non_words: 0,
+        chain_as_words: 0,
+        chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
 
@@ -913,6 +922,29 @@ impl Walks {
                 WindowKey::Hit(_) => walks.split_hits[walks.walk] += 1,
                 WindowKey::Long => walks.split_longs[walks.walk] += 1,
                 WindowKey::Edge => walks.split_edges[walks.walk] += 1,
+            }
+        });
+    }
+
+    /// Counts a `chain::Scanner::pieces_by_blocks::<WORDS>` entry on this
+    /// thread.
+    fn count_chain_by_blocks(words: bool) {
+        Self::update(|walks| {
+            if words {
+                walks.chain_block_words += 1;
+            } else {
+                walks.chain_block_non_words += 1;
+            }
+        });
+    }
+
+    /// Counts a `chain::Scanner::pieces_as::<WORDS>` entry on this thread.
+    fn count_chain_as(words: bool) {
+        Self::update(|walks| {
+            if words {
+                walks.chain_as_words += 1;
+            } else {
+                walks.chain_as_non_words += 1;
             }
         });
     }

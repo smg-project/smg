@@ -405,6 +405,8 @@ impl Scanner {
     /// 1.5 KB in another script: about a hundred instructions a text).
     #[inline(never)]
     fn pieces_by_blocks<const WORDS: bool, F: FnMut(usize, usize)>(&self, text: &str, f: &mut F) {
+        #[cfg(test)]
+        super::Walks::count_chain_by_blocks(WORDS);
         let mut pos = 0;
         let mut walk = 2 * block::BLOCK;
         while pos < text.len() {
@@ -433,6 +435,8 @@ impl Scanner {
     /// Walks `text` by the scanner's own loop, with the word scans on or off,
     /// backing [`Self::pieces_other`].
     fn pieces_as<const WORDS: bool, F: FnMut(usize, usize)>(&self, text: &str, f: &mut F) {
+        #[cfg(test)]
+        super::Walks::count_chain_as(WORDS);
         self.pieces_from::<WORDS, false, F>(text, 0, usize::MAX, f);
     }
 
