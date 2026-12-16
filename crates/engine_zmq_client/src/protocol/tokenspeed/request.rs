@@ -11,7 +11,10 @@ use serde::{
 };
 
 use crate::{
-    codec::tensor::{TensorFields, WireArrayData},
+    codec::{
+        add_request_capacity, encode_msgpack_with_capacity,
+        tensor::{encode_with_aux_frames_by, TensorFields, WireArrayData},
+    },
     protocol::{
         positional::{drain_trailing, expect_tag, next_field},
         tokenspeed::{
@@ -122,13 +125,11 @@ impl Serialize for TokenSpeedEncodeRequest {
 
 /// TokenSpeed tokenized generate request sent from frontend to engine.
 ///
-/// Models the leading prefix of the Python class, through `stream` — the
-/// fields SMG sets, plus the neutral logprob carry-over values between them.
-/// The encoder emits exactly this 11-element array (tag + 10 fields); the
-/// engine's decoder fills every later field (`input_embeds`, `session_params`,
-/// multimodal payloads, ...) from its defaults, since msgspec tolerates
-/// missing trailing fields. The decoder here accepts full-length arrays and
-/// skips the unmodeled trailing fields.
+/// The ordinary text request ends at `stream` (11 elements including the tag).
+/// A multimodal or disaggregated request extends through `multimodal_inputs`
+/// (23 elements). A cache retention identity extends either form through
+/// `cache_session_id` (26 elements). The engine fills omitted trailing fields
+/// from their defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
     /// Request id (the routing/registry key).
@@ -221,43 +222,127 @@ impl TensorFields for TokenizedGenerateReqInput {
 
 impl Serialize for TokenizedGenerateReqInput {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        const NIL: Option<()> = None;
-        // Text requests keep the historical 11-element prefix. Multimodal
-        // and disaggregated requests reach wire index 22 (`multimodal_inputs`),
-        // emitting the engine's declared defaults for the unmodeled fields
-        // between `stream` (10) and `input_ids_unpadded` (21) and the
-        // rendezvous in its slots (16-18); msgspec fills fields after the
-        // last emitted element from defaults either way.
-        let extended = self.multimodal_inputs.is_some()
+        self.serialize_for_session(serializer, None)
+    }
+}
+
+// Only tagged submissions extend the positional request. Keep the wire-only ID
+// out of the public request type used by regular clients.
+#[derive(Debug)]
+struct TaggedRequest<'a> {
+    request: &'a TokenizedGenerateReqInput,
+    session_id: &'a str,
+}
+
+impl Serialize for TaggedRequest<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.request
+            .serialize_for_session(serializer, Some(self.session_id))
+    }
+}
+
+// msgspec omits trailing fields. Each group names the fields added by one wire
+// form and supplies their values. The handshake and encoder use this same order.
+macro_rules! positional_fields {
+    ($names:ident, $write:ident($source:ident: $ty:ty) { $($name:ident: $value:expr),+ $(,)? }) => {
+        const $names: &[&str] = &[$(stringify!($name)),+];
+
+        fn $write<T: SerializeTuple>(tuple: &mut T, $source: $ty) -> Result<(), T::Error> {
+            $(tuple.serialize_element(&$value)?;)+
+            Ok(())
+        }
+    };
+}
+
+positional_fields!(TEXT_FIELDS, write_text(req: &TokenizedGenerateReqInput) {
+    rid: req.rid,
+    http_worker_ipc: req.http_worker_ipc,
+    input_text: req.input_text,
+    input_ids: req.input_ids,
+    sampling_params: req.sampling_params,
+    return_logprob: req.return_logprob,
+    logprob_start_len: req.logprob_start_len,
+    top_logprobs_num: req.top_logprobs_num,
+    token_ids_logprob: req.token_ids_logprob,
+    stream: req.stream,
+});
+
+const NIL: Option<()> = None;
+
+positional_fields!(EXTENDED_FIELDS, write_extended(req: &TokenizedGenerateReqInput) {
+    input_embeds: NIL,
+    session_params: NIL,
+    custom_logit_processor: NIL,
+    return_hidden_states: false,
+    created_time: 0.0f64,
+    bootstrap_host: req.bootstrap_host,
+    bootstrap_port: req.bootstrap_port,
+    bootstrap_room: req.bootstrap_room,
+    input_multi_ids: NIL,
+    input_extra_infos: NIL,
+    input_ids_unpadded: req.input_ids_unpadded,
+    multimodal_inputs: req.multimodal_inputs,
+});
+
+positional_fields!(SESSION_FIELDS, write_session(id: &str) {
+    validation_error: NIL,
+    data_parallel_rank: NIL, // The socket selects the rank.
+    cache_session_id: id,
+});
+
+/// Later fields are optional, but the full prefix we send must agree with the worker.
+pub(super) fn supports_cache_session_id(declared: &[String]) -> bool {
+    let mut fields = declared.iter();
+    TEXT_FIELDS
+        .iter()
+        .chain(EXTENDED_FIELDS)
+        .chain(SESSION_FIELDS)
+        .all(|name| fields.next().is_some_and(|field| field == name))
+}
+
+impl TokenizedGenerateReqInput {
+    pub(crate) fn encode_for_session(
+        &self,
+        session_id: &str,
+    ) -> crate::error::Result<(Vec<u8>, Vec<Bytes>)> {
+        let capacity = add_request_capacity(self.input_ids.len());
+        encode_with_aux_frames_by(self, |request| {
+            encode_msgpack_with_capacity(
+                &TaggedRequest {
+                    request,
+                    session_id,
+                },
+                capacity,
+            )
+        })
+    }
+
+    fn serialize_for_session<S: Serializer>(
+        &self,
+        serializer: S,
+        session_id: Option<&str>,
+    ) -> Result<S::Ok, S::Error> {
+        let extended = session_id.is_some()
+            || self.multimodal_inputs.is_some()
             || self.input_ids_unpadded.is_some()
             || self.bootstrap_host.is_some()
             || self.bootstrap_port.is_some()
             || self.bootstrap_room.is_some();
-        let mut tuple = serializer.serialize_tuple(if extended { 23 } else { 11 })?;
-        tuple.serialize_element(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
-        tuple.serialize_element(&self.rid)?;
-        tuple.serialize_element(&self.http_worker_ipc)?;
-        tuple.serialize_element(&self.input_text)?;
-        tuple.serialize_element(&self.input_ids)?;
-        tuple.serialize_element(&self.sampling_params)?;
-        tuple.serialize_element(&self.return_logprob)?;
-        tuple.serialize_element(&self.logprob_start_len)?;
-        tuple.serialize_element(&self.top_logprobs_num)?;
-        tuple.serialize_element(&self.token_ids_logprob)?;
-        tuple.serialize_element(&self.stream)?;
+        let mut length = 1 + TEXT_FIELDS.len();
         if extended {
-            tuple.serialize_element(&NIL)?; // input_embeds
-            tuple.serialize_element(&NIL)?; // session_params
-            tuple.serialize_element(&NIL)?; // custom_logit_processor
-            tuple.serialize_element(&false)?; // return_hidden_states
-            tuple.serialize_element(&0.0f64)?; // created_time
-            tuple.serialize_element(&self.bootstrap_host)?;
-            tuple.serialize_element(&self.bootstrap_port)?;
-            tuple.serialize_element(&self.bootstrap_room)?;
-            tuple.serialize_element(&NIL)?; // input_multi_ids
-            tuple.serialize_element(&NIL)?; // input_extra_infos
-            tuple.serialize_element(&self.input_ids_unpadded)?;
-            tuple.serialize_element(&self.multimodal_inputs)?;
+            length += EXTENDED_FIELDS.len();
+        }
+        if session_id.is_some() {
+            length += SESSION_FIELDS.len();
+        }
+        let mut tuple = serializer.serialize_tuple(length)?;
+        tuple.serialize_element(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
+        write_text(&mut tuple, self)?;
+        if extended {
+            write_extended(&mut tuple, self)?;
+        }
+        if let Some(id) = session_id {
+            write_session(&mut tuple, id)?;
         }
         tuple.end()
     }

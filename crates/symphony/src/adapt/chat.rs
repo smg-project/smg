@@ -259,15 +259,21 @@ pub fn message<'a, 'd: 'a>(
     }
 }
 
-/// The `finish_reason` string for the engine's reason: `stop` after a tool call is `tool_calls`.
+/// The `finish_reason` string for the engine's reason: `stop` after a tool call is `tool_calls`,
+/// the model's stop and another finish spelled `stop` alike (a stop sequence of the request's,
+/// which a driver hands over as `EngineFinish::Other` so that it closes no call).
 fn finish_reason(reason: &FinishReason, tool_calls: u32) -> String {
-    match reason {
-        FinishReason::Stop if tool_calls > 0 => "tool_calls",
+    let reason = match reason {
         FinishReason::Stop => "stop",
         FinishReason::Length => "length",
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Abort => "abort",
-        FinishReason::Other(other) => return other.clone(),
+        FinishReason::Other(other) => other,
+    };
+    if reason == "stop" && tool_calls > 0 {
+        "tool_calls"
+    } else {
+        reason
     }
     .to_string()
 }
@@ -687,6 +693,15 @@ mod tests {
             message(0, &[call(0, "f"), finish(reason, tool_calls)]).finish_reason
         };
         assert_eq!(reason(FinishReason::Stop, 1).as_deref(), Some("tool_calls"));
+        // A stop sequence, handed over as another finish spelled `stop`, reads as the stop does.
+        assert_eq!(
+            reason(FinishReason::Other("stop".into()), 1).as_deref(),
+            Some("tool_calls")
+        );
+        assert_eq!(
+            reason(FinishReason::Other("stop".into()), 0).as_deref(),
+            Some("stop")
+        );
         assert_eq!(reason(FinishReason::Length, 1).as_deref(), Some("length"));
         assert_eq!(reason(FinishReason::Abort, 1).as_deref(), Some("abort"));
         assert_eq!(

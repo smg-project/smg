@@ -22,6 +22,7 @@ use smg_worker::identity::basic::Worker;
 use uuid::Uuid;
 
 use crate::routers::{
+    common::placement::CountAtSend,
     error,
     grpc::{
         backend_client::get_backend_client,
@@ -58,46 +59,56 @@ impl PushEncodePlan {
     /// groups' prompts merge back on the anchor; a processor that edits tokens
     /// outside the anchors declines the merge, and the whole prompt goes to the
     /// one encoder instead. The returned guards own the pushed reservations
-    /// until the prefill/decode dispatch takes them.
+    /// until the prefill/decode dispatch takes them. The first encoder
+    /// called makes `count`.
     pub(crate) async fn encode(
         self,
         request: &mut ProtoGenerateRequest,
+        count: CountAtSend,
     ) -> Result<Vec<PushCleanup>, Response> {
-        if let Some(mut groups) = self
+        let Some(mut groups) = self
             .fanout
             .as_ref()
             .and_then(|fanout| images::split(request, &fanout.assignments, fanout.anchor))
-        {
-            let cleanups = futures::future::try_join_all(
-                groups
-                    .iter_mut()
-                    .map(|group| self.encode_on(group.worker.as_ref(), &mut group.request)),
-            )
-            .await?;
-            if let Some(merged) = images::merge(
-                request,
-                &groups,
-                self.fanout.as_ref().map(|fanout| fanout.anchor),
-            ) {
-                *request = merged;
-                return Ok(cleanups);
-            }
-            // A processor may update tokens outside the image anchor. Preserve its
-            // full-prompt behavior rather than guessing how to splice those edits.
-            tracing::debug!("Encoder prompt updates require single-worker encoding");
-            drop(cleanups);
+        else {
+            let cleanup = self
+                .encode_on(self.encoder.as_ref(), request, count)
+                .await?;
+            return Ok(vec![cleanup]);
+        };
+        // One leg per group, and one for the whole prompt below.
+        let mut legs = count.legs(groups.len() + 1);
+        let calls = groups
+            .iter_mut()
+            .zip(legs.by_ref())
+            .map(|(group, count)| self.encode_on(group.worker.as_ref(), &mut group.request, count));
+        let cleanups = futures::future::try_join_all(calls).await?;
+        if let Some(merged) = images::merge(
+            request,
+            &groups,
+            self.fanout.as_ref().map(|fanout| fanout.anchor),
+        ) {
+            *request = merged;
+            return Ok(cleanups);
         }
-        self.encode_on(self.encoder.as_ref(), request)
-            .await
-            .map(|cleanup| vec![cleanup])
+        // A processor may update tokens outside the image anchor. Preserve its
+        // full-prompt behavior rather than guessing how to splice those edits.
+        tracing::debug!("Encoder prompt updates require single-worker encoding");
+        drop(cleanups);
+        let count = legs.next().unwrap_or_default();
+        let cleanup = self
+            .encode_on(self.encoder.as_ref(), request, count)
+            .await?;
+        Ok(vec![cleanup])
     }
 
     /// Encode `request` (the built prompt, or one image group's share of it)
-    /// on `worker` and apply the completion to it.
+    /// on `worker` and apply the completion to it. The call makes `count`.
     async fn encode_on(
         &self,
         worker: &dyn Worker,
         request: &mut ProtoGenerateRequest,
+        count: CountAtSend,
     ) -> Result<PushCleanup, Response> {
         let ProtoGenerateRequest::Vllm(original) = request else {
             return Err(error::internal_error(
@@ -114,8 +125,9 @@ impl PushEncodePlan {
                 error::service_unavailable("ec_encoder_connection", "Encoder is not connected")
             })?;
         let mut client = backend.as_ref().clone();
+        let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
         let mut stream = client
-            .generate(ProtoGenerateRequest::Vllm(Box::new(encoder)))
+            .generate_with_cache_session(encoder, None, count)
             .await
             .map_err(|e| encode_start_failure(&e))?;
         while let Some(reply) = stream.next().await {
@@ -203,16 +215,39 @@ fn consumer_address(addrs: &[String], rank: Option<usize>) -> Option<&str> {
 /// KV transfer, the encoder's DP rank, one token of sampling, and the transfer
 /// params (a push destination reserves one gateway-minted transfer id per
 /// media item; a pull connector gets an empty object and returns its handles).
+/// The prompt's ids and media move into the copy: the encoder's answer
+/// replaces them on `original` (see [`apply_completion`]) and a failed encode
+/// drops the request. The sampling and KV transfer params the copy replaces
+/// stay on `original`, uncopied.
 fn encoder_request(
-    original: &vllm::GenerateRequest,
+    original: &mut vllm::GenerateRequest,
     worker: &dyn Worker,
     destination: Option<&str>,
 ) -> (vllm::GenerateRequest, serde_json::Value) {
+    let sampling_params = original.sampling_params.take();
+    let kv_transfer_params = original.kv_transfer_params.take();
+    let kv_transfer_params_json = original.kv_transfer_params_json.take();
+    let media_refs = original.media_refs.take();
+    let mm_inputs = original.mm_inputs.take();
+    let extra_mm_inputs = std::mem::take(&mut original.extra_mm_inputs);
+    let input_ids = match original.input.as_mut() {
+        Some(vllm::generate_request::Input::Tokenized(prompt)) => {
+            std::mem::take(&mut prompt.input_ids)
+        }
+        _ => Vec::new(),
+    };
     let mut encoder = original.clone();
+    original.sampling_params = sampling_params;
+    original.kv_transfer_params = kv_transfer_params;
+    original.kv_transfer_params_json = kv_transfer_params_json;
+    if let Some(vllm::generate_request::Input::Tokenized(prompt)) = encoder.input.as_mut() {
+        prompt.input_ids = input_ids;
+    }
+    encoder.media_refs = media_refs;
+    encoder.mm_inputs = mm_inputs;
+    encoder.extra_mm_inputs = extra_mm_inputs;
     encoder.request_id = format!("{}-encode-{}", encoder.request_id, Uuid::now_v7());
     encoder.stream = false;
-    encoder.kv_transfer_params = None;
-    encoder.kv_transfer_params_json = None;
     encoder.data_parallel_rank = worker.dp_rank().map(|rank| rank as i32);
     encoder.sampling_params = Some(vllm::SamplingParams {
         max_tokens: Some(1),
@@ -322,7 +357,7 @@ pub(crate) fn apply_completion(
         // A hash-keyed response collapses duplicates; retain every push ID.
         handles["ec_items"] = json!(items);
     }
-    if !request.apply_media_identity(&identity) {
+    if !request.apply_media_identity(identity) {
         return Err(error::bad_gateway(
             "ec_metadata_invalid",
             "Encoder returned an invalid media identity",

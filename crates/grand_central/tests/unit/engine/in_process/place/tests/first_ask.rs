@@ -168,7 +168,7 @@ fn places(decision: &Decision) -> Vec<u32> {
 /// gives up one none of whose targets it can send to.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
-        spent,
+        spent: Cell::new(spent),
         ..Call::default()
     };
     let made = Made::asked(engine.loaded(), request, &call);
@@ -207,6 +207,7 @@ async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
     let every = |_: &dyn Worker| true;
     let ruled = PlaceRequest {
         admits: Some(&every),
+        made: Default::default(),
         ..request
     };
     assert_eq!(named(engine, &ruled, 0), four, "under a rule");

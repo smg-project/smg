@@ -1,0 +1,250 @@
+//! A single request counts as a send from dispatch to a picked target until completion or release.
+//! A dispatch naming no such target marks the lease dispatched but reports no send. Neither release
+//! nor completion may subtract another request's send on that worker, even when completion
+//! carries the lease's own target.
+
+use super::*;
+use crate::service::controller::hello_pages::{
+    release_held, release_unlisted,
+    tests::{counted, page, single},
+};
+
+type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
+
+fn two_sends_per_worker() -> Bed {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 1;
+    let limits =
+        serde_json::json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    bed_of(holding_with(document, limits, StageRegistry::builtin()))
+}
+
+fn in_flight(bed: &Bed, hand: &Hand, id: u8) -> Lease {
+    let filed = filed(bed, id, 1).expect("the store files the lease");
+    let lease = filed.expect("a pick");
+    let frame = a_dispatched(lease.id.0);
+    lifecycle::dispatched(&bed.0, hand, &frame, Instant::now()).expect("the frame reads");
+    lease
+}
+
+/// An ordinary end alone leaves sums unchanged. The controller tick refreshes them here.
+fn swept(store: &MemoryStore) -> (Vec<f64>, usize) {
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    booked_on(store)
+}
+
+#[test]
+fn a_send_leaves_the_load_limit_at_its_leases_end() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let lease = in_flight(&bed, &hand, 1);
+    assert_eq!(swept(store), (vec![1.0], 0), "in flight behind an upkeep");
+
+    completed(store, &hand, &a_completed(lease.id.0, lease.booked)).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![1.0], 0), "an end restates nothing");
+    assert_eq!(swept(store), (vec![0.0], 0), "the upkeep reads the end");
+}
+
+/// Completion and upkeep suffice here without an intervening report.
+#[test]
+fn a_held_request_passes_at_the_end_of_the_request_ahead() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let first = in_flight(&bed, &hand, 1);
+    in_flight(&bed, &hand, 2);
+    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+    assert_eq!(swept(store), (vec![2.0], 0), "both are in flight");
+    let waits = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert_eq!(ticket_of(&waits), ticket, "the ticket waits on");
+
+    completed(store, &hand, &a_completed(first.id.0, first.booked)).expect("the frame reads");
+    swept(store);
+    let turned = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert!(turned.pick().is_some(), "its turn came: {turned:?}");
+}
+
+/// Dropping a gateway past its grace expires its leases. No completion follows those releases.
+#[test]
+fn a_gateway_that_is_let_go_ends_the_sends_of_its_dispatched_leases() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    in_flight(&bed, &hand, 1);
+    in_flight(&bed, &hand, 2);
+    assert_eq!(swept(store), (vec![2.0], 0), "both are in flight");
+
+    assert_eq!(store.drop_gateways(&[GATEWAY]), [2]);
+    assert_eq!(store.live(GATEWAY), 0, "both leases left the file");
+    assert_eq!(swept(store), (vec![0.0], 0), "and both sends the line");
+}
+
+#[test]
+fn a_release_ends_a_send_only_behind_its_dispatch() {
+    let bed = two_sends_per_worker();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let release = |lease: &Lease| {
+        let frame = a_released(lease.id.0);
+        lifecycle::released(store, &hand, &frame).expect("the frame reads");
+    };
+    let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
+    release(&first);
+    assert_eq!(swept(store), (vec![1.0], 0), "the first request's send");
+
+    let mut stood = Vec::new();
+    for id in 3..=4 {
+        let waiting = filed(&bed, id, 1).expect("the store files the lease");
+        let waiting = waiting.expect("a pick");
+        assert_eq!(booked_on(store), (vec![2.0], 1), "booked, and not sent");
+        release(&waiting);
+        stood.push(waiting.booked);
+    }
+    assert!(stood.contains(&second.booked), "{stood:?}");
+    assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
+}
+
+#[test]
+fn a_release_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = two_sends_per_worker();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
+    lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![1.0], 0), "the second request's send");
+
+    let mut stood = Vec::new();
+    for id in 3..=4 {
+        let unnamed = filed(&bed, id, 1).expect("the store files the lease");
+        let unnamed = unnamed.expect("a pick");
+        let mut frame = a_dispatched(unnamed.id.0);
+        frame.target_index = 7;
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        let on_file = MemoryStore::get(store, GATEWAY, unnamed.id).expect("on file");
+        assert!(
+            matches!(on_file.state, LeaseState::Dispatched { .. }),
+            "{on_file:?}"
+        );
+        assert_eq!(swept(store), (vec![1.0], 0), "no count took its send");
+        lifecycle::released(store, &hand, &a_released(unnamed.id.0)).expect("the frame reads");
+        stood.push(unnamed.booked);
+    }
+    assert!(stood.contains(&second.booked), "{stood:?}");
+    assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
+}
+
+#[test]
+fn an_end_behind_a_dispatch_that_named_no_target_ends_no_send() {
+    let bed = two_sends_per_worker();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (first, second) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
+    lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
+    assert_eq!(swept(store), (vec![1.0], 0), "the second request's send");
+
+    let mut stood = Vec::new();
+    for id in 3..=4 {
+        let unnamed = filed(&bed, id, 1).expect("the store files the lease");
+        let unnamed = unnamed.expect("a pick");
+        let mut frame = a_dispatched(unnamed.id.0);
+        frame.target_index = 7;
+        lifecycle::dispatched(store, &hand, &frame, Instant::now()).expect("the frame reads");
+        assert_eq!(swept(store), (vec![1.0], 0), "no count took its send");
+        let frame = a_completed(unnamed.id.0, unnamed.booked);
+        completed(store, &hand, &frame).expect("the frame reads");
+        stood.push(unnamed.booked);
+    }
+    assert!(stood.contains(&second.booked), "{stood:?}");
+    assert_eq!(swept(store), (vec![1.0], 0), "no send ended with them");
+}
+
+/// The controller releases dispatched single leases missing from the current `Hello` pages.
+#[test]
+fn a_hello_that_lists_no_such_lease_ends_its_send() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (gone, kept) = (in_flight(&bed, &hand, 1), in_flight(&bed, &hand, 2));
+    let mut listed = single(kept.id.0);
+    listed.dispatched = true;
+    let mut pages = counted(1, 0);
+    pages
+        .page(&page(vec![listed], true))
+        .expect("the page reads");
+
+    release_unlisted(store, &hand, &pages, false, || false);
+    let state = |lease: &Lease| {
+        let record = MemoryStore::get(store, GATEWAY, lease.id);
+        record.map(|record| record.state)
+    };
+    assert_eq!(state(&gone), None, "no page lists it: it left the file");
+    assert!(matches!(state(&kept), Some(LeaseState::Dispatched { .. })));
+    assert_eq!(swept(store), (vec![1.0], 0), "the listed lease's send");
+}
+
+/// `OWN` marks a local placement. The gateway reported no send for it to the controller.
+#[test]
+fn an_end_under_a_gateways_own_id_moves_no_load_limit() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let lease = in_flight(&bed, &hand, 1);
+    let own = LeaseId::OWN | lease.id.0;
+
+    completed(store, &hand, &a_completed(own, lease.booked)).expect("the frame reads");
+    lifecycle::released(store, &hand, &a_released(own)).expect("the frame reads");
+    assert_eq!(store.live(GATEWAY), 1, "the lease on file stands");
+    assert_eq!(swept(store), (vec![1.0], 0), "and its send on the line");
+}
+
+/// `OTHER` queues behind both of `GATEWAY`'s tickets.
+fn behind_two_held(bed: &Bed, hand: &Hand) -> ([u64; 2], u64) {
+    in_flight(bed, hand, 1);
+    in_flight(bed, hand, 2);
+    let own = [3, 4].map(|id| ticket_of(&asked(bed, (id, GATEWAY), None, false)));
+    let theirs = ticket_of(&asked(bed, (5, OTHER), None, false));
+    assert_eq!(swept(&bed.0), (vec![2.0], 0), "both are in flight");
+    (own, theirs)
+}
+
+#[test]
+fn a_gateway_that_starts_again_leaves_no_ticket_ahead_of_anothers() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (_, theirs) = behind_two_held(&bed, &hand);
+    let turns = put_out::session_of(store, OTHER);
+
+    release_held(store, &hand, || false);
+    assert_eq!(store.live(GATEWAY), 0, "no lease of the gateway stands");
+    assert_eq!(swept(store), (vec![0.0], 0), "a turn adds no load");
+    assert!(
+        put_out::turned(store, GATEWAY).is_empty(),
+        "both of the gateway's tickets left"
+    );
+    assert_eq!(turns.take(), [theirs], "the other gateway gets its turn");
+    let placed = asked(&bed, (5, OTHER), Some(theirs), false);
+    assert!(placed.pick().is_some(), "its turn came: {placed:?}");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "one part on the pick");
+}
+
+/// A replaced session must stop cleanup because its successor may hold those leases and tickets.
+#[test]
+fn a_replaced_sessions_hello_drops_no_ticket() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let (own, theirs) = behind_two_held(&bed, &hand);
+
+    release_held(store, &hand, || true);
+    assert_eq!(store.live(GATEWAY), 2, "both leases stand");
+    assert_eq!(swept(store), (vec![2.0], 0), "and both sends");
+    let again = |id, gateway, ticket| ticket_of(&asked(&bed, (id, gateway), Some(ticket), false));
+    let waits = [
+        again(3, GATEWAY, own[0]),
+        again(4, GATEWAY, own[1]),
+        again(5, OTHER, theirs),
+    ];
+    assert_eq!(waits, [own[0], own[1], theirs], "each ticket waits on");
+}

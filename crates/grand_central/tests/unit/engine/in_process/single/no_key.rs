@@ -1,11 +1,8 @@
-//! A request that states no key of its place's sessions rule, under a rule
-//! whose assignment is `random`: one pick decides it, where its maker says
-//! it states none.
+//! When the maker rules out a key, `manual` can use the calling thread's random draws.
+//! Its full pass for unkeyed requests draws among survivors using the decision seed.
 
 use super::*;
 
-/// A request stated ahead whose maker says whether it states a key of its
-/// place's sessions rule, and how many times the engine asked it.
 pub(super) struct Says<'a> {
     pub(super) asks: Asks<'a>,
     states: bool,
@@ -47,13 +44,11 @@ impl LendsLists for Says<'_> {
     }
 }
 
-/// What the one entry answers the request of `says`.
 pub(super) fn answered_to(engine: &InProcess, says: &Says<'_>) -> Decided {
     let decided = engine.decide_under(GatewayId::LOCAL, says, Instant::now());
     decided.expect("an answer")
 }
 
-/// The whole decision the entry answers the request of `says`: no place.
 pub(super) fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome {
     match answered_to(engine, says) {
         Decided::Whole(decided, _) => decided,
@@ -61,12 +56,10 @@ pub(super) fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome 
     }
 }
 
-/// The `manual` preset with `assignment` as its rule's, and the rule's
-/// word of what it places.
 fn manual(assignment: Assignment, rule_placed: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.generation = 1;
-    let rule = document.bindings[0].sessions.as_mut();
+    let rule = document.rule_mut(0);
     let rule = rule.expect("the stock rule");
     rule.assignment = assignment;
     rule.rule_placed = rule_placed;
@@ -77,19 +70,12 @@ pub(super) fn engine_of(document: &PolicySpec) -> InProcess {
     InProcess::new(AppliedSpec::validate(document).expect("the document validates"))
 }
 
-/// What a decision's pick says of its placing: where its first target
-/// stands in the list, the session verdict and who placed it.
 pub(super) fn placing(decided: &DecideOutcome) -> (u32, SessionVerdict, PlacedBy) {
     let pick = decided.decision.pick().expect("a pick");
     let first = pick.targets.first().expect("a target");
     (first.position, pick.session_verdict, pick.placed_by())
 }
 
-/// Under the `manual` preset a request whose maker says it states no key
-/// is decided by one pick: the place of a worker of the list, with no
-/// request made. The maker is asked once a decision. The draw is the
-/// calling thread's own: one seed names many workers, and every worker is
-/// drawn over a run.
 #[test]
 fn a_request_with_no_key_is_decided_by_one_pick_with_none_made() {
     let engine = preset("manual");
@@ -109,12 +95,8 @@ fn a_request_with_no_key_is_decided_by_one_pick_with_none_made() {
     assert!(picked.iter().all(|&picks| picks > 0), "{picked:?}");
 }
 
-/// The pick is the `random` picker's draws over the list. A draw that
-/// lands on a worker that is not ready is made again, eight draws at most,
-/// so with one worker of eight not ready nearly every request is answered
-/// a place with none made. A request whose draws all landed on that worker
-/// is made and takes the whole pass. Neither road names the worker that is
-/// not ready, and every ready worker is named over a run.
+/// With one worker in eight unready, a single draw would miss about 64 times in 512.
+/// The shortcut allows up to eight draws before falling back to the full pass.
 #[test]
 fn a_draw_that_lands_on_a_worker_not_ready_is_made_again() {
     let engine = preset("manual");
@@ -135,7 +117,6 @@ fn a_draw_that_lands_on_a_worker_not_ready_is_made_again() {
         picked[place] += 1;
         assert_eq!(says.asked.get(), round, "asked once a decision");
     }
-    // One draw alone lands on that worker 64 times of 512.
     assert!(whole < 8, "{whole} requests took the whole pass");
     assert_eq!(says.asks.made.get(), whole, "made for the whole pass alone");
     assert_eq!(picked[3], 0, "a worker that is not ready is not picked");
@@ -143,12 +124,7 @@ fn a_draw_that_lands_on_a_worker_not_ready_is_made_again() {
     assert!(ready.clone().all(|(_, &picks)| picks > 0), "{picked:?}");
 }
 
-/// Draws that all land on workers that are not ready pick nobody: the
-/// request is made and takes the whole pass, which draws among the workers
-/// its filters keep. Its answer is the one the whole pass gives the same
-/// request from a maker that does not say, field for field. With one
-/// worker of 64 ready most requests go so, and both roads name that worker
-/// alone.
+/// One ready worker in 64 makes fallback likely while still allowing a direct pick.
 #[test]
 fn draws_that_all_miss_leave_the_request_to_the_whole_pass() {
     let engine = preset("manual");
@@ -179,9 +155,6 @@ fn draws_that_all_miss_leave_the_request_to_the_whole_pass() {
     assert_eq!(says.asks.made.get(), whole, "made for the whole pass alone");
 }
 
-/// Over a list no worker of which is ready every draw picks nobody: each
-/// request is asked its word once, made once and left to the whole pass,
-/// which answers it as it answers a maker that does not say.
 #[test]
 fn a_list_with_nobody_ready_takes_the_whole_pass() {
     let engine = preset("manual");
@@ -200,11 +173,6 @@ fn a_list_with_nobody_ready_takes_the_whole_pass() {
     }
 }
 
-/// A maker written before the word exists does not say whether its request
-/// states a key: its request may state one. It is made and decided as
-/// before, by the assignment's draw from the decision's seed over the rows
-/// the filters keep: one seed names one worker, the survivors are counted
-/// and the alternates named.
 #[test]
 fn a_maker_that_does_not_say_is_decided_as_before() {
     let engine = preset("manual");
@@ -227,10 +195,6 @@ fn a_maker_that_does_not_say_is_decided_as_before() {
     assert_eq!(asks.made.get(), 17, "made for every decision");
 }
 
-/// A request that states a key is its rule's, whatever its maker says of
-/// it: the maker that says so is asked once and its request is made, and
-/// each decision reads as the same key's does from a maker that does not
-/// say, on an engine of its own.
 #[test]
 fn a_request_that_states_a_key_stays_its_rules() {
     let list = pool(8);
@@ -259,19 +223,13 @@ fn a_request_that_states_a_key_stays_its_rules() {
     );
 }
 
-/// One pick decides such a request under the assignment `random` alone.
-/// Under `min_load` and `min_group` the assignment reads every row the
-/// filters keep, and under `delegate` and under no rule such a picker's
-/// profile reads them too. A shadow runs beside a whole decision, and a
-/// profile that leaves a health test out is not one pick's. Nor is the
-/// profile of a picker that places by its own pick, under the same rule:
-/// no assignment places its request. Under each the maker is not asked
-/// and its request is made.
+/// `min_load` and `min_group` read all survivors, as does `manual` with `delegate` or no rule.
+/// A shadow, missing health filter or picker bypassing assignment also blocks this shortcut.
 #[test]
 fn no_other_place_of_such_a_picker_asks_the_maker() {
     let told = RulePlaced::Told;
     let mut unruled = manual(Assignment::Random, told);
-    unruled.bindings[0].sessions = None;
+    unruled.set_rule(0, None);
     let mut shadowed = manual(Assignment::Random, told);
     let twin = PolicySpec::preset("random").expect("a built-in preset");
     let twin = twin.profiles.into_values().next().expect("its profile");
@@ -314,12 +272,7 @@ fn no_other_place_of_such_a_picker_asks_the_maker() {
     }
 }
 
-/// A request with no key is never its rule's, whoever placed it: under
-/// `rule_placed: told` and under `untold` its pick reads as the stages',
-/// so its lease's words are told to them, on the short road as on the
-/// whole pass. The document holds a second place whose picker takes a
-/// lease's words, so the short road's pick is noted and takes its lease:
-/// one that states no session.
+/// A picker on another binding requires a lease here. The stages hear events even under `Untold`.
 #[test]
 fn a_request_with_no_key_is_told_to_the_stages_under_either_word_of_its_rule() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {
@@ -361,8 +314,7 @@ fn a_request_with_no_key_is_told_to_the_stages_under_either_word_of_its_rule() {
     }
 }
 
-/// A request stated ahead says the word of itself: its facts state a key
-/// or none, whatever the document.
+/// A prebuilt request reports key presence from its facts regardless of the spec.
 #[test]
 fn a_request_stated_ahead_says_whether_it_states_a_key() {
     let document = manual(Assignment::Random, RulePlaced::Told);

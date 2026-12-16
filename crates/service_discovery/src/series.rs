@@ -6,6 +6,8 @@ use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gau
 
 #[cfg(any(test, feature = "kubernetes"))]
 pub(super) const DISCOVERY_KUBERNETES: &str = "kubernetes";
+#[cfg(any(test, feature = "kubernetes"))]
+pub(super) const DISCOVERY_INFERENCE_POOL: &str = "inference_pool";
 #[cfg(any(test, feature = "file"))]
 pub(super) const DISCOVERY_FILE: &str = "file";
 #[cfg(any(test, feature = "slurm"))]
@@ -29,7 +31,7 @@ pub(super) const SNAPSHOT_ERROR_INVALID: &str = "invalid";
 /// one started earlier at its address.
 #[cfg(any(feature = "consul", feature = "slurm"))]
 pub(super) const DISCOVERY_SKIP_INVALID: &str = "invalid";
-#[cfg(any(feature = "consul", feature = "slurm"))]
+#[cfg(any(test, feature = "consul", feature = "kubernetes", feature = "slurm"))]
 pub(super) const DISCOVERY_SKIP_CONFLICT: &str = "conflict";
 
 /// Describe the discovery series to the installed recorder. A host calls it
@@ -101,7 +103,7 @@ pub(super) fn set_workers_discovered(source: &'static str, count: usize) {
 
 /// Record a discovered worker a provider left out of a snapshot it
 /// otherwise applied
-#[cfg(any(feature = "consul", feature = "slurm"))]
+#[cfg(any(test, feature = "consul", feature = "kubernetes", feature = "slurm"))]
 pub(super) fn record_skip(source: &'static str, reason: &'static str) {
     counter!(
         "smg_discovery_skipped_total",

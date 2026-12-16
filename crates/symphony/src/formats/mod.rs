@@ -13,6 +13,7 @@
 
 use crate::shape::{Layout, Message};
 
+pub mod beam;
 pub mod command;
 pub mod deepseek_v3;
 pub mod deepseek_v3_1;
@@ -55,10 +56,12 @@ pub mod registry;
 pub mod ripple;
 pub mod sarashina;
 pub mod seed_oss;
+pub mod step5;
 pub mod steptml;
 pub mod xlam;
 pub mod zaya;
 
+pub use beam::beam;
 pub use command::command;
 pub use deepseek_v3::deepseek_v3;
 pub use deepseek_v3_1::deepseek_v3_1;
@@ -82,7 +85,7 @@ pub use json::json;
 pub use k2_horizon::k2_horizon;
 pub use kimi_k2::{kimi, kimi_k2};
 pub use kimi_k3::kimi_k3;
-pub use lfm2_5::{lfm2_5, lfm2_5_quoted};
+pub use lfm2_5::{lfm2_5, lfm2_5_quoted, lfm2_5_single_quoted};
 pub use ling::ling;
 pub use llama4::llama4;
 pub use llama_nemotron::llama_nemotron;
@@ -101,6 +104,7 @@ pub use registry::{for_model, for_model_shared, groups, table_for, table_for_car
 pub use ripple::ripple;
 pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
+pub use step5::step5;
 pub use steptml::steptml;
 pub use xlam::xlam;
 pub use zaya::zaya;

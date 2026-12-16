@@ -1,15 +1,10 @@
-//! The engine as a pick's unit. A pool of data-parallel engines holds a row
-//! a rank, so a decision that reads its pool whole pays for every rank of
-//! the fleet, and one that draws rows compares ranks of engines it knows
-//! nothing else of. A picker whose unit is the engine ([`Picker::unit`])
-//! decides over the engines the host lists beside the rows ([`Engines`]):
-//! it draws two engines, compares one row of each, and reads the rows of
-//! the engine it takes. The rows of an engine it passes by are not read, so
-//! what the decision costs follows the ranks of one engine and not the
-//! fleet. A draw that finds no two engines inside its bound decides
-//! nothing, and the whole pass reads the pool.
+//! Single-plan decisions over a host's [`PoolFacts::engines`], at any pool size.
+//! An engine has one row per data-parallel rank. Before a row draw, [`run_engines`]
+//! can limit the rank scan to one engine by comparing representatives. [`run_owned`]
+//! lets a sole scorer place a key ahead of the profile's run.
 //!
-//! [`Picker::unit`]: super::Picker::unit
+//! Both paths defer requests held to places to the staged pass. It starts with those
+//! places, whereas a draw or a scorer's walk could reach outside them.
 
 use super::{
     places, run_single, score_survivors, trace_ordered, Buffers, Engine, Profile, Set, DRAW_BOUND,
@@ -24,50 +19,20 @@ use crate::{
     Draw,
 };
 
-/// The targets a pick by engines hands out: the taken engine's least rank
-/// and one alternate.
 const ENGINE_TARGETS: usize = 2;
 
-/// A single-plan decision by a picker whose unit is the engine
-/// ([`Picker::unit`]) over a pool whose host lists its engines
-/// ([`PoolFacts::engines`]), in front of the draw and at any pool size.
+/// Stages score two engines' filtered representatives together. The picker chooses
+/// the engine whose surviving ranks compete for first place, with ties drawn. The other
+/// representative is the alternate because an engine's ranks can fail together.
+/// A single-engine pool skips the engine draw and offers up to two top ranks.
 ///
-/// Two engines are drawn by the seed's stream, and a row of each stands
-/// for it: the engine's one row, or one of its rows by one more value.
-/// Every filter of the profile is asked about that row, as a draw asks,
-/// except a test the build folded that keeps every row under the
-/// request's facts ([`RowTests::asked`]),
-/// and a row refused is drawn again with its engine, [`DRAW_BOUND`] rows
-/// refused in the decision at the most. The profile's stages cost the two
-/// rows among themselves and the picker orders them: the engine of the row
-/// it puts first is taken. Then the taken engine's rows are read, and no
-/// other engine's: the filters are asked about each, the stages cost the
-/// rows kept among themselves, and the least of them is handed out
-/// first, equal scores drawn. The alternate is the other engine's row:
-/// the ranks of one engine are lost together, so a commit that loses the
-/// taken engine goes to another. A pool of one engine draws nothing and
-/// hands that engine's least rank and its next ([`ENGINE_TARGETS`]).
+/// After any [`stand_in`] draws and retries, seed rank tie-breaking with one value.
+/// The picker compares on the remaining stream so no value is reused.
 ///
-/// The stream is read in this order and no value twice: an engine and its
-/// row for each of the two, again for each row refused; then one value,
-/// the seed of the stream that draws between equal rows of the taken
-/// engine; and the picker's own compare reads the stream past those.
-///
-/// Where no row is kept, or where a pool of several engines yields one
-/// engine's row and no second's, the draw says nothing of the pool: the
-/// decision widens to the whole pass on the stream continued, which alone
-/// sheds, names a stage and asks the all-vetoed rule. One engine standing
-/// alone among several is such a pool: the whole pass compares two of its
-/// rows, as the picker draws over rows, and does not seek its least rank.
-/// The trace keeps the request's seed, from which the whole decision
-/// replays. No engine is drawn for a request its host holds to places
-/// ([`places`]): the staged pass decides it.
-///
-/// Out of line, so a decision of any other profile keeps the engine's
-/// decision path as it was.
-///
-/// [`Picker::unit`]: super::Picker::unit
-/// [`RowTests::asked`]: crate::stages::filters::RowTests::asked
+/// If no row survives or a multi-engine draw lacks a second engine, continue the
+/// stream in the full pass. Only that pass can shed, name a stage or apply the
+/// all-vetoed rule. Even with one engine left among several, the row picker compares
+/// rows instead of seeking that engine's best rank. Keep the original seed for replay.
 #[inline(never)]
 pub(super) fn run_engines(
     engine: &Engine,
@@ -83,12 +48,9 @@ pub(super) fn run_engines(
     let candidates = set.candidates;
     buf.reserve(candidates.len());
     let mut draw = Draw::new(facts.seed);
-    // The fold as this decision asks it: a test that keeps every row under
-    // these facts is left out of the draw's rows too.
+    // The draw can skip folded tests that keep every row under these facts.
     let rows = rows.map(|tests| tests.asked(facts, cx));
     let decided = match rows {
-        // A request held to places is the staged pass's, which opens its
-        // set with them: no engine is drawn, and the pass below decides.
         _ if places::stated(cx) => Err(false),
         Some(tests) if tests.masked(cx) => {
             let keep = |c: &Candidate| tests.keeps(facts, c, cx) && !cx.masks(c.position);
@@ -118,18 +80,15 @@ pub(super) fn run_engines(
         ..*facts
     };
     let mut decision = match rows {
-        // A row the draw kept passes the fold, so the fold's one pass over
-        // the pool keeps a row and leaves the rows the stages would
-        // ([`Buffers::keep_folded`]): the stages are not asked one by one.
-        // Under a standing veto they are: the fold asks its tests of a row
-        // before the host's mask, the stages behind it.
+        // A surviving draw proves the fold keeps a row. With a host veto the order differs:
+        // the fold tests rows before the mask, the staged pass after it.
         Some(tests)
             if stood
                 && set.plain()
                 && !tests.masked(cx)
                 && buf.keep_folded(tests, &resumed, candidates, cx) =>
         {
-            score_survivors::<true>(profile, index, &resumed, pool, candidates, buf, None)
+            score_survivors(profile, index, &resumed, pool, candidates, buf, None)
         }
         _ => run_single(profile, index, &resumed, pool, set, cx, buf),
     };
@@ -141,20 +100,10 @@ pub(super) fn run_engines(
     decision
 }
 
-/// A keyed single-plan decision by a profile whose one scorer places a
-/// request by itself ([`Scorer::own`]), in front of the profile's run and
-/// at any pool size, over a pool whose host lists its engines. The scorer
-/// finds the request's rows with no pool read whole and asks every filter
-/// of the profile about each row it reads, as a draw asks; its rows are
-/// the targets in its order, the ones the profile's run would hand out,
-/// and the trace names them best first. `None` where the scorer places
-/// nothing, and for a request its host holds to places ([`places`]): the
-/// profile's run decides, on the request's seed as it stands, since the
-/// scorer reads no value of its stream.
-///
-/// Out of line, as [`run_engines`] is.
-///
-/// [`Scorer::own`]: super::Scorer::own
+/// A sole scorer using [`Scorer::own`](super::Scorer::own) applies the profile's
+/// filters to each row it visits without requiring a full scan. On success the targets
+/// and trace follow the full pass's order, best first. On `None` the profile runs
+/// with the original seed because the scorer consumes no draws.
 #[inline(never)]
 pub(super) fn run_owned(
     engine: &Engine,
@@ -165,8 +114,6 @@ pub(super) fn run_owned(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Option<Decision> {
-    // A request held to places is the profile's run's, which opens its
-    // set with them: the scorer's walk would name rows of its own.
     if places::stated(cx) {
         return None;
     }
@@ -175,31 +122,28 @@ pub(super) fn run_owned(
     let weighted = profile.scorers.first()?;
     let stage = &weighted.scorer;
     buf.reserve_empty(candidates.len());
-    let kept = &mut buf.kept;
     let owned = match rows {
         Some(tests) if tests.masked(cx) => {
             let mut keep = |c: &Candidate| tests.keeps(facts, c, cx) && !cx.masks(c.position);
-            stage.own(facts, pool, candidates, &mut keep, kept)
+            buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
         Some(tests) => {
             let mut keep = |c: &Candidate| tests.keeps(facts, c, cx);
-            stage.own(facts, pool, candidates, &mut keep, kept)
+            buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
         None => {
             let mut keep = |c: &Candidate| profile.filters.iter().all(|f| f.keep(facts, c, cx));
-            stage.own(facts, pool, candidates, &mut keep, kept)
+            buf.own_by(&**stage, facts, pool, candidates, &mut keep)
         }
     };
-    if !owned || kept.is_empty() {
+    if !owned || buf.is_empty() {
         return None;
     }
-    // The scorer's order is the targets': each row a step under the one
-    // before it, as the scores of a ring's walk stand, by the stage's
-    // share of the profile's weights. The whole pass folds that share
-    // into a score, and a weight's share of itself need not be one.
+    // Match the full pass's ring scores. Even a sole weight's share can differ from one.
     let mut targets = Targets::new();
-    kept.truncate(MAX_TARGETS);
-    for &row in kept.iter() {
+    buf.keep_front(MAX_TARGETS);
+    let kept = &buf.kept;
+    for &row in kept {
         targets.push(target_of(&candidates[row as usize]));
     }
     let share = weighted.sole_share();
@@ -215,9 +159,7 @@ pub(super) fn run_owned(
     }))
 }
 
-/// The decision of [`run_engines`] under one form of the filters' test, or
-/// `Err` where the draw leaves the pool to the whole pass: with `true`
-/// where a row it drew stood. One body, built once for each form.
+/// `Err` defers to the full pass. Its flag says whether a drawn row survived.
 #[expect(
     clippy::too_many_arguments,
     reason = "the profile run's inputs, with the stream and the filters' test"
@@ -234,7 +176,6 @@ fn by_engines(
     mut keep: impl FnMut(&Candidate) -> bool,
 ) -> Result<Decision, bool> {
     let engines = &pool.engines;
-    // The list names rows by their place among those handed.
     debug_assert!(candidates
         .iter()
         .enumerate()
@@ -246,9 +187,6 @@ fn by_engines(
     } else {
         None
     };
-    // One row compared with none says nothing of the pool: where the
-    // second engine is not found the whole pass decides, as it does for
-    // a draw over rows.
     let drawn = match first {
         Some(a) => {
             let but = Some(a.0);
@@ -262,7 +200,6 @@ fn by_engines(
         seed: draw.state(),
         ..*facts
     };
-    // The engine taken, its row already kept, and the other engine's row.
     let (taken, held, other) = match drawn {
         None => (0, None, None),
         Some(((a_engine, a), (b_engine, b))) => {
@@ -288,10 +225,8 @@ fn by_engines(
     }
     let band = buf.combine(profile, &after, candidates);
     let kept = &buf.kept;
-    // The slots the answer carries, and no more: the taken engine's least
-    // row, and its next where no other engine's row was drawn. The trace
-    // names the taken engine's rows as they are handed out; the other
-    // engine's row was costed beside another and is not named.
+    // Only trace ranks scored together on the winning engine. The other engine's
+    // representative was scored against a different set.
     let other = other.and_then(|row| candidates.get(row as usize));
     let mut best = [0; ENGINE_TARGETS];
     let slots = ENGINE_TARGETS - usize::from(other.is_some());
@@ -315,12 +250,9 @@ fn by_engines(
     }))
 }
 
-/// One engine drawn among the pool's, or among those but the engine `but`,
-/// and the row that stands for it: its one row, or one of its rows by one
-/// more value of the stream. A row `keep` refuses is drawn again with its
-/// engine, each refusal counted into `refused`. `None` once [`DRAW_BOUND`]
-/// rows were refused, in the decision and not in this draw alone, and
-/// where no engine is left to draw.
+/// Draw an engine other than `but`, consuming another value for its row only when
+/// it has several. Redraw both on refusal. Both representatives share [`DRAW_BOUND`]
+/// refusals. Return `None` at the bound or with no engine left.
 fn stand_in(
     draw: &mut Draw,
     engines: &Engines<'_>,

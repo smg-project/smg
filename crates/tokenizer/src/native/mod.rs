@@ -61,6 +61,8 @@
 //! [`merge`]), and a file whose ranks or pattern do not fit keeps its own
 //! encoder.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     borrow::{Borrow, Cow},
     cell::{RefCell, RefMut},
@@ -102,10 +104,11 @@ mod wide_pieces;
 
 use learned_pieces::LearnedPieces;
 use long_entries::LongEntryFilter;
-use merge::{ByteTokens, MergeTable};
+use merge::{ByteTokens, MergeTable, WholeTokens, WHOLE_SAMPLE};
 use nfc::NfcQuick;
 use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
+pub(crate) use short_pieces::ShortVocab;
 use short_pieces::{
     Entry, ShortPieceKey, ShortPieceTable, Vacancy, INLINE_IDS, MIN_SLOTS, SHORT_PIECE_MAX_BYTES,
     THREAD_BACKING_SLOTS,
@@ -114,7 +117,7 @@ use wide_pieces::{WideKey, WidePieceTable};
 
 use crate::{
     encode_path::{Declined, Fallback},
-    word_cache::{Listing, ModelView, TokenizerOf},
+    word_cache::{Listing, ModelView, ReadBpe, TokenizerOf},
 };
 
 /// The split the `ByteLevel` pre-tokenizer applies itself when `use_regex`
@@ -240,6 +243,99 @@ const PIECE_CACHE_CAPACITY: usize = 262_144;
 /// Packed entries a thread at the full share holds before its tiers are
 /// cleared: the fill bound of the slots that share takes.
 const FULL_SHARE_PACKED: usize = ShortPieceTable::slots_for(PIECE_CACHE_CAPACITY) / 4 * 3;
+/// The slots a probe of the packed or the wide table reads at the most. A
+/// probe ends on its key or on the empty slot after a run of taken slots,
+/// so an insert that would make a run of this many taken slots refuses the
+/// piece, as at the fill bound ([`run_fits`]); both tables are caches, so a
+/// refused piece is merged again to the same ids. A grow places every entry
+/// again inside the run it stood in, so no run grows there. Ordinary pieces
+/// make runs well under it at the fill bound (counted): they stay cached.
+const PROBE_SLOTS: usize = 1_024;
+
+/// Whether a store at the empty `slot` of a table of these `tags` (zero is
+/// an empty slot's tag in both tables) and `mask`, which holds `len`
+/// entries, leaves the run of taken slots it makes shorter than
+/// [`PROBE_SLOTS`]. Every taken slot holds an entry, so a table of fewer
+/// than `PROBE_SLOTS - 1` entries fits with no walk; when an empty slot sits
+/// within eight slots on both sides of `slot`, the merged run is at most 15
+/// slots long (`< PROBE_SLOTS`); else the full walk runs out of line.
+#[inline(always)]
+fn run_fits(tags: &[u8], mask: usize, slot: usize, len: usize) -> bool {
+    if len + 1 < PROBE_SLOTS {
+        return true;
+    }
+    if let (Some(before), Some(after)) = (
+        tags.get(..slot).and_then(|s| s.last_chunk::<8>()),
+        tags.get(slot + 1..).and_then(|s| s.first_chunk::<8>()),
+    ) {
+        if zero_bytes(u64::from_le_bytes(*before)) != 0
+            && zero_bytes(u64::from_le_bytes(*after)) != 0
+        {
+            return true;
+        }
+    }
+    run_fits_slow(tags, mask, slot)
+}
+
+#[cold]
+#[inline(never)]
+fn run_fits_slow(tags: &[u8], mask: usize, slot: usize) -> bool {
+    let behind = taken_behind(tags, mask, slot, PROBE_SLOTS - 1);
+    behind + 1 < PROBE_SLOTS
+        && behind + 1 + taken_ahead(tags, mask, slot, PROBE_SLOTS - 1 - behind) < PROBE_SLOTS
+}
+
+/// The high bit of each zero byte of `word`, and no other bit.
+const fn zero_bytes(word: u64) -> u64 {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    !(((word & LOW) + LOW) | word | LOW)
+}
+
+/// The taken slots in a row before `slot` of a table of these `tags` and
+/// `mask`, up to the first empty one, or a count of at least `most`.
+fn taken_behind(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
+    let mut taken = 0;
+    let mut at = slot.wrapping_sub(1) & mask;
+    while taken < most {
+        if let Some(eight) = tags[..=at].last_chunk::<8>() {
+            let empty = zero_bytes(u64::from_le_bytes(*eight));
+            if empty != 0 {
+                return taken + (empty.leading_zeros() / 8) as usize;
+            }
+            taken += 8;
+            at = at.wrapping_sub(8) & mask;
+        } else if tags[at] == 0 {
+            return taken;
+        } else {
+            taken += 1;
+            at = at.wrapping_sub(1) & mask;
+        }
+    }
+    taken
+}
+
+/// The taken slots in a row after `slot` of a table of these `tags` and
+/// `mask`, up to the first empty one, or a count of at least `most`.
+fn taken_ahead(tags: &[u8], mask: usize, slot: usize, most: usize) -> usize {
+    let mut taken = 0;
+    let mut at = (slot + 1) & mask;
+    while taken < most {
+        if let Some(eight) = tags[at..].first_chunk::<8>() {
+            let empty = zero_bytes(u64::from_le_bytes(*eight));
+            if empty != 0 {
+                return taken + (empty.trailing_zeros() / 8) as usize;
+            }
+            taken += 8;
+            at = (at + 8) & mask;
+        } else if tags[at] == 0 {
+            return taken;
+        } else {
+            taken += 1;
+            at = (at + 1) & mask;
+        }
+    }
+    taken
+}
 /// Entries all threads together hold for one encoder once more than sixteen
 /// have encoded with it: a thread's own cap is
 /// this divided by the number of threads that have encoded with the encoder
@@ -717,12 +813,102 @@ struct PieceCache {
     /// The entries the count-bounded tiers must hold before a thread that
     /// rests asks again; zero for a thread that does not rest.
     asks_from: usize,
-    /// The vocabulary's form of a waiting piece being merged on the
-    /// sentencepiece path: a scratch string of the thread.
-    mapped: String,
     /// When the thread's last long text started, and its bytes
     /// (`Self::reads_back`); none when it ran with a processor to spare.
     last_long: Option<(Instant, usize)>,
+}
+
+/// In test builds, which walk asks by the folded key read and compare: the
+/// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
+/// the units it took, the keys read by `ShortPieceKey::at_folded` or
+/// `ShortPieceKey::in_window`, and the compares `Entry::holds` made (in
+/// `ShortPieceTable::probe_folded`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct Walks {
+    walk: usize,
+    units: [usize; Walks::COUNT],
+    folded_reads: [usize; Walks::COUNT],
+    folded_compares: [usize; Walks::COUNT],
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALKS: Cell<Walks> = const { Cell::new(Walks::NONE_YET) };
+}
+
+#[cfg(test)]
+impl Walks {
+    /// No walk tagged.
+    const NONE: usize = 0;
+    /// The block walks, the cased one next to the uncased one, and so the
+    /// walks that ask ahead.
+    const UNCASED_BLOCKS: usize = 1;
+    const CASED_BLOCKS: usize = 2;
+    const CHAIN: usize = 3;
+    const SINGLE_STAGE: usize = 4;
+    const UNCASED_ASKED_AHEAD: usize = 5;
+    const CASED_ASKED_AHEAD: usize = 6;
+    const COUNT: usize = 7;
+    const NONE_YET: Self = Self {
+        walk: Self::NONE,
+        units: [0; Self::COUNT],
+        folded_reads: [0; Self::COUNT],
+        folded_compares: [0; Self::COUNT],
+    };
+
+    fn update(change: impl FnOnce(&mut Self)) {
+        WALKS.with(|walks| {
+            let mut counted = walks.get();
+            change(&mut counted);
+            walks.set(counted);
+        });
+    }
+
+    /// This thread's counts.
+    fn counted() -> Self {
+        WALKS.get()
+    }
+
+    /// Clears this thread's counts.
+    fn reset() {
+        WALKS.set(Self::NONE_YET);
+    }
+
+    /// Tags `walk` as running on this thread until the tag drops, when the
+    /// walk that ran before is tagged again, and counts its unit.
+    fn enter(walk: usize) -> WalkTag {
+        let mut before = Self::NONE;
+        Self::update(|walks| {
+            before = walks.walk;
+            walks.walk = walk;
+            walks.units[walk] += 1;
+        });
+        WalkTag(before)
+    }
+
+    /// Counts a key read by `ShortPieceKey::at_folded` or
+    /// `ShortPieceKey::in_window` for the walk running.
+    fn count_folded_read() {
+        Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    /// Counts a compare by `Entry::holds` for the walk running.
+    fn count_folded_compare() {
+        Self::update(|walks| walks.folded_compares[walks.walk] += 1);
+    }
+}
+
+/// The walk [`Walks::enter`] tagged, until it drops; holds the walk before.
+#[cfg(test)]
+struct WalkTag(usize);
+
+#[cfg(test)]
+impl Drop for WalkTag {
+    fn drop(&mut self) {
+        let before = self.0;
+        Walks::update(|walks| walks.walk = before);
+    }
 }
 
 impl PieceCache {
@@ -749,7 +935,6 @@ impl PieceCache {
             asked: 0,
             of_use: 0,
             asks_from: 0,
-            mapped: String::new(),
             last_long: None,
         }
     }
@@ -826,6 +1011,19 @@ impl PieceCache {
     fn short_full(&self, share: usize) -> bool {
         self.counted_entries(share) >= share
             || (share >= PIECE_CACHE_CAPACITY && self.packed.len() >= FULL_SHARE_PACKED)
+    }
+
+    /// Whether inserting up to `extra` packed entries cannot reach
+    /// [`Self::short_full`] under `share` (so a batch of `extra` waiting
+    /// pieces need not re-check `short_full` on every entry).
+    #[inline(always)]
+    fn batch_fits(&self, share: usize, extra: usize) -> bool {
+        if share < PIECE_CACHE_CAPACITY {
+            self.short_entries() + extra <= share
+        } else {
+            self.wide.len() + self.short.len() < share
+                && self.packed.len() + extra <= FULL_SHARE_PACKED
+        }
     }
 
     /// Counts `asked` asks of the learned table, `of_use` of them answered
@@ -1015,24 +1213,27 @@ fn is_normalized(text: &str, form: Normalizer) -> bool {
 /// when it is in that form already: only a stretch that is not settled and
 /// not in the form goes through the crate's normalizer (its iterator
 /// reports a byte-offset shift with each character, which this path has no
-/// use for), the other stretches are copied. A stretch is read by the NFC
-/// quick check where the form is NFC and the caller has one (its tables
-/// place most characters; the library reads the windows they cannot), by
-/// the library's check for the form otherwise.
+/// use for), the other stretches are copied. Where the form is NFC and the
+/// caller has the quick check, [`NfcQuick::normalize`] does this by the
+/// quick check's walk (its tables place most characters; the library reads
+/// the stretches they cannot), and the text between the stretches it writes
+/// is copied whole; otherwise each stretch is read by the library's check
+/// for the form. NFKC keeps this stretch-wise path: the walk's tables are
+/// NFC's quick check, and NFKC's answers No for every compatibility
+/// character that NFC calls Yes, so the walk would need tables of its own.
 fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> Cow<'a, str> {
-    let in_form = |stretch: &str| match (form, quick) {
-        (Normalizer::Nfc, Some(quick)) => quick.is_nfc(stretch),
-        _ => form.holds(stretch),
-    };
+    if let (Normalizer::Nfc, Some(quick)) = (form, quick) {
+        return quick.normalize(text);
+    }
     let mut owned: Option<String> = None;
     for (start, stretch, settled) in stretches(text) {
-        if settled || in_form(stretch) {
+        if settled || form.holds(stretch) {
             if let Some(out) = &mut owned {
                 out.push_str(stretch);
             }
         } else {
             let out = owned.get_or_insert_with(|| {
-                let mut out = String::with_capacity(text.len() + 16);
+                let mut out = String::with_capacity(normalized_capacity(text));
                 out.push_str(&text[..start]);
                 out
             });
@@ -1040,6 +1241,12 @@ fn normalize<'a>(text: &'a str, form: Normalizer, quick: Option<&NfcQuick>) -> C
         }
     }
     owned.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// What a buffer for `text` normalized is made with: its length and room
+/// for a few characters that grow.
+fn normalized_capacity(text: &str) -> usize {
+    text.len() + 16
 }
 
 /// GPT-2's `bytes_to_unicode`: the alphabet character for each byte.
@@ -1839,7 +2046,8 @@ pub(crate) struct NativeEncoder {
     /// entries when it was read. Then a short piece the seed misses is no
     /// entry, and the whole-piece lookup `ignore_merges` asks for is spared
     /// (see [`Self::tokenize_piece`]). A vocabulary with gaps in its ids has
-    /// entries past that range the seed did not read, and keeps the lookup.
+    /// entries past that range the seed did not read, and keeps the lookup;
+    /// so does one with a short entry the seed refused ([`PROBE_SLOTS`]).
     seed_covers_short_entries: bool,
     /// Whether a young thread's misses wait for their answers
     /// ([`Self::waits`]). The waiting pieces are answered with no model at
@@ -2402,6 +2610,49 @@ impl NativeEncoder {
         Ok((raw, normalized))
     }
 
+    /// Whether the vocabulary seed walks the merges for the entries they
+    /// prove whole (see `MergeTable::tokens_merged_whole`): asked while the
+    /// read is at hand, before the model is built, for a file whose read
+    /// resolved the merges to ids (a model with merge dropout has no merge
+    /// table here, so it is not walked). On the byte-level path it runs when
+    /// `ignore_merges` is off (under `ignore_merges` the seed takes every
+    /// entry's own id without a merge) and the first merges are in learned
+    /// order (`MergeTable::merges_build_up`); the sentencepiece rule is below.
+    ///
+    /// Only a dense vocabulary walks: one spelling an id and every id below
+    /// its length (`ReadBpe::dense`). The walk proves ids, each the product
+    /// of a merge whose spelling is its halves' joined, and the seed reads
+    /// each id's spelling back (from the listing, or the model by id). With
+    /// one spelling an id, the spelling read back is the one the merge
+    /// formed, so a proven entry is seeded from its own proof. A vocabulary
+    /// that gives one id two spellings would hand the seed either, and the
+    /// alias would take the product's id instead of the merge of its own
+    /// bytes.
+    ///
+    /// On the sentencepiece path the leaves are the characters' tokens, and
+    /// the seed merges an entry from its characters (`CharSymbols::merge`):
+    /// with one spelling an id, a proven entry's leaves are its characters'
+    /// tokens, and an entry with a character that has no token is never
+    /// proven (its bytes' tokens take no merge, see `sentencepiece`). The
+    /// first merges are not sampled there: a converted sentencepiece list
+    /// may start with merges of long runs of one character (Gemma's does),
+    /// which build on nothing before them; the walk's stop after a
+    /// window that proves little bounds what a list in no order costs.
+    pub(crate) fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
+        let Some(read) = read.filter(|read| read.dense) else {
+            return false;
+        };
+        let merges = read.pairs.get();
+        let Some(merges) = merges.as_deref() else {
+            return false;
+        };
+        match (self.chars.as_deref(), self.merges.as_ref()) {
+            (Some(_), _) => merges.len() >= WHOLE_SAMPLE,
+            (None, Some(table)) => !table.ignore_merges && table.merges_build_up(merges),
+            (None, None) => false,
+        }
+    }
+
     /// The vocabulary's own pieces with their ids, the table every thread
     /// reads before its own cache: each entry of the model's vocabulary whose
     /// spelling maps back from the byte-level alphabet to 1..=15 raw bytes,
@@ -2423,16 +2674,60 @@ impl NativeEncoder {
     /// words a seed read through the model merges would otherwise fill that
     /// cache on every thread of the pool, and the crate never clears a
     /// thread's cache of a dropped model.
-    pub(crate) fn seed_vocabulary(&mut self, model: &ModelWrapper, listing: Option<&Listing>) {
-        (self.seed, self.seed_covers_short_entries, self.long_entries) = Self::vocabulary_seed(
-            model,
-            listing,
-            &self.alphabet,
-            self.merges.as_ref(),
-            self.chars.as_deref(),
-        );
+    ///
+    /// `walk`: the file's merges in rank order, taken out of its read where
+    /// [`Self::walks_merges`] holds, for the walk that proves which entries
+    /// they merge whole; freed once walked, before the seed's own tables.
+    pub(crate) fn seed_vocabulary(
+        &mut self,
+        model: &ModelWrapper,
+        listing: Option<&Listing>,
+        walk: Option<Box<[[u32; 3]]>>,
+    ) {
+        let (alphabet, merges, chars) =
+            (&self.alphabet, self.merges.as_ref(), self.chars.as_deref());
+        // A listing is the whole vocabulary. The seed's logged time starts
+        // before the walk, which is part of this seed.
+        let table = chars.map_or(merges, |chars| Some(chars.table()));
+        let whole = table.zip(walk).map(|(table, walk)| {
+            // The proof holds only over the table's own merges, without
+            // `ignore_merges` (`walks_merges`).
+            debug_assert!(!table.ignore_merges);
+            debug_assert_eq!(walk.len(), table.merges());
+            let started = Instant::now();
+            let tokens =
+                listing.map_or_else(|| model.get_vocab_size(), |listing| listing.len() as usize);
+            (Self::proven_entries(table, chars, &walk, tokens), started)
+        });
+        (self.seed, self.seed_covers_short_entries, self.long_entries) = match (table, &whole) {
+            (Some(table), Some((whole, started))) => match chars {
+                Some(_) => Self::vocabulary_seed_proven::<true>(
+                    model, listing, alphabet, table, chars, whole, *started,
+                ),
+                None => Self::vocabulary_seed_proven::<false>(
+                    model, listing, alphabet, table, None, whole, *started,
+                ),
+            },
+            _ => Self::vocabulary_seed(model, listing, alphabet, merges, chars),
+        };
         self.misses_wait =
             Self::merges_every_short_piece(self.merges.as_ref(), self.seed_covers_short_entries);
+    }
+
+    /// The entries of `0..tokens` that `walk` (the file's merges, the ones
+    /// `table` was made of) proves to merge whole, the leaves being the
+    /// characters' tokens on the sentencepiece path (`chars`) and the bytes'
+    /// tokens on the byte-level one.
+    fn proven_entries(
+        table: &MergeTable,
+        chars: Option<&CharSymbols>,
+        walk: &[[u32; 3]],
+        tokens: usize,
+    ) -> WholeTokens {
+        match chars {
+            Some(chars) => table.tokens_merged_whole(walk, tokens, chars.char_tokens()),
+            None => table.tokens_merged_whole(walk, tokens, table.byte_tokens()),
+        }
     }
 
     /// On the sentencepiece path, whose encode reads no model, the merges'
@@ -2598,6 +2893,9 @@ impl NativeEncoder {
         let mut slots: Vec<Option<Option<Seeded>>> =
             Vec::with_capacity(SEED_WINDOW.min(vocab_size));
         let mut entries = 0usize;
+        // Whether the table took every short entry: an insert refuses one
+        // that would make a run of `PROBE_SLOTS` taken slots.
+        let mut took_every_short = true;
         let mut long_entries: Vec<Box<[u8]>> = Vec::new();
         let mut again = SeedScratch::default();
         // An id that was an entry has a slot that is `Some`; the seeded
@@ -2611,13 +2909,13 @@ impl NativeEncoder {
                 match seeded {
                     Some(Seeded::Short(key, ids)) => {
                         if let Some(ids) = ids.inline() {
-                            table.insert(key, ids, vocab_size);
+                            took_every_short &= table.insert(key, ids, vocab_size);
                         } else if let Some(Some(Seeded::Short(..))) = read(id, &mut again) {
-                            table.insert(key, &again.ids, vocab_size);
+                            took_every_short &= table.insert(key, &again.ids, vocab_size);
                         }
                     }
                     Some(Seeded::Asked(key, ids)) => {
-                        table.insert(key, &ids, vocab_size);
+                        took_every_short &= table.insert(key, &ids, vocab_size);
                     }
                     Some(Seeded::Long(bytes)) => long_entries.push(bytes),
                     None => {}
@@ -2695,7 +2993,11 @@ impl NativeEncoder {
         };
         let covers = entries == vocab_size;
         let long = long_entries.len();
+        let held = table.len();
         let table = table.fitted();
+        // A short piece the seed misses is no entry only where the seed
+        // holds every short entry the pass read.
+        let covers_short = covers && took_every_short && table.len() == held;
         let mut filter = LongEntryFilter::for_entries(long);
         for bytes in &long_entries {
             filter.insert(bytes);
@@ -2706,12 +3008,266 @@ impl NativeEncoder {
             slots = table.slots(),
             long_entries = long,
             long_entry_bytes = filter.as_ref().map_or(0, LongEntryFilter::bytes),
-            covers_short_entries = covers,
+            covers_short_entries = covers_short,
             threads,
             ms = started.elapsed().as_millis() as u64,
             "the native encoder's vocabulary pieces"
         );
-        (table, covers, filter)
+        (table, covers_short, filter)
+    }
+
+    /// [`Self::vocabulary_seed`] over `merges`, the table of the path (the
+    /// sentencepiece path's own where `chars` is set, which `SENTENCEPIECE`
+    /// says), where the walk proved
+    /// `whole` of the file's merges: a proven entry is seeded with its own
+    /// id, any other merged as there; the seed holds the same entries with
+    /// the same ids, inserted in the same order.
+    ///
+    /// Two plain functions rather than one body shared by both seeds: one
+    /// shared body measures slower on load, on the loads that walk and on
+    /// those that do not. A fix to one belongs in the other.
+    ///
+    /// `started`: when the walk began, so that the logged time covers the
+    /// walk and the seed.
+    fn vocabulary_seed_proven<const SENTENCEPIECE: bool>(
+        model: &ModelWrapper,
+        listing: Option<&Listing>,
+        alphabet: &[char; 256],
+        merges: &MergeTable,
+        chars: Option<&CharSymbols>,
+        whole: &WholeTokens,
+        started: Instant,
+    ) -> (ShortPieceTable, bool, Option<LongEntryFilter>) {
+        // One body, compiled once for each path: the byte-level one holds
+        // none of the sentencepiece path's code.
+        debug_assert_eq!(SENTENCEPIECE, chars.is_some());
+        let chars = if SENTENCEPIECE { chars } else { None };
+        let ModelWrapper::BPE(bpe) = model else {
+            return (ShortPieceTable::for_entries(0), false, None);
+        };
+        if bpe.dropout.is_some_and(|dropout| dropout > 0.0) {
+            return (ShortPieceTable::for_entries(0), false, None);
+        }
+        // The byte each alphabet character stands for, by character.
+        let mut byte_of = vec![None; alphabet.iter().map(|&c| c as usize).max().unwrap_or(0) + 1];
+        for (byte, &c) in alphabet.iter().enumerate() {
+            byte_of[c as usize] = Some(byte as u8);
+        }
+        // A listing is the whole vocabulary, and a model that was not built
+        // has no size.
+        let vocab_size =
+            listing.map_or_else(|| bpe.get_vocab_size(), |listing| listing.len() as usize);
+        // The ids of one entry (`piece` its raw bytes on the byte-level
+        // path): its own id where the walk proved it, else the merge of its
+        // bytes over the table, or of its characters on the sentencepiece
+        // path.
+        let ids_of = |id: u32, entry: &str, piece: &[u8], scratch: &mut SeedScratch| {
+            let merge_entry = |scratch: &mut SeedScratch| {
+                if let (true, Some(chars)) = (SENTENCEPIECE, chars) {
+                    chars.merge(entry, &mut scratch.symbols, &mut scratch.ids);
+                } else {
+                    merges.merge(piece, &mut scratch.ids);
+                }
+            };
+            if !SENTENCEPIECE && merges.lacks_a_token_for(piece) {
+                return None;
+            }
+            scratch.ids.clear();
+            if whole.holds(id) {
+                if cfg!(debug_assertions) {
+                    merge_entry(scratch);
+                    debug_assert_eq!(
+                        scratch.ids,
+                        [id],
+                        "entry {id} proven but not the merge of its symbols"
+                    );
+                }
+                return Some(SeededIds::of(&[id]));
+            }
+            merge_entry(scratch);
+            (scratch.ids.len() <= SHORT_PIECE_MAX_BYTES).then(|| SeededIds::of(&scratch.ids))
+        };
+        // One id's read: `None` for an id that is no entry, else the seeded
+        // piece, the bytes of a long byte-level piece, or `None` inside for
+        // an entry that is no byte-level piece.
+        let read = |id: u32, scratch: &mut SeedScratch| -> Option<Option<Seeded>> {
+            let owned;
+            let entry: &str = match listing {
+                Some(listing) => listing.get(id)?,
+                None => {
+                    owned = bpe.id_to_token(id)?;
+                    &owned
+                }
+            };
+            let seeded = (|| {
+                if chars.is_some() {
+                    let key = CharSymbols::entry_key(entry)?;
+                    return Some(Seeded::Short(key, ids_of(id, entry, &[], scratch)?));
+                }
+                let mut piece = [0u8; SHORT_PIECE_MAX_BYTES];
+                let mut len = 0;
+                // The bytes of an entry past the key's length, with the
+                // key's bytes in front: a long entry for the filter.
+                let mut long = Vec::new();
+                for c in entry.chars() {
+                    let byte = byte_of.get(c as usize).copied().flatten()?;
+                    if len < SHORT_PIECE_MAX_BYTES {
+                        piece[len] = byte;
+                        len += 1;
+                    } else {
+                        if long.is_empty() {
+                            long.extend_from_slice(&piece);
+                        }
+                        long.push(byte);
+                    }
+                }
+                if !long.is_empty() {
+                    return Some(Seeded::Long(long.into_boxed_slice()));
+                }
+                let key = ShortPieceKey::of(&piece[..len])?;
+                let ids = ids_of(id, entry, &piece[..len], scratch)?;
+                Some(Seeded::Short(key, ids))
+            })();
+            Some(seeded)
+        };
+        // The pass reads a window of ids at a time into one list of slots
+        // the calling thread owns and reuses, and the calling thread puts
+        // each window's short pieces straight into the table: no list of
+        // them as long as the vocabulary stands beside it (the long
+        // spellings wait for the filter). What the pass holds for
+        // a time stays behind after the load as free memory: the system
+        // allocator gives back no free top below the threshold that a freed
+        // block as large as the vocabulary file has raised. The table is
+        // made before the pass, so in the slots for a count the listing
+        // gives without a merge: a short piece has no more characters than
+        // its key has bytes.
+        let mut table = match listing {
+            Some(listing) => ShortPieceTable::for_entries(if chars.is_some() {
+                // As `vocabulary_seed` counts them.
+                let extra = WORD_MARKER.len_utf8() - 1;
+                listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
+                    !entry.contains(' ')
+                        && entry.len() - extra * entry.matches(WORD_MARKER).count()
+                            <= SHORT_PIECE_MAX_BYTES
+                })
+            } else {
+                listing.count(SHORT_PIECE_MAX_BYTES, |entry| {
+                    entry.chars().nth(SHORT_PIECE_MAX_BYTES).is_none()
+                })
+            }),
+
+            // No count before the pass: the table starts small and grows
+            // in place, in a reservation for the whole vocabulary, its only
+            // bound: 33 bytes a slot of address space, written only as far
+            // as pieces are stored. Below 4,096 slots a step of growth is
+            // more than a doubling (64 to 1,024 at the 49th piece), so
+            // `fitted` may make a smaller table of what this one holds.
+            None => ShortPieceTable::with_slots(MIN_SLOTS, ShortPieceTable::slots_for(vocab_size)),
+        };
+        let mut slots: Vec<Option<Option<Seeded>>> =
+            Vec::with_capacity(SEED_WINDOW.min(vocab_size));
+        let mut entries = 0usize;
+        // Whether the table took every short entry: an insert refuses one
+        // that would make a run of `PROBE_SLOTS` taken slots.
+        let mut took_every_short = true;
+        let mut long_entries: Vec<Box<[u8]>> = Vec::new();
+        let mut again = SeedScratch::default();
+        // An id that was an entry has a slot that is `Some`; the seeded
+        // pieces are the inner `Some`s. A read leaves a short entry's ids
+        // in its scratch: one of more ids than a slot holds is read again.
+        let mut keep = |first: u32, slots: &mut Vec<Option<Option<Seeded>>>| {
+            for (id, slot) in (first..).zip(slots.drain(..)) {
+                let Some(seeded) = slot else { continue };
+                entries += 1;
+                match seeded {
+                    Some(Seeded::Short(key, ids)) => {
+                        if let Some(ids) = ids.inline() {
+                            took_every_short &= table.insert(key, ids, vocab_size);
+                        } else if let Some(Some(Seeded::Short(..))) = read(id, &mut again) {
+                            took_every_short &= table.insert(key, &again.ids, vocab_size);
+                        }
+                    }
+                    Some(Seeded::Long(bytes)) => long_entries.push(bytes),
+                    // `Asked` is unreachable: this seed asks no model.
+                    Some(Seeded::Asked(..)) | None => {}
+                }
+            }
+        };
+        let windows = || {
+            (0..vocab_size)
+                .step_by(SEED_WINDOW)
+                .map(|start| start as u32..(start + SEED_WINDOW).min(vocab_size) as u32)
+        };
+        // The windows, jobs and pool are `vocabulary_seed`'s (see there).
+        let read_window = |window: Range<u32>, slots: &mut Vec<Option<Option<Seeded>>>| {
+            let job = (SEED_WINDOW / rayon::current_num_threads().max(1)).clamp(256, 2048);
+            window
+                .into_par_iter()
+                .with_min_len(job)
+                .map_init(SeedScratch::default, |scratch, id| read(id, scratch))
+                .collect_into_vec(slots);
+        };
+        let threads = if rayon::current_thread_index().is_some() {
+            for window in windows() {
+                let first = window.start;
+                read_window(window, &mut slots);
+                keep(first, &mut slots);
+            }
+            rayon::current_num_threads()
+        } else {
+            let pooled = rayon::ThreadPoolBuilder::new()
+                .num_threads(SEED_THREADS)
+                .thread_name(|index| format!("vocab-seed-{index}"))
+                .build_scoped(
+                    |thread| thread.run(),
+                    |pool| {
+                        for window in windows() {
+                            let first = window.start;
+                            pool.install(|| read_window(window, &mut slots));
+                            keep(first, &mut slots);
+                        }
+                    },
+                );
+            match pooled {
+                Ok(()) => SEED_THREADS,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not build the vocabulary seed's pool; reading on the calling thread"
+                    );
+                    let mut scratch = SeedScratch::default();
+                    for window in windows() {
+                        let first = window.start;
+                        slots.extend(window.map(|id| read(id, &mut scratch)));
+                        keep(first, &mut slots);
+                    }
+                    1
+                }
+            }
+        };
+        let covers = entries == vocab_size;
+        let long = long_entries.len();
+        let held = table.len();
+        let table = table.fitted();
+        // A short piece the seed misses is no entry only where the seed
+        // holds every short entry the pass read.
+        let covers_short = covers && took_every_short && table.len() == held;
+        let mut filter = LongEntryFilter::for_entries(long);
+        for bytes in &long_entries {
+            filter.insert(bytes);
+        }
+        let filter = (covers && chars.is_none()).then_some(filter);
+        tracing::debug!(
+            entries = table.len(),
+            slots = table.slots(),
+            long_entries = long,
+            long_entry_bytes = filter.as_ref().map_or(0, LongEntryFilter::bytes),
+            covers_short_entries = covers_short,
+            threads,
+            ms = started.elapsed().as_millis() as u64,
+            "the native encoder's vocabulary pieces"
+        );
+        (table, covers_short, filter)
     }
 
     /// This path's encoder for a tiktoken vocabulary, `ranks` as the file
@@ -3224,10 +3780,10 @@ impl NativeEncoder {
             // and filled in place, then joined; the pool's collection makes
             // no list of its own (measured by the crate's encode_cost bench:
             // a 32k-token encode made 60-125 allocations this way before,
-            // 6-49 after; what remains is per unit, the mapping buffer below
-            // growing to its first piece and the ids growing past their
-            // estimate on denser text). The join copies each id once, as it
-            // did.
+            // 6-49 after; what remains is per unit, the byte-level path's
+            // mapping buffer below growing to its first piece and the ids
+            // growing past their estimate on denser text). The join copies
+            // each id once, as it did.
             let mut parts: Vec<Vec<u32>> = units
                 .iter()
                 .map(|unit| Vec::with_capacity(Self::ids_capacity(unit)))
@@ -3926,7 +4482,7 @@ impl NativeEncoder {
             // An empty text gets no marker: `tokenizers` drops an empty
             // split before the pre-tokenizer runs.
             if !text.is_empty() {
-                self.encode_sentencepiece(chars, text, marker, mapped, ids, cache);
+                self.encode_sentencepiece(chars, text, marker, ids, cache);
             }
             return Ok(());
         }
@@ -3967,12 +4523,22 @@ impl NativeEncoder {
                 // line it costs 16.5 to 18.2 of a token's 155 to 177
                 // instructions. Only its hit is compiled in; a miss is a call
                 // (`tokenize_piece_in_place`): with the whole probe there the
-                // walk kept less of its state in registers around a hit.
+                // walk kept less of its state in registers around a hit. The
+                // closure is `move` for `model`, an `Option<&ModelWrapper>`:
+                // without `move` it would hold a pointer to that option,
+                // while `self`, `text` and the reborrowed buffers are held
+                // as the references they are either way. `fallback` goes in
+                // as a `&mut` to the local: the option is `Copy`, and a moved
+                // copy would lose the result read behind the match.
+                #[cfg(test)]
+                let _walk = Walks::enter(Walks::CHAIN);
+                let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
+                let fallback = &mut fallback;
                 chain.pieces(
                     text,
                     words,
                     #[inline(always)]
-                    |start, end| {
+                    move |start, end| {
                         if let Err(declined) = self.tokenize_piece_in_place(
                             model,
                             text,
@@ -3981,7 +4547,7 @@ impl NativeEncoder {
                             ids,
                             cache,
                         ) {
-                            fallback = Some(declined);
+                            *fallback = Some(declined);
                         }
                     },
                 );
@@ -4382,6 +4948,8 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(Walks::SINGLE_STAGE);
         if ASCII && !stage.pattern.has_lean_scan() {
             // No lean scan: the block pass where the pattern gives that
             // reader (the cased-letter template), else the walk as it was.
@@ -4413,7 +4981,7 @@ impl NativeEncoder {
                     }
                 }
                 if let Err(declined) =
-                    self.tokenize_piece_at(model, text, start..end, mapped, ids, cache)
+                    self.tokenize_piece_at_folded(model, text, start..end, mapped, ids, cache)
                 {
                     fallback = Some(declined);
                 }
@@ -4439,7 +5007,7 @@ impl NativeEncoder {
         }
         if gaps && cursor < text.len() {
             if let Err(declined) =
-                self.tokenize_piece_at(model, text, cursor..text.len(), mapped, ids, cache)
+                self.tokenize_piece_at_folded(model, text, cursor..text.len(), mapped, ids, cache)
             {
                 fallback = Some(declined);
             }
@@ -4468,6 +5036,8 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(Walks::UNCASED_BLOCKS + usize::from(CASED));
         let mut fallback = None;
         blocks.for_each_match(
             text,
@@ -4475,7 +5045,7 @@ impl NativeEncoder {
             #[inline(always)]
             |start, end| {
                 if let Err(declined) =
-                    self.tokenize_piece_at(model, text, start..end, mapped, ids, cache)
+                    self.tokenize_piece_at_by::<CASED>(model, text, start..end, mapped, ids, cache)
                 {
                     fallback = Some(declined);
                 }
@@ -4519,6 +5089,8 @@ impl NativeEncoder {
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
+        #[cfg(test)]
+        let _walk = Walks::enter(Walks::UNCASED_ASKED_AHEAD + usize::from(CASED));
         let mut fallback = None;
         let bytes = text.as_bytes();
         let mut held = [Asked {
@@ -4533,7 +5105,11 @@ impl NativeEncoder {
             words,
             #[inline(always)]
             |start, end| {
-                let key = ShortPieceKey::at(bytes, start, end);
+                let key = if CASED {
+                    ShortPieceKey::at(bytes, start, end)
+                } else {
+                    ShortPieceKey::at_folded(bytes, start, end)
+                };
                 // A piece without a key holds hash 0: its touch reads the
                 // table's first lines again, cheaper than a test a piece.
                 let hash = key.map_or(0, ShortPieceTable::hash_of);
@@ -4601,7 +5177,11 @@ impl NativeEncoder {
 
     /// [`Self::tokenize_piece`] for the piece `text[piece]` of a unit: the
     /// key is read from the text around the piece (`ShortPieceKey::at`), and
-    /// the piece is cut out of the text only off the hot path.
+    /// the piece is cut out of the text only off the hot path. The cased
+    /// block walk and the out-of-line paths ([`Self::tokenize_gap`], and
+    /// [`Self::tokenize_missed_piece`] for the chain's misses) call it;
+    /// [`Self::encode_single_stage`] and the uncased block walk call
+    /// [`Self::tokenize_piece_at_folded`].
     #[inline(always)]
     fn tokenize_piece_at(
         &self,
@@ -4614,6 +5194,61 @@ impl NativeEncoder {
     ) -> Result<(), Fallback> {
         let vacancy = match ShortPieceKey::at(text.as_bytes(), piece.start, piece.end) {
             Some(key) => match cache.packed.lookup(key, ids) {
+                None => return Ok(()),
+                Some(vacancy) if self.seeded(vacancy, ids, cache) => return Ok(()),
+                vacancy => vacancy,
+            },
+            None => None,
+        };
+        self.tokenize_piece_slow(model, &text.as_bytes()[piece], vacancy, mapped, ids, cache)
+    }
+
+    /// The piece by [`Self::tokenize_piece_at_folded`] for the uncased
+    /// block walk and by [`Self::tokenize_piece_at`] for the cased one,
+    /// whose loop keeps the code it had.
+    #[inline(always)]
+    fn tokenize_piece_at_by<const CASED: bool>(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        if CASED {
+            self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
+        } else {
+            self.tokenize_piece_at_folded(model, text, piece, mapped, ids, cache)
+        }
+    }
+
+    /// [`Self::tokenize_piece_at`] by the folded key read and probe
+    /// ([`ShortPieceKey::at_folded`], [`ShortPieceTable::lookup_folded`]):
+    /// one range test, and the count shifted out of the stored key in place
+    /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
+    /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
+    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]. The chain's
+    /// inline loop reads by [`ShortPieceKey::in_window`] and probes by
+    /// [`ShortPieceTable::lookup_inline`], both folded; a long sentencepiece
+    /// unit's loop reads by [`ShortPieceKey::in_window`] and probes by
+    /// [`ShortPieceTable::lookup`] (the masked compare); the cased block walk
+    /// keeps [`ShortPieceKey::at`] and the masked compare. It and
+    /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
+    /// forms: written as one, the uncased block walk ran more instructions
+    /// a token on short warm texts (counted).
+    #[inline(always)]
+    fn tokenize_piece_at_folded(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let vacancy = match ShortPieceKey::at_folded(text.as_bytes(), piece.start, piece.end) {
+            Some(key) => match cache.packed.lookup_folded(key, ids) {
                 None => return Ok(()),
                 Some(vacancy) if self.seeded(vacancy, ids, cache) => return Ok(()),
                 vacancy => vacancy,
@@ -4768,9 +5403,10 @@ impl NativeEncoder {
     /// the ids behind each hole move to their place once, and the holes
     /// before it stay where they are. (Spliced in one at a time, each such
     /// answer moved every id behind its hole: with new words in front of a
-    /// long text the thread knows, that text moved once for each word.) A
-    /// piece the seed does not hold asks the thread's table once more
-    /// before it is merged: one met twice while it waited is merged once.
+    /// long text the thread knows, that text moved once for each word.) Each
+    /// piece reads the thread's table first at its recorded vacancy slot
+    /// before asking the seed: one met twice while it waited is answered from
+    /// that hit with no second seed probe, no merge, and no `keep` or insert.
     /// A thread that shares (`PieceCache::shares`) then asks what the
     /// threads have merged
     /// ([`Self::learned_pieces`], its lines read early behind the seed's):
@@ -4787,113 +5423,132 @@ impl NativeEncoder {
     fn answer_waiting(&self, ids: &mut Vec<u32>, cache: &mut PieceCache) {
         let waiting = std::mem::take(&mut cache.waiting);
         let mut answer = std::mem::take(&mut cache.answer);
-        // A sentencepiece piece in the vocabulary's form, for its merge.
-        let mut mapped = std::mem::take(&mut cache.mapped);
-        let mut touched = 0u8;
-        for piece in &waiting {
-            touched ^= self.seed.touch(piece.vacancy.key());
-        }
         let learned = cache.shares.then(|| self.learned_pieces());
-        if let Some(learned) = learned {
+        if waiting.len() > 1 {
+            let mut touched = 0u8;
             for piece in &waiting {
-                touched ^= learned.touch(piece.vacancy.key());
+                touched ^= self.seed.touch(piece.vacancy.key());
             }
+            if let Some(learned) = learned {
+                for piece in &waiting {
+                    touched ^= learned.touch(piece.vacancy.key());
+                }
+            }
+            std::hint::black_box(touched);
         }
-        std::hint::black_box(touched);
         // The answers that are not one id: the hole of each and where its ids
         // begin in the scratch list, the last hole first.
         let mut late = [(0usize, 0usize); WAITING_PIECES];
         let mut late_len = 0;
         // The asks of the learned table here, and those it answers.
         let (mut asked, mut of_use) = (0u32, 0u32);
+        let batch_fits = cache.batch_fits(cache.share, waiting.len());
         answer.clear();
         for piece in waiting.iter().rev() {
+            debug_assert!(
+                !batch_fits || !cache.short_full(cache.share),
+                "batch_fits promised the count-bounded tiers stay under the share for the whole batch"
+            );
             let key = piece.vacancy.key();
-            // By reference: as a copy the vacancy was written to the stack
-            // for every piece, for the calls that few pieces make.
-            let anew;
-            let mut vacancy = Some(&piece.vacancy);
             let mut one = None;
             let from = answer.len();
-            if cache.answered_clears != cache.clears {
-                match cache.packed.probe(key) {
-                    Ok(entry) => {
+            // Fast path when no clear happened since these pieces queued:
+            // inspect the recorded vacancy slot once. An empty slot with an
+            // unchanged mask proves the key is not yet in `cache.packed` (so
+            // non-seeded pieces skip re-probing `cache.packed`), while a key
+            // match answers an in-batch duplicate directly without probing
+            // `self.seed`, merging, or calling `remember_seeded`.
+            let mut fresh_vacancy = None;
+            let mut need_reprobe = cache.answered_clears != cache.clears;
+            if !need_reprobe {
+                match cache.packed.vacancy_state(&piece.vacancy) {
+                    short_pieces::VacancyState::Hit(entry) => {
                         one = cache.packed.one_or_append(entry, &mut answer);
-                        vacancy = None;
                     }
+                    short_pieces::VacancyState::Empty => {
+                        if let Ok(entry) = self.seed.probe(key) {
+                            one = self.seed.one_or_append(entry, &mut answer);
+                            if (!batch_fits && cache.short_full(cache.share))
+                                || !cache.packed.keep_empty(piece.vacancy, entry)
+                            {
+                                answer.extend(one);
+                                self.remember_seeded(piece.vacancy, from, &answer, cache);
+                                if one.is_some() {
+                                    answer.truncate(from);
+                                }
+                            }
+                        } else {
+                            std::hint::cold_path();
+                            fresh_vacancy = Some(piece.vacancy);
+                        }
+                    }
+                    short_pieces::VacancyState::Other => need_reprobe = true,
+                }
+            }
+            if need_reprobe {
+                std::hint::cold_path();
+                let hash = ShortPieceTable::hash_of(key);
+                match cache.packed.probe_hashed(key, hash) {
+                    Ok(entry) => one = cache.packed.one_or_append(entry, &mut answer),
                     Err(fresh) => {
-                        anew = fresh;
-                        vacancy = Some(&anew);
+                        if let Ok(entry) = self.seed.probe_hashed(key, hash) {
+                            one = self.keep_answer(
+                                &self.seed,
+                                entry,
+                                &fresh,
+                                from,
+                                &mut answer,
+                                cache,
+                            );
+                        } else {
+                            fresh_vacancy = Some(fresh);
+                        }
                     }
                 }
             }
-            if let Some(vacancy) = vacancy {
-                if let Ok(entry) = self.seed.probe(key) {
-                    one = self.keep_answer(&self.seed, entry, vacancy, from, &mut answer, cache);
-                } else {
-                    // The seed does not hold it: the thread's table (a
-                    // copy of a piece of this batch), the learned table
-                    // or a merge answers. The hint lays the loop out for
-                    // the pieces the seed answers; all three ride the
-                    // cold edge.
-                    std::hint::cold_path();
-                    match cache.packed.probe(key) {
-                        Ok(entry) => one = cache.packed.one_or_append(entry, &mut answer),
-                        Err(fresh) => {
-                            let part = learned.and_then(|learned| learned.read(key));
-                            let held = part
-                                .as_deref()
-                                .and_then(|table| Some((table, table.probe(key).ok()?)));
-                            asked += 1;
-                            if let Some((table, entry)) = held {
-                                // Another thread, or this one before a
-                                // clear, has merged it.
-                                one = self.keep_answer(
-                                    table,
-                                    entry,
-                                    &fresh,
-                                    from,
-                                    &mut answer,
-                                    cache,
-                                );
-                                of_use += 1;
-                            } else {
-                                // A writer needs the part to itself.
-                                drop(part);
-                                // Nobody holds it: it is merged as the slow
-                                // call of its path merges a piece (the table
-                                // from its pre-formed characters when it has
-                                // them, the sentencepiece path from the
-                                // character symbols of the raw piece the key
-                                // holds), and the thread remembers it.
-                                let (bytes, len) = key.bytes();
-                                let piece = &bytes[..len];
-                                debug_assert!(
-                                    self.misses_wait || self.chars.is_some(),
-                                    "every short piece is merged"
-                                );
-                                if let Some(chars) = &self.chars {
-                                    // A piece is cut between characters:
-                                    // nothing of it is replaced here.
-                                    let raw = String::from_utf8_lossy(piece);
-                                    chars.merge(
-                                        CharSymbols::normalized(&raw, &mut mapped),
-                                        &mut cache.symbols,
-                                        &mut answer,
-                                    );
-                                } else if let Some(table) = &self.merges {
-                                    if piece.is_ascii()
-                                        || !table.merge_preformed(piece, &mut answer)
-                                    {
-                                        table.merge(piece, &mut answer);
-                                    }
-                                }
-                                self.remember_piece(piece, Some(fresh), from, &answer, cache);
-                                if let Some(learned) = learned {
-                                    learned.learn(key, &answer[from..]);
-                                }
-                            }
+            if let Some(fresh) = fresh_vacancy {
+                // Neither `cache.packed` nor `self.seed` holds the piece:
+                // check `learned` (when sharing) or merge it once.
+                std::hint::cold_path();
+                let mut answered_from_learned = false;
+                if let Some(learned) = learned {
+                    // A writer needs the part to itself: this read ends with the
+                    // block, before `learned.learn` below takes the write lock
+                    // (its `try_write` would skip the piece silently otherwise).
+                    let part = learned.read(key);
+                    let held = part
+                        .as_deref()
+                        .and_then(|table| Some((table, table.probe(key).ok()?)));
+                    asked += 1;
+                    if let Some((table, entry)) = held {
+                        one = self.keep_answer(table, entry, &fresh, from, &mut answer, cache);
+                        of_use += 1;
+                        answered_from_learned = true;
+                    }
+                }
+                if !answered_from_learned {
+                    let (bytes, len) = key.bytes();
+                    let piece = &bytes[..len];
+                    debug_assert!(
+                        self.misses_wait || self.chars.is_some(),
+                        "every short piece is merged"
+                    );
+                    if let Some(chars) = &self.chars {
+                        // A piece is cut between characters:
+                        // nothing of it is replaced here.
+                        chars.merge_raw_bytes(piece, &mut cache.symbols, &mut answer);
+                    } else if let Some(table) = &self.merges {
+                        if piece.is_ascii() || !table.merge_preformed(piece, &mut answer) {
+                            table.merge(piece, &mut answer);
                         }
+                    }
+                    if batch_fits {
+                        cache.packed.insert_at(fresh, &answer[from..], cache.share);
+                    } else {
+                        self.remember_piece(piece, Some(fresh), from, &answer, cache);
+                    }
+                    if let Some(learned) = learned {
+                        learned.learn(key, &answer[from..]);
                     }
                 }
             }
@@ -4939,7 +5594,6 @@ impl NativeEncoder {
         cache.waiting.clear();
         cache.answered_clears = cache.clears;
         cache.answer = answer;
-        cache.mapped = mapped;
         if learned.is_some() {
             cache.judge_asks(asked, of_use);
         }
@@ -5212,18 +5866,18 @@ impl NativeEncoder {
     /// A unit of the sentencepiece path (see [`sentencepiece`]): the raw
     /// text cut into pieces by the character tables, each piece probed in
     /// the thread's cache by its raw bytes (the key read from the text
-    /// around it, as [`Self::tokenize_piece_at`] reads one), its spelling in
-    /// the vocabulary's form made for a merge alone. The word marker before
-    /// the text (`marker`) joins the first piece as a space, or stands alone
-    /// when no token bridges it to the first byte. Out of line, as
-    /// [`Self::encode_single_stage`]. Nothing on this path declines a piece.
+    /// around it, as [`Self::tokenize_piece_at`] reads one), a miss merged
+    /// from its raw text with a space read as the marker. The word marker
+    /// before the text (`marker`) joins the first piece as a space, or
+    /// stands alone when no token bridges it to the first byte. Out of line,
+    /// as [`Self::encode_single_stage`]. Nothing on this path declines a
+    /// piece.
     #[inline(never)]
     fn encode_sentencepiece(
         &self,
         chars: &CharSymbols,
         text: &str,
         marker: bool,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5234,7 +5888,7 @@ impl NativeEncoder {
         // its few pieces gain (counted on units between added tokens).
         const LONG_UNIT_BYTES: usize = 256;
         if text.len() >= LONG_UNIT_BYTES
-            && self.encode_long_sentencepiece_unit(chars, text, marker, mapped, ids, cache)
+            && self.encode_long_sentencepiece_unit(chars, text, marker, ids, cache)
         {
             return;
         }
@@ -5245,7 +5899,7 @@ impl NativeEncoder {
             && (chars.prepends_to_a_marked_text()
                 || !(text.starts_with(' ') || text.starts_with(WORD_MARKER)));
         if leading && chars.cuts_at(&[b' ', bytes[0]], 1) {
-            self.tokenize_leading_piece(chars, "", mapped, ids, cache);
+            self.tokenize_leading_piece(chars, "", ids, cache);
             leading = false;
         }
         chars.pieces(
@@ -5254,10 +5908,10 @@ impl NativeEncoder {
             |start, end| {
                 if leading {
                     leading = false;
-                    self.tokenize_leading_piece(chars, &text[start..end], mapped, ids, cache);
+                    self.tokenize_leading_piece(chars, &text[start..end], ids, cache);
                 } else {
                     let key = ShortPieceKey::at(bytes, start, end);
-                    self.tokenize_keyed_raw_piece(chars, key, text, start..end, mapped, ids, cache);
+                    self.tokenize_keyed_raw_piece(chars, key, text, start..end, ids, cache);
                 }
             },
         );
@@ -5276,7 +5930,6 @@ impl NativeEncoder {
         chars: &CharSymbols,
         text: &str,
         marker: bool,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) -> bool {
@@ -5303,13 +5956,13 @@ impl NativeEncoder {
                     None => return false,
                 }
             };
-            self.tokenize_leading_piece(chars, &text[..first], mapped, ids, cache);
+            self.tokenize_leading_piece(chars, &text[..first], ids, cache);
             rest = &text[first..];
         }
         chars.pieces(
             rest.as_bytes(),
             #[inline(always)]
-            |start, end| self.tokenize_raw_piece(chars, rest, start..end, mapped, ids, cache),
+            |start, end| self.tokenize_raw_piece(chars, rest, start..end, ids, cache),
         );
         true
     }
@@ -5326,17 +5979,16 @@ impl NativeEncoder {
         chars: &CharSymbols,
         text: &str,
         piece: Range<usize>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
         let key = match ShortPieceKey::in_window(text.as_bytes(), piece.start, piece.end) {
             None if piece.len() <= SHORT_PIECE_MAX_BYTES => {
-                return self.tokenize_raw_piece_off_loop(chars, text, piece, mapped, ids, cache)
+                return self.tokenize_raw_piece_off_loop(chars, text, piece, ids, cache)
             }
             key => key,
         };
-        self.tokenize_keyed_raw_piece(chars, key, text, piece, mapped, ids, cache);
+        self.tokenize_keyed_raw_piece(chars, key, text, piece, ids, cache);
     }
 
     /// [`Self::tokenize_raw_piece`] for a short piece its loop's one read
@@ -5349,12 +6001,11 @@ impl NativeEncoder {
         chars: &CharSymbols,
         text: &str,
         piece: Range<usize>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
         let key = ShortPieceKey::of(&text.as_bytes()[piece.clone()]);
-        self.tokenize_keyed_raw_piece(chars, key, text, piece, mapped, ids, cache);
+        self.tokenize_keyed_raw_piece(chars, key, text, piece, ids, cache);
     }
 
     /// The piece `text[piece]` of a sentencepiece unit by its key, when it
@@ -5362,14 +6013,12 @@ impl NativeEncoder {
     /// The rest goes out of line, and the piece is cut out of the text only
     /// there: a hit of the packed table or of the seed never pays for it.
     #[inline(always)]
-    #[expect(clippy::too_many_arguments)]
     fn tokenize_keyed_raw_piece(
         &self,
         chars: &CharSymbols,
         key: Option<ShortPieceKey>,
         text: &str,
         piece: Range<usize>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5381,7 +6030,7 @@ impl NativeEncoder {
             },
             None => None,
         };
-        self.tokenize_raw_piece_slow(chars, &text[piece], vacancy, mapped, ids, cache);
+        self.tokenize_raw_piece_slow(chars, &text[piece], vacancy, ids, cache);
     }
 
     /// The first piece of a unit the word marker goes before: the marker,
@@ -5391,7 +6040,6 @@ impl NativeEncoder {
         &self,
         chars: &CharSymbols,
         piece: &str,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5406,20 +6054,20 @@ impl NativeEncoder {
             },
             None => None,
         };
-        self.tokenize_raw_piece_slow(chars, &spaced, vacancy, mapped, ids, cache);
+        self.tokenize_raw_piece_slow(chars, &spaced, vacancy, ids, cache);
     }
 
     /// The rest of [`Self::tokenize_raw_piece`], out of line, for a piece
     /// the thread's packed table and the seed do not hold: the longer
     /// pieces' cache (by the raw bytes), the merge from the piece's
-    /// character symbols in the vocabulary's form, and the cache insert.
+    /// character symbols, read from its raw text with a space as the marker
+    /// (`CharSymbols::merge_raw`), and the cache insert.
     #[inline(never)]
     fn tokenize_raw_piece_slow(
         &self,
         chars: &CharSymbols,
         raw: &str,
         vacancy: Option<Vacancy>,
-        mapped: &mut String,
         ids: &mut Vec<u32>,
         cache: &mut PieceCache,
     ) {
@@ -5435,11 +6083,7 @@ impl NativeEncoder {
             }
         }
         let start = ids.len();
-        chars.merge(
-            CharSymbols::normalized(raw, mapped),
-            &mut cache.symbols,
-            ids,
-        );
+        chars.merge_raw(raw, &mut cache.symbols, ids);
         self.remember_piece(bytes, vacancy, start, ids, cache);
     }
 

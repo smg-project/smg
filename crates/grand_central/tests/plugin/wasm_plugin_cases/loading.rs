@@ -64,8 +64,8 @@ fn both_worlds_load_and_the_load_instantiates_on_the_applying_thread() {
     );
     assert_eq!(record.world(), World::Record);
     assert_eq!(packed.world(), World::Packed);
-    assert_eq!(record.abi(), Abi::V1_2);
-    assert_eq!(packed.abi(), Abi::V1_2);
+    assert_eq!(record.abi(), Abi::V1_3);
+    assert_eq!(packed.abi(), Abi::V1_3);
     assert!(record.is_warm() && packed.is_warm());
     assert_eq!(record.stats().instantiations, 1);
     assert_eq!(record.name(), "record");
@@ -136,18 +136,24 @@ fn a_component_with_an_async_export_is_refused_at_its_compile() {
 #[test]
 fn the_abi_pin_the_memory_floor_the_init_failure_and_bad_bytes_are_refused() {
     let runtime = runtime();
+    // A spec that pins the minor under the floor, over a module of today's:
+    // the refusal names the module's version beside the pin.
     let mut pinned = spec("pinned", guest::record_guest(), mode::LEAST_IN_FLIGHT);
-    pinned.abi = Some(Abi::of(1, 3));
+    pinned.abi = Some(Abi::V1_2);
     let err = Plugin::load(&runtime, pinned).expect_err("refused");
     assert!(
         matches!(
             err,
             LoadError::AbiPin {
-                found: Abi::V1_2,
+                found: Abi::V1_3,
                 ..
             }
         ),
         "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "plugin pinned: targets smg:policy@1.3; the spec pins abi 1.2"
     );
 
     let mut no_memory = spec("tiny", guest::record_guest(), mode::LEAST_IN_FLIGHT);
@@ -272,22 +278,29 @@ fn a_second_memory_and_a_table_past_the_cap_are_refused() {
 /// A module built against an older minor of the world is refused by the
 /// host's range, both versions named, before anything of it is linked, in
 /// either world. Its shapes are today's here, so nothing but its version
-/// stops it.
+/// stops it. A spec that pins that minor reads the same refusal: the range
+/// is read ahead of the pin.
 #[test]
 fn a_module_of_an_older_minor_is_refused_by_the_range() {
     let runtime = runtime();
     for world in ["policy", "policy-packed"] {
-        let older = spec(
-            "older",
-            guest::older_minor_guest(world),
-            mode::LEAST_IN_FLIGHT,
-        );
-        let err = Plugin::load(&runtime, older).expect_err("refused");
-        assert!(matches!(err, LoadError::Abi { .. }), "{world}: {err}");
-        assert_eq!(
-            err.to_string(),
-            "plugin older: targets smg:policy@1.1.0; this host accepts 1.2",
-            "{world}"
-        );
+        for pin in [None, Some(Abi::V1_2)] {
+            let mut older = spec(
+                "older",
+                guest::older_minor_guest(world),
+                mode::LEAST_IN_FLIGHT,
+            );
+            older.abi = pin;
+            let err = Plugin::load(&runtime, older).expect_err("refused");
+            assert!(
+                matches!(err, LoadError::Abi { .. }),
+                "{world}, {pin:?}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "plugin older: targets smg:policy@1.2.0; this host accepts 1.3",
+                "{world}, {pin:?}"
+            );
+        }
     }
 }

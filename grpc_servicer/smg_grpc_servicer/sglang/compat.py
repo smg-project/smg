@@ -1,6 +1,7 @@
 """Adapt SGLang module moves and scheduler layouts at the engine boundary."""
 
 import importlib
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -168,3 +169,107 @@ class SchedulerOutputAdapter:
             if i < len(reasons) and reasons[i] is not None:
                 self.forget(rid)
         return prompts, cached
+
+
+# The server args a later release of the engine declares secret: its
+# credentials and its watermark secrets.
+_DECLARED_SECRETS = frozenset(
+    {
+        "api_key",
+        "admin_api_key",
+        "ssl_keyfile_password",
+        "hicache_storage_backend_extra_config",
+        "unified_cache_external_linker_config",
+        "watermark_key",
+        "watermark_key_b",
+        "watermark_keys",
+        "watermark_config",
+    }
+)
+
+
+def redact_engine_secrets(server_args: dict[str, Any]) -> dict[str, Any]:
+    """Replace what the engine itself declares secret among its server args,
+    on a release that declares it; an older release drops, by name, what a
+    later release declares secret."""
+    try:
+        from sglang.srt.server_args import redact_server_args_secrets
+    except ImportError:
+        return {k: v for k, v in server_args.items() if k not in _DECLARED_SECRETS}
+    return redact_server_args_secrets(server_args)
+
+
+def kv_events_supports_bind() -> bool:
+    """Whether the installed SGLang ``KVEventsConfig`` honors an explicit ``bind`` flag.
+
+    SGLang v0.5.21 has no ``bind`` field (Pydantic silently drops unknown keys
+    and ``ZmqEventPublisher`` connects instead of binding concrete endpoints);
+    v0.5.23+ added ``bind: Optional[bool]``. Returns ``False`` when SGLang is
+    absent or predates the field so concrete PUB endpoints are never assumed to
+    bind.
+    """
+    try:
+        from sglang.srt.disaggregation.kv_events import KVEventsConfig
+    except ImportError:
+        return False
+    fields = getattr(KVEventsConfig, "model_fields", None)
+    if fields is not None:
+        return "bind" in fields
+    legacy_fields = getattr(KVEventsConfig, "__fields__", None)
+    return legacy_fields is not None and "bind" in legacy_fields
+
+
+def parse_kv_bind(raw: Any) -> bool | None:
+    """Parse ``KVEventsConfig.bind`` matching Pydantic bool coercion."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int | float) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.lower()
+        if norm in ("true", "t", "1", "yes", "y", "on"):
+            return True
+        if norm in ("false", "f", "0", "no", "n", "off"):
+            return False
+    return None
+
+
+def resolved_server_args(server_args: Any) -> Any:
+    """Return SGLang's resolved view of ``server_args`` when installed.
+
+    Only falls back to ``server_args`` when the resolver module is absent
+    (older SGLang releases); errors raised by an installed resolver propagate.
+    """
+    try:
+        from sglang.srt.arg_groups.model_override_base import resolved_view
+    except ImportError:
+        return server_args
+    return resolved_view(server_args)
+
+
+def resolve_server_args(server_args: Any) -> None:
+    """Run SGLang's idempotent ``resolve_once()`` when present and not yet finished."""
+    if getattr(server_args, "_resolution_finished", False):
+        return
+    resolve_once = getattr(server_args, "resolve_once", None)
+    if callable(resolve_once):
+        resolve_once()
+
+
+def standin_kv_freed() -> bool:
+    """Only enable the ladder if a stand-in sender accepts an empty final chunk."""
+    try:
+        from sglang.srt.disaggregation.fake.conn import FakeKVSender
+
+        # The predicate needs no live transfer. Bind it once so a signature
+        # mismatch cannot shift last_chunk into the num_pages argument.
+        sender = FakeKVSender.__new__(FakeKVSender)
+        return sender.should_send_kv_chunk(0, True) is True
+    except (ImportError, AttributeError, TypeError) as error:
+        logging.getLogger(__name__).debug("SGLang stand-in KV probe unavailable: %r", error)
+        return False
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "SGLang stand-in KV probe failed, using minimal prefill warm-up", exc_info=True
+        )
+        return False

@@ -243,9 +243,34 @@ type ClientConfig struct {
     Endpoint string
 
     // TokenizerPath is the path to the tokenizer directory containing
-    // tokenizer configuration files (e.g., tokenizer.json, vocab.json)
+    // tokenizer configuration files (e.g., tokenizer.json, or vocab.json with merges.txt)
     // Required field.
     TokenizerPath string
+}
+```
+
+### GatewayConfig
+
+```go
+type GatewayConfig struct {
+    GrandCentralAnswerWaitMs *int
+}
+```
+
+`GatewayConfig.Command` prepares a command to run the `smg` executable on your path under a controller.
+Set `GrandCentralAnswerWaitMs` to pass `--grand-central-answer-wait-ms` or leave it nil for the 5 ms default.
+Each reply gets a wait of 1 to 50 milliseconds. A controller ticket can extend it.
+
+```go
+func runGateway(ctx context.Context) error {
+    wait := 37
+    config := smg.GatewayConfig{GrandCentralAnswerWaitMs: &wait}
+    cmd, err := config.Command(ctx, "controller:30100")
+    if err != nil {
+        return err
+    }
+    cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+    return cmd.Run()
 }
 ```
 
@@ -467,7 +492,7 @@ Ensure SMG server is running and check `SGL_GRPC_ENDPOINT`.
 
 Set `SGL_TOKENIZER_PATH` environment variable.
 2. Verify path contains required files: `ls $SGL_TOKENIZER_PATH`
-3. Files should include: `tokenizer.json`, `vocab.json`, `config.json`
+3. Files should include one layout the loader knows: `tokenizer.json`, `tekken.json`, `tiktoken.model` (or `*.tiktoken`), or `vocab.json` with `merges.txt` and a `tokenizer_config.json` whose `tokenizer_class` is `Qwen2Tokenizer` or `Qwen2TokenizerFast`
 
 ### Build Failures
 

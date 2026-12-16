@@ -1,0 +1,11 @@
+# A worker has room while it runs at most one request, and capacity while
+# it is under the overload thresholds. Both filters stand in one list.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.running: 1 }
+          capacity_per_worker: 1
+      - has-capacity
+    pick: round-robin

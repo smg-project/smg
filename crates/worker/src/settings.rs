@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "runtime")]
 use crate::health::circuit_breaker::CircuitBreakerConfig;
-use crate::{health::overload::OverloadThresholds, worker::HealthCheckConfig};
+use crate::{
+    health::overload::OverloadThresholds,
+    worker::{HealthCheckConfig, WorkerType},
+};
 
 /// Which Failed workers the health checker removes. Mesh-imported workers
 /// are never removed under any scope: their owner manages them.
@@ -116,6 +119,8 @@ fn default_retry_jitter_factor() -> f32 {
 /// its own configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegistrationSettings {
+    /// Which disaggregated workers the routing policy sees one rank at a time.
+    pub dp_awareness: RoleDpAwareness,
     /// Whether worker-directed clients are tuned for HTTP/2 upstreams. An HTTP
     /// worker that declares no version is then asked for HTTP/2 with prior
     /// knowledge beside HTTP/1.1.
@@ -153,4 +158,34 @@ pub struct RegistrationSettings {
     pub zmq_startup_timeout_secs: u64,
     /// Request timeout used for the ZMQ link when the worker has none of its own.
     pub request_timeout_secs: u64,
+}
+
+/// Whether a disaggregated role registers a worker for each routable DP rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleDpAwareness {
+    pub prefill: bool,
+    pub decode: bool,
+    pub encode: bool,
+}
+
+impl Default for RoleDpAwareness {
+    fn default() -> Self {
+        Self {
+            prefill: true,
+            decode: true,
+            encode: true,
+        }
+    }
+}
+
+impl RegistrationSettings {
+    /// Regular workers always expose routable ranks.
+    pub fn dp_aware_for(&self, role: WorkerType) -> bool {
+        match role {
+            WorkerType::Regular => true,
+            WorkerType::Prefill => self.dp_awareness.prefill,
+            WorkerType::Decode => self.dp_awareness.decode,
+            WorkerType::Encode => self.dp_awareness.encode,
+        }
+    }
 }

@@ -1,9 +1,9 @@
 //! Cross-cutting transport limits and timeouts.
 //!
 //! Tonic encode/decode caps, derived chunk-byte caps, batch-shape
-//! defaults, and the idle timeout shared by inbound and outbound
-//! sync_stream loops live here so all wire-shaping constants can be
-//! audited in one place.
+//! defaults, the idle timeout shared by inbound and outbound
+//! sync_stream loops, and the listener's TLS handshake bound live here
+//! so all wire-shaping constants can be audited in one place.
 
 use std::time::Duration;
 
@@ -37,3 +37,9 @@ pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// accepting end answers: a frame each way well inside
 /// [`STREAM_IDLE_TIMEOUT`], so a stream with nothing to sync stays open.
 pub const STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// How long the mesh listener gives a connection to finish its TLS
+/// handshake: past it the connection is closed and the peer dials again.
+/// As long as [`STREAM_IDLE_TIMEOUT`], the time a stream may carry no frame
+/// before it is closed.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = STREAM_IDLE_TIMEOUT;

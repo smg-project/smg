@@ -6,7 +6,8 @@
 //! message of a turn in its own `<|message_model|>`. The generation prompt is `<|message_model|>`
 //! alone, whatever the request says: the template has no thinking switch (a system message carries
 //! the `reasoning_effort`), so the output starts where a message's kind is said, and the model
-//! writes the thought or not. Everything the markers do not frame is the message's text. A kind
+//! writes the thought or not. With no prompt to replay, the output may supply the first opener
+//! itself. Everything the markers do not frame is the message's text. A kind
 //! said again inside a message's body is the kind, as the family's own parsers read it (the
 //! blocks are self-describing and may repeat in any order): `<|content_text|>` in the answer
 //! starts the answer's text over and in the thought starts the answer, `<|content_thinking|>` in
@@ -32,7 +33,7 @@ pub const INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 
 /// The Inkling table.
 pub fn inkling() -> Format {
-    rows(Format::new("inkling"))
+    rows(Format::new("inkling")).accepts_written_opener("message")
 }
 
 /// The family's rows on `format`: Inkling's terminals, states, transitions, call syntax and turn
@@ -72,10 +73,14 @@ pub(crate) fn rows(format: Format) -> Format {
 mod tests {
     use super::*;
     use crate::{
+        adapt::chat,
         engine::Engine,
         event::{Event, Text},
         formats::inkling2,
-        testing::{arguments_of, bytes, calls, content, drive, dropped, names, reasoning},
+        testing::{
+            arguments_of, bytes, calls, content, drive, dropped, names, reasoning,
+            the_same_at_every_cut,
+        },
         Declared,
     };
 
@@ -126,6 +131,45 @@ mod tests {
             events.last(),
             Some(Event::Finish { tool_calls: 1, .. })
         ));
+    }
+
+    #[test]
+    fn a_turn_opener_generated_without_a_prompt_is_framing() {
+        let json = r#"{"value":"<|message_model|><|content_thinking|>"}"#;
+        let output = format!("{PROMPT}<|content_text|>{json}<|end_message|>");
+        for format in [inkling(), inkling().without_calls()] {
+            the_same_at_every_cut(
+                |pieces| {
+                    let mut engine =
+                        Engine::new(format.clone(), Declared::default()).reads_json_answer();
+                    let events = drive(&mut engine, "", pieces);
+                    assert_eq!(bytes(&events), output);
+                    assert_eq!(
+                        chat::message(0, &events).message.content.as_deref(),
+                        Some(json)
+                    );
+                    assert_eq!(events[0], dropped(PROMPT));
+                    events
+                },
+                &output,
+            );
+            assert!(format.unprompted(&output).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_second_opener_is_part_of_an_already_open_header() {
+        let header = format!("{PROMPT}<|content_text|>ok<|end_message|>");
+        let doubled = format!("{PROMPT}{header}");
+        let expected = format!("{PROMPT}ok");
+        for (prompt, output) in [(PROMPT, header.as_str()), ("", doubled.as_str())] {
+            let events = run(prompt, &[output]);
+            assert_eq!(bytes(&events), output);
+            assert_eq!(
+                chat::message(0, &events).message.content.as_deref(),
+                Some(expected.as_str())
+            );
+        }
     }
 
     #[test]

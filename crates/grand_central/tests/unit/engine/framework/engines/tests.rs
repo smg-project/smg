@@ -1,6 +1,4 @@
-//! The cases of the engine as a pick's unit: the decision held to its rule
-//! over drawn pools, the rows it reads, and the pools and pickers that keep
-//! the paths they had.
+//! Compare engine draws with `rule` and ring walks with whole passes over the same rows.
 
 use std::cell::RefCell;
 
@@ -43,8 +41,6 @@ fn read() -> (Vec<u32>, Vec<Vec<u32>>) {
     (ASKED.take(), HANDED.take())
 }
 
-/// A row-wise filter that keeps a healthy row and writes down each row it
-/// is asked about.
 #[derive(Debug)]
 struct Asked;
 
@@ -77,13 +73,10 @@ impl Filter for AskedWhole {
     }
 }
 
-/// A row's score under the scorer of this file: exact levels, the fewer
-/// requests in flight the better.
 fn level(c: &Candidate) -> f32 {
     1.0 - c.in_flight.min(100) as f32 / 100.0
 }
 
-/// A row-wise scorer on [`level`] that writes down each set it is handed.
 #[derive(Debug)]
 struct Handed;
 
@@ -113,7 +106,6 @@ impl Scorer for Handed {
     }
 }
 
-/// The filter and the scorer of this file under `picker`.
 fn engine_with(picker: Box<dyn Picker>) -> Engine {
     let profile = Profile {
         name: "unit".into(),
@@ -126,7 +118,6 @@ fn engine_with(picker: Box<dyn Picker>) -> Engine {
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -137,11 +128,7 @@ fn engine_with(picker: Box<dyn Picker>) -> Engine {
     Engine::new(vec![profile], vec![binding], 1, Needs::default())
 }
 
-/// A pool of engines of the sizes `ranks` names, its rows in the list's
-/// order, and the list: the rows engine after engine, each engine's end.
-/// A row's requests in flight and whether it is healthy are drawn by
-/// `shape`: few counts, so equal rows are common, and one row in seven
-/// refused.
+/// Few in-flight counts make ties common. Each row has a one-in-seven chance of refusal.
 fn pool_of(ranks: &[u32], shape: u64) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
     let mut draw = Draw::new(shape);
     let mut rows = Vec::new();
@@ -188,9 +175,7 @@ fn positions(targets: &Targets) -> Vec<u32> {
     targets.iter().map(|target| target.position).collect()
 }
 
-/// What the rule gives: the targets, the rows the filter is asked about,
-/// the sets the stages are handed and how many values of the seed's stream
-/// are read before the picker's compare.
+/// `values` counts draws from the seed's stream before the picker compares rows.
 struct Ruled {
     targets: Vec<u32>,
     asked: Vec<u32>,
@@ -198,17 +183,15 @@ struct Ruled {
     values: u32,
 }
 
-/// The rule of a decision by engines, written out; `None` where the whole
-/// pass decides: no row is kept, or a pool of several engines yields one
-/// engine's row and no second engine's.
+/// `None` defers to the whole pass if no row survives or a multi-engine draw
+/// fails to find two distinct engines with surviving rows.
 fn rule(seed: u64, rows: &[Candidate], engines: Engines<'_>) -> Option<Ruled> {
     let keeps = |row: u32| rows[row as usize].health.healthy;
     let mut draw = Draw::new(seed);
     let mut values = 0;
     let mut refused = 0;
     let mut asked = Vec::new();
-    // One engine among the pool's, or among those but one, by one value,
-    // and its row by one more where it holds several.
+    // Each attempt consumes one value for the engine and another only for multiple ranks.
     let mut stand_in = |but: Option<usize>, draw: &mut Draw, values: &mut u32| {
         let left = engines.len() - usize::from(but.is_some());
         while left > 0 && refused < DRAW_BOUND {
@@ -247,9 +230,8 @@ fn rule(seed: u64, rows: &[Candidate], engines: Engines<'_>) -> Option<Ruled> {
         (Some(_), None) => return None,
         (Some((a_engine, a)), Some((b_engine, b))) => {
             handed.push(vec![a, b]);
-            // The picker's compare reads the stream past the values above:
-            // its first two decide nothing between two rows, its third
-            // decides a tie, the lower position leading on a zero.
+            // After the tie seed, the first two picker draws cannot change a two-row comparison.
+            // The third breaks a tie, favoring the lower position on zero.
             let mut compare = Draw::new(draw.state());
             let (of_a, of_b) = (level(&rows[a as usize]), level(&rows[b as usize]));
             let a_leads = if of_a == of_b {
@@ -281,9 +263,7 @@ fn rule(seed: u64, rows: &[Candidate], engines: Engines<'_>) -> Option<Ruled> {
         return None;
     }
     handed.push(kept.clone());
-    // The taken engine's rows best first, equal rows drawn by the stream
-    // of the value read for them: the crate's ranked pick over a draw's
-    // rows, which has its own cases.
+    // Ties within the chosen engine use their own stream seeded before the comparison.
     let scores: Vec<f32> = kept.iter().map(|&row| level(&rows[row as usize])).collect();
     let by_ties = RequestFacts {
         seed: ties,
@@ -291,8 +271,7 @@ fn rule(seed: u64, rows: &[Candidate], engines: Engines<'_>) -> Option<Ruled> {
     };
     let (mut ranked, band) = (Targets::new(), TieBand::NORMALIZED);
     SampledBest::new(1).order_drawn(&by_ties, rows, &kept, &scores, band, &mut ranked);
-    // The taken engine's least rank and then the other engine's row; one
-    // engine alone hands its least rank and its next.
+    // Use the other engine's row as alternate when available, else the next ranked row.
     let mut targets = positions(&ranked);
     match other {
         Some(other) => {
@@ -309,8 +288,6 @@ fn rule(seed: u64, rows: &[Candidate], engines: Engines<'_>) -> Option<Ruled> {
     })
 }
 
-/// The shapes the cases draw over: one engine, engines of one size, sizes
-/// mixed with workers alone, and a fleet of many.
 const SHAPES: &[&[u32]] = &[
     &[8],
     &[2, 2],
@@ -332,8 +309,6 @@ fn a_decision_by_engines_is_the_rule_row_for_row_over_drawn_pools() {
             let decision = decide(&engine, seed, &rows, engines);
             let (asked, handed) = read();
             let Some(ruled) = rule(seed, &rows, engines) else {
-                // The draw decided nothing: the whole pass did, and counted
-                // its pool.
                 let healthy = rows.iter().filter(|row| row.health.healthy).count() as u32;
                 let trace = match &decision {
                     Decision::Pick(pick) => pick.trace,
@@ -361,8 +336,7 @@ fn a_decision_by_engines_is_the_rule_row_for_row_over_drawn_pools() {
         }
     }
     assert!(picks > 2_000, "{picks} decisions by the rule");
-    // Two values an engine drawn and one for the ties, with every row of
-    // the bound refused on the way at the most.
+    // At most two draws per attempt, including refusals, plus one tie seed.
     assert!(most <= 2 * (2 + DRAW_BOUND) + 1, "{most} values");
 }
 
@@ -379,9 +353,7 @@ fn a_decision_by_engines_reads_no_more_rows_in_a_larger_fleet() {
             let seed = Draw::new(seed).next_u64();
             decide(&engine, seed, &rows, Engines::new(0, &listed, &ends));
             let (asked, handed) = read();
-            // The two rows that stand for the engines drawn, then the other
-            // rows of the one taken; two sets handed, of two rows and of
-            // one engine's.
+            // The winning representative is filtered once but scored in both sets.
             assert_eq!(asked.len(), 2 + 7, "{engines} engines, seed {seed}");
             let handed: Vec<usize> = handed.iter().map(Vec::len).collect();
             assert_eq!(handed, [2, 8], "{engines} engines, seed {seed}");
@@ -418,9 +390,7 @@ fn a_pool_of_one_engine_hands_its_least_rank_and_its_next_and_draws_no_engine() 
     );
 }
 
-/// The trace of a pick over one engine names the two rows handed out, best
-/// first, each at its own score: the scores stand in the order of the rows
-/// kept, and a row handed out is read at its place among them.
+/// Scores follow kept-row order even when the trace lists the best rows first.
 #[test]
 fn the_trace_of_a_pick_over_one_engine_scores_each_row_handed_at_its_place() {
     let engine = engine_with(Box::new(PowerOfTwo));
@@ -433,8 +403,7 @@ fn the_trace_of_a_pick_over_one_engine_scores_each_row_handed_at_its_place() {
     let decision = decide(&engine, 11, &rows, Engines::new(0, &listed, &ends));
     let pick = decision.pick().expect("a pick");
     assert_eq!(positions(&pick.targets), [5, 1], "the rows handed out");
-    // The rows kept are all but the fourth: the row of the fewest requests
-    // stands fifth among them, and the next stands second.
+    // Dropping row 3 makes row 5 the fifth kept row. Row 1 stays second.
     let trace = pick.trace;
     assert_eq!(
         trace.top[..usize::from(trace.top_len)],
@@ -448,7 +417,6 @@ fn the_alternate_of_a_pick_by_engines_is_another_engines_row() {
     let (mut rows, listed, ends) = pool_of(&[8, 8], 5);
     for row in &mut rows {
         row.health.healthy = true;
-        // The second engine's rows hold more, so the first is taken.
         row.in_flight = if row.position < 8 { row.position } else { 50 };
     }
     for seed in 0..50 {
@@ -459,9 +427,7 @@ fn the_alternate_of_a_pick_by_engines_is_another_engines_row() {
         assert_eq!(targets[0], 0, "the taken engine's least rank");
         assert!(targets[1] >= 8, "then the other engine's row: {targets:?}");
     }
-    // Wherever a pool holds two engines with a row kept in each, over
-    // drawn shapes: a commit that loses the first target's engine finds
-    // another behind it.
+    // With two surviving engines, the alternate covers loss of the first engine at commit.
     for (case, &shape) in SHAPES
         .iter()
         .enumerate()
@@ -490,7 +456,6 @@ fn a_second_engine_not_drawn_inside_the_bound_leaves_the_pool_to_the_whole_pass(
     let engine = engine_with(Box::new(PowerOfTwo));
     let (mut rows, listed, ends) = pool_of(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1], 1);
     for row in &mut rows {
-        // Two engines stand, the first of them busy and the second idle.
         row.health.healthy = row.position < 2;
         row.in_flight = if row.position == 0 { 8 } else { 0 };
     }
@@ -515,8 +480,7 @@ fn a_pool_no_row_of_which_is_kept_is_the_whole_passes_to_shed() {
         let Decision::Shed(shed) = decision else {
             panic!("{ranks:?}: {decision:?}");
         };
-        // The whole pass ran on the stream continued; the trace keeps the
-        // request's seed, from which the decision replays.
+        // Replay needs the original seed even though the whole pass continues the stream.
         assert_eq!(shed.trace.seed, 7, "{ranks:?}");
     }
 }
@@ -524,8 +488,7 @@ fn a_pool_no_row_of_which_is_kept_is_the_whole_passes_to_shed() {
 #[test]
 fn a_pick_the_whole_pass_makes_behind_the_unit_keeps_the_requests_seed() {
     let engine = engine_with(Box::new(PowerOfTwo));
-    // One row kept in a pool of 64: the draws of most seeds are refused to
-    // their bound and the whole pass finds the row.
+    // One survivor among 64 makes most seeds exhaust the refusal bound.
     let (mut rows, listed, ends) = pool_of(&[4; 16], 1);
     for row in &mut rows {
         row.health.healthy = row.position == 37;
@@ -537,7 +500,6 @@ fn a_pick_the_whole_pass_makes_behind_the_unit_keeps_the_requests_seed() {
         let pick = decision.pick().expect("the one row kept");
         assert_eq!(positions(&pick.targets), [37], "seed {seed}");
         assert_eq!(pick.trace.seed, seed);
-        // A pass over the pool asked about every row.
         widened += usize::from(read().0.len() >= rows.len());
     }
     assert!(widened >= 20, "{widened} of 40 decisions widened");
@@ -549,14 +511,12 @@ fn a_pool_that_lists_no_engine_and_a_picker_of_rows_keep_their_paths() {
     let engine = engine_with(Box::new(PowerOfTwo));
     for ranks in [&[8, 8][..], &[4; 16]] {
         let (rows, listed, ends) = pool_of(ranks, 9);
-        // Under a picker whose unit is a row the list changes nothing.
         for seed in 0..100_u64 {
             let seed = Draw::new(seed).next_u64();
             let with = decide(&by_rows, seed, &rows, Engines::new(0, &listed, &ends));
             assert_eq!(with, decide(&by_rows, seed, &rows, Engines::default()));
         }
-        // Under the picker of engines a pool with no list draws rows: two
-        // targets, where the list hands out the taken engine's rows.
+        // Without a list the engine picker draws rows.
         let unlisted = decide(&engine, 3, &rows, Engines::default());
         assert!(unlisted.pick().is_some_and(|pick| pick.targets.len() <= 2));
     }
@@ -576,8 +536,6 @@ fn a_list_whose_ends_do_not_cover_its_rows_reads_as_none() {
 fn an_engine_is_compared_by_one_of_its_rows() {
     let engine = engine_with(Box::new(PowerOfTwo));
     let (mut rows, listed, ends) = pool_of(&[8, 8], 1);
-    // How many of 400 decisions take the first engine, each handing out
-    // that engine's least row or the second's.
     let first = |rows: &[Candidate]| {
         let lighter = |&seed: &u64| {
             let seed = Draw::new(seed).next_u64();
@@ -591,8 +549,6 @@ fn an_engine_is_compared_by_one_of_its_rows() {
         };
         (0..400_u64).filter(lighter).count()
     };
-    // Engines whose rows stand level, 2 against 5: the lighter every time,
-    // as the whole pass takes it.
     for row in &mut rows {
         row.health.healthy = true;
         row.in_flight = if row.position == 0 { 1 } else { 2 };
@@ -601,11 +557,9 @@ fn an_engine_is_compared_by_one_of_its_rows() {
         }
     }
     assert_eq!(first(&rows), 400);
-    // The first engine's rows spread from 0 to 7 around the second's 5:
-    // the row drawn for it is the lighter five times in eight and equal
-    // once, so it is taken eleven times in sixteen where the whole pass
-    // takes its least row every time. An engine stands for itself by one
-    // row; taking an engine's least row is what keeps its rows level.
+    // Against 5, a draw from 0 through 7 wins five times in eight and ties once.
+    // Splitting ties gives 11/16. Ranking all rows by load would always put row 0 first.
+    // Choosing the lightest row within the winning engine helps keep its ranks level.
     for row in &mut rows[..8] {
         row.in_flight = row.position;
     }
@@ -616,12 +570,10 @@ fn an_engine_is_compared_by_one_of_its_rows() {
     );
 }
 
-/// The plain ring under `best` and the filter of this file.
 fn ring_engine() -> Engine {
     ring_engine_of(ConsistentHash::new(None))
 }
 
-/// `ring` under `best` and the filter of this file.
 fn ring_engine_of(ring: ConsistentHash) -> Engine {
     let scorer = WeightedScorer {
         scorer: Box::new(ring),
@@ -630,12 +582,10 @@ fn ring_engine_of(ring: ConsistentHash) -> Engine {
     engine_of(vec![Box::new(Asked)], vec![scorer])
 }
 
-/// One profile of `filters` and `scorers` under `best`.
 fn engine_of(filters: Vec<Box<dyn Filter>>, scorers: Vec<WeightedScorer>) -> Engine {
     engine_under(filters, scorers, Box::new(Best))
 }
 
-/// One profile of `filters` and `scorers` under `picker`.
 fn engine_under(
     filters: Vec<Box<dyn Filter>>,
     scorers: Vec<WeightedScorer>,
@@ -649,7 +599,6 @@ fn engine_under(
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -660,8 +609,6 @@ fn engine_under(
     Engine::new(vec![profile], vec![binding], 1, Needs::default())
 }
 
-/// A pool as [`pool_of`] draws it, each row under a key of its own: where
-/// it stands on a ring.
 fn fleet(ranks: &[u32], shape: u64) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
     let (mut rows, listed, ends) = pool_of(ranks, shape);
     for row in &mut rows {
@@ -670,8 +617,6 @@ fn fleet(ranks: &[u32], shape: u64) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
     (rows, listed, ends)
 }
 
-/// The rows a request with the routing key `key` is handed, by position,
-/// under the membership epoch `epoch`.
 fn keyed(
     engine: &Engine,
     key: &str,
@@ -682,7 +627,6 @@ fn keyed(
     keyed_by(engine, key, rows, engines, epoch).0
 }
 
-/// [`keyed`], with whether the walk alone decided.
 fn keyed_by(
     engine: &Engine,
     key: &str,
@@ -695,10 +639,8 @@ fn keyed_by(
         .unwrap_or_default()
 }
 
-/// What a request with the routing key `key` is handed: its rows by
-/// position, the veto its trace says was lifted, and whether the walk
-/// alone decided, whose trace counts no survivors where a whole pass
-/// counts them. `None` for a request that is shed.
+/// A pick gives positions, the lifted veto and whether the walk alone decided.
+/// Only the whole pass counts survivors. A shed gives `None`.
 fn placed(
     engine: &Engine,
     key: &str,
@@ -715,7 +657,6 @@ fn placed(
     placed_as(engine, &facts, rows, engines, epoch)
 }
 
-/// [`placed`] for a request of any facts.
 fn placed_as(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -740,9 +681,7 @@ fn placed_as(
     ))
 }
 
-/// How many of 64 keys a ring decided by its walk alone over `rows` and
-/// their list, each key's targets held to the ones `whole`, a ring of its
-/// own that is handed no list, gives over the pool read whole.
+/// Compare each key against a separate ring with no list and count walk-only decisions.
 fn walked(ring: &Engine, whole: &Engine, rows: &[Candidate], listed: &[u32], ends: &[u32]) -> u32 {
     walked_as(ring, whole, rows, Engines::new(0, listed, ends))
 }
@@ -757,9 +696,8 @@ fn walked_as(ring: &Engine, whole: &Engine, rows: &[Candidate], engines: Engines
         assert!(read().0.len() >= rows.len(), "a pass asks about every row");
         let (targets, by_walk) = keyed_by(ring, &key, rows, engines, 1);
         assert_eq!(targets, by_pass, "{key} over {} rows", rows.len());
-        // A walk asks about the rows it hands out and the rows refused on
-        // its way, each once and under the bound; past the bound the whole
-        // pass asks about every row behind it.
+        // A walk checks each returned or refused row once. At the refusal bound the whole
+        // pass checks every row in addition to the walk's checks.
         let asked = read().0.len();
         let bound = MAX_TARGETS + DRAW_BOUND as usize - 1;
         if by_walk {
@@ -784,7 +722,6 @@ fn a_keyed_request_by_the_rings_walk_is_the_whole_passes_answer_row_for_row() {
     ];
     for ranks in shapes {
         for shape in 1..=3 {
-            // One row in seven refused: owners and alternates passed over.
             let (rows, listed, ends) = fleet(ranks, shape);
             let walked = walked(&ring_engine(), &ring_engine(), &rows, &listed, &ends);
             assert!(walked >= 48, "{walked} of 64 keys by the walk alone");
@@ -792,9 +729,7 @@ fn a_keyed_request_by_the_rings_walk_is_the_whole_passes_answer_row_for_row() {
     }
 }
 
-/// The best rows the trace of a request with the routing key `key` names,
-/// each with its score to the bit, and whether the walk alone decided
-/// ([`placed`]).
+/// Return score bits for exact comparison and detect a walk as in `placed`.
 fn traced(
     engine: &Engine,
     key: &str,
@@ -824,15 +759,10 @@ fn traced(
     (best, trace.survivors.get().is_none())
 }
 
-/// The trace of a request the ring's walk places names the whole pass's
-/// best rows at the whole pass's scores, to the bit. The whole pass folds
-/// the stage's share of the profile's weights into each score, and a
-/// weight's share of itself need not be one: the walk writes its steps by
-/// that share, at a weight whose share is one and at one whose share is
-/// not.
+/// The walk must apply the whole pass's weight share bit for bit. Even a lone stage's
+/// weight times its reciprocal can round away from one.
 #[test]
 fn a_walks_trace_scores_its_rows_as_the_whole_pass_scores_them() {
-    // The weights stand on both sides: the share of 41 is not one.
     assert_eq!(3.0f32 * (1.0 / 3.0f32), 1.0);
     assert_ne!(41.0f32 * (1.0 / 41.0f32), 1.0);
     let ring_at = |weight: f32| {
@@ -845,7 +775,6 @@ fn a_walks_trace_scores_its_rows_as_the_whole_pass_scores_them() {
     let (rows, listed, ends) = fleet(&[8; 8], 2);
     let engines = Engines::new(0, &listed, &ends);
     for weight in [1.0f32, 3.0, 41.0] {
-        // The whole pass is a ring of its own that is handed no list.
         let (ring, whole) = (ring_at(weight), ring_at(weight));
         let mut walked = 0;
         for i in 0..64 {
@@ -862,8 +791,7 @@ fn a_walks_trace_scores_its_rows_as_the_whole_pass_scores_them() {
     }
 }
 
-/// A client's key is walked as a session's key is: the same rows, and
-/// where the walk alone decides for the one it decides for the other.
+/// The same key must give the same targets and walk outcome as a client or session key.
 #[test]
 fn a_clients_key_is_walked_as_a_sessions_key_is() {
     let ring = ring_engine();
@@ -889,9 +817,8 @@ fn a_clients_key_is_walked_as_a_sessions_key_is() {
     assert!(walked >= 48, "{walked} of 64 keys by the walk alone");
 }
 
-/// A shadow takes the walk where its live decision does: under a session's
-/// key and under a client's, the two decisions of one request hand the same
-/// rows, and the walk alone decides for both or for neither.
+/// For session and client keys, identical live and shadow profiles must agree on targets
+/// and whether the walk alone decided.
 #[test]
 fn a_shadow_is_walked_as_its_live_decision_is() {
     let ring = |name: &str| Profile {
@@ -905,7 +832,6 @@ fn a_shadow_is_walked_as_its_live_decision_is() {
     };
     let binding = Binding {
         model: "*".into(),
-        phases: vec![],
         plan: Plan::Single,
         profile: 0,
         decode_profile: None,
@@ -974,7 +900,6 @@ fn a_walk_that_meets_refused_rows_to_its_bound_leaves_the_pool_to_the_whole_pass
     }
     let walked = walked(&ring_engine(), &ring_engine(), &rows, &listed, &ends);
     assert!(walked <= 32, "{walked} of 64 keys by the walk alone");
-    // And none kept: the whole pass sheds.
     for row in &mut rows {
         row.health.healthy = false;
     }
@@ -983,10 +908,8 @@ fn a_walk_that_meets_refused_rows_to_its_bound_leaves_the_pool_to_the_whole_pass
     assert_eq!(shed, Vec::<u32>::new());
 }
 
-/// A routing key leads the prefix, so the prefix form places a keyed
-/// request by the same walk. The bounded-load rule reads every survivor's
-/// count and the pool whole, and where no owner is over its bound it names
-/// the plain ring's rows: a key's worker is one under every form.
+/// A routing key takes precedence over a prefix. Bounded load reads every survivor's count
+/// in a whole pass and agrees with the plain ring when no owner exceeds its bound.
 #[test]
 fn a_routing_key_is_placed_alike_under_every_form_of_the_ring() {
     let (rows, listed, ends) = fleet(&[8, 1, 4, 2, 8, 1], 2);
@@ -1019,15 +942,12 @@ fn a_pool_whose_host_gives_the_walk_no_word_is_read_whole() {
     let engines = Engines::new(0, &listed, &ends);
     let (ring, whole) = (ring_engine(), ring_engine());
     let by_pass = keyed(&whole, "conv-3", &rows, Engines::default(), 1);
-    // No membership epoch, and no list.
     for (engines, epoch) in [(engines, 0), (Engines::default(), 1)] {
         read();
         assert_eq!(keyed(&ring, "conv-3", &rows, engines, epoch), by_pass);
         assert!(read().0.len() >= rows.len());
     }
-    // Rows that do not stand in the order of their ids: a member's row
-    // cannot be found by its id, and the pool is the whole pass's at
-    // every decision under that epoch.
+    // Unsorted IDs rule out binary search and force a whole pass throughout the epoch.
     let mut turned = rows.clone();
     turned.swap(3, 40);
     for (position, row) in (0..).zip(&mut turned) {
@@ -1052,12 +972,9 @@ fn a_row_refused_when_its_pool_was_first_read_owns_its_keys_once_it_is_kept() {
     for row in &mut rows {
         row.health.healthy = row.position % 4 != 1;
     }
-    // Both rings read the pool while a row in four is refused.
     let (ring, whole) = (ring_engine(), ring_engine());
     walked(&ring, &whole, &rows, &listed, &ends);
-    // The rows are kept under the same epoch: no membership write shows
-    // the ring the pool again, and each owns the keys the whole pass
-    // gives it.
+    // The newly eligible rows must own their keys without a membership update.
     for row in &mut rows {
         row.health.healthy = true;
     }
@@ -1078,9 +995,7 @@ fn a_ring_that_holds_another_pools_members_passes_them_by() {
         row.id = WorkerId(row.id.0 + 500_000);
         row.key += 500_000;
     }
-    // One ring decides for both pools, turn about, each under its own
-    // number; each pool's answers are those of a ring that never saw the
-    // other.
+    // Each numbered pool must match a ring that has seen only that pool.
     let ring = ring_engine();
     for _ in 0..2 {
         let alone = (ring_engine(), ring_engine());
@@ -1111,8 +1026,7 @@ fn a_member_the_feed_takes_away_is_handed_no_key_while_its_row_still_stands() {
 
 #[test]
 fn a_walk_ends_once_every_row_of_a_small_pool_was_asked() {
-    // Fewer rows than the answer has room for: the walk asks about each
-    // once and ends by itself, with no turn round the ring.
+    // Once every row has been checked, even unfilled slots cannot justify another turn.
     for ranks in [2, 3] {
         for refused in [None, Some(1)] {
             let (mut rows, listed, ends) = fleet(&[ranks], 7);
@@ -1135,9 +1049,7 @@ fn a_row_the_ring_does_not_hold_is_the_whole_passes_to_place() {
     let (ring, whole) = (ring_engine(), ring_engine());
     let owner = keyed(&ring, "conv-9", &rows, engines, 1)[0];
     keyed(&whole, "conv-9", &rows, Engines::default(), 1);
-    // The feed names the owner as gone before a publication drops its row:
-    // two members are left for three slots, and the whole pass hands the
-    // row the ring lost the last of them.
+    // The removed owner's row is still published. Two ring members cannot fill three slots.
     let gone = Membership::Removed(rows[owner as usize].id);
     ring.on_membership(&gone);
     whole.on_membership(&gone);
@@ -1154,9 +1066,8 @@ fn a_row_the_ring_does_not_hold_is_the_whole_passes_to_place() {
 
 #[test]
 fn a_walk_come_round_short_of_the_rows_handed_is_the_whole_passes_to_place() {
-    // A host's broken word: a pool shown with two rows is handed a third
-    // under the same epoch and number. The ring does not hold it, so a
-    // walk comes round having asked about two rows of three.
+    // The host violates the contract by adding a row under the same pool number and epoch.
+    // The walk wraps before seeing that row.
     let (mut rows, listed, ends) = fleet(&[3], 4);
     for row in &mut rows {
         row.health.healthy = true;
@@ -1175,14 +1086,12 @@ fn a_walk_come_round_short_of_the_rows_handed_is_the_whole_passes_to_place() {
 
 #[test]
 fn pools_whose_lists_stand_in_one_buffer_are_each_shown_to_the_ring() {
-    // A host that builds every pool's list in one buffer: one place in
-    // memory under one epoch, and a number a pool.
+    // Within an epoch, pool numbers distinguish lists that share a buffer.
     let (first, listed, ends) = fleet(&[8; 8], 1);
     let (mut second, ..) = fleet(&[8; 8], 2);
     for row in &mut second {
         row.id = WorkerId(row.id.0 + 500_000);
         row.key += 500_000;
-        // A row in four is refused while the ring first reads the pool.
         row.health.healthy = row.position % 4 != 1;
     }
     let ring = ring_engine();
@@ -1190,8 +1099,7 @@ fn pools_whose_lists_stand_in_one_buffer_are_each_shown_to_the_ring() {
     let of_first = walked_as(&ring, &alone.0, &first, Engines::new(0, &listed, &ends));
     let of_second = walked_as(&ring, &alone.1, &second, Engines::new(1, &listed, &ends));
     assert!(of_first >= 48 && of_second >= 32, "{of_first} {of_second}");
-    // Kept under the same epoch, each row of the second pool owns the keys
-    // a ring of its own gives it.
+    // Rows become eligible again without an epoch change.
     for row in &mut second {
         row.health.healthy = true;
     }
@@ -1201,8 +1109,7 @@ fn pools_whose_lists_stand_in_one_buffer_are_each_shown_to_the_ring() {
 
 #[test]
 fn nine_pools_on_one_ring_are_each_walked_turn_about() {
-    // Nine models that one fleet serves: nine pools of the same rows, a
-    // number each, under one epoch.
+    // The nine models share a fleet and an epoch but have distinct pool numbers.
     let (mut rows, listed, ends) = fleet(&[4; 4], 1);
     for row in &mut rows {
         row.health.healthy = true;
@@ -1217,8 +1124,6 @@ fn nine_pools_on_one_ring_are_each_walked_turn_about() {
     }
 }
 
-/// `rows` as a pool of its own: ids and ring keys `by` further on, and
-/// every row kept.
 fn apart(rows: &mut [Candidate], by: u64) {
     for row in rows {
         row.id = WorkerId(row.id.0 + by);
@@ -1229,9 +1134,7 @@ fn apart(rows: &mut [Candidate], by: u64) {
 
 #[test]
 fn a_pool_that_is_a_small_share_of_its_ring_is_walked_past_the_others_members() {
-    // Eight rows and two rows beside 64 of another pool on one ring: a
-    // walk for a small pool passes the others' members, each by its mark,
-    // and hands the rows a ring of its own gives it.
+    // Membership marks let the smaller pools skip the larger pool's other members.
     let (large, large_listed, large_ends) = fleet(&[8; 8], 1);
     let (mut small, small_listed, small_ends) = fleet(&[8], 2);
     let (mut pair, pair_listed, pair_ends) = fleet(&[2], 3);
@@ -1253,8 +1156,7 @@ fn a_pool_that_is_a_small_share_of_its_ring_is_walked_past_the_others_members() 
 
 #[test]
 fn a_member_two_pools_showed_is_a_row_of_each_to_their_walks() {
-    // Two models on fleets that overlap: 16 rows a pool, eight of them
-    // the other's too, each pool's rows numbered from its own first.
+    // Shared workers have different row positions in the two pools.
     let (mut rows, ..) = fleet(&[8; 3], 1);
     apart(&mut rows, 0);
     let (_, listed, ends) = fleet(&[8; 2], 1);
@@ -1274,9 +1176,7 @@ fn a_member_two_pools_showed_is_a_row_of_each_to_their_walks() {
 
 #[test]
 fn a_member_no_pool_showed_is_passed_by_a_walk() {
-    // A pool whose host lists no engine is read whole, and the ring
-    // learns its rows from the pass: members no pool showed, at places
-    // past the marks of the pool shown before them.
+    // The whole pass adds members from an unlisted pool beyond the first pool's marks.
     let (rows, listed, ends) = fleet(&[8; 2], 1);
     let (mut bare, ..) = fleet(&[8; 2], 2);
     apart(&mut bare, 500_000);
@@ -1301,9 +1201,8 @@ fn a_row_the_fence_left_out_of_a_shown_pool_owns_its_keys_once_the_feed_names_it
     let (ring, whole) = (ring_engine(), ring_engine());
     walked(&ring, &whole, &rows, &listed, &ends);
     let owner = keyed(&ring, "conv-9", &rows, engines, 1)[0];
-    // The feed takes the owner away, and the next epoch's rows hold it
-    // again before the feed says so: the pool is shown with the row inside
-    // the fence, and is the whole pass's while the row is left out.
+    // The next epoch includes the removed row before the feed restores it.
+    // The fence still excludes it, forcing a whole pass.
     let id = rows[owner as usize].id;
     for engine in [&ring, &whole] {
         engine.on_membership(&Membership::Removed(id));
@@ -1314,8 +1213,7 @@ fn a_row_the_fence_left_out_of_a_shown_pool_owns_its_keys_once_the_feed_names_it
         keyed(&whole, "conv-9", &rows, Engines::default(), 2)
     );
     assert!(!targets.contains(&owner) && !by_walk, "{targets:?}");
-    // The feed names it: the next decision shows the pool with the row,
-    // which owns its keys again, and the walk places them from then on.
+    // The feed update must expose the row on the next decision in this same epoch.
     for engine in [&ring, &whole] {
         engine.on_membership(&Membership::Added(id));
     }
@@ -1332,7 +1230,6 @@ fn a_row_the_fence_left_out_of_a_shown_pool_owns_its_keys_once_the_feed_names_it
 
 #[test]
 fn a_ring_with_a_stage_behind_it_is_its_profiles_run() {
-    // The second stage moves the order, so no walk alone places a request.
     let both = || {
         let ring = WeightedScorer {
             scorer: Box::new(ConsistentHash::new(None)),
@@ -1391,8 +1288,7 @@ fn a_ring_beside_a_filter_that_reads_its_pool_whole_is_its_profiles_run() {
 
 #[test]
 fn a_pick_the_whole_pass_makes_behind_the_unit_reads_the_stream_on() {
-    // Three level rows kept in a pool of fifteen, below the size a draw
-    // starts at: with no list the same profile is the whole pass.
+    // Fifteen rows fall below the draw threshold, so omitting the list forces a whole pass.
     let engine = engine_with(Box::new(PowerOfTwo));
     let (mut rows, listed, ends) = pool_of(&[3; 5], 1);
     for row in &mut rows {
@@ -1406,8 +1302,7 @@ fn a_pick_the_whole_pass_makes_behind_the_unit_reads_the_stream_on() {
     };
     let (mut widened, mut past_first, mut apart) = (0, 0, 0);
     for seed in 1..=400 {
-        // The unit's draws, as the rule draws them: this case reads the
-        // seeds whose draws find no two engines inside the bound.
+        // Replay `rule` to isolate draws that miss a first or second engine within the bound.
         let mut draw = Draw::new(seed);
         let mut refused = 0;
         let mut stand_in = |but: Option<usize>, draw: &mut Draw| {
@@ -1429,15 +1324,12 @@ fn a_pick_the_whole_pass_makes_behind_the_unit_reads_the_stream_on() {
         if second.is_some() {
             continue;
         }
-        // The whole pass picks by the stream where the draws left it, and
-        // reads no value of it twice.
+        // Fallback must resume the stream without reusing a draw.
         assert_eq!(pick(seed, engines), pick(draw.state(), Engines::default()));
         widened += 1;
         past_first += usize::from(first.is_some());
         apart += usize::from(pick(seed, engines) != pick(seed, Engines::default()));
     }
-    // Both misses are read: no engine found, and a first engine with no
-    // second.
     assert!(
         widened - past_first >= 20 && past_first >= 20 && apart > 0,
         "{widened} widened, {past_first} of them past a first engine, {apart} apart"
@@ -1446,10 +1338,8 @@ fn a_pick_the_whole_pass_makes_behind_the_unit_reads_the_stream_on() {
 
 #[test]
 fn a_second_engine_not_drawn_is_the_stages_pick_under_a_fold() {
-    // The health filter folds into one test of a row, and this file's
-    // filter does not: its profile widens by the stages. No front row of
-    // the pool stands and three rows of two engines do, so most draws
-    // find one engine and no second.
+    // `Healthy` folds into a row check. With `Asked`, fallback runs the stages.
+    // Only two engines have healthy rows, so many draws miss the second engine.
     let scored = || WeightedScorer {
         scorer: Box::new(Handed),
         weight: 1.0,
@@ -1486,9 +1376,7 @@ fn a_second_engine_not_drawn_is_the_stages_pick_under_a_fold() {
     assert!(widened >= 200, "{widened} of 400 decisions widened");
 }
 
-/// The plain ring under `best`, behind the filter of this file and the
-/// overload veto, marked as the validator marks a profile the ring alone
-/// places: a keyed request keeps its key's worker over the veto.
+/// Match the validator's mark for a ring that keeps a key's worker over the overload veto.
 fn kept_ring() -> Engine {
     let scorer = WeightedScorer {
         scorer: Box::new(ConsistentHash::new(None)),
@@ -1499,11 +1387,8 @@ fn kept_ring() -> Engine {
     engine
 }
 
-/// A key kept over the veto is placed by the ring's walk where its pool
-/// lists its engines: the rows handed and the mark of the lifted veto are
-/// the whole pass's, with half the rows over their thresholds, with every
-/// row but one over, and with every row over. The lift reaches the walk:
-/// its rows are the ones it hands where no row is over.
+/// For keys kept over the veto, the walk must match the whole pass's targets and veto
+/// mark. The targets must also match the same pool without overload.
 #[test]
 fn a_key_kept_over_the_veto_is_placed_by_the_walk_as_the_whole_pass_places_it() {
     let (ring, whole) = (kept_ring(), kept_ring());
@@ -1527,8 +1412,7 @@ fn a_key_kept_over_the_veto_is_placed_by_the_walk_as_the_whole_pass_places_it() 
                 placed(&ring, key, &rows, engines, 1).expect("a kept key is placed");
             assert_eq!((&targets, lifted), (&passed, mark), "{key}, one in {under}");
             assert_eq!(Some(targets), calm.map(|calm| calm.0), "{key}: the lift");
-            // The one row under its thresholds stands without the lift,
-            // whether the walk met it or not.
+            // One healthy row below threshold rules out a lift mark even if the walk misses it.
             let stood = if under == u32::MAX {
                 LiftedVeto::Overload
             } else {
@@ -1541,9 +1425,7 @@ fn a_key_kept_over_the_veto_is_placed_by_the_walk_as_the_whole_pass_places_it() 
     }
 }
 
-/// Under a binding that sheds the veto stands for a key, and the walk
-/// passes a row over its thresholds as it passes any row refused: the rows
-/// handed are the whole pass's.
+/// With shedding enabled, the walk must skip overloaded rows like other refusals.
 #[test]
 fn a_key_under_a_binding_that_sheds_is_walked_with_the_veto_standing() {
     let shedding = || {
@@ -1559,11 +1441,8 @@ fn a_key_under_a_binding_that_sheds_is_walked_with_the_veto_standing() {
     assert!(walked >= 48, "{walked} of 64 keys by the walk alone");
 }
 
-/// The ring under a picker that narrows is its profile's run. Count-first
-/// compares the rows that hold the fewest requests alone, so a key's owner
-/// yields to a row that holds fewer: no walk hands the owner out, and the
-/// rows are the ones a pool that lists nothing is handed. The picker that
-/// samples follows no ring either.
+/// Count-first considers only rows with the fewest requests, so a busier owner yields.
+/// Sampling also rules out the ring walk.
 #[test]
 fn a_ring_under_a_picker_that_narrows_is_its_profiles_run() {
     let ring_under = |picker: Box<dyn Picker>| {

@@ -252,7 +252,7 @@ fn insert_if_absent_sql_leaves_a_stored_row_as_it_is() {
 
 #[test]
 fn upsert_sql_replaces_the_row_under_its_id_in_one_statement() {
-    let sql = upsert_sql("responses", &["id", "input", "raw_response"]);
+    let sql = upsert_sql("responses", &["id", "input", "raw_response"], None);
     assert_eq!(
         sql,
         "INSERT INTO responses (id, input, raw_response) VALUES ($1, $2, $3) \
@@ -261,29 +261,61 @@ fn upsert_sql_replaces_the_row_under_its_id_in_one_statement() {
     // The mapped id is the first column; with no other column there is
     // nothing to replace.
     assert_eq!(
-        upsert_sql("r", &["response_key"]),
+        upsert_sql("r", &["response_key"], None),
         "INSERT INTO r (response_key) VALUES ($1) ON CONFLICT (response_key) DO NOTHING"
     );
 }
 
 #[test]
+fn upsert_sql_replaces_a_row_of_the_tenant_of_the_write_alone() {
+    // The row under the id moves only while its tenant is the tenant of the
+    // write (no tenant equal to no tenant): for an id another tenant holds,
+    // the statement moves no row and the store refuses the write.
+    assert_eq!(
+        upsert_sql(
+            "responses",
+            &["id", "raw_response", "tenant"],
+            Some("tenant")
+        ),
+        "INSERT INTO responses (id, raw_response, tenant) VALUES ($1, $2, $3) \
+             ON CONFLICT (id) DO UPDATE SET raw_response = EXCLUDED.raw_response, \
+             tenant = EXCLUDED.tenant WHERE responses.tenant IS NOT DISTINCT FROM EXCLUDED.tenant"
+    );
+    // A schema that skips the column writes none: no condition.
+    assert!(!upsert_sql("responses", &["id", "raw_response"], Some("tenant")).contains("WHERE"));
+}
+
+#[test]
 fn locked_merge_sql_updates_the_rows_under_the_id_and_inserts_when_none_moved() {
-    let sql = locked_merge_sql("responses", &["id", "input", "raw_response"]);
+    let sql = locked_merge_sql("responses", &["id", "input", "raw_response"], None);
     assert_eq!(
         sql,
         "WITH upd AS (UPDATE responses SET id = $1, input = $2, raw_response = $3 \
-             WHERE id = $1 RETURNING 1) \
-             INSERT INTO responses (id, input, raw_response) SELECT $1, $2, $3 \
-             WHERE NOT EXISTS (SELECT 1 FROM upd)"
+             WHERE id = $1 RETURNING 1), \
+             ins AS (INSERT INTO responses (id, input, raw_response) SELECT $1, $2, $3 \
+             WHERE NOT EXISTS (SELECT 1 FROM responses WHERE id = $1) RETURNING 1) \
+             SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins"
     );
     // One statement, and nothing in it needs a unique index on the id
     // column (a configured table that pre-exists may have none).
     assert!(!sql.contains("ON CONFLICT"));
     // The SET list is never empty: the id is assigned to itself.
     assert_eq!(
-        locked_merge_sql("r", &["response_key"]),
-        "WITH upd AS (UPDATE r SET response_key = $1 WHERE response_key = $1 RETURNING 1) \
-             INSERT INTO r (response_key) SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM upd)"
+        locked_merge_sql("r", &["response_key"], None),
+        "WITH upd AS (UPDATE r SET response_key = $1 WHERE response_key = $1 RETURNING 1), \
+             ins AS (INSERT INTO r (response_key) SELECT $1 \
+             WHERE NOT EXISTS (SELECT 1 FROM r WHERE response_key = $1) RETURNING 1) \
+             SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins"
+    );
+    // The rows of another tenant are not updated, and their id takes no
+    // second row: the statement selects no row, and the store refuses.
+    assert_eq!(
+        locked_merge_sql("r", &["id", "tenant"], Some("tenant")),
+        "WITH upd AS (UPDATE r SET id = $1, tenant = $2 \
+             WHERE id = $1 AND tenant IS NOT DISTINCT FROM $2 RETURNING 1), \
+             ins AS (INSERT INTO r (id, tenant) SELECT $1, $2 \
+             WHERE NOT EXISTS (SELECT 1 FROM r WHERE id = $1) RETURNING 1) \
+             SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins"
     );
     assert_eq!(lock_sql(-42), "SELECT pg_advisory_xact_lock(-42)");
 }

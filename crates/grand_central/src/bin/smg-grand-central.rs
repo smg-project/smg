@@ -1,5 +1,5 @@
-//! The standalone Grand Central (design 2: the `remote` mode of the
-//! engine): the crate's command line over the stock build's stages.
+//! The standalone Grand Central (design 10: the controller is this
+//! binary): the crate's command line over the stock build's stages.
 //! A host with stages of its own writes this `main` over its own catalog.
 
 use std::process::ExitCode;

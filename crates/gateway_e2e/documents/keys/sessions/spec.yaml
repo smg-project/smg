@@ -1,0 +1,10 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+view: { headers: [x-team] }
+sessions:
+  sticky:
+    sticky_header: x-team
+    ttl: 60
+bindings:
+  - profile: main
+    sessions: sticky

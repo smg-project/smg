@@ -7,11 +7,14 @@
 //!
 //! One module a subject holds the cases, each a file under
 //! `controller_cases/`: `listeners.rs`, `sessions.rs`, `decisions.rs`,
-//! `outcomes.rs`, `readiness.rs`, `loads.rs` and `measurement.rs`. This
-//! file holds what two of them read: a listener and a start's
-//! configuration, the health calls, a call that states a name, and a
-//! worker made ready.
+//! `outcomes.rs`, `readiness.rs`, `loads.rs`, `measurement.rs` and
+//! `own_client.rs`. This file holds what two of them read: a listener and
+//! a start's configuration, the health calls, a call that states a name,
+//! and a worker made ready. The last one's client and its worker are the
+//! `own_client` example's own modules, taken in as they stand.
 
+#[path = "../examples/own_client/client.rs"]
+mod client;
 #[expect(
     dead_code,
     reason = "this binary serves one mock engine and waits by its own bounds; the process's CPU time is another binary's measurement"
@@ -20,6 +23,8 @@
 mod engines;
 #[path = "common/net.rs"]
 mod net;
+#[path = "../examples/own_client/worker.rs"]
+mod worker;
 
 use std::{net::SocketAddr, time::Duration};
 
@@ -45,6 +50,8 @@ mod loads;
 mod measurement;
 #[path = "controller_cases/outcomes.rs"]
 mod outcomes;
+#[path = "controller_cases/own_client.rs"]
+mod own_client;
 #[path = "controller_cases/readiness.rs"]
 mod readiness;
 #[path = "controller_cases/sessions.rs"]

@@ -1341,13 +1341,25 @@ fn byte_level_table<B: AsRef<[u8]>>(
     skip_token_ids: &HashSet<TokenIdType>,
     bytes_of: impl Fn(TokenIdType) -> Option<B>,
 ) -> Arc<ByteLevelTable> {
+    // An id is asked of the set only where the set has ids and the id lies
+    // between the least and the greatest of them: no other id is in it. The
+    // emptiness is a test of its own, read once: an empty set's range holds
+    // no id either, but each id would still be held against that range.
+    let (least, greatest) = skip_token_ids.iter().fold(
+        (TokenIdType::MAX, TokenIdType::MIN),
+        |(least, greatest), &id| (least.min(id), greatest.max(id)),
+    );
+    let skips = !skip_token_ids.is_empty();
     let mut table = ByteLevelTableBuilder::with_capacity(ids_end);
     for id in 0..ids_end {
         let Ok(id) = TokenIdType::try_from(id) else {
             break;
         };
         match bytes_of(id) {
-            Some(bytes) => table.push(bytes.as_ref(), skip_token_ids.contains(&id)),
+            Some(bytes) => table.push(
+                bytes.as_ref(),
+                skips && (least..=greatest).contains(&id) && skip_token_ids.contains(&id),
+            ),
             None => table.push_absent(),
         }
     }
@@ -1604,20 +1616,20 @@ fn encode_piece(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    if allow_special {
-        let (ids_of_piece, _) = bpe
-            .get()?
-            .encode(piece, allowed)
-            .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-        ids.extend(ids_of_piece);
-    } else {
-        ids.extend(bpe.get()?.encode_ordinary(piece));
-    }
+    let none = HashSet::new();
+    let recognized = if allow_special { allowed } else { &none };
+    let (ids_of_piece, _) = bpe
+        .get()?
+        .encode(piece, recognized)
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    ids.extend(ids_of_piece);
     Ok(())
 }
 
 /// The ids of one piece with the special tokens recognized: on the direct
-/// encoder when the vocabulary has one, else through the file's.
+/// encoder when the vocabulary has one, else through the file's, by its
+/// fallible encode over the set the library's own wrapper builds, so a
+/// limit of its pattern engine answers an error as on [`encode_piece`].
 fn encode_with_special_tokens(
     bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
@@ -1629,7 +1641,11 @@ fn encode_with_special_tokens(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    Ok(bpe.get()?.encode_with_special_tokens(piece))
+    let bpe = bpe.get()?;
+    let (ids, _) = bpe
+        .encode(piece, &bpe.special_tokens())
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    Ok(ids)
 }
 
 impl Encoder for TiktokenTokenizer {
@@ -1716,6 +1732,19 @@ impl TiktokenTokenizer {
 }
 
 impl Decoder for TiktokenTokenizer {
+    fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
+        if self.added_texts.contains_key(&token_id) || self.skip_token_ids.contains(&token_id) {
+            return None;
+        }
+        match &self.byte_level {
+            Some(table) => match table.token_bytes(token_id)? {
+                (_, true) => None,
+                (bytes, false) => Some(bytes.to_vec()),
+            },
+            None => self.tokenizer.get().ok()?.decode_bytes(&[token_id]).ok(),
+        }
+    }
+
     /// A vocabulary with the per-id table decodes through it, as its streams
     /// do: whole tokens appended as text, the other bytes converted per run,
     /// specials dropped by the table's per-id marks when asked, in place of
@@ -2140,6 +2169,76 @@ mod tests {
         traits::{Decoder, Encoder, Tokenizer},
     };
 
+    /// The table marks skipped exactly the ids of the set, whether they lie
+    /// below, inside or above the other ids, at the two ends of the range,
+    /// or spread over all of it; an empty set marks none, a set of one marks
+    /// that id. Each id decodes to a text of its own, so a skipped id's text
+    /// is the one `decode` strips with `skip_special_tokens`.
+    #[test]
+    fn the_byte_table_skips_exactly_the_ids_of_the_set() {
+        let ids_end = 600u32;
+        for skipped in [
+            vec![],
+            vec![0],
+            vec![599],
+            vec![300],
+            vec![0, 599],
+            vec![0, 1, 2],
+            vec![597, 598, 599],
+            vec![1, 598],
+            vec![17, 250, 251, 433],
+            (0..600).step_by(3).collect(),
+            (0..600).collect(),
+        ] {
+            let set: HashSet<TokenIdType> = skipped.iter().copied().collect();
+            let table = byte_level_table(ids_end as usize, &set, |id| Some(format!("<{id}>")));
+            for id in 0..ids_end {
+                assert_eq!(
+                    table.decode(&[id], true).is_empty(),
+                    set.contains(&id),
+                    "{skipped:?}: {id}"
+                );
+                assert_eq!(table.decode(&[id], false), format!("<{id}>"), "{id}");
+            }
+        }
+    }
+
+    /// A limit of the file's own pattern engine met on a text piece answers
+    /// the encode error, as it does on a control piece.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error() {
+        let ranks: FxHashMap<Vec<u8>, Rank> =
+            (0u8..=255).map(|b| (vec![b], Rank::from(b))).collect();
+        let core = CoreBPE::new(
+            ranks,
+            FxHashMap::default(),
+            r"\d{1,3}(?=(?:\d{3})*\b)|[a-z]+|\s",
+        )
+        .unwrap();
+        let bpe = OwnEncoder::built(core);
+        let piece = "7".repeat(10_000) + "x";
+        let mut ids = Vec::new();
+        let encoded = encode_piece(&bpe, None, &HashSet::new(), &piece, false, &mut ids);
+        assert!(encoded.is_err());
+    }
+
+    /// The same limit met through `Encoder::encode`, the path a request
+    /// takes, answers the encode error too.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error_through_encode() {
+        let model: String = (0u8..=255)
+            .map(|b| format!("{} {b}\n", STANDARD.encode([b])))
+            .collect();
+        let dir = write_tiktoken_dir(
+            &model,
+            r#"{"pretokenize_regex": "\\d{1,3}(?=(?:\\d{3})*\\b)|[a-z]+|\\s"}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let text = "7".repeat(10_000) + "x";
+        assert!(tokenizer.encode(&text, false).is_err());
+    }
+
     const MINIMAL_TIKTOKEN_MODEL: &str = "YQ== 0\nYg== 1\n";
 
     /// Counts the WARN events of the thread it is the default subscriber on.
@@ -2249,6 +2348,89 @@ mod tests {
             std::fs::write(dir.path().join("config.json"), model_config).unwrap();
         }
         dir
+    }
+
+    /// A Kimi-K3 checkpoint that carries a chat template renders with its
+    /// XTML encoder, with the encoder's answers (its native effort words),
+    /// not through the template.
+    #[test]
+    fn a_kimi_k3_checkpoint_with_a_chat_template_renders_with_its_encoder() {
+        let templated = write_minimal_tiktoken_dir(
+            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
+            Some(r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        assert_ne!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "[user]Hi",
+            "the XTML encoder renders the prompt"
+        );
+        assert!(!tokenizer.native_reasoning_effort_values().is_empty());
+    }
+
+    /// A Kimi-K2.5 checkpoint that carries a chat template keeps its tool
+    /// wrapping, which renders through the template.
+    #[test]
+    fn a_kimi_k25_checkpoint_with_a_chat_template_renders_through_it() {
+        let templated = write_minimal_tiktoken_dir(
+            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
+            Some(r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
+        assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        assert_eq!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "[user]Hi"
+        );
+    }
+
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's `chat_template.json` beside it as its default (see
+    /// `ChatTemplateState::from_checkpoint`), a Kimi-K2.5 checkpoint's and
+    /// one of any other architecture alike: a request without tools renders
+    /// through the processor's template and one with tools through
+    /// `tool_use`.
+    #[test]
+    fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+        let k25 = r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#;
+        let tool_use_only = r#"{"chat_template": [{"name": "tool_use", "template": "tool_use:{{ tools | length }}"}]}"#;
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        let tools =
+            [serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+        let with_tools = || ChatTemplateParams {
+            tools: Some(tools.as_slice()),
+            ..ChatTemplateParams::default()
+        };
+
+        for model_config in [Some(k25), None] {
+            let dir = write_minimal_tiktoken_dir(tool_use_only, model_config);
+            std::fs::write(
+                dir.path().join("chat_template.json"),
+                r#"{"chat_template": "processor:{{ messages[0]['content'] }}"}"#,
+            )
+            .unwrap();
+            let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, ChatTemplateParams::default())
+                    .unwrap(),
+                "processor:Hi",
+                "{model_config:?}"
+            );
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, with_tools())
+                    .unwrap(),
+                "tool_use:1",
+                "{model_config:?}"
+            );
+        }
     }
 
     /// The tiktoken loader reads a configuration's named templates the same
@@ -2967,6 +3149,103 @@ mod tests {
         let (pieces, finish) = stream_then_finish(&tokenizer, &[5], false);
         assert_eq!(pieces, [""]);
         assert_eq!(finish, " ");
+    }
+
+    /// Direct `ByteLevelIncremental::seed` on a tiktoken vocabulary suppresses
+    /// seed-held bytes on an immediate `finish_into`, leaves the decoder clean
+    /// afterward, clears the guard on a slow `step` or `step_into` so a
+    /// subsequent withheld tail still flushes, and keeps `main`'s pre-existing
+    /// continuation behavior
+    /// (`seed([5]) + step(3) -> " é"`, matching both `Sequence` and the window
+    /// step — kept as `main`'s behavior, not endorsed).
+    #[test]
+    fn seeded_tiktoken_incremental_suppresses_immediate_finish_and_keeps_mains_continuation() {
+        let dir = write_tiktoken_dir(
+            PARTIAL_BYTE_TIKTOKEN_MODEL,
+            r#"{"added_tokens_decoder": {"6": {"content": "[EOS]", "special": true}}}"#,
+            None,
+        );
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap());
+
+        for skip in [false, true] {
+            // Immediate finish after seed releases nothing and leaves decoder clean.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("immediate finish"));
+            assert_eq!(out, "");
+
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
+            let (mut after_tail, mut fresh_tail) = (String::new(), String::new());
+            assert_eq!(
+                dec.finish_into(&mut after_tail).expect("after tail"),
+                fresh.finish_into(&mut fresh_tail).expect("fresh tail")
+            );
+            assert_eq!(after_tail, fresh_tail);
+
+            // Continuing stream keeps `main`'s bytes (" é") on direct decoder,
+            // `Sequence::with_tokens_and_options`, and generic `decode_step`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            assert_eq!(dec.step(3).expect("step 3"), " \u{00E9}");
+
+            let mut seq = Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![5], skip);
+            let mut seq_out = String::new();
+            assert!(seq.append_token_into(3, &mut seq_out).expect("seq step"));
+            assert_eq!(seq_out, " \u{00E9}");
+
+            let mut win_ids = vec![5u32];
+            let mut win_prefix = String::new();
+            let mut win_idx = win_ids.len();
+            let win_out = tokenizer
+                .decode_step(3, &mut win_ids, &mut win_prefix, &mut win_idx, skip)
+                .expect("window step");
+            assert_eq!(win_out.as_deref(), Some(" \u{00E9}"));
+
+            // Slow step after seed clears the immediate-finish guard so a tail
+            // held after a generated token still flushes at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            assert_eq!(dec.step(2).expect("step 2"), "");
+            let mut tail = String::new();
+            assert!(dec.finish_into(&mut tail).expect("tail after step"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // `step_into` clears the guard as `step` does.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut tail = String::new();
+            assert!(!dec.step_into(2, &mut tail).expect("step_into 2"));
+            assert!(dec.finish_into(&mut tail).expect("tail after step_into"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // A seed-held lead byte the next token completes streams at once,
+            // and bytes withheld after it still flush at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[2]).expect("seed");
+            let mut out = String::new();
+            assert!(dec.step_into(3, &mut out).expect("step_into 3"));
+            assert_eq!(out, "\u{00E9}");
+            assert!(!dec.step_into(4, &mut out).expect("step_into 4"));
+            assert!(dec.finish_into(&mut out).expect("finish after step_into"));
+            assert_eq!(out, "\u{00E9}\u{FFFD}");
+
+            // A failed `seed` (`[5, u32::MAX]`) resets pending bytes so
+            // `finish_into` emits nothing and later steps match a fresh stream.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            assert!(dec.seed(&[5, u32::MAX]).is_err());
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
+            assert_eq!(out, "");
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
+        }
     }
 
     /// The same end through the generic decoder (no per-id table because an

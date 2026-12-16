@@ -58,11 +58,15 @@ on:
         required: false
         default: ""
       smg_tool_parser:
-        description: "Override SMG --tool-call-parser; empty = matrix default (empty also = SMG auto-detect)"
+        description: "Override the SMG format table; empty = matrix default"
         required: false
         default: ""
       reasoning_parser:
-        description: "Override reasoning parser for BOTH arms; empty = matrix defaults"
+        description: "Reasoning parser override for both arms unless smg_reasoning_parser is set"
+        required: false
+        default: ""
+      smg_reasoning_parser:
+        description: "Override the SMG reasoning format when its name differs from vLLM's"
         required: false
         default: ""
       run_timeout:
@@ -146,13 +150,15 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           amd_runner = os.environ.get("AMD_RUNNER") or "8-gpu-mi300x"
-          # vLLM's ROCm image of the CI pin (scripts/ci_install_vllm.sh).
+          # vLLM's ROCm image, held at v0.31.0 while the CUDA lanes run the pin in
+          # scripts/ci_install_vllm.sh.
           amd_image = "vllm/vllm-openai-rocm:v0.31.0@sha256:749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f"
-          # vLLM's ROCm nightlies, for the AMD legs whose models need ROCm fixes newer
-          # than the pin, each on the channel its model's vLLM recipe names; all are
-          # main at vllm-project/vllm@3f1bcfd8 (2026-10-15). The AMD legs cannot take
-          # a per-commit wheel (vllm_commit) — those are CUDA builds.
-          amd_nightly_rocm100_image = "vllm/vllm-openai-rocm:nightly-rocm100-3f1bcfd82bb2e93fcd364fc7a5491718453a77e2@sha256:5b69e07038150da74968bf7755176f1ab9f5109f46634c166a91bfa355969549"
+          # Newer vLLM ROCm images, for the AMD legs whose models need ROCm fixes newer
+          # than v0.31.0. The AMD legs cannot take a per-commit wheel (vllm_commit) —
+          # those are CUDA builds. 0.35.0 (ROCm 10.1) is the release the Blackwell
+          # DeepSeek-V4.1 legs install; the nightly is main at
+          # vllm-project/vllm@3f1bcfd8 (2026-10-15).
+          amd_v0_35_image = "vllm/vllm-openai-rocm:v0.35.0@sha256:6735b43d690efc66934ccd55485913b68350de626b832b07cd27f53763256ea7"
           amd_nightly_image = "vllm/vllm-openai-rocm:nightly-3f1bcfd82bb2e93fcd364fc7a5491718453a77e2@sha256:1b61c6c8cf063a6ee08651c82e14169eb39fa800cc1691a5f3eebcecfbe6648c"
           # max_model_len "auto": largest window that fits in GPU memory (capped at
           # native max). A fixed 32768 400'd on multi_turn_long_context (>32k prompts).
@@ -169,7 +175,7 @@ jobs:
                "gpu_a": "0,1", "gpu_b": "2,3",
                "model": "Qwen/Qwen3.8-27B", "bfcl_model": "Qwen/Qwen3.8-27B-FC",
                "vllm_tool": "qwen3_xml", "vllm_reason": "qwen3",
-               "smg_tool": "qwen_xml", "smg_reason": "qwen3",
+               "smg_tool": "qwen3_tagged", "smg_reason": "",
                "vllm_extra": "", "gpu_mem": "0.85", "startup_timeout": "600",
                # Slowest healthy leg: 4441 cases took 4h02m per arm on 2026-08-05
                # (measured on Qwen3.6-27B; cap carried over — same size/arch class).
@@ -186,32 +192,30 @@ jobs:
                "model_cache": "/models", "arm_mode": "concurrent", "max_model_len": "auto"},
               # Blackwell legs (B200). Models pre-staged on NVMe at /raid/models/<id>.
               # Concurrent TP=4 per arm (0-3 + 4-7).
-              # DeepSeek-V4.1-Flash is ~765GB on disk (552B backbone + 196B int8 Engram,
-              # all GPU-resident), so it outgrows a TP=4 half-node and runs SEQUENTIAL
-              # on the whole node (the only such leg). SMG: deepseek_v41 tool/reasoning parsers
-              # + native renderer (#2524/#2525/#2527). vLLM: V4.1 landed in 0.30.0
-              # (vllm-project/vllm#56208 + #56228 + #56214, 2026-09-10/11), so the CI
-              # pin now has it. This leg still installs the per-commit main wheel it
-              # was validated on (vllm_commit below); moving it onto the release pin
-              # is a separate change that needs a run on this leg.
+              # DeepSeek-V4.1-Flash-1214 is 510GB on disk (the same 96,085 tensors as
+              # 1017) and its vLLM recipe asks for at least 614GB of GPU memory, most
+              # of a TP=4 half-node, so it runs SEQUENTIAL on the whole node. SMG uses
+              # the deepseek_v4.1 table + native renderer (#2524/#2525/#2527). vLLM:
+              # V4.1 landed in 0.30.0 (vllm-project/vllm#56208 + #56228 + #56214,
+              # 2026-09-10/11), but the 0.31.0 release predates the encoder fixes
+              # 1214 needs: #62199 (1017's reference encoding, 2026-10-19) and
+              # #68468 (special-token spellings in user text and tool results
+              # encode as plain text, 2026-11-28). Hence the 0.35.0 wheel below.
               {"name": "deepseek-v4.1", "runner": "blackwell", "tp": 8,
                "gpu_a": "0,1,2,3,4,5,6,7", "gpu_b": "",  # sequential: arm B reuses GPU_A (whole node)
-               "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "bfcl_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017-FC",
+               "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214", "bfcl_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-FC",
                "vllm_tool": "deepseek_v41", "vllm_reason": "deepseek_v41",
-               "smg_tool": "deepseek_v41", "smg_reason": "deepseek_v41",
+               "smg_tool": "deepseek_v4.1", "smg_reason": "",
                # No kv-cache/block-size flags: vLLM's V4.1 sparse-MLA path maps
                # --kv-cache-dtype auto -> fp8_ds_mla and picks the kernel block size
                # itself (128 on Blackwell); V4's --block-size 256 no longer matches.
                "vllm_extra": "--tokenizer-mode deepseek_v41 --trust-remote-code",
-               # Per-commit vLLM main wheel (wheels.vllm.ai/<commit>). Must be at or
-               # after vllm-project/vllm#56214 (2026-09-11), which registers
-               # DeepseekV41ForCausalLM — #56228 alone ships the classes unregistered
-               # and vLLM rejects the arch at startup. Pinned past the 09-11..09-15 V4.1
-               # fixes. Both arms get the same wheel, so the A/B stays engine-identical.
-               # Drop once this leg has run on the 0.31.0 pin, which has V4.1.
-               "vllm_commit": "a31ec3a68bbbedd4b5d59490c762bcf32abf1a17",
-               "vllm_version": "0.29.1rc1.dev185+ga31ec3a68",
-               # 765GB load + first-run JIT kernels on a new arch: generous ceiling.
+               # vLLM 0.35.0 from its commit's index (wheels.vllm.ai/<commit>): the
+               # first release carrying #68468. Both arms get the same wheel, so the
+               # A/B stays engine-identical. Drop once this leg has run on the 0.35.0 pin.
+               "vllm_commit": "4cc0dd4cb95e7cbe783e2532778520cfda95b914",
+               "vllm_version": "0.35.0",
+               # 510GB load + first-run JIT kernels on a new arch: generous ceiling.
                "gpu_mem": "0.90", "startup_timeout": "3600", "model_cache": "/raid/models",
                # Sequential: both arms share the 360m job. Kept tight until the
                # first clean nightly score on this leg.
@@ -220,8 +224,8 @@ jobs:
               # MiniMax-M3 (427B/26B-active VLM MoE, MSA sparse attention). The official
               # MXFP8 checkpoint (~444GB) fits a TP=4 half-node; nvidia/MiniMax-M3-NVFP4
               # (~224GB, ModelOpt 4-bit, small drops vs FP8) is the fallback if headroom
-              # ever bites. Served by the stock CI vLLM pin (0.31.0 has M3, mxfp8 and the
-              # minimax_m3 parsers) — no per-commit wheel. Flags per the vLLM recipe
+              # ever bites. Served by the stock CI vLLM pin (M3, mxfp8 and the
+              # minimax_m3 parsers landed by 0.31.0) — no per-commit wheel. Flags per the vLLM recipe
               # (models/MiniMaxAI/MiniMax-M3.yaml): --block-size 128 is mandatory (MSA
               # sparse_block_size) and the mxfp8 variant sets indexer_kv_dtype fp8.
               {"name": "minimax-m3", "runner": "blackwell", "tp": 4,
@@ -240,14 +244,13 @@ jobs:
               # whole node) it runs concurrent like the other Blackwell legs. vLLM recipe
               # (vllm-project/recipes models/zai-org/GLM-5.3-Flash.yaml): glm47/glm45,
               # --kv-cache-dtype fp8 on Blackwell, FlashInfer >=0.6.18. Support is on
-              # vLLM main only (vllm-project/vllm#53906, 2026-09-03), so it reuses the
-              # deepseek-v4.1 leg's per-commit main wheel. SMG passes glm47_moe
-              # explicitly (org-prefixed served name won't auto-detect).
+              # vLLM main only (vllm-project/vllm#53906, 2026-09-03), so it installs a
+              # per-commit main wheel. SMG selects the registered glm table explicitly.
               {"name": "glm-5.3-flash", "runner": "blackwell", "tp": 4,
                "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "zai-org/GLM-5.3-Flash", "bfcl_model": "zai-org/GLM-5.3-Flash-FC",
                "vllm_tool": "glm47", "vllm_reason": "glm45",
-               "smg_tool": "glm47_moe", "smg_reason": "glm45",
+               "smg_tool": "glm", "smg_reason": "",
                "vllm_extra": "--trust-remote-code --kv-cache-dtype fp8",
                "vllm_commit": "a31ec3a68bbbedd4b5d59490c762bcf32abf1a17",
                "vllm_version": "0.29.1rc1.dev185+ga31ec3a68",
@@ -259,7 +262,7 @@ jobs:
                "run_timeout": "7200",
                "model_cache": "/raid/models", "arm_mode": "concurrent", "max_model_len": "auto"},
               # AMD legs (MI300X, 192 GB per GPU): the H100 legs' models and parsers,
-              # both arms concurrent, in vLLM's ROCm image of the same CI pin.
+              # both arms concurrent, in vLLM's ROCm image (v0.31.0).
               # gpt-oss-120b runs each arm on one GPU (TP=1: GPU 0 + GPU 1).
               # Qwen3.8-27B runs each arm on half the node (TP=4: GPUs 0-3 + 4-7):
               # at TP=1 its arms had generated 94% of the 17 categories when the
@@ -281,7 +284,7 @@ jobs:
                "image": amd_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "Qwen/Qwen3.8-27B", "bfcl_model": "Qwen/Qwen3.8-27B-FC",
                "vllm_tool": "qwen3_xml", "vllm_reason": "qwen3",
-               "smg_tool": "qwen_xml", "smg_reason": "qwen3",
+               "smg_tool": "qwen3_tagged", "smg_reason": "",
                "vllm_extra": "--attention-backend ROCM_AITER_FA",
                "vllm_env": "VLLM_ROCM_USE_AITER=1",
                "gpu_mem": "0.85", "startup_timeout": "900",
@@ -295,16 +298,17 @@ jobs:
               # and run concurrent. gfx942 workarounds from the recipe: piecewise graph
               # capture segfaults every worker, so breakable CUDA graphs are off and
               # only full decode graphs are captured; AITER on, MoE on AITER. The
-              # recipe serves from the ROCm 10.0 nightly channel (the AITER mHC path of
-              # vllm-project/vllm#56503); v0.31.0 has none of this.
+              # recipe verified these on its ROCm 10.0 nightly channel, whose last image
+              # (2026-11-27) predates 1214's encoder fix (vllm-project/vllm#68468), so
+              # the leg runs vLLM 0.35.0's ROCm image, which has the fix and every flag.
               {"name": "deepseek-v4.1-amd", "runner": amd_runner, "vendor": "amd", "tp": 4,
-               "image": amd_nightly_rocm100_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
-               "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "bfcl_model": "deepseek-ai/DeepSeek-V4.1-Flash-1017-FC",
+               "image": amd_v0_35_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
+               "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214", "bfcl_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214-FC",
                "vllm_tool": "deepseek_v41", "vllm_reason": "deepseek_v41",
-               "smg_tool": "deepseek_v41", "smg_reason": "deepseek_v41",
+               "smg_tool": "deepseek_v4.1", "smg_reason": "",
                "vllm_extra": '--tokenizer-mode deepseek_v41 --trust-remote-code --moe-backend aiter --engram-config {"cpu_offload":true} --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}',
                "vllm_env": "VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 AITER_TRITON_LOG_LEVEL=ERROR VLLM_USE_BREAKABLE_CUDAGRAPH=0 VLLM_ENGINE_READY_TIMEOUT_S=3600",
-               # 765GB load + first-run kernel JIT, as on the Blackwell leg.
+               # 510GB load + first-run kernel JIT, as on the Blackwell leg.
                "gpu_mem": "0.90", "startup_timeout": "3600",
                # Per-arm cap: concurrent arms get the job's full budget after startup.
                "run_timeout": "14400",
@@ -344,7 +348,7 @@ jobs:
                "image": amd_nightly_image, "gpu_a": "0,1,2,3", "gpu_b": "4,5,6,7",
                "model": "zai-org/GLM-5.3-Flash", "bfcl_model": "zai-org/GLM-5.3-Flash-FC",
                "vllm_tool": "glm47", "vllm_reason": "glm45",
-               "smg_tool": "glm47_moe", "smg_reason": "glm45",
+               "smg_tool": "glm", "smg_reason": "",
                "vllm_extra": "--trust-remote-code --attention-backend ROCM_AITER_MLA_SPARSE --max-num-seqs 512",
                "vllm_env": "VLLM_ROCM_USE_AITER=1 VLLM_ENGINE_READY_TIMEOUT_S=3600",
                # FP8 load + KDA/sparse-MLA kernel JIT, as on the Blackwell leg.
@@ -459,14 +463,27 @@ jobs:
           # cache (the script's import canary fails here, not at engine start).
           bash scripts/ci_install_flashinfer_jit_cache.sh
           python -c "import torch, torchcodec, flashinfer, vllm; print('vllm', vllm.__version__)"
-      - name: Install smg wheel + bfcl-eval (+ ninja for vLLM torch.compile, soundfile for bfcl's qwen handler)
+      - name: Install SMG and the official BFCL client
+        env:
+          GPU_VENDOR: ${{ matrix.vendor || 'nvidia' }}
         run: |
           pip uninstall -y smg || true
           pip install wheel/*.whl
-          # bfcl-eval is pinned to the release the green runs used; bump it deliberately.
-          pip install "bfcl-eval==2026.3.23" soundfile ninja
+          if [ "$GPU_VENDOR" = amd ]; then
+            # Preserve the existing ROCm client environment in this repair.
+            pip install "bfcl-eval==2026.3.23" soundfile ninja
+          else
+            pip install ninja
+            bash scripts/bfcl/setup_client_env.sh "$RUNNER_TEMP/bfcl-client-venv"
+          fi
       - name: Register model in bfcl (no-op if bfcl already ships a handler)
-        run: python scripts/bfcl/register_bfcl_model.py --model-id "$MODEL" || true
+        env:
+          GPU_VENDOR: ${{ matrix.vendor || 'nvidia' }}
+        run: |
+          if [ "$GPU_VENDOR" != amd ]; then
+            : "${BFCL_CLIENT_PYTHON:?The isolated NVIDIA BFCL client Python was not prepared}"
+          fi
+          "${BFCL_CLIENT_PYTHON:-python}" scripts/bfcl/register_bfcl_model.py --model-id "$MODEL"
       - name: Stage model weights
         # Skip if pre-staged locally at <cache>/<id> (e.g. blackwell NVMe); else
         # download just this leg's model (not the whole GPU tier, which pulls
@@ -486,7 +503,7 @@ jobs:
           BFCL_VLLM_TOOL_PARSER: ${{ github.event.inputs.vllm_tool_parser || matrix.vllm_tool }}
           BFCL_SMG_TOOL_PARSER: ${{ github.event.inputs.smg_tool_parser || matrix.smg_tool }}
           BFCL_VLLM_REASONING_PARSER: ${{ github.event.inputs.reasoning_parser || matrix.vllm_reason }}
-          BFCL_SMG_REASONING_PARSER: ${{ github.event.inputs.reasoning_parser || matrix.smg_reason }}
+          BFCL_SMG_REASONING_PARSER: ${{ github.event.inputs.smg_reasoning_parser || github.event.inputs.reasoning_parser || matrix.smg_reason }}
           BFCL_VLLM_EXTRA: ${{ matrix.vllm_extra }}
           # Engine env vars for both arms' vLLM processes (empty for most legs).
           BFCL_VLLM_ENV: ${{ matrix.vllm_env }}
@@ -541,7 +558,10 @@ jobs:
           }
           trap cleanup EXIT
           trap 'cleanup; exit 143' INT TERM
-          BFCL="$(command -v bfcl)"
+          if [ "$GPU_VENDOR" != amd ]; then
+            : "${BFCL_EXECUTABLE:?The isolated NVIDIA BFCL client was not prepared}"
+          fi
+          BFCL="${BFCL_EXECUTABLE:-$(command -v bfcl)}"
           ROOT="$RUNNER_TEMP/bfcl_ab"
           # Final comparison: 0 clean, 1 regression (warning only), 2 incomplete.
           # Score regressions are not a merge gate. Per-arm/stop failures are hard;

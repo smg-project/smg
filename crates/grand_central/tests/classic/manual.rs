@@ -79,9 +79,9 @@ impl Row {
     fn spec(&self) -> PolicySpec {
         let mut alone = PolicySpec::preset(POLICY).expect("the preset's form");
         let single = alone.bindings.first_mut().expect("the preset's binding");
-        let rule = single
+        let rule = alone
             .sessions
-            .as_mut()
+            .get_mut(POLICY)
             .expect("the preset's sessions rule");
         rule.assignment = self.assignment;
         if !self.pairs() {
@@ -89,8 +89,8 @@ impl Row {
         }
         let mut spec = PolicySpec::pair_presets(POLICY, POLICY).expect("the presets' form");
         let pair = spec.bindings.first_mut().expect("the presets' binding");
-        pair.matcher.phase = vec![Phase::Prefill, Phase::Decode];
         pair.sessions.clone_from(&single.sessions);
+        spec.sessions = alone.sessions;
         spec.profiles.append(&mut alone.profiles);
         spec.bindings.append(&mut alone.bindings);
         spec

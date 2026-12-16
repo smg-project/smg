@@ -160,8 +160,8 @@ impl Worker for Behind {
     fn resilience(&self) -> &ResolvedResilience {
         self.worker.resilience()
     }
-    fn http_client(&self) -> &reqwest::Client {
-        &self.client
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.client)
     }
     fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
         Some(Arc::clone(&self.client))
@@ -195,10 +195,7 @@ async fn another_implementation_is_asked_by_the_trait() {
             as_inner,
         };
         let asked = try_http_client(&other).expect("the wrapper's own client");
-        assert!(
-            std::ptr::eq(asked, Arc::as_ptr(&other.client)),
-            "as_inner: {as_inner}"
-        );
+        assert!(Arc::ptr_eq(&asked, &other.client), "as_inner: {as_inner}");
         let error = other
             .flush_cache()
             .await

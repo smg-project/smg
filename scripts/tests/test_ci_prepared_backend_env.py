@@ -72,8 +72,8 @@ if [ "$*" = 'pip show flashinfer-python' ]; then echo 'Version: 0.7.0'; fi
         cuda_bin.joinpath("nvcc").chmod(0o755)
         self.write_tool("python3", self.python_wrapper())
         for name, version in {
-            "vllm": "0.31.0",
-            "sglang": "0.5.21",
+            "vllm": "0.35.0",
+            "sglang": "0.5.23",
             "tensorrt-llm": "1.3.0rc24",
             "cuda-bindings": "13.3.1",
             "typer": "0.25.0",
@@ -83,7 +83,7 @@ if [ "$*" = 'pip show flashinfer-python' ]; then echo 'Version: 0.7.0'; fi
             "flashinfer-jit-cache": "0.7.0",
             "nixl": "1.3.0",
             "nixl-cu13": "1.3.0",
-            "mooncake-transfer-engine-cuda13": "0.3.11.post1",
+            "mooncake-transfer-engine-cuda13": "0.3.14",
         }.items():
             self.metadata(name, version)
         for name in ("vllm", "sglang", "torchcodec"):
@@ -227,7 +227,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.assertNotEqual(self.job.joinpath(".venv").resolve(), venv)
         self.assertIn("using a fresh environment", result.stdout)
         self.run_script("ci_install_vllm.sh")
-        self.assertIn("vllm==0.31.0 --torch-backend=auto", self.commands())
+        self.assertIn("vllm==0.35.0 --torch-backend=auto", self.commands())
         self.assertIn("sudo apt-get", self.commands())
 
     def test_missing_transport_invalidates_reuse(self):
@@ -282,7 +282,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
     def test_fresh_environment_keeps_legacy_install_with_unavailable_cuda(self):
         self.run_script("ci_setup_python_venv.sh", SMG_CI_BACKEND="vllm", TEST_CUDA_AVAILABLE="0")
         self.run_script("ci_install_vllm.sh", TEST_CUDA_AVAILABLE="0")
-        self.assertIn("vllm==0.31.0 --torch-backend=auto", self.commands())
+        self.assertIn("vllm==0.35.0 --torch-backend=auto", self.commands())
 
     def test_cpu_build_requires_driver_profile_and_never_bakes_pr_packages(self):
         result = subprocess.run(
@@ -301,7 +301,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.assertIn("https://astral.sh/uv/0.12.5/install.sh", self.commands())
         self.assertIn("--torch-backend=auto", self.commands())
         self.assertIn("UV_CUDA_DRIVER_VERSION=580", self.commands())
-        self.assertIn("mooncake-transfer-engine-cuda13==0.3.11.post1", self.commands())
+        self.assertIn("mooncake-transfer-engine-cuda13==0.3.14", self.commands())
         self.assertNotIn("pip install -e ", self.commands())
         self.assertTrue(self.job.joinpath(".venv/.smg-ci-recipe").is_file())
 
@@ -310,10 +310,10 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.write_torch("13.0")
         self.run_script("ci_setup_python_venv.sh")
         self.run_script("ci_install_sglang.sh", SMG_BUILD_PREPARED_ENV="1")
-        self.assertIn("sglang[all]==0.5.21", self.commands())
+        self.assertIn("sglang[all]==0.5.23", self.commands())
         self.assertNotIn("--torch-backend", self.commands())
         self.assertIn("nixl==1.3.0 nixl-cu13==1.3.0", self.commands())
-        self.assertIn("mooncake-transfer-engine-cuda13==0.3.12.post1", self.commands())
+        self.assertIn("mooncake-transfer-engine-cuda13==0.3.14", self.commands())
         self.assertNotIn("pip install -e ", self.commands())
 
     def test_cpu_torch_cannot_be_marked_as_prepared(self):

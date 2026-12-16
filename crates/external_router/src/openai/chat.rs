@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    context::{ComponentRefs, RequestContext, SharedComponents, WorkerSelection},
+    context::{ComponentRefs, RequestContext, WorkerSelection},
     provider::ProviderRegistry,
     router::resolve_provider,
 };
@@ -40,7 +40,6 @@ use crate::{
 pub(super) struct ChatRouterContext<'a> {
     pub workers: &'a Arc<dyn WorkerSource>,
     pub provider_registry: &'a ProviderRegistry,
-    pub shared_components: &'a Arc<SharedComponents>,
     pub retry_config: &'a RetryConfig,
 }
 
@@ -128,12 +127,14 @@ async fn buffered_body(resp: reqwest::Response, status: StatusCode) -> Response 
 }
 
 /// The chat request as the upstream reads it: this router forwards the typed
-/// request to a server that renders the prompt itself, so the vendor
-/// profile's reading of a field the gateway's own renderer reads differently
-/// (a DeepSeek V4.1 `medium` effort: the template's level there, the
-/// vendor's `high` here) is applied once, where the request is committed to
-/// the upstream, as the gateway's HTTP routers do. The profile is the one
-/// request validation selected, from the model the client asked for.
+/// request to a server that renders the prompt itself, so a field the
+/// vendor's API reads through an alias (DeepSeek's `minimal`, `medium`,
+/// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
+/// upstream that renders with the model's own encoder knows only the levels;
+/// a chat-template kwarg goes out as sent. This is applied once, where the
+/// request is committed to the upstream, as the gateway's HTTP routers do.
+/// The profile is the one request validation selected, from the model the
+/// client asked for.
 fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
     ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
@@ -226,7 +227,7 @@ pub(super) async fn route_chat(
         Arc::new(body),
         headers.cloned(),
         Some(model_id.to_string()),
-        ComponentRefs::Shared(Arc::clone(deps.shared_components)),
+        ComponentRefs::None,
     );
     ctx.tenant_request_meta = Some(tenant_meta.clone());
 
@@ -241,7 +242,6 @@ pub(super) async fn route_chat(
     // moves in: nothing on this route reads it back from the context, so it
     // is not stored there to be copied out again.
     let payload_json = Arc::new(payload);
-    let client = ctx.components.client().clone();
     let headers_cloned = Arc::new(ctx.headers().cloned());
     let worker_api_key = Arc::new(worker.api_key().cloned());
     let is_streaming = ctx.is_streaming();
@@ -250,7 +250,9 @@ pub(super) async fn route_chat(
     let response = RetryExecutor::execute_response_with_retry(
         deps.retry_config,
         |_attempt| {
-            let client = client.clone();
+            // Re-fetch on each retry attempt so TLS rotations that land during
+            // retry backoff take effect on subsequent attempts.
+            let client = worker.http_client();
             let url = url.clone();
             let payload = Arc::clone(&payload_json);
             let headers = Arc::clone(&headers_cloned);

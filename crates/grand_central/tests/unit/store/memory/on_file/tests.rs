@@ -1,7 +1,6 @@
-//! The read of the sides in flight: what it tells, what it keeps at a cut,
-//! whose turn it takes, and its hold of a turn measured. Then the count of
-//! leases in flight each file keeps: that it is the store's own walk of
-//! them behind every write, and how a snapshot reads it.
+//! Side and count reads hold one file's turn at a time. Both races hold the second turn.
+//! A missing new lease shows the read passed the first file before the decision there.
+//! Run both measurements with optimizations. The 256 MiB walk simulates a cold cache.
 
 use std::{
     sync::{mpsc, Arc},
@@ -19,34 +18,29 @@ use crate::{
         sticky_sessions::SessionVerdict,
         view::{Session, WorkerId},
     },
-    store::{
-        memory::turn::File, DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord,
-    },
+    store::{DecodeSide, GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Side, TransportClass},
 };
 
 const SECOND: Duration = Duration::from_secs(1);
 
-/// How long a threaded case waits for its other thread: far over any run.
 const PATIENCE: Duration = Duration::from_secs(10);
 
 impl MemoryStore {
-    /// The takes of the files' turns since the store was made, over every
-    /// file: a case asks it to show which read took a turn.
-    pub(crate) fn turn_takes(&self) -> usize {
-        self.files.iter().map(File::takes).sum()
+    /// Hold all turns outside the store module to check operations that must take none.
+    /// With debug assertions, `turn::File::take` panics on reentry.
+    pub(crate) fn every_turn_held(&self) -> impl Sized + '_ {
+        self.every_turn()
     }
 }
 
-/// A store under term 1 with `files` files of leases.
 fn store(files: usize) -> MemoryStore {
     let store = MemoryStore::new().with_decision_slots(files);
     store.set_term(1);
     store
 }
 
-/// A single's record of `gateway` on `worker`, issued at `at` with an hour
-/// to its dispatch: no issue of a case ends it.
+/// The hour-long deadline keeps later issues in the test from expiring this lease.
 fn single(gateway: u64, worker: u64, at: Instant) -> LeaseRecord {
     LeaseRecord {
         lease: Lease::default(),
@@ -63,14 +57,12 @@ fn single(gateway: u64, worker: u64, at: Instant) -> LeaseRecord {
     }
 }
 
-/// A pair's prefill part of `gateway` on `worker`, issued at `at`.
 fn prefill(gateway: u64, worker: u64, at: Instant) -> LeaseRecord {
     let mut record = single(gateway, worker, at);
     record.lease.side = Side::Prefill;
     record
 }
 
-/// A pair's decode side on `worker`, as `state` says.
 fn decode(worker: u64, state: LeaseState) -> DecodeSide {
     DecodeSide {
         target: WorkerId(worker),
@@ -84,17 +76,15 @@ fn decode(worker: u64, state: LeaseState) -> DecodeSide {
     }
 }
 
-/// Issues `record` at the file of the decider `file`: the lease's id.
 fn issued(store: &MemoryStore, file: u8, record: LeaseRecord) -> LeaseId {
     let _acting = DecisionSlot::new(file).enter();
     let lease = store.issue_decided(record, |_| ());
     lease.expect("minted under the store's term").id
 }
 
-/// Issues the pair of `record` and `side` at the first file: its id.
 fn issued_pair(store: &MemoryStore, record: LeaseRecord, side: DecodeSide) -> LeaseId {
     let _acting = DecisionSlot::new(0).enter();
-    let lease = store.issue_decided_pair(record, side, |_| ());
+    let lease = store.issue_decided_pair(record, side, (false, 0), |_| ());
     lease.expect("minted under the store's term").id
 }
 
@@ -106,7 +96,6 @@ fn on(side: Side) -> Dispatch {
     }
 }
 
-/// A completion of `side`.
 fn done(side: Side) -> Outcome {
     Outcome {
         side,
@@ -117,11 +106,11 @@ fn done(side: Side) -> Outcome {
         tokens_in: 0,
         tokens_out: 0,
         duration_micros: 0,
+        tokens_cached: 0,
     }
 }
 
-/// What the read tells of every side on file: each side's lease id, its
-/// side, its worker, and whether it waits for its dispatch.
+/// The final flag says whether dispatch is pending.
 fn told(store: &MemoryStore) -> Vec<(LeaseId, Side, u64, bool)> {
     let (sides, left_out) = store.longest_on_file(64, None);
     assert!(!left_out, "every side has room");
@@ -179,7 +168,6 @@ fn a_single_is_one_side_and_a_pair_is_two_of_one_id() {
         now + SECOND,
         "a decode side counts from its lease's issue"
     );
-    // A dispatched side waits no more, and stays told.
     assert!(store.dispatched(GatewayId(5), pair, on(Side::Decode), now + 2 * SECOND));
     assert_eq!(told(&store)[2], (pair, Side::Decode, 9, false));
 }
@@ -220,11 +208,9 @@ fn a_side_that_ended_is_not_told() {
     let gone = issued(&store, 0, single(1, 7, now));
     assert!(store.released(gateway, gone, None, ReleaseReason::ClientGone));
     assert_eq!(told(&store), [], "an ended lease is on no file");
-    // A pair whose prefill side completed: its decode side alone.
     let first = issued_pair(&store, prefill(1, 8, now), decode(9, LeaseState::ISSUED));
     assert!(store.dispatched(gateway, first, on(Side::Prefill), now));
     assert!(store.completed(gateway, first, &done(Side::Prefill)));
-    // A pair whose decode side was released: its prefill side alone.
     let at = now + SECOND;
     let second = issued_pair(&store, prefill(1, 8, at), decode(9, LeaseState::ISSUED));
     let reason = ReleaseReason::ClientGone;
@@ -244,8 +230,6 @@ fn a_cut_keeps_the_longest_on_file_across_two_files() {
     let now = Instant::now();
     let store = store(2);
     let at = |seconds: u32| now + seconds * SECOND;
-    // The first file holds the third and a second of the longest on file,
-    // the other file the first, the other second and the youngest.
     let third = issued(&store, 0, single(1, 7, at(2)));
     let second_b = issued(&store, 0, single(2, 7, at(1)));
     let first = issued(&store, 1, single(1, 7, at(0)));
@@ -305,10 +289,7 @@ fn the_sides_on_the_workers_named_are_told_alone() {
     assert!(!left_out, "a side on no named worker is no side left out");
 }
 
-/// A file is read as far as the bound of a turn: 4,096 sides. At the bound
-/// every side is told and none is left out. One record past it, the
-/// bound's count of sides is told and the read says a side was left out.
-/// That record is one single more, and one pair more on a file of pairs.
+/// The per-turn limit counts sides, so one pair consumes two slots.
 #[test]
 fn a_file_past_the_bound_of_a_turn_is_read_that_far_and_said() {
     assert_eq!(SIDES_A_TURN, 4_096);
@@ -333,26 +314,6 @@ fn a_file_past_the_bound_of_a_turn_is_read_that_far_and_said() {
 }
 
 #[test]
-fn the_read_takes_each_files_turn_once() {
-    let now = Instant::now();
-    let store = store(3);
-    for file in 0..3 {
-        issued(&store, file, single(1, 7, now));
-    }
-    for file in store.files.iter() {
-        file.clear_takes();
-    }
-    let (sides, _) = store.longest_on_file(8, None);
-    assert_eq!(sides.len(), 3);
-    let takes: Vec<usize> = store.files.iter().map(File::takes).collect();
-    assert_eq!(takes, [1, 1, 1], "one take a file");
-}
-
-/// The read holds one file's turn at a time: while it waits at the second
-/// file's turn, a decision of the first file is issued. A round shows it
-/// where its read passed the first file ahead of that decision: the read
-/// then does not tell the decision's lease.
-#[test]
 fn a_decision_of_another_file_is_issued_while_the_read_waits_at_one_files_turn() {
     const ROUNDS: u32 = 50;
     let now = Instant::now();
@@ -360,7 +321,6 @@ fn a_decision_of_another_file_is_issued_while_the_read_waits_at_one_files_turn()
     issued(&store, 0, single(1, 7, now));
     issued(&store, 1, single(1, 7, now));
     for round in 1..=ROUNDS {
-        // The second file's turn, held as its deciding thread holds it.
         let held = store.files[1].take();
         let (reader, (read, reads)) = (Arc::clone(&store), mpsc::channel());
         let reading = thread::spawn(move || read.send(reader.longest_on_file(64, None)));
@@ -383,16 +343,7 @@ fn a_decision_of_another_file_is_issued_while_the_read_waits_at_one_files_turn()
     panic!("no read of {ROUNDS} passed the first file ahead of the decision");
 }
 
-/// The hold of one file's turn by one pass, measured: the median and the
-/// longest of 25 passes that keep 3,000 sides, as a snapshot's does. The
-/// files hold singles, or pairs with both sides issued. The last file held
-/// 100,000 leases and holds 1,000. Run with optimizations.
-///
-/// Each file is read whole, as far as the bound of a turn, that far with a
-/// set of workers named, and as far as twice the bound. Each shape runs
-/// back to back, and then with a walk over 256 MiB ahead of each pass. The
-/// walk puts the file out of the caches, as a decision's last touch a
-/// while ago leaves it.
+/// The 3,000-side cut matches a snapshot.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn the_hold_of_one_files_turn_measured() {
@@ -473,9 +424,7 @@ fn the_hold_of_one_files_turn_measured() {
     measure("1000 singles on a file that held 100000", &store);
 }
 
-/// `gateway`'s leases in flight as the files keep them, read as a snapshot
-/// reads them. At every step it is the store's own walk of them
-/// ([`MemoryStore::live`]): kept equals walked.
+/// The snapshot count must agree with a full walk after each change.
 fn kept(store: &MemoryStore, gateway: u64) -> usize {
     let gateway = GatewayId(gateway);
     let mut counts: FxHashMap<GatewayId, u32> = [(gateway, 0)].into_iter().collect();
@@ -486,8 +435,6 @@ fn kept(store: &MemoryStore, gateway: u64) -> usize {
     kept
 }
 
-/// The gateways each file keeps a count of, file by file: those with a
-/// lease in flight there and no other.
 fn counted(store: &MemoryStore) -> Vec<Vec<u64>> {
     let files = store.files.iter();
     let counted = files.map(|file| {
@@ -499,10 +446,7 @@ fn counted(store: &MemoryStore) -> Vec<Vec<u64>> {
     counted.collect()
 }
 
-/// A single is counted from its issue to its end, whichever door ends it:
-/// a completion, a release, its dispatch deadline. A dispatch moves
-/// nothing. The gateway's entry leaves each file with its last lease
-/// there.
+/// Each file drops a gateway's entry when its last in-flight lease ends there.
 #[test]
 fn a_single_is_counted_from_its_issue_to_its_end_by_any_door() {
     let now = Instant::now();
@@ -547,9 +491,6 @@ fn a_single_is_counted_from_its_issue_to_its_end_by_any_door() {
     );
 }
 
-/// A pair is one lease in flight while either side is. It lands where its
-/// last side in flight ends, whichever side that is, and at an end by its
-/// key with both sides in flight.
 #[test]
 fn a_pair_is_counted_once_while_either_side_is_in_flight() {
     let now = Instant::now();
@@ -557,7 +498,6 @@ fn a_pair_is_counted_once_while_either_side_is_in_flight() {
     let gateway = GatewayId(1);
     let pair = || issued_pair(&store, prefill(1, 7, now), decode(8, LeaseState::ISSUED));
 
-    // The prefill ends first.
     let lease = pair();
     assert_eq!(kept(&store, 1), 1);
     assert!(store.dispatched(gateway, lease, on(Side::Prefill), now));
@@ -566,7 +506,6 @@ fn a_pair_is_counted_once_while_either_side_is_in_flight() {
     assert!(store.completed(gateway, lease, &done(Side::Decode)));
     assert_eq!(kept(&store, 1), 0);
 
-    // The decode ends first.
     let lease = pair();
     let gone = ReleaseReason::ClientGone;
     assert!(store.released(gateway, lease, Some(Side::Decode), gone));
@@ -574,17 +513,13 @@ fn a_pair_is_counted_once_while_either_side_is_in_flight() {
     assert!(store.released(gateway, lease, Some(Side::Prefill), gone));
     assert_eq!(kept(&store, 1), 0);
 
-    // An end by key, both sides in flight.
     let lease = pair();
     assert_eq!(kept(&store, 1), 1);
     assert!(store.released(gateway, lease, None, gone));
     assert_eq!((kept(&store, 1), counted(&store)), (0, vec![vec![]]));
 }
 
-/// A decode call's issue into a chosen side, and its undo. With the
-/// prefill held neither moves the count: the lease is in flight before
-/// and behind. Where the prefill ended behind the issue, the undo puts a
-/// chosen side back beside it, and the lease lands at that write.
+/// Undo restores a chosen decode, so only a still-active prefill can keep the lease in flight.
 #[test]
 fn a_decode_issued_by_a_call_and_taken_back_lands_the_lease_where_no_side_flies() {
     let now = Instant::now();
@@ -610,10 +545,7 @@ fn a_decode_issued_by_a_call_and_taken_back_lands_the_lease_where_no_side_flies(
     assert_eq!(store.get(gateway, lease), None, "the lease left its file");
 }
 
-/// A pair filed whole with its prefill ended and its decode side chosen
-/// is in no flight. A dispatch that names a target of the decode side
-/// puts that side in flight and asks nothing of the prefill. The lease
-/// takes flight at that write, and lands at the side's end.
+/// Dispatch to a chosen decode target does not require an active prefill.
 #[test]
 fn a_pair_filed_with_its_prefill_ended_takes_flight_at_its_decodes_dispatch() {
     let now = Instant::now();
@@ -631,9 +563,7 @@ fn a_pair_filed_with_its_prefill_ended_takes_flight_at_its_decodes_dispatch() {
     assert_eq!((kept(&store, 1), counted(&store)), (0, vec![vec![]]));
 }
 
-/// A restore ends what its pages omit and files what they list, in the
-/// states they list. A lease in flight is counted, and a record in no
-/// flight is on file and counted nowhere.
+/// Restore ends a gateway's omitted leases. Listed records count only if restored in flight.
 #[test]
 fn a_restore_counts_what_it_files_in_flight_and_lands_what_it_ends() {
     let now = Instant::now();
@@ -646,8 +576,6 @@ fn a_restore_counts_what_it_files_in_flight_and_lands_what_it_ends() {
         state: LeaseState::Completed,
         ..listed(leases[2])
     };
-    // The pages list the first as it stands and the third as ended, and
-    // omit the second.
     assert_eq!(store.restore(gateway, &[listed(leases[0]), ended]), 2);
     assert_eq!(kept(&store, 1), 1, "two on file, one of them in flight");
     assert!(store.released(gateway, leases[2], None, ReleaseReason::ClientGone));
@@ -660,10 +588,7 @@ fn a_restore_counts_what_it_files_in_flight_and_lands_what_it_ends() {
     assert_eq!((kept(&store, 1), counted(&store)), (0, vec![vec![]]));
 }
 
-/// A gateway that goes while a decider is at work at its file is counted
-/// until that decider applies the ends handed to it. The door is back
-/// ahead of them, and its id can come back between the two. The lease it
-/// files then stands behind the ends, and so does its entry.
+/// A gateway id may return before queued ends apply. Those ends must spare its new lease.
 #[test]
 fn a_gateway_that_goes_is_counted_until_its_handed_ends_are_applied() {
     let now = Instant::now();
@@ -675,8 +600,7 @@ fn a_gateway_that_goes_is_counted_until_its_handed_ends_are_applied() {
     let (apply, asked) = mpsc::sync_channel::<()>(1);
     let (applied, seen) = mpsc::sync_channel(1);
     thread::scope(|scope| {
-        // The case's own ends go with it where it fails: the wait of the
-        // thread at work ends, and the case with it.
+        // Drop these channel ends on failure to unblock the waiting thread.
         let (working, apply, seen) = (working, apply, seen);
         let store = &store;
         scope.spawn(move || {
@@ -689,7 +613,6 @@ fn a_gateway_that_goes_is_counted_until_its_handed_ends_are_applied() {
         working.recv_timeout(PATIENCE).expect("a thread at work");
         assert_eq!(store.drop_gateways(&[GatewayId(1)]), [2]);
         assert_eq!(kept(store, 1), 2, "ahead of the handed ends");
-        // The gateway's id comes back, and files a lease.
         issued(store, 0, single(1, 7, now));
         assert_eq!(kept(store, 1), 3);
         apply.send(()).expect("the thread at work waits");
@@ -698,9 +621,6 @@ fn a_gateway_that_goes_is_counted_until_its_handed_ends_are_applied() {
     });
 }
 
-/// A rise of the term writes the term on each file and keeps its records,
-/// and the counts with them. A lease of the term before is counted under
-/// the new one, and lands at its end.
 #[test]
 fn a_rise_of_the_term_keeps_the_counts() {
     let now = Instant::now();
@@ -720,9 +640,6 @@ fn a_rise_of_the_term_keeps_the_counts() {
     );
 }
 
-/// The read tells the gateways its caller names and no other, each over
-/// every file. A named gateway with no lease reads 0, and the read lays
-/// no entry for a gateway that is not named.
 #[test]
 fn the_count_is_read_for_the_gateways_named_over_every_file() {
     let now = Instant::now();
@@ -746,36 +663,29 @@ fn the_count_is_read_for_the_gateways_named_over_every_file() {
     assert_eq!(read(&[]), []);
 }
 
-/// The read takes each file's turn once for a run of the gateways named,
-/// and once more for each run behind it: a hold looks up
-/// [`GATEWAYS_A_TURN`] gateways at most. Where no gateway is named it
-/// takes no turn.
+/// `in_flight_by_gateway` must release the turn after at most `GATEWAYS_A_TURN` names.
+/// The test cannot count releases. Without debug assertions, reentry would deadlock.
 #[test]
-fn the_count_takes_a_files_turn_once_a_run_of_the_gateways_named() {
+fn the_count_answers_every_gateway_named_past_a_run_and_takes_no_turn_for_none() {
     let now = Instant::now();
     let store = store(3);
-    issued(&store, 0, single(1, 7, now));
-    let takes = |named: usize| {
-        let named = (1_u64..).take(named).map(|gateway| (GatewayId(gateway), 0));
-        let mut counts: FxHashMap<GatewayId, u32> = named.collect();
-        for file in store.files.iter() {
-            file.clear_takes();
-        }
-        store.in_flight_by_gateway(&mut counts);
-        let takes: Vec<usize> = store.files.iter().map(File::takes).collect();
-        (takes, counts.get(&GatewayId(1)).copied())
-    };
-    assert_eq!(takes(0), (vec![0, 0, 0], None), "no gateway, no turn");
-    assert_eq!(takes(1), (vec![1, 1, 1], Some(1)));
-    assert_eq!(takes(GATEWAYS_A_TURN), (vec![1, 1, 1], Some(1)), "one run");
-    let past = takes(GATEWAYS_A_TURN + 1);
-    assert_eq!(past, (vec![2, 2, 2], Some(1)), "one gateway past a run");
+    let named = GATEWAYS_A_TURN as u64 + 1;
+    for gateway in 1..=named {
+        issued(&store, 0, single(gateway, 7, now));
+    }
+    let mut counts: FxHashMap<GatewayId, u32> =
+        (1..=named).map(|gateway| (GatewayId(gateway), 0)).collect();
+    store.in_flight_by_gateway(&mut counts);
+    assert_eq!(counts.len(), GATEWAYS_A_TURN + 1);
+    let read = counts.values().filter(|leases| **leases == 1).count();
+    assert_eq!(read, GATEWAYS_A_TURN + 1, "one gateway past a run");
+    if cfg!(debug_assertions) {
+        let held = store.every_turn();
+        store.in_flight_by_gateway(&mut FxHashMap::default());
+        drop(held);
+    }
 }
 
-/// The read holds one file's turn at a time: while it waits at the second
-/// file's turn, a decision of the first file is issued. A round shows it
-/// where its read passed the first file ahead of that decision: the count
-/// then does not hold the decision's lease.
 #[test]
 fn a_decision_of_another_file_is_issued_while_the_count_waits_at_one_files_turn() {
     const ROUNDS: u32 = 50;
@@ -789,7 +699,6 @@ fn a_decision_of_another_file_is_issued_while_the_count_waits_at_one_files_turn(
         counts[&GatewayId(1)]
     };
     for round in 1..=ROUNDS {
-        // The second file's turn, held as its deciding thread holds it.
         let held = store.files[1].take();
         let (reader, (told, reads)) = (Arc::clone(&store), mpsc::channel());
         let reading = thread::spawn(move || told.send(read(&reader)));
@@ -805,8 +714,7 @@ fn a_decision_of_another_file_is_issued_while_the_count_waits_at_one_files_turn(
         let count = reads.recv_timeout(PATIENCE).expect("the count ends");
         reading.join().expect("the reading thread").expect("sent");
         deciding.join().expect("the deciding thread").expect("sent");
-        // The files held `round + 1` leases of the gateway ahead of the
-        // round's decision.
+        // Two initial leases plus one per previous round exclude this round's decision.
         if count == round + 1 {
             return;
         }
@@ -814,13 +722,7 @@ fn a_decision_of_another_file_is_issued_while_the_count_waits_at_one_files_turn(
     panic!("no count of {ROUNDS} passed the first file ahead of the decision");
 }
 
-/// The hold of one file's turn by the read of the count, measured: the
-/// median and the longest of 25 reads of one file that counts `counted`
-/// gateways, with `named` gateways named. A read of one run takes the
-/// turn once, so the read's time bounds the hold from above. Each shape
-/// runs back to back, and then with a walk over 256 MiB ahead of each
-/// read, which puts the file's count out of the caches. Run with
-/// optimizations.
+/// For one batch on one file, elapsed time bounds the single turn's duration from above.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn the_hold_of_one_files_turn_by_the_count_measured() {

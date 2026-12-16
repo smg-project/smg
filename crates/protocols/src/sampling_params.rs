@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use validator::Validate;
 
-use super::common::{invalid, invalid_at, StringOrArray};
+use super::common::{invalid, invalid_at, validate_stop_sequence_len, StringOrArray};
 
 /// Sampling parameters for text generation
 #[serde_with::skip_serializing_none]
@@ -27,6 +27,7 @@ pub struct SamplingParams {
     pub presence_penalty: Option<f32>,
     #[validate(range(min = 0.0, max = 2.0))]
     pub repetition_penalty: Option<f32>,
+    #[validate(custom(function = "validate_stop_lengths"))]
     pub stop: Option<StringOrArray>,
     pub ignore_eos: Option<bool>,
     pub skip_special_tokens: Option<bool>,
@@ -83,6 +84,13 @@ pub fn validate_top_k_value(top_k: i32) -> Result<(), validator::ValidationError
         ));
     }
     Ok(())
+}
+
+/// Validates `stop`: this form bounds no count of stop sequences, and each
+/// one is held to the length bound of every form.
+fn validate_stop_lengths(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
+    stop.iter()
+        .try_for_each(|s| validate_stop_sequence_len("stop", s))
 }
 
 // ============================================================================

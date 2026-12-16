@@ -41,6 +41,10 @@ pub struct Sequence {
     /// `token_ids`, `prefix_index` and `cached_prefix` stay unused.
     incremental: Option<Box<dyn IncrementalDecoder>>,
     eager_stop_matching: bool,
+    /// Whether the sequence began from seed tokens: its window then holds
+    /// only what followed the seed's set-up, and it ends through
+    /// `Decoder::finish_decode`; else through `finish_unseeded_decode`.
+    seeded: bool,
     /// Steps and finishes whose decode no longer started with the emitted text
     /// and streamed a best-effort remainder instead (see [`DecodeStep`]).
     prefix_mismatches: u32,
@@ -79,8 +83,9 @@ impl Sequence {
     /// Create a new empty sequence with skip_special_tokens option
     pub fn new_with_options(tokenizer: Arc<dyn TokenizerTrait>, skip_special_tokens: bool) -> Self {
         Self {
-            incremental: tokenizer.incremental_decoder(skip_special_tokens),
+            incremental: tokenizer.sequence_decoder(skip_special_tokens),
             eager_stop_matching: false,
+            seeded: false,
             prefix_mismatches: 0,
             tokenizer,
             token_ids: Vec::new(),
@@ -112,17 +117,21 @@ impl Sequence {
         skip_special_tokens: bool,
     ) -> Self {
         let len = token_ids.len();
-        let mut incremental = tokenizer.incremental_decoder(skip_special_tokens);
-        if let Some(decoder) = incremental.as_mut() {
-            // Position the decoder after the seed tokens; their text is not
-            // emitted. Fall back to the generic path if the backend objects.
-            if token_ids.iter().any(|&id| decoder.step(id).is_err()) {
-                incremental = None;
-            }
+        let mut incremental = tokenizer.sequence_decoder(skip_special_tokens);
+        // Position the decoder after non-empty seed tokens; their text is not
+        // emitted. Testing `len != 0` first keeps an empty seed off the seeded
+        // road without duplicating construction and losing caller inlining.
+        if len != 0
+            && incremental
+                .as_mut()
+                .is_some_and(|decoder| decoder.seed(&token_ids).is_err())
+        {
+            incremental = None;
         }
         Self {
             incremental,
             eager_stop_matching: false,
+            seeded: len > 0,
             prefix_mismatches: 0,
             tokenizer,
             token_ids,
@@ -152,6 +161,7 @@ impl Sequence {
         self.prefix_index = 0;
         self.cached_prefix.clear();
         self.prefix_mismatches = 0;
+        self.seeded = false;
         if let Some(decoder) = self.incremental.as_mut() {
             decoder.reset();
         }
@@ -263,12 +273,18 @@ impl Sequence {
             }
             return Ok(text);
         }
-        let step = self.tokenizer.finish_decode(
+        let (ids, prefix, index) = (
             &mut self.token_ids,
             &mut self.cached_prefix,
             &mut self.prefix_index,
-            self.skip_special_tokens,
-        )?;
+        );
+        let step = if self.seeded {
+            self.tokenizer
+                .finish_decode(ids, prefix, index, self.skip_special_tokens)?
+        } else {
+            self.tokenizer
+                .finish_unseeded_decode(ids, prefix, index, self.skip_special_tokens)?
+        };
         if step.prefix_mismatch {
             self.prefix_mismatches += 1;
         }
@@ -286,6 +302,44 @@ impl Sequence {
     #[inline]
     pub fn tokenizer(&self) -> &Arc<dyn TokenizerTrait> {
         &self.tokenizer
+    }
+
+    pub(crate) fn token_to_id(&self, text: &str) -> Option<TokenIdType> {
+        self.tokenizer.token_to_id(text)
+    }
+
+    /// Decode one token in isolation under this stream's special-token policy.
+    pub(crate) fn decode_token(&self, id: TokenIdType) -> Result<String> {
+        self.tokenizer.decode(&[id], self.skip_special_tokens)
+    }
+
+    pub(crate) fn preserves_strings(
+        &self,
+        strings: &[String],
+        markers: &[&str],
+        stops_on: impl Fn(TokenIdType) -> bool,
+    ) -> Result<bool> {
+        for &marker in markers {
+            let Some(id) = self.token_to_id(marker) else {
+                return Ok(false);
+            };
+            if self.decode_token(id)? != marker {
+                return Ok(false);
+            }
+        }
+        if self.skip_special_tokens {
+            for text in strings {
+                let encoded = self.tokenizer.encode(text, false)?;
+                let ids = encoded.token_ids();
+                if matches!(ids, [id] if stops_on(*id)) {
+                    continue;
+                }
+                if self.tokenizer.decode(ids, true)? != self.tokenizer.decode(ids, false)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Get the current token ids in the buffer (sliding window, not full history).
@@ -429,5 +483,135 @@ mod tests {
             output, expected,
             "Drained incremental output must match full decode"
         );
+    }
+
+    #[test]
+    fn empty_seed_takes_unseeded_road_and_matches_fresh_sequence() {
+        struct NoSeedDecoder {
+            inner: Vec<TokenIdType>,
+        }
+
+        impl IncrementalDecoder for NoSeedDecoder {
+            fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+                self.inner.push(token_id);
+                Ok(format!("t{token_id}"))
+            }
+
+            fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+                if self.inner.is_empty() {
+                    return Ok(false);
+                }
+                out.push_str(":end");
+                self.inner.clear();
+                Ok(true)
+            }
+
+            fn reset(&mut self) {
+                self.inner.clear();
+            }
+
+            fn seed(&mut self, _ids: &[TokenIdType]) -> Result<()> {
+                panic!("empty seed must not call IncrementalDecoder::seed");
+            }
+        }
+
+        struct WrapTokenizer(MockTokenizer);
+
+        impl Encoder for WrapTokenizer {
+            fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+                self.0.encode(input, add_special_tokens)
+            }
+            fn encode_batch(
+                &self,
+                inputs: &[&str],
+                add_special_tokens: bool,
+            ) -> Result<Vec<Encoding>> {
+                self.0.encode_batch(inputs, add_special_tokens)
+            }
+        }
+
+        impl Decoder for WrapTokenizer {
+            fn decode(
+                &self,
+                token_ids: &[TokenIdType],
+                skip_special_tokens: bool,
+            ) -> Result<String> {
+                self.0.decode(token_ids, skip_special_tokens)
+            }
+            fn sequence_decoder(
+                &self,
+                _skip_special_tokens: bool,
+            ) -> Option<Box<dyn IncrementalDecoder>> {
+                Some(Box::new(NoSeedDecoder { inner: Vec::new() }))
+            }
+        }
+
+        impl TokenizerTrait for WrapTokenizer {
+            fn vocab_size(&self) -> usize {
+                self.0.vocab_size()
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                self.0.get_special_tokens()
+            }
+            fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+                self.0.token_to_id(token)
+            }
+            fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+                self.0.id_to_token(id)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let tokenizers: [Arc<dyn TokenizerTrait>; 2] = [
+            Arc::new(MockTokenizer::new()),
+            Arc::new(WrapTokenizer(MockTokenizer::new())),
+        ];
+
+        for tok in tokenizers {
+            // `with_tokens` vs `new`
+            let mut from_empty = Sequence::with_tokens(Arc::clone(&tok), Vec::new());
+            let mut fresh = Sequence::new(Arc::clone(&tok));
+            assert_eq!(from_empty.seeded, fresh.seeded);
+            assert!(!from_empty.seeded);
+            assert_eq!(from_empty.len(), fresh.len());
+            assert_eq!(from_empty.prefix_index, fresh.prefix_index);
+            assert_eq!(from_empty.skip_special_tokens, fresh.skip_special_tokens);
+            assert_eq!(
+                from_empty.incremental.is_some(),
+                fresh.incremental.is_some()
+            );
+            for id in [1, 2, 3] {
+                assert_eq!(
+                    from_empty.append_token(id).unwrap(),
+                    fresh.append_token(id).unwrap()
+                );
+            }
+            assert_eq!(from_empty.finish().unwrap(), fresh.finish().unwrap());
+
+            // `with_tokens_and_options` vs `new_with_options` for both skip flags
+            for skip in [false, true] {
+                let mut from_empty =
+                    Sequence::with_tokens_and_options(Arc::clone(&tok), Vec::new(), skip);
+                let mut fresh = Sequence::new_with_options(Arc::clone(&tok), skip);
+                assert_eq!(from_empty.seeded, fresh.seeded);
+                assert!(!from_empty.seeded);
+                assert_eq!(from_empty.len(), fresh.len());
+                assert_eq!(from_empty.prefix_index, fresh.prefix_index);
+                assert_eq!(from_empty.skip_special_tokens, fresh.skip_special_tokens);
+                assert_eq!(
+                    from_empty.incremental.is_some(),
+                    fresh.incremental.is_some()
+                );
+                for id in [1, 2] {
+                    assert_eq!(
+                        from_empty.append_token(id).unwrap(),
+                        fresh.append_token(id).unwrap()
+                    );
+                }
+                assert_eq!(from_empty.finish().unwrap(), fresh.finish().unwrap());
+            }
+        }
     }
 }

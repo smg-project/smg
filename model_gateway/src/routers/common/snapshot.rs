@@ -1,8 +1,6 @@
-//! The gateway's value of a membership generation ([`Generation`]): the
-//! members, and the cells that keep what the routers derive from them (the
-//! routing pools, the prefill and decode pairs, the window floors, the
-//! labels the workers say together, the hash ring). The registry builds
-//! one at every publish; the routing readers hand it to a request.
+//! The registry publishes the worker crate's routing pools with each
+//! [`Generation`]. Routers share the pairs, window floors, labels and
+//! hash ring they derive from it.
 
 use std::{
     ops::Deref,
@@ -11,14 +9,15 @@ use std::{
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
-    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList},
+    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList, RuleCell},
     store::{EncodeHandoff, EncodeOffer},
 };
+pub(crate) use smg_worker::registry::RoutingPool;
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+    identity::basic::Worker,
     load,
     pd::pairing::PdPairingMode,
-    registry::{self, Generation},
+    registry::{self, Generation, RoutingSnapshot},
 };
 use symphony::grammar::GrammarStart;
 
@@ -33,100 +32,7 @@ use crate::{
     },
 };
 
-/// Static routing pool inside a model snapshot.
-///
-/// Availability is deliberately not encoded here: health, circuit-breaker and
-/// overload state change independently of membership and remain lock-free on
-/// each worker. Policies validate that live state while selecting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoutingPool {
-    HttpRegular,
-    GrpcPipelineRegular,
-    /// gRPC workers, and direct-ZMQ engines whose wire carries the
-    /// KV-transfer rendezvous, unlike [`Self::GrpcPipelineRegular`]'s every
-    /// ZMQ worker: the other ZMQ wires carry none, so such a worker must
-    /// never join a PD pool even though it rides the gRPC pipeline elsewhere.
-    GrpcPrefill,
-    /// The members [`Self::GrpcPrefill`] admits.
-    GrpcDecode,
-    /// The members [`Self::GrpcPrefill`] admits: a direct-ZMQ encode server
-    /// takes its encode request on the ZMQ lane; a gRPC one's encode
-    /// dispatch is a gRPC encoder RPC.
-    GrpcEncode,
-    /// HTTP-transport prefill pool for the HTTP PD router: it proxies plain
-    /// HTTP to the selected worker's URL, so a gRPC or ZMQ worker must never
-    /// be selectable (the same rule `select_first_worker` follows).
-    HttpPrefill,
-    /// HTTP-transport decode pool (same contract as [`Self::HttpPrefill`]).
-    HttpDecode,
-    /// Workers that front a third-party provider, whatever their type.
-    External,
-}
-
 type WorkerSnapshot = Arc<[Arc<dyn Worker>]>;
-type LazyRoutingPool = OnceLock<WorkerSnapshot>;
-
-impl RoutingPool {
-    const COUNT: usize = 8;
-
-    const fn index(self) -> usize {
-        match self {
-            Self::HttpRegular => 0,
-            Self::GrpcPipelineRegular => 1,
-            Self::GrpcPrefill => 2,
-            Self::GrpcDecode => 3,
-            Self::GrpcEncode => 4,
-            Self::HttpPrefill => 5,
-            Self::HttpDecode => 6,
-            Self::External => 7,
-        }
-    }
-
-    /// Whether `worker` is a member of this pool: the one rule of
-    /// membership. The snapshot projects its pools by it.
-    pub(crate) fn matches(self, worker: &dyn Worker) -> bool {
-        match self {
-            Self::HttpRegular => {
-                *worker.worker_type() == WorkerType::Regular
-                    && *worker.connection_mode() == ConnectionMode::Http
-            }
-            Self::GrpcPipelineRegular => {
-                *worker.worker_type() == WorkerType::Regular
-                    && worker.connection_mode().uses_grpc_pipeline()
-            }
-            Self::GrpcPrefill => {
-                *worker.worker_type() == WorkerType::Prefill && serves_disaggregated_role(worker)
-            }
-            Self::GrpcDecode => {
-                *worker.worker_type() == WorkerType::Decode && serves_disaggregated_role(worker)
-            }
-            Self::GrpcEncode => {
-                *worker.worker_type() == WorkerType::Encode && serves_disaggregated_role(worker)
-            }
-            Self::HttpPrefill => {
-                *worker.worker_type() == WorkerType::Prefill
-                    && *worker.connection_mode() == ConnectionMode::Http
-            }
-            Self::HttpDecode => {
-                *worker.worker_type() == WorkerType::Decode
-                    && *worker.connection_mode() == ConnectionMode::Http
-            }
-            Self::External => worker.metadata().spec.runtime_type == RuntimeType::External,
-        }
-    }
-}
-
-/// Whether a worker of a disaggregated role rides the gRPC pipeline's
-/// encode/prefill/decode dispatch: a gRPC worker, or a direct-ZMQ
-/// engine whose wire carries the rendezvous and the encode request (the
-/// other ZMQ wires carry neither, and registration refuses them a role).
-fn serves_disaggregated_role(worker: &dyn Worker) -> bool {
-    match worker.connection_mode() {
-        ConnectionMode::Grpc => true,
-        ConnectionMode::Zmq => worker.metadata().spec.runtime_type == RuntimeType::TokenSpeed,
-        ConnectionMode::Http => false,
-    }
-}
 
 /// The narrowest known context windows of a pool for one model id, as a
 /// membership snapshot keeps them ([`ModelWorkerSnapshot::window_floor`]):
@@ -199,24 +105,20 @@ pub(crate) struct EncodeColumns {
     pub(crate) pushes: bool,
 }
 
-/// Immutable membership snapshot. Route-specific projections are populated
-/// lazily once and then shared by every request until membership changes
-/// publish a replacement snapshot.
-///
-/// Multi-role selection (PD/EPD) must derive every role from ONE snapshot: two
-/// separate registry lookups can straddle a concurrent membership change and
-/// pair workers that never coexisted.
-///
-/// A snapshot stands on cache lines of its own, apart from the count of its
-/// handles. Every request takes a handle of its model's snapshot and drops
-/// it, so the count's line is one every caller writes, and a selection
-/// borrows its pool from the snapshot: a field beside the count would be
-/// read from that line all through the selection.
+/// How many spellings of a model keep their labels in one snapshot: its id
+/// and its aliases, the names that reach it (`WorkerRegistry::model_generation`).
+/// A fixed count, so what a client writes cannot grow it.
+const KEPT_SPELLINGS: usize = 4;
+
+/// Every role in a PD or EPD selection must come from one generation.
+/// Two lookups could pair workers that never coexisted.
+/// Alignment keeps the shared pools off the cache line that every request
+/// writes when taking and dropping a handle.
 #[derive(Debug)]
 #[repr(align(128))]
 pub struct ModelWorkerSnapshot {
-    all: WorkerSnapshot,
-    pools: [LazyRoutingPool; RoutingPool::COUNT],
+    /// Shared with the pair indexes built from its pools.
+    routing: Arc<RoutingSnapshot>,
     /// Each pool's list as Grand Central is lent it: the list, the cell
     /// the engine keeps its value of the list in, and what this gateway
     /// states of each worker beside its object. Made where the engine is
@@ -229,17 +131,21 @@ pub struct ModelWorkerSnapshot {
     /// The pools' window floors, each kept with the model id it was read
     /// for (see [`Self::window_floor`]).
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
-    /// What the workers of this generation say together, kept with the
-    /// model id it was read for (see [`Self::labels`]).
-    labels: OnceLock<(Box<str>, ModelLabels)>,
+    /// What the workers of this generation say together, each kept with
+    /// the spelling of the model it was read for (see [`Self::labels`]).
+    labels: [OnceLock<(Box<str>, ModelLabels)>; KEPT_SPELLINGS],
     /// What the media gates read from the workers of this generation
     /// together (see [`Self::media`]). `MediaFacts` stays with the gates in
     /// `routers::grpc::multimodal`, so this module depends on that one.
     media: OnceLock<MediaFacts>,
     /// What an encode request's decision reads of the encoders and the
-    /// prefills beside their lists (see [`Self::encode_columns`]): the
-    /// plain set, and the set of a request whose references carry hints.
-    encode_columns: [OnceLock<EncodeColumns>; 2],
+    /// prefills beside their lists (see [`Self::encode_columns`]): indexed by
+    /// `(hints, detail)` capability requirements.
+    encode_columns: [OnceLock<EncodeColumns>; 4],
+    /// What the encode route's rule takes of this generation's prefills
+    /// and decodes, as Grand Central keeps it: a cell a cache partition
+    /// demand (see [`Self::encode_rule`]).
+    encode_rules: [RuleCell; 4],
     /// The consistent-hash ring over the URLs of this generation's members
     /// (see [`Self::hash_ring`]).
     hash_ring: OnceLock<Arc<HashRing>>,
@@ -251,14 +157,14 @@ pub struct ModelWorkerSnapshot {
 impl ModelWorkerSnapshot {
     fn new(all: WorkerSnapshot) -> Self {
         Self {
-            all,
-            pools: std::array::from_fn(|_| OnceLock::new()),
+            routing: Arc::new(RoutingSnapshot::of(all)),
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
-            labels: OnceLock::new(),
+            labels: std::array::from_fn(|_| OnceLock::new()),
             media: OnceLock::new(),
-            encode_columns: [OnceLock::new(), OnceLock::new()],
+            encode_columns: std::array::from_fn(|_| OnceLock::new()),
+            encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
         }
@@ -305,22 +211,23 @@ impl ModelWorkerSnapshot {
     /// stage that prepares a request's reading.
     ///
     /// The answers are kept with the model id they were read for, as
-    /// spelled, like a window floor ([`Self::window_floor`]). `None` for
-    /// another spelling than the kept one, and for a snapshot without a
-    /// worker (the one every unknown model shares keeps no client's model
-    /// id): the caller then reads the workers itself.
+    /// spelled, one cell each: a cell is set once, so a spelling finds its
+    /// answers in the first cell it took. `None` for a spelling past
+    /// [`KEPT_SPELLINGS`], and for a snapshot without a worker (the one
+    /// every unknown model shares keeps no client's model id): the caller
+    /// then reads the workers itself.
     pub(crate) fn labels(
         &self,
         model_id: &str,
-        read: impl FnOnce(&[Arc<dyn Worker>]) -> ModelLabels,
+        read: impl Fn(&[Arc<dyn Worker>]) -> ModelLabels,
     ) -> Option<&ModelLabels> {
-        if self.all.is_empty() {
+        if self.is_empty() {
             return None;
         }
-        let (spelling, labels) = self
-            .labels
-            .get_or_init(|| (model_id.into(), read(&self.all)));
-        (**spelling == *model_id).then_some(labels)
+        self.labels.iter().find_map(|cell| {
+            let (spelling, labels) = cell.get_or_init(|| (model_id.into(), read(self)));
+            (**spelling == *model_id).then_some(labels)
+        })
     }
 
     /// What the media gates read from the snapshot's workers together:
@@ -331,7 +238,7 @@ impl ModelWorkerSnapshot {
     /// id as spelled, so one snapshot keeps one value. The rules stay with
     /// the media gates.
     pub(crate) fn media(&self, read: impl FnOnce(&[Arc<dyn Worker>]) -> MediaFacts) -> &MediaFacts {
-        self.media.get_or_init(|| read(&self.all))
+        self.media.get_or_init(|| read(self))
     }
 
     /// What the regular HTTP workers of this generation say together to
@@ -372,9 +279,11 @@ impl ModelWorkerSnapshot {
     pub(crate) fn encode_columns(
         &self,
         hinted: bool,
+        detailed: bool,
         offer: impl Fn(&dyn Worker) -> EncodeOffer,
     ) -> &EncodeColumns {
-        self.encode_columns[usize::from(hinted)].get_or_init(|| {
+        let slot = usize::from(hinted) | (usize::from(detailed) << 1);
+        self.encode_columns[slot].get_or_init(|| {
             let encoders = self.pool(RoutingPool::GrpcEncode);
             let prefills = self.pool(RoutingPool::GrpcPrefill);
             let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {
@@ -398,6 +307,18 @@ impl ModelWorkerSnapshot {
         })
     }
 
+    /// The cell the encode route lends Grand Central beside the rule it
+    /// states for a request with items, under the cache partition demand
+    /// of number `demand`. The rule reads what a worker holds from its
+    /// construction and that demand alone, so its word of this
+    /// generation's prefills and decodes is one a demand: the engine asks
+    /// it at the first such request and keeps it here. A gateway that
+    /// starts no engine fills none. A number that has no cell lends none:
+    /// the engine then asks the rule ahead at every such request.
+    pub(crate) fn encode_rule(&self, demand: usize) -> Option<&RuleCell> {
+        self.encode_rules.get(demand)
+    }
+
     /// The consistent-hash ring over the URLs of this generation's members,
     /// once it is filled ([`Self::fill_hash_ring`], [`Self::put_hash_ring`]).
     pub(crate) fn hash_ring(&self) -> Option<&Arc<HashRing>> {
@@ -413,7 +334,7 @@ impl ModelWorkerSnapshot {
     /// members: `kept` saves hashing and decides nothing of the ring filled.
     pub(crate) fn fill_hash_ring(&self, kept: Option<Arc<HashRing>>) -> &Arc<HashRing> {
         self.hash_ring.get_or_init(|| {
-            let urls = || self.all.iter().map(|worker| worker.url());
+            let urls = || self.iter().map(|worker| worker.url());
             match kept {
                 Some(kept) if kept.is_over(urls()) => kept,
                 Some(kept) => Arc::new(kept.updated(urls())),
@@ -430,9 +351,8 @@ impl ModelWorkerSnapshot {
     /// nothing hashed. Any other ring is left out, and so is every ring
     /// once the cell is filled.
     pub(crate) fn put_hash_ring(&self, ring: &Arc<HashRing>, listed: &[Arc<str>]) {
-        let same_list = listed.len() == self.all.len()
+        let same_list = listed.len() == self.len()
             && self
-                .all
                 .iter()
                 .zip(listed)
                 .all(|(worker, url)| &**url == worker.url());
@@ -447,7 +367,7 @@ impl ModelWorkerSnapshot {
     /// A ring keeps an order of its own, so they are the ring's own list
     /// only where that is in this order, and a copy elsewhere.
     pub(crate) fn listed_urls(&self, ring: &HashRing) -> Arc<[Arc<str>]> {
-        let urls = || self.all.iter().map(|worker| worker.url());
+        let urls = || self.iter().map(|worker| worker.url());
         if ring.is_over(urls()) {
             Arc::clone(ring.urls())
         } else {
@@ -466,32 +386,16 @@ impl ModelWorkerSnapshot {
     /// request path.
     pub(crate) fn pd_pairs(&self, wire: PdWire, mode: PdPairingMode) -> Arc<PdPairIndex> {
         self.pd_pairs[wire.index()][mode.index()]
-            .get_or_init(|| {
-                let (prefill, decode) = wire.pools();
-                Arc::new(PdPairIndex::build(
-                    Arc::clone(self.pool(prefill)),
-                    Arc::clone(self.pool(decode)),
-                    wire,
-                    mode,
-                ))
-            })
+            .get_or_init(|| Arc::new(PdPairIndex::of(Arc::clone(&self.routing), wire, mode)))
             .clone()
     }
 
-    /// The workers of `pool`, projected once per snapshot and borrowed from
-    /// it: a length or membership read costs no refcount step. A caller that
-    /// keeps the pool past the snapshot clones the `Arc` itself.
+    pub(crate) fn routing(&self) -> &RoutingSnapshot {
+        &self.routing
+    }
+
     pub(crate) fn pool(&self, pool: RoutingPool) -> &WorkerSnapshot {
-        self.pools[pool.index()].get_or_init(|| {
-            if self.all.iter().all(|worker| pool.matches(worker.as_ref())) {
-                return Arc::clone(&self.all);
-            }
-            self.all
-                .iter()
-                .filter(|worker| pool.matches(worker.as_ref()))
-                .cloned()
-                .collect()
-        })
+        self.routing.pool(pool)
     }
 
     /// The list of `pool` as Grand Central is lent it: the pool's own
@@ -532,41 +436,29 @@ impl Deref for ModelWorkerSnapshot {
     type Target = [Arc<dyn Worker>];
 
     fn deref(&self) -> &Self::Target {
-        &self.all
+        self.routing.members()
     }
 }
 
-/// The gateway's value of a generation: the members, and the cells that
-/// keep what its routers derive from them.
 impl Generation for ModelWorkerSnapshot {
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
         Self::new(members)
     }
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
-        &self.all
+        self.routing.members()
     }
 }
 
-/// The registry as the gateway names it: its value of a membership
-/// generation is the model snapshot that keeps the routers' projections.
-/// The load monitor holds that registry. The registry is the worker crate's;
-/// this name for it is the gateway's.
+/// The worker registry shared by the gateway and its load monitor.
 pub type WorkerRegistry = registry::WorkerRegistry<ModelWorkerSnapshot>;
 /// The load monitor over that registry.
 pub type WorkerMonitor = load::monitor::WorkerMonitor<ModelWorkerSnapshot>;
 
-/// The routing readers. They are the gateway's, over the registry's readers
-/// of a generation: a trait, because the registry is the worker crate's type
-/// and an inherent impl stands only where its type is defined.
+/// Gateway lookups on the worker registry's published generations.
 pub(crate) trait WorkerRegistryExt {
-    /// Return a shared route-specific candidate snapshot for a model.
-    ///
-    /// The first lookup after a membership change builds the projection once;
-    /// subsequent requests only clone the outer `Arc`. Dynamic availability is
-    /// intentionally checked by the policy so health, circuit-breaker and
-    /// overload changes never require rebuilding this snapshot. The wildcard
-    /// model ID uses the global registry snapshot.
+    /// Clone the published pool's `Arc`, using the fleet for the wildcard.
+    /// Policies check live health, circuit breakers and overload.
     fn get_routing_pool(&self, model_id: &str, pool: RoutingPool) -> Arc<[Arc<dyn Worker>]>;
 
     /// Like [`Self::get_routing_pool`] but never widens to the global
@@ -588,11 +480,8 @@ pub(crate) trait WorkerRegistryExt {
     /// empty one.
     fn get_routing_snapshot(&self, model_id: &str) -> Arc<ModelWorkerSnapshot>;
 
-    /// Return the immutable global membership snapshot used by routing paths
-    /// whose model/provider filters are evaluated dynamically, and by the
-    /// readiness recompute, which visits every worker: one pointer load while
-    /// the fleet is stable, where an iteration of the worker map locks every
-    /// shard.
+    /// The fleet list for dynamic filtering and readiness, already published
+    /// even on the first read after a membership change.
     fn get_routing_workers(&self) -> Arc<[Arc<dyn Worker>]>;
 }
 

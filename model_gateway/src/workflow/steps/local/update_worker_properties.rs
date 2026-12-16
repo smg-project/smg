@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
 use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
+    connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
         kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
@@ -166,9 +167,6 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                         validate_parser_overrides(
                             card,
                             worker.url(),
-                            app_context.router_config.parser,
-                            app_context.tool_parser_factory.as_ref(),
-                            app_context.reasoning_parser_factory.as_ref(),
                         )
                         .map_err(|message| WorkflowError::StepFailed {
                             step_id: StepId::new("update_worker_properties"),
@@ -296,13 +294,31 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                 builder = fresh_kv.fill_fields(builder, &worker.metadata().spec);
             }
 
-            // Adopt the old worker's client only if it was materialized: a
-            // never-HTTP worker (ZMQ) keeps a deferred slot instead of having
-            // a client it will never use built for the replacement.
-            if let Some(client) = worker.http_client_handle_if_initialized() {
-                builder = builder.http_client(client);
+            // `BasicWorkerBuilder::carrying` already preserves the live HTTP
+            // client slot (including hot-reloadable cache slots), request base
+            // URL, and policy guard; fail closed if the pool's BackendTLSPolicy
+            // rotated or disappeared before committing this rebuild.
+            if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+                if let Some(guard) = previous.http_client_policy_guard() {
+                    if !guard.is_current() {
+                        if refresh {
+                            debug!(
+                                worker_url = %worker.redacted_url(),
+                                "InferencePool BackendTLSPolicy changed during label refresh; \
+                                 skipping stale rebuild"
+                            );
+                            continue;
+                        }
+                        return Err(WorkflowError::StepFailed {
+                            step_id: StepId::new("update_worker_properties"),
+                            message: format!(
+                                "worker {} {STALE_POOL_TLS_POLICY}",
+                                worker.redacted_url(),
+                            ),
+                        });
+                    }
+                }
             }
-
             if let Some(ref api_key) = updated_api_key {
                 builder = builder.api_key(api_key.clone());
             }
@@ -385,6 +401,31 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             }
 
             updated_workers.push(new_worker);
+        }
+
+        // A connected endpoint may have fresh labels identical to its provisional
+        // labels. Its rank registration still has to run, once the label
+        // validation above succeeds, using the effective labels of the worker.
+        if refresh && workers_to_update.len() == 1 {
+            if let Some((id, found_revision)) =
+                snapshot.as_ref().and_then(|entries| entries.first())
+            {
+                let (source, revision) = match updated_workers.first() {
+                    Some(updated) => (updated, updated.revision()),
+                    None => (&workers_to_update[0], *found_revision),
+                };
+                let published = app_context
+                    .worker_registry
+                    .expand_connected_zmq_ranks(id, revision, source)
+                    .map_err(|message| WorkflowError::StepFailed {
+                        step_id: StepId::new("update_worker_properties"),
+                        message,
+                    })?;
+                if !published.is_empty() {
+                    context.data.expanded_zmq_source = Some(Arc::clone(source));
+                    updated_workers = published.into_iter().map(|(_, rank)| rank).collect();
+                }
+            }
         }
 
         // Log result

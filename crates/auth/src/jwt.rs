@@ -417,7 +417,9 @@ impl JwtValidator {
         Ok(())
     }
 
-    /// Extract role from claims using configured role claim and mapping.
+    /// Extract role from claims using configured role claim and mapping. The
+    /// alternate claims stand in for an absent role claim only behind a role
+    /// mapping, where only the names it holds count.
     fn extract_role(&self, claims: &StandardClaims) -> Role {
         // Try to get the role claim value
         let role_value = claims.extra.get(&self.config.role_claim);
@@ -428,7 +430,7 @@ impl JwtValidator {
                 .iter()
                 .filter_map(|v| v.as_str().map(String::from))
                 .collect(),
-            None => {
+            None if !self.config.role_mapping.is_empty() => {
                 // Try alternate claim names
                 let alternates = ["role", "roles", "groups", "group"];
                 let mut found = Vec::new();

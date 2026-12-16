@@ -12,13 +12,6 @@
 
 use super::view::{AffinityFacts, AffinityHolder, AffinityRows, RequestFacts};
 
-#[cfg(test)]
-thread_local! {
-    /// How many times a walk on this thread looked behind its cursor: a
-    /// case reads it to tell a walk from a search.
-    pub(crate) static LOOKS_BEHIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
 /// A forward cursor over a list its host keeps ascending by row, for one
 /// pass that asks its rows in order: a read is a compare, and each entry is
 /// passed once. A row before the cursor starts it over by a search, so rows
@@ -64,8 +57,6 @@ impl<'a, T: Copy> Walk<'a, T> {
     #[cold]
     #[inline(never)]
     fn behind(&self, index: u32, row: &impl Fn(&T) -> u32) -> usize {
-        #[cfg(test)]
-        LOOKS_BEHIND.with(|looks| looks.set(looks.get() + 1));
         self.list.partition_point(|entry| row(entry) < index)
     }
 }
@@ -226,3 +217,7 @@ impl<'a> RequestFacts<'a> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/engine/affinity_feed/tests.rs"]
+mod tests;

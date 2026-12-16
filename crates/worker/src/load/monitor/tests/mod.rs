@@ -1,3 +1,4 @@
+mod joined;
 mod prom_scrape;
 mod worker_load_manager;
 
@@ -485,10 +486,10 @@ async fn removed_event_evicts_cached_loads() {
     let id = registry.register(Arc::clone(&worker)).unwrap();
     monitor.start_event_loop();
 
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&worker), Arc::new(WorkerLoadResponse::default()))],
-    );
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
+    let _ = monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), report)]);
     assert!(monitor.load_state.snapshot().contains(&url));
     let file = NativeLoadsFile {
         memo: NativeLoadsMemo::default(),
@@ -581,10 +582,10 @@ async fn status_changed_away_from_ready_evicts_worker() {
     monitor.start_event_loop();
 
     // Seed the load snapshot + DP cache as if a poll had succeeded.
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&worker), Arc::new(WorkerLoadResponse::default()))],
-    );
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
+    let _ = monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), report)]);
     assert!(monitor.load_state.snapshot().contains(&url));
     let mut inner = HashMap::new();
     inner.insert(0, 5);
@@ -663,10 +664,10 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     assert!(monitor.pushed_flush_task.lock().is_some());
 
     // What a tick leaves: a published report and a veto.
-    let _ = monitor.load_state.publish_group(
-        &[],
-        vec![(Arc::clone(&worker), Arc::new(WorkerLoadResponse::default()))],
-    );
+    let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
+    let _ = monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), report)]);
     assert!(reports.borrow().contains(worker.url()));
     assert!(registry.set_worker_overloaded(&worker, true));
 
@@ -2100,7 +2101,7 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
 /// counts the skip; the record fed the `smg_engine_*` gauges on its
 /// way in, so suppression blanks nothing. Once the records are older
 /// than the interval the tick polls again (here a URL nobody serves:
-/// the failed poll prunes the entry, as a failed poll always has).
+/// the failed poll removes the report from the live view).
 #[test]
 fn a_tick_skips_a_worker_whose_stream_pushed_within_the_interval() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2250,10 +2251,7 @@ enum Said {
     Tick(usize, Vec<(String, usize, bool)>),
 }
 
-/// A sink that only records: what the monitor says is kept in order, each
-/// question gets the answer the case set, and nothing is written anywhere.
-/// It reads the lock of the monitor's reports at each call, so a case tells
-/// which calls the monitor makes under it.
+/// Records calls in order and which ones hold the reports lock.
 struct RecordingLoadSink {
     said: Mutex<Vec<Said>>,
     /// The workers the sink was told to forget, in order.
@@ -2261,6 +2259,9 @@ struct RecordingLoadSink {
     polled_values: Mutex<Vec<NamedValue>>,
     /// The instant the last failed fetch was said with.
     failed_at: Mutex<Option<Instant>>,
+    on_tick: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     mode: PollMode,
     ranks: PolledRanks,
     needs: bool,
@@ -2310,6 +2311,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn poll_mode(&self, worker: &Arc<dyn Worker>, _now: Instant, _interval: Duration) -> PollMode {
+        let decision = self.on_decision.lock().take();
+        if let Some(run) = decision {
+            run();
+        }
         self.said
             .lock()
             .push(Said::PollMode(worker.url().to_string()));
@@ -2341,6 +2346,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn fetch_failed(&self, members: &[Arc<dyn Worker>], polled_at: Instant) {
+        if let Some(run) = self.on_failure.lock().take() {
+            assert!(!self.locked());
+            run();
+        }
         *self.failed_at.lock() = Some(polled_at);
         let locked = self.locked();
         let urls = members
@@ -2366,6 +2375,10 @@ impl LoadSink for RecordingLoadSink {
     }
 
     fn tick(&self, tick: &GroupTick<'_>) {
+        if let Some(run) = self.on_tick.lock().take() {
+            assert!(!self.locked(), "the sink can publish a push here");
+            run();
+        }
         let reports = tick
             .reports
             .iter()
@@ -2401,6 +2414,9 @@ fn build_recording(
         forgotten: Mutex::new(Vec::new()),
         polled_values: Mutex::new(Vec::new()),
         failed_at: Mutex::new(None),
+        on_tick: Mutex::new(None),
+        on_failure: Mutex::new(None),
+        on_decision: Mutex::new(None),
         mode,
         ranks,
         needs,
@@ -4002,23 +4018,16 @@ async fn the_batchs_sentinel_covers_every_rank_of_the_row() {
     );
 }
 
-/// A tick's poll of the worker at `http://w:1`, by what it leaves: the
-/// file's lay, the answer's series and the published row.
 fn polled(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>, answer: WorkerLoadResponse) {
-    let _ = monitor.apply_polled_load("http://w:1", &answer, Instant::now());
-    Metrics::record_engine_load(
-        worker.as_ref(),
+    let engine = vec![(Arc::clone(worker), Some(answer))];
+    let run = monitor.polls.lock().run;
+    let members = std::slice::from_ref(worker);
+    assert!(monitor.publish_polled(
+        run,
         worker.model_id(),
-        registered_engine_role(*worker.worker_type()),
-        &answer,
-    );
-    let reports = monitor.pushed_reports.lock();
-    monitor.publish_rows(
-        &reports,
-        &["http://w:1".to_string()],
-        vec![(Arc::clone(worker), Arc::new(answer))],
-        &[],
-    );
+        members,
+        vec![PollAnswer::new(Instant::now(), None, engine)]
+    ));
 }
 
 /// A polled row can go under its successor's ahead of its own worker's
@@ -4040,12 +4049,7 @@ async fn a_row_that_went_under_its_successors_ends_with_its_far_ranks() {
         polled(&monitor, &first, answer);
         let next = ready_worker("http://w:1", "m");
         assert!(registry.replace(&id, Arc::clone(&next)));
-        monitor.publish_polled(
-            "m",
-            &["http://w:1".to_string()],
-            vec![(Arc::clone(&next), answer_of(0, 9), false)],
-            &[],
-        );
+        polled(&monitor, &next, answer_of(0, 9));
 
         monitor.evict_worker_loads(&first);
         monitor.flush_pending_evictions();
@@ -4059,12 +4063,9 @@ async fn a_row_that_went_under_its_successors_ends_with_its_far_ranks() {
     );
 }
 
-/// A tick can prune a row behind its worker's leave and ahead of the
-/// eviction's batch: the worker's answer came late and the fence refused
-/// it. The batch then finds no row at the URL. The row ends at that
-/// publish, and its series with it.
+/// A late answer leaves the departed worker's row for eviction to end its series.
 #[tokio::test]
-async fn a_row_a_tick_prunes_behind_its_workers_leave_ends_its_series() {
+async fn a_late_empty_answer_leaves_the_row_and_its_series_to_eviction() {
     let rendered = render_with_recorder(|| {
         let (registry, monitor) = build_monitor();
         let worker = ready_worker("http://w:1", "m");
@@ -4072,7 +4073,8 @@ async fn a_row_a_tick_prunes_behind_its_workers_leave_ends_its_series() {
         polled(&monitor, &worker, answer_of(0, 7));
         registry.transition_status(&id, WorkerStatus::NotReady);
         monitor.evict_worker_loads(&worker);
-        monitor.publish_polled("m", &["http://w:1".to_string()], Vec::new(), &[]);
+        polled(&monitor, &worker, WorkerLoadResponse::default());
+        assert!(monitor.load_snapshot().contains("http://w:1"));
 
         monitor.flush_pending_evictions();
 
@@ -4583,6 +4585,29 @@ fn the_sentinel_walks_a_rank_once_however_often_the_ended_row_names_it() {
     assert_eq!(asks(2), asks(0), "rank 2, named three times: {asked:?}");
 }
 
+/// A grouped HTTP prefill may report a routing width above the telemetry
+/// bound. Cleanup only visits publishable ranks and any actual older rows.
+#[test]
+fn a_grouped_http_workers_sentinel_uses_its_telemetry_width() {
+    let limit = i32::try_from(value_bounds::MAX_RANKS).unwrap();
+    let mut spec = crate::worker::WorkerSpec::new("http://w:1");
+    spec.dp_size = Some(value_bounds::MAX_RANKS * 2);
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
+    let ended = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: limit + 2,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    write_sentinel(&worker, Some(&ended), |_, rank, _| {
+        asked.borrow_mut().insert(rank);
+        true
+    });
+    assert_eq!(asked.into_inner(), (0..limit).chain([limit + 2]).collect());
+}
+
 /// A poll's series and its rows go out under one hold of the lock of the
 /// reports, where a record and the sentinel write theirs: nothing runs
 /// between a tick's series and its row.
@@ -4595,12 +4620,7 @@ fn a_polls_rows_wait_for_the_lock_of_the_reports() {
     let tick = std::thread::spawn({
         let monitor = Arc::clone(&monitor);
         move || {
-            monitor.publish_polled(
-                "m",
-                &["http://w:1".to_string()],
-                vec![(worker, answer_of(0, 9), false)],
-                &[],
-            );
+            polled(&monitor, &worker, answer_of(0, 9));
         }
     });
     std::thread::sleep(Duration::from_millis(50));
@@ -4627,12 +4647,7 @@ fn a_polls_answer_for_a_worker_that_left_writes_no_series() {
     registry.transition_status(&id, WorkerStatus::NotReady);
 
     let rendered = render_with_recorder(|| {
-        monitor.publish_polled(
-            "m",
-            &["http://w:1".to_string()],
-            vec![(worker, answer_of(0, 9), false)],
-            &[],
-        );
+        polled(&monitor, &worker, answer_of(0, 9));
     });
 
     assert!(

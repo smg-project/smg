@@ -1,14 +1,10 @@
-//! The decode asked again behind a held prefill: the lists, the places and
-//! the demands its call is decided over, the decode it keeps, the ranks its
-//! retry leaves, what it is shed under, and the document its request is
-//! made from.
+//! The classic gateway chooses both sides once, pairing the prefill with one of its partners.
+//! Here a later decode call keeps the sent prefill and checks its partners' current room.
+//! The held prefill must still be listed before the call considers demands, hints or places.
 
 use super::*;
 
-/// The second ask runs over the records of its own instant: the held
-/// prefill's partners, with the room each has then. Its pick names the
-/// held prefill, and its issue is told dated at the call under the
-/// lease's own id.
+/// The issue event uses the call time, but the lease keeps its original ID and timestamp.
 #[test]
 fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     let pair = decided(2);
@@ -16,7 +12,6 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
     let issued = issue(pair.spec.engine(), &facts, &pair.decision, LeaseId(9), true);
     let (lease, session) = issued.expect("a pair's lease");
     pair.words();
-    // At the call the first decode has no room and the second has one.
     let (mut prefills, mut decodes) = lists(1, 2);
     let classes = every(1, 2);
     stamp(
@@ -25,7 +20,7 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         &classes,
         &Gates(|_| true, |at| at == 1),
     );
-    let again = decide_decode_records(
+    let again = decode_stated(
         pair.spec.engine(),
         &facts,
         (&Constraints::default(), unvetoed(None)),
@@ -58,7 +53,7 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
     let (mut prefills, mut decodes) = lists(1, 1);
     let classes = every(1, 1);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
-    let again = decide_decode_records(
+    let again = decode_stated(
         pair.spec.engine(),
         &facts(),
         (&Constraints::default(), unvetoed(None)),
@@ -73,17 +68,7 @@ fn a_prefill_that_left_its_list_sheds_the_second_ask() {
     }
 }
 
-/// The decode asked again is held to the decode places that partner its
-/// held prefill. Two prefills, each with its own decode, and the second
-/// prefill held, which is not the first of its list: among both decode
-/// places, and at the second alone, its decode is the second at every
-/// turn. At the first place alone the places and the prefill's partners
-/// meet in no decode, and the call is shed under the partners' name. So
-/// it is over no place at all. The gateway's classic router asks no
-/// decode again: it selects a request's pair whole, once, the decode
-/// among the picked prefill's own partners
-/// (`model_gateway/src/routers/common/placement.rs:1227-1275`,
-/// `:1548-1553`, at main `b8c15d40a`).
+/// With no other constraints, an empty intersection of places and partners sheds under `partners`.
 #[test]
 fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     let pair = decided(2);
@@ -94,7 +79,7 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     let free = Constraints::default();
     let again = |seed: u64, places: &[u32]| {
         let facts = RequestFacts { seed, ..facts() };
-        decide_decode_records(
+        decode_stated(
             pair.spec.engine(),
             &facts,
             (&free, unvetoed(Some(places))),
@@ -113,14 +98,7 @@ fn the_decode_asked_again_is_held_to_the_places_that_partner_its_prefill() {
     assert_eq!(shed_for(&again(1, &[])), nobody);
 }
 
-/// The decode asked again keeps the decode its first decision named
-/// while that decode stands among the decodes' places of the call, and
-/// picks among the places where it does not: no decode outside them is
-/// handed, kept or not. One prefill and three decodes under round
-/// robin, which keeps its pick. The gateway's classic router asks no
-/// decode again: it selects a request's pair whole, once
-/// (`model_gateway/src/routers/common/placement.rs:1227-1275`, at main
-/// `b8c15d40a`).
+/// Here round robin keeps the first decode if listed and otherwise picks within the new places.
 #[test]
 fn the_decode_asked_again_keeps_its_first_decode_among_the_places() {
     let host = Host::under(presets("round_robin"), 1, 3);
@@ -139,30 +117,34 @@ fn the_decode_asked_again_keeps_its_first_decode_among_the_places() {
     }
 }
 
-/// The decode asked again reads both lists at its own call, and keeps
-/// the prefill that was sent.
 #[test]
 fn the_decode_asked_again_reads_the_hosts_lists_of_its_own_instant() {
     let host = Host::of(2, 2);
     let (sent, chosen) = host.picked(&host.decide(&OPEN, 3, None));
     let held = worker_id(host.prefills[sent].as_ref());
-    // The decode the first pick named stops being ready behind it.
     host.decodes[chosen].set_status(WorkerStatus::NotReady);
     let again = host.decide(&OPEN, 4, Some(held));
     assert_eq!(host.picked(&again), (sent, 1 - chosen));
-    // A prefill no list holds any more sheds the call.
     match host.decide(&OPEN, 5, Some(WorkerId(held.0 ^ 1))) {
         Decision::Shed(shed) => assert_eq!(shed.emptied_by, "prefill-gone"),
         other => panic!("not shed: {other:?}"),
     }
 }
 
-/// The decode asked again reads one prefill, the held one: its host's
-/// prefill limit is asked of that prefill's place alone.
+/// A target matches a new registration by ID. A placement requires the original prefill object.
+#[test]
+fn the_decode_asked_again_by_a_target_alone_finds_a_prefill_registered_again() {
+    let first = Host::of(1, 2);
+    let held = worker_id(first.prefills[0].as_ref());
+    let again = worker(first.prefills[0].url().to_owned(), WorkerType::Prefill);
+    assert!(!Arc::ptr_eq(&again, &first.prefills[0]));
+    let host = Host::over(hearing(), [again].into(), Arc::clone(&first.decodes));
+    let picked = host.decide(&OPEN, 4, Some(held));
+    assert_eq!(host.picked(&picked).0, 0);
+}
+
 #[test]
 fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
-    /// A host with no limit that keeps the places its prefill limit
-    /// was asked of.
     #[derive(Debug, Default)]
     struct Asked(RefCell<Vec<usize>>);
 
@@ -182,21 +164,11 @@ fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
     let again = host.decide(&asked, 4, Some(held));
     assert_eq!(host.picked(&again).0, 1);
     assert_eq!(asked.0.take(), [1]);
-    // The thread's buffer holds the one prefill record written.
     let written = BUFFERS.with(|buffers| buffers.borrow().rows[0].rows().len());
     assert_eq!(written, 1);
 }
 
-/// A decode asked again where its host lists no decode is refused for
-/// the partners it lacks: the held prefill stands in its list. So it is
-/// behind a target that names the decode of its first decision. A
-/// prefill that left is still named where a list holds no record.
-///
-/// The classic router places both sides of a pair in one call
-/// (`placement.rs:1227`) and decides no decode again, so this answer
-/// is the engine's own. Each refusal names its side: the decodes' for
-/// the partners the call lacks, and the prefills' for the held prefill
-/// that left its list.
+/// With no decodes, a missing prefill takes precedence over missing partners.
 #[test]
 fn a_decode_asked_again_over_no_decode_is_not_shed_as_a_prefill_that_left() {
     let shed_under = |host: &Host, held: &Target| match host.decide_held(&OPEN, 4, Some(held)) {
@@ -220,11 +192,7 @@ fn a_decode_asked_again_over_no_decode_is_not_shed_as_a_prefill_that_left() {
     assert_eq!(shed_under(&Host::of(0, 1), &prefill_alone(held)), gone);
 }
 
-/// Over no decode, as over two lists with records, a request that
-/// states a demand is shed under the demand's stage. Over no prefill
-/// the call is shed for the prefill that left, before a demand is read.
-/// The classic router decides no decode again (`placement.rs:1227`):
-/// this answer is the engine's own too.
+/// With the prefill listed but no decodes, a stated demand takes precedence over missing partners.
 #[test]
 fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
     let pair = decided(1);
@@ -239,7 +207,7 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
         let classes = every(usize::from(prefills), u32::from(decodes));
         let (mut prefills, mut decodes) = lists(u64::from(prefills), u64::from(decodes));
         stamp(&mut prefills, &mut decodes, &classes, &OPEN);
-        let again = decide_decode_records(
+        let again = decode_stated(
             pair.spec.engine(),
             &facts(),
             (&demanded, unvetoed(None)),
@@ -257,13 +225,7 @@ fn a_decode_asked_again_over_no_decode_sheds_a_stated_demand_under_its_stage() {
     assert_eq!(shed_under(0, 1), (ShedReason::NoEndpoints, "prefill-gone"));
 }
 
-/// The decode asked again behind a held prefill is held to the decodes
-/// that meet the demand, and judges no prefill: the held one ran
-/// already, whatever it states. Where no decode meets the demand the
-/// call is shed under that demand's stage.
-///
-/// The classic router decides no decode again (`placement.rs:1227`, at
-/// main `b8c15d40a`): this answer is the engine's own.
+/// Only decodes must meet the demand on this call because the prefill already ran.
 #[test]
 fn a_decode_asked_again_is_held_to_the_decodes_that_meet_the_demand() {
     let pixels = demanding(Demands {
@@ -280,11 +242,9 @@ fn a_decode_asked_again_is_held_to_the_decodes_that_meet_the_demand() {
         let again = host.decide_among(&OPEN, seed, Some(&held), pixels, [None, None]);
         assert_eq!(host.picked(&again), (0, 1));
     }
-    // The pair's first decision judges its prefills.
     let first = host.decide_among(&OPEN, 0, None, pixels, [None, None]);
     assert_eq!(shed_of(&first), (ShedReason::NoEndpoints, "vision"));
     assert_eq!(side_of(&first), Some(PairSide::Prefill));
-    // No decode takes images.
     let blind = stating(1, 2, |_, _| FixedFacts::default());
     let held = prefill_alone(worker_id(blind.prefills[0].as_ref()));
     let again = blind.decide_among(&OPEN, 0, Some(&held), pixels, [None, None]);
@@ -296,12 +256,7 @@ fn a_decode_asked_again_is_held_to_the_decodes_that_meet_the_demand() {
     );
 }
 
-/// Under round robin on both sides a pair's first decision takes the
-/// decode rotation's turn, and the decode decided again is handed the
-/// decode that decision named and keeps it. So requests that come one
-/// at a time reach both decodes evenly, and each second answer is its
-/// first. Handed the prefill alone, every second answer was the other
-/// decode. A first decode that stopped being ready is left for another.
+/// Keeping the initial decode avoids a second turn and balances sequential requests here.
 #[test]
 fn the_decode_asked_again_keeps_its_first_decode_under_round_robin() {
     let host = Host::under(presets("round_robin"), 1, 2);
@@ -325,9 +280,7 @@ fn the_decode_asked_again_keeps_its_first_decode_under_round_robin() {
     assert_eq!(host.picked(&again).1, 1 - named);
 }
 
-/// The decode asked again through the guard is handed the decode of the
-/// target the guard holds. Under round robin each second answer is its
-/// first, and requests one at a time reach both decodes evenly.
+/// The guard supplies the held target, including its decode.
 #[test]
 fn the_guards_decode_call_keeps_its_first_decode() {
     let host = Host::under(presets("round_robin"), 1, 2);
@@ -347,12 +300,7 @@ fn the_guards_decode_call_keeps_its_first_decode() {
     assert_eq!(sent, [2; 2]);
 }
 
-/// A host that takes another target of its pick holds that target, and
-/// the guard hands it to the decode asked again. Under round robin the
-/// answer's first decode is then the taken target's: for a target taken
-/// before its prefill went out, and for a target's decode taken behind
-/// the prefill. The pick's third target is taken: its decode is neither
-/// the first target's nor the one the rotation's next turn names.
+/// The third target distinguishes the chosen decode from both the first and the next in rotation.
 #[test]
 fn the_guards_decode_call_keeps_the_decode_its_host_took() {
     let host = Host::under(presets("round_robin"), 1, 3);
@@ -378,9 +326,7 @@ fn the_guards_decode_call_keeps_the_decode_its_host_took() {
     }
 }
 
-/// A decode that is one rank of a data-parallel engine is kept by its
-/// worker and its rank. Over an engine's two ranks each second answer is
-/// the rank its first named, and both ranks are named.
+/// A data-parallel decode needs both worker and rank to identify it.
 #[test]
 fn a_ranked_decode_is_kept_by_its_rank() {
     let rank = |rank: usize| -> Arc<dyn Worker> {
@@ -409,9 +355,7 @@ fn a_ranked_decode_is_kept_by_its_rank() {
     assert_eq!(named_ranks, [2; 2], "both ranks are named");
 }
 
-/// The presets' own filters stand ahead of a kept decode. A first decode
-/// the request excludes is left for another decode while one is kept,
-/// and is handed again where it is the only decode.
+/// The preset filters run before the decision to keep a decode.
 #[test]
 fn an_excluded_first_decode_is_kept_only_where_it_is_alone() {
     for (decodes, kept) in [(2, false), (1, true)] {
@@ -425,10 +369,7 @@ fn an_excluded_first_decode_is_kept_only_where_it_is_alone() {
     }
 }
 
-/// `passthrough` takes no turn, so its decode asked again is decided
-/// again, whatever the call is handed. A pair's first decision names
-/// the first decode of the list that has a room. A decode ahead of that
-/// one has its room by the second call, and the answer is that decode.
+/// `passthrough` takes no turn, so it rechecks the list for the first decode with room.
 #[test]
 fn the_decode_asked_again_under_passthrough_is_the_lists_first() {
     let host = Host::under(presets("passthrough"), 1, 3);
@@ -441,15 +382,6 @@ fn the_decode_asked_again_under_passthrough_is_the_lists_first() {
     assert_eq!(host.picked(&alone).1, 0, "no decode handed");
 }
 
-/// The decode asked again looks its held prefill up before it judges
-/// what the call states. A prefill that is in no list reads
-/// `prefill-gone` under a demand, a subset hint, places of the request's
-/// own, and decode places of the list. With the prefill listed, the
-/// first three read their own stage and the fourth is decided among its
-/// places. The gateway's classic router asks no decode again: it selects
-/// a request's pair whole, once
-/// (`model_gateway/src/routers/common/placement.rs:1227-1275`, at main
-/// `c738c8d3b`).
 #[test]
 fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states() {
     let pair = decided(2);
@@ -457,7 +389,7 @@ fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states(
     let classes = every(1, 2);
     stamp(&mut prefills, &mut decodes, &classes, &OPEN);
     let again = |held: u64, cx: &Constraints<'_>, places: Option<&[u32]>| {
-        decide_decode_records(
+        decode_stated(
             pair.spec.engine(),
             &facts(),
             (cx, unvetoed(places)),
@@ -500,8 +432,6 @@ fn a_decode_asked_for_a_prefill_that_left_reads_prefill_gone_whatever_it_states(
     assert_eq!(picked(&again(1, &free, Some(&[1]))), (1, 102));
 }
 
-/// The later call picks a decode behind one prefill.
-/// Its filter scope opens once with a pool size of two and two decode rows.
 #[test]
 fn a_decode_call_shows_its_profile_the_decode_pools_facts() {
     use crate::engine::framework::DecisionScope;
@@ -565,8 +495,7 @@ fn a_decode_call_shows_its_profile_the_decode_pools_facts() {
     assert_eq!(seen.lock().as_slice(), [(2, 2)]);
 }
 
-/// A shed at the later call leaves the original decode chosen.
-/// Only the prefill has a booking until dispatch books the decode.
+/// On a shed the guard keeps the original decode chosen but books it only at dispatch.
 #[test]
 fn a_shed_at_the_call_leaves_the_side_chosen() {
     let host = Host::of(1, 1);
@@ -614,7 +543,6 @@ fn a_shed_at_the_call_leaves_the_side_chosen() {
         );
         assert!(answer.lease.is_none(), "hint {hint}");
 
-        // The guard returns the pick it still holds.
         let standing = guard
             .decide_decode_under(&asks, call)
             .expect("the held pick");
@@ -645,8 +573,6 @@ fn a_shed_at_the_call_leaves_the_side_chosen() {
     );
 }
 
-/// The later decode call makes its request from the document it decides under.
-/// It issues a decode lease and records that document's generation in the trace.
 #[test]
 fn a_decode_calls_request_is_made_from_the_document_the_call_decides_under() {
     struct FromDocument<'a> {
@@ -723,8 +649,7 @@ fn a_decode_calls_request_is_made_from_the_document_the_call_decides_under() {
     );
 }
 
-/// The decode asked again behind a held prefill leaves every rank of
-/// the engine its retry tried, as the pair's first decision does.
+/// As at the first decision, a retry skips every rank of the engine it tried.
 #[test]
 fn the_decode_asked_again_leaves_every_rank_of_the_engine_it_tried() {
     use std::collections::BTreeSet;

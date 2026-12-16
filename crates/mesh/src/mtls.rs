@@ -8,6 +8,8 @@ use anyhow::Result;
 use tokio::{fs, sync::OnceCell};
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
+use crate::transport::limits::TLS_HANDSHAKE_TIMEOUT;
+
 /// mTLS configuration
 #[derive(Debug, Clone)]
 pub struct MTLSConfig {
@@ -91,10 +93,13 @@ impl MTLSManager {
 
     /// What the mesh listener serves: this node's certificate and key, and,
     /// when client certificates are required, the CA as the trust root the
-    /// peers' certificates must chain to.
+    /// peers' certificates must chain to. A connection whose handshake has
+    /// not finished within `TLS_HANDSHAKE_TIMEOUT` is closed.
     pub async fn server_tls_config(&self) -> Result<ServerTlsConfig> {
         let material = self.material().await?;
-        let mut tls = ServerTlsConfig::new().identity(material.identity.clone());
+        let mut tls = ServerTlsConfig::new()
+            .identity(material.identity.clone())
+            .timeout(TLS_HANDSHAKE_TIMEOUT);
         if self.config.require_client_cert {
             tls = tls.client_ca_root(material.ca.clone());
         }

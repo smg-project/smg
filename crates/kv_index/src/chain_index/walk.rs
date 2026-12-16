@@ -92,7 +92,7 @@ impl ChainIndex {
             let (window, version) = root.snapshot();
             let found = self
                 .arena
-                .table_find(window.children, Self::child_key(0, first));
+                .table_find(window.children, self.child_key(0, first));
             if root.confirm(version) {
                 return found;
             }
@@ -141,7 +141,7 @@ impl ChainIndex {
             let mut position = 0usize;
             let mut walked = 0usize;
             loop {
-                let run = self.slab.run(run_id);
+                let (run, coverage) = self.slab.run_and_coverage(run_id);
                 let (window, version) = run.snapshot();
                 if (version >> 32) as u32 != expected {
                     break;
@@ -154,7 +154,6 @@ impl ChainIndex {
                     .zip(hashes)
                     .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
                     .count();
-                let coverage = self.slab.coverage(run_id);
                 let mut held = [0u64; MAX_WORDS];
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
@@ -191,7 +190,7 @@ impl ChainIndex {
                     // from this offset, at its end or at a divergence inside it.
                     self.arena.table_find(
                         window.children,
-                        Self::child_key(matched, hash_of(&content_hashes[position + matched])),
+                        self.child_key(matched, hash_of(&content_hashes[position + matched])),
                     )
                 } else {
                     None

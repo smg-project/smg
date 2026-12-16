@@ -68,6 +68,12 @@ pub trait WorkerRegistrationData: WorkflowData {
     fn registration_mode(&self) -> WorkerRegistrationMode {
         WorkerRegistrationMode::Upsert
     }
+
+    /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for a
+    /// discovery-queued `https://` pool registration, if any.
+    fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
 }
 
 // ============================================================================
@@ -77,10 +83,10 @@ pub trait WorkerRegistrationData: WorkflowData {
 /// What the gateway's own steps keep on a registration between them.
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
-    /// Under Symphony, the table whose failure classes the registration step
+    /// The table whose failure classes the registration step
     /// publishes at zero once the worker is in the registry (the create step
     /// resolves it from the model card and the names; none for an HTTP
-    /// worker, the legacy parsers or a model no table reads).
+    /// worker whose engine formats its own responses).
     pub symphony_table: Option<&'static str>,
 }
 
@@ -111,6 +117,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn registration_mode(&self) -> WorkerRegistrationMode {
         self.registration_mode.clone()
+    }
+
+    fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
+        self.expected_pool_tls_digest
     }
 }
 
@@ -164,6 +174,9 @@ pub struct WorkerUpdateWorkflowData {
     /// the update step (transient).
     #[serde(skip, default)]
     pub fresh_engine_labels: Option<HashMap<String, String>>,
+    /// The pending endpoint whose connected ranks now stand in `updated_workers`.
+    #[serde(skip, default)]
+    pub expanded_zmq_source: Option<Arc<dyn Worker>>,
     /// Each worker's registry id and revision as the find step found it, in
     /// `workers_to_update` order, captured once so the write-back targets
     /// exactly that registration whatever happens meanwhile (transient).

@@ -19,8 +19,9 @@ Key capabilities:
 - media from URLs, `data:` URLs, base64 payloads, inline bytes and files (`MediaSource`),
   fetched under size limits, an optional allow-list of hosts and an address policy that
   refuses hosts that are not public
-- image decode for PNG, JPEG, GIF, BMP, ICO, TIFF and WebP; video through `ffmpeg`, or
-  OpenCV behind a feature; audio through an in-process decoder with `ffmpeg` behind it
+- image decode for PNG, JPEG, GIF, BMP, ICO, TIFF, WebP, PNM, QOI and DDS; video through
+  `ffmpeg`, or OpenCV behind a feature; audio through an in-process decoder with `ffmpeg`
+  behind it
 - large buffers kept between requests in a bounded pool, and a preprocessing pool the
   host sizes once at start-up
 
@@ -52,25 +53,30 @@ the name its `name()` returns, with the processors it builds:
 | family | vision processor | audio processor |
 |---|---|---|
 | `deepseek_v41` | `DeepseekV41Processor` (image) | |
+| `dots_ocr` | `Qwen2VLProcessor` (image) | |
 | `gemma4` | `Gemma4Processor` (image, video) | |
 | `glm53_flash` | `Glm53FlashProcessor` (image, video) | |
+| `hunyuan_vl` | `HunyuanVlProcessor` (image) | |
 | `inkling2` | `Inkling2ImageProcessor` (image) | |
 | `inkling` | `InklingImageProcessor` (image) | `InklingAudioProcessor` |
 | `kimi_k3` | `KimiK3Processor` (image) | |
 | `kimi_k25` | `KimiK25Processor` (image) | |
 | `llama4` | `Llama4VisionProcessor` (image) | |
 | `minimax_m3` | `MiniMaxM3VisionProcessor` (image, video) | |
+| `mistral3` | `PixtralProcessor` by the merged patch (image) | |
 | `muse_spark` | `MuseSparkVisionProcessor` (image, video) | `MuseSparkAudioProcessor` |
 | `nemotron_omni` | `NemotronOmniProcessor` (image, video) | `ParakeetAudioProcessor` |
 | `nemotron_transcribe` | | `NemotronTranscribeAudioProcessor` |
 | `llava_next` | `LlavaNextProcessor` (image) | |
 | `llava` | `LlavaProcessor`, or `PixtralProcessor` where the config's vision tower is `pixtral` (image) | |
+| `qwen2_5_omni` | `Qwen2VLProcessor` (image, video) | |
 | `qwen3_asr` | | `Qwen3AudioProcessor` |
 | `qwen3_omni` | `Qwen3OmniVisionProcessor` (image, video) | `Qwen3AudioProcessor` |
 | `qwen3_vl` | `Qwen3VLProcessor` (image, video) | |
 | `qwen_vl` | `Qwen2VLProcessor` (image, video) | |
 | `phi3_v` | `Phi3VisionProcessor` (image) | |
 | `step3_vl` | `Step3VLProcessor` (image) | |
+| `lfm2_vl` | `Lfm2VlProcessor` (image) | |
 
 Which of a family's modalities one model serves is read from its config: most families
 take video or audio only where the config declares the modality's tokens or its tower.
@@ -85,12 +91,12 @@ checkpoints in the reference tensor layout, image and video through
 
 ## Media decoding
 
-- **Images.** PNG, JPEG, GIF, BMP, ICO, TIFF and WebP. A JPEG decodes through
-  libjpeg-turbo and a still WebP through libwebp where the host has the library; both
-  are loaded at runtime and nothing links against them. Without them the pure-Rust
+- **Images.** PNG, JPEG, GIF, BMP, ICO, TIFF, WebP, PNM, QOI and DDS. A JPEG decodes
+  through libjpeg-turbo and a still WebP through libwebp where the host has the library;
+  both are loaded at runtime and nothing links against them. Without them the pure-Rust
   decoders of the `image` crate take the file, and a JPEG's pixels then differ from
-  libjpeg-turbo's by a few levels. AVIF has no decoder here and is refused with a typed
-  error.
+  libjpeg-turbo's by a few levels. AVIF, OpenEXR, Radiance HDR and farbfeld have no
+  decoder here and are refused with a typed error.
 - **Video.** A clip is decoded by the `ffmpeg` executable on the path; with the
   `opencv-video` feature OpenCV is tried first. `SMG_VIDEO_DECODE_BACKEND` (`auto`,
   `opencv`, `ffmpeg`) picks one. Frames are sampled by the family's own rule
@@ -120,11 +126,11 @@ falls back to its default.
 | `SMG_IMAGE_MAX_COUNT`, `SMG_VIDEO_MAX_COUNT`, `SMG_AUDIO_MAX_COUNT` | the model family's own limit | How many images, videos or audio clips one request may carry. It replaces the family's limit, up or down, and never enables a modality the family does not serve. |
 | `SMG_VIDEO_DECODE_BACKEND` | `auto` | The video decoder: `auto`, `opencv` or `ffmpeg` (see Media decoding). `opencv` needs the `opencv-video` feature. Any other value fails every video decode with an error that names it. |
 | `SMG_VIDEO_PROCESS_TIMEOUT_SECS` | 30 | The time one decoder run may spend on a clip, in seconds; a fraction is allowed. With the `opencv-video` feature, a clip the buffered OpenCV pass fails on, a timeout included, gets the same budget again in OpenCV from a temporary file, and under `auto` once more in `ffmpeg`. |
-| `SMG_VIDEO_MAX_DECODED_BYTES` | 1 GiB | The most bytes the decoded frames of one clip may take. |
+| `SMG_VIDEO_MAX_DECODED_BYTES` | 1 GiB | The most bytes the decoded frames of one clip may take; also the most the `nemotron_omni` processor reserves for one clip's patches. |
 | `SMG_VIDEO_MAX_DECODE_PIXELS` | 10^12 | The most pixels one video decode may run through: the source frames it has to decode, times the clip's width and height. A decode past it is refused before a decoder starts. |
 | `SMG_AUDIO_DECODE_BACKEND` | `auto` | The audio decoder: `auto` (the in-process decoder first, then `ffmpeg`), `symphonia` or `ffmpeg`. Any other value fails every audio decode with an error that names it. |
 | `SMG_AUDIO_PROCESS_TIMEOUT_SECS` | 30 | The time one decoder may spend on a clip, in seconds; a fraction is allowed. Under `auto` a clip the in-process decoder fails on, a timeout included, gets the same budget again in `ffmpeg`. |
-| `SMG_AUDIO_MAX_DECODED_BYTES` | 256 MiB | The most bytes the decoded samples of one clip may take. |
+| `SMG_AUDIO_MAX_DECODED_BYTES` | 256 MiB | The most bytes the decoded samples of one clip may take, the samples a resample of it builds, and the padded features the qwen3_audio processor builds for one batch of clips. |
 | `SMG_MM_THREADS` | the machine's parallelism, at most 8 | The threads of the dedicated pool where the host names no size (see Parallelism). |
 | `SMG_LOG_MM_TIMING` | off | `1`, `true`, `yes` or `on` logs how long each video decode took. A host that calls `init_log_video_decode_timing` before the first decode decides instead. |
 

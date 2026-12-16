@@ -1,0 +1,504 @@
+//! A controller can issue a ticket only if the session accepts tickets and the frame says its
+//! host holds requests. Otherwise admission ignores any stated ticket and sheds would-be waiters
+//! as at the cap. Requests that fit can still be placed.
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use super::*;
+use crate::{
+    engine::{decision::ADMISSION, framework::admission::booked::tests::booked},
+    service::{
+        controller::{
+            decision_slots::tests::{holding_at, holding_under, holding_with},
+            lifecycle::tests::{a_completed, a_released, completed},
+            Controller,
+        },
+        proto::released::{Reason, What},
+    },
+    store::LeaseRefused,
+};
+
+mod left;
+mod pair;
+mod put_out;
+mod sends;
+
+const TERM: u64 = 3;
+
+fn holding() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
+    held_under("round_robin")
+}
+
+/// The first binding's admission can hold negative priorities. One send per worker fills the limit.
+fn held_under(name: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
+    bed_of(holding_under(name, 1))
+}
+
+fn bed_of(document: AppliedSpec) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store.apply(document).expect("above the unbound start");
+    for i in 0..2 {
+        member(&store, &objects, i);
+    }
+    MemoryStore::set_term(&store, 1);
+    (store, objects)
+}
+
+fn frame_of(id: u8, ticket: Option<u64>) -> proto::DecideRequest {
+    let mut frame = frame_for(BOOKED, id, u64::from(id));
+    frame.facts.as_mut().expect("the frame's facts").priority = -100;
+    frame.ticket = ticket;
+    frame.holds_requests = true;
+    frame
+}
+
+fn asked(
+    bed: &(Arc<MemoryStore>, Arc<Objects<Members>>),
+    (id, gateway): (u8, GatewayId),
+    ticket: Option<u64>,
+    older: bool,
+) -> Decision {
+    answered(bed, frame_of(id, ticket), gateway, older)
+}
+
+/// `older` models a session that cannot take tickets.
+fn answered(
+    (store, objects): &(Arc<MemoryStore>, Arc<Objects<Members>>),
+    frame: proto::DecideRequest,
+    gateway: GatewayId,
+    older: bool,
+) -> Decision {
+    let mut request = Checked::new(frame).expect("a frame the record holds");
+    if older {
+        request.say_no_ticket();
+    }
+    let now = Instant::now();
+    let mut taken = taken_at(&request, gateway, (now, now), None);
+    taken.term = TERM;
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &taken, &mut frames, &loads, &own));
+    decided.expect("the engine decides").0
+}
+
+pub(super) fn ticket_of(decision: &Decision) -> u64 {
+    match decision {
+        Decision::Queue(queue) => queue.ticket,
+        other => panic!("no ticket: {other:?}"),
+    }
+}
+
+/// The high bits identify the decision term. The counter below them is local to the ticket file.
+#[test]
+fn a_held_frame_is_answered_a_ticket_under_its_term_and_the_same_one_again() {
+    let bed = holding();
+    for id in 1..=2 {
+        let fits = asked(&bed, (id, GATEWAY), None, false);
+        assert!(fits.pick().is_some(), "two requests fit: {fits:?}");
+    }
+    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+    assert_eq!(ticket >> LeaseId::MINTED_UNDER, TERM);
+    let again = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert_eq!(ticket_of(&again), ticket, "the ticket still waits");
+
+    let theirs = ticket_of(&asked(&bed, (4, OTHER), Some(ticket), false));
+    assert_eq!(theirs, ticket + 1, "another gateway's request is new");
+}
+
+#[test]
+fn a_frame_of_a_session_that_takes_no_ticket_is_shed_where_it_would_be_held() {
+    let bed = holding();
+    let fits = asked(&bed, (1, GATEWAY), None, true);
+    assert!(fits.pick().is_some(), "{fits:?}");
+    let fits = asked(&bed, (2, OTHER), None, false);
+    assert!(fits.pick().is_some(), "{fits:?}");
+    let ticket = ticket_of(&asked(&bed, (3, OTHER), None, false));
+
+    let shed = Some((ShedReason::FlowLimit, ADMISSION));
+    assert_eq!(shed_of(&asked(&bed, (4, GATEWAY), None, true)), shed);
+    let stating = asked(&bed, (5, OTHER), Some(ticket), true);
+    assert_eq!(shed_of(&stating), shed, "its ticket is not read");
+}
+
+#[test]
+fn a_frame_that_states_no_hold_is_shed_where_it_would_be_held() {
+    let bed = holding();
+    let unheld = |id: u8, ticket: Option<u64>| {
+        let mut frame = frame_of(id, ticket);
+        frame.holds_requests = false;
+        answered(&bed, frame, GATEWAY, false)
+    };
+    let fits = unheld(1, None);
+    assert!(fits.pick().is_some(), "{fits:?}");
+    let fits = asked(&bed, (2, OTHER), None, false);
+    assert!(fits.pick().is_some(), "{fits:?}");
+    let ticket = ticket_of(&asked(&bed, (3, OTHER), None, false));
+
+    let shed = Some((ShedReason::FlowLimit, ADMISSION));
+    assert_eq!(shed_of(&unheld(4, None)), shed);
+    let stating = unheld(5, Some(ticket));
+    assert_eq!(shed_of(&stating), shed, "its ticket is not read");
+    let next = ticket_of(&asked(&bed, (6, GATEWAY), None, false));
+    assert_eq!(next, ticket + 1, "no ticket was filed for either");
+}
+
+/// Only the ring uses the named worker here, and it falls back when all workers are overloaded.
+#[test]
+fn a_frame_that_names_its_worker_takes_its_ticket_at_its_gateways_word() {
+    let roads = [
+        ("round_robin", false),
+        ("consistent_hashing", false),
+        ("consistent_hashing", true),
+    ];
+    for (name, all_over) in roads {
+        let bed = held_under(name);
+        let road = format!("{name}, every worker over: {all_over}");
+        for id in 1..=2 {
+            let fits = asked(&bed, (id, GATEWAY), None, false);
+            assert!(fits.pick().is_some(), "{road}: two fit: {fits:?}");
+        }
+        for i in (0..2).filter(|_| all_over) {
+            let object = bed.1.registry().get_by_url(&format!("http://h{i}:8000"));
+            object.expect("its object").set_overloaded(true);
+        }
+        let naming = |ticket: Option<u64>| {
+            let mut frame = frame_of(3, ticket);
+            frame.named_worker = Some(0);
+            answered(&bed, frame, GATEWAY, false)
+        };
+        let ticket = ticket_of(&naming(None));
+        assert_eq!(ticket >> LeaseId::MINTED_UNDER, TERM, "{road}");
+        assert_eq!(ticket_of(&naming(Some(ticket))), ticket, "{road}");
+    }
+}
+
+/// A stale release cannot cancel the new ticket issued on retry.
+#[test]
+fn a_released_ticket_leaves_the_file_at_its_own_gateways_word() {
+    let bed = holding();
+    for id in 1..=2 {
+        asked(&bed, (id, GATEWAY), None, false);
+    }
+    let ticket = ticket_of(&asked(&bed, (3, GATEWAY), None, false));
+    let release = |gateway: GatewayId, ticket: u64| {
+        let frame = proto::Released {
+            what: Some(What::Ticket(ticket)),
+            reason: Reason::ClientGone.into(),
+            side: proto::Side::Unspecified.into(),
+        };
+        let hand = open(&bed.0, gateway);
+        lifecycle::released(&bed.0, &hand, &frame).expect("the frame reads");
+    };
+    release(OTHER, ticket);
+    let stands = asked(&bed, (3, GATEWAY), Some(ticket), false);
+    assert_eq!(ticket_of(&stands), ticket, "another gateway's word");
+
+    release(GATEWAY, ticket);
+    let anew = ticket_of(&asked(&bed, (3, GATEWAY), Some(ticket), false));
+    assert_eq!(anew, ticket + 1, "the ticket left: a new arrival");
+    release(GATEWAY, ticket);
+    release(GATEWAY, u64::MAX);
+    let kept = asked(&bed, (3, GATEWAY), Some(anew), false);
+    assert_eq!(ticket_of(&kept), anew, "nothing more was given up");
+}
+
+/// Two files under the same term draw separate counts, so an unknown ticket joins at the back.
+#[test]
+fn a_frame_that_states_a_number_of_the_run_before_is_a_new_arrival() {
+    let before = holding();
+    for id in 1..=2 {
+        asked(&before, (id, GATEWAY), None, false);
+    }
+    let old = ticket_of(&asked(&before, (3, GATEWAY), None, false));
+
+    let behind = holding();
+    let store = &behind.0;
+    let hand = open(store, GATEWAY);
+    let fitted = [4, 5].map(|id| {
+        let filed = filed(&behind, id, 1).expect("the store files the lease");
+        filed.expect("a pick")
+    });
+    let theirs = ticket_of(&asked(&behind, (6, GATEWAY), None, false));
+
+    let mine = ticket_of(&asked(&behind, (3, GATEWAY), Some(old), false));
+
+    // Retry the old request first so arrival order cannot mask a stolen turn.
+    lifecycle::released(store, &hand, &a_released(fitted[0].id.0)).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    let waits = asked(&behind, (3, GATEWAY), Some(mine), false);
+    let turn = asked(&behind, (6, GATEWAY), Some(theirs), false);
+    assert_eq!(
+        (
+            mine != theirs,
+            waits.pick().is_none(),
+            turn.pick().is_some()
+        ),
+        (true, true, true),
+        "a ticket of its own, which waits on, and the turn is its request's: {waits:?}, {turn:?}"
+    );
+}
+
+/// Keep decision and filing in the same `deciding` call, as on the deciding thread.
+fn filed(
+    (store, objects): &(Arc<MemoryStore>, Arc<Objects<Members>>),
+    id: u8,
+    term: u64,
+) -> Result<Option<Lease>, LeaseRefused> {
+    let request = Checked::new(frame_of(id, None)).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    store.deciding(|world| {
+        let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        issue(store, world, &taken, term, &decision, booked)
+    })
+}
+
+/// The count is per booking. One pair can contribute to both pools' usage.
+pub(super) fn booked_on(store: &MemoryStore) -> (Vec<f64>, usize) {
+    store.with_snapshot(|world| {
+        let mut used = Vec::new();
+        world
+            .front()
+            .admission_load_limits(|load_limit| used.push(load_limit.used));
+        let admitted = world.spec().engine().admitted();
+        (used, booked(admitted.expect("an admission is on")))
+    })
+}
+
+/// Dispatch to a picked target replaces the booking with a send so the request counts once.
+#[test]
+fn the_words_of_a_filed_lease_end_the_booking_of_its_request() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let lease = |id: u8| {
+        let filed = filed(&bed, id, 1).expect("the store files the lease");
+        filed.expect("a pick")
+    };
+    let now = Instant::now();
+
+    let sent = lease(1);
+    assert_eq!(booked_on(store), (vec![1.0], 1), "booked at its decision");
+    lifecycle::dispatched(store, &hand, &a_dispatched(sent.id.0), now).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![1.0], 0), "its send is read once");
+
+    let given_up = lease(2);
+    assert_eq!(booked_on(store), (vec![2.0], 1));
+    lifecycle::released(store, &hand, &a_released(given_up.id.0)).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![1.0], 0), "a release ends the part");
+
+    let ended = lease(3);
+    assert_eq!(booked_on(store), (vec![2.0], 1));
+    completed(store, &hand, &a_completed(ended.id.0, ended.booked)).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![1.0], 0), "an end leaves none");
+}
+
+#[test]
+fn an_end_that_no_dispatch_came_ahead_of_takes_nothing_of_a_send_in_flight() {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+    document.generation = 1;
+    let load_limits =
+        serde_json::json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+    let bed = bed_of(holding_with(
+        document,
+        load_limits,
+        StageRegistry::builtin(),
+    ));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let lease = |id: u8| {
+        let filed = filed(&bed, id, 1).expect("the store files the lease");
+        filed.expect("a pick")
+    };
+    let now = Instant::now();
+    // Whichever worker takes the unsent request must already have a send in flight.
+    let sent = [lease(1), lease(2)];
+    assert_ne!(sent[0].booked, sent[1].booked, "a send a worker");
+    for lease in &sent {
+        let frame = a_dispatched(lease.id.0);
+        lifecycle::dispatched(store, &hand, &frame, now).expect("the frame reads");
+    }
+    let unsent = lease(3);
+    assert_eq!(booked_on(store), (vec![3.0], 1), "two sends and a part");
+    completed(store, &hand, &a_completed(unsent.id.0, unsent.booked)).expect("the frame reads");
+    store.with_snapshot(|world| world.applied().sweep(Instant::now()));
+    assert_eq!(booked_on(store), (vec![2.0], 0), "both sends count on");
+}
+
+#[test]
+fn a_pick_that_is_filed_no_lease_ends_its_booking() {
+    let bed = holding();
+    let refused = filed(&bed, 1, 9);
+    assert!(
+        matches!(refused, Err(LeaseRefused::TermAhead { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(booked_on(&bed.0), (vec![0.0], 0));
+}
+
+/// Seeds and lease IDs need separate keys until the seeded decision is filed.
+#[test]
+fn a_seed_that_reads_as_a_leases_number_keeps_its_own_booking() {
+    let first = filed(&holding(), 1, 1).expect("the store files the lease");
+    let number = first.expect("a pick").id.0;
+
+    let bed = holding();
+    let (store, objects) = &bed;
+    let hand = open(store, GATEWAY);
+    let mut seeded = frame_of(1, None);
+    seeded.facts.as_mut().expect("the frame's facts").seed = number;
+    let request = Checked::new(seeded).expect("a frame the record holds");
+    let now = Instant::now();
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &taken, &mut frames, &loads, &own));
+    let (kept, booked) = decided.expect("the engine decides");
+    assert!(kept.pick().is_some(), "decided, and not filed: {kept:?}");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "under its seed");
+
+    let lease = filed(&bed, 2, 1).expect("the store files the lease");
+    let lease = lease.expect("a pick");
+    assert_eq!(lease.id.0, number, "the number the seed reads as");
+    assert_eq!(booked_on(store), (vec![2.0], 2), "each under its own key");
+    lifecycle::released(store, &hand, &a_released(lease.id.0)).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "the lease's own part");
+
+    let seeded = store.deciding(|world| issue(store, world, &taken, 1, &kept, booked));
+    let seeded = seeded.expect("the store files the lease").expect("a pick");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "moved under its lease");
+    lifecycle::released(store, &hand, &a_released(seeded.id.0)).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![0.0], 0), "its lease's words end it");
+}
+
+/// The next spec never held the old booking, but it still counts the lease's dispatch here.
+#[test]
+fn a_booked_lease_of_an_earlier_document_moves_no_booking_of_the_next() {
+    let bed = holding();
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let earlier = filed(&bed, 1, 1).expect("the store files the lease");
+    let earlier = earlier.expect("a pick");
+    store
+        .apply(holding_under("round_robin", 2))
+        .expect("above the first document");
+    let next = filed(&bed, 2, 1).expect("the store files the lease");
+    let next = next.expect("a pick");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "the next document's own");
+
+    let now = Instant::now();
+    lifecycle::dispatched(store, &hand, &a_dispatched(earlier.id.0), now).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![2.0], 1), "a send, and no booking");
+    lifecycle::released(store, &hand, &a_released(next.id.0)).expect("the frame reads");
+    assert_eq!(booked_on(store), (vec![1.0], 0));
+}
+
+/// Filing must move the booking under the lease before issue callbacks run. An issue panic
+/// leaves the lease on file. Release clears the booking even if its callback also panics.
+#[derive(Debug)]
+struct Unwinds;
+
+impl Lifecycle for Unwinds {
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        panic!("the case's own panic, at an issue");
+    }
+
+    fn on_released(&self, _: &Lease, _: ReleaseReason) {
+        panic!("the case's own panic, at a release");
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::LEASE
+    }
+}
+
+impl Picker for Unwinds {
+    fn name(&self) -> &'static str {
+        "unwinds"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Random.pick(facts, candidates, kept, scores, band, out);
+    }
+}
+
+#[test]
+fn a_stage_that_unwinds_a_lease_word_leaves_no_part_booked() {
+    let first = filed(&holding(), 1, 1).expect("the store files the lease");
+    let number = first.expect("a pick").id.0;
+
+    let mut catalog = StageRegistry::builtin();
+    let stage = || -> Box<dyn Picker> { Box::new(Unwinds) };
+    catalog.picker("unwinds", stage).expect("a free name");
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    document.generation = 1;
+    let profile = document.profiles.get_mut("random");
+    profile.expect("the preset's profile").pick = "unwinds".into();
+    let load_limit =
+        serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let bed = bed_of(holding_with(document, load_limit, catalog));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| filed(&bed, 1, 1)));
+    assert!(unwound.is_err(), "the stage's call unwinds the filing");
+    assert_eq!(booked_on(store), (vec![1.0], 1), "under the lease on file");
+    lifecycle::released(store, &hand, &a_released(number)).expect("the frame reads");
+    assert_eq!(
+        booked_on(store),
+        (vec![0.0], 0),
+        "the release ends the part"
+    );
+}
+
+#[test]
+fn a_controller_reads_no_share_and_hands_out_the_whole_room() {
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    assert!(!served.reads_share(), "a controller's own word");
+    let quartered = |catalog: StageRegistry| {
+        let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+        document.generation = 1;
+        let load_limit = serde_json::json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] });
+        bed_of(holding_at(0.25, document, load_limit, catalog))
+    };
+    let alone = quartered(StageRegistry::builtin());
+    for id in 1..=2 {
+        let fits = asked(&alone, (id, GATEWAY), None, false);
+        assert!(fits.pick().is_some(), "one pick per worker: {fits:?}");
+    }
+    let _ticket = ticket_of(&asked(&alone, (3, GATEWAY), None, false));
+
+    let bed = quartered(served);
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let lease = |id| {
+        filed(&bed, id, 1)
+            .expect("the store files the lease")
+            .expect("four picks fit on each worker")
+    };
+    let first = lease(1);
+    for id in 2..=8 {
+        lease(id);
+    }
+    let ticket = ticket_of(&asked(&bed, (9, GATEWAY), None, false));
+    let turns = put_out::session_of(store, GATEWAY);
+    assert!(turns.take().is_empty(), "both workers hold four picks");
+    lifecycle::released(store, &hand, &a_released(first.id.0)).expect("the frame reads");
+    assert_eq!(turns.take(), [ticket], "one worker has room again");
+    let turned = asked(&bed, (9, GATEWAY), Some(ticket), false);
+    assert!(turned.pick().is_some(), "by the whole room: {turned:?}");
+}

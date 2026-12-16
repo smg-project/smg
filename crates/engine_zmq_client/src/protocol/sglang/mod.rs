@@ -39,7 +39,7 @@ use bytes::Bytes;
 use crate::{
     codec::{
         add_request_capacity, encode_msgpack, encode_msgpack_with_capacity,
-        tensor::encode_with_aux_frames, OpaqueValue,
+        tensor::encode_with_aux_frames_by, OpaqueValue,
     },
     error::Result,
     protocol::{
@@ -52,9 +52,9 @@ use crate::{
             },
             output::{decode_slim_batch, SglangOutput},
             request::{
-                RequestMeta, SglangRequest, SglangRequestType, EMBEDDING_WIRE_FIELDS,
-                ENCODER_DISPATCH_ERROR_REQ_TAG, ENCODER_DISPATCH_ERROR_WIRE_FIELDS,
-                GENERATE_WIRE_FIELDS, TOKENIZED_EMBEDDING_REQ_INPUT_TAG,
+                GenerateLayout, InLayout, RequestMeta, SglangRequest, SglangRequestType,
+                EMBEDDING_WIRE_FIELDS, ENCODER_DISPATCH_ERROR_REQ_TAG,
+                ENCODER_DISPATCH_ERROR_WIRE_FIELDS, TOKENIZED_EMBEDDING_REQ_INPUT_TAG,
                 TOKENIZED_GENERATE_REQ_INPUT_TAG,
             },
             sampling::{SAMPLING_PARAMS_NAME, WIRE_FIELDS as SAMPLING_WIRE_FIELDS},
@@ -71,14 +71,29 @@ pub struct SglangProtocol;
 /// What this wire reads off a scheduler's handshake and needs for its
 /// requests: whether the plugin in the scheduler resolves a tensor sent as an
 /// auxiliary frame of the request's message
-/// ([`EngineCoreReadyResponse::tensor_aux_frames`]). The slim outputs carry no
-/// optional columns.
+/// ([`EngineCoreReadyResponse::tensor_aux_frames`]), and the field order of
+/// the release's generate request. The slim outputs carry no optional columns.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SglangLayout {
     /// A tensor of [`crate::codec::tensor::TENSOR_AUX_MIN_BYTES`] or more
     /// leaves the payload as an auxiliary frame; false (a plugin that declares
     /// nothing) keeps every tensor inline, as SGLang's own encoder writes it.
     pub tensor_aux_frames: bool,
+    /// The release's generate request, from the order the plugin declares,
+    /// else from the version it reports.
+    pub generate: GenerateLayout,
+}
+
+/// Whether the scheduler takes the encode dispatch's failure notice: its
+/// plugin declares [`ENCODER_DISPATCH_ERROR_REQ_TAG`] (SGLang 0.5.20 and
+/// later). One that does not, whether it declares other structs (0.5.19) or
+/// none (a plugin older than the declared layouts, which decodes generate and
+/// embedding requests only), has no way to learn that its encoders failed a
+/// request it waits on.
+pub fn takes_dispatch_notices(ready: &EngineCoreReadyResponse) -> bool {
+    ready
+        .positional_layouts
+        .contains_key(ENCODER_DISPATCH_ERROR_REQ_TAG)
 }
 
 impl EngineProtocol for SglangProtocol {
@@ -118,6 +133,8 @@ impl EngineProtocol for SglangProtocol {
         }
     }
 
+    // Keep the default immutable wire id. SGLang aborts by prefix and
+    // managed cancellation and external encoders also address the original id.
     fn request_id(request: &Self::Request) -> &str {
         request.rid()
     }
@@ -139,13 +156,21 @@ impl EngineProtocol for SglangProtocol {
         Ok(())
     }
 
+    fn load_stats_cache_window() -> std::time::Duration {
+        // Covers SGLang's 50 ms `LOAD_TAIL_REFRESH_S` cached load tail so a
+        // cached snapshot cannot prematurely reconcile a fresh local abort.
+        std::time::Duration::from_millis(60)
+    }
+
     fn check_layouts(ready: &EngineCoreReadyResponse) -> Result<()> {
         // The plugin declares the scheduler's `__struct_fields__` of the three
         // structs this wire encodes (a tagged struct's tag, element 0, is not
-        // a field); the prefixes are the slots the encoders fill.
+        // a field); the prefixes are the slots the encoders fill. The
+        // generate request's depends on the release.
+        let generate = GenerateLayout::of(ready)?;
         check_prefix(
             TOKENIZED_GENERATE_REQ_INPUT_TAG,
-            &GENERATE_WIRE_FIELDS,
+            generate.fields(),
             &ready.positional_layouts,
         )?;
         check_prefix(
@@ -183,6 +208,8 @@ impl EngineProtocol for SglangProtocol {
     fn read_layout(ready: &EngineCoreReadyResponse) -> SglangLayout {
         SglangLayout {
             tensor_aux_frames: ready.tensor_aux_frames,
+            // `check_layouts` refuses a scheduler it cannot place.
+            generate: GenerateLayout::of(ready).unwrap_or_default(),
         }
     }
 
@@ -194,10 +221,19 @@ impl EngineProtocol for SglangProtocol {
         // Any other scheduler is sent every tensor inline, as SGLang's own
         // encoder writes them.
         let capacity = add_request_capacity(request.input_ids().len());
+        let encode = |request: &SglangRequest| {
+            encode_msgpack_with_capacity(
+                &InLayout {
+                    request,
+                    layout: layout.generate,
+                },
+                capacity,
+            )
+        };
         let (payload, mut aux_frames) = if layout.tensor_aux_frames {
-            encode_with_aux_frames(request, capacity)?
+            encode_with_aux_frames_by(request, encode)?
         } else {
-            (encode_msgpack_with_capacity(request, capacity)?, Vec::new())
+            (encode(request)?, Vec::new())
         };
         // The request's metadata (the caller's trace context) rides as the
         // LAST frame, behind the tensor frames: the positional array is the
@@ -259,6 +295,7 @@ mod tests {
                     BatchEmbeddingSlimOutput, BatchTokenIDSlimOutput, ControlReplySlim, MatchedStop,
                 },
                 request::TokenizedGenerateReqInput,
+                sampling::SamplingParams,
             },
             EngineLoad,
         },
@@ -450,11 +487,11 @@ mod tests {
                 ),
                 (TOKENIZED_EMBEDDING_REQ_INPUT_TAG.to_string(), names(embed)),
             ]),
-            ..default_ready_response()
+            ..release_ready("0.5.22", &[])
         };
         assert!(
-            SglangProtocol::check_layouts(&default_ready_response()).is_ok(),
-            "an engine that declares nothing"
+            SglangProtocol::check_layouts(&release_ready("0.5.22", &[])).is_ok(),
+            "an engine that declares no field order"
         );
         assert!(SglangProtocol::check_layouts(&ready(
             &sampling::SAMPLING_FIELDS_0_5_21,
@@ -519,7 +556,7 @@ mod tests {
                 (MULTIMODAL_PROCESSOR_OUTPUT_NAME.to_string(), names(output)),
                 (MULTIMODAL_DATA_ITEM_NAME.to_string(), names(item)),
             ]),
-            ..default_ready_response()
+            ..release_ready("0.5.22", &[])
         };
         let output = multimodal::PROCESSOR_OUTPUT_FIELDS_0_5_22;
         let item = multimodal::DATA_ITEM_FIELDS_0_5_22;
@@ -619,6 +656,7 @@ mod tests {
         };
         let resolving = SglangLayout {
             tensor_aux_frames: true,
+            ..SglangLayout::default()
         };
         let request = media_request(TENSOR_AUX_MIN_BYTES);
         let inline = encode_msgpack(&request).unwrap();
@@ -707,12 +745,333 @@ mod tests {
         assert_eq!(
             SglangProtocol::read_layout(&ready),
             SglangLayout {
-                tensor_aux_frames: true
+                tensor_aux_frames: true,
+                ..SglangLayout::default()
             }
         );
         assert_eq!(
             SglangProtocol::read_layout(&default_ready_response()),
             SglangLayout::default()
         );
+    }
+
+    /// Golden bytes from SGLang's msgspec encoder (`msgspec.msgpack.Encoder(
+    /// enc_hook=sglang.srt.utils.msgpack_utils.enc_hook)`), one per release,
+    /// for [`partitioned_request`].
+    const GOLDEN_0_5_19: &str = "dc002db9546f6b656e697a656447656e6572617465526571496e707574a27231c0c0c71e0100000002a171010000000000000002000000000000000300000000000000c0c0c0dc001f0891a3454e44c0c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c091a3454e44c00000c2c2ff00c0c3c2c2c3c200c2c0c0a56c6f726137c0c0a168094dc0c001c0c0c3c0a2656bc2c2c2c0c0c0c0c0a473616c74";
+    const GOLDEN_0_5_20: &str = "dc002db9546f6b656e697a656447656e6572617465526571496e707574a27231c0c0c71e0100000002a171010000000000000002000000000000000300000000000000c0c0c0dc00200891a3454e44c0c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c091a3454e44c00000c2c2c2ff00c0c3c2c2c3c200c2c0c0a56c6f726137c0c0a168094dc0c001c0c0c3c0a2656bc2c2c2c0c0c0c0c0a473616c74";
+    const GOLDEN_0_5_21: &str = "dc0031b9546f6b656e697a656447656e6572617465526571496e707574a27231c0c0c71e0100000002a171010000000000000002000000000000000300000000000000c0c0c0dc00200891a3454e44c0c0cb3fe0000000000000cb3ff000000000000028cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0a27b7dc0c0c0c2c3c3c2c0c003c091a3454e44c00000c2c2c2ff00c0c3c2c2c3c200c2c0c0a56c6f726137c0c0a168094dc0c001c0c0c3c0a2656bc2c2c2c0c0c0c0c0c0a473616c74c0c2a873656c6563746564";
+
+    /// The extended request with a cache partition the golden bytes encode.
+    fn partitioned_request() -> TokenizedGenerateReqInput {
+        TokenizedGenerateReqInput {
+            rid: "r1".into(),
+            input_ids: vec![1, 2, 3],
+            sampling_params: SamplingParams {
+                max_new_tokens: Some(8),
+                stop: Some(vec!["END".into()]),
+                temperature: 0.5,
+                top_k: 40,
+                json_schema: Some("{}".into()),
+                sampling_seed: Some(3),
+                ..SamplingParams::default()
+            },
+            stream: true,
+            return_hidden_states: true,
+            lora_id: Some("lora7".into()),
+            bootstrap_host: Some("h".into()),
+            bootstrap_port: Some(9),
+            bootstrap_room: Some(77),
+            routed_dp_rank: Some(1),
+            require_reasoning: true,
+            extra_key: Some("ek".into()),
+            cache_salt: Some("salt".into()),
+            ..TokenizedGenerateReqInput::default()
+        }
+    }
+
+    /// The ready response of a release's plugin: its version and its
+    /// generate request's field order (none declared when empty).
+    fn release_ready(version: &str, generate: &[&str]) -> EngineCoreReadyResponse {
+        EngineCoreReadyResponse {
+            vllm_version: format!("sglang-{version}"),
+            positional_layouts: std::collections::BTreeMap::from_iter((!generate.is_empty()).then(
+                || {
+                    (
+                        TOKENIZED_GENERATE_REQ_INPUT_TAG.to_string(),
+                        generate.iter().map(|field| field.to_string()).collect(),
+                    )
+                },
+            )),
+            ..default_ready_response()
+        }
+    }
+
+    /// Declares what a plugin of SGLang 0.5.19 or later declares besides the
+    /// generate request, so the handshake compares every struct this wire
+    /// sends: the release's own embedding order, and the part of 0.5.21's
+    /// other orders that 0.5.19 and 0.5.20 share (26 sampling slots, 9
+    /// processor output slots, the whole data item).
+    fn declare_the_other_structs(ready: &mut EngineCoreReadyResponse, embedding: &[&str]) {
+        use crate::protocol::sglang::{
+            multimodal::recorded as multimodal, sampling::recorded as sampling,
+        };
+        let names = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        ready.positional_layouts.extend([
+            (
+                SAMPLING_PARAMS_NAME.to_string(),
+                names(&sampling::SAMPLING_FIELDS_0_5_21[..26]),
+            ),
+            (
+                TOKENIZED_EMBEDDING_REQ_INPUT_TAG.to_string(),
+                names(embedding),
+            ),
+            (
+                MULTIMODAL_PROCESSOR_OUTPUT_NAME.to_string(),
+                names(&multimodal::PROCESSOR_OUTPUT_FIELDS_0_5_22[..9]),
+            ),
+            (
+                MULTIMODAL_DATA_ITEM_NAME.to_string(),
+                names(&multimodal::DATA_ITEM_FIELDS_0_5_22),
+            ),
+        ]);
+    }
+
+    /// SMG's array equals the release's own through `cache_salt`, element by
+    /// element: the token ids (element 4) are the release's array extension
+    /// there, and the sampling params (element 8) are compared through the
+    /// prefix SMG sends.
+    fn assert_same_request(ours: &[u8], golden: &str) {
+        let ours: Vec<rmpv::Value> = decode_msgpack(ours).unwrap();
+        let golden: Vec<rmpv::Value> = decode_msgpack(&crate::codec::hex(golden)).unwrap();
+        let through_cache_salt = golden
+            .iter()
+            .rposition(|value| value.as_str() == Some("salt"))
+            .unwrap();
+        assert_eq!(ours.len(), through_cache_salt + 1, "the array's length");
+        for (index, (ours, golden)) in ours.iter().zip(&golden).enumerate() {
+            match index {
+                4 => {}
+                8 => assert_eq!(
+                    ours.as_array().unwrap()[..],
+                    golden.as_array().unwrap()[..SAMPLING_WIRE_FIELDS.len()],
+                    "sampling_params at 8"
+                ),
+                _ => assert_eq!(ours, golden, "element {index}"),
+            }
+        }
+    }
+
+    /// SGLang 0.5.20 is sent a cache partition as its own encoder writes it.
+    #[test]
+    fn a_cache_partition_for_0_5_20_is_the_releases_own_array() {
+        let ready = EngineCoreReadyResponse {
+            vllm_version: "sglang-0.5.20".to_string(),
+            ..default_ready_response()
+        };
+        let (payload, _) = SglangProtocol::encode_add(
+            &SglangRequest::Generate(partitioned_request()),
+            &SglangProtocol::read_layout(&ready),
+        )
+        .unwrap();
+        assert_same_request(&payload, GOLDEN_0_5_20);
+    }
+
+    /// Each release from 0.5.19 to 0.5.23 passes the handshake check, and a
+    /// cache partition reaches the slot that release reads `cache_salt` from.
+    #[test]
+    fn each_supported_release_is_sent_the_cache_partition_at_its_own_slots() {
+        use crate::protocol::sglang::request::recorded;
+        for (version, fields, embedding, golden) in [
+            (
+                "0.5.19",
+                &recorded::GENERATE_FIELDS_0_5_19[..],
+                &recorded::EMBEDDING_FIELDS_0_5_19[..],
+                GOLDEN_0_5_19,
+            ),
+            (
+                "0.5.20",
+                &recorded::GENERATE_FIELDS_0_5_20[..],
+                &recorded::EMBEDDING_FIELDS_0_5_19[..],
+                GOLDEN_0_5_20,
+            ),
+            (
+                "0.5.21",
+                &recorded::GENERATE_FIELDS_0_5_21[..],
+                &recorded::EMBEDDING_FIELDS_0_5_21[..],
+                GOLDEN_0_5_21,
+            ),
+            (
+                "0.5.22",
+                &recorded::GENERATE_FIELDS_0_5_22[..],
+                &recorded::EMBEDDING_FIELDS_0_5_22[..],
+                GOLDEN_0_5_21,
+            ),
+            (
+                "0.5.23",
+                &recorded::GENERATE_FIELDS_0_5_23[..],
+                &recorded::EMBEDDING_FIELDS_0_5_22[..],
+                GOLDEN_0_5_21,
+            ),
+        ] {
+            let mut ready = release_ready(version, fields);
+            declare_the_other_structs(&mut ready, embedding);
+            assert!(SglangProtocol::check_layouts(&ready).is_ok(), "{version}");
+            let (payload, _) = SglangProtocol::encode_add(
+                &SglangRequest::Generate(partitioned_request()),
+                &SglangProtocol::read_layout(&ready),
+            )
+            .unwrap();
+            let array: Vec<rmpv::Value> = decode_msgpack(&payload).unwrap();
+            let slot = 1 + fields.iter().position(|f| *f == "cache_salt").unwrap();
+            assert_eq!(array[slot].as_str(), Some("salt"), "{version}");
+            assert_same_request(&payload, golden);
+        }
+    }
+
+    /// A release suffix is ignored, and the other forms are the same bytes
+    /// on every release.
+    #[test]
+    fn a_release_suffix_is_ignored_and_the_shorter_forms_do_not_move() {
+        for version in ["0.5.20.post1", "0.5.20rc1"] {
+            assert_eq!(
+                SglangProtocol::read_layout(&release_ready(version, &[])).generate,
+                GenerateLayout::Before0_5_21,
+                "{version}"
+            );
+        }
+        let mut request = partitioned_request();
+        request.extra_key = None;
+        request.cache_salt = None;
+        let encode = |version| {
+            SglangProtocol::encode_add(
+                &SglangRequest::Generate(request.clone()),
+                &SglangProtocol::read_layout(&release_ready(version, &[])),
+            )
+            .unwrap()
+        };
+        assert_eq!(encode("0.5.19"), encode("0.5.21"));
+    }
+
+    /// A plugin that declares no generate order is placed by its version: a
+    /// release before 0.5.19, or a version that is not one, is refused at
+    /// connect with the supported releases named.
+    #[test]
+    fn a_release_before_0_5_19_is_refused_at_connect() {
+        for reported in [
+            "sglang-0.5.18",
+            "sglang-0.4.9",
+            "sglang-",
+            "0.5.21",
+            "garbage",
+        ] {
+            let error = SglangProtocol::check_layouts(&EngineCoreReadyResponse {
+                vllm_version: reported.to_string(),
+                ..default_ready_response()
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("SGLang 0.5.19 or later"), "{error}");
+            assert!(error.contains(reported), "{error}");
+        }
+    }
+
+    /// A declared order that a release newer than it fits wins over the
+    /// version: 0.5.24 reporting 0.5.19's order is sent 0.5.19's layout.
+    #[test]
+    fn a_declared_order_wins_over_a_recognized_release() {
+        use crate::protocol::sglang::request::recorded;
+        let ready = release_ready("0.5.24", &recorded::GENERATE_FIELDS_0_5_19);
+        assert!(SglangProtocol::check_layouts(&ready).is_ok());
+        assert_eq!(
+            SglangProtocol::read_layout(&ready).generate,
+            GenerateLayout::Before0_5_21
+        );
+    }
+
+    /// A release after 0.5.23 is sent the current layout and checked by the
+    /// order its plugin declares: it connects while that order keeps SMG's
+    /// slots, and is refused by name once a field moved.
+    #[test]
+    fn a_later_release_is_checked_by_its_declared_order() {
+        use crate::protocol::sglang::request::recorded;
+        for version in ["0.5.24", "1.0.0"] {
+            let ready = release_ready(version, &recorded::GENERATE_FIELDS_0_5_23);
+            assert!(SglangProtocol::check_layouts(&ready).is_ok(), "{version}");
+            assert_eq!(
+                SglangProtocol::read_layout(&ready).generate,
+                GenerateLayout::From0_5_21
+            );
+            let mut moved = recorded::GENERATE_FIELDS_0_5_23.to_vec();
+            moved.swap(21, 22);
+            let error = SglangProtocol::check_layouts(&release_ready(version, &moved))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("`TokenizedGenerateReqInput` field 21"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A version that cannot be placed (`sglang-unknown`, the plugin's word
+    /// when the release has no version module; `0.0.0.dev0`, a source build's)
+    /// connects by the order the plugin declares, so a 0.5.20 scheduler reads
+    /// its salt. With no order declared it is refused; an order that fits
+    /// neither layout is refused by name.
+    #[test]
+    fn an_unplaced_version_is_placed_by_the_declared_order() {
+        use crate::protocol::sglang::request::recorded;
+        for version in ["unknown", "0.0.0.dev0"] {
+            for (declared, layout) in [
+                (
+                    &recorded::GENERATE_FIELDS_0_5_19[..],
+                    GenerateLayout::Before0_5_21,
+                ),
+                (
+                    &recorded::GENERATE_FIELDS_0_5_21[..],
+                    GenerateLayout::From0_5_21,
+                ),
+                (
+                    &recorded::GENERATE_FIELDS_0_5_23[..],
+                    GenerateLayout::From0_5_21,
+                ),
+            ] {
+                let ready = release_ready(version, declared);
+                assert!(SglangProtocol::check_layouts(&ready).is_ok(), "{version}");
+                assert_eq!(SglangProtocol::read_layout(&ready).generate, layout);
+            }
+            assert!(SglangProtocol::check_layouts(&release_ready(version, &[])).is_err());
+            let mut moved = recorded::GENERATE_FIELDS_0_5_23.to_vec();
+            moved.swap(21, 22);
+            let error = SglangProtocol::check_layouts(&release_ready(version, &moved))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("`TokenizedGenerateReqInput` field 21"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A plugin that declares its structs without the encode dispatch's
+    /// failure notice (SGLang 0.5.19), or declares nothing, does not take it;
+    /// one that declares it does.
+    #[test]
+    fn the_dispatch_notice_is_taken_where_the_plugin_declares_it() {
+        use crate::protocol::sglang::request::recorded;
+        let mut ready = release_ready("0.5.19", &recorded::GENERATE_FIELDS_0_5_19);
+        assert!(!takes_dispatch_notices(&ready));
+        ready.positional_layouts.insert(
+            ENCODER_DISPATCH_ERROR_REQ_TAG.to_string(),
+            ENCODER_DISPATCH_ERROR_WIRE_FIELDS
+                .map(str::to_string)
+                .to_vec(),
+        );
+        assert!(takes_dispatch_notices(&ready));
+        assert!(!takes_dispatch_notices(&default_ready_response()));
+        assert!(takes_dispatch_notices(
+            &crate::mock_engine::sglang_ready_response()
+        ));
     }
 }

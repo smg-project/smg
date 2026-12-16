@@ -7,13 +7,15 @@ use llm_tokenizer::{
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     common::{
-        AudioUrl, ContentPart, ImageUrl, InputAudio, JsonSchemaFormat, ResponseFormat, VideoUrl,
+        AudioUrl, ContentPart, ImageUrl, InputAudio, JsonSchemaFormat, ResponseFormat,
+        ToolChoiceValue, VideoUrl,
     },
     profile::ProviderProfile,
 };
 use serde_json::json;
 
 use super::*;
+use crate::observability::logging::test_support::TestSubscriber;
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -398,6 +400,7 @@ fn test_transform_messages_string_format_with_video_placeholder() {
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
                     url: "https://example.com/video.mp4".to_string().into(),
+                    detail: None,
                     fps: None,
                     max_long_side_pixel: None,
                 },
@@ -973,6 +976,189 @@ fn the_template_value_leaves_long_media_text_out() {
     assert!(allocated < 1 << 20, "{allocated} bytes allocated");
 }
 
+/// Text beside longer media text is copied once, into the template value:
+/// the media text stays out of the value and the text is not copied twice.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn text_beside_longer_media_text_is_copied_once() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "A".repeat(768 << 10);
+    let url = format!("data:image/png;base64,{}", "A".repeat(1 << 20));
+    let messages = vec![ChatMessage::User {
+        ext: Default::default(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text { text: text.clone() },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: url.into(),
+                    detail: None,
+                    max_long_side_pixel: None,
+                },
+            },
+        ]),
+        name: None,
+    }];
+    let mut result = Vec::new();
+    let allocated = bytes_allocated_during(|| {
+        result = process_content_format_with_order(
+            &messages,
+            ChatTemplateContentFormat::OpenAI,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        result[0]["content"],
+        json!([{"type": "text", "text": text}, {"type": "image"}])
+    );
+    assert!(
+        allocated < text.len() as u64 * 5 / 4,
+        "{allocated} bytes allocated for {} bytes of text",
+        text.len()
+    );
+}
+
+/// A message whose long media text stays out of the template value has the
+/// value it serializes to with the text of each media part emptied, for
+/// every role that takes a parts list and every kind of part.
+#[test]
+fn the_value_without_media_text_is_the_message_with_its_media_text_emptied() {
+    let long = Arc::new(format!(
+        "data:image/png;base64,{}",
+        "A".repeat(MEDIA_TEXT_LEFT_OUT)
+    ));
+    let parts = |emptied: bool| {
+        let media = || {
+            if emptied {
+                Arc::default()
+            } else {
+                long.clone()
+            }
+        };
+        vec![
+            ContentPart::Text {
+                text: "question".to_string(),
+            },
+            ContentPart::ImageUrl {
+                image_url: ImageUrl {
+                    url: media(),
+                    detail: Some("high".to_string()),
+                    max_long_side_pixel: Some(512),
+                },
+            },
+            ContentPart::AudioUrl {
+                audio_url: AudioUrl { url: media() },
+            },
+            ContentPart::InputAudio {
+                input_audio: InputAudio {
+                    data: media(),
+                    format: "wav".to_string(),
+                },
+            },
+            ContentPart::VideoUrl {
+                video_url: VideoUrl {
+                    url: media(),
+                    detail: None,
+                    fps: Some(2.0),
+                    max_long_side_pixel: None,
+                },
+            },
+            ContentPart::Refusal {
+                refusal: "no".to_string(),
+            },
+            ContentPart::Unknown(serde_json::Map::from_iter([
+                ("type".to_string(), json!("custom")),
+                ("weight".to_string(), json!(1)),
+            ])),
+        ]
+    };
+    let roles = |emptied: bool| {
+        let content = || MessageContent::Parts(parts(emptied));
+        vec![
+            ChatMessage::System {
+                content: content(),
+                name: Some("system".to_string()),
+                ext: Default::default(),
+            },
+            ChatMessage::User {
+                content: content(),
+                name: Some("user".to_string()),
+                ext: Default::default(),
+            },
+            ChatMessage::Tool {
+                content: content(),
+                tool_call_id: "call_1".to_string(),
+            },
+            ChatMessage::Developer {
+                content: content(),
+                name: None,
+                ext: Default::default(),
+            },
+            ChatMessage::Root {
+                content: content(),
+                name: None,
+                current_date: Some("2026-01-01".to_string()),
+                current_location: Some("here".to_string()),
+            },
+        ]
+    };
+    for (message, emptied) in roles(false).iter().zip(roles(true)) {
+        let value = without_media_text(message)
+            .expect("long media text is left out")
+            .expect("a value");
+        assert_eq!(value, serde_json::to_value(&emptied).unwrap());
+    }
+}
+
+/// The OpenAI format writes each media part's placeholder where the part
+/// sits and leaves every other part in the message's value: a text part
+/// reaches the template uncopied, so the transform allocates the
+/// placeholders and not the text.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn the_openai_transform_leaves_a_text_part_uncopied() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let text = "A".repeat(1 << 20);
+    let mut content = json!([
+        {"type": "text", "text": text},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+        {"type": "refusal", "refusal": "no"},
+    ]);
+    let allocated = bytes_allocated_during(|| {
+        transform_content_field(
+            &mut content,
+            ChatTemplateContentFormat::OpenAI,
+            None,
+            MediaPartOrder::Authored,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        content,
+        json!([
+            {"type": "text", "text": text},
+            {"type": "image"},
+            {"type": "text", "text": "no"},
+        ])
+    );
+    assert!(
+        allocated < text.len() as u64 / 16,
+        "{allocated} bytes allocated for a text part of {} bytes",
+        text.len()
+    );
+}
+
 /// The string format with placeholders gives long media text the value short
 /// media text gives, in either media order; without placeholders a media-only
 /// message keeps its URL, long or not.
@@ -1344,6 +1530,7 @@ fn kwargs_for(request: &ChatCompletionRequest) -> HashMap<String, Value> {
         ProviderProfile::for_model(&request.model),
         None,
         |_| true,
+        &|| false,
     )
 }
 
@@ -1354,6 +1541,7 @@ fn kwargs_for_switch(request: &ChatCompletionRequest) -> HashMap<String, Value> 
         ProviderProfile::for_model(&request.model),
         Some(ThinkingKeyName::ThinkingMode),
         |_| true,
+        &|| false,
     )
 }
 
@@ -1372,14 +1560,58 @@ fn effort_request(reasoning_effort: Option<&str>) -> ChatCompletionRequest {
 
 #[test]
 fn reasoning_effort_is_forwarded_verbatim() {
-    // The chat template owns level->value mapping, defaulting, and validation;
-    // the router forwards the string and omits it when absent so the template
-    // applies its own default.
-    let kwargs = kwargs_for(&effort_request(Some("high")));
-    assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!("high")));
+    // Where the template takes the effort as written (every table but the one
+    // that knows three tiers alone), the chat template owns level->value
+    // mapping, defaulting, and validation; the router forwards the string and
+    // omits it when absent so the template applies its own default.
+    for effort in ["none", "minimal", "high", "xhigh", "max", "deep"] {
+        let kwargs = kwargs_for(&effort_request(Some(effort)));
+        assert_eq!(kwargs.get(REASONING_EFFORT_KEY), Some(&json!(effort)));
+    }
 
     let kwargs = kwargs_for(&effort_request(None));
     assert!(!kwargs.contains_key(REASONING_EFFORT_KEY));
+}
+
+/// A template that takes the effort in three tiers alone is handed an outer
+/// word clamped inward and a word outside the tiers as `medium`; the table is
+/// asked for such a word alone, so `low`, `medium` and `high` ask nothing and
+/// reach the template as they stand.
+#[test]
+fn a_template_of_three_tiers_is_asked_for_an_outer_word_alone() {
+    let effort_kwarg = |effort: &str, clamps_effort: &dyn Fn() -> bool| {
+        let request = effort_request(Some(effort));
+        build_chat_template_kwargs(
+            &request,
+            ProviderProfile::for_model(&request.model),
+            None,
+            |_| true,
+            clamps_effort,
+        )
+        .remove(REASONING_EFFORT_KEY)
+    };
+    for (effort, handed) in [
+        ("none", "low"),
+        ("minimal", "low"),
+        ("xhigh", "high"),
+        ("max", "high"),
+        ("deep", "medium"),
+    ] {
+        assert_eq!(
+            effort_kwarg(effort, &|| true),
+            Some(json!(handed)),
+            "{effort}"
+        );
+    }
+    for effort in ["low", "medium", "high"] {
+        let asked = std::cell::Cell::new(false);
+        let handed = effort_kwarg(effort, &|| {
+            asked.set(true);
+            true
+        });
+        assert_eq!(handed, Some(json!(effort)));
+        assert!(!asked.get(), "{effort} asked the table");
+    }
 }
 
 /// The request-level `reasoning_effort` is written over a
@@ -1428,6 +1660,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| true,
+        &|| false,
     );
     assert_eq!(read_all[TOOL_CHOICE_KEY], json!("auto"));
     assert_eq!(
@@ -1440,6 +1673,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| false,
+        &|| false,
     );
     assert!(unread.is_empty(), "{unread:?}");
     assert_eq!(
@@ -1452,6 +1686,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |name| name == RESPONSE_FORMAT_KEY,
+        &|| false,
     );
     assert!(!only_format.contains_key(TOOL_CHOICE_KEY));
     assert_eq!(
@@ -1466,6 +1701,7 @@ fn a_control_the_template_never_reads_is_not_handed_to_it() {
         ProviderProfile::for_model(&request.model),
         None,
         |_| false,
+        &|| false,
     );
     assert_eq!(unread.get(REASONING_EFFORT_KEY), Some(&json!("high")));
     assert_eq!(unread.get("custom"), Some(&json!(true)));
@@ -1745,11 +1981,13 @@ fn test_generate_tool_call_id_kimi_k3_opaque_format() {
     // `:`) as the separator, and a history offset that keeps ids unique
     // across turns.
     assert_eq!(
-        generate_tool_call_id("moonshotai/Kimi-K3", "get_weather", 0, 0),
+        CallIdFamily::of("moonshotai/Kimi-K3")
+            .unwrap()
+            .id("get_weather", 0, 0),
         "get_weather_0"
     );
     assert_eq!(
-        generate_tool_call_id("kimi_k3", "get_weather", 1, 5),
+        CallIdFamily::of("kimi_k3").unwrap().id("get_weather", 1, 5),
         "get_weather_6"
     );
 }
@@ -1761,10 +1999,10 @@ fn test_generate_tool_call_id_kimi_k3_continues_across_turns() {
     // K3 matches tool results back to calls by opaque id equality, so a
     // repeated id would be ambiguous to any caller correlating by id.
     let first: Vec<String> = (0..3)
-        .map(|i| generate_tool_call_id("Kimi-K3", "get_weather", i, 0))
+        .map(|i| CallIdFamily::of("Kimi-K3").unwrap().id("get_weather", i, 0))
         .collect();
     let second: Vec<String> = (0..3)
-        .map(|i| generate_tool_call_id("Kimi-K3", "get_weather", i, 3))
+        .map(|i| CallIdFamily::of("Kimi-K3").unwrap().id("get_weather", i, 3))
         .collect();
 
     assert_eq!(first, ["get_weather_0", "get_weather_1", "get_weather_2"]);
@@ -1779,20 +2017,20 @@ fn test_generate_tool_call_id_kimi_k3_continues_across_turns() {
 fn test_generate_tool_call_id_kimi_k2_unchanged() {
     // K2 keeps the globally unique `functions.{name}:{history + index}` form.
     assert_eq!(
-        generate_tool_call_id("moonshotai/Kimi-K2-Instruct", "get_weather", 0, 0),
+        CallIdFamily::of("moonshotai/Kimi-K2-Instruct")
+            .unwrap()
+            .id("get_weather", 0, 0),
         "functions.get_weather:0"
     );
     assert_eq!(
-        generate_tool_call_id("Kimi-K2", "get_weather", 1, 2),
+        CallIdFamily::of("Kimi-K2").unwrap().id("get_weather", 1, 2),
         "functions.get_weather:3"
     );
 }
 
 #[test]
-fn test_generate_tool_call_id_non_kimi_uses_uuid() {
-    let id = generate_tool_call_id("gpt-4o", "get_weather", 0, 0);
-    assert!(id.starts_with("call_"), "got: {id}");
-    assert!(!id.contains("get_weather"), "got: {id}");
+fn non_kimi_models_do_not_use_numbered_call_ids() {
+    assert!(CallIdFamily::of("gpt-4o").is_none());
 }
 
 // --- render -> encode contract -------------------------------------------
@@ -1966,6 +2204,7 @@ fn render_with(capabilities: RendererCapabilities, request: &ChatCompletionReque
 const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
     leading_system_only: false,
@@ -1975,6 +2214,7 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
 const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
     leading_system_only: false,
@@ -2673,8 +2913,8 @@ fn a_batch_encodes_in_place_up_to_the_bound_and_the_rest_on_the_pool() {
     // offloaded one somewhere else.
     let (tokenizer, ran_on) = thread_recording_tokenizer();
     let here = thread::current().id();
-    let batch = |texts: Vec<String>| {
-        block_on(encode_texts_blocking(tokenizer.clone(), &texts, false)).unwrap();
+    let batch = |mut texts: Vec<String>| {
+        block_on(encode_texts_blocking(tokenizer.clone(), &mut texts, false)).unwrap();
         std::mem::take(&mut *ran_on.lock().unwrap())
     };
 
@@ -2730,7 +2970,7 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     let here = thread::current().id();
     let spends_the_share = "word ".repeat((ENCODE_OFFLOAD_MIN_BYTES - 512) / 5);
     let short = "word ".repeat(20); // 100 bytes, under the break-even size
-    let texts = vec![short; 2_000]; // 200 KB in all: twelve shares and a bit
+    let mut texts = vec![short; 2_000]; // 200 KB in all: twelve shares and a bit
 
     // One by one, as the tokenize loop awaits them.
     let mut budget = InPlaceBudget::default();
@@ -2754,7 +2994,7 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     // As one call's batch, placed in one pass.
     let ((), polls) = block_on(Polls(
         Box::pin(async {
-            encode_texts_blocking(tokenizer.clone(), &texts, false)
+            encode_texts_blocking(tokenizer.clone(), &mut texts, false)
                 .await
                 .unwrap();
         }),
@@ -2770,6 +3010,35 @@ fn short_inputs_after_a_spent_share_stay_in_place_and_yield_instead() {
     assert!(
         (12..=16).contains(&polls),
         "the batch runs about one share of short inputs per pass and yields between passes: {polls} passes"
+    );
+}
+
+/// A batch lends each text it places on the pool to its job and takes it
+/// back: the calling thread allocates no copy of a text, and every text comes
+/// back whole.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_batch_lends_its_pooled_texts_and_takes_them_back() {
+    use crate::routers::grpc::testing::{bytes_allocated_during, thread_recording_tokenizer};
+
+    let (tokenizer, ran_on) = thread_recording_tokenizer();
+    // Sixteen prompts of a quarter mebibyte, each over the bound: all go to
+    // the pool.
+    let sent = vec!["word ".repeat(256 * 1024 / 5); 16];
+    let mut texts = sent.clone();
+    let allocated = bytes_allocated_during(|| {
+        block_on(encode_texts_blocking(tokenizer.clone(), &mut texts, false)).unwrap();
+    });
+    assert_eq!(ran_on.lock().unwrap().len(), 16, "every text is encoded");
+    assert_eq!(texts, sent, "every text comes back whole");
+    let total: usize = sent.iter().map(String::len).sum();
+    assert!(
+        allocated < total as u64 / 16,
+        "{allocated} bytes allocated for a batch of {total} bytes of text"
     );
 }
 
@@ -2890,7 +3159,7 @@ fn resolved_template_thinking(request: &ChatCompletionRequest) -> Option<bool> {
 #[test]
 fn the_render_reads_the_carried_profile_not_the_model() {
     let effort_kwarg = |request: &ChatCompletionRequest, provider: ProviderProfile| {
-        build_chat_template_kwargs(request, provider, None, |_| true)
+        build_chat_template_kwargs(request, provider, None, |_| true, &|| false)
             .get(REASONING_EFFORT_KEY)
             .cloned()
     };
@@ -3149,8 +3418,9 @@ fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
 }
 
 /// A failed encode hands the lent text back beside its error; an encode that
-/// panics takes the text with its task: the call answers the pool's failure
-/// and leaves the text empty.
+/// panics takes the text with its task: the call answers the one fixed text
+/// of a job that panicked, nothing of the panic's own, and leaves the text
+/// empty.
 #[test]
 fn a_failed_encode_hands_the_lent_text_back_and_a_panicked_one_does_not() {
     let encode = |ends| {
@@ -3172,14 +3442,13 @@ fn a_failed_encode_hands_the_lent_text_back_and_a_panicked_one_does_not() {
             ENCODE_OFFLOAD_MIN_BYTES
         )
     );
-    let (error, left) = encode(EncodeEnds::Panicked);
-    assert!(
-        error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("tokenizer task failed")),
-        "{error:?}"
+    assert_eq!(
+        encode(EncodeEnds::Panicked),
+        (
+            Some("tokenizer task failed: the job panicked".to_string()),
+            0
+        )
     );
-    assert_eq!(left, 0);
 }
 
 /// A pool call dropped while its job runs keeps the job's permit until the
@@ -3553,6 +3822,34 @@ fn content_parts_of_every_role_reach_a_string_template_as_one_text() {
             .unwrap_or_else(|| panic!("no text: {turn}"));
         assert!(text.contains("first") && text.contains("second"), "{turn}");
     }
+}
+
+/// A tool result of text parts alone reaches a renderer of the openai content
+/// format as its parts: a template's render joins them (the tokenizer crate),
+/// and a native renderer reads them by its own rule; under the string format
+/// the parts are one text, joined by a newline.
+#[test]
+fn a_tool_result_of_text_parts_reaches_the_renderer_as_its_parts() {
+    let parts = json!([
+        {"type": "text", "text": "Sunny, "},
+        {"type": "text", "text": "21 C"}
+    ]);
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+        {"role": "user", "content": parts.clone()},
+        {"role": "tool", "tool_call_id": "call_1", "content": parts},
+        {"role": "tool", "tool_call_id": "call_2", "content": [
+            {"type": "text", "text": "you see"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}}
+        ]}
+    ]))
+    .unwrap();
+    let turns = process_content_format(&messages, ChatTemplateContentFormat::OpenAI, None).unwrap();
+    assert_eq!(turns[1]["content"][1]["text"], json!("21 C"));
+    assert!(turns[0]["content"].is_array(), "{}", turns[0]);
+    assert!(turns[2]["content"].is_array(), "{}", turns[2]);
+    let turns =
+        process_content_format(&messages[..2], ChatTemplateContentFormat::String, None).unwrap();
+    assert_eq!(turns[1]["content"], json!("Sunny, \n21 C"));
 }
 
 /// A root message reaches the template with its date and its location beside
@@ -4254,7 +4551,8 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4264,6 +4562,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap();
@@ -4314,7 +4613,8 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             provider,
             &CallTurns::default,
             &|| false,
-            || (CallTurns::default, || false),
+            &|| false,
+            || (CallTurns::default, || false, || false),
         ))
         .unwrap();
     assert_ne!(
@@ -4337,6 +4637,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             provider,
             &CallTurns::default,
             &|| false,
+            &|| false,
         )
         .unwrap()
         .0
@@ -4352,11 +4653,12 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
     );
 }
 
-/// A render that panics ends the task that asked for it with its own panic
-/// on both sides of [`RENDER_OFFLOAD_MIN_BYTES`]: raised on the blocking
-/// pool, it goes on unwinding where a render in place raises it.
+/// A render in place that panics goes on unwinding in the task that asked
+/// for it; one on the blocking pool, from [`RENDER_OFFLOAD_MIN_BYTES`] of
+/// text on, fails with the one fixed text a pooled encode that panics fails
+/// with, nothing of the panic's own.
 #[test]
-fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
     let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::panicking());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
@@ -4371,7 +4673,7 @@ fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_boun
             .enable_all()
             .build()
             .unwrap();
-        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut rendered = request_as_rendered(&request);
             runtime
                 .block_on(render_chat_blocking(
@@ -4383,16 +4685,30 @@ fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_boun
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ))
-                .is_ok()
-        }))
-        .unwrap_err();
-        assert_eq!(
-            raised.downcast_ref::<&str>().copied(),
-            Some("the render panics"),
-            "{bytes} bytes of text"
-        );
+                .err()
+                .map(|error| (error.to_string(), error.answer().status()))
+        }));
+        if pooled {
+            let error = answered
+                .unwrap_or_else(|_| panic!("{bytes} bytes of text: the panic went on unwinding"));
+            assert_eq!(
+                error,
+                Some((
+                    "tokenizer task failed: the job panicked".to_string(),
+                    http::StatusCode::INTERNAL_SERVER_ERROR
+                )),
+                "{bytes} bytes of text"
+            );
+        } else {
+            assert_eq!(
+                answered.unwrap_err().downcast_ref::<&str>().copied(),
+                Some("the render panics"),
+                "{bytes} bytes of text"
+            );
+        }
         let seen = std::mem::take(&mut *recorder.seen.lock());
         assert_eq!(seen.len(), 1, "{bytes} bytes of text");
         assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
@@ -4437,7 +4753,8 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             )
             .await
         })
@@ -4509,7 +4826,8 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ))
             .unwrap();
         let (in_place, _, _) = process_chat_messages_with_kept_calls(
@@ -4519,6 +4837,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
             MediaPartOrder::MediaFirst,
             provider,
             &CallTurns::default,
+            &|| false,
             &|| false,
         )
         .unwrap();
@@ -4621,17 +4940,13 @@ fn the_text_of_a_conversation_is_summed_over_every_kind_of_message() {
     assert_eq!(message_text_bytes(&conversation), whole);
 }
 
-/// A runtime of one thread whose blocking pool has the subscriber of
-/// `dispatch`, as the thread of the case has it: a span of that subscriber
-/// entered on the pool is the current span there.
-fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
-    let on_pool = dispatch.clone();
+/// A runtime of one thread whose blocking pool has `subscriber`, as the
+/// thread of the case has it: a span of that subscriber entered on the pool
+/// is the current span there.
+fn runtime_with_subscriber(subscriber: &TestSubscriber) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .on_thread_start(move || {
-            // Kept for the life of the thread: the pool ends with the runtime.
-            std::mem::forget(tracing::dispatcher::set_default(&on_pool));
-        })
+        .on_thread_start(subscriber.on_thread_start())
         .build()
         .unwrap()
 }
@@ -4642,13 +4957,13 @@ fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runt
 #[test]
 fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
     let _alone = PERMIT_CASES.lock();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
-    let runtime = runtime_with_subscriber(&dispatch);
+    let subscriber = TestSubscriber::install(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&subscriber);
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let here = std::thread::current().id();
     let provider = ProviderProfile::for_model("m");
-    tracing::dispatcher::with_default(&dispatch, || {
+    {
         let span = tracing::info_span!("long_request");
         let _entered = span.enter();
         for bytes in [RENDER_OFFLOAD_MIN_BYTES - 1, RENDER_OFFLOAD_MIN_BYTES] {
@@ -4664,11 +4979,12 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ))
                 .unwrap();
         }
-    });
+    }
     let seen = recorder.seen.lock();
     assert_eq!(
         (seen.len(), seen[0] == here, seen[1] == here),
@@ -4714,12 +5030,12 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
     use axum::extract::FromRequest as _;
     use openai_protocol::validated::ValidatedJson;
 
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
-    let runtime = runtime_with_subscriber(&dispatch);
+    let subscriber = TestSubscriber::install(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&subscriber);
     let here = std::thread::current().id();
     // The extractor reads a body on the pool from 8 MiB on.
     let (short, long) = (1024, 9 * 1024 * 1024);
-    let read = tracing::dispatcher::with_default(&dispatch, || {
+    let read = {
         let span = tracing::info_span!("long_request");
         let _entered = span.enter();
         [short, long].map(|pad| {
@@ -4739,7 +5055,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
             assert_eq!(read.pad.len(), pad);
             (read.thread.is_some_and(|thread| thread != here), read.span)
         })
-    });
+    };
     assert_eq!(
         read,
         [
@@ -4787,7 +5103,8 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             )
             .await
             .unwrap();
@@ -4826,7 +5143,8 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ));
             for _ in 0..2 {
                 assert!(
@@ -4870,7 +5188,8 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 provider,
                 &CallTurns::default,
                 &|| false,
-                || (CallTurns::default, || false),
+                &|| false,
+                || (CallTurns::default, || false, || false),
             ));
             // The polls take the last permit and hand the render to the
             // blocking pool, where it parks.
@@ -4955,7 +5274,8 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     provider,
                     &CallTurns::default,
                     &|| false,
-                    || (CallTurns::default, || false),
+                    &|| false,
+                    || (CallTurns::default, || false, || false),
                 ));
                 assert!(
                     futures::poll!(render.as_mut()).is_pending(),
@@ -5053,6 +5373,7 @@ fn rendered_in_place(
             ..CallTurns::default()
         },
         &|| descriptions,
+        &|| false,
     )
     .unwrap();
     in_place.text
@@ -5100,6 +5421,7 @@ fn rendered_with_told_askers(
                 tell(&told, "borrowed descriptions");
                 descriptions
             },
+            &|| false,
             || {
                 tell(&told, "made");
                 let (of_turns, of_descriptions) = (Arc::clone(&told), Arc::clone(&told));
@@ -5112,6 +5434,7 @@ fn rendered_with_told_askers(
                         tell(&of_descriptions, "owned descriptions");
                         descriptions
                     },
+                    || false,
                 )
             },
         ))
@@ -5201,5 +5524,129 @@ fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker
     the_need_of_descriptions_reaches_a_render_of(
         RENDER_OFFLOAD_MIN_BYTES,
         &[("made", true), ("owned descriptions", false)],
+    );
+}
+
+/// A DeepSeek V4 checkpoint whose chat template walks a message's content
+/// parts renders with the V4 encoder under `auto`, which reads one string
+/// per message: a user message sent as text parts keeps its text in the
+/// prompt.
+#[test]
+fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template":
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}"})
+        .to_string(),
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Hello"},
+            {"type": "text", "text": "there"}
+        ]}]
+    }))
+    .unwrap();
+    let text = process_chat_messages(&request, tok.as_ref(), None)
+        .unwrap()
+        .text;
+    assert!(
+        text.contains("<\u{FF5C}User\u{FF5C}>Hello\nthere<\u{FF5C}Assistant\u{FF5C}>"),
+        "{text:?}"
+    );
+}
+
+/// The chat template `HuggingFaceTB/nanowhale-100m-base` ships beside its
+/// DeepSeek V4 architecture: DeepSeek-V3's turns.
+const NANOWHALE_TEMPLATE: &str = r"{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% set ns = namespace(is_first=false, is_tool=false, is_output_first=true, system_prompt='', is_first_sp=true) %}{%- for message in messages %}{%- if message['role'] == 'system' %}{%- if ns.is_first_sp %}{% set ns.system_prompt = ns.system_prompt + message['content'] %}{% set ns.is_first_sp = false %}{%- else %}{% set ns.system_prompt = ns.system_prompt + '
+
+' + message['content'] %}{%- endif %}{%- endif %}{%- endfor %}{{bos_token}}{{ns.system_prompt}}{%- for message in messages %}{%- if message['role'] == 'user' %}{%- set ns.is_tool = false -%}{{'<｜User｜>' + message['content']}}{%- endif %}{%- if message['role'] == 'assistant' and message['content'] is not none %}{%- if ns.is_tool %}{{'<｜tool▁outputs▁end｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- set ns.is_tool = false -%}{%- else %}{{'<｜Assistant｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- endif %}{%- endif %}{%- endfor -%}{% if add_generation_prompt %}{{'<｜Assistant｜>'}}{% endif %}";
+
+/// A DeepSeek V4-architecture checkpoint that ships DeepSeek-V3's turns as
+/// its chat template (nanowhale-100m-base, the bellwether's one such
+/// checkpoint): the V4 encoder renders the shapes of its render sets (a
+/// system prompt, a multi-turn chat, a tool call and its result beside
+/// declared tools) without error.
+#[test]
+fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<｜begin▁of▁sentence｜>", "eos_token": "<｜end▁of▁sentence｜>"})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), NANOWHALE_TEMPLATE).unwrap();
+    let encoder = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let requests = [
+        json!({"model": "m", "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"}
+        ]}),
+        json!({"model": "m", "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "Bye"}
+        ]}),
+        json!({"model": "m",
+        "tools": [{"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+        "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18C"}
+        ]}),
+    ];
+    let render = |tokenizer: &llm_tokenizer::HuggingFaceTokenizer, request: &Value| {
+        let request: ChatCompletionRequest = serde_json::from_value(request.clone()).unwrap();
+        process_chat_messages(&request, tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+
+    for request in &requests {
+        let text = render(&encoder, request);
+        assert!(
+            text.starts_with("<｜begin▁of▁sentence｜>") && text.ends_with("<｜Assistant｜><think>"),
+            "{text:?}"
+        );
+    }
+    let tool_turn = render(&encoder, &requests[2]);
+    assert!(
+        tool_turn.contains("<tool_result>18C</tool_result>"),
+        "{tool_turn:?}"
     );
 }

@@ -150,7 +150,7 @@ impl crate::engine::CallAssembler for Assembler {
     /// too, since no byte continues it; a number is whole only at the model's own stop, since
     /// the cut may have taken its next digit. A value the end finds unfinished is a call left
     /// open.
-    fn ends_with_the_output(&self, cut: bool) -> bool {
+    fn ends_with_the_output(&self, cut: bool, _declared: &Declared) -> bool {
         self.started
             && !self.ended
             && self.arguments.whole_at_the_end()

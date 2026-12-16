@@ -31,7 +31,7 @@ echo "Using uv version: $(uv --version)"
 # Install CUDA toolkit (nvcc) — required for SGLang JIT kernel compilation.
 # SGLang >= 0.5.9 JIT-compiles CUDA kernels (RoPE, etc.) at runtime via tvm_ffi,
 # which invokes nvcc. The CI runners have CUDA runtime (driver) but not the compiler.
-# sglang 0.5.21 pins torch==2.13.0, whose default PyPI wheels are CUDA 13, so the
+# sglang 0.5.23 pins torch==2.14.1, whose default PyPI wheels are CUDA 13, so the
 # compiler must be nvcc 13 to match the runtime headers (a 12.x nvcc is replaced).
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 if [ ! -x "${CUDA_HOME}/bin/nvcc" ] || ! "${CUDA_HOME}/bin/nvcc" --version | grep -q "release 13\."; then
@@ -59,7 +59,7 @@ if smg_prepared_env_matches sglang "${VIRTUAL_ENV:-}"; then
 else
     # Install SGLang with all dependencies
     echo "Installing SGLang..."
-    $RETRY 3 10 uv pip install --prerelease=allow "sglang[all]==0.5.21"
+    $RETRY 3 10 uv pip install --prerelease=allow "sglang[all]==0.5.23"
 
     # Install flashinfer-jit-cache: sglang bundles flashinfer_python but only for attention ops.
     # Multi-GPU models need trtllm_comm kernels (fused allreduce + layernorm) which FlashInfer
@@ -88,22 +88,26 @@ else
 
     # Install mooncake for SGLang PD disaggregation (KV transfer)
     # Mooncake's native transfer engine requires InfiniBand/RDMA libraries at runtime.
-    # Package and pin track upstream sglang v0.5.21 CI on the cu13 stack
-    # (cuda13 wheel variant + nvrtc, since torch 2.13 defaults to CUDA 13):
-    # https://github.com/sgl-project/sglang/blob/v0.5.21/scripts/ci/cuda/ci_install_dependency.sh
+    # Package and nvrtc companion track upstream sglang v0.5.23 CI on the cu13
+    # stack (cuda13 wheel variant + nvrtc, since torch 2.14 defaults to CUDA 13):
+    # https://github.com/sgl-project/sglang/blob/v0.5.23/scripts/ci/cuda/ci_install_dependency.sh
+    # Pinned to 0.3.14 (ahead of upstream's 0.3.13.post1) so TcpTransport uses
+    # fixed pooled lanes by default under MC_FORCE_TCP=1; 0.3.12.post1 opened
+    # short-lived sockets per transfer and exhausted Linux ephemeral ports in
+    # TIME_WAIT during multi-topology PD suites.
     echo "Installing mooncake system dependencies..."
     bash "${SCRIPT_DIR}/ci_apt_mirror.sh"
     $RETRY 3 10 $SUDO apt-get update -qq
     $RETRY 3 10 $SUDO apt-get install -y --no-install-recommends libnuma-dev libibverbs-dev libibverbs1 ibverbs-providers ibverbs-utils
     echo "Installing mooncake..."
-    $RETRY 3 10 uv pip install mooncake-transfer-engine-cuda13==0.3.12.post1 nvidia-cuda-nvrtc
+    $RETRY 3 10 uv pip install "mooncake-transfer-engine-cuda13==0.3.14" nvidia-cuda-nvrtc
 fi
 
 # NIXL for SGLang PD disaggregation over NIXL (--disaggregation-transfer-backend
 # nixl), only on lanes that ask for it: Mooncake stays the default. Package,
-# pin and install shape track upstream sglang v0.5.21 CI (nixl and the backend
+# pin and install shape track upstream sglang v0.5.23 CI (nixl and the backend
 # matching torch's CUDA, both --no-deps):
-# https://github.com/sgl-project/sglang/blob/v0.5.21/scripts/ci/cuda/ci_install_dependency.sh
+# https://github.com/sgl-project/sglang/blob/v0.5.23/scripts/ci/cuda/ci_install_dependency.sh
 if [ "${E2E_KV_BACKEND:-}" = "nixl" ] || [ "${E2E_SGLANG_TRANSFER_BACKEND:-}" = "nixl" ] \
     || [ "${SMG_BUILD_PREPARED_ENV:-0}" = 1 ]; then
     if [ "$PREPARED_ENV" = 0 ]; then

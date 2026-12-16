@@ -1328,10 +1328,12 @@ async fn probe_listener_accepts_ipv6_with_or_without_brackets() {
     }
     let state = ProbeState::new(InFlightRequestTracker::new());
     for host in ["::1", "[::1]"] {
-        let addr = start_probe_listener(host, 0, state.clone()).unwrap();
+        let addr =
+            start_probe_listener(host, 0, state.clone(), ConnectionTimeouts::disabled()).unwrap();
         assert!(addr.ip().is_ipv6(), "host {host} bound {addr}");
     }
-    let err = start_probe_listener("probe-host", 0, state).unwrap_err();
+    let err =
+        start_probe_listener("probe-host", 0, state, ConnectionTimeouts::disabled()).unwrap_err();
     assert!(err.contains("invalid bind host 'probe-host'"), "got: {err}");
 }
 
@@ -1343,7 +1345,13 @@ async fn probe_listener_serves_on_dedicated_runtime() {
     let router_config = regular_config();
 
     // Port 0: bind an ephemeral port so parallel test runs never clash.
-    let addr = start_probe_listener("127.0.0.1", 0, state.clone()).unwrap();
+    let addr = start_probe_listener(
+        "127.0.0.1",
+        0,
+        state.clone(),
+        ConnectionTimeouts::disabled(),
+    )
+    .unwrap();
     let base = format!("http://{addr}");
 
     let client = http_client();
@@ -1487,6 +1495,9 @@ async fn maintainer_exits_when_registry_dropped() {
     );
 }
 
+/// Readiness under a spec whose admission follows the count of gateways.
+mod under_a_share_of_auto;
+
 /// A gateway under a controller (`--grand-central-address`): readiness waits
 /// for the follower's first snapshot of the controller's worker list.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1494,11 +1505,12 @@ mod under_a_controller {
     use std::net::SocketAddr;
 
     use smg_grand_central::{
+        engine::{Role, WireModes},
         service::{
             controller::{Controller, Scope, State},
             worker_follower::WorkerFollowerSettings,
         },
-        store::MemoryStore,
+        store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
         worker_host::Objects,
     };
     use smg_worker::test_support::RefusedAddress;
@@ -1511,6 +1523,8 @@ mod under_a_controller {
     };
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    const SHARES_BY_THE_COUNT: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nadmissions:\n  batch:\n    rate_limits:\n    - requests_per_minute: 600\nbindings:\n- match: {model: \"*\"}\n  profile: default\n  admission: batch\n";
 
     /// A follower of the controller at `address` that writes `registry`, as
     /// the gateway's start makes one.
@@ -1688,5 +1702,269 @@ mod under_a_controller {
             }
         });
         turned.await.expect("a checkpoint reads the pushed words");
+    }
+
+    /// The leader states no count for one grace period behind its take.
+    #[tokio::test]
+    async fn a_fresh_gateway_under_a_new_leader_is_not_ready_until_its_first_count() {
+        let file = tempfile::NamedTempFile::new().expect("a spec file");
+        std::fs::write(file.path(), SHARES_BY_THE_COUNT).expect("the spec is written");
+        let mut controller = Controller::bind(controller_config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("a listener of the configuration");
+        controller
+            .spec_file(file.path())
+            .await
+            .expect("the controller takes the file's spec");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway's listener");
+        let mut leads = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        // Nothing dials the worker: its row states no probe.
+        let unserved = RefusedAddress::reserve();
+        let url = format!("http://{}", unserved.addr());
+        let followed = async {
+            assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+            let router_config = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some(address.to_string()),
+                ..RouterConfig::default()
+            };
+            let config = ServerConfig::minimal(router_config.clone());
+            let app = build_app_context(&config, Extensions::new())
+                .await
+                .expect("the gateway starts");
+            let state = start_observability(&config, &app, None)
+                .await
+                .expect("the probe state of the gateway's own server");
+            let engine = app
+                .policy_registry
+                .engine()
+                .expect("the gateway's own engine");
+
+            let stated = WorkerFacts {
+                key: url.clone(),
+                engine: url.clone(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::HTTP,
+                models: vec!["followed-model".to_owned()],
+                dp_size: 1,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(&store, id, revision);
+            let healthy = || {
+                let workers = app.worker_registry.get_all();
+                workers.iter().any(|worker| worker.is_healthy())
+            };
+
+            tokio::time::timeout(WAIT, async {
+                while !(healthy() && engine.awaits_hosts()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                while answer(&state).await.1["reason"] == NO_LIST_FROM_THE_CONTROLLER {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the worker and the pushed spec arrive ahead of a first count");
+            let (status, body) = answer(&state).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["reason"], NO_COUNT_OF_GATEWAYS, "{body}");
+
+            let ready = tokio::time::timeout(2 * WAIT, async {
+                loop {
+                    recompute(&state, &app.worker_registry, &router_config);
+                    if answer(&state).await.0 == StatusCode::OK {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            let (status, body) = answer(&state).await;
+            assert!(ready.is_ok(), "readiness stays at {status}: {body}");
+            assert!(!engine.awaits_hosts());
+            let mut page = String::new();
+            engine.render_series(&mut page);
+            assert!(
+                page.lines().any(|line| line == "smg_policy_hosts 1"),
+                "the engine holds the controller's count: {page}"
+            );
+            stop.send(()).expect("the controller serves");
+        };
+        let (served, ()) = tokio::join!(serve, followed);
+        served.expect("the controller stops");
+    }
+}
+
+/// Compile-time assertion that `startup` and `startup_with` futures remain
+/// `Send` so embedding callers can drive them inside `tokio::spawn`.
+#[test]
+fn startup_with_future_is_send() {
+    use crate::server::{startup, startup_with, Extensions, ServerConfig};
+
+    fn assert_send<T: Send>(_: &T) {}
+
+    let s = startup(ServerConfig::minimal(RouterConfig::default()));
+    assert_send(&s);
+    let sw = startup_with(
+        ServerConfig::minimal(RouterConfig::default()),
+        Extensions::new(),
+    );
+    assert_send(&sw);
+}
+
+/// On a `current_thread` Tokio runtime (default for `#[tokio::test]`),
+/// holding the data port open so `startup_with` fails at `bind_listeners`
+/// must shut down and join BOTH the metrics server and the dedicated probe
+/// listener before returning `Err`, allowing immediate synchronous rebinding
+/// of both ports with zero sleep.
+#[tokio::test]
+async fn startup_with_bind_failure_releases_metrics_and_probe_ports_for_immediate_rebind() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::{
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+    };
+
+    let reserve_port = || -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    };
+
+    // Hold the data port open so `startup_with` reaches `start_observability`,
+    // binds the metrics and probe ports, and then fails at `bind_listeners`.
+    let occupied_data = std::net::TcpListener::bind("127.0.0.1:0").expect("bind data port");
+    let data_addr = occupied_data.local_addr().expect("data addr");
+    let data_port = data_addr.port();
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let expected_http_err = format!("Failed to bind the HTTP listener on {data_addr}");
+
+    let (metrics_port, probe_port) = {
+        let mut tries = 0u8;
+        loop {
+            let mut m_port = reserve_port();
+            while m_port == data_port {
+                m_port = reserve_port();
+            }
+            let mut p_port = reserve_port();
+            while p_port == data_port || p_port == m_port {
+                p_port = reserve_port();
+            }
+
+            let router_config = RouterConfig {
+                host: "127.0.0.1".to_string(),
+                port: data_port,
+                health_check_port: Some(p_port),
+                disable_tokenizer_autoload: true,
+                ..RouterConfig::default()
+            };
+            let config = ServerConfig {
+                prometheus_config: Some(PrometheusConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: m_port,
+                    duration_buckets: None,
+                }),
+                ..ServerConfig::minimal(router_config)
+            };
+
+            let err =
+                startup_with_metrics_handle(config, Extensions::new(), Some(recorder.handle()))
+                    .await
+                    .expect_err("startup_with must fail when data port is already occupied");
+            let msg = err.to_string();
+            if msg.contains(&expected_http_err) {
+                break (m_port, p_port);
+            }
+            // Retry with fresh ephemeral ports if a side listener hit a
+            // transient port collision before reaching HTTP listener bind.
+            let is_side_port_collision = msg.contains("failed to bind metrics server")
+                || msg.contains("failed to bind probe listener");
+            tries += 1;
+            assert!(
+                is_side_port_collision && tries < 8,
+                "expected HTTP listener bind failure ({expected_http_err}), got: {msg}"
+            );
+        }
+    };
+
+    // Immediately rebind BOTH observability ports synchronously (zero sleep).
+    std::net::TcpListener::bind(("127.0.0.1", metrics_port))
+        .expect("metrics port must be immediately rebindable after startup_with fails");
+    std::net::TcpListener::bind(("127.0.0.1", probe_port))
+        .expect("probe port must be immediately rebindable after startup_with fails");
+
+    drop(occupied_data);
+}
+
+#[tokio::test]
+async fn startup_with_rejects_unmatched_ca_source_digest_before_prometheus_init() {
+    use crate::{
+        config::RouterConfigBuilder,
+        observability::metrics::PrometheusConfig,
+        server::{startup_with_metrics_handle, Extensions, ServerConfig},
+        test_certs::TestCertificates,
+    };
+
+    let certs1 = TestCertificates::generate().expect("certs1");
+    let certs2 = TestCertificates::generate().expect("certs2");
+    let ca1 = std::fs::read(&certs1.ca_cert_path).expect("ca1");
+    let ca2 = std::fs::read(&certs2.ca_cert_path).expect("ca2");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = dir.path().join("early-validate-ca.crt");
+    let ca_path_str = ca_path.to_str().expect("utf8").to_string();
+    std::fs::write(&ca_path, &ca1).expect("write ca1");
+
+    let mut router_config = RouterConfigBuilder::default()
+        .add_ca_certificates(vec![ca_path_str.clone()])
+        .build()
+        .expect("build RouterConfig");
+    router_config.ca_certificates[0] = ca2;
+
+    // Leave `prebuilt_metrics_handle` as `None` while enabling
+    // `prometheus_config`: if CA digest validation ran after Prometheus
+    // recorder installation, a second call would panic in `set_global_recorder`.
+    let make_config = || ServerConfig {
+        secrets_auto_reload: true,
+        prometheus_config: Some(PrometheusConfig {
+            host: "127.0.0.1".to_string(),
+            port: 29001,
+            duration_buckets: None,
+        }),
+        ..ServerConfig::minimal(router_config.clone())
+    };
+
+    for attempt in 0..2 {
+        let err = startup_with_metrics_handle(make_config(), Extensions::new(), None)
+            .await
+            .expect_err("unmatched CA source digest must fail startup");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&ca_path_str),
+            "attempt {attempt} must name mismatched CA source path ({ca_path_str}), got: {msg}"
+        );
     }
 }

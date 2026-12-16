@@ -211,7 +211,7 @@ class _Launcher(rust_lifecycle.RustLauncher):
     metrics_host_env = "X_METRICS_HOST"
     without_tokenizer = "nothing"
 
-    def kv_events_default(self, args):
+    def kv_events_default(self, args, exclude=()):
         return None
 
     def facts(self, args):
@@ -340,6 +340,126 @@ def test_serve_excludes_the_metrics_port_the_launcher_resolved(monkeypatch, tmp_
         asyncio.run(_OwnPortLauncher().serve(args))
     assert created["metrics_bind_address"] == "127.0.0.1:50072"
     assert {50051, 50072} <= excluded[0]
+
+
+def test_serve_draws_the_kv_events_ports_clear_of_the_ports_it_binds(monkeypatch, tmp_path):
+    """The KV event publishers' ports are drawn before the gRPC and metrics
+    listeners bind, and before the launcher binds its own beside the engine
+    (``listener_ports``): serve hands every one of them to the draw, and the
+    handshake draw keeps clear of the launcher's too."""
+    kv_excluded: list = []
+    handshake_excluded: list = []
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            self.address = kwargs["bind_address"]
+            self.metrics_address = kwargs["metrics_bind_address"]
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    def drawn(exclude=()):
+        handshake_excluded.append(set(exclude))
+        return 41234
+
+    class _KvLauncher(_Launcher):
+        def kv_events_default(self, args, exclude=()):
+            kv_excluded.append(set(exclude))
+            return None
+
+        def listener_ports(self, args):
+            return (30001,)
+
+    monkeypatch.setattr(rust_lifecycle, "free_port", drawn)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=FakeServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    args = SimpleNamespace(host="127.0.0.1", port=30000, metrics_port=29100)
+    with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+        asyncio.run(_KvLauncher().serve(args))
+    assert {30000, 29100, 30001} <= kv_excluded[0]
+    assert {30000, 29100, 30001} <= handshake_excluded[0]
+
+
+def test_serve_draws_the_kv_events_ports_clear_of_a_handshake_port_given_by_its_knob(
+    monkeypatch, tmp_path
+):
+    """A handshake port named by its knob is not drawn, and the server binds it
+    before the engine starts: the publishers' draw keeps clear of it."""
+    excluded: list = []
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            self.address = kwargs["bind_address"]
+            self.metrics_address = kwargs["metrics_bind_address"]
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    class _KvLauncher(_Launcher):
+        def kv_events_default(self, args, exclude=()):
+            excluded.append(set(exclude))
+            return None
+
+    monkeypatch.setenv("X_HANDSHAKE_PORT", "20000")
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=FakeServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    args = SimpleNamespace(host="127.0.0.1", port=50051)
+    with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+        asyncio.run(_KvLauncher().serve(args))
+    assert 20000 in excluded[0]
+
+
+def test_serve_keeps_the_handshake_draw_clear_of_the_kv_events_block(monkeypatch, tmp_path):
+    """The publishers bind once the engine starts, after the handshake port
+    was bound: on a host whose ephemeral range starts low their block can sit
+    inside it, so the handshake draw keeps clear of every rank's port too."""
+    excluded: list = []
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            self.address = kwargs["bind_address"]
+            self.metrics_address = kwargs["metrics_bind_address"]
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    def drawn(exclude=()):
+        excluded.append(set(exclude))
+        return 41234
+
+    class _PublishingLauncher(_Launcher):
+        def facts(self, args):
+            return {
+                "data_parallel_size": 2,
+                "kv_events_endpoint": "tcp://*:20000",
+                "model_path": "org/m",
+            }
+
+    monkeypatch.setattr(rust_lifecycle, "free_port", drawn)
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=FakeServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    args = SimpleNamespace(host="127.0.0.1", port=50051, metrics_port=29100)
+    with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+        asyncio.run(_PublishingLauncher().serve(args))
+    assert {50051, 29100, 20000, 20001} <= excluded[0]
 
 
 def test_serve_refuses_a_metrics_port_equal_to_the_grpc_port_before_the_server_binds(

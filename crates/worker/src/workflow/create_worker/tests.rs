@@ -13,6 +13,7 @@ use crate::{
     workflow::{
         dp_info_from_labels,
         host::testing::{registration_settings, ProbingHost},
+        DpInfo,
     },
 };
 
@@ -633,22 +634,13 @@ fn dedicated_kv_metadata_wins_and_legacy_labels_are_removed() {
 
 #[test]
 fn dp_expansion_pins_only_multi_rank_widths() {
-    let multi = DpInfo {
-        dp_size: 3,
-        model_id: "m".to_string(),
-    };
     assert_eq!(
-        dp_rank_expansion(Some(&multi)),
+        dp_rank_expansion(Some(3)),
         vec![Some((0, 3)), Some((1, 3)), Some((2, 3))]
     );
 
-    // Width 1 is a capability-only advertisement: no placement exists,
-    // and a rank-0 pin would still alter engine scheduling.
-    let single = DpInfo {
-        dp_size: 1,
-        model_id: "m".to_string(),
-    };
-    assert_eq!(dp_rank_expansion(Some(&single)), vec![None]);
+    // A single rank keeps the engine's own scheduling.
+    assert_eq!(dp_rank_expansion(Some(1)), vec![None]);
     assert_eq!(dp_rank_expansion(None), vec![None]);
 }
 
@@ -932,6 +924,35 @@ async fn a_zmq_group_given_a_count_becomes_rank_workers_sharing_one_connection()
             &rank.engine_connection,
             &ranks[0].engine_connection
         ));
+    }
+}
+
+/// An explicit ZMQ width still connects all the group's engines when the
+/// routing policy sees one worker. Without a width the link awaits the group's declaration.
+#[tokio::test]
+async fn a_grouped_zmq_role_preserves_its_handshake_count() {
+    for count in [None, Some(1), Some(4)] {
+        let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/ts-prefill.ipc");
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        spec.worker_type = WorkerType::Prefill;
+        spec.models = WorkerModels::Single(Box::new(ModelCard::new("m")));
+        spec.dp_size = count;
+        let mut settings = registration_settings();
+        settings.dp_awareness.prefill = false;
+        let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+        let mut data = local_data(spec, ConnectionMode::Zmq, host);
+        data.dp_info = count.map(|dp_size| DpInfo {
+            dp_size,
+            model_id: "m".to_string(),
+        });
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap();
+        let workers = ctx.data.actual_workers.as_ref().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].dp_rank(), None);
+        assert_eq!(workers[0].url(), "ipc:///tmp/smg-zmq/ts-prefill.ipc");
+        assert_eq!(workers[0].metadata().zmq_engine_count(), count);
     }
 }
 

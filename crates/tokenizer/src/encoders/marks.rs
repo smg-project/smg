@@ -85,6 +85,16 @@ pub(crate) fn without_marks(messages: &[Value]) -> Cow<'_, [Value]> {
     }
 }
 
+/// [`without_marks`] of an owned conversation: moved as it is when no string
+/// carries a mark.
+pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
+    if messages.iter().any(carries_marks) {
+        messages.iter().map(stripped).collect()
+    } else {
+        messages
+    }
+}
+
 /// The request's template keyword arguments with the marks removed the
 /// same way; borrowed when no string carries one.
 pub(crate) fn kwargs_without_marks(

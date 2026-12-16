@@ -197,9 +197,25 @@ impl Prefix {
     /// breaks. A caller that has already passed on the sound bytes clamps the
     /// answer to what it passed on, as the assembler does.
     pub fn feed(&mut self, bytes: &str) -> Option<usize> {
-        for (offset, c) in bytes.char_indices() {
+        let mut offset = 0;
+        while let Some(c) = bytes[offset..].chars().next() {
             if self.invalid.is_some() {
                 break;
+            }
+            if let Token::Str {
+                state: Str::Text, ..
+            } = self.token
+            {
+                // Plain text inside a string changes nothing the judge holds: pass over it in
+                // one scan, up to the next quote, backslash or control character.
+                let plain = bytes.as_bytes()[offset..]
+                    .iter()
+                    .position(|&b| matches!(b, b'"' | b'\\') || b < b' ')
+                    .unwrap_or(bytes.len() - offset);
+                if plain > 0 {
+                    offset += plain;
+                    continue;
+                }
             }
             let at = self.at + offset;
             self.step(at, c);
@@ -212,6 +228,7 @@ impl Prefix {
                     at + c.len_utf8()
                 });
             }
+            offset += c.len_utf8();
         }
         if self.invalid.is_none() {
             self.at += bytes.len();
@@ -1028,6 +1045,48 @@ mod tests {
                 let first = split.feed(&text[..cut]);
                 let answer = first.or_else(|| split.feed(&text[cut..]));
                 assert_eq!(answer, whole, "{text:?} split at {cut}");
+            }
+        }
+    }
+
+    /// Plain text inside a string is passed over in one scan up to the next quote, backslash or
+    /// control character: fed whole, character by character or split anywhere, a text with
+    /// those, escapes and characters of several bytes, in keys and values, leaves the judge in
+    /// the state that stepping through every character leaves.
+    #[test]
+    fn plain_text_passed_over_leaves_the_state_every_step_leaves() {
+        let state = |judge: &Prefix| {
+            format!(
+                "{:?}",
+                (&judge.open, &judge.expect, &judge.token, &judge.controls)
+            )
+        };
+        let texts = [
+            "{\"k\u{e9}\ny\": \"x\u{1}\u{e9}\\\"\u{1f600} \\u00e9 plain\\\\\", \"b\": [\"\", \"\\n\"]}",
+            "\"plain text, \u{e9}t\u{e9} and \u{1f600},\tthen the end\"",
+            "{\"open\": \"no close yet \u{e9}",
+            "{\"a\": \"\\u12",
+        ];
+        for text in texts {
+            let mut stepped = Prefix::default();
+            for (at, c) in text.char_indices() {
+                stepped.step(at, c);
+            }
+            let stepped = state(&stepped);
+            let mut whole = Prefix::default();
+            assert_eq!(whole.feed(text), None, "{text:?}");
+            assert_eq!(state(&whole), stepped, "{text:?} whole");
+            let mut by_char = Prefix::default();
+            for (at, c) in text.char_indices() {
+                let piece = &text[at..at + c.len_utf8()];
+                assert_eq!(by_char.feed(piece), None, "{text:?} at {at}");
+            }
+            assert_eq!(state(&by_char), stepped, "{text:?} character by character");
+            for cut in (0..=text.len()).filter(|&cut| text.is_char_boundary(cut)) {
+                let mut split = Prefix::default();
+                assert_eq!(split.feed(&text[..cut]), None, "{text:?} split at {cut}");
+                assert_eq!(split.feed(&text[cut..]), None, "{text:?} split at {cut}");
+                assert_eq!(state(&split), stepped, "{text:?} split at {cut}");
             }
         }
     }

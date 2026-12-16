@@ -12,7 +12,9 @@ use crate::routers::{
     error,
     grpc::{
         context::{PreparationOutput, RequestContext},
-        regular::stages::token_ids::{reject_unknown_token_id, reported_embedding_rows},
+        regular::stages::token_ids::{
+            reject_unknown_token_id, reported_embedding_rows, validate_stop_token_ids,
+        },
         utils::{self, PromptError},
     },
 };
@@ -62,6 +64,15 @@ impl GeneratePreparationStage {
 
         // Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer = utils::resolve_tokenizer(ctx, FUNCTION).map_err(|e| *e)?;
+        validate_stop_token_ids(
+            request
+                .sampling_params
+                .as_ref()
+                .and_then(|params| params.stop_token_ids.as_deref()),
+            tokenizer.as_ref(),
+            || reported_embedding_rows(&ctx.components.worker_registry, &ctx.input.model_id),
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         let (original_text, token_ids) = match self
             .resolve_generate_input(

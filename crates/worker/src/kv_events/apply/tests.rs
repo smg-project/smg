@@ -614,6 +614,22 @@ fn two_copies_need_two_removals() {
 }
 
 #[test]
+fn single_device_copies_take_no_memory() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+
+    apply_stored(&stored_event(1, &TOKENS), w1, &indexer, &mut wb);
+    apply_stored(&stored_event(2, &[50, 60, 70, 80]), w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(
+        wb.copies.capacity(),
+        0,
+        "a worker with single device copies holds no table of copies"
+    );
+}
+
+#[test]
 fn device_and_host_copies_are_counted_per_tier() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();

@@ -34,9 +34,11 @@
 //! | `drain_settle_secs` | the checks' drain window, where the row states one; else the object's default |
 //! | `http_version` | the object's HTTP client and its `http2` word, under a holder whose host handed it clients built for HTTP/2 upstreams ([`Objects::with_http_clients`]): the prior-knowledge client where the row states HTTP/2 on a clear-text URL, else the client of HTTP/1.1. [`facts()`] keeps the standing row's: the object holds the version its own host dials by. A controller's own door states what its registration's probes found |
 //! | `signals`, `reachable_from` | not carried: the object has no field for them, and a collector reads them of the row by the id the holder keeps. A host that is no gateway has the object of a row one gateway alone reaches built with its checks off ([`Objects::with_host_local_unchecked`]) |
-//! | `zone`, `encode`, `max_running`, `priority` | not carried: a decision's facts, read of the store's rows and never of an object |
-//! | `vision`, `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's, the block's context window apart. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
-//! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels |
+//! | `zone`, `max_running`, `priority` | not carried: a decision's facts, read of the store's rows and never of an object |
+//! | `encode` | not carried to the object: a decision's fact, read of the store's rows. [`facts()`] takes an encoder's and a prefill's of the worker's own parts, as a gateway's own selection reads a worker: the form of its runtime, the role its labels state on a connector, whether it takes an item's references, and under a prepared input its contract. The standing row has no word in it. A worker of another role keeps the standing row's |
+//! | `vision` | not carried to the object: a decision's fact, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] takes it of the worker's `supports_vision` label, as a gateway's own selection reads that label: no images where the label says `false`, images for any other value and for no label. The standing row has no word in it |
+//! | `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's number of the worker's runtime and its way to decide a constraint. It takes whether the worker processes media by reference, and whether by its registering host's own pipeline, of the worker crate's rule over the worker's runtime, its wire and its `mm_processor` label, as a gateway's own selection reads them: the standing row has no word in either. The block's context window goes a third way. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
+//! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels. Every row pairs by the prepared-input contract its object states, whatever its descriptor states |
 //! | `overload` | not carried to the object by a holder built with no thresholds: nothing judges its workers. Under a host whose own load monitor judges it ([`Objects::with_overload_thresholds`]), the object's thresholds: the row's own, each over the host's default for its signal, the usage as a ratio. A row of the external runtime takes no default, and no row takes one while the host's document switches it off ([`Objects::state_overload_switch`]). [`facts()`] states the thresholds of the object's own registration over the standing row's. A replacement by id states them whole: one it leaves out is cleared ([`Over::Replaced`]) |
 //!
 //! No fact of a row lands in the other fields of a worker's spec, and a
@@ -151,11 +153,13 @@ mod objects;
 #[cfg(feature = "in-process")]
 pub(crate) mod reach;
 mod remainder;
+#[cfg(feature = "controller")]
+mod sent_trees;
 pub(crate) mod steps;
 
-#[cfg(feature = "controller")]
-pub(crate) use found::stated;
 pub use found::{facts, pairing_descriptor};
+#[cfg(feature = "controller")]
+pub(crate) use found::{stated, takes_images, unstated_end};
 pub use health::HealthAdapter;
 pub use kv::{KvAdapter, KvHost, SkipReason};
 pub use kv_feed::KvFeed;
@@ -164,6 +168,8 @@ pub(crate) use kv_read::EventIndexes;
 pub use kv_tables::KvTables;
 pub use lead::{Lead, SoleLead};
 pub use loads::load_monitor;
+#[cfg(feature = "controller")]
+pub(crate) use loads::monitor_with_writer;
 pub use members::Members;
 #[cfg(feature = "in-process")]
 pub use members::{EncodeColumns, OpenAdmission};
@@ -178,13 +184,21 @@ pub use membership_writer::{
 };
 pub use object::object;
 #[cfg(feature = "controller")]
-pub(crate) use object::{dial_address, runtime};
+pub(crate) use object::{dial_address, runtime, wire_number};
+#[cfg(feature = "follower")]
+pub(crate) use objects::HeldRows;
 pub use objects::Objects;
+#[cfg(feature = "controller")]
+pub(crate) use objects::RowLent;
+#[cfg(feature = "controller")]
+pub(crate) use sent_trees::SentTrees;
 pub use steps::{
-    registrant_of, registration_into_store, removal_from_store, remover_of, DrainWorkersInStore,
-    RegistrantError, RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY,
+    registrant_of, registration_into_store, removal_from_store, remover_of, RegistrantError,
     DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
 };
+
+/// The provider name used by the host's own discovery source.
+pub const DISCOVERY: &str = "discovery";
 
 #[cfg(all(test, feature = "controller"))]
 #[path = "../tests/unit/worker_host/tests.rs"]

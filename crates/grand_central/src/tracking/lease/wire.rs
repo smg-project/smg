@@ -38,6 +38,7 @@ impl From<ReleaseReason> for proto::released::Reason {
             ReleaseReason::CommitFailed => Self::CommitFailed,
             ReleaseReason::Expired => Self::Expired,
             ReleaseReason::WorkerRemoved => Self::WorkerRemoved,
+            ReleaseReason::Preempted => Self::Preempted,
         }
     }
 }
@@ -54,5 +55,6 @@ pub(crate) fn completed(lease: LeaseId, outcome: &Outcome) -> proto::Completed {
         tokens_in: outcome.tokens_in,
         tokens_out: outcome.tokens_out,
         duration_micros: outcome.duration_micros,
+        tokens_cached: outcome.tokens_cached,
     }
 }
