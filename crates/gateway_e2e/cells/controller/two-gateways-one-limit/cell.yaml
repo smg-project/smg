@@ -1,0 +1,82 @@
+shows: Under a controller, two gateways share one worker's load limit of three sends and both shed once their combined sends reach three.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  # Wait past the 5 ms default so a busy machine does not fall back to the
+  # gateway's own engine.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # 64 decode passes of 250 ms keep the three open sends in flight (~16 s).
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Two sends via g1, then one via g2: g1 passes past half of three (the
+  # controller applies the whole limit, not share: auto), and together the
+  # two gateways reach three.
+  - send:
+      as: first
+      via: g1
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send:
+      as: second
+      via: g1
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - send:
+      as: third
+      via: g2
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  # Wait until the controller's load limit reads all three open sends on `a`.
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # Neither gateway alone sent three, yet both see the worker full and shed.
+  - send: { as: over-g2, via: g2 }
+  - send: { as: over-g1, via: g1 }
+
+expect:
+  - answers:
+      of: over-g2
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - answers:
+      of: over-g1
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - received: { a: 3 }
+  - metric:
+      of: g1
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 2
+  - metric:
+      of: g2
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 1
+  - metric:
+      of: each
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: gate }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 2

@@ -485,7 +485,6 @@ impl SendStep {
         filled: &impl Fn(&str, bool) -> Result<()>,
     ) -> Result<()> {
         let unsupported = first_written([
-            (self.via.is_some(), "`send.via`"),
             (self.cancel.is_some(), "`send.cancel`"),
             (self.ends.is_some(), "`send.ends`"),
             (
@@ -496,6 +495,14 @@ impl SendStep {
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
         }
+        ensure!(
+            self.via != Some(None),
+            "`send.via` is null: name a gateway, or leave the key out"
+        );
+        ensure!(
+            self.to.is_none() || self.via.is_none(),
+            "a send states `to` or `via`, not both"
+        );
         ensure!(self.count >= 1, "a send of no request");
         if let Some(worker) = &self.to {
             known(worker)?;
