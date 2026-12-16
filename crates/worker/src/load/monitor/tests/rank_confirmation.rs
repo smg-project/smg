@@ -1036,37 +1036,37 @@ async fn rank_width_an_unprofiled_conflict_keeps_the_confirming_push() {
 
 #[tokio::test]
 async fn rank_width_arrival_jitter_cannot_keep_resetting_the_cutoff() {
-    let (monitor, w) = rank_monitor("grpc://jittered-stream:9000");
-    let t = Instant::now();
-    let poll = poll_with_slots(&[(0, 1000)], 1, 16);
-    polled_at(&monitor, &w, t, poll);
-    let mut record = rank_push(2, 4);
-    record.age = Duration::from_secs(2);
-    let interval = Duration::from_secs(1);
-    for i in 0..=6 {
-        let tick = t + Duration::from_secs(i);
-        let delay = Duration::from_millis(if i % 2 == 0 { 700 } else { 30 });
-        for rank in [0, 1] {
-            monitor.apply_pushed_load(&w, rank, &record, tick + delay);
+    for fallback in [
+        poll_response(&[(0, 0)], 2, false),
+        poll_response(&[(0, 0), (1, 0)], 2, true),
+    ] {
+        let (monitor, w) = rank_monitor("grpc://jittered-stream:9000");
+        let t = Instant::now();
+        let poll = poll_with_slots(&[(0, 1000)], 1, 16);
+        polled_at(&monitor, &w, t, poll);
+        let mut record = rank_push(2, 4);
+        record.age = Duration::from_secs(2);
+        let interval = Duration::from_secs(1);
+        for i in 0..=6 {
+            let tick = t + Duration::from_secs(i);
+            let delay = Duration::from_millis(if i % 2 == 0 { 700 } else { 30 });
+            for rank in [0, 1] {
+                monitor.apply_pushed_load(&w, rank, &record, tick + delay);
+            }
+            monitor.flush_pushed();
+            let mode = monitor.poll_mode_for(&w, tick + interval, interval);
+            if i == 1 {
+                // The second batch advances only 330 ms. Confirm that this
+                // short step triggers fallback before testing recovery.
+                assert_eq!(mode, PollMode::Fallback);
+                assert_eq!(w.max_running_requests(), Some(16));
+            }
+            if mode == PollMode::Fallback {
+                polled_at(&monitor, &w, tick + interval, fallback.clone());
+            }
         }
-        monitor.flush_pushed();
-        let mode = monitor.poll_mode_for(&w, tick + interval, interval);
-        if i == 1 {
-            // The second batch advances only 330 ms. Confirm that this
-            // short step triggers fallback before testing recovery.
-            assert_eq!(mode, PollMode::Fallback);
-            assert_eq!(w.max_running_requests(), Some(16));
-        }
-        if mode == PollMode::Fallback {
-            polled_at(
-                &monitor,
-                &w,
-                tick + interval,
-                poll_response(&[(0, 0)], 2, false),
-            );
-        }
+        assert_eq!(w.max_running_requests(), Some(8));
     }
-    assert_eq!(w.max_running_requests(), Some(8));
 }
 
 #[tokio::test]
@@ -1341,4 +1341,37 @@ async fn rank_width_corroborates_a_legacy_push_during_a_shrink() {
         Some(1),
         "subsequent legacy pushes must remain verified 1/1 after authoritative shrink"
     );
+}
+
+#[tokio::test]
+async fn rank_width_omitted_push_prevents_a_premature_remap() {
+    let (monitor, w) = rank_monitor("grpc://omission-keeps-push:9000");
+    let t = Instant::now();
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let mut swap = poll_with_slots(&[(1, 1000)], 1, 16);
+    swap.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t + Duration::from_secs(1), swap);
+    let interval = Duration::from_secs(1);
+    for i in 2..=6 {
+        let tick = t + Duration::from_secs(i);
+        let fallback = i == 2 || monitor.poll_mode_for(&w, tick, interval) == PollMode::Fallback;
+        for rank in [0, 1] {
+            let mut record = rank_push(2, 4);
+            if rank == 0 {
+                record.age = interval;
+            }
+            monitor.apply_pushed_load(&w, rank, &record, tick + Duration::from_millis(30));
+        }
+        if fallback {
+            polled_between(
+                &monitor,
+                &w,
+                (tick, tick + Duration::from_millis(40)),
+                poll_with_slots(&[(0, 1000)], 1, 16),
+            );
+        } else {
+            monitor.flush_pushed();
+        }
+    }
+    assert_eq!(w.max_running_requests(), Some(8));
 }

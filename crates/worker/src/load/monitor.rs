@@ -2763,9 +2763,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     if !load.loads.is_empty() {
                         self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
                         if let Some(file) = file.as_deref_mut() {
-                            if load.lists_every_rank() {
+                            if load.verified_dp_rank_count().is_some() {
                                 file.confirmation = Confirmation::Idle;
-                            } else if (merged.pushed > 0 || merged.replaced_push)
+                            } else if !load.lists_every_rank()
+                                && (merged.pushed > 0 || merged.replaced_push)
                                 && matches!(file.confirmation, Confirmation::Idle)
                             {
                                 // A rejected merge does not grant a replayed
