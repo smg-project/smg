@@ -522,7 +522,7 @@ pub fn reasoning_starts_in_prefill(
 }
 
 /// `reasoning_starts_in_prefill` for a chat request, without its rendered
-/// prompt (the Go binding): a trailing assistant message is taken to be
+/// prompt: a trailing assistant message is taken to be
 /// continued whenever the request asks for it, and the generation header to
 /// be rendered unless the request asks for none. The gateway decides from the
 /// rendered prompt with `chat_reasoning_starts_in_rendered_prefill`.

@@ -36,7 +36,7 @@ test('monitors interfaces and policy, without treating test and documentation ed
   assert.ok(apiPath('scripts/api_review.cjs'));
   assert.ok(apiPath('crates/grand_central/contracts/smg-policy.wit.in'));
   assert.ok(apiPath('crates/wasm/src/interface/spec.wit'));
-  assert.equal(apiPath('bindings/golang/client_test.go'), false);
+  assert.equal(apiPath('model_gateway/src/routers/grpc/common/stages/worker_selection/tests/hints.rs'), false);
   assert.equal(apiPath('model_gateway/tests/api/chat.rs'), false);
   assert.equal(apiPath('bindings/python/README.md'), false);
   assert.equal(apiPath('crates/kv_index/src/lib.rs'), false);
