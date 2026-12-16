@@ -5836,6 +5836,7 @@ fn a_thread_that_has_cleared_takes_what_the_threads_have_merged() {
         0,
         "post-clear learned batch takes Empty -> fresh_vacancy without re-probing packed"
     );
+    assert_eq!(cache.packed.probed_inserts, 0);
     assert_eq!(cache.asked, 3);
     assert_eq!(cache.of_use, 2);
     let mut hit_kept = Vec::new();
