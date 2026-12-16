@@ -752,15 +752,16 @@ def _gateway_listener_ports(args: argparse.Namespace) -> frozenset[int]:
 
 
 # A port in a worker option's address value: "host:N", "tcp://*:N", also
-# inside a JSON value. A colon followed by a number that is no port only
-# costs the allocator a candidate.
+# inside a JSON value.
 _ADDRESS_PORT = re.compile(r":(\d{1,5})(?![\w.:])")
 
 
-def _worker_option_ports(backend_args: list[str]) -> frozenset[int]:
-    """The ports the user's worker options name: the value of a ``--*-port``
-    flag and the port of an address. They cover the worker's own listeners
-    (a disaggregation bootstrap server, a KV event publisher)."""
+def _worker_listener_ports(backend: str, backend_args: list[str]) -> frozenset[int]:
+    """The ports the worker's own listeners may bind: the value of a
+    ``--*-port`` option, the port of an address in an option (a disaggregation
+    bootstrap server, a KV event publisher), and the gRPC servicer's metrics
+    port from the environment the worker inherits. A value read as a port
+    though it is none only costs the allocator a candidate."""
     values = [
         value for flag, value in zip(backend_args, backend_args[1:]) if flag.endswith("-port")
     ]
@@ -769,6 +770,8 @@ def _worker_option_ports(backend_args: list[str]) -> frozenset[int]:
         if has_value and flag.endswith("-port"):
             values.append(value)
         values.extend(_ADDRESS_PORT.findall(arg))
+    # METRICS_PORT_ENV of each engine in grpc_servicer/smg_grpc_servicer.
+    values.append(os.environ.get(f"SMG_{backend.upper()}_SERVICER_METRICS_PORT", "").strip())
     return frozenset(int(value) for value in values if value.isdigit() and 0 < int(value) <= 65535)
 
 
@@ -811,9 +814,13 @@ def _find_available_ports(
 
 def _is_ipc_socket_free(path: str) -> bool:
     """Return True if no listener holds the ipc socket file *path*: it is
-    absent, or refuses a connection as a dead gateway's leftover does. Any
-    other outcome leaves it to its holder, as the gateway's own sweep does."""
-    if not os.path.lexists(path):
+    absent, or a socket refusing a connection as a dead gateway's leftover
+    does. Any other outcome leaves it to its holder, as the gateway's own
+    sweep does."""
+    try:
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            return False  # the gateway's sweep unlinks nothing here but a socket
+    except OSError:
         return True
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(1.0)
@@ -1354,7 +1361,8 @@ class ServeOrchestrator:
         ports = _find_available_ports(
             self.args.worker_base_port,
             self.args.data_parallel_size,
-            reserved=_gateway_listener_ports(self.args) | _worker_option_ports(self.backend_args),
+            reserved=_gateway_listener_ports(self.args)
+            | _worker_listener_ports(self.backend, self.backend_args),
             command_ports=lambda port: self.launcher.command_ports(self.args, port),
             ipc_sockets=lambda port: self.launcher.command_ipc_sockets(self.args, port),
         )
@@ -1400,6 +1408,7 @@ class ServeOrchestrator:
         router_args.port = self.args.port
         router_args.worker_urls = worker_urls
         if (file_key := getattr(self.args, "router_api_key_from_file", None)) is not None:
+            assert router_args.api_key_file is not None  # file_key was read from it
             router_args.api_key, router_args.api_key_file = _gateway_key_for_keyed_workers(
                 router_args.api_key_file, file_key, _http_worker_keys(self.args)
             )

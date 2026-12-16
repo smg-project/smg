@@ -1985,6 +1985,16 @@ class TestFindAvailablePorts:
             listener.close()
             assert _is_ipc_socket_free(path)
 
+    def test_ipc_socket_path_holding_no_socket_is_not_free(self):
+        """The gateway refuses to unlink anything but a socket at its ipc path."""
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            regular_file = os.path.join(directory, "f")
+            open(regular_file, "w").close()
+            dangling_link = os.path.join(directory, "l")
+            os.symlink(os.path.join(directory, "absent"), dangling_link)
+            for path in (regular_file, directory, dangling_link):
+                assert not _is_ipc_socket_free(path), path
+
 
 class TestIsPortAvailable:
     """Test _is_port_available socket check."""
@@ -2415,6 +2425,7 @@ class TestServeOrchestrator:
         orch = ServeOrchestrator(backend, args, [])
         with (
             patch("smg.serve._is_port_available", side_effect=lambda port: port not in busy),
+            patch("smg.serve._is_ipc_socket_free", return_value=True),
             patch("smg.serve.random.randint", return_value=1),
             patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
         ):
@@ -2422,31 +2433,50 @@ class TestServeOrchestrator:
         assert [port for _, port in orch.workers] == worker_ports
 
     @pytest.mark.parametrize(
-        ("backend", "worker_args"),
+        ("backend", "mode", "worker_args", "environ", "worker_ports"),
         [
             # The store port of TokenSpeed's worker on 31000 is 31233; its handshake is 25567.
-            ("tokenspeed", ["--kv-events-config", '{"endpoint":"tcp://*:31233"}']),
-            ("tokenspeed", ["--some-port=31233"]),
-            ("sglang", ["--disaggregation-bootstrap-port", "25567"]),
-            ("sglang", ["--dist-init-addr", "127.0.0.1:31000"]),
+            (
+                "tokenspeed",
+                "zmq",
+                ["--kv-events-config", '{"endpoint":"tcp://*:31233"}'],
+                {},
+                [31001],
+            ),
+            ("tokenspeed", "zmq", ["--some-port=31233"], {}, [31001]),
+            ("sglang", "zmq", ["--disaggregation-bootstrap-port", "25567"], {}, [31001]),
+            ("sglang", "zmq", ["--dist-init-addr", "127.0.0.1:31000"], {}, [31001]),
+            ("sglang", "grpc", [], {"SMG_SGLANG_SERVICER_METRICS_PORT": "31000"}, [31001]),
+            ("trtllm", "grpc", [], {"SMG_TRTLLM_SERVICER_METRICS_PORT": "31000"}, [31001]),
+            # A value read as a port though it is none only skips a candidate.
+            (
+                "vllm",
+                "grpc",
+                ["--served-model-name", "checkpoint:31000"],
+                {"SMG_VLLM_SERVICER_METRICS_PORT": "31001"},
+                [31002],
+            ),
         ],
     )
-    def test_launch_workers_takes_no_port_the_workers_own_options_name(
-        self, backend, worker_args, monkeypatch
+    def test_launch_workers_takes_no_port_a_listener_of_the_worker_holds(
+        self, backend, mode, worker_args, environ, worker_ports, monkeypatch
     ):
-        """A port the worker listens on by its user's options is not one the launcher derives."""
+        """No port a worker's options or environment give its own listeners is a worker's port."""
         monkeypatch.setattr("smg.serve._ZMQ_SOCKET_DIR", "/tmp/smg-zmq-test")
+        for name, value in environ.items():
+            monkeypatch.setenv(name, value)
         args = _make_args(
-            backend=backend, connection_mode="zmq", worker_base_port=31000, data_parallel_size=1
+            backend=backend, connection_mode=mode, worker_base_port=31000, data_parallel_size=1
         )
         orch = ServeOrchestrator(backend, args, worker_args)
         with (
             patch("smg.serve._is_port_available", return_value=True),
             patch("smg.serve._is_ipc_socket_free", return_value=True),
+            patch("smg.serve.random.randint", return_value=1),
             patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
         ):
             orch._launch_workers()
-        assert [port for _, port in orch.workers] == [31001]
+        assert [port for _, port in orch.workers] == worker_ports
 
     @pytest.mark.parametrize(
         ("backend", "mode"),
