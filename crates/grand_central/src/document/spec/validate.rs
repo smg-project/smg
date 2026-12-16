@@ -26,6 +26,8 @@ use super::{
     MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS, MAX_SIGNAL_NAME,
     MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
+#[cfg(feature = "in-process")]
+use super::{FilterSpec, PickSpec, ScoreSpec, FILTERS, PICKERS, SCORERS};
 use crate::{
     document::{Build, BuildFor},
     engine::{
@@ -3110,23 +3112,20 @@ impl PolicySpec {
         if let Some(admitted) = admitted {
             engine.admit(admitted);
         }
-        // The table of priorities and tenants' words, under a document that
-        // states a priority (`tenants`, `view.priority`) or matches one, or
-        // whose admission with a load limit has a reader of the band: its
-        // queue, a plugin, or a controller holding requests (a host that
-        // counts no worker load of its own). Elsewhere nothing reads a band:
-        // the engine holds no table, and a request pays one test for it.
+        // Build the priority table when the document states a priority (`tenants`
+        // or `view.priority`), matches one, queues requests, or combines load limits
+        // with a plugin, a host-added stage or a controller-backed host.
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
             let states = states || !super::is_default(&self.view.priority);
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
-            let controller_holds = catalog.holds_requests() && !catalog.counts_worker_load();
-            let shown = !self.plugins.is_empty() || controller_holds;
-            let read = engine
-                .admitted()
-                .is_some_and(|on| on.queues_requests() || (shown && on.has_load_limits()));
-            if states || read || self.bindings.iter().any(matched) {
+            let holds = engine.admitted().is_some_and(|on| {
+                on.queues_requests()
+                    || (on.has_load_limits()
+                        && (uses_added_stage(&self.profiles) || catalog.asks_controller()))
+            });
+            if states || holds || self.bindings.iter().any(matched) {
                 // The table's header is read from here on: a name that the
                 // host keeps to itself is refused where a document reads
                 // it, and under no other document.
@@ -3254,6 +3253,25 @@ impl PolicySpec {
         }
         Ok((engine, depth, signal_columns))
     }
+}
+
+#[cfg(feature = "in-process")]
+fn uses_added_stage(profiles: &BTreeMap<String, ProfileSpec>) -> bool {
+    profiles.values().any(|profile| {
+        profile.filter.iter().any(|stage| match stage {
+            FilterSpec::Name(name) => !FILTERS.contains(&name.as_str()),
+            FilterSpec::Params(_) => false,
+            FilterSpec::Added { .. } => true,
+        }) || profile.score.iter().any(|stage| match stage {
+            ScoreSpec::Name(name) => !SCORERS.contains(&name.as_str()),
+            ScoreSpec::Params(_) => false,
+            ScoreSpec::Added { .. } => true,
+        }) || match &profile.pick {
+            PickSpec::Name(name) => !PICKERS.contains(&name.as_str()),
+            PickSpec::Params(_) => false,
+            PickSpec::Added { .. } => true,
+        }
+    })
 }
 
 #[cfg(test)]

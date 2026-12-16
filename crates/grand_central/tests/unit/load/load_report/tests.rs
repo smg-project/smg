@@ -101,7 +101,11 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
             rank.dp_rank = id;
         }
         assert_eq!(report_samples(&report, at, &mut samples), step == 0);
-        let expected = order.map(|id| ReportSample::Rank { id, at: None });
+        let expected = order.map(|id| ReportSample::Rank {
+            id,
+            at: None,
+            excluded: false,
+        });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
         assert!(!report_samples(&report, at, &mut samples));
@@ -593,4 +597,20 @@ fn a_rank_a_newer_poll_left_out_states_no_signal_value() {
         let made = made(&report(ranks.collect()), &columns, received);
         assert_eq!(!made.is_empty(), valued, "{left_out:?}");
     }
+}
+
+#[test]
+fn report_samples_notices_a_verdict_exclusion_change() {
+    let at = Instant::now();
+    let mut live = rank(0, 8, 0.5, 0.0, None);
+    live.sampled_at = Some(at);
+    let mut excluded = live.clone();
+    excluded.verdict_excluded = true;
+    let mut previous = Vec::new();
+    assert!(report_samples(&report(vec![live]), at, &mut previous));
+    assert!(
+        report_samples(&report(vec![excluded.clone()]), at, &mut previous),
+        "flipping verdict_excluded changes the sample"
+    );
+    assert!(!report_samples(&report(vec![excluded]), at, &mut previous));
 }

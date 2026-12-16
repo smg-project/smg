@@ -541,6 +541,32 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unflushed_push_omitted_by_a_partial_poll_carries_its_exclusion() {
+    let now = time::Instant::now().into_std();
+    let before = now - Duration::from_millis(1);
+    let (registry, monitor) = build_monitor();
+    let worker = overload_worker("http://w:1");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    for idle in 0..2 {
+        monitor.apply_pushed_load(&worker, idle, &pushed(0), before - Duration::from_millis(1));
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 1, &PushedRecord::requests(0, 8), before);
+    let mut partial = answer_of(0, 0);
+    partial.dp_rank_count = 2;
+    let members = std::slice::from_ref(&worker);
+    finish_poll(&monitor, open_poll(&monitor, members, now, Some(partial))).await;
+    let snapshot = monitor.load_snapshot();
+    let report = snapshot.get(worker.url()).expect("published");
+    let marks: Vec<_> = report
+        .loads
+        .iter()
+        .map(|row| (row.dp_rank, row.num_waiting_reqs, row.verdict_excluded))
+        .collect();
+    assert_eq!(marks, [(0, 0, false), (1, 8, true)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn replaying_a_push_preserves_the_engines_wedged_veto() {
     let now = time::Instant::now().into_std();
     let later = now + Duration::from_millis(1);

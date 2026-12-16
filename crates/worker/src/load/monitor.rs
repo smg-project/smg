@@ -9492,6 +9492,13 @@ mod native_loads_tests {
             !w.is_overloaded(),
             "idle sibling must not resurrect stale pre-poll veto"
         );
+        let _ = mon
+            .load_state
+            .publish(vec![(Arc::clone(&w), LoadOutcome::Failed)]);
+        assert!(
+            mon.load_snapshot().report_or_kept(w.url()).is_none(),
+            "failed poll must not keep an excluded busy rank for scoring"
+        );
         mon.apply_pushed_load(&w, 0, &hot, t0 + Duration::from_secs(3));
         assert!(w.is_overloaded(), "fresh rank 0 restores veto");
 
