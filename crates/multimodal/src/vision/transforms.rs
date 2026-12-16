@@ -10829,22 +10829,26 @@ mod tests {
     }
 
     /// Degenerate inputs (0 columns, 0 rows, 1 column, 1 row, target 1 column,
-    /// `out_w = 1..=4` at `G >= 7`, and zero-tap windows) through every width
-    /// resize entry into dirty (`0xA5`) destinations match the portable/i64
-    /// reference byte-for-byte.
+    /// `out_w = 1..=4` at `G >= 7`) through every width resize entry into dirty
+    /// (`0xA5`) destinations match the independent `i64` reference
+    /// (`per_sample_reference_channels`) byte-for-byte on non-empty shapes,
+    /// zero-fill empty sources, and reject empty raw-RGB inputs; synthetic
+    /// zero-tap windows in a `G >= 7` band match `WidthPass::Portable` under
+    /// the forced AVX2 pass.
     #[test]
     fn whole_tap_width_pass_degenerate_inputs_match_reference() {
         // The AVX-512 height pass (not part of the width pass under test)
-        // subtracts from a window's tap count before it tests for an empty
-        // window, which overflows in a debug build: a source of no rows
+        // takes a window's last row as `start + n - 1` with no test for an
+        // empty window, which overflows in a debug build: a source of no rows
         // resized to a row is left out on a host that takes that pass.
         #[cfg(target_arch = "x86_64")]
         let native_height_takes_empty_windows = !avx512::detected();
         #[cfg(not(target_arch = "x86_64"))]
         let native_height_takes_empty_windows = true;
 
-        // 1. Public & crate Pillow resize entries on 0-column, 0-row, 1-column,
-        //    1-row, and narrow >150:1 whole-tap images with dirty destinations.
+        // 1. Public & crate Pillow/Torch resize entries on 0-column, 0-row,
+        //    1-column, 1-row, and narrow >150:1 whole-tap images with dirty
+        //    destinations, checked byte-for-byte against the `i64` reference.
         for &(in_w, in_h, out_w, out_h) in &[
             (0_u32, 4, 1, 4),
             (0, 4, 4, 4),
@@ -10861,12 +10865,18 @@ mod tests {
             (1600, 1, 2, 1),
             (1600, 2, 3, 2),
         ] {
-            if in_h == 0 && out_h > 0 && !native_height_takes_empty_windows {
-                continue;
-            }
             let raw: Vec<u8> = (0..(in_w as usize) * (in_h as usize) * 3)
                 .map(|i| ((i * 37 + 11) & 0xff) as u8)
                 .collect();
+            let nonempty = in_w > 0 && in_h > 0 && out_w > 0 && out_h > 0;
+            if !nonempty {
+                assert!(resize_bicubic_torch_aa_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+                assert!(resize_bicubic_pil_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+                assert!(resize_bilinear_pil_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+            }
+            if in_h == 0 && out_h > 0 && !native_height_takes_empty_windows {
+                continue;
+            }
             let img = DynamicImage::ImageRgb8(RgbImage::from_raw(in_w, in_h, raw.clone()).unwrap());
             let mut dirty = vec![0xA5_u8; (out_w as usize) * (out_h as usize) * 3];
             resize_bilinear_pil_pooled_into(&img, out_w, out_h, &mut dirty);
@@ -10884,37 +10894,123 @@ mod tests {
                 assert!(bic.iter().all(|&b| b == 0), "bic nonzero on empty src");
                 assert!(lan.iter().all(|&b| b == 0), "lan nonzero on empty src");
             }
-            if in_w > 0 && in_h > 0 && out_w > 0 && out_h > 0 {
+            if nonempty {
+                let (iw, ih, ow, oh) =
+                    (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
+                let ref_bil = per_sample_reference_channels::<3>(
+                    &raw,
+                    iw,
+                    ih,
+                    ow,
+                    oh,
+                    PilResizeFilter::Bilinear,
+                    KernelQuantization::Pillow,
+                );
+                let ref_bic = per_sample_reference_channels::<3>(
+                    &raw,
+                    iw,
+                    ih,
+                    ow,
+                    oh,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::Pillow,
+                );
+                let ref_lan = per_sample_reference_channels::<3>(
+                    &raw,
+                    iw,
+                    ih,
+                    ow,
+                    oh,
+                    PilResizeFilter::Lanczos,
+                    KernelQuantization::Pillow,
+                );
+                let ref_torch_bic = per_sample_reference_channels::<3>(
+                    &raw,
+                    iw,
+                    ih,
+                    ow,
+                    oh,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let ref_torch_bil = per_sample_reference_channels::<3>(
+                    &raw,
+                    iw,
+                    ih,
+                    ow,
+                    oh,
+                    PilResizeFilter::Bilinear,
+                    KernelQuantization::TorchUint8,
+                );
+                assert_eq!(bil, ref_bil, "pil bilinear {in_w}x{in_h}->{out_w}x{out_h}");
+                assert_eq!(bic, ref_bic, "pil bicubic {in_w}x{in_h}->{out_w}x{out_h}");
+                assert_eq!(lan, ref_lan, "pil lanczos {in_w}x{in_h}->{out_w}x{out_h}");
                 assert_eq!(
                     resize_bicubic_pil_rgb(&raw, in_w, in_h, out_w, out_h)
                         .unwrap()
                         .into_raw(),
-                    bic
+                    ref_bic
                 );
                 assert_eq!(
                     resize_bilinear_pil_rgb(&raw, in_w, in_h, out_w, out_h)
                         .unwrap()
                         .into_raw(),
-                    bil
+                    ref_bil
                 );
                 let torch_fresh = resize_bicubic_torch_aa_rgb(&raw, in_w, in_h, out_w, out_h)
                     .unwrap()
                     .into_raw();
+                assert_eq!(
+                    torch_fresh, ref_torch_bic,
+                    "torch bicubic {in_w}x{in_h}->{out_w}x{out_h}"
+                );
                 let torch_pooled = resize_bicubic_torch_aa_pooled(&img, out_w, out_h).into_bytes();
-                assert_eq!(torch_pooled, torch_fresh);
+                assert_eq!(torch_pooled, ref_torch_bic);
                 let bil_bytes = resize_bilinear_torch_aa_rgb_bytes(&raw, in_w, in_h, out_w, out_h);
-                assert_eq!(bil_bytes.len(), torch_fresh.len());
-                let raw4: Vec<u8> = (0..(in_w as usize) * (in_h as usize) * 4)
+                assert_eq!(
+                    bil_bytes, ref_torch_bil,
+                    "torch bilinear {in_w}x{in_h}->{out_w}x{out_h}"
+                );
+                let raw4: Vec<u8> = (0..iw * ih * 4)
                     .map(|i| ((i * 29 + 3) & 0xff) as u8)
                     .collect();
+                let ref_rgba = if (in_w, in_h) == (out_w, out_h) {
+                    raw4.clone()
+                } else {
+                    let premul: Vec<u8> = raw4
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .flat_map(|&[r, g, b, a]| {
+                            [mul_div_255(r, a), mul_div_255(g, a), mul_div_255(b, a), a]
+                        })
+                        .collect();
+                    let mut out = per_sample_reference_channels::<4>(
+                        &premul,
+                        iw,
+                        ih,
+                        ow,
+                        oh,
+                        PilResizeFilter::Bicubic,
+                        KernelQuantization::Pillow,
+                    );
+                    for px in out.as_chunks_mut::<4>().0 {
+                        let a = u32::from(px[3]);
+                        if a != 0 && a != 255 {
+                            for v in &mut px[..3] {
+                                *v = (255 * u32::from(*v) / a).min(255) as u8;
+                            }
+                        }
+                    }
+                    out
+                };
                 let rgba =
                     DynamicImage::ImageRgba8(image::RgbaImage::from_raw(in_w, in_h, raw4).unwrap());
                 let rgba_out = resize_bicubic_pil_rgba(&rgba, out_w, out_h).into_raw();
-                assert_eq!(rgba_out.len(), (out_w as usize) * (out_h as usize) * 4);
-            } else {
-                assert!(resize_bicubic_torch_aa_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
-                assert!(resize_bicubic_pil_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
-                assert!(resize_bilinear_pil_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+                assert_eq!(
+                    rgba_out, ref_rgba,
+                    "pil rgba bicubic {in_w}x{in_h}->{out_w}x{out_h}"
+                );
             }
         }
 
@@ -10958,7 +11054,8 @@ mod tests {
     /// Isolated pool reuse with a dirty (`0xA5`-filled) kept buffer of the
     /// target's size class verifies address reuse and exact overwrite across
     /// long whole-tap windows, alongside forced `WidthPass::Avx2` and native
-    /// 8- and 32-thread concurrency checks against the `i64` reference.
+    /// 8- and 32-thread concurrency checks against `WidthPass::Portable`
+    /// (32-bit fixed-point arithmetic).
     #[test]
     fn whole_tap_long_window_reuses_4k_pool_and_matches_under_8_and_32_threads() {
         let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
