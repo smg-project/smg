@@ -497,15 +497,17 @@ impl PrefillCandidateError for PairFailure {
     }
 }
 
-/// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
+/// An encoder can saturate before the pair is checked. The 503 built for
+/// it counts a shed, unless a side of the pair is refused whole
+/// ([`Self::Saturated`]).
 pub(crate) enum EngineMiss {
     Pair(Box<PairFailure>),
     /// The engine shed the request as saturated. The role is the side of
     /// the pair whose every worker the request may use is refused by its
     /// certificate, where there is one ([`saturated_encode`]). That side
     /// is no overload: it is answered [`no_trusted_workers`], and no shed
-    /// is counted. The route reads the miss behind the gaps that no retry
-    /// mends.
+    /// is counted. The route reads the miss behind the partition gap,
+    /// which no retry mends.
     Saturated(Option<WorkerRole>),
 }
 
@@ -4537,9 +4539,9 @@ fn refused_side(
 /// the pair refused whole by its certificate is no overload, as for a
 /// request with no items ([`pair_unplaced`]): the miss names that side
 /// ([`EngineMiss::Saturated`]). It is the route's to answer, as every
-/// other such miss is. The route knows the gaps that no retry mends, and
-/// answers them first: the request's filter holds a worker to less than
-/// the request asks, so a side found refused whole here may hold no worker
+/// other such miss is. The route answers the partition gap first, which
+/// no retry mends: the request's filter holds a worker to less than the
+/// request asks, so a side found refused whole here may hold no worker
 /// that serves the request at all. Cold and never inlined, so a placed
 /// request's path holds none of it.
 #[cold]
