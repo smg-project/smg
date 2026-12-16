@@ -2802,3 +2802,224 @@ fn hostile_shared_long_replacement_admission_is_bounded() {
     assert!(!encoder.admitted.keeps_two_byte(0xC3, 0xA9));
     assert!(!encoder.admitted.keeps_punct(0x80, 0x94));
 }
+
+/// Checks `Admitted::keeps_cjk`, zero-copy borrowing in `normalized()`,
+/// `prefix_end` backup before joining marks, `U+3000` and kana voicing marks
+/// (`U+3099`/`U+309A`), rewritten ideographs (`U+4E00`, `U+4E2D`, `U+9FFF`),
+/// range borders (`U+4DFF`, `U+A000`), corrupt entries inside `0xE4..=0xE9`,
+/// and bounded replacement reads on hostile long ideograph replacements.
+#[test]
+fn unchanged_cjk_zero_copy_and_rewritten_ideographs_match_library() {
+    // 1. NFKC-like map: U+3000 -> " ", U+309B -> " \u{3099}", voicing mark
+    //    composition (か + U+3099 -> が, は + U+309A -> ぱ), U+4DFF (just
+    //    below U+4E00) rewritten, and ideographs U+4E00..=U+9FFF untouched.
+    let nfkc_like = json!(character_map(&[
+        ("\u{3000}", " "),
+        ("\u{309b}", " \u{3099}"),
+        ("\u{304b}\u{3099}", "\u{304c}"),
+        ("\u{306f}\u{309a}", "\u{3071}"),
+        ("\u{30ab}\u{3099}", "\u{30ac}"),
+        ("\u{30cf}\u{309a}", "\u{30d1}"),
+        ("\u{4e2d}\u{301}", "JOINED"),
+        ("\u{304b}\u{301}", "KA"),
+        ("\u{4dff}", "HEX"),
+        ("\u{a000}", "YI"),
+        ("\n", " "),
+    ]));
+    let (enc, map) = with_map(&nfkc_like);
+    assert!(enc.admitted.cjk_ideographs_unchanged);
+    assert!(
+        !enc.admitted.keeps_cjk(0xE3, 0x80, 0x80),
+        "U+3000 rewritten"
+    );
+    assert!(
+        !enc.admitted.keeps_cjk(0xE3, 0x82, 0x9B),
+        "U+309B rewritten"
+    );
+    assert!(!enc.admitted.keeps_cjk(0xE3, 0x82, 0x99), "U+3099 Extend");
+    assert!(!enc.admitted.keeps_cjk(0xE3, 0x82, 0x9A), "U+309A Extend");
+    assert!(enc.admitted.keeps_cjk(0xE3, 0x80, 0x82), "U+3002 unchanged");
+    assert!(enc.admitted.keeps_cjk(0xE3, 0x81, 0x8B), "U+304B unchanged");
+    assert!(enc.admitted.keeps_cjk(0xE4, 0xB8, 0x80), "U+4E00 unchanged");
+    assert!(enc.admitted.keeps_cjk(0xE9, 0xBF, 0xBF), "U+9FFF unchanged");
+    assert!(!enc.admitted.keeps_cjk(0xE4, 0xB7, 0xBF), "U+4DFF outside");
+
+    // Zero-copy borrowing on unchanged text across ASCII, 2-byte, punct, kana,
+    // CJK punctuation, and CJK ideographs.
+    let mut out = String::new();
+    for unchanged in [
+        "hello world",
+        "caf\u{e9} \u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{645}\u{631}\u{62d}\u{628}\u{627}",
+        "\u{201c}\u{4e2d}\u{6587}\u{2014}\u{65e5}\u{672c}\u{8a9e}\u{3001}\u{3072}\u{3089}\u{304c}\u{306a}\u{30fb}\u{30ab}\u{30bf}\u{30ab}\u{30ca}\u{3002}\u{201d}",
+        "\u{4e00}\u{4e2d}\u{9fff}",
+    ] {
+        out.clear();
+        let got = enc.normalized(&map, unchanged, &mut out);
+        assert_eq!(got, map.normalize_string(unchanged));
+        assert!(
+            std::ptr::eq(got.as_ptr(), unchanged.as_ptr()),
+            "unchanged text must be borrowed zero-copy: {unchanged:?}"
+        );
+        assert!(out.is_empty());
+    }
+
+    // Rewritten/excluded characters, kana + voicing marks (both at start and
+    // after a long unchanged CJK prefix so `prefix_end` backs up 3 bytes),
+    // combining marks, ZWJ, variation selectors, and range borders must match
+    // the library and copy into `out`.
+    for changed in [
+        "\u{3000}",
+        "\u{4e2d}\u{3000}\u{6587}",
+        "\u{304b}\u{3099}",
+        "\u{4e2d}\u{6587}\u{304b}\u{3099}\u{65e5}\u{672c}",
+        "\u{4e2d}\u{6587}\u{306f}\u{309a}\u{3002}",
+        "\u{30ab}\u{3099}\u{30cf}\u{309a}",
+        "\u{4e2d}\u{309b}\u{6587}",
+        "\u{4e2d}\u{4dff}\u{6587}",
+        "\u{4e2d}\u{a000}\u{6587}",
+        "\u{4e2d}\u{301}",
+        "\u{6587}\u{4e2d}\u{301}",
+        "\u{4e2d}\u{304b}\u{301}\u{6587}",
+        "\u{4e2d}\u{200d}\u{6587}",
+        "\u{4e2d}\u{fe0f}",
+        "\u{4e2d}\n\u{6587}",
+        "abc\u{304b}\u{3099}def",
+    ] {
+        out.clear();
+        let got = enc.normalized(&map, changed, &mut out);
+        let want = map.normalize_string(changed);
+        assert_eq!(got, want, "mismatch on {changed:?}");
+        assert!(
+            !std::ptr::eq(got.as_ptr(), changed.as_ptr()),
+            "changed/excluded text must not borrow raw input: {changed:?}"
+        );
+    }
+
+    // 2. Every U+3000..=U+30FF scalar alone and beside combining mark, ZWJ,
+    //    variation selector, and kana voicing marks matches the library.
+    let marks = [
+        "", "a", "\u{301}", "\u{200d}", "\u{fe0f}", "\u{3099}", "\u{309a}",
+    ];
+    for code in 0x3000u32..=0x30FF {
+        let c = char::from_u32(code).expect("scalar");
+        for mark in marks {
+            let sample = format!("\u{4e2d}{c}{mark}\u{6587}");
+            let got = enc.normalized(&map, &sample, &mut out);
+            assert_eq!(
+                got,
+                map.normalize_string(&sample),
+                "U+{code:04X} + {mark:?}"
+            );
+        }
+    }
+
+    // 3. Rewritten CJK Unified Ideographs at the lowest (U+4E00), middle
+    //    (U+4E2D), and highest (U+9FFF) code points clear
+    //    `cjk_ideographs_unchanged` and match the library; an identity-mapped
+    //    ideograph keeps `cjk_ideographs_unchanged == true`.
+    for (key, rep, expect_unchanged) in [
+        ("\u{4e00}", "ONE", false),
+        ("\u{4e2d}", "MID", false),
+        ("\u{9fff}", "END", false),
+        ("\u{4e2d}", "\u{4e2d}", true),
+    ] {
+        let cmap = json!(character_map(&[(key, rep)]));
+        let (re_enc, re_map) = with_map(&cmap);
+        assert_eq!(
+            re_enc.admitted.cjk_ideographs_unchanged, expect_unchanged,
+            "key={key:?} rep={rep:?}"
+        );
+        let sample = format!("a\u{4e00}{key}\u{9fff}b");
+        let got = re_enc.normalized(&re_map, &sample, &mut out);
+        assert_eq!(got, re_map.normalize_string(&sample), "key={key:?}");
+        assert_eq!(
+            std::ptr::eq(got.as_ptr(), sample.as_ptr()),
+            expect_unchanged,
+            "zero-copy on key={key:?}"
+        );
+    }
+
+    // 4. Corrupt entries inside the CJK ideograph range (mid-UTF-8 offset,
+    //    past-blob offset, and OOB trie leaf under 0xE4..=0xE9) decline cleanly
+    //    via `UnigramLoadError::Declined`, matching `main`'s rule for non-ASCII
+    //    candidates: the tokenizer still loads and encodes unrelated ASCII.
+    for (label, bad_map) in [
+        (
+            "mid_utf8_cjk",
+            malformed_character_map("\u{4e2d}", "\u{4e2d}", 1),
+        ),
+        (
+            "past_blob_cjk",
+            malformed_character_map("\u{4e2d}", "x", 99),
+        ),
+        (
+            "mid_utf8_kana",
+            malformed_character_map("\u{304b}", "\u{4e2d}", 1),
+        ),
+    ] {
+        let mut corrupt_def = definition();
+        corrupt_def["normalizer"]["precompiled_charsmap"] = bad_map;
+        let corrupt_lib = library(&corrupt_def);
+        assert!(
+            matches!(
+                UnigramEncoder::from_tokenizer(&*corrupt_lib),
+                Err(super::UnigramLoadError::Declined(_))
+            ),
+            "{label}: corrupt non-ASCII entry must decline to fallback"
+        );
+        let fallback = HuggingFaceTokenizer::from_tokenizer(corrupt_lib.clone());
+        assert_eq!(
+            fallback.encode("a b", false).expect("fallback").token_ids(),
+            corrupt_lib.encode("a b", false).expect("lib").get_ids(),
+            "{label}: fallback must encode unrelated ASCII"
+        );
+    }
+
+    // OOB trie leaf reachable only on CJK lead byte `0xE4` (ASCII 0x00..=0x7F
+    // stays valid): must decline via `Declined`, not fail load.
+    let mut oob_units = vec![0u32; 512];
+    oob_units[0] = 256u32 << 10;
+    let p_e4 = 256usize ^ 0xE4;
+    let bad_off = (p_e4 ^ 900) as u32; // base1 = 900 >= 512 (OOB leaf)
+    oob_units[p_e4] = (bad_off << 10) | (1u32 << 8) | 0xE4;
+    let mut oob_raw = Vec::with_capacity(4 + oob_units.len() * 4 + 2);
+    oob_raw.extend_from_slice(&((oob_units.len() * 4) as u32).to_le_bytes());
+    for u in oob_units {
+        oob_raw.extend_from_slice(&u.to_le_bytes());
+    }
+    oob_raw.extend_from_slice(b"a\0");
+    let mut oob_def = definition();
+    oob_def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode(oob_raw));
+    let oob_lib = library(&oob_def);
+    assert!(
+        matches!(
+            UnigramEncoder::from_tokenizer(&*oob_lib),
+            Err(super::UnigramLoadError::Declined(_))
+        ),
+        "OOB CJK leaf must decline to fallback"
+    );
+
+    // 5. Hostile 1 MiB replacement on `U+4E2D` (`"\u{4e2d}x..."`): `three_byte_range_unchanged`
+    //    must reject through `norm_byte` in at most 4 bytes, never scanning 1 MiB.
+    let mut big_rep = String::with_capacity((1 << 20) + 4);
+    big_rep.push('\u{4e2d}');
+    for _ in 0..(1 << 20) {
+        big_rep.push('x');
+    }
+    let big_cmap = json!(character_map(&[("\u{4e2d}", &big_rep)]));
+    let mut big_def = definition();
+    big_def["normalizer"]["precompiled_charsmap"] = big_cmap;
+    let big_lib = library(&big_def);
+    super::CHARS_NORM_BYTES.with(|bytes| bytes.set(0));
+    let big_enc = UnigramEncoder::from_tokenizer(&*big_lib)
+        .expect("loads without scanning 1 MiB CJK replacement");
+    let big_bytes = super::CHARS_NORM_BYTES.with(Cell::get);
+    assert!(
+        !big_enc.admitted.cjk_ideographs_unchanged,
+        "rewritten U+4E2D must clear cjk_ideographs_unchanged"
+    );
+    assert!(
+        big_bytes <= 4,
+        "three_byte_range_unchanged must read <= 4 bytes on prefix-matching 1 MiB replacement, got {big_bytes}"
+    );
+}
