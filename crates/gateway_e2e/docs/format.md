@@ -45,7 +45,7 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one o
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. Refused with `via` or as `null`. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
@@ -95,7 +95,7 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of a program's metrics page.
 
 | Word | What it is | Unwritten |
 |---|---|---|
@@ -110,7 +110,7 @@ The condition is one of `report_read`, a load report the gateway has read, and `
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A `report_read` of one worker names `running`, `waiting` or both.
+A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
 `gateway_reads`, its old name, is read as `report_read`.
 An open request that fails while an `until` waits fails the step.
 

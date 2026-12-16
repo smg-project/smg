@@ -1334,6 +1334,14 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
             "a send states `to` or `via`, not both",
         ),
         (
+            accepted.replacen("to: busy,", "to: null, via: g2,", 1),
+            "`send.to` is null",
+        ),
+        (
+            accepted.replacen("to: busy,", "to: ~,", 1),
+            "`send.to` is null",
+        ),
+        (
             of_expect("c"),
             "no gateway or controller replica is named `c`",
         ),
@@ -1357,11 +1365,13 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
         ),
         (
             held_two.replacen("open: true", "via: g2, open: true", 1),
-            "the send `one` is held, and the next step is no `until` of a metric",
+            "the send `one` is held, and the next step is no `until` of a metric on its gateway \
+             `g2`",
         ),
         (
             held_two.replacen("is: 1", "of: each, is: 1", 1),
-            "the send `one` is held, and the next step is no `until` of a metric",
+            "the send `one` is held, and the next step is no `until` of a metric on its gateway \
+             `g1`",
         ),
         (top("gateways: []"), "`gateways` names no gateway"),
         (
@@ -1438,6 +1448,10 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             top("controller: { replicas: [lead] }"),
             "step 2 of the script: `until.report_read` under `controller`",
+        ),
+        (
+            top("gateways: [g1, g2]"),
+            "step 2 of the script: `until.report_read` with more than one gateway",
         ),
         (
             HELD.replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),

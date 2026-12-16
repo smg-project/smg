@@ -176,6 +176,7 @@ pub struct SendStep {
     pub name: String,
     /// Where the requests go: unwritten, to the gateway. A worker's name
     /// sends them to that worker itself, past the gateway.
+    #[serde(default, deserialize_with = "non_null_to")]
     pub to: Option<String>,
     /// How many requests.
     #[serde(default = "one")]
@@ -272,6 +273,13 @@ fn written<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error
     Value::deserialize(from).map(Some)
 }
 
+/// Rejects an explicit `null` on `send.to` so it cannot silently combine with `via`.
+fn non_null_to<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(from)?
+        .ok_or_else(|| de::Error::custom("`send.to` is null: name a worker, or leave the key out"))
+        .map(Some)
+}
+
 /// A pause of the script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -353,7 +361,7 @@ pub enum Condition {
     Answered(UntilCount),
     /// How many requests of an open send have ended by themselves.
     Ended(UntilCount),
-    /// A series of the gateway's metrics page.
+    /// A series of a program's metrics page.
     Metric(Metric),
 }
 

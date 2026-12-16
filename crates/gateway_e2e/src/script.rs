@@ -100,19 +100,12 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// The metrics page of `name`, or the first gateway's where none is named.
-    pub fn page(&self, name: Option<&str>) -> Option<&[Sample]> {
-        match name {
-            None => self
-                .gateways
-                .first()
-                .and_then(|first| self.metrics_of.get(first))
-                .map(Vec::as_slice)
-                .or(Some(&self.metrics)),
-            Some(name) => self.metrics_of.get(name).map(Vec::as_slice).or_else(|| {
-                (self.gateways.first().map(String::as_str) == Some(name))
-                    .then_some(self.metrics.as_slice())
-            }),
+    /// The metrics page of `name`.
+    pub fn page(&self, name: &str) -> Option<&[Sample]> {
+        if self.gateways.first().map(String::as_str) == Some(name) {
+            Some(&self.metrics)
+        } else {
+            self.metrics_of.get(name).map(Vec::as_slice)
         }
     }
 }

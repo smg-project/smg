@@ -567,32 +567,45 @@ impl Cell {
                     }
                     // Nothing else waits for held requests: without such a
                     // step they could still be on their way.
-                    let send_gateway = send
-                        .via
-                        .as_ref()
-                        .and_then(Option::as_deref)
-                        .unwrap_or(&gateways[0]);
-                    let next = self.script.get(index + 1);
-                    let waited = match next {
-                        Some(Step::Until(until)) => match &until.condition {
-                            Condition::Metric(metric) => match &metric.of {
-                                None => send_gateway == gateways[0],
-                                Some(None) => true,
-                                Some(Some(of)) => of == send_gateway,
-                            },
-                            _ => false,
-                        },
-                        _ => false,
-                    };
-                    ensure!(
-                        !send.held || waited,
-                        "{}: the send `{name}` is held, and the next step is no `until` of a \
-                         metric that waits for its requests",
-                        at()
-                    );
+                    if send.held {
+                        let send_gateway = send
+                            .via
+                            .as_ref()
+                            .and_then(Option::as_deref)
+                            .unwrap_or(&gateways[0]);
+                        match self.script.get(index + 1) {
+                            Some(Step::Until(Until {
+                                condition: Condition::Metric(metric),
+                                ..
+                            })) => {
+                                let matches = match &metric.of {
+                                    None => send_gateway == gateways[0],
+                                    Some(None) => true,
+                                    Some(Some(of)) => of == send_gateway,
+                                };
+                                ensure!(
+                                    matches,
+                                    "{}: the send `{name}` is held, and the next step is no \
+                                     `until` of a metric on its gateway `{send_gateway}`",
+                                    at()
+                                );
+                            }
+                            _ => bail!(
+                                "{}: the send `{name}` is held, and the next step is no `until` \
+                                 of a metric that waits for its requests",
+                                at()
+                            ),
+                        }
+                    }
                 }
                 Step::Until(until) => match &until.condition {
                     Condition::ReportRead(ReportRead::Worker(reads)) => {
+                        if gateways.len() > 1 {
+                            return Err(not_supported_yet(
+                                "`until.report_read` with more than one gateway",
+                            ))
+                            .with_context(at);
+                        }
                         reads.check(&known).with_context(at)?;
                     }
                     Condition::ReportRead(ReportRead::Every) => {

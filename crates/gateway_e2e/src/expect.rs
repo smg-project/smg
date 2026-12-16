@@ -64,18 +64,18 @@ fn check_metric(
     findings: &mut Vec<String>,
 ) {
     match &want.of {
-        None => findings.extend(metrics::series(want, seen.page(None).unwrap_or(&[]), fill)),
+        None => findings.extend(metrics::series(want, &seen.metrics, fill)),
         Some(None) => findings.push(metrics::null_of()),
         Some(Some(of)) if of == metrics::EACH_GATEWAY => {
             if seen.gateways.is_empty() {
                 findings.extend(metrics::series(want, &seen.metrics, fill));
             } else {
                 for name in &seen.gateways {
-                    check_page(want, name, seen.page(Some(name)), fill, findings);
+                    check_page(want, name, seen.page(name), fill, findings);
                 }
             }
         }
-        Some(Some(name)) => check_page(want, name, seen.page(Some(name)), fill, findings),
+        Some(Some(name)) => check_page(want, name, seen.page(name), fill, findings),
     }
 }
 

@@ -123,7 +123,7 @@ async fn settle<T, F: Future<Output = Result<T>>>(
                 Ok(page) => rules(&page),
                 Err(error) => {
                     return vec![format!(
-                        "the rules could not read the gateway at rest: {error:#}"
+                        "the rules could not read the bed at rest: {error:#}"
                     )]
                 }
             };
@@ -227,7 +227,7 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
     let mut findings: Vec<String> = missing
         .map(|row| {
             format!(
-                "nothing held at rest: the gateway's page shows no `{}` of {} `{}`",
+                "nothing held at rest: the page shows no `{}` of {} `{}`",
                 row.gauge, row.label, row.value
             )
         })

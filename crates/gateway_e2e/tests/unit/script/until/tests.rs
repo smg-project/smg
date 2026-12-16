@@ -1,3 +1,8 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
 use anyhow::anyhow;
 use serde_json::json;
 
@@ -260,13 +265,16 @@ async fn a_wait_for_a_metric_reads_the_named_program_or_each_gateway() {
     let mut bed = bed();
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
-        writing(page_after(Duration::ZERO, "smg_hosts 2\n"))
+        writing(page_after(Duration::ZERO, "smg_hosts 2\nsmg_split 2\n"))
     );
+    let g2_reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&g2_reads);
     let g2_metrics = format!(
         "{}/metrics",
-        writing(|read| {
+        writing(move |read| {
+            seen_reads.fetch_add(1, Ordering::SeqCst);
             let value = if read == 0 { 1 } else { 2 };
-            let body = format!("smg_hosts {value}\n");
+            let body = format!("smg_hosts {value}\nsmg_split 1\n");
             format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
                  connection: close\r\n\r\n{body}",
@@ -294,6 +302,20 @@ async fn a_wait_for_a_metric_reads_the_named_program_or_each_gateway() {
     until_metric(&on_each, 2000, None, &mut bed, &client, &mut open)
         .await
         .unwrap();
+    assert!(
+        g2_reads.load(Ordering::SeqCst) >= 2,
+        "expected `of: each` to wait for `g2`'s second scrape"
+    );
+
+    // A mismatch on `g2` alone fails `of: each` even when the first gateway holds.
+    let split_each: Metric = serde_yaml::from_str("{ name: smg_split, of: each, is: 2 }").unwrap();
+    let split_failed = until_metric(&split_each, 200, None, &mut bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{split_failed:#}"),
+        "within 200 ms `g2`: smg_split{} reads 1, where the cell expects 2"
+    );
 
     let miss_g2: Metric = serde_yaml::from_str("{ name: smg_hosts, of: g2, is: 9 }").unwrap();
     let failed = until_metric(&miss_g2, 200, None, &mut bed, &client, &mut open)

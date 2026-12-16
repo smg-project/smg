@@ -32,13 +32,13 @@ script:
       via: g2
       open: true
       body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
-  # Wait until the controller's load limit reads all three open sends on `a`.
+  # Wait until the controller counts `a` and its load limit reads full (1 - 1 = 0).
   - until:
       metric:
         of: lead
-        name: smg_policy_admission_load_limit_use_ratio
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
-        is: 1
+        is: 0
   # Neither gateway alone sent three, yet both see the worker full and shed.
   - send: { as: over-g2, via: g2 }
   - send: { as: over-g1, via: g1 }
@@ -72,9 +72,9 @@ expect:
       is: 1
   - metric:
       of: lead
-      name: smg_policy_admission_load_limit_use_ratio
+      name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
       labels: { admission: gate }
-      is: 1
+      is: 0
   - metric:
       of: lead
       name: smg_policy_sheds_total

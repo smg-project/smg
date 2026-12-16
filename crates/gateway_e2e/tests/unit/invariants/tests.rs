@@ -216,6 +216,11 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         findings[0].starts_with("the rules finished no reading at rest"),
         "{findings:?}"
     );
+    let broken = || ready(Err::<Vec<Sample>, _>(anyhow::anyhow!("connection refused")));
+    assert_eq!(
+        settle(pending(), broken, rules).await,
+        ["the rules could not read the bed at rest: connection refused"]
+    );
 }
 
 #[test]
@@ -288,5 +293,13 @@ expect:
     assert!(
         findings[1].starts_with("`lead`: nothing held at rest:"),
         "{findings:?}"
+    );
+
+    // A missing series on `lead` uses neutral wording rather than naming a gateway.
+    broken.gateways[1].1[2].value = 3.0;
+    broken.controller.as_mut().unwrap().1.clear();
+    assert_eq!(
+        rules_at_rest(&broken, &holds, &sent),
+        ["`lead`: nothing held at rest: the page shows no `smg_policy_admission_held` of admission `gate`"]
     );
 }
