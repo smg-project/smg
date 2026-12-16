@@ -2967,4 +2967,67 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn seed_fed_fits_in_64_bytes_and_handles_u32_bound_without_wraparound() {
+        assert_eq!(size_of::<ByteLevelIncremental>(), 64);
+
+        let mut builder = ByteLevelTableBuilder::with_capacity(3);
+        builder.push(&[0xC3], false); // 0: incomplete UTF-8 lead byte
+        builder.push(&[0xFF], false); // 1: invalid byte (withheld until finish/settle)
+        builder.push(b"a", false); // 2: settled ASCII
+        let table = builder.finish();
+
+        // Exact u32::MAX bound: seed leaves fed == u32::MAX; immediate finish
+        // suppresses and resets.
+        let mut at_max = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        at_max.fed = u32::MAX as usize - 1;
+        at_max.seed(&[1]).expect("seed at u32::MAX");
+        assert_eq!(at_max.fed, u32::MAX as usize);
+        assert_eq!(at_max.pending.seed_fed, u32::MAX);
+        let mut out = String::new();
+        assert!(!at_max.finish_into(&mut out).expect("finish at u32::MAX"));
+        assert!(out.is_empty());
+        assert_eq!(at_max.fed, 0);
+        assert_eq!(at_max.pending.seed_fed, 0);
+
+        // One step past u32::MAX: finish flushes normally.
+        let mut past_max = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        past_max.fed = u32::MAX as usize - 1;
+        past_max
+            .seed(&[1])
+            .expect("seed before stepping past u32::MAX");
+        let mut out = String::new();
+        assert!(!past_max.step_into(0, &mut out).expect("step past u32::MAX"));
+        assert_eq!(past_max.fed, u32::MAX as usize + 1);
+        assert!(past_max
+            .finish_into(&mut out)
+            .expect("finish past u32::MAX"));
+        assert_eq!(out, "\u{FFFD}");
+
+        // Wraparound past 2^32 steps: (fed as u32) == seed_fed, yet usize
+        // comparison must still recognize the stream was stepped and flush.
+        let mut wrapped = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        wrapped.seed(&[1]).expect("seed for wraparound check");
+        assert_eq!(wrapped.pending.seed_fed, 1);
+        wrapped.fed = (1usize << 32) + 1;
+        let mut out = String::new();
+        assert!(wrapped
+            .finish_into(&mut out)
+            .expect("finish after 2^32 steps"));
+        assert_eq!(out, "\u{FFFD}");
+
+        // Seeding past u32::MAX safely disables suppression (stores 0) instead
+        // of truncating and aliasing a lower token count.
+        let mut overflow = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        overflow.fed = u32::MAX as usize;
+        overflow.seed(&[1]).expect("seed past u32::MAX");
+        assert_eq!(overflow.fed, u32::MAX as usize + 1);
+        assert_eq!(overflow.pending.seed_fed, 0);
+        let mut out = String::new();
+        assert!(overflow
+            .finish_into(&mut out)
+            .expect("finish after overflow seed"));
+        assert_eq!(out, "\u{FFFD}");
+    }
 }
