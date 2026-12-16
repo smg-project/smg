@@ -191,7 +191,10 @@ fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() 
         (Some(16), 1, Some(1))
     );
     assert!(
-        Arc::ptr_eq(&bed.pool.rows, &later[0].rows),
+        Arc::ptr_eq(
+            bed.pool.rows.get().expect("rows"),
+            later[0].rows.get().expect("rows")
+        ),
         "one list, one set of its rows"
     );
     let table = |pool: &PoolAffinity| pool.table.load_full().expect("the set's table");

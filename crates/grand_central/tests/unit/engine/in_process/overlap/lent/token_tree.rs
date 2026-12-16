@@ -458,6 +458,21 @@ fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree()
 /// A table read again over an unchanged list builds neither of the list's indexes again: it
 /// shares the rows by address and by id the first table built.
 #[test]
+fn a_list_makes_its_rows_at_its_first_table_read() {
+    let (affinity, _tree) = lending_by(BLOCK as usize, false);
+    let bed = Bed::new(affinity, preset("cache_aware"), 4);
+    assert!(bed.pool.rows.get().is_none(), "no table read, no rows made");
+    let asked = tokens(1_000, 8);
+    let hashes = hashed(&asked);
+    let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+    bed.decide_keyed(&request(&hashes, 7, NOW), Some(key), Some(1));
+    assert!(
+        bed.pool.rows.get().is_some(),
+        "the first table read made them"
+    );
+}
+
+#[test]
 fn a_table_read_again_over_one_list_shares_its_indexes() {
     let (affinity, _tree) = lending_by(BLOCK as usize, false);
     let bed = Bed::new(affinity, preset("cache_aware"), 4);

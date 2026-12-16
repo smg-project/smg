@@ -945,8 +945,9 @@ pub struct PoolAffinity {
     table: ArcSwapOption<Table>,
     /// A decision is reading the table again; the others use the current one.
     reading: AtomicBool,
-    /// The list's rows by address and by id, built once for every table of the list and every set.
-    rows: Arc<ListRows>,
+    /// The list's rows by address and by id, shared by every table of the list and every set;
+    /// made at the first table read, so a list no affinity stage reads allocates nothing for it.
+    rows: OnceLock<Arc<ListRows>>,
     /// Whether a pair's side over the list may walk a lent token tree ([`Self::sides_may_walk`]): 0
     /// until a table is read, then [`NO_TREE`] until one finds a tree, then [`A_TREE`] for good.
     trees: AtomicU8,
@@ -3844,9 +3845,10 @@ impl PoolAffinity {
     fn later(&self, rows: u16, spec: &AppliedSpec) -> &Self {
         let later = self.later.get_or_init(|| {
             let sets = 2..=spec.engine().most_rows();
+            let rows = self.rows.get_or_init(Arc::default);
             sets.map(|by| Self {
                 by,
-                rows: Arc::clone(&self.rows),
+                rows: OnceLock::from(Arc::clone(rows)),
                 ..Self::default()
             })
             .collect()
@@ -3889,9 +3891,10 @@ impl PoolAffinity {
     fn read(&self, asked: &Asked<'_>) -> Arc<Table> {
         // The list's own table is read by its model's words, and a later
         // set's by the words of that set's profiles.
+        let kept = self.rows.get_or_init(Arc::default);
         let table = Arc::new(match self.by {
-            0 => Table::read::<false>(asked, None, &self.rows),
-            by => Table::read::<true>(asked, asked.spec.engine().rows_named_by(by), &self.rows),
+            0 => Table::read::<false>(asked, None, kept),
+            by => Table::read::<true>(asked, asked.spec.engine().rows_named_by(by), kept),
         });
         let found = if table.side_tree().is_some() {
             A_TREE
