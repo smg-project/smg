@@ -380,7 +380,7 @@ impl Link {
     /// `EXPIRED` release). A full queue ends the session, losing its queue but not this report.
     /// A veto frame queued here is lifted by the next hello: use [`Self::veto`].
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
-        self.shared.report(frame);
+        self.shared.report(frame, false);
     }
 
     /// Sends the end of a request the host placed itself, best effort: only into the open
@@ -734,8 +734,8 @@ impl State {
     }
 
     /// The ends of singles a session's queue holds unread join the line in their order, each
-    /// with the instant it was made; the rest is dropped. Their leases left the table with the
-    /// queue. Every send to a queue holds the lock, so none is half made here. While a session
+    /// with the instant it was made; the rest is dropped. None of their leases stands in the
+    /// table. Every send to a queue holds the lock, so none is half made here. While a session
     /// stands with its stream, its queue takes every report and the line is empty: these go
     /// ahead of every report made after.
     fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>) {

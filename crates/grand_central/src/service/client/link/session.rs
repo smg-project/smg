@@ -843,8 +843,9 @@ impl Shared {
     /// the key's pin from here on ([`Pins::sent`]). An end takes its side
     /// out of the table where a session's queue takes the report: one that
     /// waits in the line stays listed, so the next session's controller
-    /// holds the side when its end comes.
-    pub(super) fn report(&self, frame: gateway_frame::Frame) {
+    /// holds the side when its end comes. `single` marks a single's end
+    /// whose lease is not in the table.
+    pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
             let named = match sent.side() {
@@ -864,9 +865,10 @@ impl Shared {
             }
         }
         let lease = ended(&frame);
-        let single = lease
-            .and_then(|(lease, _)| state.leases.get(&lease))
-            .is_some_and(Held::single);
+        let single = single
+            || lease
+                .and_then(|(lease, _)| state.leases.get(&lease))
+                .is_some_and(Held::single);
         let Some(open) = state.open.as_ref() else {
             state.wait(frame, single);
             return;
@@ -1243,7 +1245,7 @@ impl Shared {
                 // An unknown side gives back the whole lease.
                 side: side.into(),
             });
-            self.report(frame);
+            self.report(frame, side == Side::Single);
         }
         // A queue's ticket is given up by name where no request of this host waits on it; a
         // ticket on file here is still its request's, which asks again with it. Letting it go
@@ -1252,11 +1254,14 @@ impl Shared {
             let ticket = queue.ticket;
             if ticket != 0 && !self.waited_on(ticket) {
                 self.lets_go(ticket);
-                self.report(gateway_frame::Frame::Released(Released {
-                    what: Some(released::What::Ticket(ticket)),
-                    reason: released::Reason::LateDecision.into(),
-                    side: Side::Unspecified.into(),
-                }));
+                self.report(
+                    gateway_frame::Frame::Released(Released {
+                        what: Some(released::What::Ticket(ticket)),
+                        reason: released::Reason::LateDecision.into(),
+                        side: Side::Unspecified.into(),
+                    }),
+                    false,
+                );
             }
         }
     }
