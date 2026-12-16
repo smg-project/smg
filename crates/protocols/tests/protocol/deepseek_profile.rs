@@ -649,10 +649,11 @@ fn deepseek_v41_drops_an_empty_system_message_as_its_api_does() {
 
 /// Whitespace is text to DeepSeek's API: a system message of one space stays
 /// (7 prompt tokens beside `user "hi"` on deepseek-flash, where an empty one
-/// counts 5), as do two empty text parts,
-/// which join to a blank line (7 tokens on deepseek-flash; measured
-/// 2026-12-16). An image part stays too: the vendor's conversion renders the
-/// image, or its placeholder text for a model without image input.
+/// counts 5), as do two empty text parts, which join to a blank line (7
+/// tokens on deepseek-flash; measured 2026-12-16). An image part stays too:
+/// the vendor's conversion renders the image, or its placeholder text for a
+/// model without image input. So does an empty refusal part, which is no
+/// text: the gRPC path refuses it outside an assistant message, as before.
 #[test]
 fn deepseek_v41_keeps_a_system_message_of_whitespace_or_of_two_empty_parts() {
     for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
@@ -661,6 +662,7 @@ fn deepseek_v41_keeps_a_system_message_of_whitespace_or_of_two_empty_parts() {
             json!("\n"),
             json!([{"type": "text", "text": ""}, {"type": "text", "text": ""}]),
             json!([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]),
+            json!([{"type": "refusal", "refusal": ""}]),
         ] {
             let sent = json!([
                 {"role": "system", "content": content},
@@ -676,20 +678,21 @@ fn deepseek_v41_keeps_a_system_message_of_whitespace_or_of_two_empty_parts() {
     }
 }
 
-/// A request of empty system messages alone keeps the first: validation
-/// refuses an empty message list, while DeepSeek's API renders one to four
-/// of them alike, with no message in the prompt (3 prompt tokens with
-/// thinking off on deepseek-flash).
+/// A request of empty system messages alone is left as sent. DeepSeek's API
+/// renders one to four of them alike, with no message in the prompt (3
+/// prompt tokens with thinking off on deepseek-flash), but validation refuses
+/// an empty message list, and keeping only one would lose the generation
+/// header V4.1's encoder writes after a system message past the first.
 #[test]
-fn deepseek_v41_keeps_one_empty_system_message_when_the_request_has_nothing_else() {
+fn deepseek_v41_leaves_a_request_of_empty_system_messages_alone_as_sent() {
     for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
         for count in 1..=4 {
-            let sent = vec![json!({"role": "system", "content": ""}); count];
+            let sent = json!(vec![json!({"role": "system", "content": ""}); count]);
             let req = request(json!({"model": model, "messages": sent}));
             assert!(req.validate().is_ok(), "{model} {count}");
             assert_eq!(
                 serde_json::to_value(&req.messages).unwrap(),
-                json!([{"role": "system", "content": ""}]),
+                sent,
                 "{model} {count}"
             );
         }
@@ -733,6 +736,107 @@ fn deepseek_v41_refuses_an_empty_system_message_among_awaited_tool_results_as_it
             .filter_map(|message| message["role"].as_str())
             .collect();
         assert_eq!(roles, ["user", "assistant", "tool", "tool"], "{model}");
+    }
+}
+
+/// The empty system message at the start stays when it is the carrier
+/// DeepSeek's API itself puts there for the tool list: the API drops it, then
+/// adds an empty system message at the start when the request lists tools
+/// and another role opens the conversation. With two tools,
+/// `[system "", user, system "SYS3"]` counts 312 prompt tokens on
+/// deepseek-flash, as the API renders it; with the message dropped, the
+/// tools went onto `SYS3` and the prompt counted 311 (the grid,
+/// 2026-12-15/16). Only the first one stays. A system message of the
+/// client's that opens the conversation carries the tools itself, and under
+/// `tool_choice: none` the API lists none: there the empty message is
+/// dropped.
+#[test]
+fn deepseek_v41_keeps_the_empty_system_message_that_carries_the_tool_list() {
+    let tools = json!([{"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {}}}}]);
+    let empty = json!({"role": "system", "content": ""});
+    let user = json!({"role": "user", "content": "q"});
+    let system = json!({"role": "system", "content": "SYS3"});
+    let normalized = |model: &str, choice: Option<Value>, sent: &Value| {
+        let mut body = json!({"model": model, "tools": tools, "messages": sent});
+        if let Some(choice) = choice {
+            body["tool_choice"] = choice;
+        }
+        let req = request(body);
+        assert!(req.validate().is_ok(), "{model} {sent}");
+        serde_json::to_value(&req.messages).unwrap()
+    };
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        for choice in [
+            None,
+            Some(json!("auto")),
+            Some(json!("required")),
+            Some(json!({"type": "function", "function": {"name": "get_time"}})),
+        ] {
+            let sent = json!([empty, user, system]);
+            assert_eq!(
+                normalized(model, choice.clone(), &sent),
+                sent,
+                "{model} {choice:?}"
+            );
+            assert_eq!(
+                normalized(model, choice.clone(), &json!([empty, empty, user, system])),
+                sent,
+                "{model} {choice:?}"
+            );
+            assert_eq!(
+                normalized(model, choice.clone(), &json!([empty, system, user])),
+                json!([system, user]),
+                "{model} {choice:?}"
+            );
+        }
+        assert_eq!(
+            normalized(model, Some(json!("none")), &json!([empty, user, system])),
+            json!([user, system]),
+            "{model}"
+        );
+    }
+}
+
+/// An empty system message also stays where dropping it would leave an
+/// assistant message last or put two assistant messages side by side: V4.1's
+/// encoder here writes no assistant header after an assistant message, and
+/// opens the turn after a system message past the first instead. With
+/// thinking on, `[user, assistant, system ""]` ends in
+/// `<｜System｜><｜Assistant｜><think>`; dropped, it would end on the
+/// assistant's end token, with the assistant's reasoning rendered. One of a
+/// run stays. Before a user message, or after one, it is dropped.
+#[test]
+fn deepseek_v41_keeps_an_empty_system_message_that_parts_an_assistant_from_the_next_or_the_end() {
+    let empty = json!({"role": "system", "content": ""});
+    let user = json!({"role": "user", "content": "q"});
+    let answer = json!({"role": "assistant", "content": "a", "reasoning_content": "r"});
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        for (sent, kept) in [
+            (json!([user, answer, empty]), json!([user, answer, empty])),
+            (
+                json!([user, answer, empty, answer]),
+                json!([user, answer, empty, answer]),
+            ),
+            (
+                json!([user, answer, empty, empty]),
+                json!([user, answer, empty]),
+            ),
+            (
+                json!([user, answer, empty, user]),
+                json!([user, answer, user]),
+            ),
+            (json!([user, empty, answer]), json!([user, answer])),
+        ] {
+            let req = request(json!({"model": model, "thinking": {"type": "enabled"},
+                "messages": sent}));
+            assert!(req.validate().is_ok(), "{model} {sent}");
+            assert_eq!(
+                serde_json::to_value(&req.messages).unwrap(),
+                kept,
+                "{model} {sent}"
+            );
+        }
     }
 }
 

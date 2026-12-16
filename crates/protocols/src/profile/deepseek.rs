@@ -37,7 +37,7 @@ use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
-    common::invalid,
+    common::{invalid, ContentPart, ToolChoice, ToolChoiceValue},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -224,44 +224,133 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
 /// is text: one space stays (7 on deepseek-flash), and so do two empty text
 /// parts, which join to a blank line (7). Measured 2026-12-16.
 ///
+/// The first one stays when it is the carrier the API itself puts at the
+/// start for the tool list (`opens_with_the_tool_carrier`): the API drops it,
+/// then adds an empty system message at the start when the request lists
+/// tools and another role opens the conversation, so keeping it gives the
+/// API's prompt. `[system "", user "q", system "SYS3"]` with two tools counts
+/// 312 prompt tokens on deepseek-flash as the API renders it; with the
+/// message dropped, the tools went onto `SYS3` and the prompt counted 311
+/// (measured on the grid, 2026-12-15/16).
+///
+/// One also stays where dropping it would leave an assistant message last or
+/// put two assistant messages side by side. V4.1's encoder here writes no
+/// assistant header after an assistant message, where the API writes one,
+/// and opens the turn after a system message past the first instead. With
+/// thinking on, `[user, assistant, system ""]` ends in
+/// `<｜System｜><｜Assistant｜><think>` here; dropped, it would end on the
+/// assistant's end token with no header to answer after, and the assistant's
+/// reasoning would render, as the last turn moves back to the user message.
+/// This holds until the encoder writes those headers.
+///
 /// One stays where the API refuses it instead of dropping it: among the
 /// results an assistant's tool calls still wait for, the API answers 400 ("An
 /// assistant message with 'tool_calls' must be followed by tool messages
 /// responding to each 'tool_call_id'", measured 2026-12-16 on
 /// deepseek-flash), and validation refuses the request as before.
 ///
-/// A request of empty system messages alone keeps the first: validation
-/// refuses an empty message list, while the API renders such a request with
-/// no message in the prompt, one to four of them alike (measured on both
-/// models in each of 30 request variants), so one empty system message is the
-/// nearest prompt the gateway can render.
+/// A request of empty system messages alone is left as sent. The API renders
+/// it with no message in the prompt, one to four of them alike (measured on
+/// both models in each of 30 request variants), but validation refuses an
+/// empty message list, and keeping only one would lose the generation header
+/// V4.1's encoder writes after a system message past the first.
 fn drop_empty_system_messages(req: &mut ChatCompletionRequest) {
-    if !req.messages.iter().any(is_empty_system) || !is_v41(&req.model) {
+    let messages = &req.messages;
+    if !messages.iter().any(is_empty_system)
+        || messages.iter().all(is_empty_system)
+        || !is_v41(&req.model)
+    {
         return;
     }
-    let messages = &mut req.messages;
-    if messages.iter().all(is_empty_system) {
-        messages.truncate(1);
-        return;
-    }
+    let mut stays = staying_messages(req).into_iter();
+    req.messages.retain(|_| stays.next().unwrap_or(true));
+}
+
+/// Whether each message of a request `drop_empty_system_messages` rewrites
+/// stays. Every message but an empty system message stays; a run of empty
+/// system messages is decided as a whole, once the message after it is
+/// known. It stays as sent among the results an assistant's tool calls still
+/// wait for. Its first message stays as the tool carrier at the start, and
+/// where the run parts an assistant message from another or from the end.
+/// The rest of the run is dropped.
+fn staying_messages(req: &ChatCompletionRequest) -> Vec<bool> {
+    let messages = &req.messages;
+    let carrier = opens_with_the_tool_carrier(req);
+    let is_assistant = |message: &ChatMessage| matches!(message, ChatMessage::Assistant { .. });
+    let mut stays = vec![true; messages.len()];
     // The results the last assistant's tool calls still wait for, one message
     // per call, as the API counts them.
     let mut awaited = 0;
-    messages.retain(|message| match message {
-        ChatMessage::Assistant { tool_calls, .. } => {
-            awaited = tool_calls.as_ref().map_or(0, Vec::len);
-            true
+    let mut start = 0;
+    while let Some(message) = messages.get(start) {
+        if !is_empty_system(message) {
+            awaited = match message {
+                ChatMessage::Assistant { tool_calls, .. } => {
+                    tool_calls.as_ref().map_or(0, Vec::len)
+                }
+                ChatMessage::Tool { .. } => awaited.saturating_sub(1),
+                _ => 0,
+            };
+            start += 1;
+            continue;
         }
-        ChatMessage::Tool { .. } => {
-            awaited = awaited.saturating_sub(1);
-            true
+        let end = messages[start..]
+            .iter()
+            .position(|message| !is_empty_system(message))
+            .map_or(messages.len(), |length| start + length);
+        let parts_assistants = start
+            .checked_sub(1)
+            .and_then(|before| messages.get(before))
+            .is_some_and(is_assistant)
+            && messages.get(end).is_none_or(is_assistant);
+        let kept = if awaited > 0 {
+            end - start
+        } else if (start == 0 && carrier) || parts_assistants {
+            1
+        } else {
+            0
+        };
+        stays[start + kept..end].fill(false);
+        start = end;
+    }
+    stays
+}
+
+/// Whether the request opens with the empty system message DeepSeek's API
+/// itself puts at the start to carry the tool list: the request lists tools
+/// (`lists_tools`), and the first message that is not an empty system
+/// message is not a system message either, so no system message of the
+/// client's opens the conversation.
+fn opens_with_the_tool_carrier(req: &ChatCompletionRequest) -> bool {
+    req.messages.first().is_some_and(is_empty_system)
+        && lists_tools(req)
+        && req
+            .messages
+            .iter()
+            .find(|message| !is_empty_system(message))
+            .is_some_and(|message| !matches!(message, ChatMessage::System { .. }))
+}
+
+/// Whether the request's prompt lists tools, as DeepSeek's API reads it: the
+/// request declares tools, and its `tool_choice` is not `none`. The
+/// deprecated `functions` are not read here: they become `tools` after the
+/// profile's rewrites.
+fn lists_tools(req: &ChatCompletionRequest) -> bool {
+    let declares_tools = req.tools.as_deref().is_some_and(|tools| !tools.is_empty());
+    declares_tools
+        && match &req.tool_choice {
+            Some(ToolChoice::Value(ToolChoiceValue::None)) => false,
+            // The gateway lists the allowed ones, every one of them declared
+            // (validation refuses another name).
+            Some(ToolChoice::AllowedTools { tools, .. }) => !tools.is_empty(),
+            // An absent choice is `auto`, the default the request takes
+            // after the profile's rewrites.
+            Some(
+                ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::Required)
+                | ToolChoice::Function { .. },
+            )
+            | None => true,
         }
-        _ if is_empty_system(message) => awaited > 0,
-        _ => {
-            awaited = 0;
-            true
-        }
-    });
 }
 
 /// Whether `model` is served as DeepSeek V4.1, read from its name the way
@@ -283,7 +372,10 @@ fn is_v41(model: &str) -> bool {
 }
 
 /// A system message with no text once its parts are joined by a blank line:
-/// an empty string, no part, or one part whose text is empty.
+/// an empty string, no part, or one empty text part. A refusal part is not
+/// text here: the vendor's request conversion has no refusal part, and the
+/// gRPC path refuses one outside an assistant message, which it could not do
+/// if the message were dropped first.
 fn is_empty_system(message: &ChatMessage) -> bool {
     let ChatMessage::System { content, .. } = message else {
         return false;
@@ -292,7 +384,7 @@ fn is_empty_system(message: &ChatMessage) -> bool {
         MessageContent::Text(text) => text.is_empty(),
         MessageContent::Parts(parts) => match parts.as_slice() {
             [] => true,
-            [part] => part.text().is_some_and(str::is_empty),
+            [ContentPart::Text { text }] => text.is_empty(),
             _ => false,
         },
     }
