@@ -1617,3 +1617,33 @@ async fn rank_width_a_spliced_follow_up_cannot_end_required_fallback() {
     );
     assert_eq!(w.max_running_requests(), Some(8));
 }
+
+#[tokio::test]
+async fn rank_width_a_spliced_first_poll_still_needs_confirmation() {
+    let (monitor, w) = rank_monitor("grpc://first-partial:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(30));
+    polled_between(
+        &monitor,
+        &w,
+        (t, at(40)),
+        poll_response(&[(0, 1000)], 2, false),
+    );
+    let merged = published_report(&monitor, w.url());
+    assert!(merged.lists_every_rank());
+    assert_eq!(merged.verified_dp_rank_count(), None);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(mode(200), PollMode::Fallback);
+    polled_at(
+        &monitor,
+        &w,
+        at(200),
+        poll_response(&[(0, 1000), (1, 1000)], 2, false),
+    );
+    assert_eq!(mode(300), PollMode::Suppressed);
+}

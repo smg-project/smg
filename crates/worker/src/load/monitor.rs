@@ -2652,6 +2652,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         } else {
+            // A complete retraction leaves no partial membership to
+            // confirm. A later push starts its own confirmation history.
+            if width.retraction && file.samples.is_empty() {
+                file.confirmation = Confirmation::Idle;
+            }
             let ctx = (departed, ranks, floor_before);
             file.width.observe_poll(
                 &width,
@@ -2988,14 +2993,15 @@ impl<G: Generation> WorkerMonitor<G> {
                             // A full legacy listing satisfies the one-shot
                             // follow-up without certifying a width. Preserve
                             // any active sample history across such replies.
-                            if listed_all
+                            let complete = listed_all
                                 && load.loads.len() == polled_rows
-                                && load.lists_every_rank()
+                                && load.lists_every_rank();
+                            if complete
                                 && (load.verified_dp_rank_count().is_some()
                                     || matches!(file.confirmation, Confirmation::Required))
                             {
                                 file.confirmation = Confirmation::Idle;
-                            } else if !load.lists_every_rank()
+                            } else if !complete
                                 && (merged.pushed > 0 || merged.replaced_push)
                                 && matches!(file.confirmation, Confirmation::Idle)
                             {
