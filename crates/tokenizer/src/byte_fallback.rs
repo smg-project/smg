@@ -1597,4 +1597,218 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn direct_byte_fallback_stream_matches_window_on_unseeded_seeded_and_strip_lone_space() {
+        use crate::{
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+        };
+
+        for strip in [false, true] {
+            let hf = synthetic(strip);
+            let direct: Arc<dyn TokenizerTrait> =
+                Arc::new(HuggingFaceTokenizer::from_tokenizer(hf.clone()));
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+            // 1. Plain unseeded stream uses zero window renders and retains no window ids.
+            for skip in [false, true] {
+                let before = rendered_ids();
+                let mut seq = Seq::new_with_options(Arc::clone(&direct), skip);
+                let mut out = String::new();
+                for &id in &[4u32, 5, 1, 6, 7, 999, 4, 5] {
+                    seq.append_token_into(id, &mut out).expect("plain step");
+                }
+                out.push_str(&seq.finish().expect("plain finish"));
+                assert_eq!(rendered_ids() - before, 0, "strip={strip} skip={skip}");
+                assert!(seq.token_ids().is_empty());
+                assert_eq!(out, hf.decode(&[4, 5, 1, 6, 7, 999, 4, 5], skip).unwrap());
+            }
+
+            // 2. Lone space (`id 3`) at token 0 and mid-stream before byte runs
+            //    (`日`, ASCII `<0x41>`, and 4x `<0xFF>` lost run) matches window step-for-step.
+            let tricky_streams: &[&[u32]] = &[
+                &[3, 4, 5],
+                &[3, 8, 9, 10, 5],
+                &[4, 3, 8, 9, 10, 5],
+                &[4, 3, 15, 5],
+                &[4, 3, 14, 14, 14, 14, 5],
+                &[1, 1, 3, 1, 4, 3, 16, 5],
+                &[8, 9, 10, 14, 14, 14, 14, 4, 5],
+            ];
+            for &ids in tricky_streams {
+                for skip in [false, true] {
+                    let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
+                    let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                    let mut bd = String::new();
+                    let mut bw = String::new();
+                    for &id in ids {
+                        bd.clear();
+                        bw.clear();
+                        let ad = sd.append_token_into(id, &mut bd).unwrap();
+                        let aw = sw.append_token_into(id, &mut bw).unwrap();
+                        assert_eq!(
+                            (ad, &bd),
+                            (aw, &bw),
+                            "strip={strip} skip={skip} ids={ids:?}"
+                        );
+                        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+            }
+
+            // 3. Seeded streams (0, 1, 8, 1_000 ids; plain, partial byte, U+FFFD,
+            //    all specials, invalid byte runs) match window step-for-step and
+            //    emit nothing on immediate finish().
+            let seeds: Vec<Vec<u32>> = vec![
+                vec![],
+                vec![4],
+                vec![4, 5, 6, 7, 4, 5, 6, 7],
+                vec![4; 1_000],
+                vec![1; 1_000],
+                vec![4, 8],
+                vec![4, 8, 9],
+                vec![4, 16],
+                vec![4, 14, 14, 14, 14],
+                vec![3],
+            ];
+            let tail = [10u32, 4, 5, 1, 8, 9, 10, 4, 3, 14, 14, 14, 14, 5];
+            for seed in &seeds {
+                for skip in [false, true] {
+                    // Immediate finish releases nothing.
+                    let mut sd0 =
+                        Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
+                    let mut sw0 =
+                        Seq::with_tokens_and_options(Arc::clone(&window), seed.clone(), skip);
+                    assert_eq!(sd0.finish().unwrap(), sw0.finish().unwrap());
+                    assert_eq!(sd0.finish().unwrap(), "");
+
+                    // Step tail then finish matches window step-for-step.
+                    let mut sd =
+                        Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
+                    let mut sw =
+                        Seq::with_tokens_and_options(Arc::clone(&window), seed.clone(), skip);
+                    for &id in &tail {
+                        assert_eq!(
+                            sd.append_token(id).unwrap(),
+                            sw.append_token(id).unwrap(),
+                            "strip={strip} skip={skip} seed_len={} id={id}",
+                            seed.len()
+                        );
+                        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+
+                    // Reuse after finish() and after clear() matches fresh unseeded window.
+                    let mut sw_reuse = Seq::new_with_options(Arc::clone(&window), skip);
+                    for &id in &[4u32, 8, 9, 10, 5] {
+                        assert_eq!(
+                            sd.append_token(id).unwrap(),
+                            sw_reuse.append_token(id).unwrap()
+                        );
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw_reuse.finish().unwrap());
+
+                    sd.clear();
+                    sw_reuse.clear();
+                    for &id in &[3u32, 4, 1, 5] {
+                        assert_eq!(
+                            sd.append_token(id).unwrap(),
+                            sw_reuse.append_token(id).unwrap()
+                        );
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw_reuse.finish().unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_tokenizer_and_stop_modes_use_direct_byte_fallback_stream() {
+        use crate::{
+            cache::{CacheConfig, CachedTokenizer},
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            stop::{StopSequenceConfig, StopSequenceDecoder},
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+            SequenceDecoderOutput,
+        };
+
+        let hf = synthetic(true);
+        let base: Arc<dyn TokenizerTrait> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        let cached1: Arc<dyn TokenizerTrait> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&base),
+            CacheConfig::default(),
+        ));
+        let cached2: Arc<dyn TokenizerTrait> = Arc::new(CachedTokenizer::new(
+            Arc::clone(&cached1),
+            CacheConfig::default(),
+        ));
+        let window = ForwardingTokenizer::window_only(Arc::clone(&base));
+
+        // 1-deep and 2-deep CachedTokenizer both take ByteFallbackFast (0 renders on plain/skipped).
+        for tok in [&cached1, &cached2] {
+            let before = rendered_ids();
+            let mut seq = Seq::new_with_options(Arc::clone(tok), true);
+            let mut out = String::new();
+            for &id in &[4u32, 1, 5, 2, 6, 7, 999] {
+                seq.append_token_into(id, &mut out).unwrap();
+            }
+            out.push_str(&seq.finish().unwrap());
+            assert_eq!(rendered_ids() - before, 0);
+            assert_eq!(out, "hello worldhello");
+        }
+
+        // StopSequenceDecoder in both client (`new`) and eager (`for_stop_matching`)
+        // modes matches window reference step-for-step across lost runs and stops.
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        for round in 0..200 {
+            let ids = random_ids(&mut state, 1 + (round % 18));
+            for skip in [false, true] {
+                for eager in [false, true] {
+                    let cfg = StopSequenceConfig::default().with_stop_sequence("world");
+                    let mut dd = if eager {
+                        StopSequenceDecoder::for_stop_matching(
+                            Arc::clone(&cached1),
+                            cfg.clone(),
+                            skip,
+                        )
+                    } else {
+                        StopSequenceDecoder::new(Arc::clone(&cached1), cfg.clone(), skip)
+                    };
+                    let mut dw = if eager {
+                        StopSequenceDecoder::for_stop_matching(Arc::clone(&window), cfg, skip)
+                    } else {
+                        StopSequenceDecoder::new(Arc::clone(&window), cfg, skip)
+                    };
+                    for &id in &ids {
+                        let od = dd.process_token(id).unwrap();
+                        let ow = dw.process_token(id).unwrap();
+                        assert_eq!(
+                            format!("{od:?}"),
+                            format!("{ow:?}"),
+                            "round={round} skip={skip} eager={eager} ids={ids:?}"
+                        );
+                        if matches!(
+                            od,
+                            SequenceDecoderOutput::Stopped
+                                | SequenceDecoderOutput::StoppedWithText(_)
+                        ) {
+                            break;
+                        }
+                    }
+                    let fd = dd.finish().unwrap();
+                    let fw = dw.finish().unwrap();
+                    assert_eq!(format!("{fd:?}"), format!("{fw:?}"));
+                    assert_eq!(dd.prefix_mismatches(), dw.prefix_mismatches());
+                }
+            }
+        }
+    }
 }
