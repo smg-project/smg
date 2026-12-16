@@ -18,8 +18,8 @@ use common::counting_alloc::{calls, Counting};
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec, PRESETS},
     engine::{
-        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, LoadRow,
-        PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
+        AffinityFacts, AffinityHolder, AffinityRows, Candidate, Constraints, Engine, Identity,
+        LoadRow, PairPools, PoolFacts, RequestFacts, Scratch, SignalSource, Target, WorkerId,
     },
     stages::Lifecycle,
     store::{
@@ -732,6 +732,98 @@ fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
     );
 }
 
+/// Net bytes a store's file holds for 4,096 live leases before expiry.
+#[test]
+#[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
+fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
+    const LEASES: u64 = 4_096;
+    const SPAN: Duration = Duration::from_secs(5);
+    let (store, ids) = store_of(8);
+    let (began, gateway) = (Instant::now(), GatewayId(7));
+    let term = MemoryStore::term(&store);
+    let before = bytes_held();
+    for (request, &worker) in (0..LEASES).zip(ids.iter().cycle()) {
+        let filed = store.issue(LeaseRecord {
+            lease: {
+                let mut held_lease = Lease::default();
+                held_lease.id = LeaseId(1 << 63 | request);
+                held_lease
+            },
+            gateway,
+            request,
+            target: worker,
+            picked: PickRecord::default(),
+            decode: None,
+            untold: false,
+            term,
+            issued_at: began,
+            dispatch_deadline: began + SPAN,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()), "the store files the lease");
+    }
+    let held = bytes_held() - before;
+    assert_eq!(
+        u64::try_from(store.live(gateway)),
+        Ok(LEASES),
+        "each lease stays live"
+    );
+    let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
+    println!("RESULT metric=gc_live_lease_bytes value={a_lease} unit=bytes spread=0 total={held}");
+    assert!(
+        (420..=520).contains(&a_lease),
+        "a file holds {held} bytes for {LEASES} live leases, {a_lease} a lease"
+    );
+}
+
+/// Net bytes a session table holds for each pinned key across all shards.
+#[test]
+#[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
+fn a_pinned_session_key_stays_within_its_byte_bound() {
+    const KEYS_A_SHARD: usize = 168;
+    let engine = engine_of("manual");
+    let view = fleet(8);
+    let pool = pool(8);
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    engine
+        .decide(&facts(0), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .expect("a keyless request routes");
+    assert!(engine.sessions().is_empty(), "a keyless request pins none");
+    let keys = engine.sessions().shards() * KEYS_A_SHARD;
+    let mut lease = Lease::default();
+    let before = bytes_held();
+    for index in 1..=keys as u64 {
+        let mut request = facts(index);
+        request.session_key = Identity::hashed(index);
+        let decision = engine.decide(&request, &pool, &view, &cx, &mut scratch);
+        let pick = decision.pick().expect("a keyed request routes");
+        let target = *pick.targets.first().expect("a pick names a target");
+        lease.session = request.session();
+        lease.session_verdict = pick.session_verdict;
+        lease.issued_micros = request.now_micros;
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+    }
+    let held = bytes_held() - before;
+    assert_eq!(engine.sessions().len(), keys, "each key stands pinned");
+    assert!(
+        engine
+            .sessions()
+            .pins(lease.session)
+            .is_some_and(|pins| pins[0] != WorkerId(0)),
+        "the dispatch pinned the key"
+    );
+    let a_key = held / keys;
+    println!(
+        "RESULT metric=gc_pinned_session_key_bytes value={a_key} unit=bytes spread=0 total={held}"
+    );
+    assert!(
+        (104..=118).contains(&a_key),
+        "the session table holds {held} bytes for {keys} pinned keys, {a_key} a key"
+    );
+}
+
 #[test]
 fn a_registrations_allocations_do_not_follow_the_fleet() {
     // Without vetoes, the membership pass visits each member once and reuses lists
@@ -895,7 +987,7 @@ mod in_process {
         worker::{WorkerSpec, WorkerStatus, WorkerType},
     };
 
-    use super::{allocations_during, frees};
+    use super::{allocations_during, bytes_held, frees};
 
     const MODEL: &str = "m";
 
@@ -1455,6 +1547,69 @@ mod in_process {
         let document = PolicySpec::pair_presets("round_robin", "round_robin");
         let engine = engine_under(document.expect("the pair presets"), "decode", None);
         assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
+    }
+
+    /// Net bytes a full tenant rate limit holds per tenant, plain and with a token kind.
+    #[test]
+    #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
+    fn a_full_tenant_rate_limit_stays_within_its_byte_bound() {
+        const TENANTS: u64 = 65_536;
+        const WARM: usize = 512;
+        let list = ready_list(2);
+        let cases = [
+            (
+                "gc_tenant_counter_plain_bytes",
+                r#"{"by":"tenant","requests_per_minute":1000}"#,
+                60..=72,
+            ),
+            (
+                "gc_tenant_counter_by_kind_bytes",
+                r#"{"by":"tenant","requests_per_minute":1000,"output_tokens_per_minute":600000}"#,
+                124..=138,
+            ),
+        ];
+        let mut outside = Vec::new();
+        for (metric, limit, bound) in cases {
+            let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
+            let admission =
+                serde_json::from_str(&format!(r#"{{"share":1.0,"rate_limits":[{limit}]}}"#))
+                    .expect("a tenant rate limit admission");
+            document.admissions.insert("batch".to_owned(), admission);
+            document.bindings[0].admission = Some("batch".to_owned());
+            let stages = StageRegistry::builtin().stating_tenants();
+            let spec = AppliedSpec::validate_in(&document, &stages, &[])
+                .expect("the tenant rate limit validates");
+            let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+            let cell = ListCell::default();
+            let lent = LentList::of(&list, &cell);
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            let hash_of = |tenant: u64| tenant.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            request.tenant_hash = hash_of(1);
+            for _ in 0..WARM {
+                drop(engine.place(&request).expect("warm-up places"));
+            }
+            let added = TENANTS - 1;
+            let before = bytes_held();
+            for tenant in 2..=TENANTS {
+                request.tenant_hash = hash_of(tenant);
+                drop(engine.place(&request).expect("tenant places"));
+            }
+            let held = bytes_held() - before;
+            let mut series = String::new();
+            engine.render_series(&mut series);
+            let expected = format!(
+                r#"smg_policy_admission_rate_limit_counters{{admission="batch",rate_limit="0"}} {TENANTS}"#
+            );
+            assert!(series.contains(&expected), "{metric}: expected {expected}");
+            let a_tenant = u64::try_from(held).expect("a count of bytes") / added;
+            println!("RESULT metric={metric} value={a_tenant} unit=bytes spread=0 total={held}");
+            if !bound.contains(&a_tenant) {
+                outside.push(format!(
+                    "{metric}: {held} bytes for {added} added tenants, {a_tenant} a tenant"
+                ));
+            }
+        }
+        assert!(outside.is_empty(), "{}", outside.join("; "));
     }
 }
 

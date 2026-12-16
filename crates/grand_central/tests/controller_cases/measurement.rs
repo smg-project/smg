@@ -52,6 +52,7 @@ fn stated_worker(i: u32) -> WorkerFacts {
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
+    const WORKERS: u32 = 1_000;
     let _alone = MEASURING.lock().await;
     assert!(
         !MEASURED.swap(true, Ordering::Relaxed),
@@ -68,18 +69,27 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let idle = vm_rss_kib();
-        for i in 0..1_000 {
+        for i in 0..WORKERS {
             let change = holder.upsert(&store, stated_worker(i), Registrant::Control);
             change.expect("the store took the registration");
+            tokio::task::yield_now().await;
         }
-        // A copy of the rows is resident at the sampling: the holder's cut.
-        let cut = holder.checkpoint(&store);
-        assert_eq!(cut.rows.len(), 1_000);
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let fed = vm_rss_kib();
+        assert_ne!(fed, 0, "no VmRSS in /proc: Linux only");
+        // The cut copies every row, so it comes after the sample.
+        let cut = holder.checkpoint(&store);
+        assert_eq!(cut.rows.len(), WORKERS as usize);
         drop(cut);
+        let bytes_a_worker = (fed as i64 - idle as i64) * 1024 / i64::from(WORKERS);
         let mut out = std::io::stdout();
         writeln!(out, "RSS_IDLE_KIB {idle}").expect("stdout");
         writeln!(out, "RSS_1K_WORKERS_KIB {fed}").expect("stdout");
+        writeln!(
+            out,
+            "RESULT metric=gc_controller_bytes_a_worker_at_1k value={bytes_a_worker} unit=bytes"
+        )
+        .expect("stdout");
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, feed);
