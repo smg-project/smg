@@ -17,6 +17,7 @@
 //! byte fallback, a template post-processor or none, and added tokens cut
 //! from the raw text as they stand; it declines every other with a reason.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use tokenizers::{
     models::{unigram::Unigram, ModelWrapper},
     normalizers::{NormalizerWrapper, Precompiled},
@@ -294,6 +295,117 @@ impl Candidates {
     }
 }
 
+/// Checked view over a `spm_precompiled::Precompiled` binary charsmap
+/// (`[trie_size: u32, trie: [u32; trie_size / 4], normalized: utf8]`).
+///
+/// Every double-array transition and replacement slice boundary is checked
+/// before indexing, so a malformed map declines cleanly at load instead of
+/// panicking under either `panic = "unwind"` or `panic = "abort"`.
+struct Charsmap {
+    trie_raw: Vec<u8>,
+    trie_len: usize,
+    norm: String,
+}
+
+impl Charsmap {
+    /// Extracts and validates the header and UTF-8 replacement blob of `map`.
+    fn from_precompiled(map: &Precompiled) -> Result<Self, Declined> {
+        let value = serde_json::to_value(map)
+            .map_err(|_| Declined::from("the precompiled character map cannot be serialized"))?;
+        let encoded = value
+            .get("precompiled_charsmap")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Declined::from("the precompiled character map has no bytes"))?;
+        let mut raw = STANDARD
+            .decode(encoded)
+            .map_err(|_| Declined::from("the precompiled character map is not valid base64"))?;
+        let header: [u8; 4] = raw
+            .get(..4)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or_else(|| Declined::from("the precompiled character map is truncated"))?;
+        let trie_size = u32::from_le_bytes(header) as usize;
+        let trie_len = trie_size / 4;
+        let norm_start = trie_len
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_add(4))
+            .ok_or_else(|| Declined::from("the precompiled character map header overflows"))?;
+        if norm_start > raw.len() {
+            return Err(Declined::from(
+                "the precompiled character map trie is truncated",
+            ));
+        }
+        let norm_bytes = raw.split_off(norm_start);
+        let norm = String::from_utf8(norm_bytes).map_err(|_| {
+            Declined::from("the precompiled character map replacements are not UTF-8")
+        })?;
+        Ok(Self {
+            trie_raw: raw,
+            trie_len,
+            norm,
+        })
+    }
+
+    /// Reads double-array unit `pos`, or `None` when `pos` is out of bounds.
+    fn unit(&self, pos: usize) -> Option<usize> {
+        if pos >= self.trie_len {
+            return None;
+        }
+        let off = 4 + pos * 4;
+        let bytes: [u8; 4] = self.trie_raw.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(bytes) as usize)
+    }
+
+    /// Checked equivalent of `Precompiled::transform`: returns `Err(Declined)`
+    /// whenever the trie walk indexes past the array or the matched replacement
+    /// offset falls past the blob or inside a multi-byte UTF-8 character.
+    fn transform(&self, chunk: &str) -> Result<Option<&str>, Declined> {
+        let mut node_pos = 0usize;
+        let mut unit = self
+            .unit(node_pos)
+            .ok_or_else(|| Declined::from("the precompiled character map trie is malformed"))?;
+        node_pos ^= (unit >> 10) << ((unit & (1usize << 9)) >> 6);
+        let mut first_result: Option<usize> = None;
+        for &c in chunk.as_bytes() {
+            if c == 0 {
+                break;
+            }
+            node_pos ^= usize::from(c);
+            unit = self
+                .unit(node_pos)
+                .ok_or_else(|| Declined::from("the precompiled character map trie is malformed"))?;
+            if (unit & ((1usize << 31) | 0xFF)) != usize::from(c) {
+                break;
+            }
+            node_pos ^= (unit >> 10) << ((unit & (1usize << 9)) >> 6);
+            if (unit >> 8) & 1 == 1 {
+                let leaf = self.unit(node_pos).ok_or_else(|| {
+                    Declined::from("the precompiled character map trie leaf is out of bounds")
+                })?;
+                if first_result.is_none() {
+                    first_result = Some(leaf & ((1usize << 31) - 1));
+                }
+            }
+        }
+        let Some(index) = first_result else {
+            return Ok(None);
+        };
+        if index > self.norm.len() || !self.norm.is_char_boundary(index) {
+            return Err(Declined::from(
+                "the precompiled character map replacement offset is malformed",
+            ));
+        }
+        let norm_bytes = self.norm.as_bytes();
+        let mut index2 = index;
+        while index2 < norm_bytes.len() && norm_bytes[index2] != 0 {
+            index2 += 1;
+        }
+        self.norm
+            .get(index..index2)
+            .map(Some)
+            .ok_or_else(|| Declined::from("the precompiled character map replacement is malformed"))
+    }
+}
+
 /// Non-ASCII characters in [`TWO_BYTE_CANDIDATES`] and [`PUNCT_CANDIDATES`]
 /// that the loaded model's precompiled map leaves unchanged.
 struct Admitted {
@@ -309,15 +421,15 @@ struct Admitted {
 
 impl Admitted {
     /// Builds the admitted non-ASCII bitsets by querying `map` once per
-    /// candidate code point.
-    fn of(map: &Precompiled) -> Self {
+    /// candidate code point, declining if any probe meets a malformed entry.
+    fn of(map: &Charsmap) -> Result<Self, Declined> {
         let mut buffer = [0u8; 4];
         let mut two_byte = [0u64; TWO_BYTE_WORDS];
         for range in TWO_BYTE_CANDIDATES {
             for code in range.clone() {
                 if let Some(c) = char::from_u32(code) {
                     let text: &str = c.encode_utf8(&mut buffer);
-                    if map.transform(text).is_none_or(|to| to == text) {
+                    if map.transform(text)?.is_none_or(|to| to == text) {
                         let offset = (code - TWO_BYTE_FIRST) as usize;
                         two_byte[offset >> 6] |= 1u64 << (offset & 63);
                     }
@@ -329,14 +441,14 @@ impl Admitted {
             for code in range.clone() {
                 if let Some(c) = char::from_u32(code) {
                     let text: &str = c.encode_utf8(&mut buffer);
-                    if map.transform(text).is_none_or(|to| to == text) {
+                    if map.transform(text)?.is_none_or(|to| to == text) {
                         let offset = (code - PUNCT_FIRST) as usize;
                         punct[offset >> 6] |= 1u64 << (offset & 63);
                     }
                 }
             }
         }
-        Self { two_byte, punct }
+        Ok(Self { two_byte, punct })
     }
 
     /// Whether the two-byte UTF-8 sequence `(first, second)` is admitted.
@@ -413,6 +525,9 @@ impl UnigramEncoder {
             score.push(*piece_score);
             piece.as_str()
         }));
+        let charsmap = Charsmap::from_precompiled(normalizer)?;
+        let kept = Self::kept(&charsmap)?;
+        let admitted = Box::new(Admitted::of(&charsmap)?);
         Ok(Self {
             marker,
             added,
@@ -422,8 +537,8 @@ impl UnigramEncoder {
             unknown_score: model.min_score - UNKNOWN_PENALTY,
             score,
             candidates,
-            kept: Self::kept(normalizer),
-            admitted: Box::new(Admitted::of(normalizer)),
+            kept,
+            admitted,
         })
     }
 
@@ -462,15 +577,15 @@ impl UnigramEncoder {
     /// Which bytes of ASCII the character map leaves as they are: the map
     /// is asked for each. A carriage return is never one: with a line feed
     /// after it, it is one cluster.
-    fn kept(map: &Precompiled) -> [bool; 128] {
+    fn kept(map: &Charsmap) -> Result<[bool; 128], Declined> {
         let mut kept = [false; 128];
-        for (byte, kept) in (0u8..).zip(kept.iter_mut()) {
+        for (byte, slot) in (0u8..).zip(kept.iter_mut()) {
             let c = char::from(byte);
             let mut buffer = [0; 4];
             let text: &str = c.encode_utf8(&mut buffer);
-            *kept = c != '\r' && map.transform(text).is_none_or(|to| to == text);
+            *slot = c != '\r' && map.transform(text)?.is_none_or(|to| to == text);
         }
-        kept
+        Ok(kept)
     }
 
     /// Whether the map leaves `byte` as it is, so that it is copied as it
