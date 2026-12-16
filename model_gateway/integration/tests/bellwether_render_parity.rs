@@ -814,7 +814,7 @@ struct Report {
     shown: Shown,
     /// `<slug>/thinking/<request>` of every request the thinking check asked.
     thinking_asked: BTreeSet<String>,
-    /// Each thinking request whose prompt and parser disagree, with why.
+    /// Each thinking request whose prompt and thinking switch disagree, with why.
     thinking_differences: BTreeMap<String, String>,
 }
 
@@ -1564,9 +1564,9 @@ struct Thinking {
     /// Requests the gateway refused or the template did not render: DeepSeek-V4.1's templates
     /// refuse MiniMax M3's `thinking_mode` words.
     unrendered: usize,
-    /// For the per-case report: each prompt's last bytes and each request's prompt and parser.
+    /// For the per-case report: each prompt's last bytes and each request's prompt and switch.
     lines: String,
-    /// `<slug>/thinking/<request>` of each request whose prompt and parser disagree, with why.
+    /// `<slug>/thinking/<request>` of each request whose prompt and switch disagree, with why.
     differences: Vec<(String, String)>,
 }
 
@@ -2904,10 +2904,10 @@ fn templated(template: &str) -> Result<(tempfile::TempDir, Arc<dyn Tokenizer>), 
 }
 
 /// A template keyed on `enable_thinking` that follows `thinking` where its key is not given
-/// agrees with the parser on every request. One that opens `<think>` whatever its `thinking`
-/// switch says disagrees wherever the switch is off, and one whose second boolean closes the
-/// think block disagrees where the switch is on for it. A template that rewrites the turn is
-/// held to the same-prompt rule alone.
+/// agrees with the thinking switch on every request. One that opens `<think>` whatever its
+/// `thinking` switch says disagrees wherever the switch is off, and one whose second boolean
+/// closes the think block disagrees where the switch is on for it. A template that rewrites the
+/// turn is held to the same-prompt rule alone.
 #[test]
 fn the_thinking_check_holds_each_prompt_to_the_gateway_s_thinking_switch() {
     let turns = "{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}";
@@ -2966,7 +2966,7 @@ fn the_thinking_check_holds_each_prompt_to_the_gateway_s_thinking_switch() {
     );
 
     // An `enable_thinking` that switches the template and loses to its `thinking` key, but
-    // closes the think block where the key's off prompt has no tag, is no alias: the parser
+    // closes the think block where the key's off prompt has no tag, is no alias: the switch
     // reads none, takes the default (on), and is on for a closed prompt.
     let (_dir, closes) = templated(&format!(
         "{turns}{{%- if add_generation_prompt -%}}<A>\
