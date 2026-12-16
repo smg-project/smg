@@ -52,8 +52,8 @@
 //! pair's placement reads them: a policy spec's own where the gateway runs
 //! one, else the gateway's two settings.
 //!
-//! SGLang EPD can still serve text during an encoder outage. The gateway
-//! reports `degraded_mode: "text_only"` when a compatible pair remains but
+//! With built-in policies, SGLang EPD can still serve text during an encoder
+//! outage. The gateway reports `degraded_mode: "text_only"` when a compatible pair remains but
 //! no model has a complete pipeline. Role and model diagnostics stay visible.
 //!
 //! # Drain semantics
@@ -205,6 +205,8 @@ pub struct ModelReadiness {
     pub total_workers: usize,
 }
 
+const NO_HEALTHY_ENCODER: &str = "no_healthy_encode_worker";
+
 impl ModelReadiness {
     /// The entry for `model` from its workers (at least one: a model with
     /// none is not served and gets no entry), under the gateway's mode and
@@ -243,7 +245,7 @@ impl ModelReadiness {
         // pool is down still serves its text requests but is not whole.
         const PREFILL: (WorkerType, &str) = (WorkerType::Prefill, "no_healthy_prefill_worker");
         const DECODE: (WorkerType, &str) = (WorkerType::Decode, "no_healthy_decode_worker");
-        const ENCODE: (WorkerType, &str) = (WorkerType::Encode, "no_healthy_encode_worker");
+        const ENCODE: (WorkerType, &str) = (WorkerType::Encode, NO_HEALTHY_ENCODER);
         let has_encode_worker = || {
             workers
                 .iter()
@@ -459,6 +461,11 @@ impl ProbeState {
         let workers = worker_registry.get_routing_workers();
         let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
 
+        // A supplied document can restrict both sides to a binding's labels.
+        // Keep its existing readiness gates until placement can answer for it.
+        let allow_text = router_config.is_sglang_epd()
+            && router_config.policy_spec.is_none()
+            && router_config.grand_central_address.is_none();
         let role_snapshot = |worker_type: WorkerType, threshold: ReadinessRoleConfig| {
             let registered_workers = workers
                 .iter()
@@ -504,9 +511,7 @@ impl ProbeState {
                 let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
                 let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
                 (
-                    (router_config.is_sglang_epd() || encode.ready)
-                        && prefill.ready
-                        && decode.ready,
+                    (allow_text || encode.ready) && prefill.ready && decode.ready,
                     Some(ReadinessRolesSnapshot {
                         encode: Some(encode),
                         prefill,
@@ -575,22 +580,22 @@ impl ProbeState {
                     shed,
                     &tokenizer_registered,
                 );
-                if router_config.is_sglang_epd() {
-                    // A stalled encoder can still report Ready. Apply the same
-                    // admission rule as the full pipeline before falling back.
-                    let encoder_available = workers
-                        .pool(RoutingPool::GrpcEncode)
-                        .iter()
-                        .any(|w| admitted(w.as_ref(), shed));
-                    if encoder_available {
-                        full_pipeline |= entry.ready;
-                    } else if text_pair_ready(&workers, pairing, shed) {
-                        // Preserve the model's encoder diagnostics on an outage.
-                        text_pair = true;
-                    } else if entry.ready {
-                        entry.ready = false;
-                        entry.reason = Some("no_compatible_epd_pipeline");
-                    }
+                // Keep an outage seen by derive even if the encoder recovers
+                // before this check. A stalled encoder may still report Ready.
+                let encoder_down = allow_text
+                    && (entry.reason == Some(NO_HEALTHY_ENCODER)
+                        || !workers
+                            .pool(RoutingPool::GrpcEncode)
+                            .iter()
+                            .any(|w| admitted(w.as_ref(), shed)));
+                if !encoder_down {
+                    full_pipeline |= entry.ready;
+                } else if text_pair_ready(&workers, pairing, shed) {
+                    // Preserve the model's encoder diagnostics on an outage.
+                    text_pair = true;
+                } else if entry.ready {
+                    entry.ready = false;
+                    entry.reason = Some("no_compatible_epd_pipeline");
                 }
                 Some(entry)
             })
@@ -991,7 +996,14 @@ fn admitted(worker: &dyn Worker, shed: bool) -> bool {
 /// Use the routing index for wire, runtime and pairing-mode compatibility.
 /// A bare pair can carry text, but a malformed capability is never bare.
 fn text_pair_ready(workers: &ModelWorkerSnapshot, mode: PdPairingMode, shed: bool) -> bool {
+    use openai_protocol::worker::RuntimeType;
+
     let pairs = workers.pd_pairs(PdWire::Grpc, mode);
+    // An available worker on the same side prevents overload fallback,
+    // even if it has no partner for this particular pair.
+    let strict = |pool: &[Arc<dyn Worker>]| shed || pool.iter().any(|w| w.is_available());
+    let prefill_strict = strict(&pairs.prefill);
+    let decode_strict = strict(&pairs.decode_pool);
     let bare = |w: &dyn Worker| {
         !w.metadata()
             .spec
@@ -1003,9 +1015,11 @@ fn text_pair_ready(workers: &ModelWorkerSnapshot, mode: PdPairingMode, shed: boo
         .iter()
         .zip(&pairs.partners)
         .any(|(p, partners)| {
-            admitted(p.as_ref(), shed)
+            p.metadata().spec.runtime_type == RuntimeType::Sglang
+                && admitted(p.as_ref(), prefill_strict)
                 && partners.iter().any(|d| {
-                    admitted(d.as_ref(), shed)
+                    d.metadata().spec.runtime_type == RuntimeType::Sglang
+                        && admitted(d.as_ref(), decode_strict)
                         && ((bare(p.as_ref()) && bare(d.as_ref()))
                             || prepared_input::pd_pair_fits(p.as_ref(), d.as_ref()))
                 })

@@ -858,6 +858,56 @@ async fn text_only_requires_an_admitted_pair_for_one_model() {
     assert!(!state.readiness().workers_ready);
 }
 
+/// A supplied binding can exclude the only pair. Keep its encoder gate.
+#[tokio::test]
+async fn a_supplied_epd_binding_does_not_enable_text_fallback() {
+    let mut spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+    spec.bindings[0].labels = vec!["tier=gold".into()];
+    let config = running(spec, PdPairingMode::Lenient, false);
+    let registry = prepared_pool("mooncake");
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    let state = probe_state();
+    recompute(&state, &registry, &config);
+    assert!(!state.readiness().workers_ready);
+}
+
+/// A free decode prevents the overloaded decode from being lifted, even
+/// when only the overloaded one shares the prefill's pairing key.
+#[tokio::test]
+async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
+    use openai_protocol::worker::RuntimeType;
+
+    for runtime in [RuntimeType::Sglang, RuntimeType::Trtllm] {
+        let registry = WorkerRegistry::new();
+        let state = probe_state();
+        let register = |port, role, key: &str| {
+            let w = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                    .model(ModelCard::new(PREPARED_MODEL))
+                    .worker_type(role)
+                    .runtime_type(runtime)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .status(WorkerStatus::Ready)
+                    .label(prepared_input::PAIRING_KEY_LABEL, key)
+                    .build(),
+            );
+            registry.register(w.clone()).unwrap();
+            w
+        };
+        register(9502, WorkerType::Prefill, "a");
+        let decode = register(9503, WorkerType::Decode, "a");
+        decode.set_overloaded(true);
+        recompute(&state, &registry, &prepared_config());
+        assert_eq!(
+            state.readiness().workers_ready,
+            runtime == RuntimeType::Sglang
+        );
+        register(9504, WorkerType::Decode, "b");
+        recompute(&state, &registry, &prepared_config());
+        assert!(!state.readiness().workers_ready);
+    }
+}
+
 /// A pool the two words tell apart ([`prepared_pool`], one fitting
 /// pipeline). Its workers report no transfer backend, so its prefill pairs
 /// with its decode under every pairing mode but strict. Its decode is
