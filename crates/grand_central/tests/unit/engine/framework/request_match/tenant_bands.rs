@@ -160,7 +160,6 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
         "a custom stage with load limits keeps the priority table"
     );
     assert_eq!(picker_load.asked_band(Identity::NONE, 0, &bulk), -100);
-
     for more in ["", r#","tenants":{"acme":{}}"#] {
         let free = engine("", more);
         assert!(!free.cuts_bands(), "{more}");

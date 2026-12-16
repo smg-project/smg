@@ -120,9 +120,9 @@ impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let busy = state == SampleState::Live
-            && load.loads.iter().any(|row| {
-                !row.verdict_excluded && (row.num_running_reqs > 0 || row.num_waiting_reqs > 0)
-            });
+            && load
+                .current_ranks()
+                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
         Self {
             load,
             sampled_at,

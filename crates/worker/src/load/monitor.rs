@@ -1723,14 +1723,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             sample.unpublished = false;
+            row.verdict_excluded = sample.verdict_excluded;
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
-                load.loads[i].verdict_excluded = sample.verdict_excluded;
             } else {
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
-                let mut carried = row.clone();
-                carried.verdict_excluded = sample.verdict_excluded;
-                load.loads.insert(at.unwrap_or(load.loads.len()), carried);
+                load.loads
+                    .insert(at.unwrap_or(load.loads.len()), row.clone());
             }
             pushed += 1;
             true
