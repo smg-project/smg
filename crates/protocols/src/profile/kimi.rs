@@ -8,6 +8,7 @@
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     ptr::from_ref,
     rc::Rc,
@@ -551,6 +552,15 @@ fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
         }
         _ => None,
     }
+}
+
+/// The items of the two least keys, in no order.
+fn two_least<K: Ord, T>(mut entries: Vec<(K, T)>) -> impl Iterator<Item = T> {
+    if entries.len() > 2 {
+        entries.select_nth_unstable_by(1, |(a, _), (b, _)| a.cmp(b));
+        entries.truncate(2);
+    }
+    entries.into_iter().map(|(_, item)| item)
 }
 
 /// Bounds a request's time and memory: its strict schemas share this work.
@@ -2538,14 +2548,17 @@ impl<'a> SchemaGraph<'a> {
     /// of these kinds matches, one whose miss settles what the value holds, or
     /// one the list repeats, which every value must miss. Two unsettled
     /// siblings stand for the rest, so every branch misses one and declares
-    /// nothing optional. Read once per list and kinds, and kept in address
-    /// order, so the misses of each branch need no sort of their own.
+    /// nothing optional; the two tightest size bounds of each direction give
+    /// every branch the bound all of them give. Read once per list and kinds,
+    /// and kept in address order, so the misses of each branch need no sort of
+    /// their own.
     fn rival_siblings(&mut self, list: &Branches<'a>, named: Kinds) -> WalkResult<Rc<[&'a Value]>> {
         let key = (from_ref(list), named);
         if let Some(siblings) = self.siblings.get(&key) {
             return Ok(Rc::clone(siblings));
         }
         let (mut siblings, mut unsettled, mut repeated) = (Vec::new(), 0, HashSet::new());
+        let (mut caps, mut floors) = (Vec::new(), Vec::new());
         for other in list.one_of.into_iter().flatten() {
             self.spend(1)?;
             let kinds = self.named_bounds(other)?.kinds;
@@ -2558,13 +2571,25 @@ impl<'a> SchemaGraph<'a> {
                 if repeated.insert(target) {
                     siblings.push(other);
                 }
-            } else if named & !kinds.guaranteed == 0 || self.settled_miss(other, named)?.is_some() {
+                continue;
+            }
+            if named & !kinds.guaranteed == 0 {
                 siblings.push(other);
-            } else if unsettled < 2 {
-                unsettled += 1;
-                siblings.push(other);
+                continue;
+            }
+            match self.settled_miss(other, named)? {
+                Some(Miss::Below(floor)) => caps.push((floor, other)),
+                Some(Miss::Above(cap)) => floors.push((Reverse(cap), other)),
+                Some(_) => siblings.push(other),
+                None if unsettled < 2 => {
+                    unsettled += 1;
+                    siblings.push(other);
+                }
+                None => {}
             }
         }
+        siblings.extend(two_least(caps));
+        siblings.extend(two_least(floors));
         self.spend(sort_cost(siblings.len()))?;
         siblings.sort_unstable_by_key(|&sibling| from_ref(sibling));
         let siblings: Rc<[&'a Value]> = siblings.into();
