@@ -89,45 +89,37 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     tokens (the encode the mock worker does for an answer stated as text), and
     one piece of the text per id, so a text wire carries one logprob per piece.
 
-    A piece runs from where its token starts in ``text`` to where the next one
-    starts, so the pieces concatenate back to ``text``, and a space no token
-    holds rides on the token before it. Each token is found in ``text`` by its
-    own decoded text, in order: tokenizers 1.0 reports no offsets. A character
-    split over several ids is found once they complete it and rides on the
-    last of them, the others' pieces empty, as an engine's streaming
-    detokenizer emits it. Refused when the text has no tokens, or a token's
-    text is not next in it (a normalizer that rewrites the text).
+    A piece is the text an id adds to the decode of the ids before it, as an
+    engine's streaming detokenizer emits it: a sentencepiece token's leading
+    space is its own, and a WordPiece continuation joins the word before it.
+    An id that leaves a character incomplete (the decode so far is not a
+    prefix of ``text``) adds an empty piece, and the id that completes the
+    character carries it. Refused when the text has no tokens, or its ids do
+    not decode back to it (a normalizer that rewrites it, a character the
+    vocabulary drops): the text wire and the token wire would answer
+    differently.
     """
     tokenizer = _tokenizer(model_dir)
     ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
     if not ids:
         raise ValueError(f"{text!r}: no tokens to state a logprob for")
-    starts: list[int] = []
-    cursor = 0
-    run: list[int] = []
-    for token_id in ids:
-        run.append(token_id)
-        token_text: str = tokenizer.decode(run, skip_special_tokens=False)
-        # Part of a character: the ids after it complete it.
-        if "\ufffd" in token_text and "\ufffd" not in text:
-            continue
-        start = text.find(token_text, cursor)
-        if start < 0 or (start > cursor and not text[cursor:start].isspace()):
-            raise ValueError(
-                f"{text!r}: the token text {token_text!r} is not next in it after offset "
-                f"{cursor}; state this answer as pieces "
-                "(enqueue([...], output_ids=[...], logprobs=[...]))"
-            )
-        starts += [start] * len(run)
-        cursor = start + len(token_text)
-        run = []
-    if run:
+    decoded: str = tokenizer.decode(ids, skip_special_tokens=False)
+    if decoded != text:
         raise ValueError(
-            f"{text!r}: its last ids end inside a character; state this answer as pieces "
+            f"{text!r}: the model's tokenizer decodes its ids to {decoded!r}, so the text "
+            "and token wires would answer differently; state this answer as pieces "
             "(enqueue([...], output_ids=[...], logprobs=[...]))"
         )
-    bounds = [0, *starts[1:], len(text)]
-    return ids, [text[start:end] for start, end in zip(bounds, bounds[1:])]
+    pieces: list[str] = []
+    emitted = 0
+    for end in range(1, len(ids) + 1):
+        so_far: str = tokenizer.decode(ids[:end], skip_special_tokens=False)
+        if len(so_far) < emitted or not text.startswith(so_far):
+            pieces.append("")
+            continue
+        pieces.append(so_far[emitted:])
+        emitted = len(so_far)
+    return ids, pieces
 
 
 HARMONY_FINAL_OPEN = "<|channel|>final<|message|>"
