@@ -21,8 +21,8 @@ struct FixedLoads {
 }
 
 impl RankLoads for FixedLoads {
-    fn rank_load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
-        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| self.record.clone())
+    fn rank_load_with_status(&self, dp_rank: Option<i32>) -> Option<(common::EngineLoad, bool)> {
+        (dp_rank.is_none() || dp_rank == Some(self.rank)).then(|| (self.record.clone(), true))
     }
 
     fn engine_link(&self) -> &EngineLink {
@@ -54,6 +54,7 @@ fn load_from_state_adds_the_links_liveness_and_ends_with_the_state() {
     let source = LoadFromState(Arc::downgrade(&state));
     let record = source.load(Some(1)).expect("the state's record");
     assert_eq!(record.running_requests, 3);
+    assert_eq!(record.dp_rank_count, Some(1));
     assert_eq!(
         record.engine_silence_ms, None,
         "the link's silence, not the stale figure"
@@ -611,7 +612,7 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
         (3, 1, Some(4_096), 1, false)
     );
     // The first record carries the telemetry; the next event batch's
-    // record is the core only.
+    // record on the same rank within `heartbeat_interval` is the core only.
     assert_eq!(record.cache_hit_rate, Some(0.5));
     assert_eq!(record.max_total_num_tokens, Some(4_096));
     let second = read(&mut stream).await;
@@ -621,6 +622,55 @@ async fn every_batch_a_subscriber_receives_carries_the_load_record() {
     lab.publish(2, &batch2).await;
     let live = read(&mut stream).await;
     assert_eq!((live.sequence_number, record_of(&live).sample), (2, 3));
+    // On a multi-rank publisher, every rank's first record carries its own
+    // telemetry so later ranks are not starved by rank 0's initial record.
+    let mut two_rank = start_rank_lab(2, 100).await;
+    two_rank.relay.set_load_source(StubLoads::new(2, 0));
+    two_rank.prime().await;
+    two_rank
+        .publish(0, 1, &store_payload(1.0, &[2], Some(1)))
+        .await;
+    wait_relayed(&two_rank.relay, 3).await;
+    let mut ranked = two_rank.subscribe(0).expect("both windows");
+    let r0_first = read(&mut ranked).await;
+    let r0_second = read(&mut ranked).await;
+    let r1_first = read(&mut ranked).await;
+    assert_eq!(
+        (
+            r0_first.dp_rank,
+            record_of(&r0_first).max_total_num_tokens,
+            r0_second.dp_rank,
+            record_of(&r0_second).max_total_num_tokens,
+            r1_first.dp_rank,
+            record_of(&r1_first).max_total_num_tokens,
+        ),
+        (Some(0), Some(4_096), Some(0), None, Some(1), Some(4_096))
+    );
+    // Busy event streams refresh telemetry once `heartbeat_interval` elapses,
+    // even when events arrive continuously without a quiet heartbeat pause.
+    let mut busy = start_lab_with_loads(
+        StubLoads::new(4, 0),
+        Duration::from_secs(10),
+        Duration::from_millis(80),
+        Duration::from_secs(10),
+    )
+    .await;
+    let mut busy_stream = busy.subscribe(0).expect("history");
+    assert_eq!(
+        record_of(&read(&mut busy_stream).await).max_total_num_tokens,
+        Some(4_096)
+    );
+    busy.publish(1, &golden::bytes(golden::BATCH1)).await;
+    assert_eq!(
+        record_of(&read(&mut busy_stream).await).max_total_num_tokens,
+        None
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    busy.publish(2, &golden::bytes(golden::BATCH1)).await;
+    assert_eq!(
+        record_of(&read(&mut busy_stream).await).max_total_num_tokens,
+        Some(4_096)
+    );
     // A snapshot chunk (the window of this second lab has no start).
     let mut rolled = start_lab_with_loads(
         StubLoads::new(1, 0),

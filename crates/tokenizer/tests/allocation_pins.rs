@@ -1097,3 +1097,72 @@ fn ideographs_beside_ascii_are_mapped_without_the_librarys_string() {
         "64 more stretches of an ideograph and its mark made {joined} more allocator calls"
     );
 }
+
+/// Every stretch containing a stopping character calls the library once per
+/// stretch (`>= 64` allocator calls for 64 more stretches): inputs with no
+/// admitted character before the stop or with a single ideograph right before
+/// it go to the library whole, and inputs with an earlier admitted prefix
+/// split so `map_taken` walks the prefix and the library normalizes the tail.
+/// Stretches whose characters are all admitted (two-byte Latin, Greek,
+/// Cyrillic, Hebrew, Arabic, General Punctuation quotes/dashes, CJK and line
+/// feeds) are walked whole with zero library calls (`< 16` calls).
+#[test]
+fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
+    let tokenizer = unigram_without_map_entries();
+    let more_stretches = |stretch: &str| {
+        let encoded = |count| {
+            let text = stretch.repeat(count);
+            let (ids, calls) = allocations_during(|| {
+                tokenizer
+                    .encode(&text, false)
+                    .expect("the tokenizer encodes")
+            });
+            assert!(
+                matches!(ids, Encoding::Plain(_)),
+                "the direct encoder encodes {stretch:?}"
+            );
+            calls
+        };
+        encoded(65) - encoded(1)
+    };
+    for stretch in [
+        "abc\u{301} ",
+        "abc\u{e01} ",
+        "abc\u{200d} ",
+        "abc\u{302a} ",
+        "abc\u{3099} ",
+        "abc\u{4dc0} ",
+        "abc\u{d55c} ",
+        "abc\u{fe0f} ",
+        "abc\u{ff71} ",
+        "abc\u{1f600} ",
+        "abc\r ",
+        "\u{4e2d}\u{d55c}abc",
+        "\u{4e2d}\u{6587}\u{d55c}abc",
+    ] {
+        let calls = more_stretches(stretch);
+        assert!(
+            calls >= 64,
+            "64 more stretches of {stretch:?} made {calls} more allocator calls"
+        );
+    }
+    for stretch in [
+        "abc\u{e9} ",
+        "abc\u{2014} ",
+        "abc\u{201c}\u{4e2d}\u{201d} ",
+        "abc\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} ",
+        "abc\u{3b1}\u{3b2}\u{5d0}\u{627} ",
+        "\u{4e2d}\u{e9}abc",
+        "\u{4e2d}\u{6587}\u{e9}abc",
+        "\u{4e2d}\n\u{6587}abc",
+        "\u{3400}\u{4dbf}abc",
+        "\u{f900}\u{faff}abc",
+        "\u{3000}\u{303f}\u{31f0}abc",
+    ] {
+        let calls = more_stretches(stretch);
+        assert!(
+            calls < 16,
+            "64 more stretches of {stretch:?} made {calls} more allocator calls"
+        );
+    }
+}

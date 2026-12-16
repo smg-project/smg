@@ -195,10 +195,12 @@ impl TrtllmService for MockScheduler {
         &self,
         request: Request<trt::GetLoadsRequest>,
     ) -> Result<Response<trt::GetLoadsResponse>, Status> {
+        let wanted = request.into_inner().dp_rank;
         let loads: Vec<trt::SchedulerLoad> = self
-            .load_rows(request.into_inner().dp_rank)?
+            .load_rows(wanted)?
             .into_iter()
             .map(|(dp_rank, s, _)| trt::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
@@ -214,11 +216,13 @@ impl TrtllmService for MockScheduler {
                 prefill_throughput: s.prefill_throughput,
             })
             .collect();
+        let (dp_rank_count, dp_rank_count_verified) = self.load_rank_count(wanted, loads.len());
         Ok(Response::new(trt::GetLoadsResponse {
             timestamp: String::new(),
             version: "mock".to_string(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count,
             loads,
+            dp_rank_count_verified,
         }))
     }
 

@@ -62,6 +62,10 @@ pub enum Error {
     InvalidStructuredOutputsParams { message: String },
     #[error("request `{request_id}` is already in flight")]
     DuplicateRequestId { request_id: String },
+    #[error("request `{request_id}` is awaiting cancellation on this engine")]
+    CancellationPending { request_id: String },
+    #[error("engine cancellation tracking capacity exhausted, retry after pending aborts drain")]
+    CancellationCapacity,
     #[error("data parallel rank {rank} is out of range for {num_engines} engine(s)")]
     InvalidDataParallelRank { rank: u32, num_engines: u32 },
     #[error("request output stream for `{request_id}` closed unexpectedly")]

@@ -1,0 +1,15 @@
+# A round-robin profile with a sessions rule: the first request of a key is
+# placed by the profile, and the key is pinned to that worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: sticky

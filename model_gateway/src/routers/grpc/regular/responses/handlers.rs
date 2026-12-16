@@ -1,18 +1,4 @@
-//! Handler functions for /v1/responses endpoints
-//!
-//! # Public API
-//!
-//! - `route_responses()` - POST /v1/responses (main entry point)
-//!
-//! # Architecture
-//!
-//! This module provides the entry point for the /v1/responses endpoint.
-//! It supports two execution modes:
-//!
-//! 1. **Synchronous** - Returns complete response immediately (non_streaming.rs)
-//! 2. **Streaming** - Returns SSE stream with real-time events (streaming.rs)
-//!
-//! # Request Flow
+//! Foreground `POST /v1/responses` returns a full response by default or SSE for `stream: true`.
 //!
 //! ```text
 //! route_responses()
@@ -43,9 +29,7 @@ use crate::{
     tenant::storage_tenant,
 };
 
-/// Main handler for POST /v1/responses
-///
-/// Validates request, determines execution mode (sync/streaming), and delegates
+/// Scope history to the caller's tenant. Preserve the HTTP status of errors from `load_history`.
 pub(crate) async fn route_responses(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -53,7 +37,6 @@ pub(crate) async fn route_responses(
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
 ) -> Response {
-    // Route based on execution mode
     let is_streaming = request.stream.unwrap_or(false);
     if is_streaming {
         let params = ResponsesCallContext {
@@ -74,11 +57,8 @@ pub(crate) async fn route_responses(
     }
 }
 
-/// The work of a background response (`background: true` without a stream):
-/// the sync path under the id its `queued` record was stored under; the
-/// terminal object is persisted under that id by the path itself. Its client
-/// has the `queued` object before the worker runs. A background stream can
-/// return the session ID its request was issued once the first turn starts.
+/// For `background: true` without streaming, the client gets `queued` before the worker runs.
+/// Pass the queued ID so the sync path can store the terminal response under it.
 pub(crate) async fn route_responses_background(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -98,8 +78,8 @@ pub(crate) async fn route_responses_background(
         .map(|(responses_response, _issued)| responses_response)
 }
 
-/// A background response the client streams: the stream runs under the id
-/// its `queued` record was stored under and carries `response.queued`.
+/// Stream under the queued ID, with `response.queued` between `response.created` and
+/// `response.in_progress`. The stream can return an issued session ID once the first turn starts.
 pub(crate) async fn route_responses_background_stream(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -117,11 +97,6 @@ pub(crate) async fn route_responses_background_stream(
     route_responses_streaming(ctx, request, params, Some(background)).await
 }
 
-// ============================================================================
-// Synchronous Entry Point
-// ============================================================================
-
-/// Execute a synchronous Responses request and return its issued session ID.
 async fn route_responses_sync(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -131,30 +106,23 @@ async fn route_responses_sync(
         Ok((responses_response, issued)) => {
             with_issued_session(json_response(&responses_response), issued)
         }
-        Err(response) => response, // Already a Response with proper status code
+        Err(response) => response,
     }
 }
 
-// ============================================================================
-// Streaming Entry Point
-// ============================================================================
-
-/// Execute streaming responses request
 async fn route_responses_streaming(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
     background: Option<BackgroundStream>,
 ) -> Response {
-    // 1. Load conversation history, as the caller's tenant may see it
     let tenant = storage_tenant(&params.tenant_request_meta);
     let modified_request =
         match load_history(ctx.history_stores(), &request, tenant.as_deref()).await {
             Ok(req) => req,
-            Err(response) => return response, // Already a Response with proper status code
+            Err(response) => return response,
         };
 
-    // 2. Check MCP connection and get whether MCP tools are present
     let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
@@ -180,7 +148,6 @@ async fn route_responses_streaming(
         .await;
     }
 
-    // 3. Convert ResponsesRequest → ChatCompletionRequest
     let chat_request = match conversions::responses_to_chat(&modified_request) {
         Ok(req) => Arc::new(req),
         Err(e) => {
@@ -188,7 +155,6 @@ async fn route_responses_streaming(
         }
     };
 
-    // 4. Execute chat pipeline and convert streaming format (no MCP tools)
     streaming::convert_chat_stream_to_responses_stream(
         ctx,
         chat_request,

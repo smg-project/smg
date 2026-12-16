@@ -1,0 +1,28 @@
+# A manual profile leaves the placement to its binding's sessions rule,
+# and the gateway refuses a scorer beside it. The rule keeps a key on the
+# worker it was first placed on, and places a new key or no key on the
+# fewest requests in flight. A request carrying `x-pin: a` or `x-pin: b`
+# is held to that worker by the context it alone is labelled with: 65,536
+# or 32,768 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin, x-session-id]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  by-rule:
+    filter: [healthy]
+    pick: manual
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    assignment: min_load
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: by-rule
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: by-rule
+  - match: { model: "*" }
+    profile: by-rule
+    sessions: sticky
