@@ -35,11 +35,11 @@
 //!
 //! [`WarmUpRule`]: crate::engine::WarmUpRule
 
+mod list_rows;
+
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    fmt,
-    hash::BuildHasher,
-    mem,
+    fmt, mem,
     rc::Rc,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -54,9 +54,10 @@ use kv_index::{
     GroupViews, PlacementMap, SequenceHash, TenantId, TokenTree, Tree as StringTree,
 };
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::identity::basic::Worker;
 
+use self::list_rows::{ListRows, RowsByAddress, RowsById};
 use crate::{
     document::spec::{AppliedSpec, IndexKind},
     engine::{
@@ -944,6 +945,8 @@ pub struct PoolAffinity {
     table: ArcSwapOption<Table>,
     /// A decision is reading the table again; the others use the current one.
     reading: AtomicBool,
+    /// The list's rows by address and by id, built once for every table of the list and every set.
+    rows: Arc<ListRows>,
     /// Whether a pair's side over the list may walk a lent token tree ([`Self::sides_may_walk`]): 0
     /// until a table is read, then [`NO_TREE`] until one finds a tree, then [`A_TREE`] for good.
     trees: AtomicU8,
@@ -1084,12 +1087,12 @@ struct Table {
     /// The spec's block size, in tokens: what a tree's match is counted by
     /// for a request its host counted with none ([`Self::blocks_of`]).
     block: u32,
-    /// Rows by address hash ([`address_word`]), for a worker a tree or a
-    /// placement map names; empty where the host lends neither.
-    by_address: Box<[(u64, u32)]>,
+    /// Rows by address, for a worker a tree or a placement map names;
+    /// empty where the host lends neither.
+    by_address: RowsByAddress,
     /// Rows by worker id, for a worker of the record ([`rows_by_id`]); empty
     /// where the list keeps no record.
-    by_id: FxHashMap<WorkerId, u32>,
+    by_id: RowsById,
     /// The list's warming rows, ascending, each with the instant its naming
     /// ends on the decision clock.
     warming: Box<[(u32, u64)]>,
@@ -1167,22 +1170,6 @@ fn stated_by(key: &TokenKey<'_>, kind: HashKind, matched: usize, of: usize) -> T
     }
 }
 
-/// The hash a table finds an address by ([`Table::rows_at`]): the crate's map hash, which reads
-/// sixteen bytes a step where a key's `fingerprint` reads one. It never leaves the process's table:
-/// a row it finds is checked against the address, rows at one address keep their order under any
-/// hash, and no answer, trace row, kept record or wire field holds it.
-fn address_word(address: &str) -> u64 {
-    FxBuildHasher.hash_one(address)
-}
-
-/// A list's rows by address hash, ascending ([`Table::rows_at`]).
-fn rows_by_address(workers: &[Arc<dyn Worker>]) -> Box<[(u64, u32)]> {
-    let word = |worker: &Arc<dyn Worker>| address_word(worker.url());
-    let mut by_address: Vec<(u64, u32)> = workers.iter().map(word).zip(0u32..).collect();
-    by_address.sort_unstable();
-    by_address.into()
-}
-
 /// A list's rows by worker id ([`Table::row_by_id`]): a fill asks it of
 /// every worker the record lists, so one map read answers. Of two rows with
 /// one id, the map keeps the one a binary search of the sorted ids finds.
@@ -1207,8 +1194,9 @@ impl Table {
     /// The list's table for its place, read at the decision's instant in one pass: per worker its
     /// index number (one lookup by address), blocks, their growth since admission and its admission
     /// instant, then the warming rows. The list's own table is read by its model's settings; a
-    /// later set's (`LATER`) by `by`, that set's profiles' settings.
-    fn read<const LATER: bool>(asked: &Asked<'_>, by: Option<&NamedBy>) -> Self {
+    /// later set's (`LATER`) by `by`, that set's profiles' settings. Rows by address and by id
+    /// come from `kept`, built once with the list.
+    fn read<const LATER: bool>(asked: &Asked<'_>, by: Option<&NamedBy>, kept: &ListRows) -> Self {
         let Asked {
             affinity,
             spec,
@@ -1263,8 +1251,8 @@ impl Table {
             sent_text: None,
             placed: None,
             block: spec.block_size(),
-            by_address: Box::default(),
-            by_id: FxHashMap::default(),
+            by_address: RowsByAddress::default(),
+            by_id: RowsById::default(),
             warming: Box::default(),
             ruled: WarmUpState::default(),
             first_end: u64::MAX,
@@ -1380,7 +1368,7 @@ impl Table {
                 boundaries: spec.boundaries().iter().map(tokens).collect(),
                 ttl: Duration::from_secs(u64::from(settings.ttl_s)),
             });
-            table.by_address = rows_by_address(workers);
+            table.by_address = kept.by_address(workers);
         }
         // A table that took a lent map keeps no record. Under a hash index the record is keyed at
         // the view's boundaries and no tree is asked for.
@@ -1442,9 +1430,9 @@ impl Table {
             }
             let lent_tokens = table.sent.iter().any(Option::is_some);
             if lent_tokens || table.sent_text.is_some() {
-                table.by_address = rows_by_address(workers);
+                table.by_address = kept.by_address(workers);
             }
-            table.by_id = rows_by_id(ids);
+            table.by_id = kept.by_id(ids);
         }
         // No warming row where the index holds no block (the classic policy slices warm-up only on
         // its cache-event path), nor for a reader of a tree alone: its holders carry no index
@@ -1592,29 +1580,13 @@ impl Table {
     }
 
     fn row_by_id(&self, id: WorkerId) -> Option<u32> {
-        self.by_id.get(&id).copied()
+        self.by_id.row(id)
     }
 
     /// The row of worker `id` where [`Self::recorded`] speaks for it.
     fn spoken_row(&self, id: WorkerId, kind: HashKind, reader: Reader) -> Option<u32> {
         let row = self.row_by_id(id)?;
         self.recorded(kind, reader, Some(row)).then_some(row)
-    }
-
-    /// Calls `each` with every row at `address` (as a tree names a worker),
-    /// ascending, found by [`address_word`] and checked against the address.
-    fn rows_at(&self, workers: &[Arc<dyn Worker>], address: &str, mut each: impl FnMut(u32)) {
-        let word = address_word(address);
-        let from = self.by_address.partition_point(|&(other, _)| other < word);
-        for &(other, row) in self.by_address.iter().skip(from) {
-            if other != word {
-                break;
-            }
-            let worker = workers.get(row as usize);
-            if worker.is_some_and(|worker| worker.url() == address) {
-                each(row);
-            }
-        }
     }
 
     /// Names a request's rows into `buffers` from a tree's match: the list's workers among `sent`,
@@ -1672,7 +1644,7 @@ impl Table {
         holders.clear();
         let mut seen = 0usize;
         for address in sent {
-            self.rows_at(workers, address, |row| {
+            self.by_address.rows_at(workers, address, |row| {
                 if !among(places, row) || refused(row) {
                     return;
                 }
@@ -2294,7 +2266,7 @@ impl Table {
             return;
         }
         for address in sent {
-            self.rows_at(workers, address, |row| {
+            self.by_address.rows_at(workers, address, |row| {
                 if let Some(entry) = column.write(row) {
                     entry.predicted_blocks = blocks;
                 }
@@ -3863,11 +3835,10 @@ impl PoolAffinity {
         }
     }
 
-    /// [`Self::of_rows`] for a later set. The list keeps one value for each
-    /// set the spec's profiles read, all made empty at the first request of
-    /// one, each read as its own requests ask; a set the spec does not have
-    /// answers the list's own. Cold: a request named from the list's own
-    /// table never comes here.
+    /// [`Self::of_rows`] for a later set. The list keeps one value for each set the spec's
+    /// profiles read, all made empty at the first request of one but for the list's rows, which
+    /// they share; each is read as its own requests ask, and a set the spec does not have answers
+    /// the list's own. Cold: a request named from the list's own table never comes here.
     #[cold]
     #[inline(never)]
     fn later(&self, rows: u16, spec: &AppliedSpec) -> &Self {
@@ -3875,6 +3846,7 @@ impl PoolAffinity {
             let sets = 2..=spec.engine().most_rows();
             sets.map(|by| Self {
                 by,
+                rows: Arc::clone(&self.rows),
                 ..Self::default()
             })
             .collect()
@@ -3918,8 +3890,8 @@ impl PoolAffinity {
         // The list's own table is read by its model's words, and a later
         // set's by the words of that set's profiles.
         let table = Arc::new(match self.by {
-            0 => Table::read::<false>(asked, None),
-            by => Table::read::<true>(asked, asked.spec.engine().rows_named_by(by)),
+            0 => Table::read::<false>(asked, None, &self.rows),
+            by => Table::read::<true>(asked, asked.spec.engine().rows_named_by(by), &self.rows),
         });
         let found = if table.side_tree().is_some() {
             A_TREE
