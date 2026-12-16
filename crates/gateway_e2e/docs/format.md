@@ -20,7 +20,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
-| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. |
+| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
 | `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
@@ -46,7 +46,7 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one o
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. Refused with `via` or as `null`. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
@@ -55,16 +55,17 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one o
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
-| `via` | The gateway the requests go to, by name: one that `gateways` names. The name is checked; the send itself is not supported yet. | The first gateway |
+| `via` | The gateway the requests go to, by name: one that `gateways` names. Refused with `to` or as `null`. | The first gateway |
 | `cancel` | `{ after_ms }` or `{ after_events }`: when the client drops each request. Not supported yet. | |
 | `ends` | A list of `{ status, code }`: outcomes with which an open request may end by itself. Not supported yet. | |
 
 `at_once` may also be a number, the most requests in flight at once; that is not supported yet.
 
-A send states `body` or `prompt_tokens`, not both.
+A send states `body` or `prompt_tokens`, not both, and `to` or `via`, not both.
 
 A held request reaches a worker when the gateway lets it, at any later step.
 So the `until` behind a held send first waits for the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, to rise by the send's requests since before the send.
+Its `metric.of` names the same gateway as the send's `via` (both default to the first gateway), and never `each`.
 It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
 And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
@@ -95,7 +96,7 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of a program's metrics page.
 
 | Word | What it is | Unwritten |
 |---|---|---|
@@ -110,7 +111,7 @@ The condition is one of `report_read`, a load report the gateway has read, and `
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A `report_read` of one worker names `running`, `waiting` or both.
+A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
 `gateway_reads`, its old name, is read as `report_read`.
 An open request that fails while an `until` waits fails the step.
 
@@ -174,14 +175,14 @@ A worker counts generation requests alone.
 `since` and `until` beside the counts, marks between which the counts are read, are not supported yet.
 Nor are `each`, the count of each worker alone, and `fleet`, the workers' count together.
 
-**`metric`** holds one series of the gateway's metrics page, read when the script has ended.
+**`metric`** holds one series of a program's metrics page, read when the script has ended.
 
 | Word | What it is |
 |---|---|
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
 | `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
-| `of` | The program whose page is read, or `each` gateway alone. Not supported yet. |
+| `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
 | `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
 | `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
 
