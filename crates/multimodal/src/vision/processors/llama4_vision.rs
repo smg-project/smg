@@ -1595,4 +1595,172 @@ mod tests {
             "{message}"
         );
     }
+
+    /// Gathered `bfloat16` one-pass wire matches the reference `preprocess` +
+    /// `write_as` bytes across all wire dtypes (`bf16`, `f16`, `f32`, `u8 -> None`),
+    /// all 10 `DynamicImage` color types, single/partial/global tile sizes
+    /// (`1x1`, `2x2`, `17x17`, `335`, `336`, `337`, `672`, strips), mixed-size
+    /// batches of 1/2/10, and empty-batch / `0x0` first/middle/last edge cases.
+    #[test]
+    fn llama4_gathered_wire_matches_two_pass_across_sizes_colors_dtypes_batches_and_refusals() {
+        use image::{GrayAlphaImage, ImageBuffer, Luma, LumaA, RgbImage, Rgba};
+
+        let processor = Llama4VisionProcessor::new();
+        let assert_eq_two_pass = |images: &[&DynamicImage], label: &str| {
+            let two_pass = processor.preprocess(images).expect(label);
+            assert!(
+                processor
+                    .preprocess_wire(images, EncoderDtype::Uint8)
+                    .is_none(),
+                "{label}: uint8 stays None"
+            );
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let one_pass = processor
+                    .preprocess_wire(images, dtype)
+                    .expect("float dtype returns Some")
+                    .expect(label);
+                assert_eq!(
+                    one_pass.encoder_input.shape(),
+                    two_pass.encoder_input.shape(),
+                    "{label} ({dtype}) shape"
+                );
+                assert_eq!(
+                    one_pass.feature_token_counts, two_pass.feature_token_counts,
+                    "{label} ({dtype}) tokens"
+                );
+                assert_eq!(
+                    one_pass.item_sizes, two_pass.item_sizes,
+                    "{label} ({dtype}) item_sizes"
+                );
+                assert_eq!(
+                    one_pass.encoder_input.write_as(dtype),
+                    two_pass.encoder_input.write_as(dtype),
+                    "{label} ({dtype}) wire bytes"
+                );
+            }
+        };
+
+        for (w, h) in [
+            (1u32, 1u32),
+            (2, 2),
+            (17, 17),
+            (335, 335),
+            (336, 336),
+            (337, 337),
+            (672, 672),
+            (1000, 1),
+            (1, 1000),
+        ] {
+            let img = lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
+            assert_eq_two_pass(&[&img], &format!("size_{w}x{h}"));
+        }
+
+        let (w, h) = (37u32, 29u32);
+        let variants = [
+            (
+                "L8",
+                DynamicImage::ImageLuma8(GrayImage::from_fn(w, h, |x, y| {
+                    Luma([((x * 19 + y * 11) & 255) as u8])
+                })),
+            ),
+            (
+                "L16",
+                DynamicImage::ImageLuma16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Luma([((x * 1009 + y * 57) & 65535) as u16])
+                })),
+            ),
+            (
+                "LA8",
+                DynamicImage::ImageLumaA8(GrayAlphaImage::from_fn(w, h, |x, y| {
+                    LumaA([((x * 13 + y) & 255) as u8, ((x + y * 31) & 255) as u8])
+                })),
+            ),
+            (
+                "LA16",
+                DynamicImage::ImageLumaA16(ImageBuffer::from_fn(w, h, |x, y| {
+                    LumaA([(x * 601 + y) as u16, (x + y * 709) as u16])
+                })),
+            ),
+            ("RGB8", lcg_rgb_image(w, h, 7)),
+            (
+                "RGBA8",
+                DynamicImage::ImageRgba8(RgbaImage::from_fn(w, h, |x, y| {
+                    Rgba([x as u8, y as u8, (x ^ y) as u8, 200])
+                })),
+            ),
+            (
+                "RGB16",
+                DynamicImage::ImageRgb16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([(x * 419) as u16, (y * 613) as u16, ((x + y) * 257) as u16])
+                })),
+            ),
+            (
+                "RGBA16",
+                DynamicImage::ImageRgba16(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([(x * 419) as u16, (y * 613) as u16, 2048, 65535])
+                })),
+            ),
+            (
+                "RGB32F",
+                DynamicImage::ImageRgb32F(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([x as f32 / 37.0, y as f32 / 29.0, 0.5])
+                })),
+            ),
+            (
+                "RGBA32F",
+                DynamicImage::ImageRgba32F(ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgba([x as f32 / 37.0, y as f32 / 29.0, 0.25, 0.75])
+                })),
+            ),
+        ];
+        for (name, img) in &variants {
+            assert_eq_two_pass(&[img], name);
+        }
+
+        // Mixed-size batches of 2 and 10.
+        let batch_imgs: Vec<DynamicImage> = [
+            (1, 1),
+            (17, 17),
+            (335, 335),
+            (336, 336),
+            (337, 337),
+            (672, 336),
+            (336, 672),
+            (100, 30),
+            (30, 100),
+            (200, 200),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (bw, bh))| lcg_rgb_image(bw, bh, i as u32 + 10))
+        .collect();
+        let refs2: Vec<&DynamicImage> = batch_imgs[2..4].iter().collect();
+        let refs10: Vec<&DynamicImage> = batch_imgs.iter().collect();
+        assert_eq_two_pass(&refs2, "mixed_batch_2");
+        assert_eq_two_pass(&refs10, "mixed_batch_10");
+
+        // Empty batch refusal matches preprocess; 0x0 images first/middle/last match preprocess.
+        let exp_empty = processor.preprocess(&[]).expect_err("empty batch refuses");
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let got = processor
+                .preprocess_wire(&[], dtype)
+                .expect("float dtype returns Some")
+                .expect_err("empty batch refuses");
+            assert_eq!(got.to_string(), exp_empty.to_string());
+        }
+        let good = lcg_rgb_image(336, 336, 99);
+        let empty_w = DynamicImage::ImageRgb8(RgbImage::new(0, 5));
+        let empty_h = DynamicImage::ImageRgb8(RgbImage::new(5, 0));
+        assert_eq_two_pass(&[&empty_w, &good], "empty_first");
+        assert_eq_two_pass(&[&good, &empty_h, &good], "empty_middle");
+        assert_eq_two_pass(&[&good, &empty_w], "empty_last");
+    }
 }

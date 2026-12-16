@@ -3749,4 +3749,146 @@ mod tests {
             }
         }
     }
+
+    /// `StepsWriter::write_patches` reproduces the stepped `bfloat16` tables
+    /// bit-for-bit across all 256 byte values on both shipped (`0.5 / 0.5`) and
+    /// distinct-channel step sets, full and partial tiles, narrow `< 8` and
+    /// `8..=15` tails, and right/bottom padding, while declining `float16`,
+    /// `float32`, and non-reproducible step sets without touching `dst`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_steps_patches_matches_table_across_bytes_sizes_and_padding() {
+        if !avx2::detected() {
+            return;
+        }
+        let distinct_channels = Bf16Steps {
+            factor: 1.0 / 255.0,
+            mean: [0.5, 0.25, 0.75],
+            std: [0.5, 0.25, 1.0],
+        };
+        for (name, steps) in [
+            ("half_steps", half_steps()),
+            ("distinct", distinct_channels),
+        ] {
+            let table_f32 = steps.table_f32();
+            let tables: [[u16; 256]; 3] =
+                table_f32.map(|ch| ch.map(|v| (v.to_bits() >> 16) as u16));
+            let writer = StepsWriter::new(&steps, EncoderDtype::BFloat16).unwrap();
+
+            // Every byte 0..=255 in every channel (single 16x16 full patch).
+            let mut ramp_rgb = vec![0u8; 16 * 16 * 3];
+            for i in 0..256 {
+                ramp_rgb[3 * i] = i as u8;
+                ramp_rgb[3 * i + 1] = (255 - i) as u8;
+                ramp_rgb[3 * i + 2] = ((i * 7 + 13) & 255) as u8;
+            }
+            let ramp_layout = PatchGrid {
+                image: (16, 16),
+                grid: (1, 1),
+                patch: 16,
+            };
+            let mut ramp_out = vec![0xA5u8; ramp_layout.cells().unwrap() * 2];
+            assert!(writer.write_patches(&mut ramp_out, &ramp_rgb, &ramp_layout));
+            assert_eq!(
+                ramp_out,
+                expected_patches_from_tables(&ramp_layout, &ramp_rgb, &tables),
+                "{name}: 256-byte ramp mismatch"
+            );
+
+            // Full tiles, narrow tails (1..=16), right-only, bottom-only, and
+            // right+bottom partial tiles (including 335, 336, 337 around tile=336).
+            let mut layouts = vec![
+                PatchGrid {
+                    image: (1, 1),
+                    grid: (1, 1),
+                    patch: 16,
+                },
+                PatchGrid {
+                    image: (2, 2),
+                    grid: (1, 1),
+                    patch: 16,
+                },
+                PatchGrid {
+                    image: (17, 17),
+                    grid: (2, 2),
+                    patch: 16,
+                },
+                PatchGrid {
+                    image: (32, 16),
+                    grid: (2, 1),
+                    patch: 16,
+                },
+                PatchGrid {
+                    image: (33, 15),
+                    grid: (3, 1),
+                    patch: 16,
+                },
+                PatchGrid {
+                    image: (16, 3),
+                    grid: (1, 1),
+                    patch: 16,
+                },
+                PatchGrid {
+                    image: (335, 19),
+                    grid: (1, 1),
+                    patch: 336,
+                },
+                PatchGrid {
+                    image: (336, 18),
+                    grid: (1, 1),
+                    patch: 336,
+                },
+                PatchGrid {
+                    image: (337, 19),
+                    grid: (2, 1),
+                    patch: 336,
+                },
+            ];
+            for width in 1..=16 {
+                layouts.push(PatchGrid {
+                    image: (width, 3),
+                    grid: (1, 1),
+                    patch: 16,
+                });
+                layouts.push(PatchGrid {
+                    image: (16 + width, 3),
+                    grid: (2, 1),
+                    patch: 16,
+                });
+            }
+            for layout in layouts {
+                let rgb: Vec<u8> = (0..layout.image.0 * layout.image.1 * 3)
+                    .map(|i| ((i * 53 + 17) % 256) as u8)
+                    .collect();
+                let bytes = layout.cells().unwrap() * 2;
+                let mut dst = vec![0x5Au8; bytes];
+                assert!(writer.write_patches(&mut dst, &rgb, &layout));
+                let expected = expected_patches_from_tables(&layout, &rgb, &tables);
+                assert_eq!(dst, expected, "{name}: {layout:?}");
+            }
+        }
+
+        // Float16, Float32, and non-reproducible steps return false without writing.
+        let layout = PatchGrid {
+            image: (16, 16),
+            grid: (1, 1),
+            patch: 16,
+        };
+        let rgb = vec![42u8; 16 * 16 * 3];
+        for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
+            let writer = StepsWriter::new(&half_steps(), dtype).unwrap();
+            let mut dst = vec![0xCCu8; layout.cells().unwrap() * writer.element_size()];
+            assert!(!writer.write_patches(&mut dst, &rgb, &layout));
+            assert!(dst.iter().all(|&b| b == 0xCC));
+        }
+        let uneven = Bf16Steps {
+            std: [0.3; 3],
+            ..half_steps()
+        };
+        let uneven_writer = StepsWriter::new(&uneven, EncoderDtype::BFloat16).unwrap();
+        let mut dst = vec![0xDDu8; layout.cells().unwrap() * 2];
+        assert!(!uneven_writer.write_patches(&mut dst, &rgb, &layout));
+        assert!(dst.iter().all(|&b| b == 0xDD));
+        assert!(StepsWriter::new(&half_steps(), EncoderDtype::Uint8).is_none());
+    }
 }
