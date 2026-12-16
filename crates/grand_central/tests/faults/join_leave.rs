@@ -67,7 +67,8 @@ impl Mode {
     }
 
     /// Every start and every wait of every round at its limit, so the wait
-    /// that fails names its round and side.
+    /// that fails names its round and side. A start is two replica binds, the
+    /// leader's term, their agreement and the gateway's readiness.
     fn limit(&self) -> Duration {
         let rounds = u32::try_from(self.rounds).expect("a few rounds");
         self.intervals
@@ -75,7 +76,7 @@ impl Mode {
             .map(|&interval| {
                 let period = Duration::from_secs(interval);
                 let round = 2 * wait_limit(period) + QUIET_INTERVALS * period + ROOM + REQUEST_WAIT;
-                3 * ROOM + rounds * round
+                5 * ROOM + rounds * round
             })
             .sum()
     }
@@ -392,6 +393,8 @@ async fn a_round_is_timed_only_on_its_own_steady_arrivals() {
     enum Wait {
         Join,
         Leave,
+        /// The leave, then the drain on the same cursor.
+        LeaveThenDrain,
         Drain,
     }
     let survivors = |from: u64, to: u64| -> Vec<(usize, u64)> {
@@ -453,13 +456,19 @@ async fn a_round_is_timed_only_on_its_own_steady_arrivals() {
             Err("after its removal"),
         ),
         (
+            "a request on the engine long after the quiet window fails the drain after a leave",
+            Wait::LeaveThenDrain,
+            vec![survivors(1_200, 4_400), vec![(2, 1_300), (2, 6_000)]],
+            Err("after its removal"),
+        ),
+        (
             "the drain reads past a gap, the load being stopped",
             Wait::Drain,
             vec![vec![(0, 1_300), (1, 4_500)]],
             Ok(0),
         ),
     ];
-    let (listed, served, unlisted, drained) = (1_000, 1_150, 1_200, 5_000);
+    let (listed, served, unlisted, drained) = (1_000, 1_150, 1_200, 8_000);
     let base = Instant::now();
     let at = |ms: u64| base + Duration::from_millis(ms);
     for (name, wait, parts, expected) in rows {
@@ -473,6 +482,10 @@ async fn a_round_is_timed_only_on_its_own_steady_arrivals() {
         let outcome = match wait {
             Wait::Join => arrivals.first(at(listed)).await,
             Wait::Leave => arrivals.last(at(served), at(unlisted)).await,
+            Wait::LeaveThenDrain => match arrivals.last(at(served), at(unlisted)).await {
+                Ok(_) => arrivals.none_on_engine(at(drained)).await.map(|()| base),
+                Err(error) => Err(error),
+            },
             Wait::Drain => arrivals.none_on_engine(at(drained)).await.map(|()| base),
         }
         .map(|found| found.duration_since(base));
