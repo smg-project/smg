@@ -24,6 +24,9 @@ script:
   - until:
       metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
   - send: { as: plain-after, count: 2 }
+  - send:
+      as: code-after
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers: { of: plain-before, status: 200, worker: { plain: 2 } }
@@ -37,4 +40,5 @@ expect:
   # The veto is per model: code's worker states no load.
   - answers: { of: code-over, status: 200, worker: { code: 3 } }
   - answers: { of: plain-after, status: 200, worker: { plain: 2 } }
-  - received: { plain: 4, code: 5 }
+  - answers: { of: code-after, status: 200, worker: { code: 1 } }
+  - received: { plain: 4, code: 6 }

@@ -1,5 +1,10 @@
 shows: Under a least-cost profile on queued requests, a burst sent at once while b works through a backlog sent to it directly goes to a alone.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   # Runs one request at a time, a pass every 250 ms, so a backlog waits in
@@ -8,6 +13,10 @@ workers:
     args: [--engine, realistic, --timing, linear, --max-running, "1", --decode-base-ms, "250", --decode-per-req-ms, "0"]
 
 script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # Eight output tokens run seven passes: about 1.75 seconds a request.
   - send:
       as: backlog
@@ -15,8 +24,9 @@ script:
       count: 4
       open: true
       body: { model: mock-model, max_tokens: 8, messages: [{ role: user, content: hello }] }
+  # Three queued on b, of 2 * 64: the queues placement reads.
   - until:
-      report_read: { worker: b, running: 1, waiting: 3 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0234375 }
   - send: { as: burst, count: 10, at_once: true }
   # The backlog drains before the script ends.
   - until:
@@ -24,9 +34,11 @@ script:
       within_ms: 15000
 
 expect:
-  # b states four queued; a states none, and its answers come within a pass.
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  # b states three queued (one more runs); a states none, and its answers
+  # come within a pass.
   - answers: { of: burst, status: 200, worker: { a: 10 } }
-  - received: { a: 10, b: 0 }
+  - received: { a: 11, b: 1 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: default }

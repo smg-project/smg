@@ -7,6 +7,13 @@ workers:
 script:
   # One after the other, so the live turns alternate.
   - send: { as: calm, count: 8 }
+  # The twin's rotation and the live pool's start at the same turn only while
+  # this pool is the engine's first: each calm decision agrees.
+  - until:
+      metric:
+        name: smg_policy_shadow_decisions_total
+        labels: { binding: "0", side: single, kind: agreed }
+        is: 8
   # Eight waiting requests put b at the default overload threshold.
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
@@ -18,8 +25,8 @@ expect:
   # The shadow decides nothing that is served: the live turns go on to b.
   - answers: { of: over, status: 200, worker: { a: 4, b: 4 }, in_turn: true }
   - received: { a: 8, b: 8 }
-  # Calm, twin keeps the same turns as live. Over, it picks a every time:
-  # it agrees with the four live turns to a and names a beside each to b.
+  # Over, the twin picks a every time: it agrees with the four live turns to
+  # a and names a beside each to b.
   - metric:
       name: smg_policy_shadow_decisions_total
       labels: { binding: "0", side: single, kind: agreed }

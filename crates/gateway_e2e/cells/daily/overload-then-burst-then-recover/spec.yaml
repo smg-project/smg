@@ -1,9 +1,9 @@
 # Requests go to the workers in turn, among those under the overload
-# thresholds that the has-room rule leaves.
+# thresholds.
 apiVersion: smg.policy/v1
 profiles:
   default:
-    filter: [not-overloaded, has-room]
+    filter: [not-overloaded]
     pick: round-robin
 bindings:
   - match: { model: "*" }
