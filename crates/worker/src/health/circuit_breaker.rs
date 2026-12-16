@@ -305,23 +305,18 @@ impl CircuitBreaker {
 
     /// Record the outcome of a request
     pub fn record_outcome(&self, success: bool) {
-        let left = if success {
-            self.count_success()
+        if success {
+            self.record_success();
         } else {
-            self.count_failure()
-        };
-        self.publish_outcome(success, left);
+            self.record_failure();
+        }
+        self.publish_counts(Some(success));
     }
 
     /// Record a successful request
     pub fn record_success(&self) {
-        self.count_success();
-    }
-
-    /// Returns the circuit the success left.
-    fn count_success(&self) -> Circuit {
         self.total_successes.fetch_add(1, Ordering::Relaxed);
-        let (read, left) = self.change(None, |circuit| {
+        let (read, _) = self.change(None, |circuit| {
             // Before the record: a trial it closes zeroes the run behind it.
             circuit.successes_in_a_row = circuit.successes_in_a_row.saturating_add(1);
             circuit.succeed(self.config.success_threshold);
@@ -332,22 +327,15 @@ impl CircuitBreaker {
                 "Success recorded while circuit is open"
             );
         }
-        left
     }
 
     /// Record a failed request
     pub fn record_failure(&self) {
-        self.count_failure();
-    }
-
-    /// Returns the circuit the failure left.
-    fn count_failure(&self) -> Circuit {
         self.total_failures.fetch_add(1, Ordering::Relaxed);
         self.change(None, |circuit| {
             circuit.successes_in_a_row = 0;
             circuit.fail(&self.config, now_ms());
-        })
-        .1
+        });
     }
 
     /// Record the outcome of a request where the circuit stands closed, and
@@ -365,7 +353,7 @@ impl CircuitBreaker {
     /// The state is read as it is stored ([`Self::peek_state`]): the
     /// timeout's move to a trial stays a routing decision's read.
     pub fn record_outcome_while_closed(&self, success: bool) -> bool {
-        let (read, left) = self.change(None, |circuit| match circuit.state {
+        let (read, _) = self.change(None, |circuit| match circuit.state {
             CircuitState::Closed if success => circuit.failures = 0,
             CircuitState::Closed => circuit.fail(&self.config, now_ms()),
             CircuitState::Open | CircuitState::HalfOpen => {}
@@ -378,7 +366,7 @@ impl CircuitBreaker {
         } else {
             self.total_failures.fetch_add(1, Ordering::Relaxed);
         }
-        self.publish_outcome(success, left);
+        self.publish_counts(Some(success));
         true
     }
 
@@ -422,7 +410,7 @@ impl CircuitBreaker {
         );
         Metrics::record_worker_cb_transition(self.metric_label(), from, to);
         self.publish_state_gauge();
-        self.publish_gauge_metrics();
+        self.publish_counts(None);
     }
 
     /// Get the number of consecutive failures
@@ -469,7 +457,7 @@ impl CircuitBreaker {
                 circuit.enter(CircuitState::Closed, now_ms());
             }
         });
-        self.publish_gauge_metrics();
+        self.publish_counts(None);
     }
 
     /// Put an open circuit on trial now instead of at its timeout, because
@@ -499,7 +487,7 @@ impl CircuitBreaker {
             }
         });
         if read.state == CircuitState::Closed {
-            self.publish_gauge_metrics();
+            self.publish_counts(None);
         }
     }
 
@@ -553,7 +541,7 @@ impl CircuitBreaker {
     /// calls this where it enters a registry.
     pub fn publish_metrics(&self) {
         self.publish_state_gauge();
-        self.publish_gauge_metrics();
+        self.publish_counts(None);
     }
 
     /// Write the state gauge from a fresh read of the state. The writes are
@@ -565,15 +553,16 @@ impl CircuitBreaker {
         Metrics::set_worker_cb_state(self.metric_label(), self.peek_state().as_int());
     }
 
-    fn publish_gauge_metrics(&self) {
-        let circuit = *self.circuit.lock();
-        Metrics::set_worker_cb_consecutive_failures(&self.metrics, circuit.failures);
-        Metrics::set_worker_cb_consecutive_successes(&self.metrics, circuit.successes_in_a_row);
-    }
-
-    /// The metrics of a recorded outcome: the outcome and the two counts
-    /// it `left`, written together.
-    fn publish_outcome(&self, success: bool, left: Circuit) {
+    /// Write the count gauges, with a record's outcome `Some(success)`, from
+    /// the circuit under its lock: the last write carries the counts of the
+    /// circuit's last change, whatever lands between a record and its write.
+    fn publish_counts(&self, outcome: Option<bool>) {
+        let circuit = self.circuit.lock();
+        let Some(success) = outcome else {
+            Metrics::set_worker_cb_consecutive_failures(&self.metrics, circuit.failures);
+            Metrics::set_worker_cb_consecutive_successes(&self.metrics, circuit.successes_in_a_row);
+            return;
+        };
         let outcome = if success {
             metrics_labels::CB_SUCCESS
         } else {
@@ -582,8 +571,8 @@ impl CircuitBreaker {
         Metrics::record_worker_cb_outcome_and_counts(
             &self.metrics,
             outcome,
-            left.failures,
-            left.successes_in_a_row,
+            circuit.failures,
+            circuit.successes_in_a_row,
         );
     }
 }
@@ -1531,5 +1520,75 @@ mod tests {
         assert!(!circuit.timed_out(timeout, opened + (1 << 30) - 1));
         assert!(circuit.timed_out(timeout, opened + (1 << 30)));
         assert!(circuit.timed_out(timeout, opened + (1 << 31) + 5));
+    }
+
+    /// A record's count gauges carry the circuit as it is when they are
+    /// written, also when a change lands between the record and the write.
+    #[test]
+    fn a_records_count_gauges_carry_the_circuit_as_it_is_when_written() {
+        use crate::test_support::render_with_recorder;
+
+        struct GaugeRow {
+            name: &'static str,
+            failure_threshold: u32,
+            success: bool,
+            between: fn(&CircuitBreaker),
+            failures: u32,
+            successes: u32,
+        }
+        let rows = [
+            GaugeRow {
+                name: "a failure at a threshold of one, then a reset",
+                failure_threshold: 1,
+                success: false,
+                between: |cb| cb.reset(),
+                failures: 0,
+                successes: 0,
+            },
+            GaugeRow {
+                name: "a success, then a reset",
+                failure_threshold: 5,
+                success: true,
+                between: |cb| cb.reset(),
+                failures: 0,
+                successes: 0,
+            },
+            GaugeRow {
+                name: "a success, then a failure",
+                failure_threshold: 5,
+                success: true,
+                between: |cb| fail(cb, 1),
+                failures: 1,
+                successes: 0,
+            },
+        ];
+        for row in rows {
+            let rendered = render_with_recorder(|| {
+                let config = CircuitBreakerConfig {
+                    failure_threshold: row.failure_threshold,
+                    ..Default::default()
+                };
+                let cb = CircuitBreaker::with_config_and_label(config, "http://w1".to_string());
+                // `record_outcome` split where a change can land.
+                if row.success {
+                    cb.record_success();
+                } else {
+                    cb.record_failure();
+                }
+                (row.between)(&cb);
+                cb.publish_counts(Some(row.success));
+            });
+            for (gauge, value) in [
+                ("smg_worker_cb_consecutive_failures", row.failures),
+                ("smg_worker_cb_consecutive_successes", row.successes),
+            ] {
+                let series = format!("{gauge}{{worker=\"http://w1\"}} {value}");
+                assert!(
+                    rendered.lines().any(|line| line == series),
+                    "{}: {series} missing",
+                    row.name
+                );
+            }
+        }
     }
 }
