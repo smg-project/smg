@@ -30,6 +30,7 @@ so the suite needs no network. What it pins:
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import gc
 import http.server
@@ -45,6 +46,7 @@ import threading
 import time
 import types
 import warnings
+import weakref
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -1214,6 +1216,45 @@ def test_a_retried_load_of_a_refused_restore_holds_nothing(tmp_path: Path) -> No
         assert restored.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
 
     _restore_refused_then_retried(path, pickled, check)
+
+
+_CAPTURED: list[contextvars.Context] = []
+
+
+class _CapturesContext(Tokenizer):
+    """A tokenizer whose `__init__` keeps a copy of its context, as a
+    callback it schedules would."""
+
+    def __init__(self, source: str | os.PathLike[str], **kwargs: Any) -> None:
+        super().__init__(source, **kwargs)
+        _CAPTURED.append(contextvars.copy_context())
+
+
+def test_a_context_copied_during_a_restore_does_not_keep_its_tokenizer(tmp_path: Path) -> None:
+    # A context copied while the restored tokenizer's `__init__` runs must
+    # not keep it alive: once it is gone, its Llama checkpoint's hold on the
+    # id goes with it, and a V4.1 load under the id reads DeepSeek's. An id
+    # unique to this test.
+    model = "opaque-name-of-a-llama-then-v4.1-checkpoint"
+    pickled = pickle.dumps(
+        _CapturesContext(
+            write_checkpoint(tmp_path / "llama", config={"architectures": ["LlamaForCausalLM"]}),
+            model=model,
+        )
+    )
+    restored = pickle.loads(pickled)
+    gone = weakref.ref(restored)
+    del restored
+    gc.collect()
+    try:
+        assert gone() is None
+        fresh = Tokenizer(
+            write_checkpoint(tmp_path / "v4.1", chat_template=None, config=V4_1_CONFIG),
+            model=model,
+        )
+        assert fresh.provider_profile == "deepseek"
+    finally:
+        _CAPTURED.clear()
 
 
 # --- processes and threads -----------------------------------------------------
