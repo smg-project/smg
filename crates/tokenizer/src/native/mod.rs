@@ -5536,8 +5536,7 @@ impl NativeEncoder {
                     if let Some(chars) = &self.chars {
                         // A piece is cut between characters:
                         // nothing of it is replaced here.
-                        let raw = String::from_utf8_lossy(piece);
-                        chars.merge_raw(&raw, &mut cache.symbols, &mut answer);
+                        chars.merge_raw_bytes(piece, &mut cache.symbols, &mut answer);
                     } else if let Some(table) = &self.merges {
                         if piece.is_ascii() || !table.merge_preformed(piece, &mut answer) {
                             table.merge(piece, &mut answer);
