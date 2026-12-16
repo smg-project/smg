@@ -6038,7 +6038,7 @@ async fn rank_width_unverified_shrink_retires_the_old_anchor() {
     monitor.apply_polled_load(w.url(), &poll_response(&[(1, 0)], 2, false), at(1));
     monitor.apply_polled_load(w.url(), &poll_response(&[(0, 1000)], 1, true), at(2));
     for (delay, record, expected) in [
-        (0, pushed(1), None),
+        (0, pushed(1).dp_rank_count(1), None),
         (1, pushed(1), None),
         (2, pushed(1).dp_rank_count(1), Some(1)),
     ] {
@@ -6077,4 +6077,134 @@ async fn rank_width_stale_generation_floors_the_outgoing_union() {
     monitor.floor_rank_count(&w, Some(file), &mut poll, 2);
     assert_eq!(poll.dp_rank_count, 3);
     assert!(!poll.lists_every_rank());
+}
+
+/// An undersized unprofiled poll cannot retire the omitted rank's identity.
+#[tokio::test]
+async fn rank_width_narrow_poll_keeps_omitted_ids_for_fallback() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://narrow-verified:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1).dp_rank_count(2), t);
+    }
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(1),
+        poll_response(&[(1, 0)], 1, false),
+    );
+    let partial = published_report(&monitor, w.url());
+    assert_eq!(partial.dp_rank_count, 2);
+    assert_eq!(partial.verified_dp_rank_count(), None);
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(2),
+        poll_response(&[(1, 0), (2, 0)], 2, true),
+    );
+    let fallback = published_report(&monitor, w.url());
+    assert_eq!(fallback.dp_rank_count, 3);
+    assert!(!fallback.lists_every_rank());
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(3),
+        poll_response(&[(1, 0), (2, 0)], 2, false),
+    );
+    let confirmed = published_report(&monitor, w.url());
+    assert_eq!(confirmed.verified_dp_rank_count(), Some(2));
+}
+
+/// A retraction removes old ranks, but cannot forget pushes racing the poll.
+#[tokio::test]
+async fn rank_width_retraction_preserves_concurrent_rank_ids() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://retract-retained:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let record = pushed(1).dp_rank_count(2);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &record, t + PUSHED_ONE_WAY_MARGIN * 3);
+    }
+    polled_at(&monitor, &w, t, poll_response(&[], 0, false));
+    {
+        let reports = monitor.pushed_reports.lock();
+        let file = &reports[w.url()];
+        assert_eq!(file.width.coverage.observed, rank_mask(&file.report));
+    }
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(1),
+        poll_response(&[(2, 0)], 2, false),
+    );
+    monitor.apply_pushed_load(&w, 0, &record, t + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let partial = published_report(&monitor, w.url());
+    assert_eq!(partial.verified_dp_rank_count(), None);
+    assert_eq!(partial.dp_rank_count, 3);
+    monitor.apply_pushed_load(&w, 1, &record, t + Duration::from_secs(3));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+}
+
+/// A poll cannot certify a mixed snapshot containing a pre-swap reading.
+#[tokio::test]
+async fn rank_width_mixed_poll_respects_membership_barrier() {
+    for (delay, expected) in [
+        (PUSHED_ONE_WAY_MARGIN / 2, None),
+        (PUSHED_ONE_WAY_MARGIN * 2, Some(2)),
+    ] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://mixed-swap:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0), (1, 0)], 2, false), t);
+        let asked = t + Duration::from_secs(1);
+        monitor.apply_pushed_load(&w, 0, &pushed(1).dp_rank_count(2), asked + delay);
+        polled_at(
+            &monitor,
+            &w,
+            asked,
+            poll_response(&[(0, 0), (2, 0)], 2, false),
+        );
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.loads[0].num_running_reqs, 1);
+        assert_eq!(report.verified_dp_rank_count(), expected, "delay={delay:?}");
+    }
+}
+
+/// Even an empty attestation can contradict a retained set.
+#[tokio::test]
+async fn rank_width_fresh_pushes_retire_an_empty_poll_contradiction() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://empty-contradiction:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1).dp_rank_count(4), t);
+    }
+    monitor.flush_pushed();
+    let asked = t + Duration::from_secs(1);
+    monitor.apply_polled_load(w.url(), &poll_response(&[], 1, false), asked);
+    for (delay, count) in [(1, 4), (3, 2)] {
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(
+                &w,
+                rank,
+                &pushed(1).dp_rank_count(2),
+                asked + PUSHED_ONE_WAY_MARGIN * delay,
+            );
+        }
+        monitor.flush_pushed();
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.dp_rank_count, count);
+        assert_eq!(report.verified_dp_rank_count(), (count == 2).then_some(2));
+    }
 }

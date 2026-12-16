@@ -637,7 +637,8 @@ impl WidthAnchor {
         if w.retraction {
             self.coverage = RankCoverage {
                 expected: w.declared,
-                observed: 0,
+                // A retraction covers only rows older than the poll.
+                observed: if w.pinned { 0 } else { ranks },
             };
             (self.polled, self.polled_mask, self.floor_at) = (None, 0, None);
             return self.bump(samples, asked, false);
@@ -647,9 +648,9 @@ impl WidthAnchor {
         let reset_width = w.complete || departed;
         if !w.pinned {
             self.coverage.observe(w, ranks, reset_width, full_listing);
-            // A one-row poll can still extend a union. Timestamp that floor
-            // so a subsequent unanimous set can supersede it.
-            if w.mask != 0 || w.polled > 1 || w.complete {
+            // Even an empty attestation can conflict with retained rows.
+            // Date that floor so fresh unanimous pushes can supersede it.
+            if w.mask != 0 || w.attested.is_some() || w.polled > 1 || w.complete {
                 self.note_floor(asked, received);
             }
             if w.attested
@@ -688,6 +689,12 @@ impl WidthAnchor {
         }
         if changed || prev.zip(verified).is_some_and(|(p, v)| p != v) {
             self.bump(samples, asked, accepted.is_some());
+            // The poll can establish membership while a row spliced into
+            // its answer was sampled before that membership took effect.
+            load.dp_rank_count_unverified |= samples.iter().any(|s| {
+                s.pushed_sample_at.is_some_and(|t| t < asked)
+                    && matches!(s.width, RowWidth::Unverified(_))
+            });
         }
     }
 }
@@ -738,7 +745,7 @@ impl RankCoverage {
         } else {
             self.expected.max(expected)
         };
-        if reset_width || verified {
+        if reset_width || (verified && poll.polled >= self.expected) {
             self.observed = ranks;
         } else {
             self.observed |= ranks;
@@ -891,6 +898,22 @@ impl PushedFile {
         }
     }
 
+    /// When a file spans two frontends, a complete set of matching
+    /// push advertisements corroborates the new poll's smaller ID set.
+    fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
+        self.report
+            .loads
+            .iter()
+            .zip(&self.samples)
+            .filter(|(row, sample)| {
+                poll.mask & rank_bit(row.dp_rank) != 0
+                    && matches!(sample.width, RowWidth::Verified(n) if n == poll.polled)
+                    && sample.pushed_sample_at.is_some()
+            })
+            .count()
+            == poll.polled
+    }
+
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
     fn refresh_verification(&mut self) {
         let (rows, pinned) = (self.report.loads.len(), self.pusher.dp_rank().is_some());
@@ -976,6 +999,8 @@ impl PushedFile {
         &mut self,
         mut keep: impl FnMut(&mut SchedulerLoadSnapshot, &mut RankSample) -> bool,
     ) {
+        let pusher = &self.pusher;
+        let mut models = None;
         let stated = &mut self.samples;
         let (mut read, mut kept) = (0, 0);
         self.report.loads.retain_mut(|row| {
@@ -987,6 +1012,16 @@ impl PushedFile {
                     *slot = own;
                 }
                 kept += 1;
+            } else {
+                // The reports lock serializes these writes with pushes and
+                // polls. After pruning, eviction can no longer find this ID.
+                Metrics::remove_engine_rank_metrics(
+                    pusher.url(),
+                    models.get_or_insert_with(|| worker_model_ids(pusher)),
+                    row.dp_rank,
+                    registered_engine_role(*pusher.worker_type()),
+                    |_, _| false,
+                );
             }
             stays
         });
@@ -1669,6 +1704,41 @@ impl<G: Generation> WorkerMonitor<G> {
         routing_needs_load || self.engine_metrics || overload_needs_load
     }
 
+    fn poll_mode_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+    ) -> PollMode {
+        let mode = self.sink.poll_mode(worker, now, interval);
+        if mode == PollMode::Poll || self.classic.is_none() {
+            return mode;
+        }
+        // A replacement can be polled before eviction drops its predecessor's receipts.
+        let reports = self.pushed_reports.lock();
+        let Some(file) = reports
+            .get(worker.url())
+            .filter(|file| file.pushed_by(worker))
+        else {
+            return PollMode::Poll;
+        };
+        // Fresh pushes can name an entirely different frontend. Ask for
+        // membership until a poll reconciles the historical rank IDs.
+        let advertised = file
+            .samples
+            .iter()
+            .map(|s| width_floor(s.width))
+            .max()
+            .unwrap_or(0);
+        if advertised > 0
+            && file.report.loads.len() >= advertised
+            && file.width.coverage.observed.count_ones() as usize > advertised
+        {
+            return PollMode::Fallback;
+        }
+        mode
+    }
+
     #[cfg(test)]
     pub(crate) fn poll_mode(&self, url: &str, now: Instant, interval: Duration) -> PollMode {
         self.classic.as_ref().map_or(PollMode::Poll, |classic| {
@@ -1845,6 +1915,14 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         let on_file = file.report.loads.len();
+        // Inspect push evidence before the poll can replace those rows.
+        let can_remap = !stale
+            && !width.pinned
+            && !width.complete
+            && *file.pusher.connection_mode() == ConnectionMode::Grpc
+            && width.verified.is_some_and(|n| {
+                n >= floor_before && (n >= on_file || file.confirms_pushed_set(&width))
+            });
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut excluded = false;
@@ -1920,8 +1998,6 @@ impl<G: Generation> WorkerMonitor<G> {
         self.unqueue(file);
         file.queued = false;
         let same_members = load.loads.len() == listed;
-        // Coverage already includes each push. Re-adding the entire file
-        // here would resurrect ranks omitted by a verified replacement.
         let ranks = if same_members {
             width.mask
         } else {
@@ -1932,21 +2008,16 @@ impl<G: Generation> WorkerMonitor<G> {
         if !width.pinned && pushed > 0 && rank_mask(&file.report) & !ranks != 0 {
             load.dp_rank_count_unverified = true;
         }
-        if !stale
-            && same_members
-            && !width.pinned
-            && !width.complete
-            && width
-                .verified
-                .is_some_and(|n| n >= on_file.max(floor_before))
-            && *file.pusher.connection_mode() == ConnectionMode::Grpc
-        {
+        if can_remap && same_members {
             // An attested remap at the same or greater width can retire old
             // IDs before KV profiling. Otherwise the next push republishes
             // ranks from the previous frontend alongside the new ones.
             file.retain_rows(|row, _| width.mask & rank_bit(row.dp_rank) != 0);
         }
         let departed = file.report.loads.len() < on_file;
+        // An undersized poll can attest its own rows without retiring the
+        // omitted ones. Include only ranks still on file after remapping.
+        let ranks = ranks | rank_mask(&file.report);
         if stale {
             if !width.pinned {
                 file.width.coverage.observe(&width, ranks, false, false);
@@ -4252,17 +4323,7 @@ impl OpenFetches {
             // A member asked in another group is asked behind that answer.
             let mut members = self.claims.claim(engine);
             members.retain(|worker| {
-                let mut mode = monitor.sink.poll_mode(worker, now, interval);
-                // A replacement can be polled before eviction drops its predecessor's receipts.
-                if mode != PollMode::Poll && monitor.classic.is_some() {
-                    let reports = monitor.pushed_reports.lock();
-                    if reports
-                        .get(worker.url())
-                        .is_none_or(|file| !file.pushed_by(worker))
-                    {
-                        mode = PollMode::Poll;
-                    }
-                }
+                let mode = monitor.poll_mode_for(worker, now, interval);
                 monitor
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);
@@ -9423,6 +9484,107 @@ mod native_loads_tests {
                     "push at {first_push}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn remap_pushes_require_a_confirming_poll_despite_fresh_receipts() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        for (case, old_width) in [None, Some(0), Some(2)].into_iter().enumerate() {
+            let w = reg_worker(
+                &reg,
+                &format!("grpc://poll-first-{case}.invalid:50051"),
+                |b| {
+                    b.connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Vllm)
+                },
+            );
+            if let Some(width) = old_width {
+                let old = crate::common_proto::EngineLoad {
+                    dp_rank_count: Some(width),
+                    ..Default::default()
+                };
+                for rank in [2, 3] {
+                    mon.apply_pushed_load(&w, rank, &old, at);
+                }
+                mon.flush_pushed();
+            } else {
+                mon.apply_polled_load(w.url(), &dp_poll(2, &[2, 3], 0), at);
+            }
+            let record = crate::common_proto::EngineLoad {
+                dp_rank_count: Some(2),
+                ..Default::default()
+            };
+            for rank in [0, 1] {
+                mon.apply_pushed_load(&w, rank, &record, at);
+            }
+            mon.flush_pushed();
+            let mode =
+                || mon.poll_mode_for(&w, at + Duration::from_secs(2), Duration::from_secs(10));
+            assert_eq!(mode(), PollMode::Fallback);
+            let mut engine = [(Arc::clone(&w), Some(dp_poll(2, &[0, 1], 0)))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 2, true));
+            assert_eq!(mode(), PollMode::Suppressed);
+            assert!(!mon.has_receipt(w.url(), 2));
+            assert!(!mon.has_receipt(w.url(), 3));
+        }
+    }
+
+    #[tokio::test]
+    async fn remap_narrow_poll_keeps_retained_ids_in_the_next_fallback() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let w = reg_worker(&reg, "grpc://narrow.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        let record = crate::common_proto::EngineLoad {
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w, rank, &record, at);
+        }
+        mon.flush_pushed();
+        let mut engine = [(Arc::clone(&w), Some(dp_poll(1, &[1], 0)))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (1, 2, false));
+        let mut fallback = dp_poll(2, &[1, 2], 0);
+        fallback.dp_rank_count_unverified = true;
+        for row in &mut fallback.loads {
+            row.num_running_reqs = 1;
+        }
+        let mut engine = [(w, Some(fallback))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(2));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 3, false));
+    }
+
+    #[tokio::test]
+    async fn remap_clears_only_departed_rank_gauges() {
+        let rendered = render_with_recorder(|| {
+            let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+            let at = Instant::now();
+            let w = reg_worker(&reg, "grpc://gauges.invalid:50051", |b| {
+                b.connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+            });
+            push_snap(&mon, &w, &[2, 3], &PushedRecord::requests(7, 0), at);
+            let mut engine = [(w, Some(dp_poll(2, &[1, 2], 0)))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+        });
+        for (rank, value) in [(2, " 7"), (3, " -1")] {
+            let label = format!(r#"dp_rank="{rank}""#);
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.starts_with("smg_engine_running_requests{")
+                        && line.contains("gauges.invalid")
+                        && line.contains(&label)
+                        && line.ends_with(value)),
+                "{rendered}"
+            );
         }
     }
 
