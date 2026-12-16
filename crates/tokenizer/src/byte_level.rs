@@ -788,13 +788,13 @@ pub(crate) enum UnknownId {
 /// address space so no in-memory `Sequence` seed can ever reach it).
 const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
 
-/// Longest valid UTF-8 prefix left unchecked on the first withheld token so a
-/// short valid prefix followed by a split character still settles in one
-/// `from_utf8` pass ([`Settled::Valid`]) without running
-/// `String::from_utf8_lossy`. Any second withheld token or any valid prefix of
-/// at least this length advances `checked`, capping the tradeoff at re-reading
-/// at most `REREAD_PREFIX - 1` bytes once per withheld run while keeping
-/// chained splits linear.
+/// Shortest valid UTF-8 prefix that the first withheld token marks checked.
+/// A shorter valid prefix followed by a split character stays unchecked so the
+/// completing token settles in one `from_utf8` pass ([`Settled::Valid`])
+/// without running `String::from_utf8_lossy`. Any later withheld token, or a
+/// valid prefix of at least this length, advances `checked`, so a withheld run
+/// re-reads at most `REREAD_PREFIX - 1` bytes once and chained splits stay
+/// linear.
 const REREAD_PREFIX: usize = 32;
 
 /// The bytes a stream withholds, with how far they were read.
@@ -1169,7 +1169,9 @@ impl ByteLevelIncremental {
 /// Adds `bytes` to the withheld run and, where its text settles, appends it
 /// straight into `out` and clears the run: `true` when settled text was
 /// appended, `false` while the run stays withheld. `fed` counts the tokens
-/// with this one.
+/// with this one; `had_pending` reports whether bytes were already withheld
+/// before this token (`fast_limit == 0`), read lazily only when `settled_str`
+/// asks.
 #[inline(always)]
 fn withhold_into(
     pending: &mut Withheld,
