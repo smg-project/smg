@@ -1031,6 +1031,7 @@ pub(super) async fn execute_pd_dispatch(
     let Some(protocol) = PdProtocol::for_runtime(*runtime_type) else {
         return Err(pd_runtime_unsupported(runtime_type));
     };
+    let streaming = proto_request.stream();
     // Dispatch shape comes from the per-runtime PD protocol table (see
     // `PdProtocol::for_runtime`): sequential sides relay the KV handoff
     // through the router, parallel sides rendezvous on bootstrap info
@@ -1092,7 +1093,7 @@ pub(super) async fn execute_pd_dispatch(
             }
         }
     }?;
-    Ok(attribute_pd_sides(result, workers))
+    Ok(attribute_pd_sides(result, workers, streaming))
 }
 
 /// Pair each side's stream of a disaggregated dispatch with the worker it was
@@ -1106,8 +1107,13 @@ pub(super) async fn execute_pd_dispatch(
 /// decode side's dispatch success is sampled on its worker's breaker at the
 /// side's first response (see [`ProtoStream::tracked_decode_side`]). The
 /// sequential dispatch's prefill stream is drained already; the wrapper is a
-/// no-op on it.
-fn attribute_pd_sides(result: ExecutionResult, workers: &WorkerSelection) -> ExecutionResult {
+/// no-op on it. A `streaming` request's decode side times its first output
+/// token from the decode's dispatch.
+fn attribute_pd_sides(
+    result: ExecutionResult,
+    workers: &WorkerSelection,
+    streaming: bool,
+) -> ExecutionResult {
     let ExecutionResult::PrefillDecode {
         prefill,
         decode,
@@ -1128,7 +1134,8 @@ fn attribute_pd_sides(result: ExecutionResult, workers: &WorkerSelection) -> Exe
     // success twice).
     let decode = match workers.decode_worker() {
         Some(worker) if decode.worker().is_none() => {
-            (*decode).tracked_decode_side(Arc::clone(worker))
+            let ttft_from = streaming.then_some(pd_timing.decode_sent);
+            (*decode).tracked_decode_side(Arc::clone(worker), ttft_from)
         }
         _ => *decode,
     };
@@ -1296,6 +1303,7 @@ pub(super) async fn execute_epd_dispatch(
         encode,
         Some(EncodeOutputs::Push(_) | EncodeOutputs::PreparedInput(_))
     );
+    let streaming = proto_request.stream();
     let outcome: Result<ExecutionResult, Response> = async {
         if let Some(n) = workers
             .disaggregated_runtime_type()
@@ -1315,7 +1323,7 @@ pub(super) async fn execute_epd_dispatch(
                     Some(*input),
                 )
                 .await?;
-                return Ok(attribute_pd_sides(result, workers));
+                return Ok(attribute_pd_sides(result, workers, streaming));
             }
         }
         let (mut cleanup, prepared_deadline) = prepare_epd_attempt(
@@ -8447,7 +8455,7 @@ pub(crate) mod tests {
         let (heard, guard, end) = heard_request();
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
         let (ended, _first) = scripted_stream(Vec::new(), "0").await;
-        let mut ended = ended.tracked_decode_side(worker);
+        let mut ended = ended.tracked_decode_side(worker, None);
         assert_eq!(ended.first_response().await, FirstItem::End);
         let (failing, _second) = scripted_stream(vec![complete(0, "stop")], "13").await;
         let unit = |stream| ExecutionResult::Single {

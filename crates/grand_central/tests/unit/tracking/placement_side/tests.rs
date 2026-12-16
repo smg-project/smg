@@ -1455,6 +1455,66 @@ fn a_side_that_ends_with_no_outcome_states_no_tokens() {
     assert_eq!((heard.tokens_in, heard.tokens_out), (0, 0));
 }
 
+/// The time to a first token a side's reader states rides the outcome it ends with, saturating. A
+/// side dropped unreported behind one ends cancelled with it alone.
+#[test]
+fn the_time_to_a_first_token_a_sides_reader_states_rides_its_outcome() {
+    let host = Host::of_singles();
+    let good = Outcome::reported(200, TransportClass::Ok);
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.state_ttft(Duration::from_micros(1500));
+    end.reported(good);
+    drop((side, end));
+    assert_eq!(one_end(&host).ttft_micros, 1500);
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.state_ttft(Duration::MAX);
+    end.reported(good);
+    drop((side, end));
+    assert_eq!(one_end(&host).ttft_micros, u32::MAX);
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_tokens(5, 3);
+    end.add_cached_tokens(2);
+    end.state_ttft(Duration::from_micros(1500));
+    drop((side, end));
+    let heard = one_end(&host);
+    let tokens = (heard.tokens_in, heard.tokens_out, heard.tokens_cached);
+    assert_eq!(
+        (heard.class, heard.ttft_micros, tokens),
+        (TransportClass::Cancelled, 1500, (0, 0, 0))
+    );
+}
+
+/// Of the times to a first token a side's readers state, the least stands in any order, and one
+/// under a microsecond is not the zero that states none.
+#[test]
+fn the_least_time_to_a_first_token_stated_stands_and_no_positive_one_reads_as_none() {
+    let host = Host::of_singles();
+    let ended_stating = |times: &[Duration]| {
+        let mut side = host.single();
+        side.sent();
+        let end = side.side_end();
+        for &ttft in times {
+            end.state_ttft(ttft);
+        }
+        end.reported(Outcome::reported(200, TransportClass::Ok));
+        drop((side, end));
+        one_end(&host).ttft_micros
+    };
+    let (ms, us) = (Duration::from_millis, Duration::from_micros);
+    assert_eq!(ended_stating(&[ms(500), ms(10)]), 10_000);
+    assert_eq!(ended_stating(&[Duration::ZERO, us(300)]), 300);
+    assert_eq!(ended_stating(&[Duration::from_nanos(500), us(300)]), 1);
+}
+
 /// Cached tokens follow the same saturating addition rule and are not clamped to input.
 #[test]
 fn the_cached_tokens_a_sides_readers_state_ride_its_outcome() {
@@ -1518,11 +1578,11 @@ fn a_side_with_no_cached_part_stated_or_no_outcome_states_none() {
     assert_eq!(stated, (TransportClass::Cancelled, 0));
 }
 
-/// The side and its three sums must fit in two words.
+/// The side, its three sums and its time to a first token must fit in three words.
 #[test]
-fn a_sides_shared_state_holds_its_third_sum_in_the_words_it_had() {
+fn a_sides_shared_state_holds_its_sums_and_its_first_token_in_three_words() {
     let rest = size_of::<Of>() + size_of::<Option<End>>() + size_of::<Option<Instant>>();
-    assert_eq!(size_of::<Told>(), rest + 16);
+    assert_eq!(size_of::<Told>(), rest + 24);
 }
 
 /// The host states pair totals on the decode, leaving the prefill's counts empty.

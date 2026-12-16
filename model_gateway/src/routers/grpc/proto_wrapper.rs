@@ -263,6 +263,33 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// Whether this response carries output tokens: a chunk with any, or a
+    /// complete that counts any and that the engine neither aborted nor
+    /// failed. A chunk with none, such as a retracted prefill's, does not.
+    pub(crate) fn carries_output_tokens(&self) -> bool {
+        macro_rules! carries {
+            ($wire:ident, $response:expr) => {
+                match &$response.response {
+                    Some($wire::generate_response::Response::Chunk(chunk)) => {
+                        !chunk.token_ids.is_empty()
+                    }
+                    Some($wire::generate_response::Response::Complete(complete)) => {
+                        complete.completion_tokens > 0
+                            && !matches!(complete.finish_reason.as_str(), "abort" | "error")
+                    }
+                    None => false,
+                }
+            };
+        }
+        match self {
+            Self::Sglang(response) => carries!(sglang, response),
+            Self::Vllm(response) => carries!(vllm, response),
+            Self::Trtllm(response) => carries!(trtllm, response),
+            Self::Mlx(response) => carries!(mlx, response),
+            Self::TokenSpeed(response) => carries!(tokenspeed, response),
+        }
+    }
+
     /// The prompt tokens the engine reports served from its prefix cache, on
     /// a chunk or a complete; zero when it reports none.
     pub fn cached_tokens(&self) -> u32 {
@@ -826,6 +853,11 @@ pub enum ProtoStream {
 /// states is held to the prompt that end states: none beside no prompt,
 /// and never more than it. A failure states none. A stop states the count
 /// its reader hands, and a pair's stop what its clean end states.
+///
+/// A streaming generation's first output token states the span from its
+/// dispatch as it passes to the reader ([`RequestEnd::state_ttft`]), ahead
+/// of any end. An item read ahead of the layer is timed at its read and
+/// stated at its replay: an item its reader never takes states none.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
@@ -866,6 +898,9 @@ struct CountedEnd {
     /// once at an end, and a pair's side goes on out of line. A reader's
     /// stop tests it once more, ahead of the end it tells.
     side: Side,
+    /// The dispatch's instant, until the first output token passes; `None`
+    /// on a stream with no clock to it.
+    ttft_from: Option<Instant>,
 }
 
 /// Whose stream a layer lies on.
@@ -914,9 +949,19 @@ impl ReportedStream {
     /// and goes on out of line from there: a single stream pays one test
     /// for it, and a chunk none.
     #[inline]
-    fn met(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
+    fn met(
+        &mut self,
+        item: Option<&Result<ProtoGenerateResponse, tonic::Status>>,
+        read_ahead: Option<Instant>,
+    ) {
         match item {
             Some(Ok(response)) => {
+                if let Some(from) = self.end.ttft_from {
+                    if response.carries_output_tokens() {
+                        let read_at = read_ahead.unwrap_or_else(Instant::now);
+                        self.first_token(read_at.saturating_duration_since(from));
+                    }
+                }
                 if let Some((prompt, output, cached)) = response.complete_counts() {
                     if self.end.side != Side::Single {
                         return self.pair_side_counts(prompt, output, cached);
@@ -929,6 +974,17 @@ impl ReportedStream {
             }
             Some(Err(status)) => self.ended(Some(status)),
             None => self.ended(None),
+        }
+    }
+
+    /// The first output token passed `ttft` after the dispatch: stated at
+    /// once, so a stream dropped before its end still carries it.
+    #[inline(never)]
+    fn first_token(&mut self, ttft: Duration) {
+        self.end.ttft_from = None;
+        match &self.among {
+            Some(shared) => shared.state_ttft(ttft),
+            None => self.end.handle.state_ttft(ttft),
         }
     }
 
@@ -1024,6 +1080,9 @@ impl ReportedStream {
 pub struct AheadStream {
     inner: ProtoStream,
     first: Option<Result<ProtoGenerateResponse, tonic::Status>>,
+    /// The instant the held item was read: a first output token is timed
+    /// at it.
+    read_at: Instant,
 }
 
 /// A [`ProtoStream`] read on behalf of one client, whose response body is
@@ -1202,6 +1261,13 @@ pub struct TrackedStream {
     /// by [`ProtoStream::first_response_within`], handed to the next `next`
     /// as it was: its bookkeeping ran when it was pulled.
     replay: Option<Option<Result<ProtoGenerateResponse, tonic::Status>>>,
+    /// A streaming generation's dispatch instant, which its report layer
+    /// times the first output token from; `None` on any other stream, and
+    /// once the layer or a held first token took it.
+    ttft_from: Option<Instant>,
+    /// The time to the first output token of the held item, stated through
+    /// the report layer as the item is replayed.
+    held_ttft: Option<Duration>,
 }
 
 /// What [`ProtoStream::first_response_within`] found as the stream's first
@@ -1373,6 +1439,8 @@ impl Drop for PrefillTicket {
 pub(crate) struct DispatchBooking {
     prefill: Option<PrefillTicket>,
     progress: Option<ProgressTicket>,
+    /// The dispatch's instant, for a streaming generation alone.
+    ttft_from: Option<Instant>,
 }
 
 impl DispatchBooking {
@@ -1398,7 +1466,11 @@ impl DispatchBooking {
         let progress = streaming.then(|| ProgressTicket::open(runtime.clone(), now_ms));
         let prefill = (prompt_tokens > 0)
             .then(|| PrefillTicket::open(runtime, prompt_tokens, streaming, now_ms));
-        Self { prefill, progress }
+        Self {
+            prefill,
+            progress,
+            ttft_from: streaming.then_some(dispatched_at),
+        }
     }
 }
 
@@ -1412,6 +1484,7 @@ pub fn dispatch_ticket_life(worker: &Arc<dyn Worker>, prompt_tokens: u64) {
     let DispatchBooking {
         mut prefill,
         progress,
+        ..
     } = DispatchBooking::book(worker, prompt_tokens, true);
     // What a stream does at its start and at its first response.
     let runtime = worker.runtime_state();
@@ -1471,7 +1544,11 @@ impl ProtoStream {
     /// response, and the request has been in the pile since the dispatch.
     #[must_use]
     pub(crate) fn tracked_booked(self, worker: Arc<dyn Worker>, booking: DispatchBooking) -> Self {
-        let DispatchBooking { prefill, progress } = booking;
+        let DispatchBooking {
+            prefill,
+            progress,
+            ttft_from,
+        } = booking;
         let runtime = worker.runtime_state();
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
@@ -1482,6 +1559,8 @@ impl ProtoStream {
             output: None,
             samples_success: false,
             replay: None,
+            ttft_from,
+            held_ttft: None,
         }))
     }
 
@@ -1526,6 +1605,8 @@ impl ProtoStream {
             output: None,
             samples_success: false,
             replay: None,
+            ttft_from: None,
+            held_ttft: None,
         }))
     }
 
@@ -1539,12 +1620,18 @@ impl ProtoStream {
     /// stream fails at once, is one failure of its worker and not a success
     /// and then a failure, which reset the breaker's streak on every
     /// request; a stream that ends with nothing on it earns no success
-    /// either, as a prefill side's does not.
+    /// either, as a prefill side's does not. A streaming side times its
+    /// first output token from `ttft_from`, the instant of its dispatch.
     #[must_use]
-    pub(crate) fn tracked_decode_side(self, worker: Arc<dyn Worker>) -> Self {
+    pub(crate) fn tracked_decode_side(
+        self,
+        worker: Arc<dyn Worker>,
+        ttft_from: Option<Instant>,
+    ) -> Self {
         let mut stream = self.tracked(worker, 0, false);
         if let Self::Tracked(tracked) = &mut stream {
             tracked.samples_success = true;
+            tracked.ttft_from = ttft_from;
         }
         stream
     }
@@ -1578,9 +1665,19 @@ impl ProtoStream {
         if let Some(held) = &tracked.replay {
             return FirstItem::of(held.as_ref());
         }
+        let read_ahead = tracked
+            .ttft_from
+            .and_then(|_| tracked.inner.output_read_ahead_at());
         let item = self.next().await;
         let first = FirstItem::of(item.as_ref());
         if let Self::Tracked(tracked) = self {
+            if let (Some(from), Some(Ok(response))) = (tracked.ttft_from, &item) {
+                if response.carries_output_tokens() {
+                    let read_at = read_ahead.unwrap_or_else(Instant::now);
+                    tracked.ttft_from = None;
+                    tracked.held_ttft = Some(read_at.saturating_duration_since(from));
+                }
+            }
             tracked.replay = Some(item);
         }
         first
@@ -1597,8 +1694,13 @@ impl ProtoStream {
     ) -> Option<&Result<ProtoGenerateResponse, tonic::Status>> {
         if !self.holds_item_ahead() {
             let first = self.next_untracked().await;
+            let read_at = Instant::now();
             let inner = std::mem::replace(self, Self::Fanout(FanoutStream::new(Vec::new())));
-            *self = Self::Ahead(Box::new(AheadStream { inner, first }));
+            *self = Self::Ahead(Box::new(AheadStream {
+                inner,
+                first,
+                read_at,
+            }));
         }
         let Self::Ahead(ahead) = self else {
             return None;
@@ -1610,6 +1712,19 @@ impl ProtoStream {
     /// [`Self::first_item_ahead`]).
     pub(crate) fn holds_item_ahead(&self) -> bool {
         matches!(self, Self::Ahead(_))
+    }
+
+    /// The instant this stream read an output token it still holds ahead,
+    /// the earliest of a fan-out's samples, which the next read hands on.
+    fn output_read_ahead_at(&self) -> Option<Instant> {
+        match self {
+            Self::Ahead(ahead) => match &ahead.first {
+                Some(Ok(first)) if first.carries_output_tokens() => Some(ahead.read_at),
+                _ => None,
+            },
+            Self::Fanout(fanout) => fanout.output_read_ahead_at(),
+            _ => None,
+        }
     }
 
     /// The worker this stream was dispatched to, when it is tracked.
@@ -1775,7 +1890,13 @@ impl ProtoStream {
         };
         let (over, held) = match over {
             Self::Tracked(tracked) => {
-                let TrackedStream { inner, replay, .. } = &mut **tracked;
+                let TrackedStream {
+                    inner,
+                    replay,
+                    ttft_from,
+                    ..
+                } = &mut **tracked;
+                end.ttft_from = ttft_from.take();
                 (inner, replay.as_ref())
             }
             stream => (stream, None),
@@ -1792,7 +1913,7 @@ impl ProtoStream {
             noted,
         });
         if let Some(held) = held {
-            layer.met(held.as_ref());
+            layer.met(held.as_ref(), None);
         }
         *over = Self::Reported(layer);
     }
@@ -1855,7 +1976,7 @@ impl ProtoStream {
             if reported.end.side == Side::Single {
                 reported.end.tokens_cached = tokens_cached;
             }
-            reported.met(None);
+            reported.met(None, None);
         }
     }
 
@@ -1993,6 +2114,11 @@ impl ProtoStream {
             return self.next_untracked().await;
         };
         if let Some(item) = tracked.replay.take() {
+            if let (Some(ttft), Self::Reported(layer)) =
+                (tracked.held_ttft.take(), &mut tracked.inner)
+            {
+                layer.first_token(ttft);
+            }
             return item;
         }
         // Every dispatched stream is one tracked layer over a transport
@@ -2084,8 +2210,12 @@ impl ProtoStream {
             // Read behind a boxed future, as any layer under the tracked
             // one is: the stream under it mapped the item.
             Self::Reported(reported) => {
+                let read_ahead = reported
+                    .end
+                    .ttft_from
+                    .and_then(|_| reported.inner.output_read_ahead_at());
                 let item = Box::pin(reported.inner.next_untracked()).await;
-                reported.met(item.as_ref());
+                reported.met(item.as_ref(), read_ahead);
                 return item;
             }
         };
@@ -2190,6 +2320,8 @@ impl ProtoStream {
                     output,
                     samples_success,
                     replay,
+                    ttft_from,
+                    held_ttft,
                 } = *stream;
                 Self::Tracked(Box::new(TrackedStream {
                     inner: inner.defer_abort_within(bound),
@@ -2200,6 +2332,8 @@ impl ProtoStream {
                     output,
                     samples_success,
                     replay,
+                    ttft_from,
+                    held_ttft,
                 }))
             }
             Self::DecodeSide(side) => {
@@ -2210,10 +2344,15 @@ impl ProtoStream {
                 }))
             }
             Self::Ahead(ahead) => {
-                let AheadStream { inner, first } = *ahead;
+                let AheadStream {
+                    inner,
+                    first,
+                    read_at,
+                } = *ahead;
                 Self::Ahead(Box::new(AheadStream {
                     inner: inner.defer_abort_within(bound),
                     first,
+                    read_at,
                 }))
             }
             Self::Watched(watched) => {
@@ -2416,6 +2555,18 @@ impl<C: FanoutChild> FanoutStream<C> {
         for child in self.children.iter_mut().flatten() {
             child.apply_deadline(deadline);
         }
+    }
+}
+
+impl FanoutStream {
+    /// The earliest instant a sample read an output token it still holds
+    /// ahead of its reader.
+    fn output_read_ahead_at(&self) -> Option<Instant> {
+        self.children
+            .iter()
+            .flatten()
+            .filter_map(ProtoStream::output_read_ahead_at)
+            .min()
     }
 }
 

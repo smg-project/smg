@@ -1450,7 +1450,8 @@ async fn sequential_decode_side(
         None => decode_stream.defer_abort_until_first_item(),
     };
     let mut decode_stream = match &decode_worker {
-        Some(worker) => decode_stream.tracked_decode_side(Arc::clone(worker)),
+        Some(worker) => decode_stream
+            .tracked_decode_side(Arc::clone(worker), plan.streaming.then_some(decode_sent)),
         None => decode_stream,
     };
     // Without a bound nothing is pulled ahead and the side counts as answered,
@@ -1603,7 +1604,7 @@ mod tests {
         let workers = tokenspeed_pair();
         let decode = Arc::clone(workers.decode_worker().expect("a pair"));
         let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
-            .tracked_decode_side(Arc::clone(&decode));
+            .tracked_decode_side(Arc::clone(&decode), None);
         let first = first_decode_response_within(
             &mut stream,
             Some(three_second_decode_bound()),
