@@ -1,4 +1,9 @@
-use std::{env, os::unix::fs::PermissionsExt, path::Component};
+use std::{
+    env,
+    os::unix::fs::PermissionsExt,
+    path::Component,
+    sync::{Arc, Barrier},
+};
 
 use super::*;
 
@@ -306,5 +311,31 @@ esac
         message.starts_with(CHECK) && message.contains("no profiles"),
         "{message}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> Result<()> {
+    let out = tempfile::tempdir()?;
+    let gateway = stand_in(out.path(), "echo 'bad field' >&2\nexit 1")?;
+    let writer = fs::OpenOptions::new().write(true).open(&gateway)?;
+    let ready = Arc::new(Barrier::new(2));
+    let wait = Arc::clone(&ready);
+    let holder = thread::spawn(move || {
+        wait.wait();
+        thread::sleep(Duration::from_millis(50));
+        drop(writer);
+    });
+    ready.wait();
+    let case = Case::Refused {
+        input: "input.yaml",
+        bytes: b"unknown: field".to_vec(),
+        exit: 1,
+        contains: vec!["bad field".to_owned()],
+    };
+    let checked = case.check(&gateway, &out.path().join("run")).await;
+    let joined = holder.join();
+    checked?;
+    assert!(joined.is_ok());
     Ok(())
 }

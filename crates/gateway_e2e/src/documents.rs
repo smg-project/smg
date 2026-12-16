@@ -284,7 +284,8 @@ async fn invoke(command: &mut Command, stdout: &Path, stderr: &Path, exit: u8) -
         .kill_on_drop(true)
         .stdout(files::create_own_file(stdout)?)
         .stderr(files::create_own_file(stderr)?);
-    let status = timeout(Duration::from_secs(30), command.status())
+    let mut child = bed::spawn_past_busy_file(command)?;
+    let status = timeout(Duration::from_secs(30), child.wait())
         .await
         .context("smg did not exit within 30 s")??;
     ensure!(

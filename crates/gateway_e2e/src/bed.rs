@@ -432,7 +432,7 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+pub(crate) fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
