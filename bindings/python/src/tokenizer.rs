@@ -651,7 +651,9 @@ fn read_card(path: &Path) -> (Vec<String>, Option<String>) {
 /// gateway's own Hub download fetches (its tokenizer files, `config.json`,
 /// `generation_config.json`) with `encoding/encoding.py`, which DeepSeek
 /// V4.1's renderer reads. Two tokenizers with one fingerprint render and
-/// encode alike; a file edited in place changes it.
+/// encode alike under the same provider profile; a file edited in place
+/// changes it. The process's checkpoint record is not digested: another live
+/// tokenizer under the same id can decide the profile.
 fn fingerprint(
     location: &str,
     chat_template: Option<&str>,
@@ -1134,7 +1136,8 @@ impl PyTokenizer {
 
     /// A digest of the smg build, the model id, the chat template file, a
     /// file source itself and the checkpoint's tokenizer files: tokenizers
-    /// with one fingerprint render and encode alike (see [`fingerprint`]).
+    /// with one fingerprint render and encode alike under the same provider
+    /// profile (see [`fingerprint`]).
     #[getter]
     fn fingerprint(&self) -> &str {
         &self.fingerprint

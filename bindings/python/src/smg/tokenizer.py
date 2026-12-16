@@ -419,7 +419,9 @@ class Tokenizer:
         It does not cover the process's checkpoint record: while another live
         tokenizer under the same id decides it, the profile can differ and
         change when that tokenizer is collected, so a cache keyed on renders
-        should key on :attr:`provider_profile` too."""
+        should key on :attr:`provider_profile` too (``datasets.map``, which
+        hashes the pickle, does not). Without :attr:`model` there is none to
+        key on: a request renders under the record of the model it names."""
         fingerprint: str = self._inner.fingerprint
         return fingerprint
 
