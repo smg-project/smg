@@ -853,8 +853,8 @@ impl NameClaim {
         Self::confirm(own, member, socket, under, pods);
     }
 
-    /// Gives the promoted namesake `name` at `socket` the provisional claims of its
-    /// discovery there marked at or after `since`.
+    /// Gives the promoted namesake `name` at `socket` its discovery's provisional claims there
+    /// confirmed at or after `since`, and unties the rest from `name` so no later one ends them.
     fn adopt(own: &mut NodeState, name: &str, socket: &str, since: u64) {
         let adopted: Vec<String> = Self::each(own)
             .filter(|(_, claim)| {
@@ -874,6 +874,7 @@ impl NameClaim {
                 vec![name.to_owned()],
             );
         }
+        Self::expire_provisional(own, socket, name, &[]);
     }
 
     /// Gives the pod `name` returning to `socket` only the provisional claims bound for

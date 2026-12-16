@@ -2373,14 +2373,20 @@ fn a_socketless_waiter_does_not_inherit_an_alias_ended_before_it_waited() {
 }
 
 /// A socketless waiter does not take an alias answered before it waited, though the
-/// holder credited with it ends after the waiter was queued.
+/// holder credited with it ends after, and a later waiter at its socket does not end it.
 #[test]
 fn a_socketless_waiter_does_not_inherit_an_alias_answered_before_it_waited() {
     use Event::{Apply, Delete};
 
     let (config, blue, green) = router_namesakes();
-    let mut blue_without_ip = blue;
+    let mut blue_without_ip = blue.clone();
     blue_without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let mut blue_elsewhere = blue;
+    blue_elsewhere.metadata.uid = Some("uid-blue-next".into());
+    blue_elsewhere.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.5".into());
+    let mut purple_at_green = green.clone();
+    purple_at_green.metadata.namespace = Some("purple".into());
+    purple_at_green.metadata.uid = Some("uid-purple".into());
     let mut green_without_ip = green.clone();
     green_without_ip.status.as_mut().expect("pod status").pod_ip = None;
     let state = table_with_this_gateway_at("10.1.0.3:7100");
@@ -2406,5 +2412,17 @@ fn a_socketless_waiter_does_not_inherit_an_alias_answered_before_it_waited() {
         state.read()["this-gateway"].metadata["probe-peer:old"],
         before,
         "an alias answered before the waiter was queued must not be voided by its deletion"
+    );
+    for event in [
+        Apply(blue_elsewhere),
+        Apply(purple_at_green.clone()),
+        Delete(purple_at_green),
+    ] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    assert_eq!(
+        state.read()["this-gateway"].metadata["probe-peer:old"],
+        before,
+        "a later waiter at the reused socket must not void the alias either"
     );
 }
