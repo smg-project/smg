@@ -75,6 +75,7 @@ use crate::{
 mod asked;
 mod best_fit;
 mod first_fit;
+mod found;
 mod order;
 mod room;
 mod smallest_first;
@@ -884,7 +885,8 @@ struct Ticket {
     /// request.
     under: u64,
     /// The word of the ask that filed it ([`Asked::minted_under`]): under a controller, the term
-    /// whose counters charged its request, though its number may be an older leader's.
+    /// whose counters charged its request, though its number may be an older leader's. None
+    /// where the ask found its request charged under another spec or term ([`found`]).
     filed_under: u64,
     /// What its end still counts. One byte: a larger record grows every entry of the file's
     /// map, so the rings keep each ticket's tenant instead ([`tenant_fair::Rings`]).
@@ -2495,6 +2497,8 @@ impl Tickets {
                 terms,
                 taken: AtomicBool::new(false),
             });
+            let (gateway, stated, number) = (asked.gateway, asked.ticket, rooms.number());
+            let filed_under = found::filed_under(gateway, stated, number, asked.minted_under);
             file.tickets.insert(
                 id,
                 Ticket {
@@ -2507,8 +2511,8 @@ impl Tickets {
                     gateway: asked.gateway,
                     stands: Stands::Waiting,
                     issued: now,
-                    under: rooms.number(),
-                    filed_under: asked.minted_under,
+                    under: number,
+                    filed_under,
                     counts: Counts::End,
                     seek: Seek::Idle,
                     held_blocks: asked.held_blocks,
@@ -3132,7 +3136,7 @@ impl Tickets {
 
     /// [`Self::own_for`], returning the number of the spec that issued the ticket, as
     /// [`Self::turned_under`] does for a ticket the engine's own call carried, and the word of
-    /// the ask that filed it.
+    /// the ask that filed it. The thread keeps what it found for the request's filing ([`found`]).
     pub(crate) fn own_under(
         &self,
         id: u64,
@@ -3142,14 +3146,18 @@ impl Tickets {
         pools: u8,
     ) -> Option<(u64, u64)> {
         let file = self.file.lock();
-        let ticket = file.tickets.get(&id)?;
-        let plan = *ticket.model == *model && ticket.pools == pools;
-        let stands = match ticket.stands {
-            Stands::Turned(..) => true,
-            Stands::Waiting => *ticket.admission == *admission,
-            Stands::Closed => false,
-        };
-        (ticket.gateway == gateway && plan && stands).then_some((ticket.under, ticket.filed_under))
+        let own = file.tickets.get(&id).filter(|ticket| {
+            let plan = *ticket.model == *model && ticket.pools == pools;
+            let stands = match ticket.stands {
+                Stands::Turned(..) => true,
+                Stands::Waiting => *ticket.admission == *admission,
+                Stands::Closed => false,
+            };
+            ticket.gateway == gateway && plan && stands
+        });
+        let own = own.map(|ticket| (ticket.under, ticket.filed_under));
+        found::keep(gateway, id, own);
+        own
     }
 
     /// The count ticket `id` kept from its request's first call ([`Asked::held_blocks`]). The

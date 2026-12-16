@@ -122,6 +122,9 @@ pub(crate) struct Follower {
     /// ([`Follower::through`]).
     generations: Option<Arc<Generations>>,
     spending: Mutex<Option<Progress>>,
+    /// The sync frame a landing policy withdraws while a limit of it lacks its copy
+    /// ([`Follower::withdrawing`]).
+    lag: Option<Arc<Lag>>,
 }
 
 impl Follower {
@@ -136,6 +139,7 @@ impl Follower {
             objects,
             generations: None,
             spending: Mutex::default(),
+            lag: None,
         }
     }
 
@@ -147,6 +151,14 @@ impl Follower {
     #[must_use]
     pub(crate) fn through(mut self, generations: Arc<Generations>) -> Self {
         self.generations = Some(generations);
+        self
+    }
+
+    /// The same, withdrawing the frame `lag` publishes as a policy lands whose limits lack their
+    /// copies: no election reads this replica synced while the batch prepares them.
+    #[must_use]
+    pub(crate) fn withdrawing(mut self, lag: &LagWriter) -> Self {
+        self.lag = Some(Arc::clone(&lag.lag));
         self
     }
 
@@ -383,10 +395,16 @@ impl Follower {
                     let Some(generations) = &self.generations else {
                         return Err(Halt::Unread(UNAPPLIED));
                     };
-                    generations
-                        .following(told)
-                        .and_then(|following| following.land(Some(at)))
-                        .map_err(Halt::Unread)?;
+                    let following = generations.following(told).map_err(Halt::Unread)?;
+                    let owes = spending.as_ref().is_some_and(|progress| {
+                        self.store.with_snapshot(|world| {
+                            !progress.complete(batch.term, following.spec(world.spec()))
+                        })
+                    });
+                    if let Some(lag) = self.lag.as_ref().filter(|_| owes) {
+                        lag.withdraw();
+                    }
+                    following.land(Some(at)).map_err(Halt::Unread)?;
                     if let Some(progress) = spending.as_mut() {
                         progress.policy_landed();
                     }
@@ -711,6 +729,11 @@ impl Lag {
         });
     }
 
+    /// Withdraws the frame and keeps the stream's take.
+    fn withdraw(&self) {
+        self.turning(|_| self.clear_frame());
+    }
+
     /// Both writers hold the same lock. Save the probe seed before withdrawing the frame.
     fn clear_frame(&self) -> bool {
         let frame = self.frame.load(Ordering::Relaxed);
@@ -853,7 +876,7 @@ impl LagWriter {
     /// What shows the standby behind its leader withdraws the frame and
     /// keeps the stream's take.
     pub(crate) fn forget(&self) {
-        self.lag.turning(|_| self.lag.clear_frame());
+        self.lag.withdraw();
     }
 
     /// The withdrawals the lag has counted ([`Takes::withdrawn`]).
@@ -1157,7 +1180,10 @@ impl Standby {
         lag: LagWriter,
     ) -> Self {
         lag.follow();
-        let follower = shared.follower().through(Arc::clone(&shared.generations));
+        let follower = shared
+            .follower()
+            .through(Arc::clone(&shared.generations))
+            .withdrawing(&lag);
         Self {
             shared,
             follower,

@@ -117,3 +117,49 @@ fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_f
         Err(Halt::Lost(_))
     ));
 }
+
+/// A policy landing withdraws the frame inside its batch, ahead of the batch's end, only where a
+/// limit of it lacks its copy.
+#[test]
+fn a_policy_landing_withdraws_the_frame_at_once_while_a_limit_lacks_its_copy() {
+    let more = POLICY.replace("requests_per_minute: 1,", "requests_per_minute: 2,");
+    let none = "apiVersion: smg.policy/v1
+profiles:
+  turns:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - { match: { model: \"*\" }, profile: turns }
+";
+    for (what, next, withdrawn) in [
+        ("new limits", more.as_str(), true),
+        ("no limit", none, false),
+    ] {
+        let leader = Leader::leading();
+        let documents = policies(&leader.store);
+        documents
+            .apply(POLICY.into(), Format::Yaml)
+            .expect("the rate limits");
+        let source = leader.replication().telling(Arc::clone(&documents));
+        let mut feed = follows_from(&source, &leader, START, true);
+        let (writer, lag) = Lag::new(3 * BEAT);
+        let follower = standby().1.withdrawing(&writer);
+        baseline(&leader, &mut feed, &follower);
+        writer.follow();
+        writer.of_one_take();
+        writer.applied(leader.at);
+        assert!(
+            !lag.unsynced_at(leader.at),
+            "{what}: synced at the baseline"
+        );
+        documents
+            .apply(next.as_bytes().to_vec(), Format::Yaml)
+            .expect(what);
+        let mut landing = batch(feed.look(leader.at));
+        landing.events.truncate(1);
+        let event = &landing.events[0].event;
+        assert!(matches!(event, Some(Sent::Generation(_))), "{what}");
+        follower.apply(&landing, leader.at).expect(what);
+        assert_eq!(lag.unsynced_at(leader.at), withdrawn, "{what}");
+    }
+}

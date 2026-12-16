@@ -60,3 +60,95 @@ fn a_ticket_of_an_earlier_lead_nobody_asks_again_takes_no_turn_ahead_of_one_that
         "the turn went to the ticket nobody asked again"
     );
 }
+
+/// What happens to a request's ticket between its limits' step and its filing.
+#[derive(Clone, Copy)]
+enum Between {
+    Nothing,
+    Swept,
+    SweptBeforeTheLookup,
+    SweptAndItsNumberFiledBySouth,
+    SweptUnderALaterSpec,
+}
+
+/// Whether a request's ticket gives back at its turn under term 3 depends on the spec and term
+/// that charged the request, whatever leaves the file between its lookup and its filing.
+#[test]
+fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_between() {
+    let cases: [(&str, u64, Between, bool); 6] = [
+        ("term 1's ticket still held", 1, Between::Nothing, false),
+        (
+            "term 1's ticket swept after the lookup",
+            1,
+            Between::Swept,
+            false,
+        ),
+        (
+            "term 1's number then filed by another gateway",
+            1,
+            Between::SweptAndItsNumberFiledBySouth,
+            false,
+        ),
+        (
+            "term 1's ticket swept before the lookup",
+            1,
+            Between::SweptBeforeTheLookup,
+            true,
+        ),
+        (
+            "term 3's ticket swept after the lookup",
+            3,
+            Between::Swept,
+            true,
+        ),
+        (
+            "term 3's ticket swept, then a later spec",
+            3,
+            Between::SweptUnderALaterSpec,
+            false,
+        ),
+    ];
+    for (case, term, between, gives_back) in cases {
+        let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+        let first = held(tickets.admit(&under(term, NORTH, 1), spec.pool(), &spec, now));
+        let later = now + TERMS.queue_timeout + DISPATCH_TTL;
+        let again = Asked {
+            ticket: Some(first),
+            ..under(3, NORTH, 1)
+        };
+        let own = |id| tickets.own_under(id, NORTH, ADMISSION, MODEL, 1);
+        if matches!(between, Between::SweptBeforeTheLookup) {
+            tickets.sweep(&spec, later);
+        }
+        assert_eq!(
+            own(first).is_some(),
+            !matches!(between, Between::SweptBeforeTheLookup),
+            "{case}"
+        );
+        let spec = match between {
+            Between::Nothing | Between::SweptBeforeTheLookup => spec,
+            Between::Swept | Between::SweptAndItsNumberFiledBySouth => {
+                tickets.sweep(&spec, later);
+                spec
+            }
+            Between::SweptUnderALaterSpec => {
+                tickets.sweep(&spec, later);
+                spec.later()
+            }
+        };
+        if matches!(between, Between::SweptAndItsNumberFiledBySouth) {
+            let south = Asked {
+                ticket: Some(first),
+                ..under(3, SOUTH, 2)
+            };
+            assert_eq!(
+                held(tickets.admit(&south, spec.pool(), &spec, later)),
+                first
+            );
+        }
+        let filed = held(tickets.admit(&again, spec.pool(), &spec, later));
+        let (charged_under, filed_under) = own(filed).expect(case);
+        let gives = charged_under == spec.number() && filed_under == again.minted_under;
+        assert_eq!(gives, gives_back, "{case}");
+    }
+}
