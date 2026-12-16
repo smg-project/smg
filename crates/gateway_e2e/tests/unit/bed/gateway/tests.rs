@@ -60,6 +60,31 @@ fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
 }
 
 #[test]
+fn a_grpc_workers_load_is_read_from_its_push_alone() {
+    let read = |mode: &str, version: &str| {
+        let list = json!({ "workers": [{
+            "url": "http://127.0.0.1:7001", "connection_mode": mode,
+            "engine_load": { "version": version, "loads": [{ "num_waiting_reqs": 5 }] },
+        }] });
+        load_of(&list, "http://127.0.0.1:7001").map(|load| load.waiting)
+    };
+    // (the worker's wire, the version of its last report, the read)
+    let cases = [
+        ("grpc", "pushed", Some(5)),
+        ("grpc", "mock", None),
+        ("http", "mock", Some(5)),
+        ("http", "pushed", Some(5)),
+    ];
+    for (mode, version, want) in cases {
+        assert_eq!(
+            read(mode, version),
+            want,
+            "{mode} worker, `{version}` report"
+        );
+    }
+}
+
+#[test]
 fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
     let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
     // The words of the gateway's command behind the harness's fixed ones,
@@ -105,6 +130,32 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
         ),
         [workers, log].concat()
     );
+}
+
+#[test]
+fn a_gateway_under_the_controller_dials_it_and_is_given_no_worker() {
+    let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
+    bed.controller = Some("127.0.0.1:7200".to_string());
+    let text = "
+shows: A cell.
+workers: [{ name: only }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    let cell = cell::parse(text).unwrap();
+    let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+    let words: Vec<String> = command
+        .as_std()
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    let address = words
+        .iter()
+        .position(|word| word == "--grand-central-address");
+    assert_eq!(words[address.unwrap() + 1], "127.0.0.1:7200");
+    for absent in ["--worker-urls", "--load-monitor-interval-ms"] {
+        assert!(!words.iter().any(|word| word == absent), "{absent}");
+    }
 }
 
 #[test]

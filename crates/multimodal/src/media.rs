@@ -10,7 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+use base64::engine::{general_purpose::PAD, simd::Simd};
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+use base64::engine::{general_purpose::STANDARD, GeneralPurpose};
+use base64::Engine;
 use bytes::Bytes;
 use image::{
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
@@ -1544,6 +1554,25 @@ fn checked_payload_length(
         .ok_or(MediaConnectorError::PayloadTooLarge { media, limit })
 }
 
+/// The engine a data URL's base64 payload is decoded with: the `base64`
+/// crate's SIMD engine where that crate builds one, with the standard
+/// alphabet and `STANDARD`'s configuration (padding required, trailing bits
+/// refused). It detects its instructions once and runs the standard engine
+/// on a core without them; it gives the standard engine's bytes and errors.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+static BASE64_DECODER: std::sync::LazyLock<Simd> = std::sync::LazyLock::new(|| Simd::standard(PAD));
+
+/// The standard engine, on a target the `base64` crate builds no SIMD
+/// engine for.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+static BASE64_DECODER: GeneralPurpose = STANDARD;
+
 fn decode_base64_with_limit(
     encoded: &str,
     limit: usize,
@@ -1560,7 +1589,7 @@ fn decode_base64_with_limit(
     }
 
     reserve_input_bytes(reserve, encoded.len().div_ceil(4).saturating_mul(3))?;
-    let decoded = BASE64_STANDARD.decode(encoded)?;
+    let decoded = BASE64_DECODER.decode(encoded)?;
     checked_payload_length(0, decoded.len(), limit, media)?;
     Ok(decoded)
 }

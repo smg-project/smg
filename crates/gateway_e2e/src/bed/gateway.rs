@@ -14,9 +14,10 @@ use crate::{
     http,
 };
 
-/// How often the gateway reads its workers' load reports, in milliseconds:
-/// a cell waits for a report to be read, so the read is frequent.
-const LOAD_READ_MS: &str = "100";
+/// How often the gateway, or the controller above it, reads the workers'
+/// load reports, in milliseconds: a cell waits for a report to be read, so
+/// the read is frequent.
+pub(super) const LOAD_READ_MS: &str = "100";
 
 /// One gateway of a bed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,10 +116,12 @@ impl Bed {
         })
     }
 
-    /// The command of the gateway `program` for a cell and this bed's
-    /// workers, on a port and a metrics port: the harness's own words, then
-    /// the cell's. The flags the harness sets for the cell stand among its
-    /// own words, ahead of the cell's: none of those can take one for a value.
+    /// The command of the gateway `program` for a cell, on a port and a
+    /// metrics port: the harness's own words, then the cell's. Under the
+    /// bed's controller it follows the controller's workers, and else it
+    /// is given this bed's workers and reads their load itself. The flags
+    /// the harness sets for the cell stand among its own words, ahead of
+    /// the cell's: none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
         let harness = cell.harness_flags().flat_map(|flag| {
             let value = match flag {
@@ -135,17 +138,25 @@ impl Bed {
             .args(["--prometheus-port", &ports.1.to_string()])
             .args(["--grand-central", "on", "--policy-spec"])
             .arg(dir.join(SPEC_FILE))
-            .arg("--debug-headers")
-            .args(["--load-monitor-interval-ms", LOAD_READ_MS])
+            .arg("--debug-headers");
+        let Some(address) = &self.controller else {
+            command
+                .args(["--load-monitor-interval-ms", LOAD_READ_MS])
+                .args(harness)
+                .arg("--worker-urls")
+                .args(self.workers.iter().map(|worker| worker.url.as_str()))
+                .args(&cell.gateway.args);
+            return command;
+        };
+        command
             .args(harness)
-            .arg("--worker-urls")
-            .args(self.workers.iter().map(|worker| worker.url.as_str()))
+            .args(["--grand-central-address", address])
             .args(&cell.gateway.args);
         command
     }
 
     /// What the gateway last read of a worker's load report, or `None`
-    /// where it has read none yet.
+    /// where it has read none yet (of a gRPC worker, none pushed).
     pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
         let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
@@ -163,10 +174,16 @@ fn all_healthy(list: &str, urls: &[String]) -> bool {
 }
 
 /// The load the gateway's worker list states for the worker at `url`: the
-/// sum over the ranks of its last report.
+/// sum over the ranks of its last report. A gRPC worker's load counts only
+/// from its push, since the gateway's fallback poll states the same load.
 fn load_of(list: &Value, url: &str) -> Option<Load> {
     let row = rows(list).find(|row| row["url"] == url)?;
-    let ranks = row["engine_load"]["loads"].as_array()?;
+    let report = &row["engine_load"];
+    // The worker crate's mark on a report published from pushed records.
+    if row["connection_mode"] == "grpc" && report["version"] != "pushed" {
+        return None;
+    }
+    let ranks = report["loads"].as_array()?;
     let sum = |field: &str| {
         ranks
             .iter()

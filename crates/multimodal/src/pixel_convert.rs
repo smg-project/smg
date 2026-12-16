@@ -113,6 +113,7 @@ pub(crate) fn write_f32(
 /// image for the one-pass writers (the patch layout and the normalization
 /// together): the vector formula where it reproduces the tables, the tables
 /// otherwise. `None` for the `uint8` wire, which has nothing to convert.
+#[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
         tables: Box<[[u16; 256]; 3]>,
@@ -684,7 +685,7 @@ mod formula {
     /// `bfloat16` half-up on the bit pattern: cheaper than a division and
     /// than round-to-nearest-even, and exactly the table's value whenever
     /// [`Self::reproducing`] says so, which is the only time it runs.
-    #[derive(Clone)]
+    #[derive(Debug, Clone)]
     pub(crate) struct Bf16Formula {
         scale: f32,
         offset: [f32; 3],
@@ -766,6 +767,7 @@ mod formula {
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
+    #[derive(Debug)]
     pub(crate) struct F32Formula {
         scale: f32,
         offset: [f32; 3],

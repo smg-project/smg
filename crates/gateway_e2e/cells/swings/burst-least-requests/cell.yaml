@@ -1,0 +1,32 @@
+shows: Under a least-requests profile a burst sent at once while twenty requests sit open on one worker goes wholly to the other.
+
+workers:
+  # Answers each request after a minute: what it takes stays in flight
+  # for the cell's whole length.
+  - name: a
+    args: [--gen-ms, "60000"]
+  - name: b
+
+script:
+  # b states it is overloaded, so the twenty requests held open go to a.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
+  - send: { as: hold, count: 20, open: true }
+  # b reports more running than a's twenty, under the overload thresholds:
+  # only the counts in flight favour b.
+  - state_load: { worker: b, load: { num_running_reqs: 100, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: b, running: 100, waiting: 0 }
+  - wait: { ms: 200 }
+  - send: { as: burst, count: 20, at_once: true }
+
+expect:
+  # While a burst request is decided, at most 19 others are in flight on
+  # b, under the 20 on a. Round robin would send a ten.
+  - answers: { of: burst, status: 200, worker: { b: 20 } }
+  - received: { a: 20, b: 20 }

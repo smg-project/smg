@@ -41,6 +41,7 @@ mod schema;
 mod shaped;
 mod spelling;
 mod tagged;
+mod thought;
 mod xml;
 mod xtml;
 
@@ -1727,19 +1728,6 @@ impl Format {
             elements.push(body);
         }
         Grammar::Sequence(elements)
-    }
-
-    /// The thought's opener and its close, where a row leads from the turn's own state, where the
-    /// output starts, into the thought: the model may open the thought itself.
-    fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {
-        let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let opens_from_start = self
-            .transitions()
-            .any(|(source, _, target)| source == 0 && target == reasoning);
-        let (open, closes) = opens_from_start
-            .then(|| self.thought_markers(reasoning))
-            .flatten()?;
-        Some((open, *closes.first()?))
     }
 
     /// The thought's close where the template leaves the thought to the model, which the table

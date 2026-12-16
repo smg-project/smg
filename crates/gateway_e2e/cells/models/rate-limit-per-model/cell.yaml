@@ -1,0 +1,45 @@
+shows: Where one model's budget of requests is spent and its requests refused with 429, the other model's admission still passes its whole budget.
+
+workers:
+  - name: plain
+  - name: code
+    args: [--model, code-model]
+
+script:
+  - send: { as: plain-within, count: 2 }
+  - send: { as: plain-over, count: 3 }
+  - send:
+      as: code-within
+      count: 2
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers: { of: plain-within, status: 200, worker: { plain: 2 } }
+  # rate-limit-tenants.md: the bucket refills the whole amount in a minute,
+  # one request every 30 seconds, and the hint is rounded up to a second.
+  - answers:
+      of: plain-over
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 25, max: 30 }
+  # Its own bucket is full: the other model's refusals took nothing from it.
+  - answers: { of: code-within, status: 200, worker: { code: 2 } }
+  - received: { plain: 2, code: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: plain_rpm, result: refused, amount: requests }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: code_rpm, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { result: refused }
+      is: 3
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 7

@@ -1,8 +1,7 @@
-//! The cases of a registration's checks and its connect signal: a row whose
-//! checks are off is sent the signal at once, a registration that states no
-//! policy is checked, and whether a registration sent again sends the signal.
-//! The replica's own writer sends it too, for the row a registration that
-//! built its worker registers.
+//! Control registrations default to health checks even on in-place updates. With checks off,
+//! writing a row triggers a connect signal. Equal retries can signal rows still awaiting it.
+//! With `wait_ready`, the reply reflects the row after the attempt, even if the term ended.
+//! Without it, the reply reflects the row before the attempt.
 
 use smg_worker::identity::basic::ConnectionMode;
 
@@ -12,9 +11,7 @@ use crate::worker_host::stated;
 #[test]
 fn a_registration_with_its_checks_off_is_ready_at_once() {
     let (store, door) = door();
-    // Not waited for: the answer is the pending row, and the store has
-    // moved it to ready by the next read, at the revision the answer
-    // gave: a status change moves none.
+    // A status change advances the epoch but preserves the row revision.
     let told = door
         .register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
         .expect("registered");
@@ -32,7 +29,6 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
         (WorkerStatus::Ready, 1, 2)
     );
 
-    // Waited for: the answer is the row after its connect signal.
     let other = "grpc://10.0.0.6:8000";
     let waited = proto::RegisterWorkerRequest {
         wait_ready: true,
@@ -48,7 +44,6 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
     );
     assert_eq!(row.health, proto::HealthFlag::Healthy as u32);
 
-    // A checked row that turns its checks off is ready from that write.
     let third = "grpc://10.0.0.7:8000";
     door.register(&operator(), under(TERM), &ask(spec(third), Mode::Add))
         .expect("registered");
@@ -62,11 +57,6 @@ fn a_registration_with_its_checks_off_is_ready_at_once() {
     assert_eq!(stored.status, WorkerStatus::Ready);
 }
 
-/// A call that does not wait answers the row as it stood, and the
-/// signal it sent again readies the row behind its answer, as a
-/// registration that wrote answers its row ahead of the signal. The
-/// registration is sent again as an upsert: the same add is refused
-/// where its row stands, as any add is, and sends no signal.
 #[test]
 fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal() {
     let (store, door, _) = lost_its_lead_at(0, &ask(unchecked(URL), Mode::Add));
@@ -103,15 +93,8 @@ fn an_equal_registration_that_does_not_wait_answers_the_row_ahead_of_its_signal(
     );
 }
 
-/// The host door's routine sends the signal again too, for a rank
-/// that stands unmoved. This add of three ranks, their checks off,
-/// lost its lead as its first rank's write landed: the rank stands
-/// pending, its signal not written, and the call was refused at the
-/// next. The same add called again lays the two ranks left and sends
-/// the first its signal, which asks its own term: a call admitted under
-/// the term that ended sends nothing. It waits, so it answers each
-/// rank behind its signal, the unmoved one too. An add writes only
-/// where a rank is left to write: the next case has the engine whole.
+/// An add can resume only with missing ranks and matching existing rows. The retry's term
+/// also governs signals to unchanged ranks still waiting for them.
 #[test]
 fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
     use proto::rank_row::Made;
@@ -139,8 +122,6 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
         wait_ready: true,
         ..ask(ranks(), Mode::Add)
     };
-    // The log leads a later term. A call admitted under the one that
-    // ended is refused ahead of its first rank, and sends nothing.
     let ended = door
         .register(&operator(), under(TERM), &again)
         .expect_err("its term ended");
@@ -176,14 +157,6 @@ fn an_add_called_again_sends_an_unmoved_ranks_connect_signal_again() {
     );
 }
 
-/// An add sent again over an engine that stands whole is refused ahead
-/// of every write and sends no signal, as an add over one row is: an
-/// add changes no row that stands. This add of two ranks, their checks
-/// off, lost its lead as its last rank's write landed, so both ranks
-/// stand and the last waits for its signal. The same add is refused
-/// and the rank waits on. An upsert of equal facts sends the signal.
-/// It does not wait, so it answers the rank as it stood, ahead of the
-/// signal.
 #[test]
 fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_it() {
     use proto::rank_row::Made;
@@ -191,8 +164,7 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
         dp_size: 2,
         ..unchecked(URL)
     };
-    // The lead holds for the first rank's row and its signal, and is
-    // lost as the last rank's row lands.
+    // Leadership ends after the last row write but before its signal.
     let (store, door, told) = lost_its_lead_at(2, &ask(ranks(), Mode::Add));
     assert_eq!(made_of(&told.expect("both ranks registered")).len(), 2);
     let status = |rank: u32| {
@@ -235,10 +207,6 @@ fn an_add_over_an_engine_that_stands_whole_sends_no_signal_and_an_upsert_sends_i
     );
 }
 
-/// A checked row takes no connect signal from equal facts, pending as
-/// it stands: a prober's verdict readies it, and the registration sent
-/// again writes nothing. So it is for a call of one row and for each
-/// rank of a wide call, which the host door's routine lays.
 #[test]
 fn a_pending_row_whose_checks_are_on_takes_no_signal_from_equal_facts() {
     let (store, door) = door();
@@ -274,10 +242,7 @@ fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url(
     door.register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
         .expect("registered");
     assert_eq!(status(URL), Some(WorkerStatus::Ready));
-    // The URL's next worker (another model: no status comes over)
-    // states no policy. Nobody said "do not check" of it: a wait for
-    // its handshake is refused as any checked worker's is, and it is
-    // pending until a verdict.
+    // Replacing the model here carries no status over. Checked rows reject handshake waits.
     let other = proto::WorkerSpec {
         models: vec!["model-b".to_owned()],
         ..spec(URL)
@@ -300,8 +265,7 @@ fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url(
     );
     assert_eq!(status(URL), Some(WorkerStatus::Pending));
 
-    // In place too: an upsert that states no policy over an unchecked
-    // row turns its checks on and leaves its status to the prober.
+    // Re-enabling checks in place leaves the current status for the prober to judge.
     let third = "grpc://10.0.0.7:8000";
     door.register(&operator(), under(TERM), &ask(unchecked(third), Mode::Add))
         .expect("registered");
@@ -316,8 +280,7 @@ fn a_registration_that_states_no_policy_is_checked_whatever_stood_under_its_url(
     );
 }
 
-/// A worker a registration built over the gRPC wire, its checks on, that
-/// serves `model`: what a discovery's job hands the replica's own writer.
+/// A checked gRPC worker like one built by discovery.
 fn built(url: &str, model: &str) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::new(url)
         .connection_mode(ConnectionMode::Grpc)
@@ -325,11 +288,8 @@ fn built(url: &str, model: &str) -> Arc<dyn Worker> {
     Arc::new(worker.build())
 }
 
-/// A registration that built its worker dialed it and read its models, so
-/// the replica's own writer sends the row it registers the connect signal,
-/// checked or not. The row is ready when the write answers: the table was
-/// told its write, then its status. A row its caller states by facts alone
-/// was dialed by nobody, and is pending until a probe passes.
+/// Discovery already dialed the gRPC worker and read its models, so even a checked new row
+/// gets a connect attempt. A checked row registered from facts alone waits for a passing probe.
 #[test]
 fn a_registration_that_built_its_worker_leaves_its_row_ready() {
     let (store, door) = hosted_door();
@@ -355,14 +315,8 @@ fn a_registration_that_built_its_worker_leaves_its_row_ready() {
     assert_eq!(stated, Some(WorkerStatus::Pending));
 }
 
-/// The signal follows a write that registers a row or starts the next
-/// life of its URL, and no other. This row stands pending, laid by the
-/// facts its worker states. The worker's own registration of those facts
-/// leaves the row unmoved, and one that moves a label changes it in
-/// place. The row is pending behind both and no status is told: a
-/// registration sent again turns no row the health loop judges. A worker
-/// that serves another model starts the URL's next life, and that row is
-/// ready.
+/// For a checked gRPC worker built by discovery, only registration or a new life triggers
+/// the signal. Unchanged and relabelled rows remain under the health loop's control.
 #[test]
 fn a_built_registration_readies_the_row_it_registers_and_no_row_it_left() {
     let (store, door) = hosted_door();
@@ -409,11 +363,7 @@ fn a_built_registration_readies_the_row_it_registers_and_no_row_it_left() {
     assert_eq!(next.status, WorkerStatus::Ready);
 }
 
-/// A worker of the host-local wire is sent no signal at the write: its row
-/// waits for the signal of its handshake, as at a gateway. This URL's row
-/// names the one gateway that reaches it. A built worker of that wire that
-/// serves another model starts the URL's next life, and that row is
-/// pending.
+/// As at a gateway, a checked host-local worker waits for its handshake even in a new life.
 #[test]
 fn a_built_worker_of_the_host_local_wire_waits_for_its_handshake() {
     let (_, door) = hosted_door();
@@ -444,10 +394,7 @@ fn a_built_worker_of_the_host_local_wire_waits_for_its_handshake() {
     );
 }
 
-/// The signal goes with the word of its turn's term. This registration
-/// loses its lead as its row's write lands, so its signal writes nothing.
-/// The row is registered and stays pending, on its object and in the
-/// table: the next leader's health loop judges it.
+/// The signal requires the writer's term. The next leader's health loop judges the pending row.
 #[test]
 fn a_built_registration_whose_lead_left_behind_its_write_leaves_the_row_pending() {
     let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
