@@ -47,11 +47,10 @@ struct Best {
     id: u32,
 }
 
-/// Minimum characters of [`UnigramEncoder::unit`] counted by the scan
-/// (admitted characters beyond ASCII, or unkept ASCII bytes other than a
-/// carriage return) seen before a stopping character for
-/// [`UnigramEncoder::mapped`] to split a non-empty taken prefix instead of
-/// handing the stretch whole to the library.
+/// Minimum characters counted by the scan (admitted characters beyond ASCII,
+/// or unkept ASCII bytes other than a carriage return) seen before a stopping
+/// character for [`UnigramEncoder::mapped`] to split a non-empty taken prefix
+/// instead of handing the stretch whole to the library.
 const SPLIT_UNITS: usize = 1;
 // `mapped` reads `bytes[at - 1]` (and `bytes[at - 2]` when that byte is a
 // UTF-8 continuation byte) only once a counted character stands before `at`.
@@ -408,6 +407,16 @@ impl Charsmap {
 
 /// Non-ASCII characters in [`TWO_BYTE_CANDIDATES`] and [`PUNCT_CANDIDATES`]
 /// that the loaded model's precompiled map leaves unchanged.
+///
+/// Every admitted code point (across [`TWO_BYTE_CANDIDATES`],
+/// [`PUNCT_CANDIDATES`], and [`UnigramEncoder::cjk_unit`]) has Unicode
+/// grapheme-break class Other and is not `Extended_Pictographic` in
+/// `unicode-segmentation` 1.13 (Unicode 17), so any two admitted characters
+/// (or an admitted character beside ASCII, `\r\n` apart) are separate
+/// clusters. The crate does not depend on `unicode-segmentation` and cannot
+/// read the version the library is built with: the test
+/// `every_character_of_the_ranges_is_cut_from_its_neighbors` holds every
+/// candidate code point to that property in every build.
 struct Admitted {
     /// Bitset over `U+0080..=U+06FF`, one 64-bit word per UTF-8 lead byte
     /// `0xC2..=0xDB`: bit `b1 & 0x3F` is set iff the code point belongs to
@@ -622,12 +631,12 @@ impl UnigramEncoder {
     /// scanned in a tight loop to the next copied run. Every character taken
     /// by [`Self::map_taken`] has the stretch's start or a taken character
     /// on its left (never a carriage return, for [`Self::kept`] holds none)
-    /// and either a line feed's right edge, an admitted character, or the
-    /// stretch's end on its right, so under the grapheme-break Other property
-    /// held by [`TWO_BYTE_CANDIDATES`], [`PUNCT_CANDIDATES`], and
-    /// [`Self::cjk_unit`] each is a cluster of its own. `#[inline(never)]`: a
-    /// text the map keeps whole pays its check in [`Self::normalized`] and
-    /// nothing of this function.
+    /// and either a line feed's right edge, a byte of ASCII, an admitted
+    /// character, or the stretch's end on its right, so under the
+    /// grapheme-break Other property held by [`TWO_BYTE_CANDIDATES`],
+    /// [`PUNCT_CANDIDATES`], and [`Self::cjk_unit`] each is a cluster of its
+    /// own. `#[inline(never)]`: a text the map keeps whole pays its check in
+    /// [`Self::normalized`] and nothing of this function.
     #[inline(never)]
     fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
         let bytes = text.as_bytes();
