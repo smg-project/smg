@@ -1704,6 +1704,57 @@ fn grand_central_excludes_unserved_prepared_decodes_before_lifting_overload() {
     ]);
     reg.set_overload_shed(false);
     epd_ok(&state, &reg, &cfg);
+
+    let decode = reg
+        .register(pr(9454, Decode, WorkerStatus::NotReady, &[]))
+        .unwrap();
+    epd_ok(&state, &reg, &cfg);
+    let mut doc = epd_rr();
+    doc.profiles.insert(
+        "decode".into(),
+        jv(json!({"filter":["not-overloaded"],"pick":"round-robin"})),
+    );
+    // 9454 suppresses lifting but fails at send. The revision on 9452
+    // also rules it out for text, leaving neither path available.
+    let unfiltered = gc(&doc, &cfg);
+    epd_no(&unfiltered, &reg, &cfg);
+    reg.transition_status(&decode, Ready);
+    epd_ok(&unfiltered, &reg, &cfg);
+}
+
+#[test]
+fn grand_central_checks_vision_before_prepared_decode_eligibility() {
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode, Encode, Prefill};
+
+    let mut cfg = gc_of(epd_config());
+    cfg.disable_tokenizer_autoload = true;
+    cfg.pd_pairing_mode = PdPairingMode::Off;
+    let state = gc(&epd_rr(), &cfg);
+    let mut producer = ec_l("ec_producer", "nixl").to_vec();
+    producer.push(MM);
+    let decode = gp(
+        9465,
+        Decode,
+        Rt::Vllm,
+        Ready,
+        &[("supports_vision", "false")],
+    );
+    decode.set_overloaded(true);
+    let reg = rw([
+        pr(9460, Encode, Ready, &[MM]),
+        pr(9461, Prefill, Ready, &[]),
+        cw(9462, Decode, "mooncake", None, Some("other"), Ready, &[]),
+        gp(9463, Encode, Rt::Vllm, Ready, &producer),
+        gp(9464, Prefill, Rt::Vllm, Ready, &ec_l("ec_consumer", "nixl")),
+        decode,
+    ]);
+    reg.set_overload_shed(false);
+    state.recompute_with(&reg, &cfg, |_| true, MmProcessingMode::Worker);
+    assert_eq!(
+        state.readiness().degraded_mode,
+        Some(DEGRADED_MODE_TEXT_ONLY)
+    );
 }
 
 /// A first-pass win ends placement even when the gateway cannot dispatch its handoff.

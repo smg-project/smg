@@ -120,7 +120,7 @@ pub use keyed::PoolRows;
 pub(crate) use pair::FollowsBy;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
 #[cfg(feature = "in-process")]
-pub(crate) use request_match::TenantBands;
+pub(crate) use request_match::{EpdView, TenantBands};
 pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]

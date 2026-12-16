@@ -1112,6 +1112,8 @@ impl PolicyRegistry {
                         shed: rule.shed,
                         grand_central: true,
                         mode: PdOverloadMode {
+                            prefill_checks_health: rule.prefill_checks_health,
+                            decode_checks_health: rule.decode_checks_health,
                             prefill_weighs_load: rule.prefill_weighs_load,
                             prefill_ignores_overload: rule.prefill_ignores_overload,
                             decode_ignores_overload: rule.decode_ignores_overload,

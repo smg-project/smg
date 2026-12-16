@@ -2,6 +2,8 @@
 //! token and priority ranges are inclusive. Omitted bounds take the range limits. Matching by
 //! tenant needs host support. Priority matches need `in-process` but no host flag.
 
+#[cfg(feature = "in-process")]
+use super::EpdView;
 use super::{
     super::{DecisionScope, Engine, Filter, HoldersNamed, InTheWay, NotAlone, Place},
     HeaderAsked, RequestMatch, Tenant,
@@ -1355,8 +1357,14 @@ fn readiness_requires_a_remaining_priority_band_and_a_feasible_uncached_size() {
         ..Default::default()
     };
     let all = bands(0, 10);
-    assert!(!(0..=10).any(|b| all.remains(&[&bands(0, 5), &bands(6, 10)], None, &[], b)));
-    assert!((0..=10).any(|b| all.remains(&[&bands(0, 5)], None, &[], b)));
+    assert!(!(0..=10).any(|b| all.remains(
+        &[&bands(0, 5), &bands(6, 10)],
+        None,
+        &[],
+        b,
+        EpdView::default()
+    )));
+    assert!((0..=10).any(|b| all.remains(&[&bands(0, 5)], None, &[], b, EpdView::default())));
 
     let short = RequestMatch {
         prompt_size: Some((0, 100)),
@@ -1368,7 +1376,7 @@ fn readiness_requires_a_remaining_priority_band_and_a_feasible_uncached_size() {
             ..Default::default()
         };
         assert_eq!(
-            short.remains(&[&cached], None, &[], 0),
+            short.remains(&[&cached], None, &[], 0, EpdView::default()),
             reachable,
             "max {max}"
         );
@@ -1405,12 +1413,12 @@ fn a_tenant_or_header_presence_match_can_take_the_whole_canary() {
         let canary = Some(engine.canary_at(0).expect("the catchall has a canary"));
         let any = RequestMatch::default();
         assert!(
-            Canary::reachable(&engine, None, canary, &any, &[], true),
+            Canary::reachable(&engine, EpdView::default(), canary, &any, &[], true),
             "{selector}"
         );
         for take in [true, false] {
             assert_eq!(
-                Canary::reachable(&engine, None, canary, &any, &[&earlier], take),
+                Canary::reachable(&engine, EpdView::default(), canary, &any, &[&earlier], take),
                 !take,
                 "{selector}"
             );
@@ -1453,9 +1461,81 @@ fn readiness_respects_named_caps_and_the_header_that_sets_priority() {
             header: value.map(|v| HeaderAsked::of(0, &[v.into()])),
             ..Default::default()
         };
-        Canary::reachable(&engine, Some(0), None, &asks, &[], false)
+        Canary::reachable(
+            &engine,
+            EpdView {
+                priority_header: Some(0),
+                ..Default::default()
+            },
+            None,
+            &asks,
+            &[],
+            false,
+        )
     };
     assert!(reaches(50, None));
     assert!(reaches(50, Some("INTERACTIVE")));
     assert!(!reaches(1, Some("bulk")));
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_tenant_canary_can_own_every_raised_band() {
+    use super::super::Canary;
+
+    let mut doc = document(
+        r#"{"match":{"model":"*","priority":{"min":1}},"profile":"second","canary":{"profile":"third","tenants":["a","b"]}},{"profile":"third"}"#,
+    );
+    for entry in doc.tenants.values_mut() {
+        entry.max_priority = Some(100);
+    }
+    let engine = doc.validate_in(&stating(), &[]).unwrap();
+    let canary = Some(engine.canary_at(0).unwrap());
+    let asks = RequestMatch {
+        priority: Some((1, 100)),
+        ..Default::default()
+    };
+    let earlier = RequestMatch {
+        tenant: Some(Tenant::of("a")),
+        ..Default::default()
+    };
+    let reaches = |take| {
+        Canary::reachable(
+            &engine,
+            EpdView::default(),
+            canary,
+            &asks,
+            &[&earlier],
+            take,
+        )
+    };
+    assert!(!reaches(false));
+    assert!(reaches(true));
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn uncached_estimates_credit_only_whole_blocks_within_hash_depth() {
+    let view = EpdView {
+        block_size: 128,
+        depth: 256,
+        priority_header: None,
+    };
+    let reaches = |size, max, earlier: &[&RequestMatch]| {
+        let asks = RequestMatch {
+            prompt_size: Some((size, size)),
+            uncached: Some((0, max)),
+            ..Default::default()
+        };
+        asks.remains(earlier, None, &[], 0, view)
+    };
+    assert!(!reaches(100_000, 1000, &[]));
+    assert!(reaches(33_768, 1000, &[]));
+    assert!(!reaches(33_769, 1000, &[]));
+    let cached = RequestMatch {
+        uncached: Some((0, 1)),
+        ..Default::default()
+    };
+    assert!(!reaches(129, 100, &[&cached]));
+    assert!(reaches(130, 100, &[&cached]));
 }

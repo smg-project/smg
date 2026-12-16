@@ -45,6 +45,26 @@ use crate::{
     engine::view::{fingerprint, Identity, Phase, RequestFacts},
 };
 
+/// View settings that constrain the request witnesses used for EPD readiness.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EpdView {
+    pub priority_header: Option<u8>,
+    pub block_size: u32,
+    pub depth: u32,
+}
+
+#[cfg(feature = "in-process")]
+impl EpdView {
+    /// A prompt minus its uncached estimate must be a whole number of
+    /// blocks within the token hash depth read by the request maker.
+    fn feasible(self, start: u32, end: u32, low: u32, high: u32) -> bool {
+        let size = self.block_size.max(1);
+        let blocks = start.saturating_sub(high).div_ceil(size);
+        start <= end && end >= low && blocks <= self.depth.min((end - low) / size)
+    }
+}
+
 /// What a binding asks of a request beside its model and its phase: the
 /// request fields of a document's `match`. A field left out asks nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,7 +88,7 @@ pub(crate) struct RequestMatch {
 /// document writes it, with the id's fingerprint. A request states its
 /// tenant by the fingerprint, and by the text too where its host holds
 /// the text ([`Identity`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Tenant {
     /// The table of a document's `tenants` keeps its ids in this order.
     pub(super) hash: u64,
@@ -270,8 +290,8 @@ impl RequestMatch {
             || headers.is_some_and(|(one, other)| one.apart_from(other))
     }
 
-    /// Whether a prompt remains for this binding after earlier matches have taken
-    /// their ranges. Only headers required by this binding or its canary need be sent.
+    /// Whether a prompt at this priority band remains after earlier bindings
+    /// have taken their ranges for these headers and this tenant.
     #[cfg(feature = "in-process")]
     pub(super) fn remains(
         &self,
@@ -279,6 +299,7 @@ impl RequestMatch {
         tenant: Option<&Tenant>,
         headers: &[(u8, Option<&str>)],
         band: i32,
+        view: EpdView,
     ) -> bool {
         if self.priority.is_some_and(|(a, b)| !(a..=b).contains(&band)) {
             return false;
@@ -292,33 +313,50 @@ impl RequestMatch {
         };
         let (start, end) = self.prompt_size.unwrap_or((0, u32::MAX));
         let (min, max) = self.uncached.unwrap_or((0, u32::MAX));
-        // Between consecutive upper bounds the set of earlier matches can only grow.
-        let prior = earlier.iter().copied().filter(covers);
-        let same = prior
-            .clone()
+        if earlier.is_empty() {
+            return view.feasible(start, end, min, max);
+        }
+        if !view.feasible(start, end, min, max) {
+            return false;
+        }
+        let same = earlier
+            .iter()
+            .copied()
+            .filter(covers)
             .filter(|r| r.priority.is_none_or(|(a, b)| (a..=b).contains(&band)));
-        let estimates = same.clone().filter_map(|r| r.uncached?.1.checked_add(1));
-        std::iter::once(min)
-            .chain(estimates.filter(|x| (min..=max).contains(x)))
-            .any(|left| {
-                let mut ranges: Vec<_> = same
-                    .clone()
-                    .filter(|r| r.uncached.is_none_or(|(a, b)| (a..=b).contains(&left)))
-                    .map(|r| r.prompt_size.unwrap_or((0, u32::MAX)))
-                    .collect();
-                ranges.sort_unstable();
-                let mut next = start.max(left);
-                for (a, b) in ranges {
-                    if a > next {
-                        break;
-                    }
-                    if b >= end {
-                        return false;
-                    }
-                    next = next.max(b + 1);
+        // Split at both ends of every earlier estimate range. Within one
+        // interval the same earlier bindings consume the same prompt sizes.
+        let mut cuts = vec![min];
+        for (a, b) in same.clone().filter_map(|r| r.uncached) {
+            if a > min && a <= max {
+                cuts.push(a);
+            }
+            if b >= min && b < max {
+                cuts.push(b + 1);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        cuts.iter().enumerate().any(|(i, &low)| {
+            let high = cuts.get(i + 1).map_or(max, |n| n - 1);
+            let mut ranges: Vec<_> = same
+                .clone()
+                .filter(|r| r.uncached.is_none_or(|(a, b)| (a..=b).contains(&low)))
+                .map(|r| r.prompt_size.unwrap_or((0, u32::MAX)))
+                .collect();
+            ranges.sort_unstable();
+            let mut next = start;
+            for (a, b) in ranges {
+                if a > next && view.feasible(next, end.min(a - 1), low, high) {
+                    return true;
                 }
-                next <= end
-            })
+                if b >= end {
+                    return false;
+                }
+                next = next.max(b + 1);
+            }
+            view.feasible(next, end, low, high)
+        })
     }
 
     /// The prompt sizes and the priority bands this match takes, a range it
@@ -1582,6 +1620,7 @@ impl Engine {
         self.tenant_bands.as_deref()
     }
 
+    /// Position of the priority header when the view also lists it for matching.
     pub(crate) fn priority_header_index<'a>(
         &self,
         mut headers: impl Iterator<Item = &'a str>,
@@ -1593,6 +1632,15 @@ impl Engine {
             .ok()
     }
 
+    /// Equal defaults and caps yield equal bands for every header spelling.
+    pub(super) fn priority_key(&self, tenant: &Tenant) -> (i32, i32) {
+        self.tenant_bands().map_or((0, 0), |table| {
+            let band = table.band_of(Identity::plain(&tenant.id));
+            (band.own.min(band.cap), band.cap)
+        })
+    }
+
+    /// Tenants that declare an individual priority or cap.
     pub(super) fn priority_tenants(&self) -> impl Iterator<Item = &Tenant> {
         self.tenant_bands()
             .into_iter()
@@ -1605,14 +1653,14 @@ impl Engine {
         &self,
         tenant: Option<&Tenant>,
         headers: &[(u8, Option<&str>)],
-        priority: Option<u8>,
+        priority_header: Option<u8>,
         mut test: impl FnMut(i32, &[(u8, Option<&str>)]) -> bool,
     ) -> bool {
         let Some(table) = self.tenant_bands() else {
             return test(0, headers);
         };
         let band = tenant.map_or(table.others, |t| table.band_of(Identity::plain(&t.id)));
-        let required = headers.iter().find(|(i, _)| Some(*i) == priority);
+        let required = headers.iter().find(|(i, _)| Some(*i) == priority_header);
         if let Some((_, Some(value))) = required {
             return test(
                 table
@@ -1629,7 +1677,7 @@ impl Engine {
         // Priority matching trims and ignores case. A spelling outside the
         // finite exact-value lists still satisfies a presence selector.
         let mut with_priority;
-        let stated = if let Some(i) = priority.filter(|_| required.is_none()) {
+        let stated = if let Some(i) = priority_header.filter(|_| required.is_none()) {
             with_priority = headers.to_vec();
             with_priority.push((i, None));
             &with_priority[..]

@@ -1264,6 +1264,17 @@ fn epd_model_status(
             };
             let prefer_vision = refs
                 && registered_pair(&grpc_pairs, &|w| decode_vision(w) && feeds(&registered, w));
+            // Grand Central checks vision on registered partners of served
+            // prefills, before enforcing the route's decode eligibility.
+            let engine_vision = check.grand_central
+                && refs
+                && registered_pair(&grpc_pairs, &|w| {
+                    if *w.worker_type() == WorkerType::Decode {
+                        decode_vision(w)
+                    } else {
+                        feeds(&registered, w)
+                    }
+                });
             let vision = |w: &dyn Worker| !prefer_vision || decode_vision(w);
             // Classic and the retry use the same unscoped encoder expansion.
             let expanded = || {
@@ -1298,7 +1309,12 @@ fn epd_model_status(
                     check.shed,
                     mode,
                     |w| p_allow(w) && eligible(w) && feeds(open, w),
-                    |w| d_allow(w) && vision(w) && eligible(w),
+                    |w| {
+                        d_allow(w)
+                            && (!engine_vision || decode_vision(w))
+                            && (filter.is_none() || vision(w))
+                            && eligible(w)
+                    },
                     |p, d| {
                         let prepared = encode::encode_handoff(p.metadata().spec.runtime_type)
                             == Some(EncodeHandoff::PreparedInput);

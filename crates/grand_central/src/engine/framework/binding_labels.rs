@@ -18,7 +18,7 @@ use crate::engine::view::{Candidate, Constraints};
 #[cfg(feature = "in-process")]
 use crate::{
     engine::view::{Phase, RequestFacts},
-    stages::filters::{HasCapacity, NotOverloaded},
+    stages::filters::{HasCapacity, Healthy, NotOverloaded},
 };
 
 impl Engine {
@@ -234,17 +234,21 @@ impl Engine {
         self.held_masks.partition_point(|&held| held < mask)
     }
 
-    /// Reachable non-`single` bindings of `model` at [`Phase::Prefill`], in priority order,
-    /// capturing each binding's plan (`epd` vs `pd-pair`), overload shedding rule, reachable
-    /// overload-handling modes (accounting for active canaries and hard overload filters), and
-    /// label mask.
+    /// Reachable prefill rules in binding order, including the profiles of
+    /// active canaries. The view sets the priority header and cache depth.
     #[cfg(feature = "in-process")]
     pub(crate) fn epd_binding_rules(
         &self,
         model: &str,
-        priority: Option<u8>,
+        view: super::EpdView,
     ) -> Vec<EpdBindingRule> {
         let mut rules = Vec::new();
+        let tests_health = |index: u16| {
+            self.profiles[usize::from(index)]
+                .filters
+                .iter()
+                .any(|f| !f.soft() && f.name() == Healthy.name())
+        };
         let tests_overload = |index: u16| {
             self.profiles.get(usize::from(index)).is_some_and(|p| {
                 p.filters.iter().any(|f| {
@@ -266,6 +270,8 @@ impl Engine {
                     places_encode,
                     shed,
                     label_mask: entry.labels,
+                    prefill_checks_health: tests_health(prefill),
+                    decode_checks_health: tests_health(decode),
                     prefill_weighs_load: !shed && !prefill_ignores_overload && self.weighs(prefill),
                     prefill_ignores_overload,
                     decode_ignores_overload: !tests_overload(decode),
@@ -280,11 +286,11 @@ impl Engine {
                 .decode_profile
                 .unwrap_or(entry.binding.profile);
             let canary = entry.canary.as_ref();
-            if super::Canary::reachable(self, priority, canary, asks, earlier, false) {
+            if super::Canary::reachable(self, view, canary, asks, earlier, false) {
                 add_mode(entry.binding.profile, own_decode, own_encode);
             }
-            if let Some(c) = canary
-                .filter(|_| super::Canary::reachable(self, priority, canary, asks, earlier, true))
+            if let Some(c) =
+                canary.filter(|_| super::Canary::reachable(self, view, canary, asks, earlier, true))
             {
                 let [cp, cd] = c.sides();
                 add_mode(cp, cd, own_encode.map(|e| c.encode.unwrap_or(e)));
@@ -315,6 +321,10 @@ pub struct EpdBindingRule {
     pub places_encode: bool,
     /// Whether this binding sheds when every routable worker is vetoed.
     pub shed: bool,
+    /// Whether the prefill profile filters unhealthy rows before placement.
+    pub prefill_checks_health: bool,
+    /// Whether the decode profile filters unhealthy rows before placement.
+    pub decode_checks_health: bool,
     /// Whether the prefill profile lifts overload vetoes when not shedding (`weighs`).
     pub prefill_weighs_load: bool,
     /// Whether the prefill profile omits any hard `not-overloaded` / `has-capacity` filter.

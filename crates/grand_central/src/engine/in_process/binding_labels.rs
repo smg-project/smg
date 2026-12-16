@@ -42,8 +42,8 @@ use crate::{
     engine::{
         decision::{Decision, ShedReason, BINDING_LABELS},
         decision_engine::{Request, RequestMaker},
-        framework::EpdBindingRule,
-        view::{Constraints, Phase},
+        framework::{EpdBindingRule, EpdView},
+        view::{Constraints, HashKind, Phase},
     },
 };
 
@@ -349,8 +349,17 @@ impl InProcess {
         let own = self.under(&document.0);
         let spec = &own.document.spec;
         let engine = spec.engine();
-        let priority = engine.priority_header_index(spec.view_headers());
-        let rules = engine.epd_binding_rules(model, priority);
+        let block_size = self
+            .affinity
+            .block_size(model)
+            .unwrap_or_else(|| spec.block_size());
+        let view = EpdView {
+            priority_header: engine.priority_header_index(spec.view_headers()),
+            block_size,
+            depth: u32::try_from(spec.block_hashes_read(HashKind::Token, block_size))
+                .unwrap_or(u32::MAX),
+        };
+        let rules = engine.epd_binding_rules(model, view);
         let resolve = |mask: u64, list: LentList<'_>| {
             (mask != 0).then(|| {
                 let records = own.members_of(list).records(spec, &own.clock);

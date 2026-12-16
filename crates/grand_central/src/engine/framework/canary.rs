@@ -180,47 +180,75 @@ impl Canary {
     #[cfg(feature = "in-process")]
     pub(super) fn reachable(
         engine: &Engine,
-        priority: Option<u8>,
+        view: super::EpdView,
         canary: Option<&Self>,
         asks: &RequestMatch,
         earlier: &[&RequestMatch],
         take: bool,
     ) -> bool {
-        let tenant = asks.tenant.as_ref();
-        let header = asks.header.as_ref();
+        use rustc_hash::FxHashSet;
+
         let by = canary.map(|c| &c.by);
-        let with = |tenant: Option<&Tenant>, headers: &[(u8, Option<&str>)]| {
-            engine.any_epd_band(tenant, headers, priority, |band, headers| {
-                (match by {
-                    None => !take,
-                    Some(CanaryBy::Share(n)) => {
-                        if take {
-                            *n > 0
-                        } else {
-                            *n < 100
+        match by {
+            None if take => return false,
+            Some(CanaryBy::Share(0)) if take => return false,
+            Some(CanaryBy::Share(100)) if !take => return false,
+            _ => {}
+        }
+        let banded = asks.priority.is_some() || earlier.iter().any(|r| r.priority.is_some());
+        let check = |tenant: Option<&Tenant>| {
+            let with = |headers: &[(u8, Option<&str>)]| {
+                let matches = |band, headers: &[(u8, Option<&str>)]| {
+                    if let Some(CanaryBy::Header(h)) = by {
+                        if headers.iter().any(|&(at, v)| h.accepts(at, v)) != take {
+                            return false;
                         }
                     }
-                    Some(CanaryBy::Tenants(ts)) => tenant.is_some_and(|t| ts.contains(t)) == take,
-                    Some(CanaryBy::Header(h)) => {
-                        headers.iter().any(|&(at, v)| h.accepts(at, v)) == take
-                    }
-                }) && asks.remains(earlier, tenant, headers, band)
-            })
-        };
-        let check = |headers: &[(u8, Option<&str>)]| {
-            if let (true, Some(CanaryBy::Tenants(ts)), None) = (take, by, tenant) {
-                return ts.iter().any(|t| with(Some(t), headers));
-            }
-            with(tenant, headers)
-                || (tenant.is_none() && engine.priority_tenants().any(|t| with(Some(t), headers)))
-        };
-        if let (true, Some(CanaryBy::Header(h))) = (take, by) {
-            return match header {
-                None => h.any_value(|at, v| check(&[(at, v)])),
-                Some(bound) => bound.any_pair(h, check),
+                    asks.remains(earlier, tenant, headers, band, view)
+                };
+                if banded {
+                    engine.any_epd_band(tenant, headers, view.priority_header, matches)
+                } else {
+                    matches(0, headers)
+                }
             };
+            let header = asks.header.as_ref();
+            if let (true, Some(CanaryBy::Header(h))) = (take, by) {
+                return match header {
+                    None => h.any_value(|at, v| with(&[(at, v)])),
+                    Some(bound) => bound.any_pair(h, with),
+                };
+            }
+            header.map_or_else(|| with(&[]), |h| h.any_value(|at, v| with(&[(at, v)])))
+        };
+        let tenants = match by {
+            Some(CanaryBy::Tenants(ts)) => Some(ts.as_ref()),
+            _ => None,
+        };
+        if let Some(t) = &asks.tenant {
+            return tenants.is_none_or(|ts| ts.contains(t) == take) && check(Some(t));
         }
-        header.map_or_else(|| check(&[]), |h| h.any_value(|at, v| check(&[(at, v)])))
+        // Partition tenants before visiting header values. Earlier bindings
+        // can distinguish named tenants even when their priority tables agree.
+        let mut seen = FxHashSet::default();
+        let mut distinct = |t: &Tenant| {
+            let named = earlier.iter().any(|r| r.tenant.as_ref() == Some(t));
+            (named || seen.insert(banded.then(|| engine.priority_key(t)))) && check(Some(t))
+        };
+        if let (true, Some(ts)) = (take, tenants) {
+            return ts.iter().any(distinct);
+        }
+        // Without a priority match the anonymous request is most permissive.
+        if check(None) {
+            return true;
+        }
+        if !banded {
+            return false;
+        }
+        let excluded: FxHashSet<_> = tenants.unwrap_or_default().iter().collect();
+        engine
+            .priority_tenants()
+            .any(|t| !excluded.contains(t) && distinct(t))
     }
 
     /// Whether the canary decides the request of `facts`.

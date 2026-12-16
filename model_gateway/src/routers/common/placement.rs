@@ -4709,6 +4709,8 @@ enum PairMiss {
 /// Effective prefill/decode overload-handling behavior for one policy branch.
 #[derive(Clone, Copy)]
 pub(crate) struct PdOverloadMode {
+    pub prefill_checks_health: bool,
+    pub decode_checks_health: bool,
     pub prefill_weighs_load: bool,
     pub prefill_ignores_overload: bool,
     pub decode_ignores_overload: bool,
@@ -4718,6 +4720,8 @@ impl PdOverloadMode {
     pub(crate) const fn classic(prefill_weighs_load: bool) -> Self {
         Self {
             prefill_weighs_load,
+            prefill_checks_health: true,
+            decode_checks_health: true,
             prefill_ignores_overload: false,
             decode_ignores_overload: false,
         }
@@ -4747,20 +4751,28 @@ impl PairOverloadLift {
                         admitted(w.as_ref()) && overload::vetoed_by_overload_alone(w.as_ref())
                     })
             };
-        let lifted =
-            |pool: &[Arc<dyn Worker>], admitted: &dyn Fn(&dyn Worker) -> bool, ignores: bool| {
-                !shedding
-                    && !ignores
-                    && !pool
-                        .iter()
-                        .any(|w| admitted(w.as_ref()) && w.is_available())
-                    && vetoed_alone(pool, admitted, ignores)
-            };
+        let lifted = |pool: &[Arc<dyn Worker>],
+                      admitted: &dyn Fn(&dyn Worker) -> bool,
+                      ignores: bool,
+                      checks_health: bool| {
+            !shedding
+                && !ignores
+                && !pool.iter().any(|w| {
+                    admitted(w.as_ref())
+                        && (if checks_health {
+                            w.is_available()
+                        } else {
+                            !w.is_overloaded()
+                        })
+                })
+                && vetoed_alone(pool, admitted, ignores)
+        };
         Self {
             prefill_over: lifted(
                 &pairs.prefill,
                 &prefill_admitted,
                 mode.prefill_ignores_overload,
+                mode.prefill_checks_health,
             ),
             lift_prefill: !shedding
                 && !mode.prefill_ignores_overload
@@ -4770,6 +4782,7 @@ impl PairOverloadLift {
                 &pairs.decode_pool,
                 &decode_admitted,
                 mode.decode_ignores_overload,
+                mode.decode_checks_health,
             ),
         }
     }
@@ -4794,18 +4807,26 @@ pub(crate) fn admitted_pd_pair(
     }
     let lift =
         PairOverloadLift::compute(pairs, shedding, mode, &prefill_admitted, &decode_admitted);
-    let eligible =
-        |w: &dyn Worker, allowed: &dyn Fn(&dyn Worker) -> bool, lift_side: bool, ignores: bool| {
-            allowed(w)
-                && (w.is_available()
-                    || ((lift_side || ignores) && overload::vetoed_by_overload_alone(w)))
-        };
+    let eligible = |w: &dyn Worker,
+                    allowed: &dyn Fn(&dyn Worker) -> bool,
+                    lift_side: bool,
+                    ignores: bool,
+                    checks_health: bool| {
+        allowed(w)
+            && if checks_health {
+                w.is_available()
+                    || ((lift_side || ignores) && overload::vetoed_by_overload_alone(w))
+            } else {
+                !w.is_overloaded() || lift_side || ignores
+            }
+    };
     let prefill_eligible = |w: &dyn Worker| {
         eligible(
             w,
             &prefill_admitted,
             lift.lift_prefill,
             mode.prefill_ignores_overload,
+            mode.prefill_checks_health,
         )
     };
     let decode_eligible = |w: &dyn Worker| {
@@ -4814,7 +4835,15 @@ pub(crate) fn admitted_pd_pair(
             &decode_admitted,
             lift.lift_decode,
             mode.decode_ignores_overload,
+            mode.decode_checks_health,
         )
+    };
+    // A row kept without a hard healthy filter can win and prevent
+    // lifting. The host still checks health and the breaker before send.
+    let sendable = |p: &dyn Worker, d: &dyn Worker| {
+        (mode.prefill_checks_health || overload::routable_but_for_veto(p))
+            && (mode.decode_checks_health || overload::routable_but_for_veto(d))
+            && pair_fits(p, d)
     };
     let runtime_specific = pairs.wire.runtime_specific();
     let partner_open = |d: &Arc<dyn Worker>, runtime: Option<RuntimeType>| {
@@ -4844,7 +4873,7 @@ pub(crate) fn admitted_pd_pair(
             open_any = true;
             open_fits |= pairs.partners[i]
                 .iter()
-                .any(|d| partner_open(d, Some(runtime)) && pair_fits(prefill.as_ref(), d.as_ref()));
+                .any(|d| partner_open(d, Some(runtime)) && sendable(prefill.as_ref(), d.as_ref()));
             if open_fits {
                 return Some(true);
             }
@@ -4852,7 +4881,7 @@ pub(crate) fn admitted_pd_pair(
             let mut paired = false;
             for d in pairs.partners[i].iter().filter(|d| partner_open(d, None)) {
                 paired = true;
-                if pair_fits(prefill.as_ref(), d.as_ref()) {
+                if sendable(prefill.as_ref(), d.as_ref()) {
                     if !runtime_specific {
                         return Some(true);
                     }
