@@ -2405,7 +2405,7 @@ impl Admitted {
             .is_some_and(|of| of.bands.0 <= of.bands.1)
     }
 
-    /// Whether some admission holds requests in a queue, the one reader of a request's band.
+    /// Whether some admission holds requests in a queue.
     pub(crate) fn queues_requests(&self) -> bool {
         (0..self.admissions.len()).any(|admission| self.schedules(admission))
     }
