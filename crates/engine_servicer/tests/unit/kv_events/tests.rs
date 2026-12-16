@@ -10,7 +10,7 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch};
+use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing::captured_logs};
 
 /// A state the relay reads loads from: one rank's fixed record and a
 /// fresh engine link (nothing reported yet).
@@ -3320,8 +3320,51 @@ async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
     assert_eq!(lab.relay.counts().unknown_before_start, 5);
 }
 
+/// A gap's replay whose buffer already rolled past the whole gap answers at
+/// once with a batch past the gap's end: the replay ends without a batch,
+/// but the engine answered, so no early-end warning blames its silence.
+#[tokio::test]
+async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning() {
+    let logs = captured_logs();
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, 2);
+        for sequence in 8..=9 {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        std::future::pending::<()>().await;
+    };
+    let mut replay = Replay::new(
+        &endpoint,
+        2,
+        Some(3),
+        Duration::from_secs(2),
+        Duration::from_millis(100),
+    );
+    let relay = async {
+        let mut pages = Vec::new();
+        while let Some(page) = replay.next_page().await.expect("an answer") {
+            pages.push(sequences(&page));
+        }
+        pages
+    };
+    let pages = tokio::select! {
+        pages = relay => pages,
+        () = engine => unreachable!("the engine never returns"),
+    };
+    assert_eq!(pages, vec![Vec::<u64>::new()]);
+    assert!(!replay.complete());
+    let lines = logs.lines_containing(&endpoint);
+    assert!(lines.is_empty(), "no warning: {lines:?}");
+}
+
 #[tokio::test]
 async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
+    let logs = captured_logs();
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
@@ -3361,6 +3404,14 @@ async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
     };
     assert_eq!(pages, vec![vec![0, 1]]);
     assert!(!replay.complete());
+    // One warning, carrying both the stop and the page's error.
+    let lines = logs.lines_containing(&endpoint);
+    assert_eq!(lines.len(), 1, "one warning line: {lines:?}");
+    assert!(
+        lines[0].contains("page failure") && lines[0].contains("malformed replay reply"),
+        "{}",
+        lines[0]
+    );
 }
 
 /// Handshake-reported per-rank `kv_events_config` entries preserve distinct

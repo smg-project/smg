@@ -2737,7 +2737,8 @@ impl Relaying<'_> {
 /// - an end marker on a page under the mark: nothing was dropped, the replay
 ///   is complete (a page at the mark or over it may have lost its tail before
 ///   a late end marker got in, so the next page confirms it);
-/// - `until` reached (a gap's end: what lies past it the live socket brings);
+/// - `until` reached, or passed by a buffer that rolled past it (a gap's end:
+///   what lies past it the live socket brings);
 /// - a page that brings nothing, a page that fails after the first, the page
 ///   bound or the time budget ([`REPLAY_BUDGET_TIMEOUTS`] times `timeout`,
 ///   over every connect, send and receive of every page): incomplete.
@@ -2806,14 +2807,7 @@ impl<'a> Replay<'a> {
             Ok(answer) => answer,
             // What earlier pages brought stands; the rest is a stop.
             Err(error) if self.pages > 1 => {
-                warn!(
-                    endpoint = self.endpoint,
-                    from = self.from,
-                    next = self.next,
-                    %error,
-                    "KV event replay page failed"
-                );
-                self.stop("page failure");
+                self.stop_on_error("page failure", &error);
                 return Ok(None);
             }
             Err(error) => {
@@ -2826,7 +2820,7 @@ impl<'a> Replay<'a> {
             self.next = last + 1;
         }
         self.received += brought;
-        if end && brought < ENGINE_REPLAY_SEND_MARK {
+        if end == PageEnd::Marker && brought < ENGINE_REPLAY_SEND_MARK {
             self.done = true;
             self.complete = true;
             if self.pages > 1 {
@@ -2838,7 +2832,9 @@ impl<'a> Replay<'a> {
                     "KV event replay paged"
                 );
             }
-        } else if self.until.is_some_and(|until| self.next > until) {
+        } else if end == PageEnd::Until {
+            // The range is the replay's to the end, or the buffer already
+            // rolled past it: either way the engine answered.
             self.done = true;
         } else if brought == 0 {
             self.stop("silence");
@@ -2862,11 +2858,38 @@ impl<'a> Replay<'a> {
             "KV event replay ended early"
         );
     }
+
+    /// [`Self::stop`] for a page that failed: one line with the error.
+    fn stop_on_error(&mut self, reason: &'static str, error: &str) {
+        self.done = true;
+        warn!(
+            endpoint = self.endpoint,
+            from = self.from,
+            next = self.next,
+            pages = self.pages,
+            received = self.received,
+            stop = reason,
+            %error,
+            "KV event replay ended early"
+        );
+    }
+}
+
+/// How one replay page ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageEnd {
+    /// The engine's end marker.
+    Marker,
+    /// A batch at the range's end, or the first past it (the buffer rolled
+    /// past the rest of the range): what lies past it is the live socket's.
+    Until,
+    /// Silence, a skip ahead mid-burst, or the deadline: the page may be cut.
+    Open,
 }
 
 /// One replay request on a fresh DEALER (so a page's stragglers never mix
 /// into the next): the batches from `from` while they come consecutively,
-/// and whether the end marker closed them. The first batch may start past
+/// and how the page ended. The first batch may start past
 /// `from` (the buffer rolled past it); a later one that skips ahead is the
 /// high-water mark dropping mid-burst, and ends the page before it. The first
 /// reply may take `timeout`; after it, `idle` of silence ends the page. The
@@ -2879,7 +2902,7 @@ async fn replay_page(
     deadline: Instant,
     timeout: Duration,
     idle: Duration,
-) -> Result<(Vec<(u64, Vec<u8>)>, bool), String> {
+) -> Result<(Vec<(u64, Vec<u8>)>, PageEnd), String> {
     let left = || deadline.saturating_duration_since(Instant::now());
     let mut dealer = DealerSocket::new();
     match tokio::time::timeout(timeout.min(left()), dealer.connect(endpoint)).await {
@@ -2907,12 +2930,12 @@ async fn replay_page(
     loop {
         let wait = if batches.is_empty() { timeout } else { idle }.min(left());
         if wait.is_zero() {
-            return Ok((batches, false));
+            return Ok((batches, PageEnd::Open));
         }
         let reply = match tokio::time::timeout(wait, dealer.recv()).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(error)) => return Err(format!("replay from {endpoint} failed: {error}")),
-            Err(_) => return Ok((batches, false)),
+            Err(_) => return Ok((batches, PageEnd::Open)),
         };
         let (sequence, payload) = match reply.len() {
             3 => (reply.get(1), reply.get(2)),
@@ -2927,7 +2950,7 @@ async fn replay_page(
             return Err(format!("malformed replay reply from {endpoint}"));
         };
         if sequence.as_ref() == &END_SEQUENCE[..] {
-            return Ok((batches, true));
+            return Ok((batches, PageEnd::Marker));
         }
         if sequence.len() != 8 {
             return Err(format!("malformed replay sequence from {endpoint}"));
@@ -2939,16 +2962,16 @@ async fn replay_page(
         if until.is_some_and(|until| sequence > until) {
             // The buffer rolled past the range's end: what lies past it is
             // the live socket's.
-            return Ok((batches, false));
+            return Ok((batches, PageEnd::Until));
         }
         if sequence > expected && !batches.is_empty() {
             // Dropped mid-burst: the next page asks from `expected`.
-            return Ok((batches, false));
+            return Ok((batches, PageEnd::Open));
         }
         batches.push((sequence, payload.to_vec()));
         expected = sequence + 1;
         if until.is_some_and(|until| sequence >= until) {
-            return Ok((batches, false));
+            return Ok((batches, PageEnd::Until));
         }
     }
 }
