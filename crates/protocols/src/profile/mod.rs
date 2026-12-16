@@ -380,8 +380,10 @@ impl ProviderProfile {
     ///
     /// The name ranks above the checkpoint, and so do the configured
     /// aliases: a served model id whose own name selects a vendor contract
-    /// keeps it (an OpenAI-looking name over a self-hosted checkpoint is
-    /// compatibility naming, as for aliases, and takes the checkpoint's), as does one a vendor-named alias gave a contract
+    /// keeps it (an OpenAI-looking name, compatibility naming over a
+    /// self-hosted checkpoint, gives way to a checkpoint that carries a
+    /// vendor contract and keeps OpenAI's profile over one that carries
+    /// none), as does one a vendor-named alias gave a contract
     /// ([`Self::register_model_aliases`]), and an alias's own name is never
     /// recorded. Among holders, the first to arrive decides, as among
     /// aliases: a later holder whose checkpoint carries another contract is
