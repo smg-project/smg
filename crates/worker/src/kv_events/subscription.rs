@@ -1016,6 +1016,7 @@ fn count_snapshot_chunk(
 mod tests {
     use std::sync::Mutex;
 
+    use tokio::sync::mpsc;
     use tonic::Status;
     use tracing_test::traced_test;
 
@@ -1827,6 +1828,73 @@ mod tests {
         assert!(
             sink.calls().iter().any(|call| call == "removed 7"),
             "the sink hears that the worker left before the load stream"
+        );
+    }
+
+    /// What a stream hands the load sink, sent in order.
+    struct HeardLoads(mpsc::UnboundedSender<String>);
+
+    impl PushedLoadSink for HeardLoads {
+        fn push_load(
+            self: Arc<Self>,
+            _worker: &Arc<dyn Worker>,
+            dp_rank: i32,
+            _record: &EngineLoad,
+            _received_at: Instant,
+        ) {
+            self.0
+                .send(format!("rank {dp_rank}"))
+                .expect("the case listens");
+        }
+
+        fn stream_opened(self: Arc<Self>, _worker: &Arc<dyn Worker>) {
+            self.0.send("opened".to_string()).expect("the case listens");
+        }
+    }
+
+    /// Each connect tells the load sink a stream opened before its records.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_connect_tells_the_load_sink_a_stream_opened_before_its_records() {
+        let record = |rank| KvEventBatch {
+            dp_rank: Some(rank),
+            load: Some(EngineLoad {
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (worker, _engine) = connected(Script::Stream(vec![Ok(record(0)), Ok(record(1))]));
+        let (heard, mut hearing) = mpsc::unbounded_channel();
+        let sink = Arc::new(HeardLoads(heard));
+        let loads = Arc::downgrade(&sink);
+        let loads: Weak<dyn PushedLoadSink> = loads;
+        let (leave, leaving) = oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the case awaits the task to its end"
+        )]
+        let task = tokio::spawn(Rounds::subscription_loop(
+            Arc::clone(&worker),
+            worker.url().to_string(),
+            None::<KvEventFeed<Said>>,
+            "m".to_string(),
+            leaving,
+            Some(loads),
+        ));
+
+        let mut said = Vec::new();
+        while said.len() < 6 {
+            let next = tokio::time::timeout(Duration::from_secs(5), hearing.recv()).await;
+            said.push(
+                next.expect("the stream reconnects")
+                    .expect("the sink is held"),
+            );
+        }
+        leave.send(()).expect("the task holds its end");
+        task.await.expect("the task ends at the removal");
+        assert_eq!(
+            said,
+            ["opened", "rank 0", "rank 1", "opened", "rank 0", "rank 1"]
         );
     }
 
