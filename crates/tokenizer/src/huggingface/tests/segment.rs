@@ -264,6 +264,35 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     assert!(rendered.generation_prompt);
 }
 
+/// V4 writes the generation header after a final assistant message, as
+/// DeepSeek's API does, and the report follows the text: the header and
+/// the open thinking it ends with are reported, so the gateway starts its
+/// reasoning parser inside them. Under `add_generation_prompt: false` the
+/// message stays closed, with no header and none reported.
+#[test]
+fn v4_reports_the_generation_header_it_writes_after_a_final_assistant_message() {
+    let messages = [
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": "Sure."}),
+    ];
+    for (add_generation_prompt, ending) in [
+        (true, "Sure.<｜end▁of▁sentence｜><｜Assistant｜><think>"),
+        (false, "Sure.<｜end▁of▁sentence｜>"),
+    ] {
+        let params = ChatTemplateParams {
+            add_generation_prompt,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let rendered = v4_like(&ADDED)
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation");
+        assert!(rendered.text.ends_with(ending), "{}", rendered.text);
+        assert_eq!(rendered.generation_prompt, add_generation_prompt);
+        assert!(!rendered.continued_final_message);
+    }
+}
+
 /// The report follows the text where the encoders differ on a trailing
 /// system message: V4 writes the header after one that ends the
 /// conversation (a lone one included), as the serving engine's copy of

@@ -15,7 +15,10 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
-use crate::observability::logging::test_support::TestSubscriber;
+use crate::{
+    observability::logging::test_support::TestSubscriber,
+    routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill,
+};
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -5649,4 +5652,60 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
     );
+}
+
+/// Through the DeepSeek V4 encoder a chat request that ends with an
+/// assistant message ends with the generation header, as DeepSeek's API
+/// renders it, and reports it: with thinking on, the reasoning parser
+/// starts inside the thought the header opens. A request that sets
+/// `add_generation_prompt: false` keeps the message closed: no header, and
+/// the parser starts in content.
+#[test]
+fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_generation_header() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    for (add_generation_prompt, ending, header) in [
+        (
+            json!(null),
+            "Hello.<｜end▁of▁sentence｜><｜Assistant｜><think>",
+            true,
+        ),
+        (json!(false), "Hello.<｜end▁of▁sentence｜>", false),
+    ] {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."}
+        ]});
+        if !add_generation_prompt.is_null() {
+            body["add_generation_prompt"] = add_generation_prompt;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let processed = process_chat_messages(&request, tok.as_ref(), None).unwrap();
+        assert!(processed.text.ends_with(ending), "{:?}", processed.text);
+        assert_eq!(processed.generation_prompt, header);
+        assert!(!processed.continued_final_message);
+        assert_eq!(
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                processed.generation_prompt,
+                processed.continued_final_message,
+                tok.as_ref(),
+            ),
+            header,
+            "the reasoning parser starts inside the thought exactly when the header opens one"
+        );
+    }
 }

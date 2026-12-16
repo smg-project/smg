@@ -4082,12 +4082,14 @@ impl HuggingFaceTokenizer {
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
         // The native encoders read neither flag, as the engines' own encoders
-        // do, and the flags report what the renderer wrote: a continuation by
-        // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`wo_eos`; V4 closes it with EOS); the header read from
-        // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing), and from the final message's role
-        // for V3.2, which writes the header inside every user, developer and
+        // do (V4 reads `add_generation_prompt` for the header it writes after
+        // a final assistant message as DeepSeek's API does), and the flags
+        // report what the renderer wrote: a continuation by the V4.1 encoder
+        // alone, on a trailing assistant message, when the request asks
+        // (`wo_eos`; V4 closes it with EOS); the header read from the marked
+        // render for V4 and V4.1 (their encoders' final transition, after
+        // their own preprocessing), and from the final message's role for
+        // V3.2, which writes the header inside every user, developer and
         // tool-result render, before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
@@ -4733,6 +4735,10 @@ fn apply_deepseek_v4(
         add_default_bos_token: true,
         drop_thinking: resolve_drop_thinking(msgs),
         reasoning_effort,
+        // Read for the generation header after a final assistant message
+        // (and alone, with no message): DeepSeek's API writes it, the
+        // engine's encoder does not, and `false` keeps the engine's render.
+        add_generation_prompt: params.add_generation_prompt,
     };
     deepseek_v4::render_messages(msgs, thinking_mode, &encode_params)
         .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
@@ -4907,8 +4913,8 @@ fn apply_deepseek_v41(
     // encoder as `wo_eos` on that message: no EOS, no generation header. That
     // is the only shape wired; `add_generation_prompt` alone is not read, as
     // the engine's own encoder reads neither flag: with any other shape the
-    // generation header is written where the conversation takes one (V3.2/V4
-    // read neither flag either).
+    // generation header is written where the conversation takes one (V3.2
+    // reads neither flag either; V4 reads `add_generation_prompt` alone).
     let continues_final_assistant_message = continues_final_assistant_message(&msgs, params);
     if continues_final_assistant_message {
         if let Some(obj) = msgs.last_mut().and_then(serde_json::Value::as_object_mut) {
