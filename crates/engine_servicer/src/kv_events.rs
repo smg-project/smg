@@ -62,10 +62,12 @@
 //!   the blocking pool in short holds of that lock. Subscribers from zero
 //!   that come while a snapshot is built or served share it, and get each
 //!   rank's window since its cut after its chunks, so the same holds for
-//!   them; a restart since the cut, or a window that no longer reaches back
-//!   to it, starts a snapshot of their own. A stale cursor below the window
-//!   stays `OUT_OF_RANGE`: the gateway clears, resubscribes from zero and
-//!   receives the snapshot. Before anything was relayed, zero is live only.
+//!   them; a restart since the cut, a window that no longer reaches back
+//!   to it, a rank whose unknown count changed since it (the chunks'
+//!   `unknown_before` would be stale) or a failed build starts a snapshot
+//!   of their own. A stale cursor below the window stays `OUT_OF_RANGE`:
+//!   the gateway clears, resubscribes from zero and receives the snapshot.
+//!   Before anything was relayed, zero is live only.
 //!
 //! The publisher's own sequence numbers are kept, per rank. A sequence the
 //! relay did not receive is asked of that rank's replay socket (vLLM's and
