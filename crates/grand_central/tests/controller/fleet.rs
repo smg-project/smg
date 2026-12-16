@@ -79,6 +79,8 @@ mod routing;
 mod takeover;
 #[path = "fleet_cases/watch.rs"]
 mod watch;
+#[path = "fleet_cases/wire.rs"]
+mod wire;
 
 const MODEL: &str = "fleet-model";
 
