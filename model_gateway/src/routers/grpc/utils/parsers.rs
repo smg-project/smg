@@ -429,11 +429,12 @@ fn reasoning_effort_as_rendered<'a>(
 
 /// What a `reasoning_effort` value means to this renderer, wherever it
 /// arrives (kwargs or top-level; the gateway forwards both to the template).
-/// A renderer that declares its own off words (Hy4's `no_think`) is read by
-/// those alone: an off word disarms the parser and every other value renders
-/// the template's default, so the protocol switch must not apply. One that
-/// declares none is switched off by the protocol's `"none"`/`"minimal"`,
-/// which the DeepSeek renderers render as chat mode, and armed by an on word.
+/// A renderer that declares its own off words (Hy4's `no_think`, DeepSeek
+/// V4's and V4.1's `none`) is read by those alone: an off word disarms the
+/// parser and every other value renders the template's default (thinking,
+/// for the DeepSeek renderers), so the protocol switch must not apply. One
+/// that declares none is switched off by the protocol's `"none"`/`"minimal"`
+/// and armed by an on word.
 fn native_effort_thinking(effort: &str, tokenizer: &dyn Tokenizer) -> Option<bool> {
     let off_values = tokenizer.native_reasoning_effort_off_values();
     let on_values = tokenizer.native_reasoning_effort_values();
@@ -458,9 +459,8 @@ fn native_effort_thinking(effort: &str, tokenizer: &dyn Tokenizer) -> Option<boo
 /// profile's reading of `reasoning_effort`
 /// ([`ProviderProfile::thinking_from_reasoning_effort`]: the OpenAI mapping
 /// for every profile but MiniMax, where `none` alone switches off).
-/// The typed rank matches where K3, V3.2 and V4.1 read `params.thinking`;
-/// V4 ranks it above its native effort, so a typed `disabled` plus a native
-/// effort disagrees there.
+/// The typed rank matches where K3, V3.2, V4 and V4.1 read `params.thinking`:
+/// each ranks its native effort above it, as here.
 fn resolve_thinking_pref(
     explicit: Option<bool>,
     template_effort: Option<bool>,
