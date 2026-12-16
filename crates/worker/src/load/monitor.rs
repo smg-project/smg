@@ -561,8 +561,9 @@ struct PushedFile {
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
-    /// Last poll for which we skipped a tick to let push samples advance.
-    deferred_poll: Option<Instant>,
+    /// Time of the last deferral and the oldest sample it waited for.
+    /// A later advertisement alone cannot cancel a pending confirmation.
+    deferred_poll: Option<(Instant, Instant)>,
 }
 
 /// Static width for this endpoint. A frontend may serve only part of a vLLM cluster.
@@ -944,7 +945,7 @@ impl PushedFile {
     /// A poll can confirm a rank's membership without redating its load.
     /// A retraction invalidates every preceding reading, even if a cold
     /// placeholder later names the same rank.
-    fn invalidated_ranks(&self) -> u64 {
+    fn invalidated_ranks(&self, rows: usize) -> u64 {
         let w = &self.width;
         self.report
             .loads
@@ -961,7 +962,12 @@ impl PushedFile {
                 // The newer advertisement still supports remaps. Its
                 // timestamp cannot make a superseded reading current.
                 let superseded = s.last_pushed_at.is_some_and(|latest| at < latest);
-                if superseded || retired || w.retracted_at.is_some_and(|r| at < r) {
+                // A racing shrink cannot confirm a remap yet, but summing
+                // more ranks than the reading states would overcount.
+                let narrower = s
+                    .explicit_width
+                    .is_some_and(|(n, sampled)| sampled == at && n < rows);
+                if superseded || retired || narrower || w.retracted_at.is_some_and(|r| at < r) {
                     mask | bit
                 } else {
                     mask
@@ -977,29 +983,43 @@ impl PushedFile {
         self.width.polled_mask != 0 && rank_mask(&self.report) & !self.width.polled_mask != 0
     }
 
-    /// Give agreeing pushes one tick to clear the freshness cutoff, even
-    /// when a shrinking set omits IDs seen only in historical polls. Repeat
-    /// receipts of a stalled sample must not postpone confirmation again.
-    fn defer_confirmation(&mut self) -> bool {
-        let Some((asked, _)) = self.width.floor_at else {
+    /// Let agreeing pushes clear the freshness cutoff while the oldest
+    /// sample advances. Share the decision across groups in the same beat.
+    fn defer_confirmation(&mut self, now: Instant, interval: Duration) -> bool {
+        let Some((asked, received)) = self.width.floor_at else {
             return false;
         };
         let rows = self.samples.len();
-        if rows == 0 || self.deferred_poll == Some(asked) {
-            return false;
-        }
-        let agrees = self.samples.iter().all(|s| {
-            let Some(at) = s.pushed_sample_at else {
+        let mut oldest = now;
+        let mut latest_receipt = asked;
+        for s in &self.samples {
+            let (Some(at), Some(receipt)) = (s.pushed_sample_at, s.received) else {
                 return false;
             };
-            s.received.is_some_and(|received| received > asked)
-                && s.last_pushed_at == Some(at)
-                && s.explicit_width == Some((rows, at))
-        });
-        if agrees {
-            self.deferred_poll = Some(asked);
+            if receipt <= asked
+                || s.last_pushed_at != Some(at)
+                || s.explicit_width != Some((rows, at))
+            {
+                return false;
+            }
+            oldest = oldest.min(at);
+            latest_receipt = latest_receipt.max(receipt);
         }
-        agrees
+        if rows == 0 || oldest.saturating_duration_since(received) > PUSHED_ONE_WAY_MARGIN {
+            return false;
+        }
+        if let Some((since, previous)) = self.deferred_poll {
+            // Groups observing the same batch share one decision for at
+            // most a tick. A new receipt must advance the oldest sample.
+            if latest_receipt <= since && now.saturating_duration_since(since) < interval {
+                return true;
+            }
+            if oldest <= previous {
+                return false;
+            }
+        }
+        self.deferred_poll = Some((now, oldest));
+        true
     }
 
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
@@ -1050,7 +1070,7 @@ impl PushedFile {
             && ((announced > 0 && rows > announced)
                 || self.outside_polled_set()
                 || self.exceeds_conflict_width(rows)
-                || self.invalidated_ranks() != 0
+                || self.invalidated_ranks(rows) != 0
                 || self.report.loads.iter().any(|row| row.is_placeholder))
         {
             observed = observed.max(rows.saturating_add(1));
@@ -1068,6 +1088,9 @@ impl PushedFile {
                 |_| unanimous && polled_w.is_none_or(|w| w == rows),
             );
         self.report.dp_rank_count_unverified = !ok;
+        if ok {
+            self.deferred_poll = None;
+        }
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -1863,9 +1886,14 @@ impl<G: Generation> WorkerMonitor<G> {
             advertised > 0 && file.report.loads.len() >= advertised && observed > advertised;
         // Widthless streams can grow too. Do not suppress the only poll
         // that can reconcile ranks outside the last complete listing.
-        if file.report.dp_rank_count_unverified
-            && (excess_ids || file.outside_polled_set() || file.exceeds_conflict_width(observed))
-            && !file.defer_confirmation()
+        if mode == PollMode::Suppressed
+            && file.report.dp_rank_count_unverified
+            && (file.deferred_poll.is_some()
+                || excess_ids
+                || file.outside_polled_set()
+                || file.exceeds_conflict_width(observed)
+                || file.invalidated_ranks(file.samples.len()) != 0)
+            && !file.defer_confirmation(now, interval)
         {
             return PollMode::Fallback;
         }
@@ -1967,7 +1995,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 && file.is_none_or(|f| f.width.polled_mask != rank_mask(load));
             let invalidated = file.is_some_and(|f| {
                 f.exceeds_conflict_width(load.loads.len())
-                    || f.invalidated_ranks() & rank_mask(load) != 0
+                    || f.invalidated_ranks(load.loads.len()) & rank_mask(load) != 0
             });
             if overfull || invalidated || load.loads.iter().any(|row| row.is_placeholder) {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
@@ -2469,6 +2497,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                     if !load.loads.is_empty() {
                         self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                        if let Some(file) = file.as_deref_mut().filter(|_| load.lists_every_rank())
+                        {
+                            file.deferred_poll = None;
+                        }
                     }
                 }
             } else {
