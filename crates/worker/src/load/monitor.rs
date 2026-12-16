@@ -960,7 +960,8 @@ struct MergedPoll {
     pushed: usize,
     /// Rows with a polled window but an already judged push's pressure.
     copied_pressure: usize,
-    dropped_from_verdict: bool,
+    /// Membership changed enough to judge an all-push report again.
+    rejudge: bool,
 }
 
 /// What one poll says of a worker's DP rank width (captured before splicing).
@@ -1075,9 +1076,11 @@ impl PushedFile {
             .zip(&self.samples)
             .fold(0, |mask, (row, s)| {
                 let bit = rank_bit(row.dp_rank);
-                if s.explicit_width.is_some_and(|(n, sampled)| {
-                    n < rows && s.pushed_sample_at.is_none_or(|at| sampled == at)
-                }) {
+                if s.rejected
+                    || s.explicit_width.is_some_and(|(n, sampled)| {
+                        n < rows && s.pushed_sample_at.is_none_or(|at| sampled == at)
+                    })
+                {
                     return mask | bit;
                 }
                 let Some(at) = s.pushed_sample_at else {
@@ -1317,6 +1320,8 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
+    /// A delayed receipt left the previously accepted reading intact.
+    rejected: bool,
     width: RowWidth,
 }
 
@@ -1358,6 +1363,7 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
+            rejected: false,
             width,
         }
     }
@@ -1374,6 +1380,7 @@ impl RankSample {
         self.pushed_sample_at = Some(at);
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
+        self.rejected = false;
         self.width = width;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -1811,8 +1818,15 @@ impl<G: Generation> WorkerMonitor<G> {
         let slot = report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
+        // An older push proves liveness but cannot overwrite or vote
+        // again on behalf of a later sample of this generation.
+        let superseded = slot.is_ok_and(|i| {
+            let sample = &file.samples[i];
+            sample.belongs_to(version) && sample.pushed_sample_at.is_some_and(|at| sampled_at < at)
+        });
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
+            Ok(at) if superseded => at,
             Ok(at) => {
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
@@ -1825,17 +1839,30 @@ impl<G: Generation> WorkerMonitor<G> {
                 at
             }
         };
-        if let Some(s) = file.samples.get_mut(at) {
-            let pinned = worker.dp_rank().is_some();
+        let pinned = worker.dp_rank().is_some();
+        let stated = record.dp_rank_count().map(|n| {
+            if pinned {
+                usize::from(n > 0)
+            } else {
+                n as usize
+            }
+        });
+        let s = &mut file.samples[at];
+        // A superseded reading can still supply independent width evidence.
+        if let Some(n) = stated.filter(|&n| n > 0) {
+            // A late smaller width must not redate the inherited floor.
+            if s.explicit_width
+                .is_none_or(|(old, at)| (sampled_at, n) >= (at, old))
+            {
+                s.explicit_width = Some((n, sampled_at));
+            }
+        }
+        if superseded {
+            s.rejected = true;
+            s.width = RowWidth::Unverified(s.width.pushed_floor().max(stated.unwrap_or(0)));
+        } else {
             let stale = file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
-            let stated = record.dp_rank_count().map(|n| {
-                if pinned {
-                    usize::from(n > 0)
-                } else {
-                    n as usize
-                }
-            });
             let prev = if pinned { 0 } else { s.width.pushed_floor() };
             // A shrink racing a contradictory poll cannot retire a wider
             // bound until its sample clears the same margin as a new set.
@@ -1859,14 +1886,6 @@ impl<G: Generation> WorkerMonitor<G> {
             if !stale && !racing_shrink {
                 s.advertised = stated.filter(|&n| n > 0).map(|n| (n, sampled_at));
             }
-            if let Some(n) = stated.filter(|&n| n > 0) {
-                // A late smaller width must not redate the inherited floor.
-                if s.explicit_width
-                    .is_none_or(|(old, at)| (sampled_at, n) >= (at, old))
-                {
-                    s.explicit_width = Some((n, sampled_at));
-                }
-            }
             let row = &mut report.loads[at];
             row.is_placeholder = stated == Some(0);
             s.date(row, (sampled_at, received_at), version, width);
@@ -1881,12 +1900,16 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            let reading = if worker.metadata().overload.is_enabled() {
-                file.for_verdict(&file.report, version)
+            if superseded {
+                classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
-                Cow::Borrowed(&file.report)
-            };
-            classic.record_at(worker, dp_rank, &reading, received_at, version);
+                let reading = if worker.metadata().overload.is_enabled() {
+                    file.for_verdict(&file.report, version)
+                } else {
+                    Cow::Borrowed(&file.report)
+                };
+                classic.record_at(worker, dp_rank, &reading, received_at, version);
+            }
         } else {
             self.sink
                 .record(worker, dp_rank, report, received_at, sampled_at);
@@ -2168,18 +2191,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let ok = |&w: &usize| width.pinned || width.complete || w >= floor_before;
         load.dp_rank_count_unverified |=
             stale || width.unverified || polled_verified.is_some_and(|w| !ok(&w));
-        let clear_floor = width.pinned || (!stale && polled_verified.is_some() && width.complete);
-        let row_width = |prev: RowWidth| {
-            let floor = if clear_floor { 0 } else { prev.pushed_floor() };
-            match (stale || width.unverified, polled_verified) {
-                (false, Some(w)) if ok(&w) => RowWidth::Verified {
-                    count: if width.pinned { 1 } else { w },
-                    pushed_floor: floor,
-                },
-                (true, _) | (false, Some(_)) => RowWidth::Unverified(floor),
-                (false, None) => RowWidth::Unknown(floor),
-            }
-        };
         let on_file = file.report.loads.len();
         // Inspect push evidence before the poll can replace those rows.
         let can_remap = !stale
@@ -2189,19 +2200,32 @@ impl<G: Generation> WorkerMonitor<G> {
             && width.verified.is_some_and(|n| {
                 n >= floor_before && (n >= on_file || file.confirms_pushed_set(&width))
             });
-        // A departure dates every survivor. A pure expansion only dates
-        // new members. Use the same cutoff as confirm_members before
-        // a racing push can displace the poll's admission capacity.
-        let status = |rank: &i32, sample: &RankSample| match host {
-            Some(host) => {
-                let leaves = host.leaving.contains(rank);
-                let newer = host.newer.as_ref().map_or_else(
-                    || !leaves && sample.received.is_some_and(|at| at >= asked),
-                    |set| set.contains(rank),
+        // Use the same receipt and departure rules for every pass.
+        let status = |rank: &i32, sample: &RankSample| {
+            let (newer, leaving) = match host {
+                Some(host) => {
+                    let leaves = host.leaving.contains(rank);
+                    let newer = host.newer.as_ref().map_or_else(
+                        || !leaves && sample.received.is_some_and(|at| at >= asked),
+                        |set| set.contains(rank),
+                    );
+                    (newer, leaves)
+                }
+                None => (local.newer.contains(rank), local.leaving.contains(rank)),
+            };
+            // A rejected receipt dates stream liveness only. Classify
+            // both freshness and departure using the accepted reading.
+            if sample.rejected && host.is_none() {
+                let fresh = sample.received.is_some_and(|at| at >= asked);
+                return (
+                    fresh,
+                    !fresh && width.complete && width.mask & rank_bit(*rank) == 0,
                 );
-                (newer, leaves)
             }
-            None => (local.newer.contains(rank), local.leaving.contains(rank)),
+            (
+                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked)),
+                leaving,
+            )
         };
         let omitted = rank_mask(&file.report) & !width.mask;
         // The conflict cutoff applies only if the old ranks actually
@@ -2214,8 +2238,24 @@ impl<G: Generation> WorkerMonitor<G> {
                 let (newer, leaving) = status(&row.dp_rank, s);
                 s.keeps_rank(version, newer) || (!leaving && (s.unpublished || !can_remap))
             });
+        // An unresolved shrink cannot retire the old floor. The
+        // poll can still supersede a pre-request pressure reading.
+        let clear_floor =
+            width.pinned || (!stale && polled_verified.is_some() && width.complete && !unresolved);
+        let row_width = |prev: RowWidth| {
+            let floor = if clear_floor { 0 } else { prev.pushed_floor() };
+            match (stale || width.unverified, polled_verified) {
+                (false, Some(w)) if ok(&w) => RowWidth::Verified {
+                    count: if width.pinned { 1 } else { w },
+                    pushed_floor: floor,
+                },
+                (true, _) | (false, Some(_)) => RowWidth::Unverified(floor),
+                (false, None) => RowWidth::Unknown(floor),
+            }
+        };
+        // A departure dates every survivor. A pure expansion only
+        // dates new members, following confirm_members.
         let dated = if !stale
-            && !unresolved
             && !width.pinned
             && polled_verified.is_some()
             && (width.complete || can_remap)
@@ -2246,7 +2286,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let (newer, leaving) = status(rank, sample);
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             let pre_join = dated & rank_bit(*rank) != 0
-                && sample.pushed_sample_at.is_some_and(|at| at < asked);
+                && (sample.rejected || sample.pushed_sample_at.is_some_and(|at| at < asked));
             if !sample.keeps_rank(version, newer && !pre_join) {
                 if let Some(i) = slot {
                     let polled_row = &mut load.loads[i];
@@ -2405,14 +2445,16 @@ impl<G: Generation> WorkerMonitor<G> {
         if pushed > 0 {
             // A mixed answer still needs independent width verification.
             load.dp_rank_count_unverified = true;
-            // Date each row so a carried push cannot acknowledge a later send.
             load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
-            for row in &mut load.loads {
-                row.sampled_at.get_or_insert(received);
-            }
         }
         if copied_pressure > 0 {
             load.sampled_at = Some(load.sampled_at.unwrap_or(received).min(oldest_copied));
+        }
+        if pushed > 0 || copied_pressure > 0 {
+            // A pushed timestamp cannot backdate the poll's other rows.
+            for row in &mut load.loads {
+                row.sampled_at.get_or_insert(received);
+            }
         }
         let dropped = excluded || departed;
         // A smaller set can cross a pressure threshold without a new
@@ -2426,7 +2468,7 @@ impl<G: Generation> WorkerMonitor<G> {
         MergedPoll {
             pushed,
             copied_pressure,
-            dropped_from_verdict: rejudge,
+            rejudge,
         }
     }
 

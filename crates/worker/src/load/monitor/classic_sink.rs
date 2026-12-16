@@ -61,24 +61,22 @@ impl<G: Generation> ClassicLoadSink<G> {
         received_at: Instant,
         version: Option<(u64, u64)>,
     ) {
-        let url = worker.url();
-        // The receipt proves the stream works regardless of the engine's clock.
-        // Copy the key only for the first record.
-        {
-            let mut receipts = self.pushed_at.lock();
-            if let Some(ranks) = receipts.get_mut(url) {
-                ranks.insert(rank, received_at);
-            } else {
-                receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
-            }
-        }
+        self.record_receipt(worker.url(), rank, received_at);
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A poll reads the rows a push's verdict reads, under either sink. A
-    // report made entirely of pushes has already voted in `record_at`. The
-    // default sink judges it again if the poll took a row out of the rows
-    // that vote read. A writer does not: it would count one push twice.
+    // A delayed reading still proves that the rank's stream works.
+    pub(super) fn record_receipt(&self, url: &str, rank: i32, received_at: Instant) {
+        let mut receipts = self.pushed_at.lock();
+        if let Some(ranks) = receipts.get_mut(url) {
+            ranks.insert(rank, received_at);
+        } else {
+            receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
+        }
+    }
+
+    // All-push reports already voted. A change in voters can warrant a
+    // new decision, but a versioned writer may only raise a new veto.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
@@ -88,7 +86,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         version: Option<(u64, u64)>,
     ) {
         let pushed = merged.pushed + merged.copied_pressure;
-        if pushed == report.loads.len() && !merged.dropped_from_verdict {
+        if pushed == report.loads.len() && !merged.rejudge {
             return;
         }
         let reading = match file {
