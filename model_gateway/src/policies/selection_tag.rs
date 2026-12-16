@@ -3,9 +3,9 @@
 //! worker, where `smg_selection_time_to_first_token_seconds` files the answer's first token
 //! under it.
 //!
-//! The gRPC pipeline runs each request inside [`scope`]. A cache-aware
-//! decision notes its pick ([`note`]); an attempt's dispatch metadata takes
-//! the class of the pick its own worker came from ([`class_for`]), so a pick
+//! The gRPC pipeline runs each request inside `scope`. A cache-aware
+//! decision notes its pick (`note`); an attempt's dispatch metadata takes
+//! the class of the pick its own worker came from (`class_for`), so a pick
 //! made for another worker (a declined prefill, an encoder, an earlier
 //! attempt) is never read as this attempt's.
 
