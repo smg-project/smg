@@ -12,8 +12,11 @@ use engine_zmq_client::{
         connect_to_frontend, default_ready_response, EngineInbound, MockEngineInput,
         MockEngineOutput,
     },
-    protocol::vllm::output::{
-        EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::output::{
+            EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        },
     },
     EngineId,
 };
@@ -97,6 +100,16 @@ struct Bed {
     _dir: tempfile::TempDir,
 }
 
+/// The mock engine's handshake, naming a vLLM release before the cap on
+/// distinct stop ids, as the vLLM servicer's own tests name one: no test
+/// reads the `VLLM_MAX_STOP_TOKEN_IDS` of the shell that runs it.
+fn ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: "0.33.0".to_string(),
+        ..default_ready_response()
+    }
+}
+
 impl Bed {
     /// The servicer with the router's rule alone.
     async fn start() -> Self {
@@ -115,14 +128,15 @@ impl Bed {
         change(&mut tls);
         let server = VllmServicerServer::start(config(dir.path(), &handshake, tls))
             .expect("the servicer starts");
-        let engine = connect_to_frontend(
-            &handshake,
-            EngineId::from_engine_index(0),
-            default_ready_response(),
-        )
-        .await
-        .expect("the mock engine handshakes");
+        let engine =
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+                .await
+                .expect("the mock engine handshakes");
         while !server.engine_ready() {
+            // A link that failed never comes ready: the wait ends on its
+            // error, and says it.
+            let failed = server.last_error().expect("the servicer's last error");
+            assert_eq!(failed, None, "the engine's link failed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let (engine_in, engine_out) = engine.split();

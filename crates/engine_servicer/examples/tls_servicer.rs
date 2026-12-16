@@ -33,8 +33,11 @@ use engine_servicer::{
 };
 use engine_zmq_client::{
     mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MockEngine},
-    protocol::vllm::output::{
-        EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::output::{
+            EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs,
+        },
     },
     EngineId,
 };
@@ -201,14 +204,20 @@ async fn run(args: Args) -> Result<(), String> {
         media_processor: None,
     })
     .map_err(|error| error.to_string())?;
-    let engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .await
-    .map_err(|error| format!("the mock engine's handshake: {error}"))?;
+    // The mock names a vLLM release before the cap on distinct stop ids, so
+    // the servicer reads no `VLLM_MAX_STOP_TOKEN_IDS` of the shell.
+    let ready = EngineCoreReadyResponse {
+        vllm_version: "0.33.0".to_string(),
+        ..default_ready_response()
+    };
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready)
+        .await
+        .map_err(|error| format!("the mock engine's handshake: {error}"))?;
     while !server.engine_ready() {
+        // A link that failed never comes ready.
+        if let Some(error) = server.last_error().map_err(|error| error.to_string())? {
+            return Err(format!("the engine's link: {error}"));
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     println!("listening on {}", server.address());
