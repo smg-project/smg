@@ -910,6 +910,17 @@ async fn rank_width_legacy_poll_cannot_count_a_pre_swap_push() {
     assert_eq!(report.loads.len(), 2);
     assert!(!report.lists_every_rank());
     assert_eq!(w.max_running_requests(), Some(4));
+
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &live, at(3));
+    monitor.flush_pushed();
+    // An unprofiled fallback cannot reconcile the old receipt.
+    polled_at(&monitor, &w, at(4), poll_with_slots(&[(0, 0)], 1, 4));
+    monitor.apply_pushed_load(&w, 0, &live, at(5));
+    monitor.flush_pushed();
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(4));
 }
 
 #[tokio::test]
@@ -953,12 +964,24 @@ async fn rank_width_partial_attestation_preserves_matching_advertisements() {
             &monitor,
             &w,
             at(i),
-            poll_response(&[(0, 0), (1, 0)], 2, false),
+            poll_with_slots(&[(0, 0), (1, 0)], 2, 4),
         );
         let report = published_report(&monitor, w.url());
         assert_eq!(report.dp_rank_count, 2);
         assert!(report.lists_every_rank());
     }
+    // The fallback retired 2 and 3. A delayed sample from the same
+    // generation cannot contribute capacity even on a surviving ID.
+    assert_eq!(w.max_running_requests(), Some(8));
+    let mut late = rank_push(2, 16);
+    late.age = Duration::from_millis(4500);
+    monitor.apply_pushed_load(&w, 0, &late, at(5));
+    monitor.flush_pushed();
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(8));
+    monitor.apply_pushed_load(&w, 0, &record, at(6));
+    monitor.flush_pushed();
+    assert!(published_report(&monitor, w.url()).lists_every_rank());
 }
 
 #[tokio::test]
