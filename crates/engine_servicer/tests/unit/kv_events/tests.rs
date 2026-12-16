@@ -10,7 +10,11 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch, testing::captured_logs};
+use crate::{
+    kv_state::CHUNK_BLOCKS,
+    kv_wire::WireBatch,
+    testing::{self, captured_logs},
+};
 
 /// A state the relay reads loads from: one rank's fixed record and a
 /// fresh engine link (nothing reported yet).
@@ -3304,6 +3308,36 @@ async fn a_restart_between_start_replay_pages_is_a_restart() {
     );
 }
 
+/// A start replay ended at a roll whose last page closed on the engine's end
+/// marker: the page was not taken, so the start is not reported complete.
+#[tokio::test]
+async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
+    let logs = captured_logs();
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    lab.send_truncated_replay(&request, &[(5, batch2.clone()), (6, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(7).await;
+    lab.send_replay(&request, &[(9, batch2.clone()), (10, batch2.clone())])
+        .await;
+    let endpoint = lab.relay.sources()[0].endpoint.clone();
+    let primed = |logs: &testing::CapturedLogs| -> Vec<String> {
+        logs.lines_containing(&endpoint)
+            .into_iter()
+            .filter(|line| line.contains("primed from the publisher's replay"))
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while primed(&logs).is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lines = primed(&logs);
+    assert_eq!(lines.len(), 1, "one primed line: {lines:?}");
+    assert!(lines[0].contains("complete=false"), "{}", lines[0]);
+    assert_eq!(lab.relay.counts().primed_batches, 2);
+}
+
 /// A snapshot taken while the start replay waits for its next page reads
 /// the stretch the replay no longer reaches as unknown, already.
 #[tokio::test]
@@ -3333,19 +3367,35 @@ async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
 /// first missing sequence.
 #[tokio::test]
 async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
+    // A skip within the gap, then past its end; and a skip straight past
+    // its end from the gap's first batch.
+    assert_eq!(
+        gap_pages_after_a_skip(2, 9, &[2, 3, 20], 4).await,
+        vec![vec![2, 3], (4..=9).collect::<Vec<u64>>()]
+    );
+    assert_eq!(
+        gap_pages_after_a_skip(2, 4, &[2, 5], 3).await,
+        vec![vec![2], vec![3, 4]]
+    );
+}
+
+/// The pages of a gap `from..=until`'s replay whose first page answers
+/// `first` and whose second, which must ask from `again`, answers the rest
+/// of the gap.
+async fn gap_pages_after_a_skip(from: u64, until: u64, first: &[u64], again: u64) -> Vec<Vec<u64>> {
     let (mut router, endpoint) = bare_replay_router().await;
     let engine = async {
         let request = router.recv().await.expect("request");
-        let frames = replay_request_frames(&request, 2);
-        for sequence in [2, 3, 20] {
+        let frames = replay_request_frames(&request, from);
+        for &sequence in first {
             router
                 .send(replay_reply(&frames[0], sequence))
                 .await
                 .expect("reply");
         }
         let request = router.recv().await.expect("second request");
-        let frames = replay_request_frames(&request, 4);
-        for sequence in 4..=9 {
+        let frames = replay_request_frames(&request, again);
+        for sequence in again..=until {
             router
                 .send(replay_reply(&frames[0], sequence))
                 .await
@@ -3355,8 +3405,8 @@ async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
     };
     let mut replay = Replay::new(
         &endpoint,
-        2,
-        Some(9),
+        from,
+        Some(until),
         Duration::from_secs(2),
         Duration::from_millis(100),
     );
@@ -3367,11 +3417,10 @@ async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
         }
         pages
     };
-    let pages = tokio::select! {
+    tokio::select! {
         pages = relay => pages,
         () = engine => unreachable!("the engine never returns"),
-    };
-    assert_eq!(pages, vec![vec![2, 3], (4..=9).collect::<Vec<u64>>()]);
+    }
 }
 
 /// A gap's replay whose buffer already rolled past the whole gap answers at
