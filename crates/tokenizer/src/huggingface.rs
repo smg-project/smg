@@ -4505,13 +4505,8 @@ fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
                 .is_some_and(|arr| !arr.is_empty())
     })
 }
-/// Attach `tools` to a leading system message so the V3.2/V4
-/// encoder can render the tools block. Mirrors the wrapper step in
-/// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving path.
-/// Returns `None` when no rewrite is needed so callers can pass the input
-/// slice directly in the common path.
-/// The system prompt DeepSeek's API writes for a V4 request with
-/// `response_format: {"type": "json_object"}`.
+/// The system prompt DeepSeek's V4 encoding writes for a `json_object`
+/// response format (deepseek-recipe's).
 const DEEPSEEK_V4_JSON_OBJECT_PROMPT: &str = "You are a helpful assistant designed to output JSON.\n## Response Format:\n\nReply with JSON object ONLY.";
 
 /// A `response_format` DeepSeek's API writes into the prompt.
@@ -4704,6 +4699,9 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
     Some(normalized)
 }
 
+/// `messages` with the request's `tools` attached (`attach_tools`) for the
+/// V3.2 encoder, or `None` when there are no tools, so the caller passes the
+/// input slice as it is in the common path.
 fn inject_tools_into_messages(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
@@ -4720,6 +4718,8 @@ fn inject_tools_into_messages(
 /// Attaches `tools` to the first system message of `messages` in place,
 /// inserting an empty system message first when the conversation does not
 /// open with one.
+/// Mirrors the wrapper step in one engine's `tokenizers/deepseek_v32.py` and
+/// another engine's V4 serving path.
 fn attach_tools(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Value]) {
     let first_role = messages
         .first()
