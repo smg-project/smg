@@ -12,6 +12,11 @@
 //! Unlisted differences and stale entries in [`KNOWN_DIFFERENCES`] fail the run.
 //! Tokenizer load failures do not stop comparisons of other models. See [`KNOWN_UNLOADED`].
 //!
+//! The same pass checks each loaded model's thinking switch ([`thinking_switch`]): one user
+//! turn, sent as a client sends it with no switch and with the model's own switch on and off,
+//! must leave its generation prompt where the gateway's thinking switch says the model starts.
+//! Every disagreement fails the run.
+//!
 //! The test prints the path to `bellwether_render_parity.txt` under `BELLWETHER_REPORT_DIR`
 //! (default `target/tmp`). The report includes set counts, differences with any listed reasons,
 //! the summary and failures. Stdout normally shows model summaries, the first unlisted
@@ -33,14 +38,17 @@ use std::{
 };
 
 use llm_tokenizer::{
+    chat_template::ThinkingKeyName,
     create_tokenizer,
     traits::{ChatRenderer, Tokenizer},
     MockTokenizer,
 };
 use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};
 use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::Value;
-use smg::routers::grpc::utils::{process_chat_messages, request_as_rendered};
+use serde_json::{json, Value};
+use smg::routers::grpc::utils::{
+    chat_reasoning_starts_in_rendered_prefill, process_chat_messages, request_as_rendered,
+};
 use smg_test_harness::hub_fetch::{
     answered, cached_download, fetch, rate_limit_wait, RATE_LIMITED_TRIES, RATE_LIMIT_WINDOW,
     TRANSPORT_ERROR_LONGEST_WAIT, TRANSPORT_ERROR_RETRIES, TRANSPORT_ERROR_WAIT,
@@ -797,6 +805,11 @@ struct Report {
     mismatches: Vec<(String, Option<usize>, Option<usize>)>,
     /// Keep each model's first unlisted differences separate when merging reports.
     shown: Shown,
+    /// The thinking requests asked ([`thinking_switch`]).
+    thinking_asked: usize,
+    /// `<slug>/thinking/<request>: <why>` of each request whose generation prompt and the
+    /// gateway's thinking switch disagree.
+    thinking_differences: Vec<String>,
 }
 
 impl Report {
@@ -848,6 +861,8 @@ impl Report {
         self.witnessed += other.witnessed;
         self.unloaded.extend(other.unloaded);
         self.mismatches.extend(other.mismatches);
+        self.thinking_asked += other.thinking_asked;
+        self.thinking_differences.extend(other.thinking_differences);
     }
 
     fn failures(
@@ -923,6 +938,14 @@ impl Report {
                 unexpected.len(),
                 models.join(", "),
                 cases.join("\n")
+            ));
+        }
+        if !self.thinking_differences.is_empty() {
+            failures.push(format!(
+                "thinking requests whose generation prompt and the gateway's thinking switch \
+                 disagree: {}:\n{}",
+                self.thinking_differences.len(),
+                self.thinking_differences.join("\n")
             ));
         }
         let healed = self.healed(known);
@@ -1146,10 +1169,12 @@ fn compare(
         return Err(format!("cannot write the report: {e}"));
     }
     let totals = format!(
-        "{} cases match, {} differ, {} carry engine witnesses",
+        "{} cases match, {} differ, {} carry engine witnesses; {} thinking requests, {} differ",
         report.seen.len() - report.differences.len(),
         report.differences.len(),
-        report.witnessed
+        report.witnessed,
+        report.thinking_asked,
+        report.thinking_differences.len()
     );
     out.finish(&summaries, without_sets, &totals)
         .map_err(|e| format!("cannot write the report: {e}"))?;
@@ -1252,6 +1277,14 @@ where
     report
         .mismatches
         .extend(set_mismatches(slug, &read, &listed));
+    let thinking = thinking_switch(tok.as_ref(), slug, &manifest.model, &mut lines);
+    report.thinking_asked += thinking.asked;
+    for difference in &thinking.differences {
+        report
+            .shown
+            .unlisted(&format!("  thinking differs {difference}\n"));
+    }
+    report.thinking_differences.extend(thinking.differences);
     // Keep the full list when checking overlaps so counts agree with the merged report.
     // Count cross-model entries as stale only in the merged report.
     let own_prefix = format!("{slug}/");
@@ -1263,7 +1296,7 @@ where
         .count();
     Ok(Compared {
         lines,
-        summary: format!("{slug}: {tally}"),
+        summary: format!("{slug}: {tally}; {}", thinking.summary),
         shown: std::mem::take(&mut report.shown).text(slug),
         has_sets: true,
         report,
@@ -1349,15 +1382,7 @@ impl Drop for StopOnPanic<'_> {
 /// Count a request the gateway would reject with HTTP 400 as a difference.
 /// `process_chat_messages` handles argument parsing for renderers that do not take raw arguments.
 fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered, String> {
-    let mut body = request.clone();
-    let object = body.as_object_mut().ok_or("the request is not an object")?;
-    object.insert("model".to_string(), Value::String(model.to_string()));
-    let mut request: ChatCompletionRequest = serde_json::from_value(body)
-        .map_err(|e| format!("the gateway does not accept this request: {e}"))?;
-    request.normalize();
-    request
-        .validate()
-        .map_err(|e| format!("the gateway rejects this request with 400: {e}"))?;
+    let request = chat_request(model, request)?;
     // Chat preparation keeps all tools for a named choice or `none`, as the engine's server
     // does. The engine's grammar forces a named call. An `allowed_tools` choice renders its subset.
     let request = request_as_rendered(&request);
@@ -1371,6 +1396,20 @@ fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered,
         text: processed.text,
         ids,
     })
+}
+
+/// The request as the gateway takes it for `model` (see [`render`]).
+fn chat_request(model: &str, request: &Value) -> Result<ChatCompletionRequest, String> {
+    let mut body = request.clone();
+    let object = body.as_object_mut().ok_or("the request is not an object")?;
+    object.insert("model".to_string(), Value::String(model.to_string()));
+    let mut request: ChatCompletionRequest = serde_json::from_value(body)
+        .map_err(|e| format!("the gateway does not accept this request: {e}"))?;
+    request.normalize();
+    request
+        .validate()
+        .map_err(|e| format!("the gateway rejects this request with 400: {e}"))?;
+    Ok(request)
 }
 
 fn describe(got: &Rendered, want: &Reference) -> String {
@@ -1406,6 +1445,168 @@ fn window(text: &str, at: usize) -> &str {
         end += 1;
     }
     &text[start..end]
+}
+
+/// The one user turn of every thinking request ([`thinking_switch`]).
+const THINKING_TURN: &str = "What is 2 + 2?";
+
+/// One model's thinking check ([`thinking_switch`]).
+struct Thinking {
+    /// The model's switch and the counts, for its summary line.
+    summary: String,
+    asked: usize,
+    /// `<slug>/thinking/<request>: <why>` of each request whose generation prompt and the
+    /// gateway's thinking switch disagree.
+    differences: Vec<String>,
+}
+
+/// Send one user turn as a client sends it to this model ([`thinking_requests`]), render it as
+/// the gateway does (`process_chat_messages`), and read the gateway's thinking switch for it
+/// (`chat_reasoning_starts_in_rendered_prefill`: where the reasoning parser starts, unless a
+/// Symphony table's replay of the prompt decides). The two disagree where the generation
+/// prompt, the text after the turn, leaves `<think>` open with the switch off, or closes the
+/// think block with the switch on. A generation prompt with no think tag says nothing: Qwen3's
+/// opens none with thinking on, and the model writes `<think>` itself. Each request's switch
+/// and prompt end go to `lines`, the per-case report.
+fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str, lines: &mut String) -> Thinking {
+    let requests = thinking_requests(tok);
+    let switch = tok.thinking_key_name().map_or_else(
+        || "no thinking switch".to_string(),
+        |key| format!("thinking switch {}", key.as_kwarg()),
+    );
+    lines.push_str(&format!("  {switch}\n"));
+    let mut differences = Vec::new();
+    for (name, fields) in &requests {
+        let (prompt, on) = match ask_thinking(tok, model, fields) {
+            Ok(asked) => asked,
+            Err(why) => {
+                lines.push_str(&format!("  thinking {name}: not rendered: {why}\n"));
+                continue;
+            }
+        };
+        let reads = if on { "on" } else { "off" };
+        let end = tail(&prompt);
+        lines.push_str(&format!(
+            "  thinking {name}: switch {reads}, prompt ends {end:?}\n"
+        ));
+        let why = match (think_after_turn(&prompt), on) {
+            (Some(true), false) => {
+                "the generation prompt leaves <think> open, but the switch is off"
+            }
+            (Some(false), true) => {
+                "the generation prompt closes the think block, but the switch is on"
+            }
+            _ => continue,
+        };
+        differences.push(format!("{slug}/thinking/{name}: {why}"));
+    }
+    Thinking {
+        summary: format!(
+            "{switch}: {} requests, {} differ",
+            requests.len(),
+            differences.len()
+        ),
+        asked: requests.len(),
+        differences,
+    }
+}
+
+/// What a client sends this model, each as one user turn: no switch; the model's own switch on
+/// and off (its template's boolean key, or MiniMax M3's `thinking_mode` words); DeepSeek-V4.1's
+/// `thinking_mode` words where the renderer takes them; the gateway's typed `thinking.type`
+/// where the model has a switch; and the renderer's own first `reasoning_effort` words where it
+/// declares them (Hy4's, DeepSeek-V4's, Kimi K3's).
+fn thinking_requests(tok: &dyn Tokenizer) -> Vec<(String, Value)> {
+    let kwarg = |name: &str, value: Value| {
+        let mut kwargs = serde_json::Map::new();
+        kwargs.insert(name.to_string(), value);
+        json!({ "chat_template_kwargs": kwargs })
+    };
+    let mut requests = vec![("default".to_string(), json!({}))];
+    let words: &[&str] = match tok.thinking_key_name() {
+        Some(ThinkingKeyName::ThinkingMode) => &["enabled", "disabled"],
+        _ if tok.renderer_capabilities().thinking_mode_words => &["thinking", "chat"],
+        _ => &[],
+    };
+    if let Some(key @ (ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking)) =
+        tok.thinking_key_name()
+    {
+        for (word, value) in [("on", true), ("off", false)] {
+            requests.push((
+                format!("{}-{word}", key.as_kwarg()),
+                kwarg(key.as_kwarg(), Value::Bool(value)),
+            ));
+        }
+    }
+    for word in words {
+        requests.push((
+            format!("thinking_mode-{word}"),
+            kwarg("thinking_mode", json!(word)),
+        ));
+    }
+    if tok.thinking_key_name().is_some() {
+        for kind in ["enabled", "disabled"] {
+            requests.push((
+                format!("thinking.type-{kind}"),
+                json!({"thinking": {"type": kind}}),
+            ));
+        }
+    }
+    let on = tok.native_reasoning_effort_values().first();
+    for word in on
+        .into_iter()
+        .chain(tok.native_reasoning_effort_off_values().first())
+    {
+        requests.push((
+            format!("reasoning_effort-{word}"),
+            json!({ "reasoning_effort": word }),
+        ));
+    }
+    requests
+}
+
+/// The prompt one thinking request renders and whether the gateway's thinking switch is on for
+/// it, as the gateway prepares a chat request (see [`render`]).
+fn ask_thinking(
+    tok: &dyn Tokenizer,
+    model: &str,
+    fields: &Value,
+) -> Result<(String, bool), String> {
+    let mut body = json!({"messages": [{"role": "user", "content": THINKING_TURN}]});
+    if let (Some(body), Some(fields)) = (body.as_object_mut(), fields.as_object()) {
+        body.extend(fields.clone());
+    }
+    let request = chat_request(model, &body)?;
+    let processed = process_chat_messages(&request_as_rendered(&request), tok, None)?;
+    let on = chat_reasoning_starts_in_rendered_prefill(
+        &request,
+        processed.generation_prompt,
+        processed.continued_final_message,
+        tok,
+    );
+    Ok((processed.text, on))
+}
+
+/// Where the generation prompt of `prompt`, the text after its turn, leaves the think block:
+/// open (its last `<think>` after its last `</think>`, the tokenizer's own test), closed, or
+/// `None` with no think tag, or where a template that rewrites the turn leaves it unknown.
+fn think_after_turn(prompt: &str) -> Option<bool> {
+    let at = prompt.rfind(THINKING_TURN)?;
+    let generation = &prompt[at + THINKING_TURN.len()..];
+    match (generation.rfind("<think>"), generation.rfind("</think>")) {
+        (None, None) => None,
+        (Some(open), Some(close)) => Some(open > close),
+        (open, _) => Some(open.is_some()),
+    }
+}
+
+/// Up to the last 40 bytes of `prompt`, rounded outward to a UTF-8 boundary.
+fn tail(prompt: &str) -> &str {
+    let mut start = prompt.len().saturating_sub(40);
+    while !prompt.is_char_boundary(start) {
+        start -= 1;
+    }
+    &prompt[start..]
 }
 
 fn read_manifests(root: &Path) -> Result<Vec<(String, Manifest)>, String> {
@@ -2372,7 +2573,7 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
         lines[0],
         format!(
             "m: {} cases compared, 0 match, {} differ, 1 listed, {} unlisted, 0 stale, 0 carry \
-             engine witnesses",
+             engine witnesses; no thinking switch: 1 requests, 0 differ",
             SHOWN + 2,
             SHOWN + 2,
             SHOWN + 1
@@ -2390,9 +2591,9 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
         format!(
             "  ... and 1 more unlisted differences of m, every one in the per-case report\n\
              o: 1 cases compared, 1 match, 0 differ, 0 listed, 0 unlisted, 1 stale, 0 carry \
-             engine witnesses\n\
+             engine witnesses; no thinking switch: 1 requests, 0 differ\n\
              1 models without render sets\n\
-             1 cases match, {} differ, 0 carry engine witnesses",
+             1 cases match, {} differ, 0 carry engine witnesses; 2 thinking requests, 0 differ",
             SHOWN + 2
         ),
         "{stdout}"
@@ -2416,7 +2617,8 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
             && report.contains("\nsummary:\n  m: ")
             && report.contains("\n  n: no render sets\n")
             && report.ends_with(&format!(
-                "\n1 cases match, {} differ, 0 carry engine witnesses\n",
+                "\n1 cases match, {} differ, 0 carry engine witnesses; 2 thinking requests, 0 \
+                 differ\n",
                 SHOWN + 2
             )),
         "{report}"
@@ -2436,6 +2638,55 @@ fn stdout_has_one_line_per_model_and_the_report_every_case() {
     .unwrap();
     assert_eq!(stdout, again);
     assert_eq!(String::from_utf8(again).unwrap(), report);
+}
+
+/// A tokenizer loaded from a chat template the way a checkpoint's is.
+fn templated(template: &str) -> Result<(tempfile::TempDir, Arc<dyn Tokenizer>), String> {
+    let vocabulary = r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#;
+    let config = json!({ "chat_template": template }).to_string();
+    let dir = tree(&[
+        ("tokenizer.json", vocabulary),
+        ("tokenizer_config.json", &config),
+    ])
+    .map_err(|e| format!("cannot write the tokenizer files: {e}"))?;
+    let path = dir.path().to_str().ok_or("the temp dir is not UTF-8")?;
+    let tok = create_tokenizer(path).map_err(|e| format!("the tokenizer does not load: {e}"))?;
+    Ok((dir, tok))
+}
+
+/// Qwen3's shape agrees: no think tag with thinking on, a closed block with it off. A prompt
+/// that leaves `<think>` open with the switch off disagrees, and so does one that closes the
+/// block with the switch on.
+#[test]
+fn the_thinking_check_holds_each_generation_prompt_to_the_gateway_s_switch() {
+    let check = |generation: &str| {
+        let (_dir, tok) = templated(&format!(
+            "{{%- for m in messages -%}}<U>{{{{ m.content }}}}{{%- endfor -%}}\
+             {{%- if add_generation_prompt -%}}<A>{generation}{{%- endif -%}}"
+        ))
+        .unwrap();
+        thinking_switch(tok.as_ref(), "m", "org/m", &mut String::new()).differences
+    };
+    let qwen3 = "{%- if enable_thinking is defined and not enable_thinking -%}\
+                 <think>\n\n</think>\n\n{%- endif -%}";
+    assert_eq!(check(qwen3), Vec::<String>::new());
+    let open = "the generation prompt leaves <think> open, but the switch is off";
+    assert_eq!(
+        check("{%- if thinking -%}x{%- endif -%}<think>"),
+        [
+            format!("m/thinking/default: {open}"),
+            format!("m/thinking/thinking-off: {open}"),
+            format!("m/thinking/thinking.type-disabled: {open}"),
+        ]
+    );
+    let closes = "the generation prompt closes the think block, but the switch is on";
+    assert_eq!(
+        check("{%- if thinking -%}x{%- endif -%}<think></think>"),
+        [
+            format!("m/thinking/thinking-on: {closes}"),
+            format!("m/thinking/thinking.type-enabled: {closes}"),
+        ]
+    );
 }
 
 #[test]
