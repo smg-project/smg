@@ -6187,6 +6187,76 @@ async fn rank_width_retraction_preserves_concurrent_rank_ids() {
     );
 }
 
+#[tokio::test]
+async fn rank_width_remap_uses_the_poll_for_an_old_reading_of_a_surviving_rank() {
+    for (delay, window) in [
+        (PUSHED_ONE_WAY_MARGIN / 2, 8),
+        (PUSHED_ONE_WAY_MARGIN * 2, 20),
+    ] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://surviving-rank:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let asked = t + Duration::from_secs(1);
+        polled_at(
+            &monitor,
+            &w,
+            t,
+            poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        );
+        let mut push = pushed(1).dp_rank_count(2);
+        push.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 0, &push, asked + delay);
+        let mut poll = poll_response(&[(0, 1000), (2, 1000)], 2, false);
+        for row in &mut poll.loads {
+            row.max_running_requests = 4;
+        }
+        polled_between(
+            &monitor,
+            &w,
+            (asked, asked + PUSHED_ONE_WAY_MARGIN * 3),
+            poll,
+        );
+        assert_eq!(w.max_running_requests(), Some(window), "delay={delay:?}");
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            Some(2)
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_retired_reading_keeps_its_receipt_without_an_overload_veto() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://retired-overload:9000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_response(&[(1, 1000), (2, 1000)], 2, false),
+    );
+    let idle = pushed(0).with_requests(0, 0).dp_rank_count(1);
+    monitor.apply_pushed_load(&w, 0, &idle, at(1));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+    let mut busy = pushed(1).with_requests(1, 8).dp_rank_count(2);
+    busy.age = Duration::from_secs(3);
+    monitor.apply_pushed_load(&w, 1, &busy, at(2));
+    assert!(monitor.has_receipt(w.url(), 1));
+    assert!(!w.is_overloaded());
+    monitor.apply_pushed_load(&w, 0, &idle, at(3));
+    assert!(!w.is_overloaded());
+    busy.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 1, &busy, at(4));
+    assert!(w.is_overloaded());
+}
+
 /// A poll cannot certify a mixed snapshot containing a pre-swap reading.
 #[tokio::test]
 async fn rank_width_mixed_poll_respects_membership_barrier() {
