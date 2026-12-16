@@ -31,7 +31,7 @@ use super::{
     RendererProfile,
 };
 use crate::{
-    chat_template::{ThinkingKeyName, ThinkingToggle},
+    chat_template::{ChatTemplateContentFormat, ThinkingKeyName, ThinkingToggle},
     traits::RendererCapabilities,
 };
 
@@ -47,8 +47,11 @@ const NATIVE_EFFORT_VALUES: &[&str] =
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
-    // No opinion on content parts: the (usually absent) template's format.
-    content_format: None,
+    // One string per message: the encoder reads a message's content as text
+    // and has no reading of a part list (V4.1's flattens one itself), so the
+    // gateway joins a message's text parts before the render, whatever
+    // format a chat template the checkpoint ships would take.
+    content_format: Some(ChatTemplateContentFormat::String),
     // Thinking defaults ON like the engine's own server: `thinking: false`,
     // its `enable_thinking` alias or `reasoning_effort: "none"` turns it off.
     thinking_toggle: ThinkingToggle::DefaultOn,
