@@ -1064,26 +1064,33 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert_eq!(out.matches(r#""name": "ping""#).count(), 1, "{out}");
     }
 
-    /// Under V4 the request's tools ride on the leading system message ahead
-    /// of the tools it declares itself: those of every system message joined
-    /// into it, and a lone one's own alike. Before, the request's tools
-    /// replaced them, so a later system message's tools, which rendered on
-    /// that message before the join, were lost.
+    /// Under V4 the request's tools stand in for the first system message's
+    /// own, as under V4.1, V3.2 and the engine's wrapper, and the tools a
+    /// later system message declares, which the join brings into the first,
+    /// still render, after the request's: a later system message keeps its
+    /// own tools under V4.1 too. The answer is the same whether or not the
+    /// conversation needed a join or a merge. Before, the first message's
+    /// own tools rendered beside the request's.
     #[test]
-    fn v4_request_tools_go_ahead_of_the_system_messages_own() {
+    fn v4_request_tools_stand_in_for_the_first_system_messages_own() {
         let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
         let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
         let request_tools = [named_tool("ping")];
-        for messages in [
-            vec![
-                json!({"role": "system", "content": "A."}),
-                json!({"role": "user", "content": "hi"}),
-                json!({"role": "system", "content": "B.", "tools": [named_tool("own")]}),
-            ],
-            vec![
-                json!({"role": "system", "content": "A.", "tools": [named_tool("own")]}),
-                json!({"role": "user", "content": "hi"}),
-            ],
+        let first = json!({"role": "system", "content": "A.", "tools": [named_tool("own")]});
+        let later = json!({"role": "system", "content": "B.", "tools": [named_tool("later")]});
+        let user = |text: &str| json!({"role": "user", "content": text});
+        for (messages, renders_later) in [
+            (vec![first.clone(), user("hi")], false),
+            (vec![first.clone(), user("hi"), user("there")], false),
+            (vec![first.clone(), user("hi"), later.clone()], true),
+            (
+                vec![
+                    json!({"role": "system", "content": "A."}),
+                    user("hi"),
+                    later,
+                ],
+                true,
+            ),
         ] {
             let out = v4
                 .apply_chat_template(
@@ -1096,12 +1103,13 @@ DEFAULT_REASONING_EFFORT = "high""#;
                 )
                 .unwrap();
             let ping = out.find(r#""name": "ping""#);
-            let own = out.find(r#""name": "own""#);
+            let later = out.find(r#""name": "later""#);
             assert!(
-                matches!((ping, own), (Some(ping), Some(own)) if ping < own)
-                    && out.matches(r#""name": "own""#).count() == 1,
-                "{out}"
+                ping.is_some() && !out.contains(r#""name": "own""#),
+                "{messages:?}: {out}"
             );
+            assert_eq!(later.is_some(), renders_later, "{messages:?}: {out}");
+            assert!(later.is_none_or(|later| ping < Some(later)), "{out}");
         }
     }
 

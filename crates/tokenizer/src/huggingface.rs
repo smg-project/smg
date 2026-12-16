@@ -4657,16 +4657,21 @@ fn reopen_after_the_assistant(ends_on_system: bool, messages: &mut Vec<serde_jso
 /// `developer` message is a system message; the system messages move ahead
 /// of the others, an empty one dropped, and are joined by a blank line (as
 /// one message, since this encoder joins system messages with nothing), the
-/// tools they declare kept with them, and the first response format one
-/// declares; user turns that end up adjacent merge, joined by a blank line
-/// (an empty one adding nothing, and no line after an empty one), except
-/// into one that carries a task, which the encoder keeps apart; a
+/// tools they declare kept with them (the request's `request_tools` in place
+/// of the first one's own, as [`attach_tools`] lays them on a conversation
+/// that needs no change), and the first response format one declares; user
+/// turns that end up adjacent merge, joined by a blank line (an empty one
+/// adding nothing, and no line after an empty one), except into one that
+/// carries a task, which the encoder keeps apart; a
 /// conversation these moves leave on the assistant's turn ends on an empty
 /// system message ([`reopen_after_the_assistant`]). A message whose content
 /// is not text (content parts, or content blocks with no text beside them)
 /// is kept as it is, unmerged, its tools with it, parts that flatten to no
 /// text dropped as an empty text is.
-fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
+fn normalize_v4_messages(
+    messages: &[serde_json::Value],
+    request_tools: Option<&[serde_json::Value]>,
+) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
     let mut systems = 0_usize;
@@ -4690,13 +4695,18 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
         return None;
     }
     let mut system_text: Vec<&str> = Vec::new();
-    let mut system_tools: Vec<serde_json::Value> = Vec::new();
+    // The request's tools first, standing in for the first system message's
+    // own, then the tools of the system messages joined after it.
+    let mut system_tools: Vec<serde_json::Value> =
+        request_tools.map_or_else(Vec::new, <[_]>::to_vec);
+    let mut first_system = true;
     let mut system_response_format: Option<&serde_json::Value> = None;
     let mut kept_systems: Vec<serde_json::Value> = Vec::new();
     let mut rest: Vec<serde_json::Value> = Vec::new();
     for message in messages {
         match ApiRole::of(message) {
             role if role.is_system() => {
+                let tools_replaced = std::mem::take(&mut first_system) && request_tools.is_some();
                 // The message's text where the join takes it, `None` where it
                 // is kept as it is: content parts, or content blocks as its
                 // only content (text the join would lose). A text joins where
@@ -4723,8 +4733,10 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                         if !text.is_empty() {
                             system_text.push(text);
                         }
-                        if let Some(tools) =
-                            message.get("tools").and_then(serde_json::Value::as_array)
+                        if let Some(tools) = message
+                            .get("tools")
+                            .and_then(serde_json::Value::as_array)
+                            .filter(|_| !tools_replaced)
                         {
                             system_tools.extend(tools.iter().cloned());
                         }
@@ -4737,6 +4749,9 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                     None => {
                         let mut kept = message.clone();
                         developer_to_system(&mut kept);
+                        if let Some(object) = kept.as_object_mut().filter(|_| tools_replaced) {
+                            object.remove("tools");
+                        }
                         kept_systems.push(kept);
                     }
                 }
@@ -4827,30 +4842,6 @@ fn attach_tools(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Valu
     }
 }
 
-/// [`attach_tools`] for the V4 conversation `normalize_v4_messages` hands
-/// over: the request's `tools` go ahead of the tools the first system
-/// message declares (those of every system message joined into it) rather
-/// than in their place, so the tools a later system message declared, which
-/// rendered on that message before the join, still render.
-fn attach_tools_ahead(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Value]) {
-    let first_role = messages
-        .first()
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str());
-    if first_role != Some("system") {
-        messages.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-    }
-    if let Some(obj) = messages[0].as_object_mut() {
-        let mut combined = tools.to_vec();
-        if let Some(serde_json::Value::Array(own)) =
-            obj.get_mut("tools").map(serde_json::Value::take)
-        {
-            combined.extend(own);
-        }
-        obj.insert("tools".into(), serde_json::Value::Array(combined));
-    }
-}
-
 fn apply_deepseek_v32(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
@@ -4924,22 +4915,28 @@ fn apply_deepseek_v4(
 ) -> Result<String> {
     // The request reaches the encoder as DeepSeek's API hands it there: a
     // `developer` message is a system message, the request's tools ride on
-    // the first system message (ahead of the tools it declares itself), and
+    // the first system message in place of the tools it declares itself
+    // (ahead of the tools the system messages joined into it declare), and
     // a JSON `response_format` is a system message of its own after the
     // leading ones (`deepseek_api_request`).
     // The conversation is borrowed unless the request changes it: a copy is
     // made only where DeepSeek's API would change its messages
     // (`normalize_v4_messages`), for the request's tools or for a response
     // format.
-    let mut msgs: Cow<'_, [serde_json::Value]> = match normalize_v4_messages(messages) {
-        Some(normalized) => Cow::Owned(normalized),
-        None => Cow::Borrowed(messages),
-    };
-    if let Some(tools) = params.tools.filter(|tools| !tools.is_empty()) {
-        // In place: `to_mut` copies once when the conversation is still
-        // borrowed and not at all when normalization already owns it.
-        attach_tools_ahead(msgs.to_mut(), tools);
-    }
+    let request_tools = params.tools.filter(|tools| !tools.is_empty());
+    let mut msgs: Cow<'_, [serde_json::Value]> =
+        match normalize_v4_messages(messages, request_tools) {
+            // The normalization lays the request's tools itself.
+            Some(normalized) => Cow::Owned(normalized),
+            None => {
+                let mut msgs = Cow::Borrowed(messages);
+                if let Some(tools) = request_tools {
+                    // In place: `to_mut` copies once.
+                    attach_tools(msgs.to_mut(), tools);
+                }
+                msgs
+            }
+        };
     if let Some(format) = deepseek_api_response_format(params) {
         let msgs = msgs.to_mut();
         let text = match format {

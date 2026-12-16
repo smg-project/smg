@@ -939,11 +939,14 @@ fn v4_normalization_keeps_a_system_message_of_content_blocks_as_it_is() {
     let blocks =
         json!({"role": "system", "content_blocks": [{"type": "text", "text": "From blocks."}]});
     let user = json!({"role": "user", "content": "hi"});
-    let normalized = normalize_v4_messages(&[
-        json!({"role": "system", "content": "A."}),
-        user.clone(),
-        blocks.clone(),
-    ])
+    let normalized = normalize_v4_messages(
+        &[
+            json!({"role": "system", "content": "A."}),
+            user.clone(),
+            blocks.clone(),
+        ],
+        None,
+    )
     .expect("a system message moves ahead");
     assert_eq!(
         normalized,
@@ -953,7 +956,7 @@ fn v4_normalization_keeps_a_system_message_of_content_blocks_as_it_is() {
             user.clone()
         ]
     );
-    assert!(normalize_v4_messages(&[blocks, user]).is_none());
+    assert!(normalize_v4_messages(&[blocks, user], None).is_none());
 }
 
 /// The loader reads a configuration's named templates: `default` renders
