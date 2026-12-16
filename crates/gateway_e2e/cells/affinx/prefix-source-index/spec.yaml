@@ -1,0 +1,20 @@
+# Prefix affinity that reads the model's index of cache events alone, over
+# a hash index. Mock workers send no cache events, and this source reads
+# no record or map of the heads the gateway sent, so it names no holder. Each
+# request names its token ids in the x-smg-routing-tokens header, so the
+# gateway hashes those ids. A hash index keys a request's head at token 16.
+apiVersion: smg.policy/v1
+view:
+  boundaries: [16]
+index:
+  mock-model: { kind: hash }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, source: index }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

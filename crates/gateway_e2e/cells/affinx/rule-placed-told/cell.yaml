@@ -1,0 +1,49 @@
+shows: Under a sessions rule with rule_placed told, a prompt that followed its pin is recorded, so an unkeyed request of that prompt returns to the pinned worker though it is loaded.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` is busy: the key's first request is placed on `a` by load.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: first
+      headers: { x-session-id: walk }
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A walking group plans a day on the coast path. They start at the harbour at eight, walk north past the lighthouse and the old lifeboat station, and stop for lunch at the village with the stone bridge. In the afternoon they follow the cliff top to the bay, where a bus takes them back to the harbour. The group has twelve walkers, two of them new to long walks, and one dog. The forecast gives light rain in the morning and sun after noon, with a fresh wind from the west. The tide is low at eleven and high at five. The path above the bay is closed for repairs between two and four. Each walker carries water, lunch and a coat. The leader carries a map, a first aid kit and the bus times. Plan the day hour by hour, say where the group should rest, and say what to do if the two new walkers tire before the bay." }]
+  # Now `a` is busy.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # The rule follows the key's pin to `a` with a prompt no worker holds.
+  - send:
+      as: pinned
+      headers: { x-session-id: walk }
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A baker runs a small shop on a market street and opens at six every morning except Monday. She bakes four kinds of bread, two cakes and a tray of buns, and sells most of it before noon. Flour comes on Tuesday and Friday from a mill in the next valley, butter and eggs from a farm three miles away. Her oven holds twelve loaves at a time and takes forty minutes to heat. Two helpers start at five on market days and at seven on the others. The shop is closed for two weeks in August, when the street is dug up for new water pipes. She wants to add a stall at the Saturday market without baking through the night. Plan her week hour by hour, say which bread to bake first, and say how the helpers should share the early starts." }]
+  - send:
+      as: follow
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [{ role: user, content: "A baker runs a small shop on a market street and opens at six every morning except Monday. She bakes four kinds of bread, two cakes and a tray of buns, and sells most of it before noon. Flour comes on Tuesday and Friday from a mill in the next valley, butter and eggs from a farm three miles away. Her oven holds twelve loaves at a time and takes forty minutes to heat. Two helpers start at five on market days and at seven on the others. The shop is closed for two weeks in August, when the street is dug up for new water pipes. She wants to add a stall at the Saturday market without baking through the night. Plan her week hour by hour, say which bread to bake first, and say how the helpers should share the early starts." }]
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: pinned, status: 200, worker: { a: 1 } }
+  # Told, the pinned request recorded its prompt on `a`: prefix affinity
+  # outweighs the load. Untold, least-load alone sends it to `b`.
+  - answers: { of: follow, status: 200, worker: { a: 1 } }
+  - received: { a: 3, b: 0 }

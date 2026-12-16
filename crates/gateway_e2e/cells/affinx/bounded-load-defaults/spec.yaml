@@ -1,0 +1,31 @@
+# A ring whose bounded-load rule writes no number: an owner is held to the
+# larger of 1.25 times and 10 more than the mean of the requests in flight.
+# The rule reads the gateway's own count in flight, so requests labelled
+# `x-pin: a` hold that count up on `a`. A ring that passes its owner over
+# scores every worker 0, and resident-work then sends the key to the worker
+# stating fewer resident tokens. Under the bound the owner scores 1 and the
+# other worker 0.75 + 0.1 at most, so the ring decides.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id, x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  ring:
+    filter: [healthy]
+    score:
+      - consistent-hash: { bounded_load: {} }
+      - resident-work: { request_tokens: 0, weight: 0.1 }
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: pinned
+  - match: { model: "*" }
+    profile: ring
+    sessions: sticky

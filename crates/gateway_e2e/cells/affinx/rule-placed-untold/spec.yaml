@@ -1,0 +1,22 @@
+# A sessions rule whose placements are kept from the profile: the prompt of
+# a request that follows its pin is not recorded.
+# Mock workers send no cache events: prefix affinity reads the record of
+# the prompts sent, weighed four times least-load.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    rule_placed: untold
+bindings:
+  - match: { model: "*" }
+    profile: cache
+    sessions: sticky
