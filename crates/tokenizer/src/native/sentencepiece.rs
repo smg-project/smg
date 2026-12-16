@@ -42,10 +42,10 @@ const NO_ID: u32 = u32::MAX;
 /// instructions a token as the test it replaced; from a byte, 15 to 21 %
 /// fewer (counted).
 const BRIDGE_PAIRS: usize = 256 * 256;
-/// Symbols kept on the stack for short raw pieces when the word marker has a
-/// token: each ASCII byte emits one symbol and each multi-byte character emits
-/// at most its byte length, so a piece of at most this many bytes needs no
-/// scratch vector.
+/// Symbols kept on the stack for a short raw piece when the word marker has
+/// a token: an all-ASCII piece of at most this many bytes (one symbol a byte)
+/// merges with no scratch vector; a piece that holds a byte beyond ASCII moves
+/// to the scratch vector at that byte.
 const STACK_SYMBOLS: usize = 32;
 /// Symbols the thread's scratch list keeps between merges, 16 KiB: a piece
 /// longer than this (a space-free text no vocabulary token cuts can be the
@@ -609,6 +609,12 @@ impl CharSymbols {
         }
     }
 
+    // Kept separate from `Self::merge_chars`: delegating through `merge_chars`
+    // probes `beyond` and runs `encode_utf8` for every space, adding
+    // +0.97 insns/tok (+0.59 %) on 256 B and +2.77 (+2.73 %) on 2 KB cold
+    // encodes of a no-marker `llama-2` vocabulary. Held equal to
+    // `push_non_ascii` and `merge_chars` by
+    // `all_three_fallback_loops_agree_on_every_piece_class`.
     #[cold]
     #[inline(never)]
     fn merge_raw_no_marker(&self, piece: &str, symbols: &mut Vec<u32>, ids: &mut Vec<u32>) {
@@ -656,8 +662,8 @@ impl CharSymbols {
         }
     }
 
-    /// The body of [`Self::merge`] and [`Self::merge_raw`], over the
-    /// characters of a piece in the vocabulary's form.
+    /// The body of [`Self::merge`], over the characters of a piece in the
+    /// vocabulary's form.
     #[inline(always)]
     fn merge_chars(
         &self,
