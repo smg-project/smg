@@ -36,8 +36,8 @@
 use serde_json::Value;
 
 use crate::{
-    chat::{ChatCompletionRequest, ThinkingType},
-    common::invalid,
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
+    common::{invalid, ContentPart},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -74,7 +74,58 @@ fn vendor_alias(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// A message whose content is a list of text parts reads as one text, the
+/// parts joined by a blank line, as the vendor's API reads them. Its own
+/// request conversion joins the parts of a system, developer, user,
+/// assistant and tool message alike with `\n\n` (deepseek-recipe 0.2.3,
+/// `ChatCompletionRequestContent::into_content`). deepseek-v4-pro counts the
+/// parts `["Hello\n ", "world"]` as their blank-line join, one prompt token
+/// above a single newline's: 8 instead of 7 in a user message, measured
+/// 2026-12-15. A system, an assistant and a tool message count the same
+/// step, measured 2026-12-16. V4's encoder takes one string per message, and
+/// the gateway would join the parts with a single newline. V4.1's encoder
+/// joins them with a blank line itself, so its prompt is the same either
+/// way. A list that holds any other part keeps its parts: the gateway reads
+/// a media part where it sits, and the vendor's API refuses a refusal part
+/// with a 422 (measured 2026-12-16).
+fn join_text_parts(req: &mut ChatCompletionRequest) {
+    for message in &mut req.messages {
+        let content = match message {
+            ChatMessage::System { content, .. }
+            | ChatMessage::Developer { content, .. }
+            | ChatMessage::User { content, .. }
+            | ChatMessage::Tool { content, .. }
+            | ChatMessage::Assistant {
+                content: Some(content),
+                ..
+            } => content,
+            ChatMessage::Assistant { content: None, .. }
+            | ChatMessage::Function { .. }
+            | ChatMessage::Root { .. } => continue,
+        };
+        let MessageContent::Parts(parts) = content else {
+            continue;
+        };
+        let texts: Option<Vec<&str>> = parts
+            .iter()
+            .map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                ContentPart::ImageUrl { .. }
+                | ContentPart::AudioUrl { .. }
+                | ContentPart::InputAudio { .. }
+                | ContentPart::VideoUrl { .. }
+                | ContentPart::Refusal { .. }
+                | ContentPart::Unknown(_) => None,
+            })
+            .collect();
+        if let Some(texts) = texts {
+            *content = MessageContent::Text(texts.join("\n\n"));
+        }
+    }
+}
+
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    join_text_parts(req);
     // The vendor's API reads `adaptive` as `enabled` (measured 2026-12-16 on
     // both versions: each effort renders `enabled`'s prompt, and `none` keeps
     // thinking on), so the request reads as `enabled` from here on.

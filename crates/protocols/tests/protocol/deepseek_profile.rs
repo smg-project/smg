@@ -590,3 +590,120 @@ fn deepseek_sampling_and_length_fields_leave_the_profile_as_the_client_wrote_the
         }
     }
 }
+
+/// A message's text parts read as one text joined by a blank line, in every
+/// role, as DeepSeek's API reads them and deepseek-recipe 0.2.3 joins them.
+/// deepseek-v4-pro counts the parts `["Hello\n ", "world"]` one prompt token
+/// above a single newline's join: 8 instead of 7 in a user message, measured
+/// 2026-12-15, and the same step in a system, an assistant and a tool
+/// message, measured 2026-12-16. Before, the parts reached the V4 prompt
+/// joined by a single newline.
+#[test]
+fn deepseek_joins_a_messages_text_parts_with_a_blank_line_in_every_role() {
+    let text = |text: &str| json!({"type": "text", "text": text});
+    let parts = |first: &str, second: &str| json!([text(first), text(second)]);
+    let call = json!([{"id": "call_1", "type": "function",
+        "function": {"name": "get_time", "arguments": "{}"}}]);
+    // Each role in a request of its own, the parts at a known place.
+    let cases = [
+        (
+            json!([{"role": "system", "content": parts("S1", "S2")},
+                {"role": "user", "content": "q"}]),
+            0,
+            "S1\n\nS2",
+        ),
+        (
+            json!([{"role": "developer", "content": parts("D1", "D2")},
+                {"role": "user", "content": "q"}]),
+            0,
+            "D1\n\nD2",
+        ),
+        (
+            json!([{"role": "user", "content": parts("Hello\n ", "world")}]),
+            0,
+            "Hello\n \n\nworld",
+        ),
+        (
+            json!([{"role": "user", "content": "q"},
+                {"role": "assistant", "content": parts("A1", "A2")},
+                {"role": "user", "content": "q2"}]),
+            1,
+            "A1\n\nA2",
+        ),
+        (
+            json!([{"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": call},
+                {"role": "tool", "tool_call_id": "call_1", "content": parts("T1", "T2")}]),
+            2,
+            "T1\n\nT2",
+        ),
+    ];
+    for model in [
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "deepseek-ai/DeepSeek-V4-Pro",
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+    ] {
+        for (messages, index, joined) in &cases {
+            let mut req = request(json!({"model": model, "messages": messages}));
+            assert!(req.validate().is_ok(), "{model} {messages}");
+            let body = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                body["messages"][index]["content"],
+                json!(joined),
+                "{model}: the parts read as one text joined by a blank line, {messages}"
+            );
+            req.normalize();
+            assert_eq!(
+                serde_json::to_value(&req).unwrap(),
+                body,
+                "{model}: normalization is idempotent"
+            );
+        }
+    }
+}
+
+/// A list that holds a part other than text keeps its parts: the gateway
+/// reads a media part where it sits, and DeepSeek's API refuses a refusal
+/// part (a 422 on deepseek-v4-pro, measured 2026-12-16). A list of text
+/// alone beside them is still joined.
+#[test]
+fn a_deepseek_message_with_a_media_or_refusal_part_keeps_its_parts() {
+    let with_image = json!([{"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]);
+    let with_refusal = json!([{"type": "text", "text": "a"},
+        {"type": "refusal", "refusal": "no"}]);
+    for model in ["deepseek-v4-pro", "deepseek-flash"] {
+        let req = request(json!({"model": model, "messages": [
+            {"role": "user", "content": with_image},
+            {"role": "assistant", "content": with_refusal},
+            {"role": "user", "content": [{"type": "text", "text": "b"}, {"type": "text", "text": "c"}]},
+        ]}));
+        let body = serde_json::to_value(&req).unwrap();
+        assert_eq!(body["messages"][0]["content"], with_image, "{model}");
+        assert_eq!(body["messages"][1]["content"], with_refusal, "{model}");
+        assert_eq!(
+            body["messages"][2]["content"],
+            json!("b\n\nc"),
+            "{model}: a list of text alone is joined"
+        );
+    }
+}
+
+/// The join is DeepSeek V4's and V4.1's: a request for DeepSeek V3.2 or a
+/// model of no profile keeps its text parts as sent, where the same request
+/// for deepseek-v4-pro reads them as one text.
+#[test]
+fn text_parts_stay_parts_outside_the_deepseek_v4_family() {
+    let parts = json!([{"type": "text", "text": "Hello\n "}, {"type": "text", "text": "world"}]);
+    let content = |model: &str| {
+        let req = request(json!({"model": model,
+            "messages": [{"role": "user", "content": parts}]}));
+        serde_json::to_value(&req).unwrap()["messages"][0]["content"].clone()
+    };
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        assert_eq!(content(model), parts, "{model}: the parts stay as sent");
+    }
+    assert_eq!(content("deepseek-v4-pro"), json!("Hello\n \n\nworld"));
+}
