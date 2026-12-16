@@ -4178,7 +4178,7 @@ mod tests {
         );
         let one_step = lcg_rgb_image(16, 16, 53);
         assert_llava_wire_matches_float_tensor(&passthrough, &[&one_step], "passthrough 16x16");
-        for (w, h) in [(330, 330), (336, 448), (15, 15), (17, 17)] {
+        for (w, h) in [(1, 1), (8, 8), (15, 15), (17, 17), (330, 330), (336, 448)] {
             assert!(!passthrough.uses_patch_formula(w, h, EncoderDtype::BFloat16));
             let img = lcg_rgb_image(w, h, w + h);
             assert_llava_wire_matches_float_tensor(
@@ -4187,6 +4187,19 @@ mod tests {
                 &format!("passthrough {w}x{h}"),
             );
         }
+        // Multi-image batches straddling the direct-vs-table pixel thresholds
+        // (`DIRECT_BF16_MAX_PIXELS = 64` and `DIRECT_F16_MAX_PIXELS = 256`).
+        let px8 = lcg_rgb_image(8, 8, 54);
+        assert_llava_wire_matches_float_tensor(
+            &passthrough,
+            &[&px8, &px8],
+            "passthrough 8x8 batch 2 (128 px)",
+        );
+        assert_llava_wire_matches_float_tensor(
+            &passthrough,
+            &[&one_step, &one_step],
+            "passthrough 16x16 batch 2 (512 px)",
+        );
         // Empty spatial dimension (0x16 with resize and crop disabled) succeeds.
         let zero = DynamicImage::ImageRgb8(RgbImage::new(0, 16));
         assert_llava_wire_matches_float_tensor(&passthrough, &[&zero], "zero width");

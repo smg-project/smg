@@ -9018,6 +9018,35 @@ mod tests {
     /// targets.
     #[test]
     fn squared_resize_serves_matches_squared_resize_outcome() {
+        // Pin every clause of `squared_resize_serves` individually so dropping
+        // any single condition fails even when `resize_bicubic_torch_aa_squared`
+        // shares the same predicate.
+        assert!(
+            !squared_resize_serves(4, 4, 8),
+            "square image is not served"
+        );
+        assert!(
+            !squared_resize_serves(8, 4, 8),
+            "wide image whose longer side equals out is not served"
+        );
+        assert!(
+            !squared_resize_serves(4, 8, 8),
+            "tall image whose longer side equals out is not served"
+        );
+        assert!(!squared_resize_serves(0, 4, 8), "zero width is not served");
+        assert!(!squared_resize_serves(4, 0, 8), "zero height is not served");
+        assert!(!squared_resize_serves(4, 8, 0), "zero out is not served");
+        assert_eq!(
+            squared_resize_serves(4, 6, 8),
+            cfg!(target_arch = "x86_64"),
+            "tall non-square positive image is served on x86-64 only"
+        );
+        assert_eq!(
+            squared_resize_serves(6, 4, 8),
+            cfg!(target_arch = "x86_64"),
+            "wide non-square positive image is served on x86-64 only"
+        );
+
         let background = Rgb([122, 116, 104]);
         let dims = [0u32, 1, 2, 3, 4, 7, 8];
         for &w in &dims {
