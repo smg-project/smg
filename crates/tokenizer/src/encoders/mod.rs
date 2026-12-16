@@ -123,6 +123,7 @@ impl RendererProfile {
     pub(crate) const NO_CAPABILITIES: RendererCapabilities = RendererCapabilities {
         media_handling: MediaHandling::Preprocess,
         enable_thinking_alias: false,
+        thinking_mode_words: false,
         native_assistant_continuation: false,
         raw_tool_call_arguments: false,
         leading_system_only: false,
@@ -214,9 +215,10 @@ impl TemplateAnswers<'_> {
     /// trailing assistant message the way the reference's
     /// `continue_final_message` does, takes a history call's arguments as the
     /// text the request sent when it writes them that way, reads
-    /// `enable_thinking` as the alias of its `thinking` switch when it reads
-    /// both, and handles media as `media_handling` says (resolved by the
-    /// tokenizer that owns the template).
+    /// `enable_thinking` as the alias of its `thinking` switch and a
+    /// `thinking_mode` of `"thinking"` or `"chat"` ahead of it where its
+    /// renders do, and handles media as `media_handling` says (resolved by
+    /// the tokenizer that owns the template).
     pub(crate) fn renderer_capabilities(
         &self,
         media_handling: MediaHandling,
@@ -233,6 +235,7 @@ impl TemplateAnswers<'_> {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
                 enable_thinking_alias: self.template.takes_enable_thinking_alias(),
+                thinking_mode_words: self.template.takes_thinking_mode_words(),
                 ..RendererProfile::TEMPLATE_CAPABILITIES
             },
             |profile| profile.capabilities,

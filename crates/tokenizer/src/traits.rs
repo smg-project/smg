@@ -137,6 +137,9 @@ pub struct RendererCapabilities {
     pub media_handling: MediaHandling,
     /// The renderer reads `enable_thinking` as an alias of its thinking key.
     pub enable_thinking_alias: bool,
+    /// The renderer takes a `thinking_mode` of `"thinking"` or `"chat"` ahead
+    /// of its thinking key (DeepSeek-V4.1's chat templates).
+    pub thinking_mode_words: bool,
     /// With `add_generation_prompt` false and `continue_final_message` set
     /// the renderer continues a trailing assistant message itself (no EOS, no
     /// generation header); the gateway must keep the message instead of
