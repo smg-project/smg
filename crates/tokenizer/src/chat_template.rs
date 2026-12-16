@@ -6074,14 +6074,14 @@ impl ChatTemplateState {
         }
     }
 
-    /// Whether one bare user turn's generation prompt, as the template
-    /// renders it, leaves a `<think>` block open: the text after the turn,
-    /// read by the source walk's own text test. The walk misses MiniMax M2's
-    /// `<think>`, built by concatenation (`']~b]ai' ~ '\n' ~ '<think>' ~
-    /// '\n'`), and ERNIE 4.5 21B A3B Thinking's, written after its loop
-    /// outside any `add_generation_prompt` branch; their prompts open it all
-    /// the same. `false` where the turn does not render or its text is not in
-    /// the prompt.
+    /// Whether one bare user turn's prompt, as the template renders it with
+    /// the generation prompt, ends in `<think>`, so the completion starts
+    /// inside it. The walk misses MiniMax M2's `<think>`, built by
+    /// concatenation (`']~b]ai' ~ '\n' ~ '<think>' ~ '\n'`), and ERNIE 4.5
+    /// 21B A3B Thinking's, written after its loop outside any
+    /// `add_generation_prompt` branch; both prompts end in it all the same. A
+    /// `<think>` the template writes anywhere else, as prose in a turn, opens
+    /// nothing. `false` where the turn does not render.
     fn rendered_prefill_opens_think_block(&self) -> bool {
         let messages = [serde_json::json!({"role": "user", "content": "probe"})];
         let params = ChatTemplateParams {
@@ -6089,11 +6089,9 @@ impl ChatTemplateState {
             now: Some(render_instant()),
             ..Default::default()
         };
-        self.apply(&messages, params).ok().is_some_and(|prompt| {
-            prompt.rfind("probe").is_some_and(|at| {
-                ThinkDetector::think_block_open_after_text(&prompt[at + "probe".len()..], false)
-            })
-        })
+        self.apply(&messages, params)
+            .ok()
+            .is_some_and(|prompt| prompt.trim_end().ends_with("<think>"))
     }
 }
 
