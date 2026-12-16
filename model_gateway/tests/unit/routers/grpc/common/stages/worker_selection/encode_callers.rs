@@ -477,6 +477,85 @@ fn an_encode_requests_pair_side_refused_whole_answers_no_trusted_workers() {
     }
 }
 
+/// A side refused whole does not hide a gap that no retry mends. The
+/// request carries a cache salt and an image its decode must take. The
+/// decode that applies the salt takes no image. The other decode takes
+/// images and applies no salt. No pair serves the request, whatever a
+/// certificate says: the answer is the 400 `cache_partition_not_supported`
+/// with the first decode trusted, and the same with it refused by its
+/// certificate. The refused side's 503 would have the client try again for
+/// nothing. The encoder is over, so the engine sheds each request as
+/// saturated ahead of the pair's own verdict.
+#[test]
+fn a_pair_side_refused_whole_does_not_hide_a_partition_no_pair_applies() {
+    use openai_protocol::common::CachePartition;
+    use smg_worker::{
+        labels::{CACHE_PARTITION_FIELDS_LABEL, SUPPORTS_VISION_LABEL},
+        test_support::RefusedEngine,
+    };
+
+    for refused in [false, true] {
+        let (stage, registry) = overload_stage(true);
+        // A second decode, built as the first was: it takes images and
+        // applies no salt.
+        let first = worker_at(&registry, 9162);
+        let metadata = first.metadata();
+        let mut spec = (*metadata.spec).clone();
+        spec.url = "grpc://127.0.0.1:9163".to_owned();
+        let sighted =
+            BasicWorkerBuilder::from_spec(spec).health_config(metadata.health_config.clone());
+        registry
+            .register(Arc::new(sighted.build()))
+            .expect("a second decode");
+        worker_at(&registry, 9163).set_status(WorkerStatus::Ready);
+        let prefill = BasicWorkerBuilder::carrying(&worker_at(&registry, 9161))
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt");
+        registry.register_or_replace(Arc::new(prefill.build()));
+        let mut salted = BasicWorkerBuilder::carrying(&worker_at(&registry, 9162))
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+            .label(SUPPORTS_VISION_LABEL, "false");
+        if refused {
+            salted = salted.engine_connection(RefusedEngine);
+        }
+        registry.register_or_replace(Arc::new(salted.build()));
+        worker_at(&registry, 9162).set_status(WorkerStatus::Ready);
+        assert!(registry.set_worker_overloaded(&worker_at(&registry, 9160), true));
+        let partition = CachePartitionDemand::of(&CachePartition {
+            cache_salt: Some("s"),
+            ..Default::default()
+        });
+        let demand = EpdDemands {
+            partition,
+            ..tests::one_image(true)
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let result = stage.select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![1]],
+            demand,
+            None,
+        );
+        match result {
+            Err(EpdSelectionFailure::CachePartitionUnsupported(named)) => {
+                assert_eq!(named, partition, "refused={refused}");
+            }
+            Err(EpdSelectionFailure::Placement(failure)) => {
+                let answer = stage.pair_failure(MODEL, *failure);
+                let code = error::extract_error_code_from_response(&answer);
+                panic!("refused={refused}: answered {} {code}", answer.status());
+            }
+            _ => panic!("refused={refused}: no pair applies the salt to an image"),
+        }
+        assert_eq!(
+            selection_sheds(&recorder.handle().render()),
+            None,
+            "refused={refused}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
     use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;

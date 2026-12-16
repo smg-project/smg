@@ -500,14 +500,24 @@ impl PrefillCandidateError for PairFailure {
 /// An encoder can saturate before the pair is checked. Building the 503 counts a shed.
 pub(crate) enum EngineMiss {
     Pair(Box<PairFailure>),
-    Saturated,
+    /// The engine shed the request as saturated. The role is the side of
+    /// the pair whose every worker the request may use is refused by its
+    /// certificate, where there is one ([`saturated_encode`]). That side
+    /// is no overload: it is answered [`no_trusted_workers`], and no shed
+    /// is counted. The route reads the miss behind the gaps that no retry
+    /// mends.
+    Saturated(Option<WorkerRole>),
 }
 
 impl EngineMiss {
     pub(crate) fn into_failure(self, model_id: &str) -> Box<PairFailure> {
         match self {
             Self::Pair(failure) => failure,
-            Self::Saturated => Box::new(PairFailure {
+            Self::Saturated(Some(role)) => Box::new(PairFailure {
+                role,
+                verdict: PlacementFailure::Refused(no_trusted_workers(model_id)),
+            }),
+            Self::Saturated(None) => Box::new(PairFailure {
                 role: WorkerRole::Decode,
                 verdict: PlacementFailure::AllOverloaded(overload::selection_shed(model_id)),
             }),
@@ -4178,7 +4188,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 }
                 Some(Declined::Profile) => PlacementFailure::Refused(unknown_profile()),
                 _ if refuses_overloaded(&refused) => {
-                    return Err(saturated_encode(model_id, pairs, wire, &inputs));
+                    return Err(saturated_encode(pairs, wire, &inputs));
                 }
                 _ => return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable)),
             };
@@ -4525,14 +4535,16 @@ fn refused_side(
 /// The miss of an encode request that the engine shed as saturated, ahead
 /// of the pair's own verdict ([`pair_and_encoders_by_engine`]). A side of
 /// the pair refused whole by its certificate is no overload, as for a
-/// request with no items ([`pair_unplaced`]): the miss is that side's
-/// answer ([`no_trusted_workers`]), and no shed is counted. Any other is
-/// the route's to answer ([`EngineMiss::Saturated`]). Cold and never
-/// inlined, so a placed request's path holds none of it.
+/// request with no items ([`pair_unplaced`]): the miss names that side
+/// ([`EngineMiss::Saturated`]). It is the route's to answer, as every
+/// other such miss is. The route knows the gaps that no retry mends, and
+/// answers them first: the request's filter holds a worker to less than
+/// the request asks, so a side found refused whole here may hold no worker
+/// that serves the request at all. Cold and never inlined, so a placed
+/// request's path holds none of it.
 #[cold]
 #[inline(never)]
 fn saturated_encode(
-    model_id: &str,
     pairs: &PdPairIndex,
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
@@ -4543,13 +4555,7 @@ fn saturated_encode(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
-    match refused_side(pairs, admitted).flatten() {
-        Some(role) => {
-            let verdict = PlacementFailure::Refused(no_trusted_workers(model_id));
-            EngineMiss::Pair(Box::new(PairFailure { role, verdict }))
-        }
-        None => EngineMiss::Saturated,
-    }
+    EngineMiss::Saturated(refused_side(pairs, admitted).flatten())
 }
 
 /// A pair's decode asked again behind its prefill's answer: the placement
