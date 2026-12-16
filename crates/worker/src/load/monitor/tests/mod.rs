@@ -1,5 +1,6 @@
 mod joined;
 mod prom_scrape;
+mod rank_coverage;
 mod worker_load_manager;
 
 use std::{collections::HashMap, sync::mpsc};
@@ -80,6 +81,7 @@ pub(super) struct PushedRecord {
     pub(super) age: Duration,
     pub(super) telemetry: LoadTelemetry,
     pub(super) snapshot: SchedulerLoadSnapshot,
+    pub(super) dp_rank_count: Option<u32>,
     pub(super) engine_silence: Option<Duration>,
     pub(super) reports_every_step: bool,
     pub(super) prefill_pending: Option<u64>,
@@ -91,6 +93,7 @@ impl Default for PushedRecord {
             age: Duration::ZERO,
             telemetry: LoadTelemetry::empty(),
             snapshot: SchedulerLoadSnapshot::default(),
+            dp_rank_count: None,
             engine_silence: None,
             reports_every_step: false,
             prefill_pending: None,
@@ -150,6 +153,12 @@ impl PushedRecord {
         self
     }
 
+    /// The record advertising `count` managed DP ranks (`0` = cold-boot placeholder).
+    pub(super) fn dp_rank_count(mut self, count: u32) -> Self {
+        self.dp_rank_count = Some(count);
+        self
+    }
+
     /// The record carrying `memory` as its memory section.
     pub(super) fn memory(mut self, memory: EngineMemoryMetricsSnapshot) -> Self {
         self.snapshot.memory = Some(memory);
@@ -204,6 +213,10 @@ impl LoadRecord for PushedRecord {
 
     fn prefill_pending(&self) -> Option<u64> {
         self.prefill_pending
+    }
+
+    fn dp_rank_count(&self) -> Option<u32> {
+        self.dp_rank_count
     }
 }
 
@@ -4818,4 +4831,97 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
         *sink.said.lock(),
         vec![Said::Forget("http://w:1".to_string(), true), Said::Reset]
     );
+}
+
+/// Publish a poll that started at `asked`, including any racing pushes.
+fn polled_at(
+    monitor: &WorkerMonitor,
+    worker: &Arc<dyn Worker>,
+    asked: Instant,
+    answer: WorkerLoadResponse,
+) {
+    polled_between(monitor, worker, (asked, asked), answer);
+}
+
+fn polled_between(
+    monitor: &WorkerMonitor,
+    worker: &Arc<dyn Worker>,
+    (asked, received): (Instant, Instant),
+    answer: WorkerLoadResponse,
+) {
+    let engine = vec![(Arc::clone(worker), Some(answer))];
+    let run = monitor.polls.lock().run;
+    let members = std::slice::from_ref(worker);
+    assert!(monitor.publish_polled(
+        run,
+        worker.model_id(),
+        members,
+        vec![PollAnswer {
+            received,
+            ..PollAnswer::new(asked, None, engine)
+        }]
+    ));
+}
+
+/// Create a ready worker with an optional declared rank count.
+fn grpc_worker(url: &str, dp_size: Option<usize>) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .models(vec![ModelCard::new("llama-3")])
+        .health_config(crate::test_support::no_health_check());
+    if let Some(size) = dp_size {
+        builder = builder.zmq_engine_group(size);
+    }
+    let worker = builder.build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+/// Read the report exposed to routing after a poll or a push flush.
+fn published_report(monitor: &WorkerMonitor, url: &str) -> WorkerLoadResponse {
+    monitor
+        .load_state
+        .snapshot()
+        .get(url)
+        .unwrap_or_else(|| panic!("missing published report for {url}"))
+        .clone()
+}
+
+/// Build a poll from rank IDs, token capacities and the wire width.
+fn poll_response(ranks: &[(i32, i32)], dp_rank_count: i32, unverified: bool) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&(dp_rank, total_tokens)| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: total_tokens,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count,
+        dp_rank_count_unverified: unverified,
+        ..Default::default()
+    }
+}
+
+fn rank_monitor(url: &str) -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
+    let (registry, monitor) = build_monitor();
+    let worker = grpc_worker(url, None);
+    registry.register(Arc::clone(&worker)).unwrap();
+    (monitor, worker)
+}
+
+fn poll_with_slots(ranks: &[(i32, i32)], width: i32, slots: i32) -> WorkerLoadResponse {
+    let mut answer = poll_response(ranks, width, false);
+    for row in &mut answer.loads {
+        row.max_running_requests = slots;
+    }
+    answer
+}
+
+fn rank_push(width: u32, slots: i32) -> PushedRecord {
+    let mut record = pushed(1).dp_rank_count(width);
+    record.snapshot.max_running_requests = slots;
+    record
 }

@@ -1,0 +1,888 @@
+use super::*;
+
+/// Out-of-order pushes on a rank, delayed older polls, and polls spliced with
+/// contradicting newer pushes all fail closed.
+#[tokio::test]
+async fn out_of_order_push_and_older_or_contradicting_poll_fail_closed() {
+    let (registry, monitor) = build_monitor();
+    let w1 = grpc_worker("grpc://ooo-push:9000", None);
+    registry.register(Arc::clone(&w1)).unwrap();
+    let t0 = Instant::now();
+
+    // Newer push establishes rank 0 with width 2; delayed older push claiming
+    // width 1 must not narrow or verify the report.
+    monitor.apply_pushed_load(
+        &w1,
+        0,
+        &pushed(2).dp_rank_count(2),
+        t0 + Duration::from_secs(2),
+    );
+    let delayed = PushedRecord {
+        age: Duration::from_secs(5),
+        dp_rank_count: Some(1),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(&w1, 0, &delayed, t0 + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w1.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // Delayed older poll arriving after a newer verified width-2 poll must be
+    // marked unverified and leave width 2 intact.
+    let w2 = grpc_worker("grpc://older-poll:9000", None);
+    registry.register(Arc::clone(&w2)).unwrap();
+    let t_new = Instant::now();
+    let t_old = t_new - Duration::from_secs(2);
+    monitor.apply_pushed_load(&w2, 0, &pushed(1).dp_rank_count(2), t_old);
+    monitor.apply_pushed_load(&w2, 1, &pushed(1).dp_rank_count(2), t_old);
+    polled_at(
+        &monitor,
+        &w2,
+        t_new,
+        poll_response(&[(0, 1000), (1, 1000)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w2.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    polled_between(
+        &monitor,
+        &w2,
+        (t_old, t_new + Duration::from_secs(1)),
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    let r = published_report(&monitor, w2.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // Poll claiming width 1 spliced with a newer pushed row attesting width 2
+    // must mark the merged poll report unverified.
+    let w3 = grpc_worker("grpc://splice-mismatch:9000", None);
+    registry.register(Arc::clone(&w3)).unwrap();
+    let t_poll = Instant::now();
+    let t_push = t_poll + Duration::from_secs(1);
+    monitor.apply_pushed_load(&w3, 0, &pushed(3).dp_rank_count(2), t_push);
+    polled_at(&monitor, &w3, t_poll, poll_response(&[(0, 1000)], 1, false));
+    let r = published_report(&monitor, w3.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // Partial poll naming [rank 2] spliced with an omitted pushed row [rank 0]
+    // of the same attested width 2 must still mark the merged poll unverified.
+    let w4 = grpc_worker("grpc://splice-omitted:9000", None);
+    registry.register(Arc::clone(&w4)).unwrap();
+    let t_p4 = Instant::now();
+    monitor.apply_pushed_load(
+        &w4,
+        0,
+        &pushed(1).dp_rank_count(2),
+        t_p4 + Duration::from_secs(1),
+    );
+    polled_at(&monitor, &w4, t_p4, poll_response(&[(2, 1000)], 2, false));
+    let r = published_report(&monitor, w4.url());
+    assert_eq!(r.loads.len(), 2);
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // Same-width rank replacement ([0] -> [1]) departs rank 0 and bumps barrier
+    // so a delayed pre-poll push from retired rank 0 cannot certify as Some(1).
+    let w5 = grpc_worker("grpc://rank-replace:9000", None);
+    registry.register(Arc::clone(&w5)).unwrap();
+    let t_start = Instant::now();
+    monitor.apply_pushed_load(&w5, 0, &pushed(1).dp_rank_count(1), t_start);
+    let t_replace = t_start + Duration::from_secs(1);
+    polled_at(
+        &monitor,
+        &w5,
+        t_replace,
+        poll_response(&[(1, 1000)], 1, false),
+    );
+    let delayed_retired = PushedRecord {
+        age: Duration::from_secs(2),
+        dp_rank_count: Some(1),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(
+        &w5,
+        0,
+        &delayed_retired,
+        t_replace + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w5.url());
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+}
+
+/// A legacy push inherits a positive width even if that width arrived out of order.
+#[tokio::test]
+async fn rank_width_keeps_explicit_evidence_after_poll_start() {
+    for (prior, width) in [
+        (None, 2),
+        (Some(0), 2),
+        (Some(2), 2),
+        (Some(2), 1),
+        (Some(4), 2),
+    ] {
+        let (monitor, w) = rank_monitor("grpc://racing-width:9000");
+        let asked = Instant::now();
+        let at = |ms| asked + Duration::from_millis(ms) + PUSHED_ONE_WAY_MARGIN;
+        if let Some(prev) = prior {
+            if prev > 0 {
+                monitor.apply_pushed_load(
+                    &w,
+                    0,
+                    &pushed(1).dp_rank_count(prev),
+                    asked - Duration::from_secs(1),
+                );
+            }
+            monitor.apply_pushed_load(&w, 0, &pushed(0).dp_rank_count(0), at(40));
+        }
+        let explicit = PushedRecord {
+            age: Duration::from_millis(20),
+            ..pushed(1).dp_rank_count(width)
+        };
+        monitor.apply_pushed_load(&w, 0, &explicit, at(50));
+        monitor.apply_pushed_load(&w, 0, &pushed(1), at(60));
+        polled_at(&monitor, &w, asked, poll_response(&[(0, 1000)], 1, false));
+        for step in 0..=1 {
+            if step == 1 {
+                monitor.apply_pushed_load(&w, 0, &pushed(1), at(100));
+                monitor.flush_pushed();
+            }
+            let report = published_report(&monitor, w.url());
+            assert_eq!(report.dp_rank_count, width as i32, "prior={prior:?}");
+            assert_eq!(report.lists_every_rank(), width == 1);
+        }
+    }
+}
+
+/// An idle poll-only rank stays partial until the servicer clears its marker.
+#[tokio::test]
+async fn rank_width_repeated_fallback_waits_for_poll_only_snapshot() {
+    let (monitor, w) = rank_monitor("grpc://poll-only-placeholder:9000");
+    let t = Instant::now();
+    monitor.apply_pushed_load(&w, 0, &pushed(0).dp_rank_count(0), t);
+    monitor.flush_pushed();
+    let mut poll = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    poll.loads[0].num_running_reqs = 1;
+    for i in 1..=3 {
+        poll.loads[1].is_placeholder = i != 3;
+        polled_at(&monitor, &w, t + Duration::from_secs(i), poll.clone());
+        assert_eq!(
+            published_report(&monitor, w.url()).lists_every_rank(),
+            i == 3,
+            "poll {i}"
+        );
+    }
+}
+
+/// Legacy servicers can shrink a profiled set without certifying its width.
+#[tokio::test]
+async fn rank_width_profiled_legacy_polls_shrink_before_and_after_pushes() {
+    for pushing in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://legacy-scale-down:9000");
+        let t = Instant::now();
+        if pushing {
+            for rank in 0..4 {
+                monitor.apply_pushed_load(&w, rank, &pushed(1), t);
+            }
+            monitor.flush_pushed();
+        }
+        let rows = [(0, 1000), (1, 1000), (2, 1000), (3, 1000)];
+        for (i, width) in [(1, 4), (2, 2)] {
+            let mut poll = poll_response(&rows[..width], width as i32, true);
+            for row in &mut poll.loads {
+                row.num_running_reqs = 1;
+            }
+            polled_at(&monitor, &w, t + Duration::from_secs(i), poll);
+            let report = published_report(&monitor, w.url());
+            assert_eq!(report.dp_rank_count, width as i32, "pushing={pushing}");
+            assert!(report.lists_every_rank());
+            assert_eq!(report.verified_dp_rank_count(), None);
+        }
+    }
+}
+
+/// Stale polls must still count ranks outside the returned set.
+#[tokio::test]
+async fn rank_width_stale_generation_floors_the_outgoing_union() {
+    let (monitor, w) = rank_monitor("grpc://stale-union:9000");
+    let t = Instant::now();
+    monitor.apply_pushed_load(&w, 2, &pushed(0).dp_rank_count(0), t);
+    monitor.flush_pushed();
+    let asked = t + Duration::from_secs(1);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), asked + PUSHED_ONE_WAY_MARGIN);
+    let mut reports = monitor.pushed_reports.lock();
+    let file = reports.get_mut(w.url()).unwrap();
+    file.samples[0].version = Some((2, 1));
+    let mut poll = poll_response(&[(0, 0), (1, 0)], 2, true);
+    poll.loads[1].num_running_reqs = 1;
+    monitor.lay_polled(
+        file,
+        &mut poll,
+        None,
+        (asked, asked + Duration::from_secs(1)),
+        Some((1, 1)),
+    );
+    monitor.floor_rank_count(&w, Some(file), &mut poll, 2);
+    assert_eq!(poll.dp_rank_count, 3);
+    assert!(!poll.lists_every_rank());
+}
+
+/// An undersized unprofiled poll cannot retire the omitted rank's identity.
+#[tokio::test]
+async fn rank_width_narrow_poll_keeps_omitted_ids_for_fallback() {
+    let (monitor, w) = rank_monitor("grpc://narrow-verified:9000");
+    let t = Instant::now();
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1).dp_rank_count(2), t);
+    }
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(1),
+        poll_response(&[(1, 0)], 1, false),
+    );
+    let partial = published_report(&monitor, w.url());
+    assert_eq!(partial.dp_rank_count, 2);
+    assert_eq!(partial.verified_dp_rank_count(), None);
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(2),
+        poll_response(&[(1, 0), (2, 0)], 2, true),
+    );
+    let fallback = published_report(&monitor, w.url());
+    assert_eq!(fallback.dp_rank_count, 3);
+    assert!(!fallback.lists_every_rank());
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(3),
+        poll_response(&[(1, 0), (2, 0)], 2, false),
+    );
+    let confirmed = published_report(&monitor, w.url());
+    assert_eq!(confirmed.verified_dp_rank_count(), Some(2));
+}
+
+/// A retraction removes old ranks, but cannot forget pushes racing the poll.
+#[tokio::test]
+async fn rank_width_retraction_preserves_concurrent_rank_ids() {
+    let (monitor, w) = rank_monitor("grpc://retract-retained:9000");
+    let t = Instant::now();
+    let record = pushed(1).dp_rank_count(2);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &record, t + PUSHED_ONE_WAY_MARGIN * 3);
+    }
+    polled_at(&monitor, &w, t, poll_response(&[], 0, false));
+    {
+        let reports = monitor.pushed_reports.lock();
+        let file = &reports[w.url()];
+        assert_eq!(file.width.coverage.observed, rank_mask(&file.report));
+    }
+    polled_at(
+        &monitor,
+        &w,
+        t + Duration::from_secs(1),
+        poll_response(&[(2, 0)], 2, false),
+    );
+    monitor.apply_pushed_load(&w, 0, &record, t + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let partial = published_report(&monitor, w.url());
+    assert_eq!(partial.verified_dp_rank_count(), None);
+    assert_eq!(partial.dp_rank_count, 3);
+    monitor.apply_pushed_load(&w, 1, &record, t + Duration::from_secs(3));
+    monitor.flush_pushed();
+    assert_eq!(published_report(&monitor, w.url()).dp_rank_count, 2);
+}
+
+/// A pushed floor stays replaceable even after an inconsistent poll.
+#[tokio::test]
+async fn rank_width_contradiction_does_not_promote_an_old_push_to_a_poll() {
+    let (monitor, w) = rank_monitor("grpc://stale-push-remap:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1).dp_rank_count(2), at(2));
+    }
+    monitor.flush_pushed();
+    let delayed = PushedRecord {
+        age: Duration::from_secs(2),
+        ..pushed(1).dp_rank_count(4)
+    };
+    monitor.apply_pushed_load(&w, 0, &delayed, at(3));
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(4), poll_response(&[(1, 0)], 1, false));
+    assert_eq!(published_report(&monitor, w.url()).dp_rank_count, 4);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).dp_rank_count(2), at(5));
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        at(6),
+        poll_response(&[(0, 0), (2, 0)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    assert!(!monitor.has_receipt(w.url(), 1));
+}
+
+/// A fallback replaces the reading while the push still corroborates membership.
+#[tokio::test]
+async fn rank_width_fallback_preserves_an_advertised_remap() {
+    let (monitor, w) = rank_monitor("grpc://fallback-remap:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let record = pushed(1).dp_rank_count(2);
+    for rank in [2, 3, 0] {
+        monitor.apply_pushed_load(&w, rank, &record, t);
+    }
+    monitor.flush_pushed();
+    let mut fallback = poll_response(&[(0, 0), (1, 0)], 2, true);
+    fallback.loads[1].is_placeholder = true;
+    polled_at(&monitor, &w, at(1), fallback);
+    monitor.apply_pushed_load(&w, 1, &record, at(2));
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        at(3),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    for rank in [2, 3] {
+        assert!(!monitor.has_receipt(w.url(), rank));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_legacy_scale_down_retires_only_polled_bounds() {
+    for explicit in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://legacy-window:9000");
+        let t = Instant::now();
+        let record = if explicit {
+            pushed(1).dp_rank_count(2)
+        } else {
+            pushed(1)
+        };
+        monitor.apply_pushed_load(&w, 0, &record, t);
+        monitor.flush_pushed();
+        let ranks = [(0, 1000), (1, 1000)];
+        for (i, n) in [(1, 2), (2, 1), (3, 1)] {
+            // A verified profiled poll supersedes push evidence. An
+            // unprofiled one cannot retire an independent push bound.
+            let mut poll = poll_response(&ranks[..n], n as i32, n == 1);
+            for row in &mut poll.loads {
+                row.max_running_requests = 4;
+                if explicit && n == 2 {
+                    row.max_total_num_tokens = 0;
+                }
+            }
+            polled_at(&monitor, &w, t + Duration::from_secs(i), poll);
+            let expected = if explicit || n == 2 { 8 } else { 4 };
+            assert_eq!(
+                w.max_running_requests(),
+                Some(expected),
+                "poll {i}, explicit={explicit}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rank_width_legacy_shrink_rejects_a_delayed_departure() {
+    let (monitor, w) = rank_monitor("grpc://legacy-retired:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut record = pushed(1);
+    record.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &record, t);
+    monitor.flush_pushed();
+    let mut poll = poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4);
+    polled_at(&monitor, &w, at(1), poll.clone());
+    assert_eq!(w.max_running_requests(), Some(12));
+    poll.loads.truncate(1);
+    poll.dp_rank_count = 1;
+    poll.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(2), poll.clone());
+    assert_eq!(w.max_running_requests(), Some(4));
+    record.age = Duration::from_secs(2);
+    monitor.apply_pushed_load(&w, 1, &record, at(3));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    polled_at(&monitor, &w, at(4), poll);
+    assert!(published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_stale_lower_bound_cannot_override_declared_membership() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://declared-legacy:9000", Some(2));
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    for i in 0..2 {
+        if i == 1 {
+            let stale = PushedRecord {
+                age: Duration::from_secs(2),
+                ..pushed(1).dp_rank_count(1)
+            };
+            monitor.apply_pushed_load(&w, 0, &stale, t + Duration::from_secs(1));
+        }
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &pushed(1), t + Duration::from_secs(i * 2));
+        }
+        monitor.flush_pushed();
+        assert_eq!(published_report(&monitor, w.url()).dp_rank_count, 2);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_retraction_keeps_pre_poll_survivors_partial() {
+    let (monitor, w) = rank_monitor("grpc://legacy-retraction:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut record = pushed(1);
+    record.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &record, t);
+    monitor.flush_pushed();
+    let poll = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    polled_at(&monitor, &w, at(1), poll);
+    assert_eq!(w.max_running_requests(), Some(8));
+    monitor.apply_pushed_load(&w, 0, &record, at(2) + PUSHED_ONE_WAY_MARGIN / 2);
+    polled_at(&monitor, &w, at(2), poll_response(&[], 0, false));
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    monitor.apply_pushed_load(&w, 0, &record, at(3));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+}
+
+/// Neither a newer receipt nor a cold row dates a delayed measurement.
+#[tokio::test]
+async fn rank_width_retraction_checks_the_current_reading() {
+    for placeholder in [true, false] {
+        let (monitor, w) = rank_monitor("grpc://retracted-reading:9000");
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        polled_at(&monitor, &w, t, poll_response(&[], 0, false));
+        let mut live = pushed(1);
+        live.snapshot.max_running_requests = 4;
+        if placeholder {
+            let mut poll = poll_response(&[(0, 0), (1, 1000)], 2, true);
+            poll.loads[0].is_placeholder = true;
+            poll.loads[1].max_running_requests = 4;
+            polled_at(&monitor, &w, at(1), poll);
+        } else {
+            monitor.apply_pushed_load(&w, 0, &live, at(1));
+        }
+        monitor.apply_pushed_load(&w, 1, &live, at(2));
+        monitor.flush_pushed();
+        let before = w.max_running_requests();
+        let mut stale = pushed(1).dp_rank_count(1);
+        stale.age = Duration::from_secs(5);
+        stale.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 0, &stale, at(3));
+        monitor.flush_pushed();
+        assert_eq!(
+            w.max_running_requests(),
+            before,
+            "placeholder={placeholder}"
+        );
+        assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        monitor.apply_pushed_load(&w, 0, &live, at(4));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_contradiction_keeps_the_announced_membership_bound() {
+    for legacy in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://contradictory-window:9000");
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut record = rank_push(2, 4);
+        let mut first = pushed(1);
+        first.snapshot.max_running_requests = 4;
+        if !legacy {
+            first = first.dp_rank_count(2);
+        }
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &first, t);
+        }
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+        polled_at(&monitor, &w, at(1), poll_response(&[(2, 1000)], 2, false));
+        if legacy {
+            // Only the second contradiction has a positive push bound.
+            monitor.apply_pushed_load(&w, 0, &record, at(2));
+            monitor.flush_pushed();
+            polled_at(&monitor, &w, at(3), poll_response(&[(2, 1000)], 2, false));
+        }
+        record.age = Duration::from_secs(5);
+        monitor.apply_pushed_load(&w, 2, &record, at(4));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+        assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        polled_at(
+            &monitor,
+            &w,
+            at(5),
+            poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        );
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            Some(2)
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_delayed_reading_preserves_a_newer_remap_advertisement() {
+    let (monitor, w) = rank_monitor("grpc://remap-order:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut record = pushed(1).dp_rank_count(1);
+    monitor.apply_pushed_load(&w, 1, &record, t);
+    monitor.flush_pushed();
+    let asked = at(1);
+    monitor.apply_pushed_load(&w, 0, &record, asked + PUSHED_ONE_WAY_MARGIN * 2);
+    record.age = PUSHED_ONE_WAY_MARGIN * 3;
+    monitor.apply_pushed_load(&w, 0, &record, asked + PUSHED_ONE_WAY_MARGIN * 3);
+    polled_at(&monitor, &w, asked, poll_response(&[(1, 0)], 1, false));
+    polled_at(&monitor, &w, at(2), poll_response(&[(0, 0)], 1, false));
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+    assert!(!monitor.has_receipt(w.url(), 1));
+}
+
+#[tokio::test]
+async fn rank_width_superseded_reading_cannot_borrow_the_remap_advertisement() {
+    let (monitor, w) = rank_monitor("grpc://superseded-window:9000");
+    let t = Instant::now();
+    let asked = t + Duration::from_secs(1);
+    let record = rank_push(1, 4);
+    monitor.apply_pushed_load(&w, 1, &record, t);
+    monitor.flush_pushed();
+    let newer = rank_push(2, 4);
+    monitor.apply_pushed_load(&w, 0, &newer, asked + PUSHED_ONE_WAY_MARGIN * 2);
+    let mut old = pushed(1).dp_rank_count(1);
+    old.age = PUSHED_ONE_WAY_MARGIN * 3;
+    old.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 0, &old, asked + PUSHED_ONE_WAY_MARGIN * 3);
+    let poll = poll_with_slots(&[(1, 1000)], 1, 4);
+    polled_between(
+        &monitor,
+        &w,
+        (asked, asked + PUSHED_ONE_WAY_MARGIN * 4),
+        poll,
+    );
+    monitor.apply_pushed_load(&w, 1, &newer, asked + Duration::from_secs(1));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    // A racing shrink constrains admission even before it can attest a remap.
+    let fallback = asked + Duration::from_secs(2);
+    polled_at(&monitor, &w, fallback, poll_response(&[(0, 0)], 1, false));
+    old.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 0, &old, fallback + PUSHED_ONE_WAY_MARGIN * 3 / 2);
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_narrow_fallback_excludes_a_pre_poll_push() {
+    let (monitor, w) = rank_monitor("grpc://narrow-fallback:9000");
+    let t = Instant::now();
+    let poll = poll_with_slots(&[(0, 1000)], 1, 4);
+    polled_at(&monitor, &w, t, poll.clone());
+    let mut record = rank_push(1, 4);
+    monitor.apply_pushed_load(&w, 0, &record, t + Duration::from_millis(30));
+    record.age = Duration::from_millis(10);
+    monitor.apply_pushed_load(&w, 0, &record, t + Duration::from_millis(35));
+    monitor.flush_pushed();
+    let asked = t + Duration::from_secs(1);
+    let mut late = rank_push(2, 4);
+    late.age = Duration::from_secs(2);
+    monitor.apply_pushed_load(&w, 1, &late, asked + Duration::from_millis(5));
+    polled_between(
+        &monitor,
+        &w,
+        (asked, asked + Duration::from_millis(10)),
+        poll,
+    );
+    monitor.apply_pushed_load(&w, 1, &late, asked + Duration::from_millis(15));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_unprofiled_attestation_limits_a_conflicting_union() {
+    let (monitor, w) = rank_monitor("grpc://unprofiled-remap:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_response(&[(1, 1000)], 1, false));
+    let mut record = rank_push(1, 4);
+    monitor.apply_pushed_load(&w, 0, &record, at(1000));
+    monitor.flush_pushed();
+    let mut legacy = pushed(1);
+    legacy.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &legacy, at(1100));
+    record.age = Duration::from_millis(680);
+    monitor.apply_pushed_load(&w, 1, &record, at(1200));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    let poll = poll_with_slots(&[(0, 0)], 1, 4);
+    polled_at(&monitor, &w, at(2000), poll);
+    monitor.apply_pushed_load(&w, 1, &record.dp_rank_count(2), at(2200));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_preserves_a_pushed_floor_until_a_verified_shrink() {
+    let (registry, monitor) = build_monitor();
+    // Zero-capacity 1/1 poll and missing/placeholder pushes preserve an
+    // undeclared worker's positive pushed floor until an authoritative shrink.
+    let w_zcap = grpc_worker("grpc://zcap-floor:9000", None);
+    registry.register(Arc::clone(&w_zcap)).unwrap();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w_zcap, 0, &pushed(1).dp_rank_count(2), t0);
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w_zcap,
+        t0 + Duration::from_secs(1),
+        poll_response(&[(0, 0)], 1, false),
+    );
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // Missing (`None`) and placeholder (`Some(0)`) pushes also preserve floor 2.
+    monitor.apply_pushed_load(&w_zcap, 0, &pushed(1), t0 + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    monitor.apply_pushed_load(
+        &w_zcap,
+        0,
+        &pushed(1).dp_rank_count(0),
+        t0 + Duration::from_secs(3),
+    );
+    monitor.flush_pushed();
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // An explicitly unverified 1/1 poll with absolute token capacity must also
+    // preserve the pushed floor of 2 (never clearing floor on untrusted/truncated polls).
+    polled_at(
+        &monitor,
+        &w_zcap,
+        t0 + Duration::from_secs(4),
+        poll_response(&[(0, 1000)], 1, true),
+    );
+    let r = published_report(&monitor, w_zcap.url());
+    assert_eq!(r.dp_rank_count, 2);
+    assert!(r.dp_rank_count_unverified);
+    assert_eq!(r.verified_dp_rank_count(), None);
+
+    // A verified complete profiled 1/1 poll authoritatively shrinks and verifies as Some(1).
+    polled_at(
+        &monitor,
+        &w_zcap,
+        t0 + Duration::from_secs(5),
+        poll_response(&[(0, 1000)], 1, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w_zcap.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn rank_width_retains_the_replaced_rows_floor_across_versions() {
+    let (registry, monitor) = build_monitor();
+    let t0 = Instant::now();
+    // A stale-version complete 1/1 poll must preserve a replaced row's
+    // floor and mark the poll response unverified.
+    let w_stale = grpc_worker("grpc://stale-version-floor:9000", None);
+    registry.register(Arc::clone(&w_stale)).unwrap();
+    monitor.apply_pushed_load(&w_stale, 0, &pushed(1).dp_rank_count(2), t0);
+    monitor.apply_pushed_load(&w_stale, 1, &pushed(1).dp_rank_count(4), t0);
+    {
+        let mut reports = monitor.pushed_reports.lock();
+        let file = reports.get_mut(w_stale.url()).unwrap();
+        file.samples[0].version = Some((2, 1));
+        file.samples[1].version = Some((1, 1));
+        let mut stale_poll = poll_response(&[(1, 1000)], 1, false);
+        let t_stale = t0 + Duration::from_secs(1);
+        let _ = monitor.lay_polled(
+            file,
+            &mut stale_poll,
+            None,
+            (t_stale, t_stale),
+            Some((1, 2)),
+        );
+        assert!(
+            stale_poll.dp_rank_count_unverified,
+            "stale-version poll must be marked unverified"
+        );
+        assert!(
+            matches!(file.samples[1].width, RowWidth::Unverified(4)),
+            "stale-version complete 1/1 poll must preserve replaced rank 1's floor of 4"
+        );
+        assert_eq!(
+            file.report.dp_rank_count, 4,
+            "file dp_rank_count must keep rank 1's preserved floor of 4 independently of rank 0"
+        );
+        assert_eq!(file.report.verified_dp_rank_count(), None);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_preserves_push_order_through_poll_rows() {
+    let (registry, monitor) = build_monitor();
+    // Poll-laid rows preserve per-rank `last_pushed_at` so a delayed older
+    // push after a floor-keeping zero-capacity 1/1 poll cannot drop floor 2.
+    let w_ooo = grpc_worker("grpc://poll-keeps-last-pushed:9000", None);
+    registry.register(Arc::clone(&w_ooo)).unwrap();
+    let t_ooo = Instant::now();
+    monitor.apply_pushed_load(&w_ooo, 0, &pushed(1).dp_rank_count(2), t_ooo);
+    monitor.flush_pushed();
+    monitor.apply_polled_load(
+        w_ooo.url(),
+        &poll_response(&[(0, 0)], 1, false),
+        t_ooo + Duration::from_secs(1),
+    );
+    let delayed_narrow = PushedRecord {
+        age: Duration::from_secs(2),
+        dp_rank_count: Some(1),
+        ..pushed(2)
+    };
+    monitor.apply_pushed_load(&w_ooo, 0, &delayed_narrow, t_ooo + Duration::from_secs(1));
+    monitor.flush_pushed();
+    let ooo_rep = published_report(&monitor, w_ooo.url());
+    assert_eq!(ooo_rep.dp_rank_count, 2);
+    assert_eq!(
+        ooo_rep.verified_dp_rank_count(),
+        None,
+        "delayed older push after floor-keeping poll must not certify narrower width"
+    );
+}
+
+#[tokio::test]
+async fn rank_width_dates_a_narrower_partial_poll() {
+    let (registry, monitor) = build_monitor();
+    // Newer partial attestation `[0]/2` after `[0]/4` advances `floor_at`
+    // so a width-1 push sampled between them cannot supersede `[0]/2`.
+    let w_p2 = grpc_worker("grpc://partial-4-then-2:9000", None);
+    registry.register(Arc::clone(&w_p2)).unwrap();
+    let tp1 = Instant::now();
+    monitor.apply_polled_load(w_p2.url(), &poll_response(&[(0, 1000)], 4, false), tp1);
+    let tp2 = tp1 + PUSHED_ONE_WAY_MARGIN * 6;
+    monitor.apply_polled_load(w_p2.url(), &poll_response(&[(0, 1000)], 2, false), tp2);
+    let mid_p2 = PushedRecord {
+        age: PUSHED_ONE_WAY_MARGIN * 2,
+        dp_rank_count: Some(1),
+        ..pushed(1)
+    };
+    monitor.apply_pushed_load(&w_p2, 0, &mid_p2, tp2);
+    monitor.flush_pushed();
+    let p2_rep = published_report(&monitor, w_p2.url());
+    assert_eq!(p2_rep.dp_rank_count, 4);
+    assert_eq!(
+        p2_rep.verified_dp_rank_count(),
+        None,
+        "delayed push between [0]/4 and [0]/2 must not supersede newer [0]/2 attestation"
+    );
+}
+
+#[tokio::test]
+async fn rank_width_keeps_the_floor_on_self_contradictory_polls() {
+    let (registry, monitor) = build_monitor();
+    // Contradictory profiled `[0, 1]/1` poll after verified 4/4 must keep
+    // width floor 4 so a subsequent zero-capacity 2/2 poll stays unverified.
+    for rank in [0, 2] {
+        let w_contra = grpc_worker(&format!("grpc://contradiction-{rank}:9000"), None);
+        registry.register(Arc::clone(&w_contra)).unwrap();
+        let tc0 = Instant::now();
+        monitor.apply_pushed_load(&w_contra, rank, &pushed(1).dp_rank_count(4), tc0);
+        monitor.flush_pushed();
+        monitor.apply_polled_load(
+            w_contra.url(),
+            &poll_response(&[(0, 1000), (1, 1000), (2, 1000), (3, 1000)], 4, false),
+            tc0 + Duration::from_secs(1),
+        );
+        monitor.apply_polled_load(
+            w_contra.url(),
+            &poll_response(&[(0, 1000), (1, 1000)], 1, false),
+            tc0 + Duration::from_secs(2),
+        );
+        polled_at(
+            &monitor,
+            &w_contra,
+            tc0 + Duration::from_secs(3),
+            poll_response(&[(0, 0), (1, 0)], 2, false),
+        );
+        let contra_rep = published_report(&monitor, w_contra.url());
+        assert_eq!(contra_rep.dp_rank_count, 4);
+        assert_eq!(
+            contra_rep.verified_dp_rank_count(),
+            None,
+            "contradictory [0, 1]/1 poll must not erase verified width-4 floor"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_keeps_a_stale_placeholder_partial() {
+    let (registry, monitor) = build_monitor();
+    // Stale `Some(0)` placeholder within 20 ms after a 0/0 retraction
+    // remains a placeholder (`1/2`, `!lists_every_rank()`).
+    let w_stale_ph = grpc_worker("grpc://stale-placeholder-retract:9000", None);
+    registry.register(Arc::clone(&w_stale_ph)).unwrap();
+    let ts0 = Instant::now();
+    monitor.apply_pushed_load(&w_stale_ph, 0, &pushed(1).dp_rank_count(1), ts0);
+    monitor.flush_pushed();
+    let ts_ret = ts0 + Duration::from_secs(1);
+    monitor.apply_polled_load(w_stale_ph.url(), &poll_response(&[], 0, false), ts_ret);
+    // Received 10 ms after retraction -> sampled 10 ms before `ts_ret` (stale).
+    monitor.apply_pushed_load(
+        &w_stale_ph,
+        0,
+        &pushed(2).dp_rank_count(0),
+        ts_ret + Duration::from_millis(10),
+    );
+    monitor.flush_pushed();
+    let stale_ph_rep = published_report(&monitor, w_stale_ph.url());
+    assert_eq!(stale_ph_rep.loads.len(), 1);
+    assert_eq!(stale_ph_rep.dp_rank_count, 2);
+    assert!(
+        !stale_ph_rep.lists_every_rank(),
+        "stale Some(0) placeholder must stay partial (1/2) rather than 1/1"
+    );
+    assert_eq!(stale_ph_rep.verified_dp_rank_count(), None);
+}
