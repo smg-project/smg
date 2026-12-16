@@ -8,9 +8,12 @@ use smg_grand_central::{
     service::controller::{Controller, State},
     store::{HealthPolicy, Registrant, WorkerFacts},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex};
 
 use crate::{config, net::vm_rss_kib};
+
+/// `VmRSS` is the whole process's: one measurement at a time.
+static MEASURING: Mutex<()> = Mutex::const_new(());
 
 /// The registration of worker `i`: the row both measurements here count.
 /// Unprobed, as a probe of its made-up address would put a failing lookup
@@ -33,13 +36,13 @@ fn stated_worker(i: u32) -> WorkerFacts {
     }
 }
 
-/// `VmRSS` of this process, in KiB; `0` where `/proc` has no answer.
 /// The Numbers table's resident rows: the controller serving idle, then with
 /// a thousand workers in its store. A measurement, run by name with
 /// `--ignored`; it prints and asserts only that the feed landed.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
+    let _alone = MEASURING.lock().await;
     let controller = Controller::bind(config()).await.expect("bind");
     let (store, holder) = (controller.store(), controller.workers());
     let mut readiness = controller.readiness();
@@ -69,17 +72,27 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
     served.expect("a clean stop");
 }
 
-/// Linux only: it refuses where `/proc` gives no `VmRSS`.
+/// The bytes a registered worker row adds to a serving controller, from the
+/// fleet sizes in `FULL_STEPS`; `spread` is the range of the step slopes.
+/// The rows are never polled: their made-up hosts get no connect signal.
+/// Every step is past the replication log's ring, which holds a row's copy
+/// for each of its last 4,096 events and so adds to the early steps only.
+/// `SMG_GC_MEASURE_FAST=1` takes `FAST_STEPS`. Linux only: it refuses where
+/// `/proc` gives no `VmRSS`, past 300 s, or above 4 GiB.
 #[tokio::test]
 #[ignore = "a measurement, run by name"]
-async fn bytes_a_worker_adds_between_one_and_ten_thousand_workers() {
+async fn bytes_a_worker_adds_between_five_and_ten_thousand_workers() {
+    const FULL_STEPS: [u32; 4] = [5_500, 7_000, 8_500, 10_000];
+    const FAST_STEPS: [u32; 4] = [4_500, 5_000, 5_500, 6_000];
+    const { assert!(FAST_STEPS[0] > 4_096) };
     const LIMIT: Duration = Duration::from_secs(300);
     const MOST_KIB: u64 = 4 * 1024 * 1024;
-    let fast = std::env::var_os("SMG_GC_MEASURE_FAST").is_some();
-    let (steps, mode): ([u32; 4], _) = if fast {
-        ([1_000, 2_000, 3_000, 4_000], " mode=fast")
+    let _alone = MEASURING.lock().await;
+    let fast = std::env::var("SMG_GC_MEASURE_FAST").is_ok_and(|fast| fast == "1");
+    let (steps, mode) = if fast {
+        (FAST_STEPS, " mode=fast")
     } else {
-        ([1_000, 4_000, 7_000, 10_000], "")
+        (FULL_STEPS, "")
     };
     let controller = Controller::bind(config()).await.expect("bind");
     let (store, holder) = (controller.store(), controller.workers());
