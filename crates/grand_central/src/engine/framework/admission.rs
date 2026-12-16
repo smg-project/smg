@@ -688,7 +688,7 @@ impl LoadLimits {
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
-            if rule.loads {
+            if rule.reads_report() {
                 report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
             }
             if !rule.reads_sends() {
@@ -1699,7 +1699,7 @@ impl Held {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
-                    if rule.loads && report.is_none() {
+                    if rule.reads_report() && report.is_none() {
                         is |= UNREPORTED;
                     }
                     continue;

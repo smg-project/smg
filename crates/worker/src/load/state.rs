@@ -430,6 +430,7 @@ impl TestFeed {
         let publication = next_publication();
         let idle = Arc::new(WorkerLoadResponse {
             dp_rank_count: 1,
+            dp_rank_count_unverified: true,
             loads: vec![SchedulerLoadSnapshot {
                 num_resident_tokens: Some(0),
                 ..Default::default()

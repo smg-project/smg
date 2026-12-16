@@ -653,7 +653,7 @@ To bound the work in flight, a load limit reads a `load.` metric beside its `sen
 A failed poll leaves the last sample and its original time intact.
 A report remains fresh through `view.max_report_age_ms`, and a signal through its own `max_age_ms`.
 A limit on sends alone needs neither.
-A worker with no load record, joining or withdrawn, is vetoed only by limits on sends.
+A worker with no load record, joining or withdrawn, is vetoed only by limits that read no report.
 
 **A worker starts idle until its first report.**
 At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.

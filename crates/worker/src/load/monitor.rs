@@ -802,6 +802,10 @@ impl PushedFile {
             self.series_held = false;
         }
         let mut load = self.report.clone();
+        // A rank a newer poll omitted stays withdrawn until it pushes again.
+        let mut samples = self.samples.iter();
+        load.loads
+            .retain(|_| samples.next().is_none_or(|sample| !sample.verdict_excluded));
         self.stamp(&mut load, timestamp);
         load.dp_rank_count = i32::try_from(
             load.loads
@@ -9480,7 +9484,8 @@ mod native_loads_tests {
                 &idle,
                 t0 + Duration::from_secs(2)
             )),
-            (2, 2, true)
+            (1, 2, false),
+            "idle sibling must not republish the rank the poll omitted"
         );
         assert!(
             !w.is_overloaded(),
