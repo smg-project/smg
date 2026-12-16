@@ -524,11 +524,13 @@ impl Charsmap {
     /// Walks the double-array trie through [`Self::unit`] and checks matched
     /// replacements through [`Self::validate_offset`] and
     /// [`Self::replacement_equals`] (at most 4 bytes via [`Self::norm_byte`]),
-    /// so an absent lead byte finishes in one unit load and a corrupt entry in
-    /// the range returns `Err` (which [`UnigramEncoder::build`] maps to
-    /// [`UnigramLoadError::Declined`] like every other non-ASCII candidate).
-    /// Returns `Ok(false)` (leaving the range on the library road) if `budget`
-    /// unit reads would be exceeded (e.g. a hostile cyclic trie).
+    /// so an absent lead byte finishes after two unit loads (root and lead
+    /// byte; 12 unit loads across `0xE4..=0xE9` when all six lead bytes are
+    /// absent) and a corrupt entry the walk reaches returns `Err` (which
+    /// [`UnigramEncoder::from_tokenizer`] maps to [`UnigramLoadError::Declined`]
+    /// like every other non-ASCII candidate). The walk stops at the first
+    /// rewritten entry, depth-1/2 prefix leaf, or `budget` exhaustion (leaving
+    /// the range on the library road), so entries past that point go unchecked.
     fn three_byte_range_unchanged(
         &self,
         b0: u8,
@@ -757,8 +759,9 @@ pub(crate) struct UnigramEncoder {
     unknown_score: f64,
     /// Which bytes of ASCII the character map leaves as they are.
     kept: [bool; 128],
-    /// Admitted two-byte BMP and General Punctuation characters left unchanged
-    /// by the loaded character map.
+    /// Admitted non-ASCII characters left unchanged by the loaded character map
+    /// (two-byte BMP, General Punctuation, `U+3000..=U+30FF` punctuation/kana,
+    /// and CJK Unified Ideographs `U+4E00..=U+9FFF`).
     admitted: Box<Admitted>,
 }
 
@@ -1346,11 +1349,14 @@ impl UnigramEncoder {
     /// this encoder admits it alone, or 0 when the character stops the walk.
     ///
     /// Admitted characters are:
-    /// - code points in [`TWO_BYTE_CANDIDATES`] (`0xC2..=0xDB`) and
-    ///   [`PUNCT_CANDIDATES`] (`0xE2 0x80..=0x81`) that the loaded model's
-    ///   character map leaves unchanged (recorded in [`Admitted`]); and
-    /// - the three-byte CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
-    ///   [`FULLWIDTH_FORMS_LAST`] (mapped through `map.transform`).
+    /// - code points in [`TWO_BYTE_CANDIDATES`] (`0xC2..=0xDB`),
+    ///   [`PUNCT_CANDIDATES`] (`0xE2 0x80..=0x81`), [`CJK_3000_CANDIDATES`]
+    ///   (`0xE3 0x80..=0x83`), and CJK Unified Ideographs (`U+4E00..=U+9FFF`)
+    ///   that the loaded model's character map leaves unchanged (recorded in
+    ///   [`Admitted`] and copied without calling `map.transform`); and
+    /// - the remaining three-byte CJK ranges from [`CJK_PUNCTUATION_FIRST`] to
+    ///   [`FULLWIDTH_FORMS_LAST`] (the rest of [`Self::cjk_unit`], mapped
+    ///   through `map.transform`).
     ///
     /// Every admitted code point has Unicode grapheme-break class Other and is
     /// not `Extended_Pictographic` in `unicode-segmentation` 1.13 (Unicode 17),
