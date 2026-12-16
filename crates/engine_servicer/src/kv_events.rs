@@ -62,27 +62,28 @@
 //!   the blocking pool in short holds of that lock. Subscribers from zero
 //!   that come while a snapshot is built or served share it, and get each
 //!   rank's window since its cut after its chunks, so the same holds for
-//!   them; a restart since the cut, or a window that no longer reaches back
-//!   to it, starts a snapshot of their own. A relay serves a few snapshot
-//!   streams at once (`SMG_KV_EVENT_SNAPSHOT_STREAMS`) and builds each
-//!   chunk on the blocking pool, so a burst of snapshots takes little of
-//!   the runtime it shares with the engine link (the RPC layer still encodes each chunk as it
-//!   sends it). Their bytes can also be paced together
-//!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`; unset or 0, the default,
-//!   unpaced). Pacing stretches a snapshot's send, and the live batches
-//!   behind its cut wait in the live channel meanwhile: a rate too low for
-//!   the history's horizon ends the stream with `DATA_LOSS` once it falls
-//!   behind past the history (logged as a warning naming the rate). A
-//!   stream past the cap is cut only once it holds a permit, so its cut is
-//!   no older than its turn; it sends nothing, load records included, while
-//!   it waits. A stream that goes [`DEFAULT_SNAPSHOT_STALL`] mid-snapshot
-//!   without being asked for its next chunk, or without being polled for
-//!   one that is ready (its reader stopped reading), loses its permit to
-//!   the streams waiting and ends with `RESOURCE_EXHAUSTED` when it is
-//!   polled again (the gateway subscribes from zero again, with no mark
-//!   against the worker's liveness). A stale cursor below the window stays
-//!   `OUT_OF_RANGE`: the gateway clears, resubscribes from zero and receives
-//!   the snapshot. Before anything was relayed, zero is live only.
+//!   them; a restart since the cut, a window that no longer reaches back to it,
+//!   a rank whose unknown count changed since it (the chunks' `unknown_before`
+//!   would be stale) or a failed build starts a snapshot of their own. A relay
+//!   serves a few snapshot streams at once (`SMG_KV_EVENT_SNAPSHOT_STREAMS`)
+//!   and builds each chunk on the blocking pool, so a burst of snapshots takes
+//!   little of the runtime it shares with the engine link (the RPC layer still
+//!   encodes each chunk as it sends it). Their bytes can also be paced together
+//!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`; unset or 0, the default, unpaced).
+//!   Pacing stretches a snapshot's send, and the live batches behind its cut
+//!   wait in the live channel meanwhile: a rate too low for the history's
+//!   horizon ends the stream with `DATA_LOSS` once it falls behind past the
+//!   history (logged as a warning naming the rate). A stream past the cap is
+//!   cut only once it holds a permit, so its cut is no older than its turn; it
+//!   sends nothing, load records included, while it waits. A stream that goes
+//!   [`DEFAULT_SNAPSHOT_STALL`] mid-snapshot without being asked for its next
+//!   chunk, or without being polled for one that is ready (its reader stopped
+//!   reading), loses its permit to the streams waiting and ends with
+//!   `RESOURCE_EXHAUSTED` when it is polled again (the gateway subscribes from
+//!   zero again, with no mark against the worker's liveness). A stale cursor
+//!   below the window stays `OUT_OF_RANGE`: the gateway clears, resubscribes
+//!   from zero and receives the snapshot. Before anything was relayed, zero is
+//!   live only.
 //!
 //! The publisher's own sequence numbers are kept, per rank. A sequence the
 //! relay did not receive is asked of that rank's replay socket (vLLM's and
