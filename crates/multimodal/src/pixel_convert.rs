@@ -1392,8 +1392,7 @@ mod avx2 {
 
     pub(super) fn write_bf16_affine_scalar(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         for (out, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-            let bits = (f32::from(value) * slope + intercept).to_bits();
-            *out = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+            *out = bf16_affine_scalar(value, slope, intercept);
         }
     }
 
@@ -1566,8 +1565,7 @@ mod avx2 {
         for (channel, plane) in [red, green, blue].into_iter().enumerate() {
             let (s, i) = (slope[channel], intercept[channel]);
             for (out, pixel) in plane.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
-                let bits = (f32::from(pixel[channel]) * s + i).to_bits();
-                *out = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+                *out = bf16_affine_scalar(pixel[channel], s, i);
             }
         }
     }
@@ -1623,8 +1621,7 @@ mod avx2 {
             let pixels = pixels.as_chunks::<3>().0;
             for (ch, cells) in cells.into_iter().enumerate() {
                 for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
-                    let bits = (f32::from(px[ch]) * slope[ch] + intercept[ch]).to_bits();
-                    *out = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+                    *out = bf16_affine_scalar(px[ch], slope[ch], intercept[ch]);
                 }
             }
         });
@@ -1982,6 +1979,15 @@ mod avx2 {
     #[inline]
     fn bf16_scalar(value: u8, scale: f32, offset: f32, reciprocal: f32) -> [u8; 2] {
         let bits = ((f32::from(value) * scale - offset) * reciprocal).to_bits();
+        ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes()
+    }
+
+    /// One byte through the affine formula, in the same separate `f32`
+    /// multiply-and-add operations and half-up rounding as the `mul_add_op`
+    /// vector step (unfused, unlike `fma_op`).
+    #[inline]
+    fn bf16_affine_scalar(value: u8, slope: f32, intercept: f32) -> [u8; 2] {
+        let bits = (f32::from(value) * slope + intercept).to_bits();
         ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes()
     }
 
