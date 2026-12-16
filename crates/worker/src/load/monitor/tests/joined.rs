@@ -441,7 +441,38 @@ impl LoadConsumer for CountedWriter {
     }
 }
 
-/// A poll that drops a rank from the verdict judges again; a writer needs a polled row.
+#[tokio::test]
+async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let writer = Arc::new(CountedWriter::default());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        writer.clone(),
+        1,
+        false,
+        false,
+    ));
+    let worker = overload_worker("http://no-voters:9000");
+    registry.register(Arc::clone(&worker)).unwrap();
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), Instant::now());
+    let mut reports = monitor.pushed_reports.lock();
+    let file = reports.get_mut(worker.url()).unwrap();
+    file.samples[0].verdict_excluded = true;
+    let merged = MergedPoll {
+        pushed: 1,
+        dropped_from_verdict: true,
+        ..Default::default()
+    };
+    let sink = monitor.classic.as_ref().unwrap();
+    let writes = writer.0.load(Ordering::Relaxed);
+    sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
+    assert_eq!(writer.0.load(Ordering::Relaxed), writes);
+    file.samples[0].verdict_excluded = false;
+    sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
+    assert_eq!(writer.0.load(Ordering::Relaxed), writes + 1);
+}
+
+/// A writer needs a polled row or a membership change that alters the verdict.
 #[tokio::test(start_paused = true)]
 async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush_order() {
     let now = time::Instant::now().into_std();
@@ -476,7 +507,10 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
         ),
         (0, pushed(0), before, of(full, 2), true, true),
         (1, saturated(), now, of(answer_of(1, 0), 2), true, false),
-        (1, saturated(), now, of(alone, 1), true, false),
+        // The departure raises mean pressure from 0.6 to 1.0. Only a
+        // changed verdict warrants a write when every survivor pushed.
+        (1, saturated(), now, of(alone.clone(), 1), true, true),
+        (1, pushed(0), now, of(alone, 1), false, false),
     ];
     for (writer, flushed) in [(false, false), (false, true), (true, false), (true, true)] {
         for (rank, record, received, answer, vetoed, reading) in &cases {

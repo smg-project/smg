@@ -92,6 +92,11 @@ impl<G: Generation> ClassicLoadSink<G> {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
+        // A versioned writer counts clear readings. No surviving row
+        // means the poll supplied no reading, even after a remap.
+        if version.is_some() && reading.loads.is_empty() {
+            return;
+        }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
     }
 
