@@ -532,10 +532,13 @@ pub(crate) enum Admitted {
     },
     /// A new arrival is decided: it states no ticket, or one that is not its own here. `booked`
     /// is its own part; the caller releases it, and counts it as an arrival unless the stated
-    /// ticket is one its host minted ([`unanswered`]).
+    /// ticket is one its host minted ([`unanswered`]) or this replica counted it held already
+    /// (`returned`).
     Arrived {
         /// The booked part and its pools; `None` at a pool with no worker.
         booked: Option<(Part, u8)>,
+        /// Whether the request had a ticket here that a take of the lead dropped.
+        returned: bool,
     },
     /// The request takes a ticket.
     Held {
@@ -544,7 +547,8 @@ pub(crate) enum Admitted {
         max_wait_micros: u32,
         /// Whether this ask filed the ticket: a new arrival's, under a new number or one an older
         /// leader minted. The caller counts a held request by it. `false` when the request's own
-        /// waiting ticket is answered again.
+        /// waiting ticket is answered again, or when a take of the lead dropped its ticket here
+        /// ([`ChargedHere`]): it was counted then.
         filed: bool,
     },
     /// Refused: the admission's cap or the cap of the band's entry is reached.
@@ -554,11 +558,15 @@ pub(crate) enum Admitted {
         /// holds requests. Counted apart
         /// ([`Judged::BandFull`](crate::engine::framework::admission::Judged::BandFull)).
         band_alone: bool,
+        /// As [`Self::Arrived`]'s.
+        returned: bool,
     },
     /// The step is closed.
     Closed {
         /// The refusal's retry hint.
         retry_after_secs: u16,
+        /// As [`Self::Arrived`]'s.
+        returned: bool,
     },
 }
 
@@ -2373,6 +2381,10 @@ impl Tickets {
         let kept = asked.ticket.filter(older);
         let kept =
             kept.filter(|id| !file.tickets.contains_key(id) && !file.charged_here.holds(*id));
+        // A request an earlier lead held keeps the charge it paid there, and was counted held
+        // there.
+        let paid = paid.filter(|_| kept.is_some());
+        let returned = paid.is_some();
         let mut deferred_left = None;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
@@ -2425,7 +2437,10 @@ impl Tickets {
             // passes here), over both caps for the wait left to it, and by no entry's words.
             let back = asked.minted_under == PUT_BACK;
             if room.unstaffed() && !back {
-                break 'admit Admitted::Arrived { booked: None };
+                break 'admit Admitted::Arrived {
+                    booked: None,
+                    returned,
+                };
             }
             let mut terms = room.terms();
             if back {
@@ -2501,19 +2516,24 @@ impl Tickets {
                 room.waits(first.is_some());
                 break 'admit Admitted::Arrived {
                     booked: Some((asked.part, asked.pools)),
+                    returned,
                 };
             }
             if file.closed || full || !asked.holds {
                 room.waits(first.is_some());
                 let retry_after_secs = terms.hint(asked.seed);
                 break 'admit if file.closed {
-                    Admitted::Closed { retry_after_secs }
+                    Admitted::Closed {
+                        retry_after_secs,
+                        returned,
+                    }
                 } else {
                     // A request of a host that holds none is refused as at the admission's
                     // cap, whatever its band's entry says.
                     Admitted::Full {
                         retry_after_secs,
                         band_alone: band_alone && asked.holds,
+                        returned,
                     }
                 };
             }
@@ -2532,8 +2552,7 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            // A request an earlier lead held keeps the charge it paid there.
-            let (under, charged_cached, held_blocks) = paid.filter(|_| kept.is_some()).map_or_else(
+            let (under, charged_cached, held_blocks) = paid.map_or_else(
                 || (rooms.number(), 0, asked.held_blocks),
                 |paid| (paid.under, paid.cached, paid.held_blocks),
             );
@@ -2582,7 +2601,7 @@ impl Tickets {
             // joins no line, is filed by no size, runs no pass and puts nobody out.
             if entries.files_apart() && !back {
                 if entries.puts_out() {
-                    let filed = (id, band, wait);
+                    let filed = (id, band, wait, !returned);
                     return self.sought_behind(
                         locked,
                         asked,
@@ -2604,7 +2623,7 @@ impl Tickets {
             Admitted::Held {
                 id,
                 max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
-                filed: true,
+                filed: !returned,
             }
         };
         let deferred_left =
@@ -2619,7 +2638,8 @@ impl Tickets {
     /// `locked`. First the filing's pass, under that hold, if an entry says a non-`fifo` order.
     /// Then, with the lock released, the arrival looks for one request to evict
     /// ([`Self::sought`]), unless it stated a ticket: an ask that keeps an older leader's number
-    /// looks for nobody. Answers the ticket, with `wait` as its longest wait.
+    /// looks for nobody, though its request may be listed ([`Self::listed`]). Answers the
+    /// ticket, with `wait` as its longest wait and `filed` as it counts.
     ///
     /// Out of line so that [`Self::admit`] stays small for a spec without the right.
     #[cold]
@@ -2635,7 +2655,7 @@ impl Tickets {
         room: &dyn Room,
         lent: u64,
         now: Instant,
-        (id, band, wait): (u64, i32, Duration),
+        (id, band, wait, filed): (u64, i32, Duration, bool),
         deferred_left: Option<DeferredSeek<R>>,
     ) -> Admitted {
         if room.entries().chooses() {
@@ -2648,11 +2668,13 @@ impl Tickets {
         self.seek_deferred(deferred_left, now);
         if asked.ticket.is_none() {
             self.sought(id, room, band, now);
+        } else {
+            self.listed(id, room, band, now);
         }
         Admitted::Held {
             id,
             max_wait_micros: u32::try_from(wait.as_micros()).unwrap_or(u32::MAX),
-            filed: true,
+            filed,
         }
     }
 
@@ -2684,6 +2706,19 @@ impl Tickets {
             .seeks(id, (listed, looks), room.entries(), now);
         if let Some((lent, seeker)) = seeker {
             self.seek_with(id, lent, room, seeker, now);
+        }
+    }
+
+    /// [`Self::sought`] without the search: ticket `id`, kept from an older number, moves to
+    /// [`Counts::Listed`] if its request may be listed, so its turn tells its room.
+    #[cold]
+    #[inline(never)]
+    fn listed(&self, id: u64, room: &dyn Room, band: i32, now: Instant) {
+        let (listed, _) = room.sought(band);
+        if listed {
+            self.file
+                .lock()
+                .seeks(id, (true, false), room.entries(), now);
         }
     }
 

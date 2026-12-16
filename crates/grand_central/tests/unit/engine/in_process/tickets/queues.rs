@@ -74,7 +74,8 @@ fn an_arrival_passes_no_ticket_of_its_queue_by_a_higher_band() {
     assert_eq!(
         higher,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
         }
     );
     assert_eq!(stands(&tickets, waiting), None);

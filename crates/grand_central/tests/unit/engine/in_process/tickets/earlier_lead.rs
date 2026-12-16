@@ -229,7 +229,19 @@ fn a_request_asked_again_after_a_take_is_answered_as_on_a_replica_that_never_led
             ..under(3, NORTH, 1)
         };
         let answers = [(&led_before, &before), (&never_led, &never)].map(|(tickets, spec)| {
-            let answer = tickets.admit(&again, spec.pool(), spec, now);
+            // Whether the hold counts the request held is its own case below.
+            let answer = match tickets.admit(&again, spec.pool(), spec, now) {
+                Admitted::Held {
+                    id,
+                    max_wait_micros,
+                    ..
+                } => Admitted::Held {
+                    id,
+                    max_wait_micros,
+                    filed: true,
+                },
+                other => other,
+            };
             spec.pool().free.set(1);
             wake(tickets, ADMISSION, MODEL, spec.pool(), now);
             (answer, stands(tickets, first))
@@ -239,6 +251,71 @@ fn a_request_asked_again_after_a_take_is_answered_as_on_a_replica_that_never_led
             "band {band}, wait left {wait_left:?}"
         );
     }
+}
+
+/// A request asked again after a take is not counted held again: this replica counted it at its first ask.
+#[test]
+fn a_request_asked_again_after_a_take_is_not_counted_held_again() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), now));
+
+    let again = Asked {
+        ticket: Some(first),
+        ..under(3, NORTH, 1)
+    };
+    let answer = tickets.admit(&again, spec.pool(), &spec, now);
+    assert!(
+        matches!(answer, Admitted::Held { id, filed: false, .. } if id == first),
+        "{answer:?}"
+    );
+    let other = Asked {
+        ticket: Some((2 << LeaseId::MINTED_UNDER) | 9),
+        ..under(3, SOUTH, 2)
+    };
+    let answer = tickets.admit(&other, spec.pool(), &spec, now);
+    assert!(
+        matches!(answer, Admitted::Held { filed: true, .. }),
+        "{answer:?}"
+    );
+}
+
+/// A request asked again after a take that fits at once, or finds the hold full, is answered as
+/// returned; so is no one stating a number another leader minted.
+#[test]
+fn a_request_asked_again_after_a_take_that_is_decided_at_once_is_answered_as_returned() {
+    let other = (2 << LeaseId::MINTED_UNDER) | 9;
+    for (stated, returned) in [(None, true), (Some(other), false)] {
+        let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+        let first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+        assert!(tickets.lead_taken(&spec, led(3), now));
+        let again = Asked {
+            ticket: Some(stated.unwrap_or(first)),
+            ..under(3, NORTH, 1)
+        };
+
+        spec.pool().free.set(1);
+        let fits = tickets.admit(&again, spec.pool(), &spec, now);
+        assert!(
+            matches!(fits, Admitted::Arrived { returned: r, .. } if r == returned),
+            "{fits:?}"
+        );
+    }
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), now));
+    for seed in 4..=6 {
+        held(tickets.admit(&under(3, SOUTH, seed), spec.pool(), &spec, now));
+    }
+    let again = Asked {
+        ticket: Some(first),
+        ..under(3, NORTH, 1)
+    };
+    let full = tickets.admit(&again, spec.pool(), &spec, now);
+    assert!(
+        matches!(full, Admitted::Full { returned: true, .. }),
+        "{full:?}"
+    );
 }
 
 /// A decision still running under term 2 when the take of term 3 happens files no ticket,
