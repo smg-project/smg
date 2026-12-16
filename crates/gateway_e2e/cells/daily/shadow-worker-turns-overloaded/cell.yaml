@@ -1,0 +1,34 @@
+shows: When a worker turns overloaded mid-run the live answers keep their turns, while the shadow's decisions move from agreeing to naming another target.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # One after the other, so the live turns alternate.
+  - send: { as: calm, count: 8 }
+  # Eight waiting requests put b at the default overload threshold.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: over, count: 8 }
+
+expect:
+  - answers: { of: calm, status: 200, worker: { a: 4, b: 4 }, in_turn: true }
+  # The shadow decides nothing that is served: the live turns go on to b.
+  - answers: { of: over, status: 200, worker: { a: 4, b: 4 }, in_turn: true }
+  - received: { a: 8, b: 8 }
+  # Calm, twin keeps the same turns as live. Over, it picks a every time:
+  # it agrees with the four live turns to a and names a beside each to b.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 12
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 4
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-outcome }
+      is: 0
