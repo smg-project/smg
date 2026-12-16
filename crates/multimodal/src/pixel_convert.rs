@@ -1210,10 +1210,12 @@ mod avx2 {
 
     /// Copies `n = dst.len().min(src.len())` bytes (`n <= 48`) using inline
     /// overlapping moves of 32/16/8/4/2/1 bytes so short tails never call
-    /// `memcpy` or emit `vzeroupper`.
+    /// `memcpy` or emit `vzeroupper`. Callers must keep `n <= 48`; larger
+    /// lengths would leave bytes between `32` and `n - 16` unwritten.
     #[inline(always)]
     fn copy_head(dst: &mut [u8], src: &[u8]) {
         let len = dst.len().min(src.len());
+        debug_assert!(len <= 48, "copy_head covers at most 48 bytes, got {len}");
         if len >= 32 {
             let tail = len - 16;
             dst[..32].copy_from_slice(&src[..32]);
@@ -1235,7 +1237,8 @@ mod avx2 {
         }
     }
 
-    /// Loads `src` (`len <= N`) into the start of a zeroed `[u8; N]` inline.
+    /// Loads `src` (`len <= N <= 48`) into the start of a zeroed `[u8; N]`
+    /// inline.
     #[inline(always)]
     fn load_head<const N: usize>(src: &[u8]) -> [u8; N] {
         let mut buf = [0u8; N];
