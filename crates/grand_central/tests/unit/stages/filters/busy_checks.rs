@@ -106,7 +106,11 @@ fn each_busy_check_answers_each_state_of_a_report_as_its_row_says() {
     let cx = Constraints::default();
     for (written, report, answer) in rows {
         let engine = profile_filtering(written);
-        let filter = &engine.profiles()[0].filters[0];
+        let filters = &engine.profiles()[0].filters;
+        assert_eq!(filters.len(), 1, "{written}");
+        let filter = &filters[0];
+        let expected_name = if written == RULE { "has-room" } else { written };
+        assert_eq!(filter.name(), expected_name, "{written}");
         let worker = [report.worker()];
         let asked = if filter.keep(&facts, &worker[0], &cx) {
             Keeps
