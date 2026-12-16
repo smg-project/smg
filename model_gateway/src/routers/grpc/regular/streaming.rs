@@ -3846,6 +3846,15 @@ impl<'a> ChatStream<'a> {
         };
         let prior = stop_decoder.tokens_read();
         let should_stop = reader.read(stop_decoder, chunk.token_ids(), &mut delta, &mut events)?;
+        // Scores can go out before the stop decoder releases the corresponding
+        // text. Once a worker sends scores, keep the normal finish path.
+        if self.stop_after_call
+            && chunk
+                .output_logprobs()
+                .is_some_and(|scores| !scores.is_empty())
+        {
+            self.stop_after_call = false;
+        }
         // The reader has filtered forbidden calls. Trust its close event:
         // formats such as JSON may close a call without a separate marker.
         let mut visible = events.len();
@@ -3858,11 +3867,7 @@ impl<'a> ChatStream<'a> {
                     }
                     Event::ToolCallEnd {
                         index: 0, ended, ..
-                    } if ended.is_closed()
-                        && counted >= self.spec.min_tokens
-                        // A worker can send whole-chunk scores even when not requested.
-                        && chunk.output_logprobs().is_none_or(|scores| scores.is_empty()) =>
-                    {
+                    } if ended.is_closed() && counted >= self.spec.min_tokens => {
                         visible = at + 1;
                         self.engine_outlived = true;
                         break;
@@ -3872,10 +3877,12 @@ impl<'a> ChatStream<'a> {
             }
         }
         let through = if self.engine_outlived {
+            // No Complete will correct a running count that lags the received IDs.
+            let received = stop_decoder.tokens_read();
             Some(ChunkEnd::at_chunk(
                 chunk,
-                counted,
-                stop_decoder.tokens_read(),
+                counted.max(received as u32),
+                received,
             ))
         } else {
             chunk_ends.read(chunk, counted, stop_decoder, &mut self.tail_tokens)

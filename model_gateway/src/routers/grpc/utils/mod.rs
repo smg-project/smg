@@ -225,7 +225,7 @@ impl ChunkEnd {
         tokens: usize,
     ) -> Self {
         Self {
-            tokens: tokens,
+            tokens,
             prompt: chunk.prompt_tokens(),
             cached: chunk.cached_tokens(),
             completion,

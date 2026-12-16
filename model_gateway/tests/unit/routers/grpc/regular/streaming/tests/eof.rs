@@ -748,7 +748,7 @@ async fn chat_events_with_spec(
             stream,
             dispatch(),
             Arc::new(CharacterTokenizer::default()),
-            (None, None, false, false, false),
+            (spec.stop.clone(), None, false, false, false),
             spec,
             &tx,
             None,
@@ -3854,7 +3854,8 @@ async fn single_tool_call_finishes_before_the_worker_sends_complete() {
             response: Some(scheduler::generate_response::Response::Chunk(
                 scheduler::GenerateStreamChunk {
                     token_ids,
-                    completion_tokens: generated,
+                    // The worker's count lags the IDs and no Complete will correct it.
+                    completion_tokens: generated - 1,
                     prompt_tokens: 7,
                     ..Default::default()
                 },
@@ -3975,6 +3976,23 @@ async fn single_tool_call_keeps_scored_text_and_logprobs_together() {
             "logprobs={requested}"
         );
     }
+}
+
+#[tokio::test]
+async fn single_tool_call_keeps_scored_text_released_by_a_later_chunk() {
+    let mut spec = single_call_spec("glm");
+    spec.stop = Some(StringOrArray::String("</tool_call>TAILSTOP".into()));
+    let scored = "<tool_call>lookup<arg_key>q</arg_key><arg_value>rain</arg_value></tool_call>TAIL";
+    // The stop decoder holds the closing tag and TAIL until X rules out the stop.
+    let frames = vec![
+        chunk_with_logprobs(0, scored),
+        chunk(0, "X"),
+        complete(0, "stop"),
+    ];
+    let (result, events) = chat_events_with_spec(frames, spec, "0").await;
+    result.unwrap();
+    assert_eq!(logprob_carriers(&events)[0].1, scored);
+    assert_eq!(chat_text(&events, 0, "content"), "TAILX");
 }
 
 #[tokio::test]
