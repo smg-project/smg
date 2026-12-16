@@ -20,7 +20,10 @@ use openai_protocol::{
 use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
-use smg_worker::identity::{basic::RuntimeType, endpoint::Endpoint};
+use smg_worker::{
+    identity::{basic::RuntimeType, endpoint::Endpoint},
+    registry::{Generation, RoutingSnapshot, ServedCards},
+};
 use tracing::{debug, warn};
 
 use crate::{
@@ -28,7 +31,7 @@ use crate::{
     middleware::{into_messages_envelope, AuthConfig},
     routers::{
         common::{header_utils::apply_provider_headers, snapshot::WorkerRegistry},
-        error, provider_support,
+        error,
     },
 };
 
@@ -181,11 +184,17 @@ pub(crate) async fn list_models_with(
                 )
                 .await;
         }
-        if registry.is_empty() {
+        // The members and the cards come from one published fleet.
+        let fleet = registry.global_generation();
+        if fleet.routing().members().is_empty() {
             return shape.no_models(request_id).await;
         }
         return shape
-            .list(registered_inventory_cards(registry), &page, request_id)
+            .list(
+                registered_inventory_cards(registry, fleet.routing()),
+                &page,
+                request_id,
+            )
             .await;
     }
 
@@ -234,7 +243,12 @@ pub(crate) async fn retrieve_model_with(
 ) -> Response {
     let canonical = registry.resolve_model_alias(model_id);
     let wanted = canonical.as_deref().unwrap_or(model_id);
-    let card = self_hosted_card(registry, wanted);
+    let fleet = registry.global_generation();
+    let served = fleet.routing().served_cards();
+    let card = served
+        .card(wanted)
+        .cloned()
+        .or_else(|| unpublished_card(registry, served, wanted));
     let shape = ModelShape::from_headers(headers);
     match card {
         Some(card) => shape.single(card),
@@ -261,25 +275,17 @@ fn external_inventory_requested(query: Option<&str>) -> Result<bool, String> {
     Ok(include.unwrap_or(false))
 }
 
-/// Use `spec.models` because lazy discovery can replace `worker.models()` with one caller's
-/// catalogue. Local cards and aliases win id collisions. Fill only missing providers on copies.
-/// As in admission, `provider_of` uses the worker spec's provider, then its URL. External
-/// endpoint registration omits the spec provider even if declared, leaving only the URL.
-/// If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
-fn registered_inventory_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    let mut cards = listed_cards(registry);
-    for worker in registry.get_all() {
-        if worker.metadata().spec.runtime_type == RuntimeType::External {
-            let spec = &worker.metadata().spec;
-            let provider = provider_support::provider_of(spec);
-            cards.extend(spec.models.iter().cloned().map(|mut card| {
-                if card.provider.is_none() {
-                    card.provider.clone_from(&provider);
-                }
-                card
-            }));
-        }
-    }
+/// The external cards are the registration cards, as lazy discovery can replace
+/// `worker.models()` with one caller's catalogue. A card naming no provider carries its
+/// worker's: the spec's, then the URL's, as in admission. External endpoint registration omits
+/// the spec provider even if declared, leaving only the URL. Local cards and aliases win id
+/// collisions. If neither card nor worker identifies a provider, OpenAI reports `self_hosted`.
+fn registered_inventory_cards(
+    registry: &WorkerRegistry,
+    fleet: &RoutingSnapshot,
+) -> Vec<ModelCard> {
+    let mut cards = listed_cards(registry, fleet);
+    cards.extend_from_slice(fleet.served_cards().external());
     cards.sort_by(|a, b| a.id.cmp(&b.id));
     cards.dedup_by(|a, b| a.id == b.id);
     cards
@@ -304,60 +310,47 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// Copy only the first matching self-hosted card to avoid cloning whole card lists.
-fn self_hosted_card(registry: &WorkerRegistry, wanted: &str) -> Option<ModelCard> {
-    let mut card = None;
-    for worker in &registry.get_all() {
-        if matches!(worker.metadata().spec.runtime_type, RuntimeType::External) {
-            continue;
-        }
-        let found = worker.any_model(&mut |candidate| {
-            let hit = candidate.id == wanted;
-            if hit {
-                card = Some(candidate.clone());
-            }
-            hit
-        });
-        if found {
-            break;
-        }
+/// The card of a model a batch registers, before the batch publishes it: the registry's. Read
+/// only for a name the published fleet does not show, so a model it shows with no self-hosted
+/// card (an external or cardless one) answers none without a walk of its workers.
+fn unpublished_card(
+    registry: &WorkerRegistry,
+    served: &ServedCards,
+    wanted: &str,
+) -> Option<ModelCard> {
+    if served.shows(wanted) {
+        return None;
     }
+    let mut card = None;
+    registry
+        .get_by_model(wanted)
+        .iter()
+        .filter(|worker| worker.metadata().spec.runtime_type != RuntimeType::External)
+        .any(|worker| {
+            worker.any_model(&mut |candidate| {
+                let hit = candidate.id == wanted;
+                if hit {
+                    card = Some(candidate.clone());
+                }
+                hit
+            })
+        });
     card
 }
 
-fn self_hosted_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    registry
-        .get_all()
-        .iter()
-        .filter(|w| !matches!(w.metadata().spec.runtime_type, RuntimeType::External))
-        .flat_map(|w| w.models())
-        .collect()
-}
-
 /// List cards first, then their routable aliases so clients can discover each name they can use.
-/// Sort each group by id because registry order varies and cursors must work across replicas.
+/// Each group comes sorted by id: registry order varies and cursors must work across replicas.
 /// List an alias only under the model it resolves to. This excludes registered ids, losing
 /// claims to a contested alias and the reserved wildcard.
-fn listed_cards(registry: &WorkerRegistry) -> Vec<ModelCard> {
-    let mut cards = self_hosted_cards(registry);
-    cards.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut aliased: Vec<ModelCard> = cards
-        .iter()
-        .flat_map(|card| {
-            card.aliases
-                .iter()
-                .filter(|alias| {
-                    registry.resolve_model_alias(alias).as_deref() == Some(card.id.as_str())
-                })
-                .map(|alias| ModelCard {
-                    id: alias.clone(),
-                    aliases: Vec::new(),
-                    ..card.clone()
-                })
-        })
-        .collect();
-    aliased.sort_by(|a, b| a.id.cmp(&b.id));
-    cards.extend(aliased);
+fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<ModelCard> {
+    let served = fleet.served_cards();
+    let mut cards = served.cards().to_vec();
+    cards.extend(
+        served
+            .aliases()
+            .filter(|(id, alias)| registry.resolve_model_alias(&alias.id).as_deref() == Some(*id))
+            .map(|(_, alias)| alias.clone()),
+    );
     cards
 }
 
@@ -375,7 +368,7 @@ async fn registry_models_response(
     page: &messages::ListModelsQuery,
     request_id: String,
 ) -> Response {
-    let cards = listed_cards(registry);
+    let cards = listed_cards(registry, registry.global_generation().routing());
     if cards.is_empty() {
         shape.no_models(request_id).await
     } else {
@@ -384,8 +377,9 @@ async fn registry_models_response(
 }
 
 /// Try healthy external upstreams concurrently, restricted to providers the caller's `router`
-/// accepts. Use `provider_of` as in admission. Pass the requested page for Messages clients
-/// and `None` for OpenAI. Return the first successful inventory or `None` if all fail.
+/// accepts: the one a worker's spec names, else its URL's, as in admission. Pass the requested
+/// page for Messages clients and `None` for OpenAI. Return the first successful inventory or
+/// `None` if all fail.
 async fn fetch_upstream_models(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -394,9 +388,10 @@ async fn fetch_upstream_models(
     page: Option<&messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
     let unique_urls: Vec<_> = registry
-        .get_workers_filtered(None, None, None, Some(RuntimeType::External), true)
-        .iter()
-        .filter(|w| router.takes(provider_support::provider_of(&w.metadata().spec).as_ref()))
+        .global_generation()
+        .routing()
+        .external_reaching(|provider| router.takes(provider))
+        .filter(|w| w.is_healthy())
         .map(|w| w.url().to_string())
         .collect::<HashSet<_>>()
         .into_iter()

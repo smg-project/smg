@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    model_card::ModelCard,
+    worker::{ProviderType, WorkerSpec},
     UNKNOWN_MODEL_ID,
 };
 
@@ -133,10 +135,26 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
+    fleet: FleetLookups,
 }
 
 impl Generation for RoutingSnapshot {
     fn of(members: Workers) -> Self {
+        Self::over(members, FleetLookups::default())
+    }
+
+    fn of_fleet(members: Workers) -> Self {
+        let fleet = FleetLookups::of(&members);
+        Self::over(members, fleet)
+    }
+
+    fn members(&self) -> &Workers {
+        &self.members
+    }
+}
+
+impl RoutingSnapshot {
+    fn over(members: Workers, fleet: FleetLookups) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
@@ -187,15 +205,10 @@ impl Generation for RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+            fleet,
         }
     }
 
-    fn members(&self) -> &Workers {
-        &self.members
-    }
-}
-
-impl RoutingSnapshot {
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
     }
@@ -218,15 +231,319 @@ impl RoutingSnapshot {
     pub fn several_models(&self) -> bool {
         self.several_models
     }
+
+    /// The members that serve `model_id`, in member order: those with a card
+    /// of that id or alias, and those with no card. Each comes with its
+    /// provider for the model, as [`Worker::provider_for_model`] answers.
+    /// Kept by the fleet's generation only, as are the reads below.
+    pub fn serving(
+        &self,
+        model_id: &str,
+    ) -> impl Iterator<Item = (&Arc<dyn Worker>, Option<&ProviderType>)> {
+        let serving = &self.fleet.serving;
+        let mut carded = serving.carded.get(model_id).map_or(&[][..], |at| at);
+        let mut wildcard = &serving.wildcard[..];
+        std::iter::from_fn(move || {
+            let take_carded = match (carded.first(), wildcard.first()) {
+                (Some(server), Some(&any)) => server.at < any,
+                (carded, _) => carded.is_some(),
+            };
+            let (at, provider) = if take_carded {
+                let (server, rest) = carded.split_first()?;
+                carded = rest;
+                (server.at, server.provider.as_ref())
+            } else {
+                let (&any, rest) = wildcard.split_first()?;
+                wildcard = rest;
+                (any, None)
+            };
+            let worker = self.members.get(at)?;
+            Some((worker, provider.or_else(|| worker.default_provider())))
+        })
+    }
+
+    /// Whether the members name more than one default provider.
+    pub fn several_providers(&self) -> bool {
+        self.fleet.serving.several_providers
+    }
+
+    /// The cards the self-hosted members serve.
+    pub fn served_cards(&self) -> &ServedCards {
+        &self.fleet.served_cards
+    }
+
+    /// The external members whose spec names a provider `wanted` takes.
+    /// `wanted` is asked once for each provider the members have.
+    pub fn external_naming(
+        &self,
+        wanted: impl Fn(Option<&ProviderType>) -> bool,
+    ) -> impl Iterator<Item = &Arc<dyn Worker>> {
+        self.external_where(move |providers| wanted(providers.named.as_ref()))
+    }
+
+    /// The external members whose reached provider `wanted` takes: the one
+    /// their spec names, else their URL's. Asked as in [`Self::external_naming`].
+    pub fn external_reaching(
+        &self,
+        wanted: impl Fn(Option<&ProviderType>) -> bool,
+    ) -> impl Iterator<Item = &Arc<dyn Worker>> {
+        self.external_where(move |providers| wanted(providers.reached.as_ref()))
+    }
+
+    fn external_where(
+        &self,
+        wanted: impl Fn(&Providers) -> bool,
+    ) -> impl Iterator<Item = &Arc<dyn Worker>> {
+        self.fleet
+            .external
+            .iter()
+            .filter(move |(providers, _)| wanted(providers))
+            .flat_map(|(_, positions)| positions.iter())
+            .filter_map(|&at| self.members.get(at))
+    }
+}
+
+/// The lookups across every member, which only the fleet's generation
+/// builds: a worker of many models is not indexed again for each of them.
+#[derive(Debug, Default)]
+struct FleetLookups {
+    serving: ServingIndex,
+    served_cards: ServedCards,
+    /// The positions of the external members, by their providers: as few
+    /// groups as there are providers, however many members each has.
+    external: Box<[(Providers, Box<[usize]>)]>,
+}
+
+impl FleetLookups {
+    fn of(members: &Workers) -> Self {
+        let mut external = FxHashMap::<Providers, Vec<usize>>::default();
+        for (at, worker) in members.iter().enumerate() {
+            let spec = &worker.metadata().spec;
+            if spec.runtime_type == RuntimeType::External {
+                external.entry(Providers::of(spec)).or_default().push(at);
+            }
+        }
+        Self {
+            serving: ServingIndex::of(members),
+            served_cards: ServedCards::of(members),
+            external: external
+                .into_iter()
+                .map(|(providers, positions)| (providers, positions.into_boxed_slice()))
+                .collect(),
+        }
+    }
+}
+
+/// The providers of an external worker.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Providers {
+    /// The one its spec names.
+    named: Option<ProviderType>,
+    /// The one it reaches: the named one, else its URL's.
+    reached: Option<ProviderType>,
+}
+
+impl Providers {
+    fn of(spec: &WorkerSpec) -> Self {
+        let reached = spec
+            .provider
+            .clone()
+            .or_else(|| ProviderType::from_url(&spec.url));
+        Self {
+            named: spec.provider.clone(),
+            reached,
+        }
+    }
+}
+
+/// The positions in the members of the workers that serve each model.
+#[derive(Debug, Default)]
+struct ServingIndex {
+    /// Keyed by every id and alias of the members' cards, in member order.
+    carded: FxHashMap<String, Box<[Server]>>,
+    /// The members with no card, which serve any model.
+    wildcard: Box<[usize]>,
+    several_providers: bool,
+}
+
+impl ServingIndex {
+    fn of(members: &Workers) -> Self {
+        let mut carded = FxHashMap::<String, Vec<Server>>::default();
+        let mut wildcard = Vec::new();
+        for (at, worker) in members.iter().enumerate() {
+            let mut has_card = false;
+            worker.any_model(&mut |card| {
+                has_card = true;
+                for name in std::iter::once(&card.id).chain(&card.aliases) {
+                    let server = Server { at, provider: None };
+                    match carded.get_mut(name.as_str()) {
+                        Some(servers) if servers.last().is_some_and(|last| last.at == at) => {}
+                        Some(servers) => servers.push(server),
+                        None => {
+                            carded.insert(name.clone(), vec![server]);
+                        }
+                    }
+                }
+                false
+            });
+            if !has_card {
+                wildcard.push(at);
+            }
+            // The first registration card naming a model gives its provider:
+            // in reverse, the first one writes last.
+            for card in worker.metadata().spec.models.all().iter().rev() {
+                for name in std::iter::once(&card.id).chain(&card.aliases) {
+                    let server = carded
+                        .get_mut(name.as_str())
+                        .and_then(|servers| servers.last_mut());
+                    if let Some(server) = server.filter(|server| server.at == at) {
+                        server.provider.clone_from(&card.provider);
+                    }
+                }
+            }
+        }
+        let first = members.first().map(|worker| worker.default_provider());
+        Self {
+            carded: carded
+                .into_iter()
+                .map(|(name, positions)| (name, positions.into_boxed_slice()))
+                .collect(),
+            wildcard: wildcard.into_boxed_slice(),
+            several_providers: members
+                .iter()
+                .any(|worker| Some(worker.default_provider()) != first),
+        }
+    }
+}
+
+/// A member that serves a model.
+#[derive(Debug)]
+struct Server {
+    /// Its position in the members.
+    at: usize,
+    /// The provider its registration card of the model names.
+    provider: Option<ProviderType>,
+}
+
+/// The self-hosted members' cards, one per id: the first member's.
+#[derive(Debug, Default)]
+pub struct ServedCards {
+    /// Sorted by id.
+    cards: Box<[ModelCard]>,
+    /// Each id's position in `cards`.
+    by_id: FxHashMap<String, usize>,
+    /// Each alias as a card of its own, with the id of the card that
+    /// declares it, sorted by alias.
+    aliases: Box<[(String, ModelCard)]>,
+    /// Every id a member shows or was registered with, external ones too:
+    /// each name the registry may index a published member under.
+    shown: FxHashSet<String>,
+    /// The external members' registration cards, one per id, sorted by id:
+    /// the first member's, with its reached provider where the card names
+    /// none.
+    external: Box<[ModelCard]>,
+}
+
+impl ServedCards {
+    fn of(members: &Workers) -> Self {
+        let mut cards = Vec::new();
+        let mut shown = FxHashSet::<String>::default();
+        let mut external = Vec::new();
+        for worker in members.iter() {
+            let spec = &worker.metadata().spec;
+            for id in spec.models.iter().map(|card| card.id.as_str()) {
+                if !shown.contains(id) {
+                    shown.insert(id.to_owned());
+                }
+            }
+            any_model_shown(worker.as_ref(), &mut |id| {
+                if !shown.contains(id) {
+                    shown.insert(id.to_owned());
+                }
+                false
+            });
+            if spec.runtime_type == RuntimeType::External {
+                let reached = Providers::of(spec).reached;
+                external.extend(spec.models.iter().map(|card| {
+                    let mut card = card.clone();
+                    if card.provider.is_none() {
+                        card.provider.clone_from(&reached);
+                    }
+                    card
+                }));
+            } else {
+                worker.any_model(&mut |card| {
+                    cards.push(card.clone());
+                    false
+                });
+            }
+        }
+        cards.sort_by(|a, b| a.id.cmp(&b.id));
+        cards.dedup();
+        // Every card's aliases, before the duplicates of an id go: two
+        // members may give one id different aliases.
+        let mut aliases = Vec::<(String, ModelCard)>::new();
+        for card in &mut cards {
+            let declared = std::mem::take(&mut card.aliases);
+            for alias in &declared {
+                let named = ModelCard {
+                    id: alias.clone(),
+                    ..card.clone()
+                };
+                aliases.push((card.id.clone(), named));
+            }
+            card.aliases = declared;
+        }
+        aliases.sort_by(|(a_id, a), (b_id, b)| a.id.cmp(&b.id).then_with(|| a_id.cmp(b_id)));
+        aliases.dedup_by(|(a_id, a), (b_id, b)| a.id == b.id && a_id == b_id);
+        cards.dedup_by(|a, b| a.id == b.id);
+        external.sort_by(|a, b| a.id.cmp(&b.id));
+        external.dedup_by(|a, b| a.id == b.id);
+        let by_id = cards
+            .iter()
+            .enumerate()
+            .map(|(at, card)| (card.id.clone(), at))
+            .collect();
+        Self {
+            cards: cards.into_boxed_slice(),
+            by_id,
+            aliases: aliases.into_boxed_slice(),
+            shown,
+            external: external.into_boxed_slice(),
+        }
+    }
+
+    /// The external members' registration cards, one per id, sorted by id.
+    pub fn external(&self) -> &[ModelCard] {
+        &self.external
+    }
+
+    /// One card per id, sorted by id.
+    pub fn cards(&self) -> &[ModelCard] {
+        &self.cards
+    }
+
+    /// The card of `id`, not of an alias.
+    pub fn card(&self, id: &str) -> Option<&ModelCard> {
+        self.by_id.get(id).and_then(|&at| self.cards.get(at))
+    }
+
+    /// Each alias's card, sorted by alias, with the id of the card that
+    /// declares it. An alias two ids declare is listed under both.
+    pub fn aliases(&self) -> impl Iterator<Item = (&str, &ModelCard)> {
+        self.aliases.iter().map(|(id, card)| (id.as_str(), card))
+    }
+
+    /// Whether a member shows `id` or was registered with it.
+    pub fn shows(&self, id: &str) -> bool {
+        self.shown.contains(id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        model_card::ModelCard, registry::WorkerRegistry, test_support::BasicWorkerBuilder,
-        UNKNOWN_MODEL_ID,
-    };
+    use crate::{registry::WorkerRegistry, test_support::BasicWorkerBuilder, UNKNOWN_MODEL_ID};
 
     #[test]
     fn a_removal_cannot_publish_ahead_of_a_join_already_in_the_map() {
@@ -435,5 +752,166 @@ mod tests {
             .map(|(case, ..)| case)
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_model_is_served_by_the_members_that_support_it_in_member_order() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        for (url, card) in [
+            ("http://a:1", Some(ModelCard::new("m").with_alias("alias"))),
+            ("http://b:1", None),
+            ("http://c:1", Some(ModelCard::new("n"))),
+            ("http://d:1", Some(ModelCard::new("m"))),
+        ] {
+            let builder = BasicWorkerBuilder::new(url);
+            let builder = match card {
+                Some(card) => builder.model(card),
+                None => builder,
+            };
+            registry.register(Arc::new(builder.build()));
+        }
+        let fleet = registry.global_generation();
+        for model in ["m", "alias", "n", "other"] {
+            let urls = |workers: &mut dyn Iterator<Item = &Arc<dyn Worker>>| {
+                workers.map(|w| w.url().to_owned()).collect::<Vec<_>>()
+            };
+            let supporting = urls(&mut fleet.members().iter().filter(|w| w.supports_model(model)));
+            let serving = &mut fleet.serving(model).map(|(worker, _)| worker);
+            assert_eq!(urls(serving), supporting, "{model}");
+        }
+    }
+
+    #[test]
+    fn the_served_cards_are_the_self_hosted_ones_one_per_id_by_id() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        for (url, runtime, cards) in [
+            (
+                "http://a:1",
+                RuntimeType::Sglang,
+                vec![ModelCard::new("n").with_alias("x")],
+            ),
+            (
+                "http://b:1",
+                RuntimeType::Sglang,
+                vec![
+                    ModelCard::new("m").with_alias("y"),
+                    ModelCard::new("n").with_alias("z"),
+                ],
+            ),
+            (
+                "http://c:1",
+                RuntimeType::External,
+                vec![ModelCard::new("e")],
+            ),
+        ] {
+            let builder = BasicWorkerBuilder::new(url).runtime_type(runtime);
+            registry.register(Arc::new(builder.models(cards).build()));
+        }
+        let fleet = registry.global_generation();
+        let served = fleet.served_cards();
+        let ids: Vec<_> = served.cards().iter().map(|card| card.id.as_str()).collect();
+        assert_eq!(ids, ["m", "n"]);
+        assert_eq!(served.card("m").map(|card| card.id.as_str()), Some("m"));
+        assert!(served.card("e").is_none() && served.card("y").is_none());
+        let aliases: Vec<_> = served
+            .aliases()
+            .map(|(id, alias)| (id, alias.id.as_str()))
+            .collect();
+        assert_eq!(aliases, [("n", "x"), ("m", "y"), ("n", "z")]);
+        assert!(served.shows("n") && served.shows("e") && !served.shows("x"));
+        let external: Vec<_> = served.external().iter().map(|card| &card.id).collect();
+        assert_eq!(external, ["e"]);
+    }
+
+    #[test]
+    fn the_external_members_are_found_by_the_provider_named_and_reached() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        for (url, provider) in [
+            ("https://api.anthropic.com", None),
+            ("http://a:1", Some(ProviderType::OpenAI)),
+            ("http://b:1", None),
+        ] {
+            let mut spec = WorkerSpec::new(url);
+            spec.provider = provider;
+            let builder = BasicWorkerBuilder::from_spec(spec).runtime_type(RuntimeType::External);
+            registry.register(Arc::new(builder.build()));
+        }
+        registry.register(Arc::new(BasicWorkerBuilder::new("http://self:1").build()));
+        let fleet = registry.global_generation();
+        let urls = |workers: &mut dyn Iterator<Item = &Arc<dyn Worker>>| {
+            let mut urls: Vec<_> = workers.map(|w| w.url().to_owned()).collect();
+            urls.sort();
+            urls
+        };
+        let unnamed = urls(&mut fleet.external_naming(|provider| provider.is_none()));
+        assert_eq!(unnamed, ["http://b:1", "https://api.anthropic.com"]);
+        let anthropic = Some(&ProviderType::Anthropic);
+        let reaching = urls(&mut fleet.external_reaching(|provider| provider == anthropic));
+        assert_eq!(reaching, ["https://api.anthropic.com"]);
+        assert_eq!(urls(&mut fleet.external_naming(|_| true)).len(), 3);
+    }
+
+    #[test]
+    fn the_providers_are_several_when_the_workers_defaults_differ_not_their_cards() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let worker = |url: &str, provider: ProviderType| {
+            let mut spec = WorkerSpec::new(url);
+            spec.provider = Some(provider);
+            let anthropic = ModelCard::new("claude").with_provider(ProviderType::Anthropic);
+            Arc::new(BasicWorkerBuilder::from_spec(spec).model(anthropic).build())
+        };
+        registry.register(worker("http://a:1", ProviderType::OpenAI));
+        registry.register(worker("http://b:1", ProviderType::OpenAI));
+        assert!(!registry.global_generation().several_providers());
+        registry.register(worker("http://c:1", ProviderType::Anthropic));
+        assert!(registry.global_generation().several_providers());
+    }
+
+    #[test]
+    fn a_model_label_and_a_name_a_member_was_registered_under_are_shown() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        registry.register(Arc::new(
+            BasicWorkerBuilder::new("http://a:1")
+                .label("model_id", "m")
+                .build(),
+        ));
+        let external: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://e:1")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("e").with_alias("x"))
+                .build(),
+        );
+        registry.register(Arc::clone(&external));
+        assert!(registry.refresh_models(&external, vec![ModelCard::new("n")]));
+        let fleet = registry.global_generation();
+        let served = fleet.served_cards();
+        assert!(served.shows("m") && served.shows("e") && served.shows("n"));
+        assert!(!served.shows("x"));
+    }
+
+    #[test]
+    fn the_external_members_are_asked_for_once_a_provider_however_many_members() {
+        let oci = ProviderType::Custom("oci".to_owned());
+        let together = ProviderType::Custom("together".to_owned());
+        for members in [8, 512] {
+            let registry = WorkerRegistry::<RoutingSnapshot>::new();
+            for at in 0..members {
+                let mut spec = WorkerSpec::new(format!("http://w{at}:1"));
+                spec.provider = Some(if at % 2 == 0 { &oci } else { &together }.clone());
+                let builder =
+                    BasicWorkerBuilder::from_spec(spec).runtime_type(RuntimeType::External);
+                registry.register(Arc::new(builder.build()));
+            }
+            let fleet = registry.global_generation();
+            let asked = std::cell::Cell::new(0);
+            let taken = fleet.external_naming(|provider| {
+                asked.set(asked.get() + 1);
+                provider == Some(&oci)
+            });
+            assert_eq!(taken.count(), members / 2);
+            assert_eq!(asked.get(), 2, "{members} members");
+            let reaching = fleet.external_reaching(|provider| provider == Some(&together));
+            assert_eq!(reaching.count(), members / 2);
+        }
     }
 }

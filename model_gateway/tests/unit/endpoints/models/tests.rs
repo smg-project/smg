@@ -4,16 +4,19 @@ use std::sync::{
 };
 
 use axum::http::{Request, StatusCode, Uri};
+use futures::FutureExt;
 use openai_protocol::worker::WorkerSpec;
 use smg_worker::{
-    identity::basic::{Worker, WorkerType},
+    identity::basic::{RuntimeType, Worker, WorkerType},
     test_support::no_health_check,
 };
 
 use super::*;
 use crate::{
-    config::types::TenantApiKeyEntry, middleware::test_support::json_of,
-    routers::grpc::backend_client::BasicWorkerBuilder, server::http_client,
+    config::types::TenantApiKeyEntry,
+    middleware::test_support::json_of,
+    routers::{common::snapshot::test_support::counted, grpc::backend_client::BasicWorkerBuilder},
+    server::http_client,
 };
 
 /// An inventory with no model in it answers the gateway's JSON error
@@ -895,6 +898,56 @@ async fn a_canonical_id_that_is_another_cards_alias_answers_its_own_card() {
     assert_eq!(body["id"], "org/second");
 }
 
+/// A name one or two cards claim as an alias answers the model a batch registers under it,
+/// while the batch holds that model back and once it publishes it.
+#[tokio::test]
+async fn a_name_a_batch_moves_from_an_alias_to_a_model_answers_throughout() {
+    for claimants in [vec!["base"], vec!["base", "other"]] {
+        let cards = claimants
+            .iter()
+            .map(|&id| {
+                let mut card = ModelCard::new(id);
+                card.aliases = vec!["m".to_owned()];
+                card
+            })
+            .collect();
+        let registry = registry_with(cards);
+
+        let during = registry.batch_membership(2, || {
+            register_worker(
+                &registry,
+                "http://second.invalid:8000",
+                vec![ModelCard::new("m")],
+            );
+            retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).now_or_never()
+        });
+        let during = during.expect("an answer without waiting");
+        assert_eq!(json_of(during).await["id"], "m", "{claimants:?}");
+
+        let after = retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).await;
+        assert_eq!(json_of(after).await["id"], "m");
+    }
+}
+
+/// An alias the registry dropped when a model took its name stays dropped once that model goes.
+#[tokio::test]
+async fn an_alias_a_removed_model_shadowed_answers_no_card() {
+    let mut base = ModelCard::new("base");
+    base.aliases = vec!["m".to_owned()];
+    let registry = registry_with(vec![base]);
+    register_worker(
+        &registry,
+        "http://second.invalid:8000",
+        vec![ModelCard::new("m")],
+    );
+    assert!(registry
+        .remove_by_url("http://second.invalid:8000")
+        .is_some());
+
+    let found = retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).await;
+    assert_eq!(found.status(), StatusCode::NOT_FOUND);
+}
+
 /// The in-place walk skips external workers and reads past the first
 /// self-hosted one: an external worker's card is not in the self-hosted
 /// inventory (404), each self-hosted worker's card is (200), whichever of
@@ -1328,4 +1381,139 @@ async fn external_inventory_opt_in_keeps_empty_catalogue_and_empty_registry_dist
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
     }
+}
+
+/// What one lookup and two listings read of the workers does not grow with
+/// the fleet.
+#[tokio::test]
+async fn the_models_endpoints_read_the_served_cards_not_the_fleet() {
+    async fn reads_of_one_lookup_and_two_listings(fleet: u16) -> usize {
+        let registry = WorkerRegistry::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        for port in 20000..20000 + fleet {
+            let inner = BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .models(vec![ModelCard::new("m").with_alias("alias")])
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(inner, Arc::clone(&reads)))
+                .expect("register");
+        }
+        reads.store(0, Ordering::Relaxed);
+        let found = retrieve_model_with(&registry, &HeaderMap::new(), "alias", rid()).await;
+        assert_eq!(json_of(found).await["id"], "m");
+        let auth = AuthConfig::with_tenant_keys(None, &[]);
+        let listed = list_models_with(
+            &registry,
+            &http_client(),
+            &auth,
+            &HeaderMap::new(),
+            None,
+            rid(),
+        )
+        .await;
+        let body = json_of(listed).await;
+        assert_eq!(body["data"][0]["id"], "m");
+        assert_eq!(body["data"][1]["id"], "alias");
+        let mut caller = HeaderMap::new();
+        caller.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer sk-caller"),
+        );
+        let listed = list_models_with(&registry, &http_client(), &auth, &caller, None, rid()).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        reads.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(
+        reads_of_one_lookup_and_two_listings(512).await,
+        reads_of_one_lookup_and_two_listings(8).await
+    );
+}
+
+/// A lookup of an alias two external models claim reads none of the
+/// winner's replicas, however many it has.
+#[tokio::test]
+async fn a_contested_external_alias_reads_no_replica() {
+    async fn reads_of_one_lookup(fleet: u16) -> usize {
+        let registry = WorkerRegistry::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        for port in 20000..20000 + fleet {
+            // `e1` registers first and keeps the alias.
+            let id = if port == 20000 + fleet - 1 {
+                "e2"
+            } else {
+                "e1"
+            };
+            let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                "url": format!("http://127.0.0.1:{port}"),
+                "runtime_type": "external",
+                "provider": "openai",
+                "models": [{"id": id, "aliases": ["x"]}],
+            }))
+            .expect("worker spec");
+            let inner = BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(inner, Arc::clone(&reads)))
+                .expect("register");
+        }
+        reads.store(0, Ordering::Relaxed);
+        let found = retrieve_model_with(&registry, &HeaderMap::new(), "x", rid()).await;
+        assert_eq!(found.status(), StatusCode::NOT_FOUND);
+        reads.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(reads_of_one_lookup(512).await, reads_of_one_lookup(8).await);
+}
+
+/// What one listing of the registered external inventory reads of the
+/// workers does not grow with the fleet.
+#[tokio::test]
+async fn the_external_inventory_reads_the_published_cards_not_the_fleet() {
+    async fn reads_of_one_listing(fleet: u16) -> usize {
+        let registry = WorkerRegistry::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        for port in 20000..20000 + fleet {
+            let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                "url": format!("http://127.0.0.1:{port}"),
+                "runtime_type": "external",
+                "provider": "openai",
+                "models": [{"id": "e"}],
+            }))
+            .expect("worker spec");
+            let inner = BasicWorkerBuilder::from_spec(spec)
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(inner, Arc::clone(&reads)))
+                .expect("register");
+        }
+        reads.store(0, Ordering::Relaxed);
+        let auth = AuthConfig::with_tenant_keys(Some("gateway-key".to_owned()), &[]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer gateway-key"),
+        );
+        let listed = list_models_with(
+            &registry,
+            &http_client(),
+            &auth,
+            &headers,
+            Some("include_external=true"),
+            rid(),
+        )
+        .await;
+        let body = json_of(listed).await;
+        assert_eq!(body["data"].as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(body["data"][0]["id"], "e");
+        reads.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(
+        reads_of_one_listing(512).await,
+        reads_of_one_listing(8).await
+    );
 }
