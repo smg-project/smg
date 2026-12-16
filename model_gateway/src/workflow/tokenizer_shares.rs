@@ -12,7 +12,7 @@ use std::{
 };
 
 use dashmap::DashMap;
-use llm_tokenizer::traits::Tokenizer;
+use llm_tokenizer::traits::{ChatRenderer, Tokenizer};
 use tokio::sync::Mutex;
 
 /// Limit total file bytes hashed. Larger files (often model weights) contribute only path,
@@ -105,6 +105,16 @@ impl FilesRead {
             }
         }
         Some(Self(*hasher.finalize().as_bytes()))
+    }
+
+    /// These files' key under the operator's `--chat-renderer` choice: a
+    /// load selects the renderer on its fresh tokenizer, so one shared
+    /// across choices would render every name with the first load's choice.
+    pub(super) fn rendered_by(self, chat_renderer: ChatRenderer) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.0);
+        hasher.update(chat_renderer.as_str().as_bytes());
+        Self(*hasher.finalize().as_bytes())
     }
 }
 
