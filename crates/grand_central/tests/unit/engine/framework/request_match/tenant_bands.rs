@@ -1,6 +1,6 @@
 //! The engine keeps a priority table for tenant priorities or caps, `view.priority`, priority
-//! matches, admissions that queue, plugins or a controller that holds requests. Otherwise bands
-//! pass through.
+//! matches, or an admission with a load limit whose band its queue, a plugin or a controller
+//! reads. Otherwise bands pass through.
 
 use super::super::*;
 use crate::{
@@ -66,22 +66,27 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     let matched = engine(r#","priority":{"max":-1}"#, "");
     assert!(matched.cuts_bands());
     assert_eq!(matched.cut_band(Identity::NONE, 3), 0);
-    let plain = r#"{"apiVersion":"smg.policy/v1",
-        "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
-        "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#;
-    let plain: PolicySpec = serde_json::from_str(plain).expect("a well-formed document");
-    let controller = StageRegistry::builtin().holding_requests();
+    let follower = StageRegistry::builtin().holding_requests();
     let gateway = StageRegistry::builtin()
         .holding_requests()
         .counting_worker_load();
-    for (catalog, cuts, host) in [
-        (controller, true, "a controller"),
-        (gateway, false, "a gateway"),
+    let limited = r#","admissions":{"load":{
+        "load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}}"#;
+    for (more, admission, catalog, cuts) in [
+        ("", "", &follower, false),
+        ("", "", &gateway, false),
+        (limited, r#","admission":"load""#, &follower, true),
+        (limited, r#","admission":"load""#, &gateway, false),
     ] {
-        let validated = plain
-            .validate_in(&catalog, &[])
-            .expect("the document validates");
-        assert_eq!(validated.cuts_bands(), cuts, "{host}");
+        let written = format!(
+            r#"{{"apiVersion":"smg.policy/v1",
+                "profiles":{{"turns":{{"filter":["healthy"],"pick":"random"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"turns"{admission}}}]{more}}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
+        let validated = document.validate_in(catalog, &[]);
+        let validated = validated.expect("the document validates");
+        assert_eq!(validated.cuts_bands(), cuts, "{written}");
     }
     for more in ["", r#","tenants":{"acme":{}}"#] {
         let free = engine("", more);
