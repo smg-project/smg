@@ -63,20 +63,44 @@ struct InventoryRead {
 
 /// What a read of workers' model lists found.
 struct ModelsRead {
-    /// The workers that listed each id, also those that keep no card, as they serve any model.
-    listed_by: FxHashMap<String, Vec<Arc<dyn Worker>>>,
+    /// The positions, among the workers read, of those that listed each id.
+    listed_by: FxHashMap<String, Vec<usize>>,
     /// Whether each worker gave all of its cards.
     complete: bool,
 }
 
 impl ModelsRead {
-    /// Whether one of `workers`, sorted by handle, listed `model_id`.
-    fn listed_on(&self, model_id: &str, workers: &[Arc<dyn Worker>]) -> bool {
+    /// `reads` holds one read for each worker, in order.
+    fn of(reads: Vec<WorkerModelsRead>) -> Self {
+        let mut listed_by = FxHashMap::<String, Vec<usize>>::default();
+        let mut complete = true;
+        for (at, read) in reads.into_iter().enumerate() {
+            for id in read.found {
+                listed_by.entry(id).or_default().push(at);
+            }
+            complete &= read.complete;
+        }
+        Self {
+            listed_by,
+            complete,
+        }
+    }
+
+    /// Whether one of `read`, the workers read, listed `model_id` and is still in `members`,
+    /// sorted by handle, holding no card. A worker with cards answers by them, which a later
+    /// refresh may have replaced since this read.
+    fn listed_on(
+        &self,
+        model_id: &str,
+        read: &[Arc<dyn Worker>],
+        members: &[Arc<dyn Worker>],
+    ) -> bool {
         self.listed_by.get(model_id).is_some_and(|listers| {
-            listers.iter().any(|lister| {
-                workers
-                    .binary_search_by_key(&handle(lister), handle)
-                    .is_ok()
+            listers.iter().filter_map(|&at| read.get(at)).any(|lister| {
+                !lister.any_model(&mut |_| true)
+                    && members
+                        .binary_search_by_key(&handle(lister), handle)
+                        .is_ok()
             })
         })
     }
@@ -169,12 +193,17 @@ impl<'a> WorkerSelector<'a> {
                 let refresh = inventory.current(workers);
                 let read = refresh
                     .read
-                    .get_or_init(|| self.refresh_external_models(&refresh.workers, None, deadline))
+                    .get_or_init(|| async {
+                        ModelsRead::of(
+                            self.refresh_external_models(&refresh.workers, None, deadline)
+                                .await,
+                        )
+                    })
                     .await;
                 workers = workers_now();
                 // A listing counts while its worker is still a healthy member; a miss counts
                 // only while every worker read is.
-                if has_model() || read.listed_on(model_id, &workers) {
+                if has_model() || read.listed_on(model_id, &refresh.workers, &workers) {
                     return Ok(());
                 }
                 if same_workers(&refresh.workers, &workers) {
@@ -339,33 +368,19 @@ impl<'a> WorkerSelector<'a> {
         external_workers: &[Arc<dyn Worker>],
         headers: Option<&HeaderMap>,
         deadline: Instant,
-    ) -> ModelsRead {
-        let mut read = ModelsRead {
-            listed_by: FxHashMap::default(),
-            complete: true,
-        };
+    ) -> Vec<WorkerModelsRead> {
         if external_workers.is_empty() {
-            return read;
+            return Vec::new();
         }
 
         tracing::debug!(
             "Refreshing models for {} external workers",
             external_workers.len()
         );
-        let reads = join_all(external_workers.iter().map(|worker| {
+        join_all(external_workers.iter().map(|worker| {
             refresh_worker_models(self.registry, worker, headers, sleep_until(deadline))
         }))
-        .await;
-        for (worker, worker_read) in external_workers.iter().zip(reads) {
-            for id in worker_read.found {
-                read.listed_by
-                    .entry(id)
-                    .or_default()
-                    .push(Arc::clone(worker));
-            }
-            read.complete &= worker_read.complete;
-        }
-        read
+        .await
     }
 }
 
@@ -1019,11 +1034,11 @@ mod tests {
         );
     }
 
-    /// Prewarm takes a model a worker serving any model listed, while a worker joins during
-    /// each read.
+    /// Prewarm takes a model a worker serving any model listed, after its first read, while
+    /// workers join during each read.
     #[tokio::test]
     async fn prewarm_takes_a_model_its_lister_still_serves_whatever_workers_join() {
-        let (url, _, second_asked) = two_page_provider(SecondPage::FailsWhenReleased).await;
+        let (url, seen, second_asked) = two_page_provider(SecondPage::FailsWhenReleased).await;
         let registry = WorkerRegistry::new();
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(&url)
@@ -1035,22 +1050,58 @@ mod tests {
 
         let selector = WorkerSelector::new(&registry);
         let inventory = OpenAiInventoryRefresh::default();
-        let (found, ()) = tokio::join!(
-            selector.discover_openai_model("claude-a", &inventory),
-            async {
-                for joined in ["joined-1", "joined-2"] {
-                    second_asked.wait().await;
-                    // Its model list is not served, so its read fails at once.
-                    registry.register_or_replace(provider_worker(
-                        &format!("{url}/{joined}"),
-                        "openai",
-                        "gpt-other",
-                    ));
-                    second_asked.wait().await;
-                }
+        // Raced, not joined: a read that answers leaves the next join waiting for good.
+        let churn = async {
+            for joined in ["joined-1", "joined-2"] {
+                second_asked.wait().await;
+                // Its model list is not served, so its read fails at once.
+                registry.register_or_replace(provider_worker(
+                    &format!("{url}/{joined}"),
+                    "openai",
+                    "gpt-other",
+                ));
+                second_asked.wait().await;
             }
-        );
-        assert!(found.is_ok());
+            std::future::pending::<()>().await;
+        };
+        let found = tokio::select! {
+            found = selector.discover_openai_model("claude-a", &inventory) => found.is_ok(),
+            () = churn => false,
+        };
+        assert!(found);
+        assert_eq!(seen.lock().len(), 2, "one read of two pages");
+    }
+
+    /// A read's listing counts while its worker is still a member and holds no card.
+    #[test]
+    fn a_listing_counts_from_a_member_that_holds_no_card() {
+        for (holds, member, counts) in [
+            (vec![], true, true),
+            (vec![ModelCard::new("b")], true, false),
+            (vec![], false, false),
+        ] {
+            let lister: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("https://lister.invalid")
+                    .runtime_type(RuntimeType::External)
+                    .models(holds.clone())
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            let read = ModelsRead::of(vec![WorkerModelsRead {
+                found: ["a".to_owned()].into_iter().collect(),
+                complete: false,
+            }]);
+            let members = if member {
+                vec![Arc::clone(&lister)]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                read.listed_on("a", &[lister], &members),
+                counts,
+                "holds {holds:?}, member: {member}"
+            );
+        }
     }
 
     /// What one pick reads of the workers does not grow with the fleet.
