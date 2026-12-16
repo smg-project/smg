@@ -1034,6 +1034,9 @@ mod tests {
         hf.add_special_tokens([AddedToken::from("<|bos|>", true)])
             .expect("special token");
         let native = HuggingFaceTokenizer::from_tokenizer(hf.clone());
+        crate::native::NativeEncoder::from_tokenizer(&hf).expect("native sentencepiece encoder");
+        #[cfg(not(feature = "tokenizers-v1"))]
+        assert_eq!(native.encode_path(), crate::encode_path::EncodePath::Native);
         for text in [
             "",
             " ",
@@ -1297,13 +1300,11 @@ mod tests {
         }
         // Only one CJK character ('中') is in the vocabulary; the remaining CJK,
         // Hangul, Thai, Devanagari, and emoji characters fall back to UTF-8 bytes.
+        // Adding "ab华" without a merge keeps the mixed piece uncut across `b|华`
+        // so `merge_raw_ascii_or_mixed_stack` hands `华` to `push_non_ascii`.
         add("中");
-        let merge_pairs = [
-            ("\u{2581}", "a"),
-            ("a", "b"),
-            ("<0xE4>", "<0xB8>"),
-            ("<0xE5>", "<0x8D>"),
-        ];
+        add("ab华");
+        let merge_pairs = [("\u{2581}", "a"), ("a", "b")];
         for &(l, r) in &merge_pairs {
             add(&format!("{l}{r}"));
         }
@@ -1321,7 +1322,11 @@ mod tests {
         let mut hf = HfTokenizer::new(bpe);
         hf.with_normalizer(Some(Replace::new(" ", "\u{2581}").expect("replace")))
             .expect("normalizer");
+        let direct = crate::native::NativeEncoder::from_tokenizer(&hf)
+            .expect("native sentencepiece encoder");
         let native = HuggingFaceTokenizer::from_tokenizer(hf.clone());
+        #[cfg(not(feature = "tokenizers-v1"))]
+        assert_eq!(native.encode_path(), crate::encode_path::EncodePath::Native);
 
         let mut cases: Vec<String> = vec![
             "华".to_owned(),
@@ -1342,15 +1347,23 @@ mod tests {
             cases.push(format!("ab{}", "华".repeat(n)));
         }
         for text in &cases {
+            let exp = hf.encode(text.as_str(), false).expect("hf encode");
+            let direct_got = direct
+                .encode(Some(hf.get_model()), text, false)
+                .expect("direct native encode");
+            assert_eq!(
+                direct_got.as_slice(),
+                exp.get_ids(),
+                "direct native byte-fallback mismatch on {text:?}"
+            );
             let got = native
                 .encode(text, false)
                 .expect("native encode")
                 .into_token_ids();
-            let exp = hf.encode(text.as_str(), false).expect("hf encode");
             assert_eq!(
                 got.as_slice(),
                 exp.get_ids(),
-                "byte-fallback mismatch on {text:?}"
+                "facade byte-fallback mismatch on {text:?}"
             );
         }
     }
