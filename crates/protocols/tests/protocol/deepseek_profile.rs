@@ -202,6 +202,63 @@ fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
     }
 }
 
+/// A `developer` message reads as a `system` message in its place, with its
+/// content and name, as DeepSeek's API reads it on both versions (measured
+/// 2026-12-15/16 on deepseek-flash and deepseek-v4-pro). Before, the
+/// checkpoint's encoder got a developer turn: a user turn, or nothing before
+/// the last user turn in thinking mode without tools. An empty one, which
+/// that encoder refused, is an empty system message. The API serves it with
+/// the prompt count of the request without it, measured 2026-12-16.
+/// DeepSeek V3.x and other models keep the role.
+#[test]
+fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
+    let messages = json!([
+        {"role": "developer", "content": "Answer in one word.", "name": "ops"},
+        {"role": "user", "content": "Colour of the sky?"},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "developer", "content": [{"type": "text", "text": "Now in French."}]},
+        {"role": "developer", "content": ""},
+        {"role": "user", "content": "And at night?"},
+    ]);
+    let as_system = json!([
+        {"role": "system", "content": "Answer in one word.", "name": "ops"},
+        {"role": "user", "content": "Colour of the sky?"},
+        {"role": "assistant", "content": "Blue."},
+        {"role": "system", "content": [{"type": "text", "text": "Now in French."}]},
+        {"role": "system", "content": ""},
+        {"role": "user", "content": "And at night?"},
+    ]);
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "deepseek-v4-pro",
+        "deepseek-ai/DeepSeek-V4-Pro",
+    ] {
+        let mut req = request(json!({"model": model, "messages": messages}));
+        assert!(req.validate().is_ok(), "{model}");
+        let normalized = serde_json::to_value(&req).unwrap();
+        assert_eq!(normalized["messages"], as_system, "{model}");
+        // The request the client would have sent with system messages.
+        let system = request(json!({"model": model, "messages": as_system}));
+        assert_eq!(
+            normalized,
+            serde_json::to_value(&system).unwrap(),
+            "{model}"
+        );
+        req.normalize();
+        assert_eq!(serde_json::to_value(&req).unwrap(), normalized, "{model}");
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        let req = request(json!({"model": model, "messages": messages}));
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["messages"],
+            messages,
+            "{model}"
+        );
+    }
+}
+
 /// `allowed_tools` in `required` mode is a forced choice too, and validates in
 /// either thinking mode like the others.
 #[test]

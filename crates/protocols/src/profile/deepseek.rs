@@ -33,11 +33,14 @@
 //! `alias_effort_for_upstream`;
 //! <https://api-docs.deepseek.com/api/create-chat-completion/>).
 
+use std::mem;
+
 use serde_json::Value;
 
 use crate::{
-    chat::{ChatCompletionRequest, ThinkingType},
+    chat::{ChatCompletionRequest, ChatMessage, ThinkingType},
     common::invalid,
+    ext::kimi::{KimiDeveloperExt, KimiSystemExt},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -75,6 +78,7 @@ fn vendor_alias(effort: &str) -> Option<&'static str> {
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    developer_as_system(req);
     // The vendor's API reads `adaptive` as `enabled` (measured 2026-12-16 on
     // both versions: each effort renders `enabled`'s prompt, and `none` keeps
     // thinking on), so the request reads as `enabled` from here on.
@@ -95,6 +99,35 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let kwargs = req.chat_template_kwargs.get_or_insert_default();
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
+    }
+}
+
+/// The vendor's API reads a `developer` message as a `system` message, on
+/// both versions. Its own request conversion parses the role as the system
+/// message's (deepseek-recipe 0.2.3), and the API's prompt counts agree on
+/// each of the 33,981 grid requests with a developer message it served per
+/// version, measured 2026-12-15/16. The checkpoints' encoders render a
+/// developer turn as a user turn instead, and refuse an empty one. In
+/// thinking mode without tools they drop one that comes before the last user
+/// turn, where they keep a system message. So each developer message becomes
+/// a system message in its place, with its content, its name and the tools it
+/// declares: the fields a system message carries.
+fn developer_as_system(req: &mut ChatCompletionRequest) {
+    for message in &mut req.messages {
+        if let ChatMessage::Developer {
+            content,
+            name,
+            ext: KimiDeveloperExt { tools },
+        } = message
+        {
+            *message = ChatMessage::System {
+                content: mem::take(content),
+                name: name.take(),
+                ext: KimiSystemExt {
+                    tools: tools.take(),
+                },
+            };
+        }
     }
 }
 
