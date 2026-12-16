@@ -3720,4 +3720,15 @@ fn kanana_s_off_word_comes_from_its_renders_and_is_compared_across_templates() {
     ))
     .unwrap();
     assert_eq!(instructs_when_enabled.thinking_mode_off(), None);
+
+    // `disabled` opens no thought here, so it stays the off word, whatever
+    // another word renders without tools.
+    let disabled_writes_none = ChatTemplateState::new(Some(
+        "{{ messages[0].content }}{% if add_generation_prompt %}Assistant:\
+         {% if thinking_mode == 'disabled' %}{% elif thinking_mode == 'adaptive' and not tools %}<think></think>\
+         {% else %}<think>{% endif %}{% endif %}"
+            .to_string(),
+    ))
+    .unwrap();
+    assert_eq!(disabled_writes_none.thinking_mode_off(), None);
 }

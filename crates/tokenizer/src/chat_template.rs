@@ -4661,7 +4661,7 @@ pub struct ChatTemplateState {
     /// its renders show.
     thinking_mode_words: bool,
     /// The word that switches the template's tri-state `thinking_mode` off,
-    /// where `disabled` leaves its thought open and another word it compares
+    /// where `disabled` leaves a thought open and another word it compares
     /// `thinking_mode` with writes an empty thought (Kanana 2's `no_think`;
     /// see `rendered_thinking_mode_off`). `None` keeps `disabled`.
     thinking_mode_off: Option<String>,
@@ -6104,14 +6104,13 @@ impl ChatTemplateState {
     }
 
     /// The word that switches a tri-state `thinking_mode` off, where the
-    /// template's renders show it: `None` where `disabled` ends one bare
-    /// turn's prompt in an empty thought (`</think>`), else the first other
-    /// word the template compares `thinking_mode` with (`thinking_mode ==
-    /// '…'`), `enabled` aside, that does, else `None`. Kanana 2's template
-    /// writes an empty thought for its own `no_think` and opens one for any
-    /// other word, `disabled` included. MiniMax M3's closes its own think
-    /// tokens for `disabled` and no word of it ends in `</think>`, so it keeps
-    /// `disabled`.
+    /// template's renders show it: `None` where `disabled` leaves no thought
+    /// open (one bare turn's prompt does not end in `<think>`), else the
+    /// first other word the template compares `thinking_mode` with
+    /// (`thinking_mode == '…'`), `enabled` aside, whose prompt ends in an
+    /// empty thought (`</think>`), else `None`. Kanana 2's template opens a
+    /// thought for `disabled` and writes an empty one for its own `no_think`;
+    /// MiniMax M3's closes its own think tokens for `disabled`, and keeps it.
     fn rendered_thinking_mode_off(&self) -> Option<String> {
         let messages = [serde_json::json!({"role": "user", "content": "probe"})];
         // One instant for every render, as in `rendered_thinking_default`.
@@ -6129,12 +6128,12 @@ impl ChatTemplateState {
             };
             self.apply(&messages, params).ok()
         };
-        let closes = |prompt: &Option<String>| {
+        let ends_in = |prompt: &Option<String>, tag: &str| {
             prompt
                 .as_deref()
-                .is_some_and(|prompt| prompt.trim_end().ends_with("</think>"))
+                .is_some_and(|prompt| prompt.trim_end().ends_with(tag))
         };
-        if closes(&render("disabled")) {
+        if !ends_in(&render("disabled"), "<think>") {
             return None;
         }
         let source = self
@@ -6149,7 +6148,9 @@ impl ChatTemplateState {
         words.retain(|word| word != "enabled" && word != "disabled");
         let mut seen = HashSet::new();
         words.retain(|word| seen.insert(word.clone()));
-        words.into_iter().find(|word| closes(&render(word)))
+        words
+            .into_iter()
+            .find(|word| ends_in(&render(word), "</think>"))
     }
 }
 
