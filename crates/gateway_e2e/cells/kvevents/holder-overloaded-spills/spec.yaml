@@ -1,0 +1,24 @@
+# Prefix affinity ahead of least load, among the workers under the host's
+# overload thresholds.
+# A request carrying `x-pin: a` is held to `a` by the context length that
+# worker alone serves, under a profile that reads no prefix.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=65536]
+profiles:
+  cache:
+    filter: [healthy, not-overloaded]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+  pinned:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: pinned
+  - match: { model: "*" }
+    profile: cache
