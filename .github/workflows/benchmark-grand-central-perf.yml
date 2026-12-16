@@ -229,11 +229,32 @@ jobs:
             if ('${{ steps.measure.outcome }}' !== 'success' || read('summary.md') === '') {
               body = `${title}The run on ${sha} failed (exit ${rc || 'none'}): no numbers for this commit, and no verdict. ${log}\n`;
             } else {
-              const head = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind (failing cells confirmed by a second), the rest medians of 3 interleaved repeats a side. [Run](${run})\n\n${read('failures.md')}\n${read('summary.md')}`;
-              // A comment holds 65,536 characters: the full tables go in where they fit, and
-              // the verdict of every id stays in the run's summary and its artifact.
+              const max = 60000;
+              const intro = `${title}Base: ${{ steps.base.outputs.desc }}; head: ${sha}; instructions counted once a side under valgrind (failing cells confirmed by a second), the rest medians of 3 interleaved repeats a side. [Run](${run})\n\n`;
+              const failures = read('failures.md');
+              const summary = read('summary.md');
+              // A comment holds 65,536 characters: include full tables where they fit, then
+              // drop numbers.md, summary.md, and excess failure lines so updates never exceed the limit.
               const numbers = `\n<details><summary>every metric, cell by cell</summary>\n\n${read('numbers.md')}\n</details>\n`;
-              body = head.length + numbers.length < 60000 ? head + numbers : head;
+              const head = `${intro}${failures}\n${summary}`;
+              if (head.length + numbers.length <= max) {
+                body = head + numbers;
+              } else if (head.length <= max) {
+                body = head;
+              } else {
+                const note = `\n\n_Output truncated to fit the comment limit; full pages are in the [Run](${run}) summary and artifact._\n`;
+                const failOnly = `${intro}${failures}`;
+                if (failOnly.length + note.length <= max) {
+                  body = failOnly + note;
+                } else {
+                  const first = (failures.split('\n')[0] || `Exit code ${rc}.`).slice(0, 500);
+                  const budget = Math.max(0, max - intro.length - first.length - note.length);
+                  const rest = failures.slice(first.length, first.length + budget);
+                  const cut = rest.lastIndexOf('\n');
+                  const kept = cut > 0 ? rest.slice(0, cut) : '';
+                  body = `${intro}${first}${kept}${note}`.slice(0, max);
+                }
+              }
             }
             const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number: context.issue.number, per_page: 100 });
             const mine = comments.find(c => c.user && c.user.type === 'Bot' && c.body && c.body.startsWith(marker));

@@ -120,6 +120,15 @@ impl Growth {
             }
             metrics.push(metric);
         }
+        if growth.per_candidate_under.is_some() && growth.full_pass.is_empty() {
+            bail!("per_candidate_under needs at least one cell in `full_pass`");
+        }
+        if !growth.full_pass.is_empty() && growth.per_candidate_under.is_none() {
+            bail!("full_pass needs `per_candidate_under`");
+        }
+        if !growth.allow.is_empty() && !growth.is_enabled() {
+            bail!("allow needs `flat_under` or `per_candidate_under`");
+        }
         Ok(growth)
     }
 
@@ -206,12 +215,14 @@ impl GrowthRow {
 
     pub fn failure_line(&self) -> String {
         format!(
-            "- `{}` ({}, {}/{}): {} -> {}, ratio {:.4} over bound {}",
+            "- `{}` ({}, {}/{}): {} workers {}, {} workers {}, ratio {:.4} over bound {}",
             self.cell,
             self.kind.label(),
             SIZES[1],
             SIZES[0],
+            SIZES[0],
             thousands(self.small, 1, false),
+            SIZES[1],
             thousands(self.large, 1, false),
             self.ratio,
             bound_text(self.under),
@@ -219,13 +230,20 @@ impl GrowthRow {
     }
 }
 
+// Tolerates IEEE-754 roundoff on exact decimal bounds without masking one extra instruction.
+const BOUND_EPS: f64 = 1e-12;
+
+fn within_bound(ratio: f64, under: f64) -> bool {
+    ratio <= under * (1.0 + BOUND_EPS)
+}
+
 fn judge_ratios(ratios: &[f64], under: f64, allowed: Option<&str>) -> GrowthVerdict {
     let Some(middle) = median(ratios) else {
         return GrowthVerdict::Within;
     };
-    if middle <= under {
+    if within_bound(middle, under) {
         GrowthVerdict::Within
-    } else if ratios.iter().any(|ratio| *ratio <= under) {
+    } else if ratios.iter().any(|ratio| within_bound(*ratio, under)) {
         GrowthVerdict::Suspect
     } else if allowed.is_some() {
         GrowthVerdict::Allowed

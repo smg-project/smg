@@ -1047,12 +1047,11 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
             ),
         ],
     );
-    let targets = confirm_targets(&run, None, &growth, &failing, &plan).unwrap();
+    let gates = report::gates_of(None).unwrap();
+    let targets = confirm_targets(&run, &gates, &growth, &failing, &plan).unwrap();
     let expected: BTreeSet<(String, String, u32)> = [
         ("base", "plain", 64),
         ("pr", "plain", 64),
-        ("base", "ticket", 64),
-        ("base", "ticket", 512),
         ("pr", "ticket", 64),
         ("pr", "ticket", 512),
     ]
@@ -1090,4 +1089,313 @@ fn confirm_targets_selects_only_failing_instruction_and_growth_cells() {
     assert!(asked
         .setup_text()
         .contains("(a failing cell confirmed by a second)"));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_run_reads_its_growth_gates_and_bars_once_before_measuring() {
+    let dir = tempfile::tempdir().unwrap();
+    let gates = dir.path().join("gates.toml");
+    let bars = dir.path().join("bars.toml");
+    let growth = dir.path().join("growth.toml");
+    fs::write(
+        &gates,
+        "repeats = 2\n[[gate]]\npattern = \"/allocation_calls_per_decision$\"\nthreshold = 0.01\n",
+    )
+    .unwrap();
+    fs::write(
+        &bars,
+        "[[bar]]\ncell = \"plain\"\nmetric = \"ns_per_decision\"\nunder = 50.0\n",
+    )
+    .unwrap();
+    fs::write(&growth, "flat_under = 1.02\n").unwrap();
+    let drain = format!(
+        "#!/bin/sh\ncount=0\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in --decisions) count=$2; shift ;; esac\n  shift\ndone\n\
+         : > '{}'\n: > '{}'\n: > '{}'\nsleep 0.1\n\
+         echo \"cell=stand_in decisions=$count allocations_per_decision=2.0000 ns_per_decision=100.0\"\n",
+        gates.display(),
+        bars.display(),
+        growth.display(),
+    );
+    let cells = cell("plain", "", "");
+    let base = side(
+        "base",
+        &dir.path().join("base"),
+        &cells,
+        &stand_in("1.0000"),
+    );
+    let head = side("pr", &dir.path().join("head"), &cells, &drain);
+    let out = dir.path().join("out");
+    let asked = Settings {
+        repeats: 2,
+        ..settings(&out, base, head)
+    };
+    let code = run_cells(&asked, Some(&gates), Some(&bars), Some(&growth)).unwrap();
+    assert_eq!(code, 1);
+    let scaling = fs::read_to_string(out.join("scaling.md")).unwrap();
+    assert!(scaling.contains("### Growth gate:"), "{scaling}");
+    let failures = fs::read_to_string(out.join("failures.md")).unwrap();
+    assert!(
+        failures.contains("plain/4/allocation_calls_per_decision"),
+        "{failures}"
+    );
+    let bars_md = fs::read_to_string(out.join("bars.md")).unwrap();
+    assert!(bars_md.contains("FAIL over"), "{bars_md}");
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn a_reporting_error_keeps_cells_and_results_files_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let cells = cell("plain", "", "");
+    let base = side(
+        "base",
+        &dir.path().join("base"),
+        &cells,
+        &stand_in("1.0000"),
+    );
+    let head = side("pr", &dir.path().join("head"), &cells, &stand_in("1.0000"));
+    let out = dir.path().join("out");
+    let asked = Settings {
+        repeats: 1,
+        failing: FailingMetrics::new(vec!["ns_per_decision".to_string()]),
+        ..settings(&out, base, head)
+    };
+    let err = format!("{:#}", run_cells(&asked, None, None, None).unwrap_err());
+    assert!(err.contains("ns_per_decision"), "{err}");
+    assert!(out.join(CELLS_FILE).exists(), "cells.json must survive");
+    assert!(out.join(RESULTS_FILE).exists(), "results.json must survive");
+    let (pages, warned) = finished(&out, None, None, None, &FailingMetrics::default()).unwrap();
+    assert_eq!(warned, 0);
+    assert_eq!(pages.code, 0);
+}
+
+fn executed_per_decision(count: &Count, per_decision: f64) -> Executed {
+    let [short, long] = count.lengths;
+    let delta = (long - short) as f64 * per_decision;
+    Executed {
+        counter: count.counter,
+        counts: count.lengths,
+        instructions: [1_000_000.0, 1_000_000.0 + delta],
+    }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn confirm_counted_recounts_failing_cells_and_updates_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = [
+        cell("plain", "", ""),
+        cell("admitted", "", "control = \"plain\""),
+    ]
+    .concat();
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::builtin().unwrap();
+    let failing = FailingMetrics::new(vec![
+        "allocation_calls_per_decision".to_string(),
+        "valgrind_instructions_per_decision".to_string(),
+    ]);
+
+    // Case 1: repeat 1 regresses +2% on `plain`; repeat 2 overlaps base -> exit flips 1 -> 0.
+    let out_flip = dir.path().join("out-flip");
+    let asked_flip = Settings {
+        sizes: vec![64],
+        repeats: 2,
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        counted_jobs: Some(2),
+        failing: failing.clone(),
+        ..settings(&out_flip, base.clone(), head.clone())
+    };
+    let seen = Mutex::new(Vec::new());
+    let counting_flip = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        seen.lock().unwrap().push(count.name.clone());
+        let rate = match count.name.as_str() {
+            "base/plain/64/r1" | "pr/plain/64/r2" => 3_000.0,
+            "pr/plain/64/r1" => 3_062.0,
+            "base/plain/64/r2" => 3_005.0,
+            "base/admitted/64/r1" | "pr/admitted/64/r1" => 7_000.0,
+            other => bail!("unexpected count {other}"),
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let code = run_cells_with(&asked_flip, &gates, &bars, &growth, &counting_flip).unwrap();
+    assert_eq!(code, 0);
+    let mut confirmed: Vec<String> = seen
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter(|name| name.ends_with("/r2"))
+        .collect();
+    confirmed.sort();
+    assert_eq!(confirmed, ["base/plain/64/r2", "pr/plain/64/r2"]);
+    let records: Vec<CellRecord> =
+        serde_json::from_str(&fs::read_to_string(out_flip.join(CELLS_FILE)).unwrap()).unwrap();
+    let pr_r2 = records
+        .iter()
+        .find(|r| r.side == "pr" && r.cell == "plain" && r.repeat == 2)
+        .unwrap();
+    assert_eq!(pr_r2.values["allocation_calls_per_decision"], 1.0);
+    assert!(pr_r2.values["rss_anon_peak_mb"] > 0.0);
+    assert_eq!(pr_r2.values["valgrind_instructions_per_decision"], 3_000.0);
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let (reprinted, warned) = finished(&out_flip, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((reprinted.code, warned), (0, 0));
+
+    // Case 2: repeat 2 confirms a +2% regression on `admitted` (and its control on added gate).
+    let added_gates = gate::parse_gates(&format!(
+        "{}\n[[gate]]\npattern = \"/valgrind_instructions_added_per_decision$\"\nthreshold = 0.01\n",
+        report::GATES
+    ))
+    .unwrap();
+    let out_stay = dir.path().join("out-stay");
+    let asked_stay = Settings {
+        sizes: vec![64],
+        repeats: 2,
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        counted_jobs: Some(2),
+        failing: FailingMetrics::new(vec!["valgrind_instructions_added_per_decision".to_string()]),
+        ..settings(&out_stay, base, head)
+    };
+    let counting_stay = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        let rate = match count.name.as_str() {
+            "base/plain/64/r1" | "base/plain/64/r2" | "pr/plain/64/r1" | "pr/plain/64/r2" => {
+                3_000.0
+            }
+            "base/admitted/64/r1" | "base/admitted/64/r2" => 7_000.0,
+            "pr/admitted/64/r1" | "pr/admitted/64/r2" => 7_100.0,
+            other => bail!("unexpected count {other}"),
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let code = run_cells_with(&asked_stay, &added_gates, &bars, &growth, &counting_stay).unwrap();
+    assert_eq!(code, 1);
+    let records: Vec<CellRecord> =
+        serde_json::from_str(&fs::read_to_string(out_stay.join(CELLS_FILE)).unwrap()).unwrap();
+    let admitted_r2 = records
+        .iter()
+        .find(|r| r.side == "pr" && r.cell == "admitted" && r.repeat == 2)
+        .unwrap();
+    assert_eq!(
+        admitted_r2.values["valgrind_instructions_added_per_decision"],
+        4_100.0
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn confirm_counted_growth_recounts_head_only_and_preserves_pass_one_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::builtin().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+
+    // Growth-only failure confirms `pr` at 64 and 512 alone and flips exit 1 -> 0 when r2 passes.
+    let out_ok = dir.path().join("out-growth-ok");
+    let asked_ok = Settings {
+        sizes: vec![64, 512],
+        repeats: 2,
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        counted_jobs: Some(2),
+        failing: failing.clone(),
+        ..settings(&out_ok, base.clone(), head.clone())
+    };
+    let seen = Mutex::new(Vec::new());
+    let counting_ok = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        seen.lock().unwrap().push(count.name.clone());
+        let rate = match count.name.as_str() {
+            "base/plain/64/r1" | "pr/plain/64/r1" | "pr/plain/64/r2" => 3_000.0,
+            "base/plain/512/r1" | "pr/plain/512/r1" => 3_150.0,
+            "pr/plain/512/r2" => 3_030.0,
+            other => bail!("unexpected count {other}"),
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let code = run_cells_with(&asked_ok, &gates, &bars, &growth, &counting_ok).unwrap();
+    assert_eq!(code, 0);
+    let mut confirmed: Vec<String> = seen
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter(|name| name.ends_with("/r2"))
+        .collect();
+    confirmed.sort();
+    assert_eq!(confirmed, ["pr/plain/512/r2", "pr/plain/64/r2"]);
+
+    // An error during confirmation still leaves pass-1 cells.json and results.json on disk.
+    let out_err = dir.path().join("out-growth-err");
+    let asked_err = Settings {
+        out: out_err.clone(),
+        ..asked_ok.clone()
+    };
+    let counting_err = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        if count.name.ends_with("/r2") {
+            bail!("simulated confirm failure");
+        }
+        let rate = if count.name.contains("/512/") {
+            3_150.0
+        } else {
+            3_000.0
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let err = format!(
+        "{:#}",
+        run_cells_with(&asked_err, &gates, &bars, &growth, &counting_err).unwrap_err()
+    );
+    assert!(err.contains("simulated confirm failure"), "{err}");
+    assert!(out_err.join(CELLS_FILE).exists());
+    assert!(out_err.join(RESULTS_FILE).exists());
+    let (pass1, warned) = finished(&out_err, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((pass1.code, warned), (1, 0));
+
+    // A pass-1 warning skips confirmation even when a gate fails, and returns exit 2.
+    let out_warn = dir.path().join("out-warn");
+    let asked_warn = Settings {
+        out: out_warn,
+        ..asked_ok
+    };
+    let counting_warn = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        if count.name.ends_with("/r2") {
+            bail!("must not confirm when warned > 0");
+        }
+        let rate = match count.name.as_str() {
+            "pr/plain/64/r1" => 0.0,
+            "pr/plain/512/r1" => 3_300.0,
+            "base/plain/512/r1" => 3_150.0,
+            _ => 3_000.0,
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let code = run_cells_with(&asked_warn, &gates, &bars, &growth, &counting_warn).unwrap();
+    assert_eq!(code, 2);
 }

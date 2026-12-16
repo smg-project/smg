@@ -319,7 +319,7 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
     assert!(
         by_cell("plain")
             .failure_line()
-            .contains("- `plain` (flat, 512/64): 3,000.0 -> 3,150.0, ratio 1.0500 over bound 1.02"),
+            .contains("- `plain` (flat, 512/64): 64 workers 3,000.0, 512 workers 3,150.0, ratio 1.0500 over bound 1.02"),
         "{}",
         by_cell("plain").failure_line()
     );
@@ -351,4 +351,78 @@ fn growth_judges_flat_full_pass_suspect_and_allowlisted_cells() {
         Scaling::of(&perf).judge(&scoped)[0].verdict,
         GrowthVerdict::Over
     );
+}
+
+#[test]
+fn a_growth_file_with_no_usable_rule_is_refused() {
+    assert_eq!(Growth::parse("").unwrap(), Growth::default());
+    assert_eq!(Growth::parse("# disabled\n").unwrap(), Growth::default());
+    assert!(!Growth::default().is_enabled());
+    let cases = [
+        ("per_candidate_under = 1.02\n", "full_pass"),
+        (
+            "flat_under = 1.02\nper_candidate_under = 1.02\n",
+            "full_pass",
+        ),
+        ("full_pass = [\"pick-best\"]\n", "per_candidate_under"),
+        (
+            "flat_under = 1.02\nfull_pass = [\"pick-best\"]\n",
+            "per_candidate_under",
+        ),
+        (
+            "[[allow]]\ncell = \"plain\"\nissue = \"#1\"\n",
+            "flat_under",
+        ),
+    ];
+    for (text, word) in cases {
+        let error = format!("{:#}", Growth::parse(text).unwrap_err());
+        assert!(error.contains(word), "{text:?} -> {error:?} lacks {word:?}");
+    }
+}
+
+#[test]
+fn exact_two_percent_growth_is_within_and_one_instruction_over_fails() {
+    let growth = Growth::builtin().unwrap();
+    // 120,428,000 -> 122,836,560 over 40,000 extra decisions is exact +2% (3010.7 -> 3070.914);
+    // one instruction more is 3070.914025.
+    let head: &[(&str, &[f64])] = &[
+        (
+            "plain/64/valgrind_instructions_per_decision",
+            &[3_010.7, 3_010.7],
+        ),
+        (
+            "plain/512/valgrind_instructions_per_decision",
+            &[3_070.914, 3_070.914],
+        ),
+        (
+            "admitted/64/valgrind_instructions_per_decision",
+            &[3_010.7, 3_010.7],
+        ),
+        (
+            "admitted/512/valgrind_instructions_per_decision",
+            &[3_070.914_025, 3_070.914_025],
+        ),
+        (
+            "pick-best/64/valgrind_instructions_per_decision",
+            &[3_010.7, 3_010.7],
+        ),
+        (
+            "pick-best/512/valgrind_instructions_per_decision",
+            &[24_567.312, 24_567.312],
+        ),
+        (
+            "all-overloaded/64/valgrind_instructions_per_decision",
+            &[3_010.7, 3_010.7],
+        ),
+        (
+            "all-overloaded/512/valgrind_instructions_per_decision",
+            &[24_567.312_025, 24_567.312_025],
+        ),
+    ];
+    let rows = Scaling::of(&results(&[], head)).judge(&growth);
+    let verdict = |cell: &str| rows.iter().find(|row| row.cell == cell).unwrap().verdict;
+    assert_eq!(verdict("plain"), GrowthVerdict::Within);
+    assert_eq!(verdict("admitted"), GrowthVerdict::Over);
+    assert_eq!(verdict("pick-best"), GrowthVerdict::Within);
+    assert_eq!(verdict("all-overloaded"), GrowthVerdict::Over);
 }

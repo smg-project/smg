@@ -588,10 +588,15 @@ fn failures(
             format!("- `{}`: {}, {gate}{words}", row.bench_id, row_entry(row))
         })
         .collect();
+    let grown: Vec<String> = growth
+        .iter()
+        .filter(|row| row.fails())
+        .map(GrowthRow::failure_line)
+        .collect();
     let mut page = vec![
         format!(
             "### Grand Central perf: {} over a gate that fails the run",
-            lines.len()
+            lines.len() + grown.len()
         ),
         String::new(),
         failing.sentence(),
@@ -600,14 +605,12 @@ fn failures(
         page.push(String::new());
         page.extend(lines);
     }
-    let grown: Vec<String> = growth
-        .iter()
-        .filter(|row| row.fails())
-        .map(GrowthRow::failure_line)
-        .collect();
     if !grown.is_empty() {
         page.push(String::new());
-        page.push(format!("Growth gate ({} over bound):", grown.len()));
+        page.push(format!(
+            "Growth gate ({} over bound; fails the run regardless of --fail-on):",
+            grown.len()
+        ));
         page.extend(grown);
     }
     if bar_missed {
@@ -652,31 +655,21 @@ impl Pages {
     }
 }
 
-/// The pages of a run's results: `gates`, `bars` and `growth` name files in the place of the
-/// harness's own. `differing` names the cells that ran by a different line or program
-/// on the two sides: the Numbers and the gate's page end with them.
-pub fn pages(
+/// The pages of a run's results using already-loaded gates, bars and growth bounds.
+pub fn pages_with(
     results: &Results,
     order: &[&str],
     differing: &[String],
-    gates: Option<&Path>,
-    bars: Option<&Path>,
-    growth: Option<&Path>,
+    gates: &Gates,
+    bars: &Bars,
+    growth: &Growth,
     failing: &FailingMetrics,
 ) -> Result<Pages> {
-    let rows = verdicts(results, gates)?;
+    let rows = gate::compare(results, gates)?;
     failing.each_judged_in(&rows)?;
     let gate_code = i32::from(rows.iter().any(|row| failing.fails_the_run(row)));
     let gate = gate::markdown(results, &rows);
-    let bars = match bars {
-        Some(path) => Bars::load(path)?,
-        None => Bars::builtin()?,
-    };
-    let (bars, bars_code) = bars::report(results, &bars);
-    let growth = match growth {
-        Some(path) => Growth::load(path)?,
-        None => Growth::builtin()?,
-    };
+    let (bars, bars_code) = bars::report(results, bars);
     let turned = if differing.is_empty() {
         String::new()
     } else {
@@ -691,7 +684,7 @@ pub fn pages(
         format!("\nSetup: {}.\n", results.note)
     };
     let scaling = Scaling::of(results);
-    let growth_rows = scaling.judge(&growth);
+    let growth_rows = scaling.judge(growth);
     let growth_code = i32::from(growth_rows.iter().any(GrowthRow::fails));
     let scaling_page = if growth.is_enabled() {
         format!("{}\n{}", scaling.page(), growth_markdown(&growth_rows))
@@ -712,6 +705,30 @@ pub fn pages(
         results: result_lines(results, &scaling),
         code: gate_code.max(bars_code).max(growth_code),
     })
+}
+
+/// The pages of a run's results: `gates`, `bars` and `growth` name files in the place of the
+/// harness's own. `differing` names the cells that ran by a different line or program
+/// on the two sides: the Numbers and the gate's page end with them.
+pub fn pages(
+    results: &Results,
+    order: &[&str],
+    differing: &[String],
+    gates: Option<&Path>,
+    bars: Option<&Path>,
+    growth: Option<&Path>,
+    failing: &FailingMetrics,
+) -> Result<Pages> {
+    let gates = gates_of(gates)?;
+    let bars = match bars {
+        Some(path) => Bars::load(path)?,
+        None => Bars::builtin()?,
+    };
+    let growth = match growth {
+        Some(path) => Growth::load(path)?,
+        None => Growth::builtin()?,
+    };
+    pages_with(results, order, differing, &gates, &bars, &growth, failing)
 }
 
 #[cfg(test)]

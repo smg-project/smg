@@ -15,12 +15,14 @@ use std::{
 
 use anyhow::{bail, Result};
 use clap::{builder::PossibleValuesParser, Args, Parser, Subcommand};
-use gateway_perf::stamp;
+use gateway_perf::{gate::Gates, stamp};
 use grand_central_perf::{
-    cells::{finished, run_cells, Settings, CELLS_FILE, RESULT_LINES_FILE},
+    bars::Bars,
+    cells::{finished, run_cells_loaded, Settings, CELLS_FILE, RESULT_LINES_FILE},
     programs::{build_base, build_head, Side},
     report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
+    scaling::Growth,
     table::{CellSet, Table},
 };
 
@@ -229,20 +231,21 @@ fn lengths(given: &[u64], switch: &str) -> Result<Option<[u64; 2]>> {
     }
 }
 
-fn run_settings(cmd: &RunCmd) -> Result<Settings> {
+fn prepare_run(cmd: &RunCmd) -> Result<(Settings, Gates)> {
     let repo = absolutize(&cmd.repo);
     let counts = lengths(&cmd.counts, "--counts")?;
     let counted_counts = lengths(&cmd.counted_counts, "--counted-counts")?;
     memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
+    let gates = report::gates_of(cmd.gates.as_deref())?;
     // A run that names no repeats takes its gate file's.
     let repeats = match cmd.repeats {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
-        None => report::gates_of(cmd.gates.as_deref())?.repeats,
+        None => gates.repeats,
     };
     let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
     let cells = head.table.asked(cmd.set, &cmd.cells)?;
-    Ok(Settings {
+    let settings = Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
         head,
@@ -262,7 +265,13 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
             .map(|jobs| usize::try_from(jobs).unwrap_or(usize::MAX)),
         cores: cmd.cores.clone(),
         failing: FailingMetrics::new(cmd.fail_on.clone()),
-    })
+    };
+    Ok((settings, gates))
+}
+
+#[cfg(test)]
+fn run_settings(cmd: &RunCmd) -> Result<Settings> {
+    prepare_run(cmd).map(|(settings, _)| settings)
 }
 
 /// `report`: a finished run's pages again, by its two files, and its result lines written
@@ -336,13 +345,13 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Run(cmd) => {
-            let settings = run_settings(&cmd)?;
-            run_cells(
-                &settings,
-                cmd.gates.as_deref(),
-                cmd.bars.as_deref(),
-                cmd.growth.as_deref(),
-            )
+            let (settings, gates) = prepare_run(&cmd)?;
+            let bars = cmd.bars.as_deref().map_or_else(Bars::builtin, Bars::load)?;
+            let growth = cmd
+                .growth
+                .as_deref()
+                .map_or_else(Growth::builtin, Growth::load)?;
+            run_cells_loaded(&settings, &gates, &bars, &growth)
         }
         Cmd::Report(cmd) => run_report(&cmd),
         Cmd::Cells(cmd) => run_cells_table(&cmd),

@@ -771,7 +771,14 @@ fn growth_gate_fails_a_flat_cell_that_grows_past_1_02_from_64_to_512() {
         out.failures
     );
     assert!(
-        out.failures.contains("Growth gate (1 over bound):"),
+        out.failures
+            .starts_with("### Grand Central perf: 1 over a gate that fails the run\n"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures
+            .contains("Growth gate (1 over bound; fails the run regardless of --fail-on):"),
         "{}",
         out.failures
     );
@@ -834,4 +841,53 @@ fn valgrind_gate_pins_exact_nine_unsteady_cells_against_table() {
         .threshold_for("turn-steady/64/valgrind_instructions_per_decision")
         .unwrap()
         .is_some());
+}
+
+#[test]
+fn growth_only_failure_counts_in_failures_header_and_names_pool_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let run = results(
+        &[
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[3_000.0, 3_000.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[3_120.0, 3_120.0],
+            ),
+        ],
+        &[
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[3_000.0, 3_000.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[3_120.0, 3_120.0],
+            ),
+        ],
+    );
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let out = pages(&run, &["plain"], &[], None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!(out.code, 1);
+    assert!(
+        out.failures
+            .starts_with("### Grand Central perf: 1 over a gate that fails the run\n"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures
+            .contains("- `plain` (flat, 512/64): 64 workers 3,000.0, 512 workers 3,120.0, ratio 1.0400 over bound 1.02"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures.contains("regardless of --fail-on"),
+        "{}",
+        out.failures
+    );
 }

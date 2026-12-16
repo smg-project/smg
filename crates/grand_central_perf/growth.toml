@@ -1,6 +1,6 @@
 # Cross-size growth bounds for `grand-central-perf`: instructions at 512 workers against
 # 64 workers. Flat cells stay within `flat_under` (`512/64`); full-pass cells stay within
-# `per_candidate_under` (`(512/512) / (64/64)`).
+# `per_candidate_under` (`(instructions at 512 / 512) / (instructions at 64 / 64)`).
 #
 # A cell fails only where no repeat of the head is within its bound. Every cell not
 # listed under `full_pass` is judged as flat; known scaling offenders stand under
