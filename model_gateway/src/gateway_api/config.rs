@@ -312,7 +312,7 @@ pub struct GatewayApiArgs {
     )]
     pub gateway_watch_secrets: bool,
 
-    /// Opt in to watching BackendTLSPolicy and ConfigMap resources for upstream backend TLS verification
+    /// Opt in to watching BackendTLSPolicy and ConfigMap resources for upstream backend TLS verification and frontend client-certificate CA bundles (`Gateway.spec.tls.frontend`)
     #[arg(
         long = "gateway-watch-backend-tls",
         default_value_t = false,

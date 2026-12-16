@@ -15,6 +15,7 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
+use crate::observability::logging::test_support::TestSubscriber;
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -2203,6 +2204,7 @@ fn render_with(capabilities: RendererCapabilities, request: &ChatCompletionReque
 const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
     leading_system_only: false,
@@ -2212,6 +2214,7 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
 const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
     leading_system_only: false,
@@ -4937,17 +4940,13 @@ fn the_text_of_a_conversation_is_summed_over_every_kind_of_message() {
     assert_eq!(message_text_bytes(&conversation), whole);
 }
 
-/// A runtime of one thread whose blocking pool has the subscriber of
-/// `dispatch`, as the thread of the case has it: a span of that subscriber
-/// entered on the pool is the current span there.
-fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
-    let on_pool = dispatch.clone();
+/// A runtime of one thread whose blocking pool has `subscriber`, as the
+/// thread of the case has it: a span of that subscriber entered on the pool
+/// is the current span there.
+fn runtime_with_subscriber(subscriber: &TestSubscriber) -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .on_thread_start(move || {
-            // Kept for the life of the thread: the pool ends with the runtime.
-            std::mem::forget(tracing::dispatcher::set_default(&on_pool));
-        })
+        .on_thread_start(subscriber.on_thread_start())
         .build()
         .unwrap()
 }
@@ -4958,13 +4957,13 @@ fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runt
 #[test]
 fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
     let _alone = PERMIT_CASES.lock();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
-    let runtime = runtime_with_subscriber(&dispatch);
+    let subscriber = TestSubscriber::install(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&subscriber);
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let here = std::thread::current().id();
     let provider = ProviderProfile::for_model("m");
-    tracing::dispatcher::with_default(&dispatch, || {
+    {
         let span = tracing::info_span!("long_request");
         let _entered = span.enter();
         for bytes in [RENDER_OFFLOAD_MIN_BYTES - 1, RENDER_OFFLOAD_MIN_BYTES] {
@@ -4985,7 +4984,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                 ))
                 .unwrap();
         }
-    });
+    }
     let seen = recorder.seen.lock();
     assert_eq!(
         (seen.len(), seen[0] == here, seen[1] == here),
@@ -5031,12 +5030,12 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
     use axum::extract::FromRequest as _;
     use openai_protocol::validated::ValidatedJson;
 
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
-    let runtime = runtime_with_subscriber(&dispatch);
+    let subscriber = TestSubscriber::install(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&subscriber);
     let here = std::thread::current().id();
     // The extractor reads a body on the pool from 8 MiB on.
     let (short, long) = (1024, 9 * 1024 * 1024);
-    let read = tracing::dispatcher::with_default(&dispatch, || {
+    let read = {
         let span = tracing::info_span!("long_request");
         let _entered = span.enter();
         [short, long].map(|pad| {
@@ -5056,7 +5055,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
             assert_eq!(read.pad.len(), pad);
             (read.thread.is_some_and(|thread| thread != here), read.span)
         })
-    });
+    };
     assert_eq!(
         read,
         [
@@ -5525,5 +5524,148 @@ fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker
     the_need_of_descriptions_reaches_a_render_of(
         RENDER_OFFLOAD_MIN_BYTES,
         &[("made", true), ("owned descriptions", false)],
+    );
+}
+
+/// A DeepSeek V4 checkpoint whose chat template walks a message's content
+/// parts renders with the V4 encoder under `auto`, which reads one string
+/// per message: a user message sent as text parts keeps its text in the
+/// prompt.
+#[test]
+fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template":
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}"})
+        .to_string(),
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Hello"},
+            {"type": "text", "text": "there"}
+        ]}]
+    }))
+    .unwrap();
+    let text = process_chat_messages(&request, tok.as_ref(), None)
+        .unwrap()
+        .text;
+    assert!(
+        text.contains("<\u{FF5C}User\u{FF5C}>Hello\nthere<\u{FF5C}Assistant\u{FF5C}>"),
+        "{text:?}"
+    );
+}
+
+/// The chat template `HuggingFaceTB/nanowhale-100m-base` ships beside its
+/// DeepSeek V4 architecture: DeepSeek-V3's turns.
+const NANOWHALE_TEMPLATE: &str = r"{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% set ns = namespace(is_first=false, is_tool=false, is_output_first=true, system_prompt='', is_first_sp=true) %}{%- for message in messages %}{%- if message['role'] == 'system' %}{%- if ns.is_first_sp %}{% set ns.system_prompt = ns.system_prompt + message['content'] %}{% set ns.is_first_sp = false %}{%- else %}{% set ns.system_prompt = ns.system_prompt + '
+
+' + message['content'] %}{%- endif %}{%- endif %}{%- endfor %}{{bos_token}}{{ns.system_prompt}}{%- for message in messages %}{%- if message['role'] == 'user' %}{%- set ns.is_tool = false -%}{{'<｜User｜>' + message['content']}}{%- endif %}{%- if message['role'] == 'assistant' and message['content'] is not none %}{%- if ns.is_tool %}{{'<｜tool▁outputs▁end｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- set ns.is_tool = false -%}{%- else %}{{'<｜Assistant｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- endif %}{%- endif %}{%- endfor -%}{% if add_generation_prompt %}{{'<｜Assistant｜>'}}{% endif %}";
+
+/// A DeepSeek V4-architecture checkpoint that ships DeepSeek-V3's turns as
+/// its chat template (nanowhale-100m-base, the bellwether's one such
+/// checkpoint, which the parity run renders under `--chat-renderer
+/// template`): under `auto` the V4 encoder renders the shapes of its render
+/// sets (a system prompt, a multi-turn chat, a tool call and its result
+/// beside declared tools) without error, and under `template` the template
+/// renders them.
+#[test]
+fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder_under_auto() {
+    use llm_tokenizer::traits::ChatRenderer;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<｜begin▁of▁sentence｜>", "eos_token": "<｜end▁of▁sentence｜>"})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), NANOWHALE_TEMPLATE).unwrap();
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let load = |renderer: ChatRenderer| {
+        let mut tokenizer =
+            llm_tokenizer::HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
+                .unwrap();
+        tokenizer.select_chat_renderer(renderer).unwrap();
+        tokenizer
+    };
+    let requests = [
+        json!({"model": "m", "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"}
+        ]}),
+        json!({"model": "m", "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "Bye"}
+        ]}),
+        json!({"model": "m",
+        "tools": [{"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+        "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18C"}
+        ]}),
+    ];
+    let render = |tokenizer: &llm_tokenizer::HuggingFaceTokenizer, request: &Value| {
+        let request: ChatCompletionRequest = serde_json::from_value(request.clone()).unwrap();
+        process_chat_messages(&request, tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+
+    let encoder = load(ChatRenderer::Auto);
+    for request in &requests {
+        let text = render(&encoder, request);
+        assert!(
+            text.starts_with("<｜begin▁of▁sentence｜>") && text.ends_with("<｜Assistant｜><think>"),
+            "{text:?}"
+        );
+    }
+    let tool_turn = render(&encoder, &requests[2]);
+    assert!(
+        tool_turn.contains("<tool_result>18C</tool_result>"),
+        "{tool_turn:?}"
+    );
+
+    let template = load(ChatRenderer::Template);
+    assert_eq!(
+        render(&template, &requests[0]),
+        "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜>"
+    );
+    assert_eq!(
+        render(&template, &requests[1]),
+        "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜>"
     );
 }

@@ -22,18 +22,20 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 ## A rate limit and a load limit
 
 A *load limit* is the admission's other tool, and its hold works by it.
-It reads how full a *pool* is, the workers that serve one model, and can make low-priority requests wait while that pool is full.
+It reads how full each worker of a *pool* is, the workers that serve one model, and can make low-priority requests wait while every one is full.
 The two differ like this:
 
 | | A load limit | A rate limit |
 |---|---|---|
 | What it protects | What a pool can take now. | What a tenant, or an admission, may send in a minute. |
-| Whose number | The pool's, against what its workers report. | Yours: no report moves it. |
+| Whose number | Each worker's, against what that worker reports. | Yours: no report moves it. |
 | A request over it | Waits, where its priority is one that may wait. | Is refused, with the time to try again. |
 | What frees it | Work that ends, at its request's end or once a report says so. | Time: the whole budget refills in a minute. When a request succeeds its charge is corrected, which can give tokens back. |
-| Counted over | One model's pool. | Every model that the admission's bindings match. |
+| Counted over | Each worker of one model's pool. | Every model that the admission's bindings match. |
 
 ## A worked example
+
+In the admission named `shared`, only the second limit pools requests across tenants.
 
 <!-- a host that states tenants -->
 ```yaml
@@ -46,11 +48,11 @@ profiles:
 admissions:
   shared:
     rate_limits:
-      - by: tenant
+      - shared: false
         requests_per_minute: 600
         tokens_per_minute: 2000000
         mode: enforce
-      - by: admission
+      - shared: true
         tokens_per_minute: 30000000
 bindings:
   - match: { model: "*" }
@@ -58,13 +60,17 @@ bindings:
     admission: shared
 ```
 
-Each tenant may send 600 requests and two million tokens a minute, and a request past either is refused.
-All tenants together may send thirty million tokens a minute.
-That second limit is only counted, since `count-only` is its default.
+Each tenant's budget is 600 requests and two million tokens a minute, and a request that finds no room in either is refused.
+The example writes no `burst_s`, so a budget starts with a minute's amount, and one minute can take up to twice that: [How a budget is counted](#how-a-budget-is-counted).
+The second limit counts how often all tenants together would exceed thirty million tokens a minute.
+It leaves `mode` at its default, `count-only`, so it refuses no requests.
 
 An admission may have rate limits alone, as here, or rate limits together with load limits.
 A binding that names the admission switches both on.
 The spec writes only the words that it needs: [Admissions](policy-spec.md#admissions) shows the block with every word.
+
+An older spec may write words that left this block: it is refused at the first of them, one word at a time.
+[The field reference](spec-field-reference.md#the-six-words-of-the-old-layout) says where each went.
 
 An SMG gateway runs this spec: start it with `--grand-central on --policy-spec FILE`.
 Under a controller the spec goes to the controller instead: [Several gateways](#several-gateways) says how.
@@ -86,17 +92,17 @@ profiles:
 admissions:
   shared:
     rate_limits:
-      - by: tenant
-        requests_per_minute: 600
+      - requests_per_minute: 600
         tokens_per_minute: 2000000
         mode: enforce
-      - by: admission
+      - shared: true
         tokens_per_minute: 30000000
   research:
     rate_limits:
-      - by: tenant
-        tokens_per_minute: 20000000
+      - tokens_per_minute: 20000000
         mode: enforce
+tenants:
+  "auth:research": {}
 bindings:
   - match: { model: "*", tenant: "auth:research" }
     profile: default
@@ -109,10 +115,10 @@ bindings:
 The tenant `auth:research` may send twenty million tokens a minute, with no budget of requests.
 Every other tenant keeps the two limits of the first example.
 A request of `auth:research` matches the first binding, so the limits of `research` alone count it.
-No limit of `shared` counts it: not the limit `by: tenant`, and not the limit `by: admission` either.
+The limits in the admission named `shared` apply only to requests that match the second binding.
 A binding may also name no admission: its requests then meet no limit of the spec.
 
-Only requests of `auth:research` reach `research`, so `by: tenant` and `by: admission` count alike there: each keeps one budget.
+Only requests of `auth:research` reach `research`, so either value of `shared` gives that admission one budget.
 
 An SMG gateway knows a caller as `auth:research` where its tenant API key was given as `--tenant-api-key research:KEY`.
 [The tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band) lists the four forms of a tenant id.
@@ -121,16 +127,18 @@ An SMG gateway knows a caller as `auth:research` where its tenant API key was gi
 
 | Field | What it holds | Default |
 |---|---|---|
-| `by` | `tenant` keeps a budget for each tenant; `admission` keeps one for every request of the bindings that name the admission. | `tenant` |
+| `shared` | `false` gives each tenant its own budget. With `true`, every request of the admission draws from one budget. See [migration from `by`](rate-limit.md#the-spec). | `false` |
 | `requests_per_minute` | The budget in requests, from 1 to 4294967295. | No budget |
 | `tokens_per_minute` | The budget in tokens of every kind together, from 1 to 4294967295. | No budget |
 | `uncached_tokens_per_minute` | The budget in uncached input tokens, from 1 to 4294967295. | No budget of its own |
 | `cached_tokens_per_minute` | The budget in cached input tokens, from 1 to 4294967295. | No budget of its own |
 | `output_tokens_per_minute` | The budget in output tokens, from 1 to 4294967295. | No budget of its own |
+| `input_tokens_per_minute` | The budget in input tokens, cached or not, from 1 to 4294967295. | No budget of its own |
+| `burst_s` | The seconds of each amount that a full bucket holds, from 1 to 60: [How a budget is counted](#how-a-budget-is-counted). | `60` |
 | `mode` | `count-only` checks and counts; `enforce` also refuses. | `count-only` |
 
-A limit sets one amount at least, of the five, and a request needs room in each.
-[A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last three.
+A limit sets one amount at least, of the six, and a request needs room in each.
+[A budget for one kind of token](#a-budget-for-one-kind-of-token) covers the last four.
 
 The admission's `scheduler` holds the settings of its hold, and switches no limit.
 Its `share` counts for a limit too: it is the part of each budget that one gateway may hand out, and [Several gateways](#several-gateways) covers it.
@@ -151,11 +159,11 @@ Its `share` counts for a limit too: it is the part of each budget that one gatew
 - These charge nothing more: the gateway's own retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
 - A request that an enforced limit refuses charges no limit.
 - A request that is refused later, by the hold or a profile, keeps its charge.
-- A request with no tenant passes a limit `by: tenant` uncounted.
+- A request with no tenant passes a per-tenant limit uncounted.
 
 A limit counts 65,536 tenants at most.
 Past that, a new tenant passes the limit uncounted, until another tenant's budget has refilled and its counter is dropped.
-A limit `by: admission` still bounds them all.
+A limit with `shared: true` still bounds them all.
 
 A budget of tokens charges a request's prompt the first time a worker is sought for it.
 A gateway that decides by itself corrects the charge when the request succeeds: it adds the answer's tokens and uses the prompt's true count, where the end states them.
@@ -170,20 +178,25 @@ A request that the gateway retried is one, and a request that waited in the hold
 ## A budget for one kind of token
 
 A limit can also keep a budget for one kind of token, beside its requests and its tokens of every kind.
-The three kinds cost a fleet differently, so each can have a number of its own:
+The kinds cost a fleet differently, so each can have a number of its own:
 
 | Kind | What it is | Field |
 |---|---|---|
 | Uncached input | The part of a prompt that the worker computes. | `uncached_tokens_per_minute` |
 | Cached input | The part of a prompt that the worker takes from its cache. | `cached_tokens_per_minute` |
 | Output | The tokens of the answer. | `output_tokens_per_minute` |
+| Input | The whole prompt: the cached and the uncached parts together. | `input_tokens_per_minute` |
+
+The input's budget is one of its own, beside the budgets of its two parts.
+A request needs room in each budget that the limit sets, so a prompt that both parts pass can still be refused by the input's.
 
 - The first time a worker is sought for a request, the gateway estimates how much of its prompt a worker already holds.
 - That part is charged to the cached budget, and the rest of the prompt to the uncached budget.
 - The estimate is taken where the request's profile reads which workers hold a prompt, as the `cache_aware` preset does.
 - With no estimate the whole prompt is charged to the uncached budget: under any other profile, and for a request sent to a prefill worker and a decode worker.
+- The input budget is charged the whole prompt every time, with an estimate or none: it reads no part.
 - A budget that is charged nothing then refuses the request only while it is below zero: the output budget always, and the cached budget with no estimate.
-- When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest of the prompt, and the answer.
+- When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest, the answer and the whole prompt.
 - When the request fails, or is given up after a worker was picked, the part charged as cached moves to the uncached budget: no count confirmed it.
 - A request that is shed or given up while it waits for a worker keeps its charge as it was.
 - A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
@@ -225,12 +238,20 @@ retry-after: 1
 {"error":{"type":"rate_limit_error","code":"policy_rate_limit_exceeded","message":"A rate limit of the policy spec in force refused this request: no room in its requests","param":null}}
 ```
 
-The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`.
+The message ends with the amount that had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
+If several lack room, the message names the first in that order.
+When the gateway estimates the cached part, that split determines the amount and retry hint even if the input budget already lacks room.
+
 Where a controller refused the request, the message names the amount too.
 A controller built before its answer could carry the amount sends none, and the message then names no amount.
+So does a gateway built before an amount, for that amount: its 429 and `Retry-After` stand.
+
+Under `count-only` such a gateway drops a would-refuse of that amount silently: it reads the amount as none.
+A gateway that reads the spec itself and is built before a key refuses the spec at that key.
+So upgrade every gateway before a spec writes `input_tokens_per_minute`.
 
 `Retry-After` is the wait until every limit that refused has room for the request, rounded up to a whole second.
-Where no retry can help, because the request asks more than a whole budget, the gateway sends no `Retry-After`.
+Where no retry can help, because the request asks more than the limit's amount, the gateway sends no `Retry-After`.
 The gateway does not retry this 429.
 
 Under a limit that counts tokens, the gateway asks the worker of every HTTP chat or completions stream for the usage frame at its end.
@@ -256,6 +277,7 @@ A request meets the two in this order:
 | Its answer | 429, `tenant_rate_limit_exceeded`. | 429, `policy_rate_limit_exceeded`. |
 
 The gateway's limiter keeps no budget for one kind of token: [that budget](#a-budget-for-one-kind-of-token) is the spec's alone.
+Its input count means what `input_tokens_per_minute` means: the whole prompt, the cached part included.
 
 A request that passes both is charged in both, against two budgets.
 A request that the spec refuses keeps its charge in the gateway's limiter.
@@ -269,7 +291,7 @@ The gateway works out each request's tenant when it checks who the caller is.
 The gateway trusts a tenant header only where it runs with `--trust-tenant-header`.
 `--tenant-header-name` names that header, and its default is `x-smg-tenant-id`.
 A caller that shows no API key, and no tenant header that the gateway is set to trust, is known by its address.
-So such callers behind one proxy share one budget under a limit `by: tenant`.
+So such callers behind one proxy share one budget under a per-tenant limit.
 
 No series names a tenant, and no log entry of Grand Central does.
 The gateway's access log names each request's tenant where `--access-log-fields` lists `tenant`.
@@ -278,22 +300,32 @@ The gateway's access log names each request's tenant where `--access-log-fields`
 
 Several gateways can ask one standalone Grand Central service, the *controller*: [Run the service](service.md) covers it.
 With no controller, each gateway counts alone.
-`share` is the part of each budget that one gateway may hand out, and its default is 1.
-Set the admission's `share` to one over the number of gateways, or together they hand out that many budgets.
+`share` is the part of each budget that one gateway may hand out: a number, or `auto`, the default.
+Under `auto` a gateway with a mesh or a router selector under Kubernetes discovery (`--router-selector`) hands out one part in as many as there are gateways.
+Any other gateway hands out the whole: set its admission's `share` to one over the number of gateways, or together they hand out that many budgets.
+
+A request can ask more than one gateway's part of a budget.
+Where it asks no more than the limit's amount, it passes on a full counter.
+That gateway then refuses its tenant, or under `shared: true` every request of the admission, until the refill has paid.
+A request of the whole amount takes up to one over `share` minutes to pay: four at a `share` of 0.25.
+One that asks more than the limit's amount is refused, and no retry helps.
 
 Under a controller, the controller counts once for every gateway, and reads no `share`.
-A gateway there still decides some requests by itself, for example when the controller gives no answer within 5 ms or answers `Busy`, its word that it decided nothing.
+A gateway still decides some requests itself, for example when the controller answers too late or replies `Busy` without deciding.
 It counts those requests itself, by `share`, so set `share` there too.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
 
 At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
 With no `burst_s` that is four budgets, and a change of leader adds a fifth.
+Requests that ask more than one gateway's part raise that minute: each gateway can pass one of up to the limit's amount.
+It can then reach three budgets and one more for each gateway: seven with four gateways.
+The rate does not rise: each such gateway then refuses until the refill has paid.
 
 Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
 Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
-A request can be charged twice there: by the controller, and by its gateway where the controller's answer comes behind the gateway's 5 ms wait.
+If the answer arrives after `--grand-central-answer-wait-ms`, both the controller and the gateway can charge the request.
 A controller's validator refuses `enforce` where an amount times `share` is under 1 too, though it counts the whole amount.
 
 ## Try a limit first in `count-only`
@@ -302,14 +334,14 @@ Leave a limit's `mode` out, and that limit only counts:
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens` or `cached_tokens`. |
-| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The counters a limit holds now: one for a limit `by: admission`, and one for each tenant whose budget has not refilled yet. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`. |
+| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | With `shared: true` the limit holds one counter. Otherwise it holds one per tracked tenant until upkeep drops refilled counters. |
 | `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of charged requests at their good ends, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
 
 `rate_limit` is the limit's place in its list, from 0.
 A request that a `count-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
 When `would-refuse` counts the requests you mean to refuse, write `mode: enforce`.
-A gateway that runs alone watches its spec file, so each change takes force about two seconds after the file is written.
+A gateway that runs alone watches its spec file, so each change takes force about a second after the file is written.
 Under a controller, the controller pushes a changed spec, and no gateway restarts.
 
 Under a controller these series stand on the controller's metrics page, and a gateway's page counts only what that gateway decided by itself.
@@ -322,8 +354,8 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 |---|---|
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
-| `admissions.NAME.rate_limits[N].by` | `tenant` in an admission that a binding names, where the program that runs Grand Central tells it no tenant. An SMG gateway always tells one. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times `share` is under 1: the limit would refuse every request. |
+| `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. An SMG gateway can state tenants. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times a `share` written as a number is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler in an admission with no load limit: it holds requests for one. |
 
@@ -333,7 +365,7 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 |---|---|
 | A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; `Retry-After` rounds that wait up to a whole second. |
 | A tenant spends a minute's budget in one burst. | That is allowed where the limit writes no `burst_s`. Write one to bound it; a load limit of the same admission still protects the pool. |
-| One caller arrives from many addresses. | Each address is a tenant where the caller shows no key; a limit `by: admission` bounds them together. |
+| One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit with `shared: true` bounds them together. |
 | A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
-| A controller gives no answer. | Each gateway limits alone, by `share`; at a `share` of 1, each hands out a whole budget. |
-| The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that makes five budgets. |
+| A controller gives no answer. | Each gateway limits alone, by `share`; at the default, as at a `share` of 1, each hands out a whole budget. |
+| The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that is one budget more. |

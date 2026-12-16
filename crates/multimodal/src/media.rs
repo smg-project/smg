@@ -10,7 +10,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+use base64::engine::{general_purpose::PAD, simd::Simd};
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+use base64::engine::{general_purpose::STANDARD, GeneralPurpose};
+use base64::Engine;
 use bytes::Bytes;
 use image::{
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
@@ -1544,6 +1554,25 @@ fn checked_payload_length(
         .ok_or(MediaConnectorError::PayloadTooLarge { media, limit })
 }
 
+/// The engine a data URL's base64 payload is decoded with: the `base64`
+/// crate's SIMD engine where that crate builds one, with the standard
+/// alphabet and `STANDARD`'s configuration (padding required, trailing bits
+/// refused). It detects its instructions once and runs the standard engine
+/// on a core without them; it gives the standard engine's bytes and errors.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+static BASE64_DECODER: std::sync::LazyLock<Simd> = std::sync::LazyLock::new(|| Simd::standard(PAD));
+
+/// The standard engine, on a target the `base64` crate builds no SIMD
+/// engine for.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+static BASE64_DECODER: GeneralPurpose = STANDARD;
+
 fn decode_base64_with_limit(
     encoded: &str,
     limit: usize,
@@ -1560,7 +1589,7 @@ fn decode_base64_with_limit(
     }
 
     reserve_input_bytes(reserve, encoded.len().div_ceil(4).saturating_mul(3))?;
-    let decoded = BASE64_STANDARD.decode(encoded)?;
+    let decoded = BASE64_DECODER.decode(encoded)?;
     checked_payload_length(0, decoded.len(), limit, media)?;
     Ok(decoded)
 }
@@ -4333,7 +4362,7 @@ fn is_out_of_memory(error: &MediaConnectorError) -> bool {
 
 /// The error of a reservation the allocator refused, which is this process's:
 /// a command's output, the joined output of the seek runs, the raw runner's
-/// frame records, the OpenCV loader's output and frame records.
+/// frame records, the OpenCV loader's output and frame records, decoded audio.
 pub(crate) fn out_of_memory(message: String) -> MediaConnectorError {
     MediaConnectorError::DecodeIo(std::io::Error::new(
         std::io::ErrorKind::OutOfMemory,
@@ -6426,10 +6455,18 @@ pub(crate) fn decode_frame_bytes(
                         decoded_icon(std::io::Cursor::new(bytes))?
                     }
                 }
-                None => {
+                None => 'general: {
                     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
                         .with_guessed_format()
                         .map_err(MediaConnectorError::Io)?;
+                    // A GIF is read by its palette indices, or by the
+                    // decoder below where `gif_by_palette_indices` hands it
+                    // back.
+                    if reader.format() == Some(image::ImageFormat::Gif) {
+                        if let Some(image) = gif_by_palette_indices(bytes, transparency)? {
+                            break 'general image;
+                        }
+                    }
                     let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
                     let mut decoder = reader.into_decoder()?;
                     // `ImageReader::decode` reserves the decoded buffer against the
@@ -6477,6 +6514,336 @@ pub(crate) fn decode_frame_bytes(
     image = apply_transparency(image, bytes, transparency);
     image = apply_max_long_side_pixel(image, max_long_side_pixel);
     Ok(image)
+}
+
+/// A GIF decoded as the general arm of [`decode_frame_bytes`] decodes it
+/// through the `image` crate (an RGBA image of the logical screen, holding
+/// the first frame at its place), with `policy` applied
+/// ([`apply_transparency`]). The `gif` crate is asked for the frame's
+/// palette indices, and each is written once as the colour that index takes
+/// under `policy`, where the `image` crate's decoder has the `gif` crate
+/// expand every index to four bytes before the policy reads them.
+///
+/// The screen outside the frame is the transparent black that decoder
+/// writes there, and an index past the palette is the zero it leaves; both
+/// go through `policy` with the palette's colours. The decoder's options,
+/// the reservations against the allocation limit (the screen's RGBA image,
+/// and the frame's where that decoder reads the frame apart from the
+/// screen) and each refusal come as that decoder makes them, in its order;
+/// so does its answer to a first frame of no pixels ([`gif_empty_read`]).
+/// `None` for such a frame where the `gif` crate does not refuse that read:
+/// the general arm then decodes the file.
+fn gif_by_palette_indices(
+    bytes: &[u8],
+    policy: TransparencyPolicy,
+) -> Result<Option<image::DynamicImage>, MediaConnectorError> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    let mut decoder = options
+        .read_info(std::io::Cursor::new(bytes))
+        .map_err(gif_error)?;
+    let (width, height) = (decoder.width(), decoder.height());
+    // The reservation the general arm makes for the decoder's RGBA image.
+    let mut limits = image::Limits::default();
+    limits.reserve(u64::from(width) * u64::from(height) * 4)?;
+    let Some(frame) = decoder.next_frame_info().map_err(gif_error)? else {
+        return Err(
+            image::ImageError::Parameter(image::error::ParameterError::from_kind(
+                image::error::ParameterErrorKind::NoMoreData,
+            ))
+            .into(),
+        );
+    };
+    let place = FramePlace {
+        left: usize::from(frame.left),
+        top: usize::from(frame.top),
+        width: usize::from(frame.width),
+        rows: usize::from(frame.height),
+    };
+    let transparent = frame.transparent;
+    // That decoder reads a frame of no pixels into an empty buffer, which its
+    // `gif` decoder refuses, except an interlaced frame of no rows: no row is
+    // read and the screen stays blank.
+    if (place.width == 0 || place.rows == 0) && !(frame.interlaced && place.rows == 0) {
+        return match gif_empty_read() {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(None),
+        };
+    }
+    // That decoder reads a frame that starts at the screen's left edge, spans
+    // its width and ends inside its height straight into the screen's image;
+    // any other frame into an RGBA buffer of its own, reserved first against
+    // what the screen's image left of the limit.
+    let in_place = place.left == 0
+        && place.width == usize::from(width)
+        && place.top + place.rows <= usize::from(height);
+    if !in_place {
+        let frame_bytes = place
+            .width
+            .checked_mul(place.rows)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or(image::ImageError::Limits(
+                image::error::LimitError::from_kind(
+                    image::error::LimitErrorKind::InsufficientMemory,
+                ),
+            ))?;
+        limits.reserve_usize(frame_bytes)?;
+    }
+    // The colour of each index under `policy`, and behind them the colour of
+    // a pixel outside the frame: the policy itself maps them, as it maps the
+    // RGBA pixels the `image` crate's decoder writes.
+    let palette = decoder.palette().map_err(gif_error)?;
+    let mut entries = image::RgbaImage::new(257, 1);
+    for ((index, &[red, green, blue]), entry) in (0..=u8::MAX)
+        .zip(palette.as_chunks::<3>().0)
+        .zip(entries.pixels_mut())
+    {
+        let alpha = if transparent == Some(index) { 0 } else { 255 };
+        entry.0 = [red, green, blue, alpha];
+    }
+    let colors = apply_transparency(image::DynamicImage::ImageRgba8(entries), bytes, policy);
+    let (width, height) = (u32::from(width), u32::from(height));
+    // At most 65,535 a side, four bytes a pixel: the reservations above hold
+    // the screen and the frame under the allocation limit.
+    let channels = usize::from(colors.color().bytes_per_pixel());
+    let mut pixels = buffer_pool::take(width as usize * height as usize * channels);
+    let table = colors.as_bytes();
+    if in_place {
+        // The frame's rows are whole rows of the screen: its indices are read
+        // into the back of the bytes those rows take in the image and spread
+        // from the front, so no buffer beside the image is taken.
+        let row = width as usize * channels;
+        let (above, rest) = pixels.split_at_mut(row * place.top);
+        let (frame_rows, below) = rest.split_at_mut(row * place.rows);
+        let pixel_count = place.width * place.rows;
+        let tail = frame_rows.len() - pixel_count;
+        if let Err(error) = decoder.read_into_buffer(&mut frame_rows[tail..]) {
+            buffer_pool::recycle(pixels);
+            return Err(gif_error(error).into());
+        }
+        if channels == 4 {
+            spread_indices_in_place::<4>(table, frame_rows, [above, below]);
+        } else {
+            spread_indices_in_place::<3>(table, frame_rows, [above, below]);
+        }
+    } else {
+        let mut indices = buffer_pool::take(place.width * place.rows);
+        if let Err(error) = decoder.read_into_buffer(&mut indices) {
+            buffer_pool::recycle(indices);
+            buffer_pool::recycle(pixels);
+            return Err(gif_error(error).into());
+        }
+        if channels == 4 {
+            compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
+        } else {
+            compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+        }
+        buffer_pool::recycle(indices);
+    }
+    // The image is already under `policy`: the policy mapped the colour
+    // table, so applying it again to this image (RGB without alpha, or the
+    // RGBA it keeps) returns it as it is.
+    let image = if channels == 4 {
+        image::RgbaImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgba8)
+    } else {
+        image::RgbImage::from_raw(width, height, pixels).map(image::DynamicImage::ImageRgb8)
+    };
+    #[expect(
+        clippy::expect_used,
+        reason = "pixels holds exactly width * height * channels bytes by construction"
+    )]
+    Ok(Some(image.expect("buffer matches image dimensions")))
+}
+
+/// A GIF of one pixel whose frame has no columns: read as RGBA into an empty
+/// buffer, as the `image` crate's decoder reads a frame of no pixels.
+const GIF_OF_AN_EMPTY_FRAME: &[u8] = &[
+    b'G', b'I', b'F', b'8', b'9', b'a', 1, 0, 1, 0, 0x80, 0, 0, // screen, two colours
+    0, 0, 0, 255, 255, 255, // the colours
+    0x2C, 0, 0, 0, 0, 0, 0, 1, 0, 0, // a frame 0 wide, 1 high
+    2, 0, // its LZW data: none
+    0x3B,
+];
+
+/// The refusal the `image` crate's decoder gives a frame of no pixels: the
+/// `gif` crate's refusal of an empty RGBA read, which the `gif` crate offers
+/// no way to build but to make it refuse that read. It is made once a
+/// process, from [`GIF_OF_AN_EMPTY_FRAME`] (32 bytes), and shared
+/// ([`SharedGifError`]): a later call makes no decoder and reads no file. A
+/// call that arrives while another thread makes it waits for it once
+/// (`OnceLock`), the length of that one read. `None` where the `gif` crate
+/// does not refuse that read, or refuses before it.
+fn gif_empty_read() -> Option<image::ImageError> {
+    static REFUSAL: OnceLock<Option<Arc<gif::DecodingError>>> = OnceLock::new();
+    let refusal = REFUSAL.get_or_init(|| {
+        let mut options = gif::DecodeOptions::new();
+        options.set_color_output(gif::ColorOutput::RGBA);
+        let mut decoder = options.read_info(GIF_OF_AN_EMPTY_FRAME).ok()?;
+        decoder.next_frame_info().ok()??;
+        decoder.read_into_buffer(&mut []).err().map(Arc::new)
+    });
+    // The `gif` crate refuses an empty read in its `Format` variant, which
+    // `gif_error` puts in a decoding error with the GIF hint.
+    debug_assert!(
+        matches!(
+            refusal.as_deref(),
+            None | Some(gif::DecodingError::Format(_))
+        ),
+        "an empty read refused otherwise would need gif_error's mapping"
+    );
+    let refusal = SharedGifError(Arc::clone(refusal.as_ref()?));
+    Some(image::ImageError::Decoding(
+        image::error::DecodingError::new(image::ImageFormat::Gif.into(), refusal),
+    ))
+}
+
+/// A refusal of the `gif` crate held once and shared: its text, its `Debug`
+/// and its sources are those of the refusal it holds.
+struct SharedGifError(Arc<gif::DecodingError>);
+
+impl std::fmt::Debug for SharedGifError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl std::fmt::Display for SharedGifError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, f)
+    }
+}
+
+impl std::error::Error for SharedGifError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Spreads the indices at the back of `frame_rows` (one a pixel, its last
+/// `len / N` bytes) into the colour `table` gives each (257 colours of `N`
+/// bytes), in place, from the first pixel on. Pixel `i` writes bytes `N * i`
+/// to `N * i + N`, and index `i` sits at byte `tail + i`: a run of pixels is
+/// written while its bytes end at or before the first index not yet read;
+/// when no run fits any more, the indices left (fewer than 256) are copied
+/// out, and their pixels are written from the copy.
+/// Each of `outside` takes the colour behind the 256 of the indices.
+fn spread_indices_in_place<const N: usize>(
+    table: &[u8],
+    frame_rows: &mut [u8],
+    outside: [&mut [u8]; 2],
+) {
+    /// Indices copied out at the end, more than the last runs could reach.
+    const LAST: usize = 128;
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    let count = frame_rows.len() / N;
+    let tail = frame_rows.len() - count;
+    debug_assert_eq!(frame_rows.len(), N * count, "whole pixels of N bytes");
+    let mut next = 0;
+    // A run from pixel `next` of `run` pixels ends at byte `N * (next + run)`,
+    // at or before index `next`'s byte `tail + next`.
+    while count - next > LAST {
+        let run = (tail + next - N * next) / N;
+        if run < LAST {
+            break;
+        }
+        let (written, unread) = frame_rows.split_at_mut(tail + next);
+        let pixels = written[N * next..N * (next + run)].as_chunks_mut::<N>().0;
+        for (pixel, &index) in pixels.iter_mut().zip(&unread[..run]) {
+            *pixel = colors[usize::from(index)];
+        }
+        next += run;
+    }
+    let mut last = [0_u8; 2 * LAST];
+    let left = count - next;
+    last[..left].copy_from_slice(&frame_rows[tail + next..]);
+    let pixels = frame_rows[N * next..].as_chunks_mut::<N>().0;
+    for (pixel, &index) in pixels.iter_mut().zip(&last[..left]) {
+        *pixel = colors[usize::from(index)];
+    }
+    for part in outside {
+        part.as_chunks_mut::<N>().0.fill(colors[256]);
+    }
+}
+
+/// Where a GIF's frame stands on its logical screen, in pixels.
+#[derive(Clone, Copy)]
+struct FramePlace {
+    left: usize,
+    top: usize,
+    width: usize,
+    rows: usize,
+}
+
+/// Writes a screen `screen_width` pixels wide into `pixels`: each pixel the
+/// frame at `place` covers takes the colour `table` gives its index of
+/// `indices` (the frame's rows, top first), every other pixel the colour
+/// behind the 256 of the indices. `table` holds 257 colours of `N` bytes.
+fn compose_indices<const N: usize>(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; N]; 257] = table.as_chunks::<N>().0.first_chunk().expect("257 colours");
+    let blank = colors[256];
+    debug_assert_eq!(
+        indices.len(),
+        place.width * place.rows,
+        "one index for each pixel of the frame: fewer shift every row behind \
+         the first short one"
+    );
+    // A screen of no columns has no pixel, and no row to walk.
+    if screen_width == 0 {
+        return;
+    }
+    // The columns of the frame that stand on the screen.
+    let start = place.left.min(screen_width);
+    let end = (place.left + place.width).min(screen_width);
+    // A frame of no rows holds no index, whatever its width.
+    let mut frame_rows = indices.chunks_exact(place.width.max(1));
+    for (y, row) in pixels
+        .as_chunks_mut::<N>()
+        .0
+        .chunks_mut(screen_width)
+        .enumerate()
+    {
+        let frame_row = if y >= place.top {
+            frame_rows.next()
+        } else {
+            None
+        };
+        let Some(frame_row) = frame_row else {
+            row.fill(blank);
+            continue;
+        };
+        let (before, rest) = row.split_at_mut(start);
+        let (inside, after) = rest.split_at_mut(end - start);
+        before.fill(blank);
+        for (pixel, &index) in inside.iter_mut().zip(frame_row) {
+            *pixel = colors[usize::from(index)];
+        }
+        after.fill(blank);
+    }
+}
+
+/// The error the `image` crate makes of a refusal of its GIF decoder.
+fn gif_error(error: gif::DecodingError) -> image::ImageError {
+    match error {
+        gif::DecodingError::Io(error) => image::ImageError::IoError(error),
+        other => image::ImageError::Decoding(image::error::DecodingError::new(
+            image::ImageFormat::Gif.into(),
+            other,
+        )),
+    }
 }
 
 /// An icon file read through `input` by the crate's decoder, reserved,
@@ -7177,16 +7544,166 @@ fn blend_over_white_by_arithmetic(pixels: &[[u8; 4]], out: &mut [u8]) {
 
 /// The blend of [`composite_over_white`]. `multiversion` compiles it with
 /// AVX2 and without and selects the clone at the first call. With AVX2 the
-/// arithmetic takes fewer instructions than the table reads; in the narrower
-/// vectors of the clone without AVX2 it takes more, so that clone reads the
-/// table. A build with AVX2 on for all of its code runs the arithmetic in
-/// both clones and never reads the table.
+/// whole groups of eight pixels take [`blend_avx2::blend_eights`], called
+/// from that clone without a second detection or dispatch, and the pixels
+/// behind them the arithmetic, both fewer instructions than the table reads;
+/// under eight pixels the kernel is not called at all. In the narrower
+/// vectors of the clone without AVX2 the arithmetic takes more, so that clone
+/// reads the table. A build with AVX2 on for all of its code runs the
+/// arithmetic over every pixel in both clones and never reads the table
+/// (`kernel_or_plain!` says why it calls no kernel).
 #[cfg(target_arch = "x86_64")]
 #[multiversion::multiversion(targets("x86_64+avx2"))]
 fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
     multiversion::target::match_target! {
-        "x86_64+avx2" => blend_over_white_by_arithmetic(pixels, out),
+        "x86_64+avx2" => {
+            if pixels.len() < 8 {
+                blend_over_white_by_arithmetic(pixels, out);
+                return;
+            }
+            let done = crate::vision::rgb_runs::avx2::kernel_or_plain!(
+                blend_avx2::blend_eights(pixels, out),
+                0
+            );
+            // `3 * done` is at most `out.len()`: the kernel writes whole
+            // groups within `out` alone.
+            let (_, rest) = pixels.split_at(done);
+            let (_, rest_out) = out.split_at_mut(3 * done);
+            blend_over_white_by_arithmetic(rest, rest_out);
+        },
         _ => blend_over_white_by_table(pixels, out),
+    }
+}
+
+/// The blend of [`blend_over_white_by_arithmetic`] eight pixels to a 256-bit
+/// word: each pixel's four bytes widen to sixteen-bit lanes where they stand,
+/// its alpha is copied into the lanes of its three colors, the sum and its
+/// quotient by 255 are those of the arithmetic, and the color bytes of each
+/// half of the word are packed together and written as the twelve bytes of
+/// its four pixels. No `unsafe`: the words move through `bytemuck` casts of
+/// exact-size arrays.
+///
+/// A build with AVX2 on for all of its code calls no kernel:
+/// `kernel_or_plain!` says why.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
+mod blend_avx2 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_set1_epi16,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_sub_epi16,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
+    };
+
+    /// [`blend_eights`] for the tests, selected as
+    /// [`blend_over_white`](super::blend_over_white) selects its clone: the
+    /// pixels done on a core with AVX2; zero, with nothing written, on a core
+    /// without it and in a build with AVX2 on for all of its code.
+    #[cfg(test)]
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn in_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(blend_eights(pixels, out), {
+            let _ = (pixels, out);
+            0
+        })
+    }
+
+    /// In each half of a word of two pixels in sixteen-bit lanes, every lane
+    /// takes its pixel's alpha (lanes 3 and 7, bytes 6-7 and 14-15 of the
+    /// half; a byte shuffle reads within its half).
+    const ALPHA_LANES: [u8; 32] = {
+        let mut mask = [0u8; 32];
+        let mut byte = 0;
+        while byte < 32 {
+            let in_half = byte % 16;
+            mask[byte] = (in_half / 8 * 8 + 6 + in_half % 2) as u8;
+            byte += 1;
+        }
+        mask
+    };
+
+    /// In each half of a word of four packed pixels, the three color bytes
+    /// of each pixel moved to the front (twelve bytes), the alpha bytes
+    /// behind them dropped.
+    const COLORS_FIRST: [u8; 32] = {
+        let mut mask = [0x80u8; 32];
+        let mut half = 0;
+        while half < 2 {
+            let mut i = 0;
+            while i < 12 {
+                mask[16 * half + i] = (i / 3 * 4 + i % 3) as u8;
+                i += 1;
+            }
+            half += 1;
+        }
+        mask
+    };
+
+    /// Each sixteen-bit lane of `colors` (a channel value) blended over
+    /// white at the alpha in the same lane of `alpha`. The arithmetic's sum
+    /// `value * alpha + 255 * (255 - alpha) + 127` is
+    /// `65,152 - alpha * (255 - value)`, and `255 - value` is `value ^ 255`
+    /// in a lane holding a byte: the product is at most 65,025, so the low
+    /// half `mullo` keeps is all of it, and the sum lies in 127..=65,152
+    /// within a lane. For every sixteen-bit `x`, `x / 255` is the high half
+    /// of `x * 0x8081` shifted right by 7. The lanes holding the alpha
+    /// itself blend it too; the caller drops them.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn over_white(colors: __m256i, alpha: __m256i) -> __m256i {
+        let below_white =
+            _mm256_mullo_epi16(_mm256_xor_si256(colors, _mm256_set1_epi16(255)), alpha);
+        let sum = _mm256_sub_epi16(
+            _mm256_set1_epi16((255 * 255 + 127_u16).cast_signed()),
+            below_white,
+        );
+        _mm256_srli_epi16::<7>(_mm256_mulhi_epu16(
+            sum,
+            _mm256_set1_epi16(0x8081_u16.cast_signed()),
+        ))
+    }
+
+    /// The leading whole groups of eight pixels of `pixels` blended over
+    /// white into `out`, three bytes a pixel; returns the pixels done, the
+    /// rest (fewer than eight) is the caller's. `out` holds three bytes for
+    /// each pixel of `pixels`.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn blend_eights(pixels: &[[u8; 4]], out: &mut [u8]) -> usize {
+        // `3 * len` cannot overflow: a slice of four-byte pixels is under
+        // `isize::MAX` bytes.
+        debug_assert_eq!(
+            out.len(),
+            3 * pixels.len(),
+            "the blend writes three bytes a pixel: a shorter `out` drops the \
+             groups behind its end without a word, a longer one keeps bytes \
+             nobody wrote"
+        );
+        let (groups, _) = pixels.as_chunks::<8>();
+        let (outs, _) = out.as_chunks_mut::<24>();
+        let alpha_lanes: __m256i = bytemuck::must_cast(ALPHA_LANES);
+        let colors_first: __m256i = bytemuck::must_cast(COLORS_FIRST);
+        let zero = _mm256_setzero_si256();
+        let mut done = 0;
+        for (group, rgb) in groups.iter().zip(outs) {
+            // Pixels 0-1 and 4-5 widen into `low`, 2-3 and 6-7 into `high`.
+            let word: __m256i = bytemuck::must_cast(*group);
+            let low = _mm256_unpacklo_epi8(word, zero);
+            let high = _mm256_unpackhi_epi8(word, zero);
+            let low = over_white(low, _mm256_shuffle_epi8(low, alpha_lanes));
+            let high = over_white(high, _mm256_shuffle_epi8(high, alpha_lanes));
+            // Each half holds pixels 0-3 (and 4-7) in order again.
+            let packed = _mm256_shuffle_epi8(_mm256_packus_epi16(low, high), colors_first);
+            let [first, second]: [[u8; 16]; 2] = bytemuck::must_cast(packed);
+            rgb[..12].copy_from_slice(&first[..12]);
+            rgb[12..].copy_from_slice(&second[..12]);
+            done += 8;
+        }
+        done
     }
 }
 
@@ -7201,8 +7718,9 @@ fn blend_over_white(pixels: &[[u8; 4]], out: &mut [u8]) {
 /// integer blend ([`blend_over_white`]). A full alpha blends to the value it
 /// is given, so the leading blocks in which every pixel is opaque keep their
 /// stored colour without that blend, and the blend takes the image from the
-/// first block that holds a transparent pixel. The output is a buffer of the
-/// pool, and every pixel of the image writes its three bytes.
+/// first block that holds a transparent pixel; an image opaque throughout
+/// calls no blend. The output is a buffer of the pool, and every pixel of the
+/// image writes its three bytes.
 fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let (width, height) = rgba.dimensions();
     let (pixels, _) = rgba.as_raw()[..4 * width as usize * height as usize].as_chunks::<4>();
@@ -7210,7 +7728,9 @@ fn composite_over_white(rgba: &image::RgbaImage) -> image::RgbImage {
     let lead = opaque_lead(pixels, &mut out);
     let (_, blended) = pixels.split_at(lead);
     let (_, rest) = out.split_at_mut(3 * lead);
-    blend_over_white(blended, rest);
+    if !blended.is_empty() {
+        blend_over_white(blended, rest);
+    }
     #[expect(
         clippy::expect_used,
         reason = "out holds exactly width * height * 3 bytes by construction"

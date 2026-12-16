@@ -120,17 +120,22 @@ pub(crate) struct StubWorker {
     url: String,
     redacted: String,
     healthy: bool,
-    client: reqwest::Client,
+    client: Arc<reqwest::Client>,
 }
 
 impl StubWorker {
     /// A healthy worker at `url`.
     pub(crate) fn at(url: &str) -> Arc<dyn ExternalWorker> {
+        Self::with_client(url, http_client())
+    }
+
+    /// A healthy worker at `url` backed by a specific `reqwest::Client`.
+    pub(crate) fn with_client(url: &str, client: reqwest::Client) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
             healthy: true,
-            client: http_client(),
+            client: Arc::new(client),
         })
     }
 
@@ -144,7 +149,7 @@ impl StubWorker {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
             healthy: false,
-            client: http_client(),
+            client: Arc::new(http_client()),
         })
     }
 }
@@ -185,8 +190,8 @@ impl ExternalWorker for StubWorker {
 
     fn record_outcome(&self, _status_code: u16) {}
 
-    fn http_client(&self) -> &reqwest::Client {
-        &self.client
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.client)
     }
 
     fn hold_load(&self, _headers: Option<&HeaderMap>) -> LoadHold {

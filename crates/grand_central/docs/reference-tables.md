@@ -19,7 +19,7 @@ A *soft* filter is skipped when it would remove the last workers.
 <!-- filters: end -->
 
 By default, a decision lifts the overload veto when its filters left no worker and it runs them again.
-It also lifts the veto for a key that a plain hash ring keeps on its worker.
+While the binding steers, `session_key_keeps_overloaded_owner: true` can also lift the veto for a session key.
 [Overload](policy-spec.md#overload) and [a ring that holds a key across the overload veto](policy-spec.md#a-ring-that-holds-a-key-across-the-overload-veto) have the rules.
 
 `has-capacity` and the bare `has-room` each read a yes or no that the gateway sets for the worker.
@@ -40,7 +40,7 @@ Every scorer has a `weight`: a number above zero, 1 by default.
 | `kv-pressure` | No worker: it sets the KV pressure limits that `prefix-affinity` and `warmup-slice` read. | `spread`, `ceiling` |
 | `warmup-slice` | Young workers and workers with a thin cache, for a share of the cache misses. | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | At prefill, the worker whose range of prompt sizes includes the prompt; the stage gives each worker a range. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
-| `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin` |
+| `consistent-hash` | The owner of the request's key on a hash ring, then the next workers on the ring. | `prefix_tokens`, `bounded_load.factor`, `bounded_load.abs_margin`, `session_key_keeps_overloaded_owner` |
 | `resident-work` | The least resident work: the context tokens of a worker's running requests, plus `request_tokens` for each of its requests. | `request_tokens`, required |
 | `least-cost` | The workers within `margin` of the lowest weighted sum of the fields that `terms` names. | `terms`, `margin`, `unreported` |
 <!-- scorers: end -->
@@ -89,10 +89,11 @@ The leader holds the election's *lease* and renews it.
 | `--lease-name` | None | Elects the leader through a Kubernetes `Lease` of this name, in a build with the `kubernetes` feature. |
 | `--lease-namespace` | The Kubernetes client's namespace | The namespace of that `Lease`, in a build with the same feature. |
 | `--advertise-address` | The gateway listener's address, unless that is a wildcard | The address at which gateways and standbys reach this replica. |
-| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. |
+| `--lease-duration-ms` | 3000 | The milliseconds a lease may stay unrenewed before a standby takes it. One out of sync with its leader waits two renew periods more. |
 | `--lease-renew-deadline-ms` | 2000 | The milliseconds a leader keeps leading after the start of its last renewal. |
 | `--lease-renew-period-ms` | 1000 | The milliseconds between two renewals by the leader, and between two checks by a standby. |
-| `--load-monitor-interval` | 10 | The seconds between two polls of a worker's load. |
+| `--load-monitor-interval` | 10 | The whole seconds between two polls of a worker's load, 1 at the least. |
+| `--load-monitor-interval-ms` | None | The milliseconds between two polls of a worker's load, 100 at the least. Where set, it is the interval and the seconds are not read. |
 | `--worker-overload-waiting-requests` | 8 | The default overload threshold for a worker's queued requests. |
 | `--worker-overload-token-usage` | 0.8 | The default overload threshold for the share of a worker's KV cache in use. |
 | `--shutdown-settle-secs` | 5 | The seconds the listeners keep accepting calls after readiness fails, so that probes see the change first. |
@@ -109,6 +110,9 @@ A controller built with worker discovery also accepts the gateway's discovery fl
 ## What the gateway answers
 
 With a policy spec or a controller, an SMG gateway can also answer a request in these ways.
+When the gateway decides locally, a `refusal` block can change the status and add headers for the three responses that default to 429.
+The JSON `error.type` follows the status.
+The error code and retry hint stay the same.
 
 | Status | Code | When |
 |---|---|---|
@@ -119,8 +123,8 @@ With a policy spec or a controller, an SMG gateway can also answer a request in 
 | 429 | `policy_hold_timeout` | A held request waited longer than its queue's `timeout_ms`. |
 | 429 | `policy_rate_limit_exceeded` | The request is over a rate limit of the spec. |
 | 500 | `grand_central_decision_failed` | Grand Central could not decide the request: a fault of the gateway, not a state of its workers. |
-| 501 | `no_policy_plan_for_model` | No binding matches the request, or the first that matches has a plan that does not cover it. |
-| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out, before the head of its answer. The answer bears `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
+| 501 | `no_policy_plan_for_model` | No binding takes the request: none matches it, or each that matches is passed over. A pair's request is refused too where a `single` binding matches it first. |
+| 503 | `policy_preempted` | A request of a queue with `can_preempt` put this placed request out before its answer's head. The answer bears `X-SMG-Preempted: true` and `Retry-After: 1`. Behind the head it ends instead. |
 | 503 | `server_shutting_down` | At shutdown, a request that waits in a hold or would have waited in one gets the gateway's usual shutdown answer. |
 
 The gateway's own tenant rate limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell it from a spec's limit.
@@ -128,6 +132,9 @@ The gateway's own request queue answers 429 `admission_queue_full` and 503 `admi
 Over gRPC, with a spec or without, the gateway answers 503 `selection_queue_timeout` to a request that gets no worker within `--queue-timeout-secs` of the request queue's permit.
 Time on a ticket between two asks does not count.
 The overload refusal's 503 carries `worker_overload_protection_shed`.
+
+To keep a pair's request from the 501, a spec writes its `pd-pair` and `epd` bindings first.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 
 [How a decision works](how-a-decision-works.md#the-three-outcomes) has the gateway's answers to the other refusals.
 
@@ -139,14 +146,14 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 
 | Name | When |
 |---|---|
-| `binding` | No binding matches the request, or the first that matches has a plan that does not cover it. |
+| `binding` | No binding takes the request, or a pair's request meets a binding of the `single` plan first. |
 | `profile-override` | The request names a profile that its binding cannot use. |
-| `binding-labels` | The binding asks for labels in `match.labels`, and no worker that could serve the request has them. |
+| `binding-labels` | No worker that could serve the request carries all of the binding's `labels`. |
 | `target-worker` | The request names a worker by number, and that worker cannot serve it. |
 | `admission` | The hold that the request would wait in is full, or the request's queue holds as many requests as its `size` allows. |
 | `admission-limit` | The request is over a rate limit of its admission. |
 | `admission-closed` | The request would wait in a hold, but its host is shutting down. |
-| `admission-preempted` | A request of a queue that says `can_preempt` put the placed request out before its first byte. `smg_policy_admission_preempted_total` counts it, and `smg_policy_sheds_total` does not. |
+| `admission-preempted` | A placed request was put out and not put back: behind its first byte, by its controller, or with no ticket filed. `smg_policy_admission_preempted_total` counts it, and `smg_policy_sheds_total` does not. |
 | `partners` | A prefill worker was picked, and no decode worker can [pair with it](prefill-decode-and-encode.md#how-a-pair-is-picked). |
 | `partnered` | In a pair, the workers that passed one side's filters have no partner left on the other side: no worker they can pair with. |
 | `prefill-gone` | The decode is [picked again after the prefill](prefill-decode-and-encode.md#pick-the-decode-after-the-prefill), and since the first pick its prefill worker left the worker list, its registration changed, or a new leader took over. |
@@ -158,8 +165,9 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `ec-compatible` | No registered encoder can hand its output to a prefill worker of a pair. |
 | `wires` | No worker serves a protocol that the gateway speaks, or none has the runtime that the request needs. |
 | `vision` | The request has an image or a video, and no worker accepts images. |
-| `references` | The request needs a worker that processes media by reference, and none does. |
+| `references` | No worker processes the media references with the requested options. |
 | `pipeline` | The workers that process media by reference all use another pipeline than the request needs. |
+| `cache-partition` | No worker passes every required cache partition field to its engine. |
 | `context-window` | Every worker's context window is smaller than the request's input or its completion needs. |
 | `decoding` | A retry with an output constraint found no worker that handles the constraint as its first worker did. |
 | `realtime` | The request sets up a realtime session, and no worker accepts one. |
@@ -194,7 +202,7 @@ More messages can follow it, which list the gateway's requests in flight and its
 | The specs that a spec store keeps | The newest 8 |
 | The keys in the table of pins | 4,194,304 |
 | The tenants that one rate limit counts | 65,536 |
-| The tenant ids that a spec's `tenants` lists | 1,024, and the key `"*"` beside them |
+| The tenant ids that a spec's `tenants` lists | 65,536, and the key `"*"` beside them |
 | The decisions a second through one counter of a rate limit: one tenant's, or the one of a limit `by: admission` | No faster with more threads: a counter stands under one lock |
 | The turns a second out of an engine's holds | One lock keeps the order of an engine's tickets, so their turns are handed out one at a time |
 

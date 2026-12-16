@@ -1,0 +1,80 @@
+admissions.{}.load_limits.{decode}
+admissions.{}.load_limits.{encode}
+admissions.{}.load_limits.{prefill}
+admissions.{}.scheduler.queues[].order = best-fit
+admissions.{}.scheduler.queues[].order = first-fit
+admissions.{}.scheduler.queues[].order = smallest-first
+bindings[].canary.profile.{decode}
+bindings[].canary.profile.{encode}
+bindings[].canary.profile.{prefill}
+bindings[].plan = epd
+bindings[].plan = pd-pair
+bindings[].profile.{decode}
+bindings[].profile.{encode}
+bindings[].profile.{prefill}
+explain
+explain.sample
+plans
+plans.pd-pair
+plans.pd-pair.decode
+plans.pd-pair.decode = after-prefill
+plans.pd-pair.decode = with-prefill
+plans.pd-pair.pairing
+plans.pd-pair.pairing = lenient
+plans.pd-pair.pairing = off
+plans.pd-pair.pairing = strict
+plugins
+plugins.{}.failure
+plugins.{}.failure = closed
+plugins.{}.failure = open
+profiles.{}.score[] = session-affinity
+profiles.{}.score[].bucket.weight
+profiles.{}.score[].consistent-hash.bounded_load
+profiles.{}.score[].consistent-hash.bounded_load.abs_margin
+profiles.{}.score[].consistent-hash.bounded_load.factor
+profiles.{}.score[].consistent-hash.weight
+profiles.{}.score[].fewest-sessions
+profiles.{}.score[].fewest-sessions.weight
+profiles.{}.score[].kv-pressure
+profiles.{}.score[].kv-pressure.ceiling
+profiles.{}.score[].kv-pressure.spread
+profiles.{}.score[].kv-pressure.weight
+profiles.{}.score[].least-cost.margin
+profiles.{}.score[].least-cost.margin.absolute
+profiles.{}.score[].least-cost.margin.relative
+profiles.{}.score[].least-cost.terms.{load.active_kv_permille}
+profiles.{}.score[].least-cost.terms.{load.resident_tokens}
+profiles.{}.score[].least-cost.terms.{load.running}
+profiles.{}.score[].least-cost.terms.{load.waiting_uncached_tokens}
+profiles.{}.score[].least-cost.terms.{sent.tokens}
+profiles.{}.score[].least-cost.unreported.over-least
+profiles.{}.score[].least-cost.unreported.over-least.request_cost
+profiles.{}.score[].least-load
+profiles.{}.score[].least-load.default_throughput
+profiles.{}.score[].least-load.kv_pressure_weight
+profiles.{}.score[].least-load.mean_prefill_tokens
+profiles.{}.score[].least-load.weight
+profiles.{}.score[].least-requests
+profiles.{}.score[].least-requests.weight
+profiles.{}.score[].prefix-affinity.decay
+profiles.{}.score[].prefix-affinity.proportional
+profiles.{}.score[].prefix-affinity.source = index
+profiles.{}.score[].prefix-affinity.spill.uncached_credit
+profiles.{}.score[].prefix-affinity.temperature
+profiles.{}.score[].session-affinity
+profiles.{}.score[].session-affinity.weight
+sessions.{}.rule_placed
+sessions.{}.rule_placed = told
+sessions.{}.rule_placed = untold
+sessions.{}.sides
+sessions.{}.sides[] = decode
+sessions.{}.sides[] = prefill
+signals.{}.across_ranks
+signals.{}.across_ranks = max
+signals.{}.across_ranks = mean
+signals.{}.across_ranks = min
+signals.{}.across_ranks = sum
+view.engines
+view.max_block_hashes
+view.runtimes
+view.zones

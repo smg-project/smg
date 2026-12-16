@@ -1,7 +1,7 @@
 //! `first-fit`: where the first ticket of a band does not fit, the
 //! earliest of the band's first tickets that fits goes.
 
-use std::{array, cmp::Reverse, iter::Take};
+use std::cmp::Reverse;
 
 use rustc_hash::FxHashMap;
 
@@ -13,9 +13,15 @@ use super::{
 /// One pass of `first-fit`: the band's first tickets in their order, 32
 /// at the most ([`REACH`]), as they stood ahead of the pass's turns.
 pub(super) struct FirstFit {
-    /// The tickets the pass took, and no place behind the last of them:
+    /// The numbers of the tickets the pass took, in their order. A pass
+    /// reads one band, so a ticket's key is that band and its number: the
+    /// reach keeps the number alone.
+    reach: [u64; REACH],
+    /// How many tickets the pass took. Its walk ends at the last of them:
     /// a pass over one ticket walks one place.
-    reach: Take<array::IntoIter<Key, REACH>>,
+    taken: usize,
+    /// How many of them the pass walked.
+    walked: usize,
     /// Which tickets are starved at the pass's instant ([`Starved`]):
     /// taken at the pass's first look, the first to hear its asks.
     starved: Option<Starved>,
@@ -63,21 +69,23 @@ impl Chooses for FirstFit {
     fn start(order: &Order, band: i32) -> Self {
         let of_band = (Reverse(band), u64::MIN)..=(Reverse(band), u64::MAX);
         // The places behind the tickets taken are never read.
-        let mut reach = [(Reverse(0), 0); REACH];
+        let mut reach = [0; REACH];
         let mut taken = 0;
-        for (kept, at) in reach.iter_mut().zip(order.range(of_band)) {
-            *kept = *at;
+        for (kept, &(_, id)) in reach.iter_mut().zip(order.range(of_band)) {
+            *kept = id;
             taken += 1;
         }
         Self {
-            reach: reach.into_iter().take(taken),
+            reach,
+            taken,
+            walked: 0,
             starved: None,
             measure: Kept::Unread,
         }
     }
 
     /// The next ticket of the reach whose part would fit: a look at its
-    /// part ([`Room::candidate`]), which writes no sum. So the earliest
+    /// part ([`Room::candidate`]), which writes no count. So the earliest
     /// ticket that fits goes first, and then the next one, while room
     /// lasts.
     ///
@@ -87,7 +95,7 @@ impl Chooses for FirstFit {
     /// compare of its issue time with one time of the pass.
     ///
     /// Behind its first look the pass reads the room's measure, as a turn
-    /// of `best-fit` does: the tightest load limit that sizes a request
+    /// of `best-fit` does: a worker's own room on its tightest load limit
     /// ([`Room::measure`]). A measure at its ceiling holds no part of the
     /// band, so the pass ends there. A part that asks more than the
     /// measure's room fits nowhere, so its ticket gets no look
@@ -95,8 +103,7 @@ impl Chooses for FirstFit {
     /// that goes: the measure only tells the parts that cannot fit. The
     /// pass's first ticket takes the look itself.
     ///
-    /// A look that meets a full load limit marks it crossed, and the
-    /// measure marks nothing. A turn of the pass that fills the room
+    /// Neither the look nor the measure marks anything. A turn of the pass that fills the room
     /// leaves no look behind it, so the first full measure behind a turn
     /// still gets one look: the pass ends there where the look refuses.
     #[inline(always)]
@@ -108,12 +115,19 @@ impl Chooses for FirstFit {
         asks: Asks,
     ) -> Look<'t> {
         let (band, ..) = asks;
-        let Some(at) = self.reach.next() else {
+        if self.walked == self.taken {
+            return Look::End;
+        }
+        // Not reached: a pass takes no more tickets than its reach holds.
+        let Some(&id) = self.reach.get(self.walked) else {
             return Look::End;
         };
-        let Some(ticket) = tickets.get_mut(&at.1) else {
+        self.walked += 1;
+        let Some(ticket) = tickets.get_mut(&id) else {
             return Look::Past;
         };
+        // One band a pass: the key is the pass's band and the number.
+        let at = (Reverse(band), id);
         // The pass's first ticket is the one that takes its asks.
         let first = self.starved.is_none();
         let starved = *self.starved.get_or_insert_with(|| Starved::of(asks));

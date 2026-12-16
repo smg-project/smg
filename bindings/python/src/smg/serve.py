@@ -344,6 +344,29 @@ class VllmWorkerLauncher(WorkerLauncher):
             env.pop("SMG_VLLM_SERVICER_IMPL", None)
         elif impl in ("python", "rust"):
             env["SMG_VLLM_SERVICER_IMPL"] = impl
+        if getattr(args, "connection_mode", "grpc") == "zmq":
+            # The gateway's ZMQ link holds a vLLM engine of a release past 0.34.0 to 128 stop
+            # ids (`StopIdCaps`); the module's version is the one the engine reports.
+            cap = env.get("VLLM_MAX_STOP_TOKEN_IDS")
+            try:
+                followed = cap is None or int(cap) == 128
+            except ValueError:
+                followed = False
+            if not followed:
+                import re
+
+                try:
+                    from vllm.version import __version__ as version
+                except ImportError:
+                    version = ""
+                release = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+                if release is None or tuple(map(int, release.groups())) > (0, 34, 0):
+                    raise ValueError(
+                        f"VLLM_MAX_STOP_TOKEN_IDS={cap!r} is not followed by the gateway's ZMQ "
+                        f"connection, which holds vLLM {version or '(release unknown)'} to the "
+                        "default of 128 stop token ids. Unset it, or use --connection-mode grpc, "
+                        "whose servicer reads it."
+                    )
         return env
 
     def _get_tp_size(self, args: argparse.Namespace) -> int:
@@ -931,6 +954,14 @@ def _require_rust_servicer_hook(explicit: bool = True) -> None:
     require_upstream_hook(explicit=explicit)
 
 
+_POLICY_SPEC_SWITCHES = (
+    "--print-policy-spec",
+    "--check-policy-spec",
+    "--router-print-policy-spec",
+    "--router-check-policy-spec",
+)
+
+
 def parse_serve_args(
     argv: list[str] | None = None,
 ) -> tuple[str, argparse.Namespace, list[str]]:
@@ -956,6 +987,11 @@ def parse_serve_args(
     RouterArgs.add_cli_args(pre_parser, use_router_prefix=True, exclude_host_port=True)
     serve_router_args, backend_args = pre_parser.parse_known_args(argv)
     backend = serve_router_args.backend
+    # The policy spec switches start nothing, and this command starts workers
+    # first, so it takes neither: no worker is handed one either.
+    for switch in _POLICY_SPEC_SWITCHES:
+        if switch in backend_args:
+            pre_parser.error(f"{switch} is taken by smg launch alone, not by smg serve")
 
     # ZMQ direct-backend is a same-host engine connection; vLLM EngineCore,
     # TokenSpeed and SGLang speak a supported ZMQ wire protocol.

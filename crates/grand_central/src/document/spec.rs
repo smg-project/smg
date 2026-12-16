@@ -17,6 +17,7 @@
 //! schema; the field documentation of its types is its descriptions.
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{btree_map, BTreeMap},
     fmt,
@@ -24,7 +25,7 @@ use std::{
     sync::LazyLock,
 };
 
-use schemars::{JsonSchema, Schema};
+use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize, Serializer,
@@ -33,13 +34,16 @@ use serde::{
 // The crate's own paths through this module still name the type here.
 pub(crate) use crate::document::applied::AppliedSpec;
 use crate::{
-    document::spec::routing_key::KeySources,
+    document::spec::routing_key::BindingSources,
     engine::view::{Phase, MAX_LOAD_REPORT_AGE_MS},
     stages::{registry::StageRegistry, scorers::LeastCost},
 };
 
 mod digest;
 mod presets;
+mod rate_limit;
+mod refusal;
+mod report_age;
 pub(crate) mod routing_key;
 mod stages;
 mod validate;
@@ -48,10 +52,12 @@ mod view_lists;
 pub use self::{
     digest::Digest,
     presets::{MANUAL_SESSION_HEADER, PRESETS},
+    rate_limit::RateLimitBy,
+    refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasRoomParams,
-        KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
+        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
+        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
         PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
         WarmupSliceParams, Weight,
     },
@@ -76,6 +82,22 @@ pub const DENIED_HEADERS: [&str; 7] = [
 /// The most headers `view.headers` may list: a view names an allow-listed
 /// header by its position in one byte.
 pub const MAX_HEADERS: usize = 256;
+
+/// The header of `view.priority` in a document that writes none.
+const PRIORITY_HEADER: &str = "x-smg-priority";
+
+/// The values of `view.priority` in a document that writes none, each with
+/// the priority it states.
+const PRIORITY_VALUES: [(&str, i32); 4] = [
+    ("system", 200),
+    ("interactive", 100),
+    ("default", 0),
+    ("bulk", -100),
+];
+
+/// The most values `view.priority.values` may list: the bound of
+/// `view.runtimes`.
+const MAX_PRIORITY_VALUES: usize = MAX_ENGINES;
 
 /// Header names no routing key source may carry: the credentials of
 /// [`DENIED_HEADERS`]. `cookie` may be a source, and stays off every
@@ -177,7 +199,8 @@ const SAMPLING_PICKERS: [&str; 2] = ["power-of-two", "power-of-two-count-first"]
 /// sample after a search of the rows already in it.
 const MAX_SAMPLE: u32 = 64;
 
-/// The side names a binding's `profiles` map may use.
+/// The side names of the three plans. A binding's `profile` map names a
+/// side of its own plan by one of them, and any other key is unknown.
 const SIDES: [&str; 4] = ["single", "prefill", "decode", "encode"];
 
 /// What the host must feed for the spec's stages to mean anything, per
@@ -454,11 +477,16 @@ pub struct ViewSpec {
     /// positions take on the wire. A name on the deny-list (`authorization`,
     /// `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
     /// `x-goog-api-key`, the host's tenant header) is refused. Every header a
-    /// binding's `sessions`, `canary` or `match.header` names must be listed
-    /// here. At most 256: a view names a header by its position in one byte.
+    /// sessions rule or a binding's `canary` or `match.header` names must be
+    /// listed here. At most 256: a view names a header by its position in one
+    /// byte.
     #[schemars(length(max = 256), inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
     pub headers: Vec<String>,
+    /// How a request states its priority: a header, and the table of the
+    /// header's values.
+    #[serde(skip_serializing_if = "is_default")]
+    pub priority: PrioritySpec,
     /// The token block size the host hashes prefixes by when no engine has
     /// published one; absent, the host's own default. The block size of
     /// record learned from an engine's events wins at run time.
@@ -516,6 +544,12 @@ pub struct ViewSpec {
     #[schemars(length(max = 64), inner(length(min = 1)))]
     #[schemars(extend("uniqueItems" = true))]
     pub engines: Vec<String>,
+    /// Where a request's routing key is read from: one definition for the
+    /// spec, and every binding's requests read their key by it. Absent, a
+    /// sessions rule's own headers are the sources of its binding's
+    /// requests, and a request under a binding with no rule carries no key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_key: Option<RoutingKeySpec>,
 }
 
 /// Lists the runtime list's first key, `engines`, in the view's schema
@@ -545,6 +579,7 @@ impl Default for ViewSpec {
     fn default() -> Self {
         Self {
             headers: Vec::new(),
+            priority: PrioritySpec::default(),
             block_size: None,
             boundaries: Vec::new(),
             max_block_hashes: 256,
@@ -552,6 +587,7 @@ impl Default for ViewSpec {
             labels: Vec::new(),
             zones: Vec::new(),
             engines: Vec::new(),
+            routing_key: None,
         }
     }
 }
@@ -570,15 +606,18 @@ impl ViewSpec {
         }
     }
 
-    /// Whether this view and `other` are equal but for their header lists.
-    /// Two equal views are such a pair.
+    /// Whether this view and `other` are equal but for what no stage is
+    /// built from: their header lists, their priority tables and their
+    /// routing keys. A host or the engine reads each of a request, and a
+    /// stage reads what was made of them. Two equal views are such a pair.
     #[cfg(feature = "in-process")]
-    pub(crate) fn same_but_for_headers(&self, other: &Self) -> bool {
+    pub(crate) fn same_for_stages(&self, other: &Self) -> bool {
         // Every field stands here by its name, with no `..`. So a field
         // added to the view does not build until this function compares it
         // or names it as left out.
         let Self {
             headers: _,
+            priority: _,
             block_size,
             boundaries,
             max_block_hashes,
@@ -586,6 +625,7 @@ impl ViewSpec {
             labels,
             zones,
             engines,
+            routing_key: _,
         } = self;
         *block_size == other.block_size
             && *boundaries == other.boundaries
@@ -594,6 +634,51 @@ impl ViewSpec {
             && *labels == other.labels
             && *zones == other.zones
             && *engines == other.engines
+    }
+}
+
+/// How a request states its priority: `view.priority`. A request's
+/// priority is the first that is stated of three: its header's value
+/// through the table, its tenant's `priority`, the table's `default`. A
+/// host of the engine that states a number of its own for a request, as
+/// the gateway does not, is read behind the header and ahead of the
+/// tenant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct PrioritySpec {
+    /// The request header that states a priority, by the rules of a name
+    /// in `view.headers`. Unwritten: `x-smg-priority`.
+    #[schemars(extend("pattern" = HEADER_NAME_PATTERN))]
+    pub header: String,
+    /// The header's values, each with the priority it states. A value is
+    /// read trimmed and with no regard to ASCII case, and a value the
+    /// table lacks states nothing. At most 64, none empty, each once as it
+    /// is read. Unwritten: `system` 200, `interactive` 100, `default` 0
+    /// and `bulk` -100.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "maxProperties" = MAX_PRIORITY_VALUES,
+        "propertyNames" = { "minLength": 1 }
+    ))]
+    pub values: BTreeMap<String, i32>,
+    /// The priority of a request that states none: no listed value in its
+    /// header, no number other than 0 from its host, and none under its
+    /// tenant. Also the cap of a tenant for which neither its entry nor
+    /// that of `"*"` writes a `max_priority`. Unwritten: 0.
+    pub default: i32,
+}
+
+impl Default for PrioritySpec {
+    fn default() -> Self {
+        Self {
+            header: PRIORITY_HEADER.to_owned(),
+            values: PRIORITY_VALUES
+                .into_iter()
+                .map(|(value, priority)| (value.to_owned(), priority))
+                .collect(),
+            default: 0,
+        }
     }
 }
 
@@ -742,6 +827,12 @@ pub struct PlansSpec {
 /// The largest magnitude of a cost rule's parameter. A signal's value is
 /// held to the same bound where its cell is written.
 pub(crate) const COST_PARAMETER_LIMIT: f64 = 1e15;
+
+/// The most one worker's limit states under a load limit, written or read from a signal: a
+/// role's ceiling sums it over at most 2^32 workers, under 2^72.
+pub(crate) const LOAD_LIMIT_MAX: f64 = 1e12;
+/// The least, likewise: the engine sums a role's ceiling in steps under 2^-55 of it.
+pub(crate) const LOAD_LIMIT_MIN: f64 = 1e-12;
 const RELATIVE_MARGIN_LIMIT: f64 = 1e6;
 
 /// One of the document's maps, each key once: a key written twice is refused
@@ -753,35 +844,56 @@ where
     D: Deserializer<'de>,
     V: Deserialize<'de>,
 {
-    struct Once<V>(PhantomData<V>);
+    deserializer.deserialize_map(Once(None, PhantomData))
+}
 
-    impl<'de, V: Deserialize<'de>> Visitor<'de> for Once<V> {
-        type Value = BTreeMap<String, V>;
+/// [`keyed_once`] for `load_limits`: a list, the form before the map by
+/// role, is refused in words that say how the map is written.
+fn by_role<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    deserializer.deserialize_any(Once(Some(LOAD_LIMITS_LISTED), PhantomData))
+}
 
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a map")
-        }
+/// What a list of load limits is told.
+pub(crate) const LOAD_LIMITS_LISTED: &str = "a map by role, not a list: each load limit stands under `single`, `prefill`, `decode` or `encode` in place of its `pool`, and writes `limit` and `metrics`";
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut read = BTreeMap::new();
-            while let Some(key) = map.next_key::<String>()? {
-                match read.entry(key) {
-                    btree_map::Entry::Vacant(place) => {
-                        place.insert(map.next_value()?);
-                    }
-                    btree_map::Entry::Occupied(first) => {
-                        return Err(de::Error::custom(format_args!(
-                            "the key `{}` is written twice",
-                            first.key()
-                        )));
-                    }
-                }
-            }
-            Ok(read)
+/// The visitor of [`keyed_once`], with what a list in the map's place is told.
+struct Once<V>(Option<&'static str>, PhantomData<V>);
+
+impl<'de, V: Deserialize<'de>> Visitor<'de> for Once<V> {
+    type Value = BTreeMap<String, V>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, _: A) -> Result<Self::Value, A::Error> {
+        match self.0 {
+            Some(listed) => Err(de::Error::custom(listed)),
+            None => Err(de::Error::invalid_type(de::Unexpected::Seq, &self)),
         }
     }
 
-    deserializer.deserialize_map(Once(PhantomData))
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut read = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            match read.entry(key) {
+                btree_map::Entry::Vacant(place) => {
+                    place.insert(map.next_value()?);
+                }
+                btree_map::Entry::Occupied(first) => {
+                    return Err(de::Error::custom(format_args!(
+                        "the key `{}` is written twice",
+                        first.key()
+                    )));
+                }
+            }
+        }
+        Ok(read)
+    }
 }
 
 /// The size bound of a document in bytes, 128 KiB. The operator's reader
@@ -950,10 +1062,8 @@ pub struct Match {
     /// `*`.
     #[schemars(extend("pattern" = MODEL_GLOB_PATTERN))]
     pub model: String,
-    /// The phases the binding covers; empty covers every phase. A plan with
-    /// several sides names every side's phase or none.
-    pub phase: Vec<Phase>,
-    /// The tenant the request resolved to.
+    /// The tenant the request resolved to: an id the document lists under
+    /// `tenants`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub tenant: Option<String>,
@@ -978,44 +1088,35 @@ pub struct Match {
     /// request's binding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncached_tokens: Option<Bounds<u32>>,
-    /// Registration labels the binding is restricted to.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("uniqueItems" = true))]
-    pub labels: Vec<String>,
 }
 
 impl Default for Match {
     fn default() -> Self {
         Self {
             model: "*".to_string(),
-            phase: Vec::new(),
             tenant: None,
             priority: None,
             header: None,
             prompt_tokens: None,
             uncached_tokens: None,
-            labels: Vec::new(),
         }
     }
 }
 
 impl Match {
-    /// Whether the binding takes every request of the phases it covers: it
-    /// names every model and states no fact of the request. Its labels
-    /// choose no request: they hold the binding's workers, and a request
-    /// the binding takes is handed to no binding behind it.
+    /// Whether the binding takes every request that its plan can serve: it
+    /// names every model and states no fact of the request. Such a request
+    /// is handed to no binding behind it.
     fn takes_every_request(&self) -> bool {
         // Every field by its name and no rest: a field added later does
         // not build until this test reads it.
         let Self {
             model,
-            phase: _,
             tenant,
             priority,
             header,
             prompt_tokens,
             uncached_tokens,
-            labels: _,
         } = self;
         model == "*"
             && tenant.is_none()
@@ -1071,22 +1172,18 @@ pub struct OverloadSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub token_usage: Option<f32>,
-    /// Shed with a 503 when every usable worker is vetoed, instead of
-    /// falling back to the least-vetoed one. The same word decides what a
-    /// session key does while its own worker is vetoed, where the ring
-    /// alone places the request: under the single plan, in a profile whose
-    /// only scorer is `consistent-hash` with no `prefix_tokens` and no
-    /// `bounded_load`, picked by `best` with no parameters, under no
-    /// sessions rule or one that delegates. A rule with an in-flight cap
-    /// keeps the key only under a host that counts the key's requests, as
-    /// the controller's own service does. A rule with
-    /// `inflight_cap: 65535` has no cap. Set, the key moves on: under a
-    /// sessions rule to its next routable pin, and to the ring's next
-    /// worker where no pin stands or no rule does. Unset, the key stays
-    /// on its worker over the veto. Everywhere else a keyed request
-    /// keeps the veto. The word is the overload veto's alone: a worker
-    /// the liveness check doubts still takes a request no other worker
-    /// can, unless it is over its thresholds too.
+    /// Return HTTP 503 when the overload filter excludes every usable worker.
+    /// With shedding off, the binding steers instead. Under the `single` plan
+    /// over regular workers, `session_key_keeps_overloaded_owner` can then
+    /// keep a session on its overloaded owner even if another worker is
+    /// free. If the binding has a sessions rule, it must delegate to the
+    /// ring. A routable pin takes precedence. If the rule caps requests in
+    /// flight, the host must count them per key, as the controller does.
+    /// A rule with `inflight_cap: 65535` has no cap. With shedding on, an
+    /// overloaded owner yields to the next routable pin or eligible ring
+    /// member. This setting affects only the overload veto. A worker the
+    /// liveness check doubts still takes a request no other worker can,
+    /// unless it is overloaded too.
     pub shed_when_all_vetoed: bool,
 }
 
@@ -1266,21 +1363,22 @@ pub enum RulePlaced {
     Untold,
 }
 
-/// Sticky sessions on the binding: a keyed request stays on the worker its
+/// A sticky rule, written under a name in the document's `sessions` block:
+/// a keyed request of a binding that names the rule stays on the worker its
 /// key was first placed on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SessionsSpec {
     /// The header whose value is the session key; listed in `view.headers`.
-    /// Left out where the binding names its key's sources under
-    /// `routing_key`: a binding names them once.
+    /// Left out where the spec names the key's sources under
+    /// `view.routing_key`: a spec names them once.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(extend("pattern" = STICKY_HEADER_PATTERN))]
     pub sticky_header: String,
     /// The headers looked up in order for the key, the sticky header among
     /// them; empty means the sticky header alone. Each listed in
-    /// `view.headers`. Left out under `routing_key` too.
+    /// `view.headers`. Left out under `view.routing_key` too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(inner(regex(pattern = HEADER_NAME_PATTERN)))]
     #[schemars(extend("uniqueItems" = true))]
@@ -1367,11 +1465,12 @@ fn default_inflight_cap() -> u16 {
     2
 }
 
-/// Where a binding's requests take their routing key from: the sources a
-/// host reads in order, and the first that holds a value is the key. A ring
-/// places by the key and a sessions rule pins it. In a gateway's own
-/// process a ring's prefix form places by a header's key alone. No value
-/// enters a view, so the list is not held to `view.headers`.
+/// Where a spec's requests take their routing key from, written once under
+/// `view.routing_key`: the sources a host reads in order, and the first
+/// that holds a value is the key. A ring places by the key and a sessions
+/// rule pins it. In a gateway's own process a ring's prefix form places by
+/// a header's key alone. No value enters a view, so the list is not held
+/// to `view.headers`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1433,7 +1532,7 @@ pub struct KeySourceSpec {
     /// A source that tells one client from another, not one session: a
     /// header a proxy or a browser sets. Its key places a request that
     /// carries no session key on a ring. It lifts no overload veto, pins
-    /// no session and is counted under no key. Of a binding's client
+    /// no session and is counted under no key. Of the block's client
     /// sources, the first whose header a request carries is the one read,
     /// and a value it cannot hand ends the read. The value is read whole
     /// and leaves as its fingerprint alone, so `rid` and `max_bytes` are
@@ -1446,8 +1545,8 @@ pub struct KeySourceSpec {
     /// no key. The header's value is a number that counts, from 0 and in
     /// the order of the request's list of workers, the workers that can
     /// take the request when it arrives: so a number names another worker
-    /// while one ahead of it is down. A request that carries it goes to
-    /// that worker and to no other. Where the value is no number, or
+    /// while one ahead of it is down. A request that names a worker by it
+    /// goes to that worker and to no other. Where the value is no number, or
     /// fewer workers can take the request, it is shed under
     /// `target-worker`. Where no worker at all can take it, it is placed
     /// as a request that names none: a single request then carries no
@@ -1455,9 +1554,11 @@ pub struct KeySourceSpec {
     /// not text names no worker. One entry a block,
     /// beside the eight and never without one of them: a header alone,
     /// so `rid`, `max_bytes` and `client` are refused beside it. It is
-    /// read for a request a program places in process: a single request,
-    /// and a pair under the `pd-pair` plan, on each side whose profile
-    /// scores by `consistent-hash` with no `prefix_tokens`. A pair's
+    /// read for a request a program places in process, where the profile
+    /// that decides it scores by `consistent-hash` with no
+    /// `prefix_tokens`: a single request, and a pair under the `pd-pair`
+    /// plan on each side whose profile scores so. Under any other
+    /// profile the header is carried for nothing. A pair's
     /// prefill is counted among the prefills that have a decode to pair
     /// with. Its decode is counted among the partners of its prefill: the
     /// one the request names, or the one the prefill's own profile picks.
@@ -1473,38 +1574,28 @@ pub struct KeySourceSpec {
 
 /// A second profile deciding a share of the binding's requests, the
 /// deciding profile named in the decision's trace. Exactly one of
-/// `percent`, `tenants` and `header` chooses the share. Its profiles are
-/// named as its binding's own are: under the `single` plan by `profile`, or
-/// by `profiles` with the key `single`, and by side under a plan of several
-/// sides. This build decides the canary of a binding of one profile, and a
-/// `pd-pair` binding's in a host's own process, and refuses every other
-/// canary by its path.
+/// `percent`, `tenants` and `header` chooses the share. Its profile is
+/// named as its binding's own is: by one name under the `single` plan, and
+/// by side under a plan of several sides. This build decides the canary of
+/// a binding of one profile, and a `pd-pair` binding's in a host's own
+/// process, and refuses every other canary by its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CanarySpec {
-    /// The profile deciding the canary's share under the `single` plan,
-    /// where `profiles` does not name it. Empty otherwise.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub profile: String,
-    /// The profiles deciding the canary's share, as a binding's own
-    /// `profiles` names them: by side under a plan of several sides, and
-    /// by the key `single` under the `single` plan. A side left out is
+    /// The profile deciding the canary's share, written as the binding's
+    /// own `profile` is: one name under the `single` plan, and a map by
+    /// side under a plan of several sides. A side the map leaves out is
     /// decided by the binding's profile for that side.
-    #[serde(
-        default,
-        deserialize_with = "keyed_once",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub profiles: BTreeMap<String, String>,
+    pub profile: ProfileNames,
     /// A share in a hundred, 1 to 100: of the binding's routing keys, and
     /// of its requests that carry none. A key's requests all fall on one
     /// side while the share stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 100))]
     pub percent: Option<u8>,
-    /// The tenants whose requests the canary decides, each by its id. A
-    /// host that states no request's tenant refuses the field.
+    /// The tenants whose requests the canary decides, each listed under
+    /// `tenants`. A host that states no request's tenant refuses the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(inner(length(min = 1)), extend("uniqueItems" = true))]
     pub tenants: Vec<String>,
@@ -1529,60 +1620,11 @@ pub enum Override {
     Locked,
 }
 
-/// The block v1 reserved on a binding: a switch that stays off. A binding
-/// names an admission of the document's `admissions` instead. With
-/// `enabled: false` the block names no admission, and `enabled: true` is
-/// refused.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields, default)]
-#[non_exhaustive]
-pub struct AdmissionSpec {
-    pub enabled: bool,
-}
-
-/// What a binding's `admission` reads: the name of an admission the
-/// document lists under `admissions`, or the block v1 reserved. The key
-/// with nothing under it names none.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(untagged)]
-#[non_exhaustive]
-pub enum BindingAdmission {
-    /// The name of an admission of the document.
-    Named(String),
-    /// The block v1 reserved: a switch that stays off.
-    Reserved(AdmissionSpec),
-}
-
-impl<'de> Deserialize<'de> for BindingAdmission {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Written;
-
-        impl<'de> Visitor<'de> for Written {
-            type Value = BindingAdmission;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("the name of an admission of `admissions`, or `{ enabled: false }`")
-            }
-
-            fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
-                Ok(BindingAdmission::Named(name.to_owned()))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                let written = de::value::MapAccessDeserializer::new(map);
-                AdmissionSpec::deserialize(written).map(BindingAdmission::Reserved)
-            }
-        }
-
-        deserializer.deserialize_any(Written)
-    }
-}
-
 /// The most admissions a document lists.
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 4;
+const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -1593,7 +1635,7 @@ const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
 pub(crate) const MAX_ADMISSION_LIMITS: usize = 4;
 
 /// The most queues an admission's scheduler lists.
-const MAX_ADMISSION_QUEUES: usize = 4;
+const MAX_ADMISSION_QUEUES: usize = 8;
 
 /// A word that left the layout, as a document still writes it: a scalar
 /// by its text, a list by the count of its entries, a map by its fields.
@@ -1685,80 +1727,38 @@ pub enum AdmissionMode {
     Enforce,
 }
 
-/// One load limit of an admission: what one side's pool holds against what
-/// it can hold. The load limit's ceiling is the capacity less the headroom,
-/// summed over the pool's workers. A crossed load limit clears where the
-/// pool's use is back at `reopen` of that ceiling.
+/// One metric of a load limit: one value of a worker, and what one unit of
+/// it counts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct AdmissionLoadLimit {
-    /// The side whose pool the load limit reads: a side of the plan of each
-    /// binding that names the admission. Left out, it is the one side of
-    /// `single`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pool: Option<String>,
-    /// What the pool holds: named values and their coefficients, summed
-    /// as `has-room` sums them. No value of a request or of a candidate
-    /// is read, no coefficient is zero, and none is under zero on a
-    /// `sent.` term. A load limit of the `single` side takes one name more,
-    /// `sent.uncached_tokens`: a send counts there at the prompt left to
-    /// prefill, and a request at its estimate of that. A load limit of the
-    /// `prefill` or `decode` side takes it too in a host's own process,
-    /// where `pd-pair` and `epd` bindings alone name its admission: the
-    /// standalone service refuses it there. A decode worker prefills
-    /// nothing, so the name reads whole tokens on that side.
-    #[serde(deserialize_with = "keyed_once")]
-    #[schemars(extend(
-        "minProperties" = 1,
-        "additionalProperties" = {
-            "type": "number",
-            "format": "double",
-            "not": { "const": 0 }
-        }
-    ))]
-    pub used: BTreeMap<String, f64>,
-    /// One worker's capacity in the units of `used`: a number above zero,
-    /// or a signal the document declares, written `signal.<name>`. A load
-    /// limit that leaves it out is refused.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Capacity")]
-    pub capacity_per_worker: Option<Capacity>,
-    /// The share of the capacity kept free: from 0 to under 1.
-    #[serde(default, skip_serializing_if = "is_default")]
-    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
-    pub headroom: f64,
-    /// The share of the ceiling at which a crossed load limit clears: above
-    /// 0, at most 1 (default 0.9).
+pub struct LoadLimitMetric {
+    /// The value's name: a field of a worker's load report (`load.`), a
+    /// count of the engine's own sends (`sent.`), or a signal the document
+    /// declares, written `signal.<name>`. A load limit names a value once.
+    /// A load limit of the `single` role takes two names more:
+    /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
+    /// and a request at its estimate of that) and `sent.in_flight` (every
+    /// worker load guard the host holds on that worker, under a host that
+    /// says `counting_worker_load`). A load limit of the `prefill` or
+    /// `decode` role takes `sent.uncached_tokens` too in a host's own
+    /// process, where `pd-pair` and `epd` bindings alone name its admission:
+    /// the standalone service refuses it there. A decode worker prefills
+    /// nothing, so `sent.uncached_tokens` reads whole tokens in that role.
+    pub name: String,
+    /// What one unit of the value counts: a number above zero, at most
+    /// 1e15 (default 1).
     #[serde(
-        default = "AdmissionLoadLimit::default_reopen",
-        skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
+        default = "LoadLimitMetric::one",
+        skip_serializing_if = "LoadLimitMetric::counts_one"
     )]
-    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
-    pub reopen: f64,
-    /// The word left the layout: it is written `capacity_per_worker`. A
-    /// load limit that still writes it is refused by this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "()")]
-    pub(crate) capacity: Option<Written>,
+    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = COST_PARAMETER_LIMIT))]
+    pub multiplier: f64,
 }
 
-impl AdmissionLoadLimit {
-    /// The share of its ceiling at which a load limit clears where the document
-    /// writes none.
-    const REOPEN: f64 = 0.9;
-
-    /// The one name of a load limit's sum that no stage's rule takes: the
-    /// prompt tokens of the side's sends that their workers still have to
-    /// prefill. A send counts at its tokens less what its decision says
-    /// its worker holds, never under the mean prefill of the profile that
-    /// the side's first binding names and never over the whole prompt. A
-    /// request of a held band is sized by the same rule, against the
-    /// deepest holding its decision is named.
-    pub(crate) const UNCACHED_TOKENS: &'static str = "sent.uncached_tokens";
-
-    const fn default_reopen() -> f64 {
-        Self::REOPEN
+impl LoadLimitMetric {
+    const fn one() -> f64 {
+        1.0
     }
 
     // serde hands the field by reference.
@@ -1766,22 +1766,165 @@ impl AdmissionLoadLimit {
         clippy::trivially_copy_pass_by_ref,
         reason = "the signature serde's `skip_serializing_if` calls"
     )]
-    fn reopens_by_default(reopen: &f64) -> bool {
-        reopen.to_bits() == Self::REOPEN.to_bits()
+    fn counts_one(multiplier: &f64) -> bool {
+        multiplier.to_bits() == Self::one().to_bits()
     }
 }
 
-/// Whose budget a rate limit of an admission is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
+/// The schema of a load limit's `limit`.
+enum CapacityOrWindow {}
+
+impl JsonSchema for CapacityOrWindow {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "CapacityOrWindow".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut capacity = generator.subschema_for::<Capacity>();
+        capacity.insert("minimum".to_owned(), LOAD_LIMIT_MIN.into());
+        capacity.insert("maximum".to_owned(), LOAD_LIMIT_MAX.into());
+        json_schema!({
+            "anyOf": [
+                capacity,
+                { "const": AdmissionLoadLimit::RUNNING_WINDOW }
+            ]
+        })
+    }
+}
+
+/// A load limit's schema writes `metrics` as required: the reader takes a
+/// load limit without it only to refuse its old words by path.
+fn metrics_required(schema: &mut Schema) {
+    if let Some(metrics) = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.get_mut("metrics"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        metrics.remove("default");
+    }
+    if let Some(required) = schema
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        required.push("metrics".into());
+    } else {
+        schema.insert("required".to_owned(), serde_json::json!(["metrics"]));
+    }
+}
+
+/// A load limit applies separately to each worker of a role. Its load is the sum of its
+/// metrics times their multipliers. It is overloaded when the load reaches its ceiling,
+/// the limit less headroom. It has capacity again below that ceiling and at or below
+/// `reopen_at_percent` of it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = metrics_required)]
 #[non_exhaustive]
-pub enum RateLimitBy {
-    /// Each tenant's own: one budget for each tenant a request states.
-    #[default]
-    Tenant,
-    /// The admission's: one budget for every request of the bindings that
-    /// name the admission.
-    Admission,
+pub struct AdmissionLoadLimit {
+    /// Each worker's limit in metric units. Use a number from 1e-12 to 1e12, a declared
+    /// `signal.<name>` (positive values are clamped to that range), or `load.max_running`.
+    /// The running window comes from the latest fresh report or the registration label.
+    /// A worker with neither has capacity under this limit. The engine warns once and
+    /// counts it in `smg_policy_admission_load_limit_workers_without_window`. Required.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CapacityOrWindow")]
+    pub limit: Option<Capacity>,
+    /// What is measured against the limit: one metric or more, summed as
+    /// `has-room` sums its values, whatever the order of the list. No value
+    /// of a request or of a candidate is read, and no value is named twice.
+    #[serde(default = "AdmissionLoadLimit::no_metrics")]
+    #[schemars(extend("minItems" = 1))]
+    pub metrics: Vec<LoadLimitMetric>,
+    /// An overloaded worker reopens below its ceiling and at or below this percentage
+    /// of it. A whole number from 1 to 100 (default 90).
+    #[serde(
+        default = "AdmissionLoadLimit::default_reopen",
+        skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
+    )]
+    #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1))]
+    pub reopen_at_percent: f64,
+    /// The percentage kept free on each worker, a whole number from 0 to 99.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[schemars(extend("minimum" = 0, "maximum" = 99, "multipleOf" = 1))]
+    pub headroom_percent: f64,
+    /// The word left the layout: a load limit stands under its role's key. A load limit that
+    /// still writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) pool: Option<Written>,
+    /// The word left the layout: it is written `metrics`. A load limit that still writes it is
+    /// refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) used: Option<Written>,
+    /// The word left the layout: it is written `limit`. A load limit that still writes it is
+    /// refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) capacity_per_worker: Option<Written>,
+    /// The word left the layout: it is written `limit`. A load limit that still writes it is
+    /// refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) capacity: Option<Written>,
+    /// The word left the layout: it is written `headroom_percent`. A load limit that still
+    /// writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) headroom: Option<Written>,
+    /// The word left the layout: it is written `reopen_at_percent`. A load limit that still
+    /// writes it is refused by this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "()")]
+    pub(crate) reopen: Option<Written>,
+}
+
+impl AdmissionLoadLimit {
+    /// The percent of its ceiling at which an overloaded worker has
+    /// capacity again where the document writes none.
+    const REOPEN_AT_PERCENT: f64 = 90.0;
+
+    /// The one name of a load limit's metrics that no stage's rule takes:
+    /// the prompt tokens of the role's sends that their workers still have
+    /// to prefill. A send counts at its tokens less what its decision says
+    /// its worker holds, never under the mean prefill of the profile that
+    /// the role's first binding names and never over the whole prompt. A
+    /// request of a held band is sized by the same rule, against the
+    /// deepest holding its decision is named.
+    pub(crate) const UNCACHED_TOKENS: &'static str = "sent.uncached_tokens";
+
+    /// The requests in flight on a worker, as the host counts them on the
+    /// worker object (`Worker::load`): one of a load limit's own metrics,
+    /// read in the `single` role alone under a host that says it counts
+    /// worker load (`StageRegistry::counting_worker_load`). Unlike
+    /// `sent.requests`, a load report does not clear it: each request
+    /// counts from its guard's creation until that guard drops.
+    pub(crate) const IN_FLIGHT: &'static str = "sent.in_flight";
+
+    /// The worker's own running window, as a load limit's `limit`.
+    pub(crate) const RUNNING_WINDOW: &'static str = "load.max_running";
+
+    const fn default_reopen() -> f64 {
+        Self::REOPEN_AT_PERCENT
+    }
+
+    /// None, so a load limit in the old words reaches the validator's refusal.
+    const fn no_metrics() -> Vec<LoadLimitMetric> {
+        Vec::new()
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    fn reopens_by_default(percent: &f64) -> bool {
+        percent.to_bits() == Self::REOPEN_AT_PERCENT.to_bits()
+    }
 }
 
 /// One limit of an admission's `rate_limits`: a budget for a minute, in
@@ -1789,41 +1932,54 @@ pub enum RateLimitBy {
 /// The validator holds its shape. The engine over worker lists runs a
 /// limit of an admission that is on: it counts each request, and refuses
 /// one over a budget in `enforce`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = rate_limit::scope_keys)]
 #[non_exhaustive]
 pub struct AdmissionRateLimit {
-    /// Whose budget the limit is (default `tenant`).
-    #[serde(default, skip_serializing_if = "is_default")]
+    /// Use `shared: false` for `tenant` and `shared: true` for `admission`.
+    #[serde(
+        default,
+        rename(serialize = "shared"),
+        serialize_with = "rate_limit::write_shared",
+        skip_serializing_if = "is_default"
+    )]
+    #[schemars(extend("deprecated" = true))]
     pub by: RateLimitBy,
     /// The budget in requests a minute: from 1 to 4294967295. Left out,
     /// requests have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub requests_per_minute: Option<u32>,
     /// The budget in tokens a minute, of every kind together: from 1 to
     /// 4294967295. Left out, tokens have no budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub tokens_per_minute: Option<u32>,
     /// The budget in uncached input tokens a minute, the part of a prompt
     /// that its worker computes: from 1 to 4294967295. Left out, that
     /// kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub uncached_tokens_per_minute: Option<u32>,
     /// The budget in cached input tokens a minute, the part of a prompt
     /// that its worker takes from a cache: from 1 to 4294967295. Left
     /// out, that kind has no budget of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub cached_tokens_per_minute: Option<u32>,
     /// The budget in output tokens a minute, the tokens of an answer:
     /// from 1 to 4294967295. Left out, that kind has no budget of its
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("minimum" = 1))]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
     pub output_tokens_per_minute: Option<u32>,
+    /// The budget in input tokens a minute, the whole prompt, cached or
+    /// not: from 1 to 4294967295. Left out, that kind has no budget of its
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "rate_limit::RateLimitAmount")]
+    pub input_tokens_per_minute: Option<u32>,
     /// The seconds of its rate that each budget's bucket holds: from 1 to
     /// 60 (default 60, a whole minute's amount). A wave of requests behind
     /// a quiet spell passes that part of a minute's amount and no more.
@@ -1839,6 +1995,12 @@ pub struct AdmissionRateLimit {
     /// counts alone (default `count-only`).
     #[serde(default, skip_serializing_if = "is_default")]
     pub mode: AdmissionMode,
+    /// How a request over a budget of the limit is answered: the status,
+    /// 429 where none is written, and the headers added to the answer.
+    /// The limits in `enforce` of one admission that state one amount
+    /// answer alike: a refusal is answered by the amount it names.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub refusal: RefusalSpec,
 }
 
 impl AdmissionRateLimit {
@@ -1866,10 +2028,11 @@ impl AdmissionRateLimit {
         *seconds == Self::BURST_SECONDS_UNSTATED
     }
 
-    /// The limit's five amounts by their names, in the order a refusal
+    /// The limit's six amounts by their names, in the order a refusal
     /// names them: the requests, the tokens of every kind together, then
-    /// the output's, the uncached input's and the cached input's.
-    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 5] {
+    /// the output's, the uncached input's, the cached input's and the
+    /// whole input's.
+    pub(crate) const fn amounts(&self) -> [(&'static str, Option<u32>); 6] {
         [
             ("requests_per_minute", self.requests_per_minute),
             ("tokens_per_minute", self.tokens_per_minute),
@@ -1879,6 +2042,7 @@ impl AdmissionRateLimit {
                 self.uncached_tokens_per_minute,
             ),
             ("cached_tokens_per_minute", self.cached_tokens_per_minute),
+            ("input_tokens_per_minute", self.input_tokens_per_minute),
         ]
     }
 
@@ -1890,9 +2054,9 @@ impl AdmissionRateLimit {
     }
 }
 
-/// The order in which the waiting tickets of one band take their turns
-/// where room opens, as a queue of an admission's scheduler states it.
-/// Bands stay strict among themselves, but for a starved ticket.
+/// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
+/// and `best-fit` require a ticket to fit one worker in each required role.
+/// That worker must have room under each limit that counts sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
@@ -1900,37 +2064,62 @@ pub enum QueueOrder {
     /// The earliest ticket goes, and no ticket passes it.
     #[default]
     Fifo,
-    /// The earliest of the band's first 32 tickets whose part fits goes.
+    /// The earliest of the queue's first 32 tickets whose part fits goes.
     /// No ticket passes a starved one.
     FirstFit,
-    /// Of the band's first 32 tickets whose part fits, the one that leaves
-    /// the least room on the tightest load limit goes, at every turn of
-    /// the band. A tie goes to the earliest. No ticket passes a starved
-    /// one.
+    /// Of the candidates in the first 32 tickets, choose the one leaving the least room on
+    /// the tightest load limit. Ties go to the earliest. No ticket passes a starved one.
     BestFit,
-    /// Listed, and not built: the validator refuses it.
+    /// Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill
+    /// where a load limit counts them, otherwise by prompt tokens. Ties go to the
+    /// earliest. No ticket passes a starved one.
     SmallestFirst,
-    /// Tenants take turns in a ring: the next tenant whose earliest ticket
-    /// fits goes, and requests of no tenant take turns as one tenant.
-    /// No ticket passes a starved one.
+    /// Take the next tenant's earliest ticket. Requests without a tenant share a turn
+    /// in the ring. No ticket passes a starved one.
     TenantFair,
 }
 
-/// One queue of an admission's scheduler: the tickets of a range of
-/// bands, and the share of the load limits that the bands under them
-/// leave free. A request whose band stands in the queue's range may wait
-/// in it. A queue that states its `size` and its `timeout_ms` alone
-/// reserves nothing, does not age and is `fifo`.
+/// How far an eviction reaches into the placed requests of one queue of an
+/// admission's scheduler, as that queue states it (`preemptible`). The
+/// queue whose requests evict states `can_preempt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum QueuePreemptible {
+    /// No request of the queue is evicted.
+    #[default]
+    Never,
+    /// A request may be evicted only before its first response byte.
+    /// An embedded host can resume it at the front of its queue.
+    BeforeFirstByte,
+    /// As under `before_first_byte`, but a host that keeps watching for
+    /// eviction can also end a stream with an error after its first byte.
+    /// The SMG gateway treats this as `before_first_byte`.
+    Always,
+}
+
+/// One queue of an admission's scheduler: the tickets of one priority and
+/// of every number under it, down to the next queue, and the share of the
+/// load limits that the bands under them leave free. A request's priority
+/// picks its queue and plays no part behind that: the queue's `order` says
+/// which of its waiting tickets goes next. A queue that states its `size`
+/// and its `timeout_ms` alone reserves nothing, does not age and is `fifo`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AdmissionQueue {
-    /// The queue's bands: `min` and `max`, both inclusive. Write one bound
-    /// or both. Left out, the queue takes every band, and is its
-    /// scheduler's one queue. No band stands in two queues, and the
-    /// queues' ranges leave no band between them.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub priority: Option<Bounds<i32>>,
+    /// The queue's priority: one value, which no other queue of the
+    /// scheduler states. The queue holds that priority and every number
+    /// under it, down to the next queue: a number that is no queue's own
+    /// goes to the queue above it, and a number over the highest queue is
+    /// never held. Left out, on one queue at most, the queue is the top one
+    /// and holds every number above the others: alone, every priority.
+    #[serde(
+        default,
+        deserialize_with = "one_priority",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub priority: Option<i32>,
     /// The most tickets of the queue's bands in one host: from 1 to 65535,
     /// and at most the scheduler's `size` where that is written. A queue
     /// that leaves it out is refused.
@@ -1943,40 +2132,110 @@ pub struct AdmissionQueue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
     pub timeout_ms: Option<u32>,
-    /// The share of every load limit's ceiling that the bands under the
-    /// queue leave free, but for a starved ticket: from 0 to under 1
-    /// (default 0). A scheduler's shares sum under 1, and a queue reserves
-    /// only where another queue's band lies under it.
+    /// The share of each worker's ceiling that lower bands leave free unless starved.
+    /// From 0 to under 1 (default 0). The shares must total less than 1. Only a queue
+    /// with a band below it can reserve a share.
     #[serde(default, skip_serializing_if = "is_default")]
     #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
     pub reserved_share: f64,
-    /// The age, in milliseconds, at which the first waiting ticket of the
-    /// queue's bands is starved: where room opens, it is tried ahead of
-    /// every higher band, against each load limit's whole ceiling: no
-    /// queue's `reserved_share` holds it back. From 1 to under the queue's
-    /// `timeout_ms`. Left out, the queue's tickets do not age.
+    /// After this many milliseconds, the first waiting ticket goes ahead of higher
+    /// bands when a worker has room. It can use the worker's whole ceiling. From 1
+    /// to under the queue's `timeout_ms`. Omit this field to disable ageing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
-    /// The order of the waiting tickets of each of the queue's bands:
-    /// `fifo`, or `first-fit`, `best-fit` or `tenant-fair`, each of which
-    /// needs the queue's `starvation_threshold_ms`. `smallest-first` is
-    /// listed, and refused until a build has it. Left out, it is `fifo`.
+    /// The order of the queue's waiting tickets:
+    /// `fifo`, or `first-fit`, `best-fit`, `smallest-first` or
+    /// `tenant-fair`, each of which needs the queue's
+    /// `starvation_threshold_ms`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
-    /// Whether a request of the queue's bands that would wait may put one
-    /// placed request of a lower band out, where that request has sent no
-    /// byte of its answer (default `false`). Written `true` only where
-    /// another queue's band lies under the queue: with none there, nobody
-    /// could be put out. It acts under `enforce` alone.
+    /// Whether a request of the queue's bands that would wait may evict one
+    /// placed request of a lower queue (default `false`). The lower queue
+    /// says how far that reaches (`preemptible`). Written `true` only where
+    /// a queue under it states a `preemptible` other than `never`: with
+    /// none there, nobody could be evicted. It acts under `enforce` alone.
     #[serde(default, skip_serializing_if = "is_default")]
     pub can_preempt: bool,
+    /// When a higher queue may evict this queue's placed requests.
+    /// `never` (the default) protects every request. Under `before_first_byte`
+    /// or `always`, an embedded host can stop a request evicted before its
+    /// first response byte and put it back at the front of this queue.
+    /// A request put back cannot be evicted again. Under `always`, a host
+    /// that keeps watching for eviction can also end a stream with an error
+    /// after its first byte.
+    /// The standalone SMG gateway and the controller both treat `always`
+    /// as `before_first_byte` and never requeue. On eviction the gateway
+    /// returns HTTP 503 before sending headers. If headers have already
+    /// gone out, the body ends without a data frame.
+    /// Enabling eviction in a bound admission without a higher queue that
+    /// sets `can_preempt: true` gives a startup warning. The spec still loads.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub preemptible: QueuePreemptible,
 }
 
-/// The scheduler of an admission's hold: whether it holds, the range of a
-/// refusal's retry hint, the cap over all its queues, and the queues. An
-/// admission states one where it has a load limit, and only there. A
-/// request whose band no queue takes never waits.
+/// What a queue's `priority` takes, as its read says where it refuses.
+const ONE_PRIORITY: &str = "one priority, as `priority: -1`, and no range: a queue holds its priority and every number under it, down to the next queue";
+
+/// What a queue holds, and how a top queue with no ceiling is written.
+const HOLDS: &str = "a queue holds its priority and every number under it, down to the next queue";
+const OPEN_TOP: &str = "a top queue with no ceiling leaves `priority` out, and holds every number above the other queues";
+const NO_MIN: &str =
+    "the lowest queue holds every number under its own, so a `min` has no replacement";
+
+/// Reads a queue's `priority`: one whole number, or none.
+fn one_priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i32>, D::Error> {
+    struct OnePriority;
+
+    impl<'de> Visitor<'de> for OnePriority {
+        type Value = Option<i32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(ONE_PRIORITY)
+        }
+
+        fn visit_i64<E: de::Error>(self, number: i64) -> Result<Self::Value, E> {
+            let refused = |_| E::invalid_value(de::Unexpected::Signed(number), &self);
+            i32::try_from(number).map(Some).map_err(refused)
+        }
+
+        fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
+            let refused = |_| E::invalid_value(de::Unexpected::Unsigned(number), &self);
+            i32::try_from(number).map(Some).map_err(refused)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, written: D) -> Result<Self::Value, D::Error> {
+            written.deserialize_any(self)
+        }
+
+        // A range of the old layout: the refusal names the form that replaces it.
+        fn visit_map<A: MapAccess<'de>>(self, range: A) -> Result<Self::Value, A::Error> {
+            let range = Bounds::<i32>::deserialize(de::value::MapAccessDeserializer::new(range))?;
+            let form = match range.max {
+                Some(max) => format!("one priority, as `priority: {max}`, and no range: {HOLDS}"),
+                None => format!("one priority and no range: {OPEN_TOP}"),
+            };
+            Err(de::Error::custom(match range.min {
+                Some(_) => format!("{form}; {NO_MIN}"),
+                None => form,
+            }))
+        }
+    }
+
+    deserializer.deserialize_option(OnePriority)
+}
+
+/// A scheduler sets the queues, their combined size and the retry hint.
+/// Only a limit that counts sends can hold a request. A request outside
+/// the queues' priority bands never waits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -1997,11 +2256,17 @@ pub struct AdmissionScheduler {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
     pub size: Option<u16>,
-    /// The queues: from 1 to 4. Among them the list's order says nothing:
-    /// a higher band goes first, but for a starved ticket.
+    /// The queues: from 1 to 8. Among them the list's order says nothing:
+    /// the queue of the higher priority goes first, but for a starved
+    /// ticket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("minItems" = 1, "maxItems" = MAX_ADMISSION_QUEUES))]
     pub queues: Vec<AdmissionQueue>,
+    /// How a request is answered that a full queue refuses, or that waited
+    /// its queue's `timeout_ms`: the status, 429 where none is written,
+    /// and the headers added to the answer.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub refusal: RefusalSpec,
 }
 
 impl AdmissionScheduler {
@@ -2017,24 +2282,31 @@ impl AdmissionScheduler {
     }
 }
 
-/// An admission of a document's `admissions`, which its bindings name: a
-/// hold, a list of rate limits, or both. With a load limit it is a hold: it
-/// states a scheduler, and keeps one cap in a host, and one order and its
-/// load limits' sums for each model. An admission that a binding names is
-/// on. One that no binding names is checked for its shape and does
-/// nothing.
+/// A binding can name an admission with load limits, rate limits or both.
+/// Only load limits with a `sent.` metric require a scheduler. Each model has
+/// its own order and worker counts. The queues share one cap per admission.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Admission {
-    /// The part of a load limit's room and of a rate limit's budget one
-    /// host may use, where several hosts decide alone: above 0, at most 1
-    /// (default 1).
+    /// The host's share of each worker's room and each rate limit's budget. Use a number
+    /// above 0 and at most 1, or `auto` (default) to divide by the number of hosts.
+    /// Until the first count, a host that reports counts may pass one request under its
+    /// load limits. Rate limits stay shut. `smg_policy_hosts_wait_seconds` records the wait.
+    /// A host without `stating_hosts` takes the whole share.
+    //
+    // The schema's text of the key ends above: it is this doc comment.
+    // In Rust the field reads 0 under `auto`, written or left out
+    // (`Admission::share_is_auto`): no number that a document can write.
+    // A program that writes a number above 0 here states that number,
+    // and 1 is the whole.
     #[serde(
-        default = "Admission::whole_share",
-        skip_serializing_if = "Admission::is_whole_share"
+        default,
+        deserialize_with = "share_read",
+        serialize_with = "share_written",
+        skip_serializing_if = "share_follows"
     )]
-    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
+    #[schemars(with = "AdmissionShare")]
     pub share: f64,
     /// The rate limits: at most 4, each a budget for a minute. A key with
     /// nothing under it, and an empty list, read as the key left out.
@@ -2048,28 +2320,35 @@ pub struct Admission {
         extend("maxItems" = MAX_ADMISSION_LIMITS)
     )]
     pub rate_limits: Vec<AdmissionRateLimit>,
-    /// The load limits of the hold: at most 4. An admission with a load
-    /// limit states a `scheduler`. One with none holds no request, and
-    /// states a rate limit where a binding names it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[schemars(extend("maxItems" = MAX_ADMISSION_LOAD_LIMITS))]
-    pub load_limits: Vec<AdmissionLoadLimit>,
-    /// The scheduler of the hold: written where the admission has a load
-    /// limit, and only there.
+    /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
+    /// Each role listed has at least one limit. The schema bounds each list
+    /// separately. A worker is overloaded if any limit of its role closes.
+    /// A missing or stale required measurement closes that limit. Limits
+    /// that read only reports or signals steer placement without holding a request.
+    #[serde(
+        default,
+        deserialize_with = "by_role",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend(
+        "propertyNames" = { "enum": SIDES },
+        "additionalProperties" = {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_ADMISSION_LOAD_LIMITS,
+            "items": { "$ref": "#/$defs/AdmissionLoadLimit" }
+        }
+    ))]
+    pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
+    /// Required exactly when a load limit names a `sent.` metric.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
-    /// The word left the layout: an admission is on where a binding names
-    /// it, and off where none does. An admission that still writes it is
-    /// refused by this path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "()")]
-    pub(crate) enabled: Option<Written>,
     /// The word left the layout: it is written `scheduler.mode`. An
     /// admission that still writes it is refused by this path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "()")]
     pub(crate) mode: Option<Written>,
-    /// The word left the layout: each queue states its own range,
+    /// The word left the layout: each queue states its own priority,
     /// `scheduler.queues[N].priority`. An admission that still writes it
     /// is refused by this path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2111,6 +2390,19 @@ where
 }
 
 impl Admission {
+    /// The admission's load limits in the engine's order, with role and
+    /// place: the roles as `single`, `prefill`, `decode`, `encode`, each list
+    /// as written. A key that names no role gives nothing.
+    pub(crate) fn load_limits_listed(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, usize, &AdmissionLoadLimit)> {
+        SIDES.into_iter().flat_map(|role| {
+            let listed = self.load_limits.get(role).map_or(&[][..], Vec::as_slice);
+            let placed = listed.iter().enumerate();
+            placed.map(move |(index, load_limit)| (role, index, load_limit))
+        })
+    }
+
     /// Whether the admission may hold a request: its scheduler is under
     /// `enforce`. An admission that no binding names holds none, whatever
     /// it states ([`PolicySpec::names_admission`]).
@@ -2125,17 +2417,139 @@ impl Admission {
         )
     }
 
-    const fn whole_share() -> f64 {
-        1.0
+    /// Whether the admission's part follows the count of hosts that
+    /// decide alone under the spec: the document writes `share: auto` or
+    /// leaves `share` out, and the field `share` reads 0, which no
+    /// document can write as a number. The part is then 1 over that
+    /// count, of a load limit's room and of a rate limit's budget, as the
+    /// host of each engine states it, and the whole in a host that states
+    /// no count.
+    ///
+    /// A program that writes a number above 0 into the field states that
+    /// number, and the part follows no count: 1 is the whole.
+    #[must_use]
+    pub fn share_is_auto(&self) -> bool {
+        share_follows(&self.share)
     }
 
-    // serde hands the field by reference.
-    #[expect(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "the signature serde's `skip_serializing_if` calls"
-    )]
-    fn is_whole_share(share: &f64) -> bool {
-        share.to_bits() == Self::whole_share().to_bits()
+    /// The part that the admission states by a number: `None` under
+    /// `auto` ([`Self::share_is_auto`]).
+    pub(crate) fn share_stated(&self) -> Option<f64> {
+        (!self.share_is_auto()).then_some(self.share)
+    }
+}
+
+/// The word a document writes at an admission's `share` for a part that
+/// follows the count of hosts ([`Admission::share_is_auto`]).
+pub(crate) const AUTO_SHARE: &str = "auto";
+
+/// What an admission's `share` takes, as the read of the key says it
+/// where it refuses.
+const SHARE_READ: &str = "a number above 0, at most 1, or the word `auto`";
+
+/// Whether an admission's field `share` reads as the word `auto`
+/// ([`Admission::share_is_auto`]): 0, which no document writes as a
+/// number.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde's `skip_serializing_if` calls"
+)]
+fn share_follows(share: &f64) -> bool {
+    *share == 0.0
+}
+
+/// Reads an admission's `share`: a number as the document writes it, and
+/// the word `auto` as 0 ([`Admission::share_is_auto`]). A written 0 is
+/// refused here, where it would read as the word, and so is any other
+/// word. Any other number goes on to the validator, which refuses one
+/// that is no part of one.
+fn share_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    struct AsWritten;
+
+    impl Visitor<'_> for AsWritten {
+        type Value = f64;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(SHARE_READ)
+        }
+
+        fn visit_f64<E: de::Error>(self, number: f64) -> Result<Self::Value, E> {
+            if share_follows(&number) {
+                return Err(E::invalid_value(de::Unexpected::Float(number), &self));
+            }
+            Ok(number)
+        }
+
+        fn visit_i64<E: de::Error>(self, number: i64) -> Result<Self::Value, E> {
+            if number == 0 {
+                return Err(E::invalid_value(de::Unexpected::Signed(number), &self));
+            }
+            Ok(number as f64)
+        }
+
+        fn visit_u64<E: de::Error>(self, number: u64) -> Result<Self::Value, E> {
+            if number == 0 {
+                return Err(E::invalid_value(de::Unexpected::Unsigned(number), &self));
+            }
+            Ok(number as f64)
+        }
+
+        fn visit_str<E: de::Error>(self, word: &str) -> Result<Self::Value, E> {
+            if word == AUTO_SHARE {
+                Ok(0.0)
+            } else {
+                Err(E::invalid_value(de::Unexpected::Str(word), &self))
+            }
+        }
+    }
+
+    deserializer.deserialize_any(AsWritten)
+}
+
+/// Writes an admission's `share`: the field's number, or the word `auto`
+/// where the field reads as it. An admission leaves the key out under
+/// `auto`, which is the default, so no write of a document reaches the
+/// word: it stands so that every value of the field is written truly.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde's `serialize_with` calls"
+)]
+fn share_written<S: Serializer>(share: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if share_follows(share) {
+        serializer.serialize_str(AUTO_SHARE)
+    } else {
+        serializer.serialize_f64(*share)
+    }
+}
+
+/// The schema of an admission's `share`: a number above 0, at most 1, or
+/// the word `auto`.
+struct AdmissionShare;
+
+impl JsonSchema for AdmissionShare {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "AdmissionShare".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "anyOf": [
+                {
+                    "type": "number",
+                    "format": "double",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1
+                },
+                {
+                    "type": "string",
+                    "const": AUTO_SHARE
+                }
+            ]
+        })
     }
 }
 
@@ -2170,7 +2584,8 @@ impl PlanName {
         }
     }
 
-    /// The sides the plan's `profiles` map names, in the plan's order.
+    /// The sides the plan fills, in the plan's order: the keys of a
+    /// binding's `profile` map under a plan of several sides.
     fn sides(self) -> &'static [&'static str] {
         match self {
             Self::Single => &["single"],
@@ -2179,16 +2594,17 @@ impl PlanName {
         }
     }
 
-    /// The phases a multi-sided plan's phase list names, all or none.
-    fn phases(self) -> &'static [(Phase, &'static str)] {
+    /// Whether a binding of this plan has a profile for a request at
+    /// `phase`. The one profile of the `single` plan decides a request of
+    /// any phase that one worker answers alone. A plan of several sides
+    /// has a profile for each of its sides' phases, and none for another.
+    /// A request passes over a binding whose plan has none for its phase,
+    /// as the engine's lookup does.
+    const fn serves(self, phase: Phase) -> bool {
         match self {
-            Self::Single => &[],
-            Self::PdPair => &[(Phase::Prefill, "prefill"), (Phase::Decode, "decode")],
-            Self::Epd => &[
-                (Phase::Encode, "encode"),
-                (Phase::Prefill, "prefill"),
-                (Phase::Decode, "decode"),
-            ],
+            Self::Single => true,
+            Self::PdPair => matches!(phase, Phase::Prefill | Phase::Decode),
+            Self::Epd => matches!(phase, Phase::Encode | Phase::Prefill | Phase::Decode),
         }
     }
 
@@ -2218,29 +2634,102 @@ pub enum ShadowSpec {
     Sides(BTreeMap<String, String>),
 }
 
+/// A profile's name, or a map of sides to profile names: the two forms of
+/// a binding's `profile`, of its `shadow` and of its canary's `profile`.
 /// Read by form, so a value that is neither is refused by what the field
-/// takes, and a side written twice by its key.
+/// takes, and a side written twice by its key. The two functions make the
+/// field's own value of each form.
+struct NameOrSides<T>(fn(String) -> T, fn(BTreeMap<String, String>) -> T);
+
+impl<'de, T> Visitor<'de> for NameOrSides<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a profile name, or a map of sides to profile names")
+    }
+
+    fn visit_str<E: de::Error>(self, name: &str) -> Result<T, E> {
+        Ok((self.0)(name.to_string()))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        keyed_once(de::value::MapAccessDeserializer::new(map)).map(self.1)
+    }
+}
+
 impl<'de> Deserialize<'de> for ShadowSpec {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ShadowVisitor;
+        deserializer.deserialize_any(NameOrSides(Self::Profile, Self::Sides))
+    }
+}
 
-        impl<'de> Visitor<'de> for ShadowVisitor {
-            type Value = ShadowSpec;
+/// The profiles a binding and its canary name under `profile`. The
+/// `single` plan takes one name. Under `pd-pair` the binding names a
+/// profile for `prefill` and `decode`, and under `epd` for `encode` too.
+/// Its canary names a profile for one or more of those sides. A document's
+/// check refuses the form its plan does not take.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum ProfileNames {
+    /// One profile, by its name: the form of the `single` plan.
+    One(String),
+    /// Profile names by side under a plan of several sides.
+    #[schemars(extend(
+        "minProperties" = 1,
+        "propertyNames" = { "enum": ["prefill", "decode", "encode"] }
+    ))]
+    Sides(BTreeMap<String, String>),
+}
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a profile name, or a map of sides to profile names")
-            }
+impl<'de> Deserialize<'de> for ProfileNames {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(NameOrSides(Self::One, Self::Sides))
+    }
+}
 
-            fn visit_str<E: de::Error>(self, name: &str) -> Result<ShadowSpec, E> {
-                Ok(ShadowSpec::Profile(name.to_string()))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<ShadowSpec, A::Error> {
-                keyed_once(de::value::MapAccessDeserializer::new(map)).map(ShadowSpec::Sides)
-            }
+impl ProfileNames {
+    /// The one name, where the key names one profile.
+    #[must_use]
+    pub fn one(&self) -> Option<&str> {
+        match self {
+            Self::One(name) => Some(name),
+            Self::Sides(_) => None,
         }
+    }
 
-        deserializer.deserialize_any(ShadowVisitor)
+    /// The profile named for `side`: the one name for the side `single`,
+    /// and a map's own for a side it names.
+    #[must_use]
+    pub(crate) fn of(&self, side: &str) -> Option<&str> {
+        match self {
+            Self::One(name) => (side == "single").then_some(name.as_str()),
+            Self::Sides(sides) => sides.get(side).map(String::as_str),
+        }
+    }
+
+    /// The sides a map names, each with its profile, in the order of the
+    /// sides' names. One name names no side here.
+    pub fn sides(&self) -> impl Iterator<Item = (&str, &str)> {
+        let sides = match self {
+            Self::One(_) => None,
+            Self::Sides(sides) => Some(sides),
+        };
+        let named = sides.into_iter().flatten();
+        named.map(|(side, name)| (side.as_str(), name.as_str()))
+    }
+
+    /// Every profile the key names, a map's in the order of its sides'
+    /// names.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        let one = self.one();
+        one.into_iter().chain(self.sides().map(|(_, name)| name))
+    }
+}
+
+impl From<&str> for ProfileNames {
+    fn from(name: &str) -> Self {
+        Self::One(name.to_owned())
     }
 }
 
@@ -2252,38 +2741,37 @@ impl<'de> Deserialize<'de> for ShadowSpec {
 pub struct BindingSpec {
     #[serde(rename = "match")]
     pub matcher: Match,
-    /// The profile of a single decision.
+    /// The profile that decides the binding's requests: one profile's name
+    /// under the `single` plan, and a map by side under a plan of several
+    /// sides, which names every side of the plan (`prefill` and `decode`;
+    /// `encode` too under `epd`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    /// `single` (the default), `pd-pair` or `epd`.
+    pub profile: Option<ProfileNames>,
+    /// `single` (the default), `pd-pair` or `epd`: the sides that one
+    /// decision fills. A request passes over a binding whose plan has no
+    /// profile for its phase.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanName>,
-    /// The profiles per side: `single`, or every side of the plan
-    /// (`prefill` and `decode`; `encode` too under `epd`), each named.
-    #[serde(
-        deserialize_with = "keyed_once",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub profiles: BTreeMap<String, String>,
+    /// The labels a worker must carry to serve the binding's requests,
+    /// each one a selector of the view's `labels`. They choose workers and
+    /// no request.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("uniqueItems" = true))]
+    pub labels: Vec<String>,
     /// What the binding says of the overload veto for the workers of the
     /// pools decided under it: the pools whose model and phase it is the first
     /// to match. A decode pool of a model whose prefill lookup resolves to
     /// a pair binding (`pd-pair` or `epd`) is decided under that binding,
-    /// so its block judges the pool: a decode-phase binding's block is not
-    /// read for it, and a pair binding with its block switched off leaves
+    /// so its block judges the pool. Switching that block off leaves
     /// the pool unjudged. Where a binding of another plan takes the
     /// model's prefill lookup first, no pair decision runs for the model
     /// and its decode pool is the decode phase's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overload: Option<OverloadSpec>,
-    /// Where the binding's requests take their routing key from. Absent, a
-    /// sessions rule's own headers are the sources, and a binding with no
-    /// rule names none.
+    /// The sticky rule the binding's requests follow: the name of a rule
+    /// the document lists under `sessions`. Left out, no rule pins them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing_key: Option<RoutingKeySpec>,
-    /// Sticky sessions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sessions: Option<SessionsSpec>,
+    pub sessions: Option<String>,
     /// A second profile for comparison on the same view. Only the live
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2298,11 +2786,9 @@ pub struct BindingSpec {
     pub profile_override: Override,
     /// The admission the binding's requests are under, a hold, a list of
     /// limits or both: the name of an admission the document lists under
-    /// `admissions`. The block v1 reserved is still read:
-    /// `{ enabled: false }` names no admission, and `{ enabled: true }` is
-    /// refused.
+    /// `admissions`. The key takes a name alone.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub admission: Option<BindingAdmission>,
+    pub admission: Option<String>,
 }
 
 /// Which decisions a decider keeps for explain.
@@ -2399,8 +2885,10 @@ pub enum PluginFailure {
 }
 
 /// The most tenant ids a document's `tenants` lists. The key `"*"` stands
-/// beside them and is not counted.
-const MAX_TENANTS: usize = 1_024;
+/// beside them and is not counted. The number follows the most tenants
+/// that one rate limit counts (`limits::TENANTS`): a case holds the two
+/// equal. A written document is bound sooner, by its own size.
+const MAX_TENANTS: usize = 65_536;
 
 /// The key of `tenants` that stands for every request no id of the section
 /// names.
@@ -2411,11 +2899,42 @@ pub(crate) const EVERY_OTHER_TENANT: &str = "*";
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct TenantSpec {
-    /// The tenant's highest priority band. The engine cuts the band that a
-    /// request of the tenant states to it, ahead of every match. Absent: no
-    /// bound.
+    /// The tenant's cap: the engine cuts the priority that a request of
+    /// the tenant asks to it, ahead of every match. A request may lower
+    /// its priority freely, and is raised no higher than the cap. Absent:
+    /// that of the `"*"` entry, and with none there
+    /// `view.priority.default`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_priority: Option<i32>,
+    /// The priority of a request of the tenant that states none: no listed
+    /// value in its header, and no number other than 0 from its host.
+    /// One written above the tenant's cap is refused. The cap is the first
+    /// that is written of three: the entry's `max_priority`, that of the
+    /// `"*"` entry, `view.priority.default`. An entry that writes none
+    /// reads that of the `"*"` entry, which is cut to the entry's own cap
+    /// and never refused by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+}
+
+impl TenantSpec {
+    /// The tenant's cap: the first that is written of the entry's own
+    /// `max_priority`, that of `every_other`, the `"*"` entry, and
+    /// `default`, the default of `view.priority`. The one statement of the
+    /// rule: the check of a written `priority` and the engine's table both
+    /// read it.
+    pub(crate) fn cap(&self, every_other: &Self, default: i32) -> i32 {
+        let written = self.max_priority.or(every_other.max_priority);
+        written.unwrap_or(default)
+    }
+
+    /// Whether the entry states a priority: its own, or its cap. An entry
+    /// that states neither only lists its tenant for the bindings that
+    /// name it: it turns no table on, and its tenant's words are those of
+    /// the `"*"` entry.
+    pub(crate) fn states_priority(&self) -> bool {
+        self.priority.is_some() || self.max_priority.is_some()
+    }
 }
 
 /// One plugin the document names: a plugin its process holds loaded. The
@@ -2507,6 +3026,16 @@ pub struct PolicySpec {
         "propertyNames" = { "minLength": 1 }
     ))]
     pub profiles: BTreeMap<String, ProfileSpec>,
+    /// The sticky rules the document's bindings name, by name: a name is
+    /// written as a signal's. A binding follows the one rule it names. A
+    /// rule that no binding names is checked for its shape and pins nothing.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend("propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }))]
+    pub sessions: BTreeMap<String, SessionsSpec>,
     /// The admissions the document's bindings name, by name: a name is
     /// written as a signal's. At most 16. One name with a load limit is one
     /// hold.
@@ -2521,7 +3050,7 @@ pub struct PolicySpec {
     ))]
     pub admissions: BTreeMap<String, Admission>,
     /// What the document states of a tenant, by the tenant's id as
-    /// `match.tenant` writes one: at least one character. At most 1,024
+    /// `match.tenant` writes one: at least one character. At most 65,536
     /// ids. The key `"*"` stands beside them, for every request that no id
     /// names: one of no tenant too.
     #[serde(
@@ -2558,6 +3087,40 @@ fn sentence_of(fault: &SpecError) -> String {
     sentence.trim_start_matches([':', ' ']).to_owned()
 }
 
+/// The form of `profile` that the plan named `plan` takes, beside the one
+/// it refuses: the end of the sentence of [`SpecError::ProfileUnderPlan`].
+fn form_under(plan: &str) -> &'static str {
+    if plan == PlanName::Single.name() {
+        "one profile's name, not a map by side"
+    } else {
+        "a profile for each side, not one name"
+    }
+}
+
+/// What a refusal names for the plan of a `single` binding behind a
+/// binding of several sides that asks a fact of the request
+/// ([`SpecError::NotAlikeInBuild`]). The `single` binding takes a pair's
+/// phases too, so one request could be taken by both, and a fact of the
+/// request would choose its plan.
+const SINGLE_BEHIND_A_PLAN_BY_REQUEST: &str =
+    "a single plan behind a plan chosen by a fact of the request";
+
+/// The cure that the refusal of such a plan says behind its words, and
+/// nothing behind any other refusal of that kind. A binding of the earlier
+/// one's plan that names its models and asks nothing takes the rest of
+/// their requests under that plan first, and the `single` binding behind
+/// the two shares none with the one that asks. The words name the
+/// `overload` block too: the binding written between the two shares a
+/// request with the one that asks, so the check holds the two to one
+/// block.
+fn cure_behind(what: &str) -> &'static str {
+    if what == SINGLE_BEHIND_A_PLAN_BY_REQUEST {
+        ": behind that binding, write one of the same plan, overload block and models that asks no fact of the request"
+    } else {
+        ""
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SpecError {
@@ -2585,10 +3148,12 @@ pub enum SpecError {
         plan: &'static str,
         side: &'static str,
     },
-    #[error("binding {index}: the {plan} plan takes its profiles per side, not one profile")]
+    /// The form of `profile` that the binding's plan does not take: one
+    /// profile's name under a plan of several sides, which takes a map by
+    /// side, and a map by side under the `single` plan, which takes one
+    /// name.
+    #[error("binding {index}: the {plan} plan takes {}", form_under(.plan))]
     ProfileUnderPlan { index: usize, plan: &'static str },
-    #[error("binding {index}: names its profile twice, as profile and under profiles")]
-    ProfileTwice { index: usize },
     #[error("the document names {profiles} profiles and no bindings: with more than one profile the bindings name which serves what")]
     NoBindings { profiles: usize },
     #[error(
@@ -2605,21 +3170,13 @@ pub enum SpecError {
         count: usize,
         max: usize,
     },
-    #[error("binding {index}: profiles names an unknown side {side:?}")]
+    #[error("binding {index}: profile names an unknown side {side:?}")]
     UnknownSide { index: usize, side: String },
     #[error("binding {index}: the {plan} plan has no {side:?} side")]
     SideNotInPlan {
         index: usize,
         plan: &'static str,
         side: String,
-    },
-    #[error(
-        "binding {index}: the {plan} plan's phase list leaves out {side}; name every side or none"
-    )]
-    PlanPhases {
-        index: usize,
-        plan: &'static str,
-        side: &'static str,
     },
     #[error("binding {index}: model {model:?} is not an id, `prefix*`, `*suffix` or `*`")]
     BadModelGlob { index: usize, model: String },
@@ -2638,8 +3195,10 @@ pub enum SpecError {
     NotInBuild { path: String, what: &'static str },
     /// A field this build takes where the bindings one model's requests can
     /// take state it alike. `other` is the place of an earlier binding that
-    /// takes requests of the same model and states another.
-    #[error("{path}: {what} is not in this build: it differs from that of bindings[{other}], which takes requests of the same model")]
+    /// takes requests of the same model and states another. The refusal of
+    /// a `single` binding's plan behind a binding of several sides that
+    /// asks a fact of the request says its cure too.
+    #[error("{path}: {what} is not in this build: it differs from that of bindings[{other}], which takes requests of the same model{}", cure_behind(.what))]
     NotAlikeInBuild {
         path: String,
         what: &'static str,
@@ -2651,10 +3210,18 @@ pub enum SpecError {
     HeaderNotAllowed { path: String, name: String },
     #[error("{path}: label {name:?} is not in view.labels")]
     LabelNotListed { path: String, name: String },
+    /// A tenant that a binding's `match` or its canary names, and that the
+    /// document's `tenants` does not list.
+    #[error("{path}: tenant {name:?} is not in tenants")]
+    TenantNotListed { path: String, name: String },
     #[error("{path}: {name:?} appears twice")]
     Duplicate { path: String, name: String },
     #[error("{path}: unknown profile {name:?}")]
     UnknownProfileAt { path: String, name: String },
+    /// A binding whose overload block switches the veto on or sheds, and a
+    /// profile its requests can be decided by that lists no `not-overloaded`.
+    #[error("bindings[{index}].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.{profile}.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false")]
+    OverloadWithoutFilter { index: usize, profile: String },
     #[error("{path}: names {count} of percent, tenants and header; name exactly one")]
     CanaryForm { path: String, count: usize },
     /// A canary whose profiles are written in a form its binding's plan
@@ -2676,9 +3243,14 @@ pub enum SpecError {
         field: &'static str,
         reason: &'static str,
     },
-    #[error("binding {index}: sessions {name} is not {reason}")]
+    /// A sticky rule's field that its own words, or the binding that names
+    /// the rule, do not take. `rule` is the rule's name under `sessions`,
+    /// `name` its field, and `index` the place of the binding that names
+    /// it.
+    #[error("binding {index}: sessions rule {rule:?}: {name} is not {reason}")]
     BadSessions {
         index: usize,
+        rule: String,
         name: &'static str,
         reason: &'static str,
     },
@@ -2710,16 +3282,16 @@ impl SpecError {
                 format!("profiles.{profile}.pick")
             }
             Self::UnknownProfile { index, .. } => format!("bindings[{index}]"),
-            Self::NoProfile { index }
-            | Self::ProfileUnderPlan { index, .. }
-            | Self::ProfileTwice { index } => format!("bindings[{index}].profile"),
-            Self::SideUnnamed { index, side, .. } => format!("bindings[{index}].profiles.{side}"),
-            Self::UnknownSide { index, side } | Self::SideNotInPlan { index, side, .. } => {
-                format!("bindings[{index}].profiles.{side}")
+            Self::NoProfile { index } | Self::ProfileUnderPlan { index, .. } => {
+                format!("bindings[{index}].profile")
             }
-            Self::PlanPhases { index, .. } => format!("bindings[{index}].match.phase"),
+            Self::SideUnnamed { index, side, .. } => format!("bindings[{index}].profile.{side}"),
+            Self::UnknownSide { index, side } | Self::SideNotInPlan { index, side, .. } => {
+                format!("bindings[{index}].profile.{side}")
+            }
             Self::BadModelGlob { index, .. } => format!("bindings[{index}].match.model"),
-            Self::BadSessions { index, name, .. } => format!("bindings[{index}].sessions.{name}"),
+            Self::OverloadWithoutFilter { index, .. } => format!("bindings[{index}].overload"),
+            Self::BadSessions { rule, name, .. } => format!("sessions.{rule}.{name}"),
             Self::NoBindings { .. } => "bindings".to_owned(),
             Self::IndexOverlap { first, .. } => format!("index.{first}"),
             Self::HashIndexNeedsBoundaries { model } => format!("index.{model}.kind"),
@@ -2733,6 +3305,7 @@ impl SpecError {
             | Self::DeniedHeader { path, .. }
             | Self::HeaderNotAllowed { path, .. }
             | Self::LabelNotListed { path, .. }
+            | Self::TenantNotListed { path, .. }
             | Self::Duplicate { path, .. }
             | Self::UnknownProfileAt { path, .. }
             | Self::CanaryForm { path, .. }
@@ -2768,8 +3341,8 @@ const MODEL_GLOB_PATTERN: &str = r"^(\*[^*]*|[^*]+\*?)$";
 const HEADER_NAME_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]+$";
 
 /// The sticky header as the schema states it: a header name
-/// ([`HEADER_NAME_PATTERN`]), or nothing where the binding names its key's
-/// sources under `routing_key`.
+/// ([`HEADER_NAME_PATTERN`]), or nothing where the spec names its key's
+/// sources under `view.routing_key`.
 const STICKY_HEADER_PATTERN: &str = r"^[a-z0-9!#$%&'*+.^_`|~-]*$";
 
 /// A label selector as the schema states it: `key`, or `key=value` split
@@ -2912,6 +3485,7 @@ impl PolicySpec {
             signals: BTreeMap::new(),
             plugins: BTreeMap::new(),
             profiles,
+            sessions: BTreeMap::new(),
             admissions: BTreeMap::new(),
             tenants: BTreeMap::new(),
             plans: PlansSpec::default(),
@@ -2927,14 +3501,19 @@ impl PolicySpec {
         index_matching(&self.index, model)
     }
 
-    /// Whether a binding names the admission `name`: such an admission is
-    /// on. One that no binding names is checked for its shape and does
-    /// nothing.
+    /// The sticky rule `binding` names, where the document lists it under
+    /// `sessions`. None for a binding that names no rule, and for a name
+    /// the document does not list: the validator refuses that binding.
+    pub(crate) fn sessions_of(&self, binding: &BindingSpec) -> Option<&SessionsSpec> {
+        self.sessions.get(binding.sessions.as_ref()?)
+    }
+
+    /// Whether a binding names the admission `name`. The validator checks
+    /// unbound admissions for shape, but they stay inactive.
     #[must_use]
     pub fn names_admission(&self, name: &str) -> bool {
-        self.bindings.iter().any(|binding| {
-            matches!(&binding.admission, Some(BindingAdmission::Named(named)) if named == name)
-        })
+        let mut named = self.bindings.iter().flat_map(|binding| &binding.admission);
+        named.any(|named| named == name)
     }
 
     /// The shed word the bindings say, taken together
@@ -2993,41 +3572,6 @@ impl PolicySpec {
         Ok((first.enabled, first.shed_when_all_vetoed))
     }
 
-    /// Whether every shadow that one profile names would run under a host
-    /// that asks a lone request at the `single` phase alone. Under such a
-    /// host a binding's shadow by one profile, whose phase list is not
-    /// empty and leaves out `single`, would load and never run.
-    ///
-    /// The engine itself asks such a shadow at whichever phase a lone
-    /// request is asked in. So the validator takes the document over a
-    /// catalog that says nothing of it, and a document another host takes
-    /// stands as it stood. It calls this over a catalog whose host says
-    /// the word ([`StageRegistry::asking_singles_at_the_single_phase`]).
-    ///
-    /// # Errors
-    ///
-    /// [`SpecError::NotInBuild`], by the path of the first such binding's
-    /// shadow.
-    pub fn shadows_run(&self) -> Result<(), SpecError> {
-        for (index, binding) in self.bindings.iter().enumerate() {
-            let phases = &binding.matcher.phase;
-            let what = match binding.shadow {
-                // A shadow named by one profile is a single request's. A
-                // pair's binding names every phase of its plan or none, so
-                // its shadows by side are reached where its pair is decided.
-                Some(ShadowSpec::Profile(_))
-                    if !phases.is_empty() && !phases.contains(&Phase::Single) =>
-                {
-                    "a shadow outside the single phase"
-                }
-                _ => continue,
-            };
-            let path = format!("bindings[{index}].shadow");
-            return Err(SpecError::NotInBuild { path, what });
-        }
-        Ok(())
-    }
-
     /// Whether this document writes no profile under the prefix an audit
     /// keeps for the profiles it adds (`audit/`). Every document an
     /// operator hands over passes here. At the operator's door that is a
@@ -3058,23 +3602,25 @@ impl PolicySpec {
     }
 
     /// Each binding of this document whose sessions rule issues a session
-    /// id, by its place in the document, with the header its id comes back
-    /// under ([`KeySources::issues`]). The document is read as it is
-    /// written, checked or not, so a host's judge asks it
+    /// id, by the name of that rule, with the header its id comes back
+    /// under ([`routing_key::KeySources::issues`]). A rule that two bindings
+    /// name is answered once for each. The document is read as it is written,
+    /// checked or not, so a host's judge asks it
     /// ([`StageRegistry::judged_by`]): it answers for every document that
     /// parses. A host that writes a header of its own on every response
     /// refuses a rule there: an id handed out under that header would not
     /// reach its client.
-    pub fn issued_session_headers(&self) -> impl Iterator<Item = (usize, String)> + '_ {
-        let bindings = self.bindings.iter().enumerate();
-        bindings.filter_map(|(at, binding)| {
-            // The sources of a rule that says the word alone are built: no
-            // other binding's names are kept of a document not checked yet.
-            if !binding.sessions.as_ref()?.issue_session_id {
+    pub fn issued_session_headers(&self) -> impl Iterator<Item = (&str, String)> + '_ {
+        let mut sources = BindingSources::of(self);
+        self.bindings.iter().filter_map(move |binding| {
+            // The sources of a rule that says the word alone are built, a
+            // rule's own list once: no other binding's names are kept of a
+            // document not checked yet.
+            if !self.sessions_of(binding)?.issue_session_id {
                 return None;
             }
-            let sources = KeySources::of_binding(binding, &self.view)?;
-            Some((at, sources.issues()?.to_owned()))
+            let sources = sources.of_binding(binding)?;
+            Some((binding.sessions.as_deref()?, sources.issues()?.to_owned()))
         })
     }
 
@@ -3083,18 +3629,20 @@ impl PolicySpec {
     /// `single`, a pair under `pd-pair`, an encode request under `epd`.
     ///
     /// It is the engine's rule, read off the document. A request is
-    /// decided by the first binding that covers the phase it is found by
-    /// ([`PlanName::family`]), and declined where that binding's plan has
-    /// no side for it. So an `epd` binding binds a pair, and a binding of
-    /// the single plan that covers the prefill phase binds none.
+    /// decided by the first binding whose plan serves the phase it is
+    /// found by ([`PlanName::family`], [`PlanName::serves`]), and declined
+    /// where that binding's plan has no side for it. So an `epd` binding
+    /// binds a pair, and a binding of the single plan binds none: it takes
+    /// a pair's prefill as a request that stands alone.
     ///
     /// No model is read. A binding with the side binds the family, for the
-    /// requests it takes. One without it ends the walk where it takes
-    /// every request ([`Match::takes_every_request`]): no binding behind it
-    /// is reached. So the answer is no only where no request of the
-    /// family is bound, whatever its model. No pattern is compared with
-    /// another, so a yes can name a binding that a narrower pattern ahead
-    /// of it covers whole.
+    /// requests it takes. One whose plan does not serve the family's phase
+    /// is passed over, as a pair's binding is by a single request. Any
+    /// other ends the walk where it takes every request
+    /// ([`Match::takes_every_request`]): no binding behind it is reached.
+    /// So the answer is no only where no request of the family is bound,
+    /// whatever its model. No pattern is compared with another, so a yes
+    /// can name a binding that a narrower pattern ahead of it covers whole.
     ///
     /// A document with no binding binds its one profile to every request
     /// under the `single` plan, so it binds that family alone.
@@ -3104,14 +3652,14 @@ impl PolicySpec {
         }
         let (phase, side) = family.family();
         for binding in &self.bindings {
-            let matcher = &binding.matcher;
-            if !(matcher.phase.is_empty() || matcher.phase.contains(&phase)) {
+            let plan = binding.plan.unwrap_or_default();
+            if !plan.serves(phase) {
                 continue;
             }
-            if binding.plan.unwrap_or_default().sides().contains(&side) {
+            if plan.sides().contains(&side) {
                 return true;
             }
-            if matcher.takes_every_request() {
+            if binding.matcher.takes_every_request() {
                 return false;
             }
         }

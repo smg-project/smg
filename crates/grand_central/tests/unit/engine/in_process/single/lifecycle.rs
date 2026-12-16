@@ -1,15 +1,9 @@
-//! The cases of the lifecycle: the sizes a lease states, the entry that
-//! decides without a lease, the words the stages hear and the words a
-//! placement says, a stage or a decision that panics, and a worker that
-//! joins or leaves.
+//! A decision panic affects only its request. Panics in lease, join or leave callbacks count
+//! as unheard events. A panic on lease issue still leaves the pick and lease intact.
 
 use super::*;
 
-/// A whole pass's lease states the three sizes its request states: the
-/// count of its token ids and its text's two lengths. A reader that
-/// sizes a held decision of text reads the bytes over four off the
-/// lease, the number its request's facts read: here a text of 400
-/// two-byte characters.
+/// For this text, lease and request sizes must agree on bytes divided by four.
 #[test]
 fn a_whole_passs_lease_states_the_requests_three_sizes() {
     // The stock sessions rule takes a word on a lease.
@@ -26,22 +20,15 @@ fn a_whole_passs_lease_states_the_requests_three_sizes() {
     assert_eq!((lease.prompt_size(), size), (200, 200));
 }
 
-/// A whole pass answers its decision beside the later decode its request
-/// states ([`Decided::Whole`]): yes for a request that states one and no
-/// for one that states none. Under a document that takes a word on a
-/// lease and under one that takes none: the pass writes the two into its
-/// caller's room together on both roads.
+/// The full pass must write `decode_later` alongside the decision with or without a lease.
 #[test]
 fn a_whole_pass_answers_the_later_decode_its_request_states() {
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // The stock sessions rule takes a word on a keyed request's lease,
-    // and `round_robin` takes none.
     for (name, leased) in [("manual", true), ("round_robin", false)] {
         let engine = preset(name);
         for later in [true, false] {
-            // A keyed request at its second attempt is decided whole
-            // under either document, whatever else it states.
+            // A keyed retry forces the full pass under both presets.
             let mut stated = request();
             stated.facts.session_key = Identity::hashed(9);
             stated.facts.attempt = 1;
@@ -56,15 +43,38 @@ fn a_whole_pass_answers_the_later_decode_its_request_states() {
     }
 }
 
-/// Under `bucket` no stage orders a single request's rows, so the
-/// request's place is one pick's. The preset takes the issue of a lease,
-/// so the pick is noted: its lease states the request's size and names
-/// the worker picked, and the stage books that size on that worker, as it
-/// books a request the whole pass decided. The booking shows in the
-/// stage's next prefill. A worker booked over the balance rule's 64
-/// tokens beside idle ones hands a prefill of its own size to the first
-/// idle worker, and one booked 64 keeps it. The pick names one target,
-/// where the whole pass names its alternates too.
+/// A tree walk writes into the caller's slot. Without an entry the pass returns by value.
+/// Both must agree on lease issuance and `decode_later`.
+#[test]
+fn a_whole_pass_over_a_lent_tree_answers_the_later_decode_and_a_lease() {
+    let (engine, _tree) = lent("cache_aware", Also::Nothing);
+    let list = pool(8);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..64).collect();
+    let asked = |entry: bool, later: bool| {
+        let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+        let mut stated = request();
+        stated.constraints.decode_later = later;
+        hashes.write_to(&mut stated.facts);
+        let asks = Asks {
+            key: entry.then_some(tokens.as_slice()),
+            ..Asks::of(stated, Some(&members))
+        };
+        let answer = answered(&engine, &asks).whole();
+        let (decided, said) = answer.expect("a whole decision");
+        assert_eq!(asks.keyed.get(), 1, "the entry is asked for once");
+        assert!(decided.decision.pick().is_some(), "a pick");
+        (decided.lease.is_some(), said)
+    };
+    for later in [true, false] {
+        let by_value = asked(false, later);
+        assert_eq!(by_value, (true, later), "the value's road");
+        assert_eq!(asked(true, later), by_value, "the room's road");
+    }
+}
+
+/// `bucket` needs no row ordering for singles, but lease issue still books the pick's tokens.
+/// Above 64 booked tokens here, the first idle worker takes the next prefill of that bucket.
 #[test]
 fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
     use crate::engine::{view::Health, PoolFacts, Scratch};
@@ -77,7 +87,6 @@ fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
             assert!(matches!(place, Place::Alone(_)), "{place:?}");
             let list = pool(4);
             let members = PublishedList::new(Arc::clone(&list));
-            // The list as a prefill decision of the stage is shown it.
             let rows = list.iter().zip(0..).map(|(worker, position)| Candidate {
                 position,
                 id: worker_id(worker.as_ref()),
@@ -93,7 +102,6 @@ fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
                 generation: 1,
                 ..PoolFacts::default()
             };
-            // The place of the worker a prefill of `size` tokens is led by.
             let led = |size: u32| {
                 let prefill = RequestFacts {
                     model: MODEL,
@@ -108,8 +116,7 @@ fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
                 let pick = decision.pick().expect("a pick");
                 pick.targets.first().expect("the target").position
             };
-            // The first prefill lists the four workers, a quarter of the
-            // 4,096 sizes each: with nothing booked each is led its own.
+            // With nothing booked, each of the four workers owns 1,024 of the 4,096 prefill sizes.
             let own = |place: u32| place * 1_024;
             for place in 0..4 {
                 assert_eq!(led(own(place)), place);
@@ -138,13 +145,7 @@ fn a_single_picked_alone_under_bucket_is_booked_as_one_decided_whole() {
     }
 }
 
-/// The entry for a host that files leases itself answers the decision
-/// alone. Under a document whose stages take every word of a lease and
-/// whose picker places a plain request by itself, the entry still makes
-/// each request once and decides it whole: its pick names its
-/// alternates, where the leasing entry answers the one place. No id is
-/// taken and no stage hears an issue: the host tells the stages, under
-/// the lease it files.
+/// Here even a plain pick has alternates. The host must notify stages under the lease it files.
 #[test]
 fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
     let (engine, heard) = hearing_as(false, true, EventSet::LEASE);
@@ -175,7 +176,6 @@ fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
         "no id taken"
     );
 
-    // The host files the pick's lease and tells the stages under it.
     let decision = last.expect("a decision");
     let pick = decision.pick().expect("a pick");
     let first = *pick.targets.first().expect("the target");
@@ -197,13 +197,7 @@ fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
     assert_eq!(heard.lock().as_slice(), [("issued", first.id, 0)]);
 }
 
-/// The entry makes the leasing entry's whole decision of the same
-/// request, under every stock policy: two engines made alike, the
-/// leasing one asked by a maker that states no plain request, name the
-/// same workers in the same order, request after request, by the
-/// request's seed and by a rotation's turns. With a load snapshot lent
-/// both read it: a policy that scores by load hands the worker with the
-/// shortest queue at every seed.
+/// Matched engines keep rotations in step. `Whole` hides the plain request from the leasing entry.
 #[test]
 fn a_decision_without_a_lease_is_the_leasing_entrys_whole_decision() {
     use crate::document::spec::PRESETS;
@@ -255,12 +249,7 @@ fn a_decision_without_a_lease_is_the_leasing_entrys_whole_decision() {
     }
 }
 
-/// A request that hands no list of its kind is decided over no worker,
-/// as the one entry decides it: a single with no list, a pair's prefill
-/// with none, and a pair's prefill over a single's list. A single over a
-/// pair's two lists or an encode request's three is shed too. So is a
-/// decode or an encode request that stands alone and hands no list. A
-/// pair's decode sent on its own is refused.
+/// A pair's decode sent alone is refused even though a standalone decode with no list is shed.
 #[test]
 fn a_decision_without_a_lease_over_no_list_names_no_worker() {
     use smg_worker::{test_support::worker_with_model_aliases, worker::WorkerType};
@@ -358,8 +347,7 @@ fn a_decision_without_a_lease_over_no_list_names_no_worker() {
     assert_eq!(refused.err(), Some(DecisionRefused::PairSide));
 }
 
-/// [`Hears`] as a stage of a host's own build that says it needs the
-/// lifecycle's calls and names no word of its own.
+/// A stage requesting lifecycle callbacks without naming events defaults to all lease events.
 #[derive(Debug)]
 struct Declares(Hears);
 
@@ -403,9 +391,7 @@ impl Picker for Declares {
     }
 }
 
-/// The words a stage of `engine` put into `heard` of two requests: one
-/// sent to its first target and completed, and one given up unsent. A
-/// stage panicked at `unheard` of the words, and no decision faulted.
+/// Exercise completion and unsent release. `unheard` counts expected callback panics.
 fn told(engine: &InProcess, heard: &Heard, unheard: u64) -> Vec<&'static str> {
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -438,11 +424,8 @@ fn told(engine: &InProcess, heard: &Heard, unheard: u64) -> Vec<&'static str> {
     words
 }
 
-/// A stage hears a single's words from what the request's guard lends,
-/// with no lease on file: the issue on the pick's first target, the
-/// dispatch on the target taken under the index the word names, the
-/// end under the lease moved there, and a release under the lease as
-/// issued.
+/// The guard lends the lease without filing it. Completion follows the dispatched target.
+/// Unsent release uses the lease as issued.
 #[test]
 fn the_stages_hear_a_singles_words_from_what_its_guard_lends() {
     let (engine, heard) = hearing(false);
@@ -491,12 +474,6 @@ fn the_stages_hear_a_singles_words_from_what_its_guard_lends() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A placement says a single's words as a guard driven by hand says
-/// them, and names the list's own worker at the place of the target
-/// taken. Four requests, each once through a placement and once
-/// through a guard: one sent to an alternate and ended, one sent and
-/// dropped, one dropped unsent, and one whose pick has no target at the
-/// index taken, which makes no placement and gives its lease up.
 #[test]
 fn a_placement_says_a_singles_words_as_its_guard_says_them() {
     let (engine, heard) = hearing(false);
@@ -520,8 +497,6 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
         let (decided, later) = answer.expect("a whole decision");
         (decided, later, Instant::now())
     };
-    // One request as a placement with the target at `index` taken, and
-    // that target.
     let taken_at = |index: usize| {
         let (decided, later, now) = whole();
         let targets = decided.decision.pick().expect("a pick").targets;
@@ -547,16 +522,13 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
             now,
         )
     };
-    // What the stage heard since the last call: each word with its
-    // worker, and each word with its lease's index.
     let words = || {
         let heard = std::mem::take(&mut *heard.lock());
         let told: Vec<_> = heard.iter().map(|word| (word.0, word.2)).collect();
         (heard, told)
     };
 
-    // Sent to an alternate and ended. Its host wrote another side and no
-    // worker into the outcome.
+    // The host's outcome deliberately names another side and no worker.
     let (placement, alternate) = taken_at(1);
     let mut placement = placement.expect("a placement");
     let alternate = alternate.expect("a target");
@@ -586,8 +558,7 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
     drop(placement);
     // Dropped unsent: a release.
     drop(taken_at(0).0.expect("a placement"));
-    // No target at the index taken: no placement, and the lease is given
-    // up.
+    // A missing target must release the lease even though no placement is returned.
     assert!(taken_at(9).0.is_none());
     let (heard_of_placements, through_placements) = words();
 
@@ -619,15 +590,11 @@ fn a_placement_says_a_singles_words_as_its_guard_says_them() {
             ("released", 0),
         ]
     );
-    // The dispatch names the target taken, and the end is told under
-    // the lease moved there.
     let on_the_alternate = [heard_of_placements[1].1, heard_of_placements[2].1];
     assert_eq!(on_the_alternate, [alternate.id; 2]);
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// [`Hears`] as a stage that also keeps the outcome of each end it is
-/// told.
 #[derive(Debug)]
 struct Ends(Hears, Arc<Mutex<Vec<Outcome>>>);
 
@@ -672,8 +639,6 @@ impl Picker for Ends {
     }
 }
 
-/// An engine whose one stage is [`Ends`], with what the stage hears
-/// and the outcomes it keeps.
 fn hearing_ends() -> (&'static InProcess, Heard, Arc<Mutex<Vec<Outcome>>>) {
     let (heard, ends) = (Heard::default(), Arc::new(Mutex::new(Vec::new())));
     let kept = (Arc::clone(&heard), Arc::clone(&ends));
@@ -689,11 +654,8 @@ fn hearing_ends() -> (&'static InProcess, Heard, Arc<Mutex<Vec<Outcome>>>) {
     (Box::leak(Box::new(engine)), heard, ends)
 }
 
-/// A single request's placement goes out under any side its host names
-/// but an encode side, as it ends under any. A host that names its one
-/// call a decode side or a prefill side says the request's dispatch:
-/// the stage counts the request as sent while it runs, and a drop
-/// behind the send is an end of class cancelled, not a release.
+/// For a single, prefill and decode labels still count as dispatch. A subsequent drop cancels it.
+/// Encode has no lease for this placement.
 #[test]
 fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
     let (engine, heard, ends) = hearing_ends();
@@ -734,13 +696,7 @@ fn a_single_requests_placement_is_sent_under_the_side_its_host_names() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode side's end says nothing through a placement, as its send
-/// says nothing: no lease stands for such a side. A single request's
-/// placement is told one before the request is sent and one behind its
-/// send. No stage hears a word of either, and the request is still
-/// owed its end. Its own end behind them is said once, under the
-/// request's side and the worker of the target taken, whatever its
-/// host wrote there.
+/// An encode end cannot discharge the single's own completion, even after dispatch.
 #[test]
 fn an_encode_sides_end_through_a_placement_says_nothing() {
     let (heard, ends) = (Heard::default(), Arc::new(Mutex::new(Vec::new())));
@@ -791,18 +747,15 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
     };
     let words = || std::mem::take(&mut *heard.lock());
     assert_eq!(words(), [("issued", first.id, 0)]);
-    // Unsent: no dispatch is said for it, and no end.
     placement.ended(Side::Encode, ended(Side::Encode));
     assert!(placement.owes_events(), "the request has not ended");
     assert!(words().is_empty(), "an encode side's end is no word");
     placement.sent(Side::Single);
     assert_eq!(words(), [("dispatched", first.id, 0)]);
-    // Sent: the request's lease stands.
     placement.ended(Side::Encode, ended(Side::Encode));
     assert!(placement.owes_events(), "the request has not ended");
     assert!(words().is_empty(), "an encode side's end is no word");
     assert!(ends.lock().is_empty());
-    // The request's own end. Its host wrote another side there.
     placement.ended(Side::Single, ended(Side::Decode));
     assert!(!placement.owes_events());
     assert_eq!(words(), [("completed", first.id, 0)]);
@@ -817,12 +770,7 @@ fn an_encode_sides_end_through_a_placement_says_nothing() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A placement under no lease owes nothing and says nothing: a place's,
-/// and a whole decision's under a document no stage of which takes a
-/// word. It names the list's own worker, names the profile that picked
-/// by its label, and takes its worker's id when it is asked, and no
-/// lease's. The profile that picks is the document's second: a spare
-/// one of another name stands ahead of it.
+/// A spare profile at index zero catches accidental use of the first label on a lease-free pick.
 #[test]
 fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -899,8 +847,7 @@ fn a_placement_under_no_lease_owes_nothing_and_says_nothing() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// [`Hears`] as a stage that keeps the span each dispatch states since
-/// its decision.
+/// Dispatch delays in microseconds.
 #[derive(Debug)]
 struct Spans(Hears, Arc<Mutex<Vec<u32>>>);
 
@@ -932,9 +879,7 @@ impl Picker for Spans {
     }
 }
 
-/// A placement dates its lease at the instant its host hands, the
-/// decision's, and reads the clock itself at a send: the span the
-/// dispatch states counts from the one to the other.
+/// The host supplies the decision instant. The placement reads the clock at dispatch.
 #[test]
 fn a_placements_dispatch_counts_from_the_decisions_instant() {
     let spans = Arc::new(Mutex::new(Vec::new()));
@@ -958,7 +903,6 @@ fn a_placements_dispatch_counts_from_the_decisions_instant() {
         .pick()
         .and_then(|pick| pick.targets.first());
     let worker = Arc::clone(&list[first.expect("a target").position as usize]);
-    // The decision stood a second before its request went out.
     let second = Duration::from_secs(1);
     let decided_at = Instant::now().checked_sub(second);
     let decided_at = decided_at.expect("an earlier instant");
@@ -982,10 +926,7 @@ fn a_placements_dispatch_counts_from_the_decisions_instant() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A caller ends its request with an outcome that names no side and no
-/// worker ([`Outcome::reported`]), and adds what it measured. The
-/// placement writes the worker of the target it took, and what the
-/// caller measured stands.
+/// With `Outcome::reported`, the caller supplies measurements. The placement names the worker.
 #[test]
 fn a_placement_ends_under_an_outcome_that_names_no_worker() {
     let (engine, _, ends) = hearing_ends();
@@ -1024,11 +965,6 @@ fn a_placement_ends_under_an_outcome_that_names_no_worker() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A word of a lease is told where a stage takes it and to nobody
-/// where none does. One request is sent and completed and one is given
-/// up unsent: a document whose one stage takes one kind of word hears
-/// that kind of the two leases and no other. A completion and a release
-/// are told apart.
 #[test]
 fn a_word_no_stage_takes_is_told_to_nobody() {
     let told_of = |kind: EventKind| {
@@ -1041,10 +977,6 @@ fn a_word_no_stage_takes_is_told_to_nobody() {
     assert_eq!(told_of(EventKind::Released), ["released"]);
 }
 
-/// A stage of a host's own build that says it needs the lifecycle's
-/// calls and names no word of its own is told every word on a lease:
-/// the issue, the dispatch and the completion of a request sent, and
-/// the issue and the release of one given up.
 #[test]
 fn a_stage_that_needs_the_calls_and_names_no_word_is_told_each() {
     let heard = Heard::default();
@@ -1069,13 +1001,10 @@ fn a_stage_that_needs_the_calls_and_names_no_word_is_told_each() {
     );
 }
 
-/// [`Hears`] as a stage that panics at one word of a lease, the kind it
-/// names, and keeps each other word.
 #[derive(Debug)]
 struct StopsAt(Hears, EventKind);
 
 impl StopsAt {
-    /// Panics where `word` is the stage's own.
     fn stop(&self, word: EventKind) {
         assert!(self.1 != word, "this stage panics at that word");
     }
@@ -1141,9 +1070,6 @@ impl Picker for StopsAt {
     }
 }
 
-/// What [`told`] reads of an engine whose stage panics at `word`, with
-/// `unheard` held panics counted and no fault. The stage's picker
-/// places by itself where `alone`.
 fn told_past(word: EventKind, alone: bool, unheard: u64) -> Vec<&'static str> {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -1159,21 +1085,10 @@ fn told_past(word: EventKind, alone: bool, unheard: u64) -> Vec<&'static str> {
     told(&engine, &heard, unheard)
 }
 
-/// A stage that panics at a first decision's issue is held and counted
-/// with the words a stage did not hear, on the whole pass and on the
-/// short path of a picker that places by itself. The decision answers
-/// its pick and its lease, so the guard tells the lease's dispatch and
-/// its end as any lease's: of a request sent and one given up, the
-/// stage hears every word but the two issues. Before, each request was
-/// answered a fault.
-///
-/// The classic pass tells a policy nothing where a pick is issued: it
-/// asks the policy for one pick
-/// (`model_gateway/src/routers/common/placement.rs:1391`).
+/// The classic gateway asks for a pick without notifying the policy of lease issue.
 #[test]
 fn a_stage_that_panics_at_a_first_issue_costs_the_request_nothing() {
     for alone in [false, true] {
-        // The two held panics alone are counted.
         assert_eq!(
             told_past(EventKind::Issued, alone, 2),
             ["dispatched", "completed", "released"],
@@ -1182,10 +1097,6 @@ fn a_stage_that_panics_at_a_first_issue_costs_the_request_nothing() {
     }
 }
 
-/// A stage that panics at a later word of a lease is held under the
-/// same catch and counted the same way, as before this catch was the
-/// issue's too: the request goes on, and the stage hears every other
-/// word of the request sent and of the one given up.
 #[test]
 fn a_stage_that_panics_at_a_later_word_of_a_lease_is_held_and_counted() {
     let past = |word| told_past(word, false, 1);
@@ -1203,7 +1114,6 @@ fn a_stage_that_panics_at_a_later_word_of_a_lease_is_held_and_counted() {
     );
 }
 
-/// A decision that panics costs its request alone and is counted.
 #[test]
 fn a_decision_that_panics_is_refused_and_counted() {
     let (engine, heard) = hearing(true);
@@ -1222,9 +1132,7 @@ fn a_decision_that_panics_is_refused_and_counted() {
     assert!(heard.lock().is_empty());
 }
 
-/// A worker that joins or leaves is told to the document's stages under
-/// the id a decision names it by, in the order its host says the two. A
-/// stage that panics at the word is held and counted: the call returns.
+/// Join and leave events must preserve host order and use the same worker IDs as decisions.
 #[test]
 fn a_worker_that_joins_or_leaves_is_told_to_the_documents_stages() {
     let list = pool(2);

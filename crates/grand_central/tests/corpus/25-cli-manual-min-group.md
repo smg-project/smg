@@ -21,14 +21,16 @@ profiles:
     filter: [healthy, not-overloaded, not-tried]
     score: []
     pick: manual
+sessions:
+  manual:
+    sticky_header: x-smg-routing-key
+    ttl_s: 3600
+    sweep_s: 30
+    assignment: min_group
+    inflight_cap: 65535
+    issue_session_id: false
 bindings:
   - match: { model: "*" }
     profile: manual
-    sessions:
-      sticky_header: x-smg-routing-key
-      ttl_s: 3600
-      sweep_s: 30
-      assignment: min_group
-      inflight_cap: 65535
-      issue_session_id: false
+    sessions: manual
 ```

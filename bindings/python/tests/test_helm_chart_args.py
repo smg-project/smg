@@ -149,8 +149,13 @@ def test_oracle_variables_are_read_by_the_launcher(monkeypatch):
     )
 
 
-def helm_template(settings: tuple[str, ...], files: tuple[Path, ...] = (), chart: Path = CHART):
-    command = ["helm", "template", "smg", str(chart), "--kube-version", KUBE_VERSION]
+def helm_template(
+    settings: tuple[str, ...],
+    files: tuple[Path, ...] = (),
+    chart: Path = CHART,
+    release: str = "smg",
+):
+    command = ["helm", "template", release, str(chart), "--kube-version", KUBE_VERSION]
     # Pinned so the render never follows the kube context (in a cluster, the pod's own namespace).
     command += ["--namespace", "default"]
     for file in files:
@@ -753,11 +758,35 @@ def test_mesh_without_peer_urls_keeps_finding_its_peers_through_kubernetes():
             "app.kubernetes.io/component=worker",
             "--router-selector",
             "app.kubernetes.io/component=router",
+            "app.kubernetes.io/instance=smg",
             "--service-discovery-namespace",
             "default",
         ],
     )
     assert "--discovery-provider" not in args
+
+
+@needs_helm
+def test_mesh_without_peer_urls_finds_the_routers_of_its_own_release():
+    """The release is named apart from the chart, so the selector's
+    instance is the release's name and not the chart's."""
+    completed = helm_template(MESH, release="east")
+    assert completed.returncode == 0, completed.stderr
+    (router,) = [
+        document
+        for document in yaml.safe_load_all(completed.stdout)
+        if document and document["kind"] == "StatefulSet"
+    ]
+    assert router["metadata"]["name"] == "east-smg-router"
+    pod = router["spec"]["template"]
+    # The release's own routers only, not another release's in the namespace.
+    selector = launcher_args(pod["spec"]["containers"][0]["args"]).router_selector
+    assert selector == {
+        "app.kubernetes.io/component": "router",
+        "app.kubernetes.io/instance": "east",
+    }
+    # Every router pod of the release carries what the selector names.
+    assert selector.items() <= pod["metadata"]["labels"].items()
 
 
 @needs_helm

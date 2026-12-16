@@ -120,6 +120,42 @@ async fn leases_before_expiry(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_lone_controller_issues_new_lease_ids() {
+    const GATEWAY: &str = "fleet-restart";
+    let case = async {
+        let (first, link) = Box::pin(linked_fleet(GATEWAY, 1))
+            .await
+            .expect("a ready fleet");
+        let held = linked_pick(&link, ask(b"before restart"))
+            .await
+            .expect("a lease from the first run");
+        assert_eq!(first.leases(GATEWAY), 1);
+        drop(link);
+        first.stop().await.expect("a clean stop");
+
+        let (second, link) = Box::pin(linked_fleet(GATEWAY, 1))
+            .await
+            .expect("a ready fleet after restart");
+        for n in 0..2 {
+            let fresh = linked_pick(&link, nth("after restart", n))
+                .await
+                .expect("a lease from the restarted controller");
+            assert!(
+                fresh.id > held.id,
+                "old lease {}, new lease {}",
+                held.id,
+                fresh.id
+            );
+        }
+        drop(link);
+        second.stop().await.expect("a clean stop");
+    };
+    tokio::time::timeout(CASE, case)
+        .await
+        .expect("the case ends inside its outer bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_link_answers_sixty_four_asks_and_reports_the_end_of_each_lease() {
     const GATEWAY: &str = "fleet-link";
     let case = async {
@@ -442,7 +478,7 @@ async fn a_handle_over_a_link_ends_a_lease_its_alternate_served() {
 
 /// A request that names its worker is answered that worker over a link, by
 /// the number its host states at the door's ask. Under the stock hash ring
-/// document, whose binding names a target source, each number of a fleet of
+/// document, whose view names a target source, each number of a fleet of
 /// three is answered one worker and no alternate, the same at each ask
 /// whatever the request's id, and the three numbers are answered the three
 /// workers in the order they registered. A number past the fleet and a text

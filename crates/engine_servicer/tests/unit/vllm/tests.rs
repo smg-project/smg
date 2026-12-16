@@ -49,7 +49,7 @@ use zip::{CompressionMethod, ZipArchive};
 
 use super::*;
 use crate::{
-    kv_events,
+    kv_events::{self, KvEventRelay},
     testing::{
         assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
         next_batch, reported_alive, servicer_config, Bounded,
@@ -295,6 +295,16 @@ async fn harness_with(
     started(dir, handshake, config, tokenizer).await
 }
 
+/// The mock engine's handshake, naming a vLLM release before the cap on
+/// distinct stop ids, so no test reads the `VLLM_MAX_STOP_TOKEN_IDS` of the
+/// shell that runs it.
+fn ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: "0.33.0".to_string(),
+        ..default_ready_response()
+    }
+}
+
 /// The servicer started on `config` (with `tokenizer` when a test brings
 /// its own), one mock engine handshaken on `handshake` and waited for, the
 /// client connected: the single-engine harness [`harness_with`] and
@@ -310,13 +320,9 @@ async fn started(
         None => VllmServicerServer::start(config),
     }
     .expect("servicer starts");
-    let engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .await
-    .expect("mock engine handshake");
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+        .await
+        .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
     let client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let (engine_in, engine_out) = engine.split();
@@ -344,7 +350,7 @@ async fn two_rank_harness(model: VllmModelInfo) -> (Harness, MockEngineInput, Mo
             EngineId::from_engine_index(index),
             EngineCoreReadyResponse {
                 data_parallel_rank: index,
-                ..default_ready_response()
+                ..ready_response()
             },
         )
     };
@@ -404,6 +410,54 @@ fn generate_request(id: &str, stream: bool, stop: Vec<String>) -> vllm::Generate
         }),
         stream,
         ..Default::default()
+    }
+}
+
+/// `VLLM_MAX_STOP_TOKEN_IDS` is read as a count, lowered or raised, on a
+/// connection the cap holds on. Unset, the client keeps vLLM's default. A
+/// value that is not a count fails the connection. Before 0.35 the engine
+/// does not read the variable, so neither does the servicer.
+#[test]
+fn vllm_max_stop_token_ids_is_read_as_a_count() {
+    for (capped, value, max) in [
+        (true, None, Some(None)),
+        (true, Some("64"), Some(Some(64))),
+        (true, Some(" 256\n"), Some(Some(256))),
+        (true, Some("1_000"), Some(Some(1000))),
+        (true, Some("many"), None),
+        (true, Some("-1"), None),
+        (false, Some("-1"), Some(None)),
+        (false, Some(""), Some(None)),
+    ] {
+        assert_eq!(
+            max_stop_token_ids(capped, value).ok(),
+            max,
+            "{capped} {value:?}"
+        );
+    }
+    assert_eq!(
+        max_stop_token_ids(true, Some("-1")),
+        Err(r#"VLLM_MAX_STOP_TOKEN_IDS="-1" is not a count of stop token ids"#.to_string())
+    );
+}
+
+/// Only the ranks this process launched take its cap: those the launcher
+/// counted, or where it counted none, every rank unless the link crosses hosts.
+#[test]
+fn only_the_ranks_launched_here_take_this_processs_stop_id_cap() {
+    use EndpointLocality::{CrossHostTcp, LoopbackTcp, SameHost};
+    for (locality, data_parallel_size_local, launched_here) in [
+        (SameHost, None, None),
+        (LoopbackTcp, None, None),
+        (CrossHostTcp, None, Some(0)),
+        (CrossHostTcp, Some(2), Some(2)),
+        (SameHost, Some(2), Some(2)),
+    ] {
+        assert_eq!(
+            ranks_launched_here(locality, data_parallel_size_local),
+            launched_here,
+            "{locality:?} {data_parallel_size_local:?}"
+        );
     }
 }
 
@@ -655,13 +709,9 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     assert_eq!(status, ServingStatus::NotServing as i32);
     assert!(!server.engine_ready());
 
-    let _engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .await
-    .expect("mock engine handshake");
+    let _engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+        .await
+        .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
 
     let after = client
@@ -801,7 +851,7 @@ async fn streams_chunks_then_a_cumulative_complete() {
     assert!((loads.loads[0].token_usage - 0.25).abs() < 1e-9);
     assert_eq!(
         loads.loads[0].max_running_requests,
-        i32::try_from(default_ready_response().max_num_seqs).unwrap()
+        i32::try_from(ready_response().max_num_seqs).unwrap()
     );
 
     h.engine_out
@@ -2390,7 +2440,7 @@ async fn info_rpcs_report_config_and_handshake_facts() {
         .await
         .unwrap()
         .into_inner();
-    let ready = default_ready_response();
+    let ready = ready_response();
     assert_eq!(server.server_type, SERVER_TYPE);
     assert_eq!(server.data_parallel_size, 1);
     assert_eq!(server.block_size, i32::try_from(ready.block_size).unwrap());
@@ -2448,7 +2498,7 @@ async fn info_rpcs_report_config_and_handshake_facts() {
 /// the selected model dtype, including the handshake fallback.
 #[tokio::test]
 async fn server_info_filters_encoder_dtype_without_changing_model_dtype() {
-    let handshake_dtype = default_ready_response().dtype.as_str().to_string();
+    let handshake_dtype = ready_response().dtype.as_str().to_string();
     for (dtype, expected) in [
         ("torch.bfloat16", "bfloat16"),
         ("torch.float16", "float16"),
@@ -5286,7 +5336,7 @@ async fn a_slow_engine_stays_linked_while_the_launcher_reports_it_alive() {
     assert!(!server.engine_ready());
 
     let engine = loading
-        .ready(default_ready_response())
+        .ready(ready_response())
         .bounded()
         .await
         .expect("READY and registration accepted");
@@ -5824,13 +5874,9 @@ async fn the_configured_silence_bound_and_prefill_allowance_reach_the_engine_lin
     config.servicer.engine_silence_timeout = window;
     config.servicer.engine_prefill_tokens_per_sec = 1;
     let server = VllmServicerServer::start(config).unwrap();
-    let engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .await
-    .expect("mock engine handshake");
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+        .await
+        .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
     let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let (mut engine_in, _engine_out) = engine.split();
@@ -6543,13 +6589,9 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
         0.0
     );
     assert!(sample(&body, "smg_servicer_start_time_seconds", "wire=\"vllm\"") > 1.0e9);
-    let engine = connect_to_frontend(
-        &handshake,
-        EngineId::from_engine_index(0),
-        default_ready_response(),
-    )
-    .await
-    .expect("mock engine handshake");
+    let engine = connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready_response())
+        .await
+        .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
     let body = scrape(&server);
     assert_eq!(
@@ -6736,7 +6778,7 @@ async fn server_info_and_the_zero_filled_loads_count_the_connected_ranks() {
     let mut model = model_info();
     model.data_parallel_size = 2;
     let (mut h, _rank1_in, _rank1_out) = two_rank_harness(model).await;
-    assert_eq!(default_ready_response().data_parallel_size, 1);
+    assert_eq!(ready_response().data_parallel_size, 1);
 
     let server = h
         .client
@@ -6892,7 +6934,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(kv_cfg(ep, topic)),
-                ..default_ready_response()
+                ..ready_response()
             },
         )
     };
@@ -7121,7 +7163,7 @@ async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_r
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(kv_cfg(ep)),
-                ..default_ready_response()
+                ..ready_response()
             },
         )
     };
@@ -7198,7 +7240,7 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
             data_parallel_size: 1,
             data_parallel_rank: 0,
             kv_events_config: None,
-            ..default_ready_response()
+            ..ready_response()
         },
     )
     .await
@@ -7278,7 +7320,7 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched_and_drops_replaced
                     max_queue_size: 1000,
                     topic: "handshake-topic".to_string(),
                 }),
-                ..default_ready_response()
+                ..ready_response()
             },
         )
     };

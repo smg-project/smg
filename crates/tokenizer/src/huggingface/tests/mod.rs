@@ -12,7 +12,7 @@ use crate::{
     chat_template::ChatTemplateParams,
     encode_path::EncodePath,
     encoders::deepseek_v32::ThinkingMode,
-    traits::{Decoder as _, Encoder as _, Tokenizer as _},
+    traits::{ChatRenderer, Decoder as _, Encoder as _, Tokenizer as _},
     HuggingFaceTokenizer,
 };
 
@@ -889,12 +889,14 @@ fn settling_a_normalized_tie_keeps_decoding_and_leaves_other_vocabularies_alone(
     );
 }
 
-/// The DeepSeek V4 encoder port stands in for the encoder module those
-/// checkpoints ship in place of a chat template. A checkpoint of the
-/// architecture that ships a template of its own renders through the
-/// template, as the engine's own renderer does.
+/// The architecture alone picks the renderer, as vLLM's and SGLang's servers
+/// pick it: a DeepSeek V4 checkpoint renders with the V4 encoder even when it
+/// ships a chat template of its own (`HuggingFaceTB/nanowhale-100m` writes
+/// DeepSeek-V3's turns there), and the operator renders through the template
+/// by choosing [`ChatRenderer::Template`]. Before, a template's presence alone
+/// switched the checkpoint to it.
 #[test]
-fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
+fn a_v4_architecture_checkpoint_renders_with_the_encoder_unless_the_template_is_chosen() {
     let temp = TempDir::new().unwrap();
     let tokenizer_path = temp.path().join("tokenizer.json");
     fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
@@ -904,30 +906,126 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
             .to_string(),
     )
     .unwrap();
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), false),
-        Renderer::DeepseekV4
-    ));
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), true),
-        Renderer::Jinja
-    ));
+    for has_template in [false, true] {
+        assert!(matches!(
+            detect_renderer_from_config(temp.path(), has_template),
+            Renderer::DeepseekV4
+        ));
+    }
 
     fs::write(
         temp.path().join("chat_template.jinja"),
         "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}",
     )
     .unwrap();
-    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-    assert_eq!(
+    let render = |tokenizer: &HuggingFaceTokenizer| {
         tokenizer
             .apply_chat_template(
                 &[json!({"role": "user", "content": "Hi"})],
-                ChatTemplateParams::default()
+                ChatTemplateParams::default(),
             )
-            .unwrap(),
-        "<user>Hi"
-    );
+            .unwrap()
+    };
+    let mut tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    let encoded = render(&tokenizer);
+    assert!(encoded.contains("<｜User｜>Hi"), "{encoded}");
+    tokenizer
+        .select_chat_renderer(ChatRenderer::Template)
+        .unwrap();
+    assert_eq!(render(&tokenizer), "<user>Hi");
+}
+
+/// A replacement chat template on a GLM-5.3 checkpoint follows the chat
+/// renderer choice. Under `encoder` the checkpoint keeps GLM-5.3's encoder:
+/// a replacement that is not GLM-5.3's template is refused and the template
+/// and renderer in force stay, while GLM-5.3's own template is taken. Under
+/// `template` even GLM-5.3's own template renders through Jinja. Under
+/// `auto` the replacement picks the renderer, as the load's template does.
+#[test]
+fn a_glm53_replacement_template_follows_the_chat_renderer_choice() {
+    const GLM53: &str = include_str!("../../../tests/fixtures/glm53/chat_template.jinja");
+    const PLAIN: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}";
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        json!({"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("chat_template.jinja"), GLM53).unwrap();
+    let load = || HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    let render = |tokenizer: &HuggingFaceTokenizer| {
+        tokenizer
+            .apply_chat_template(
+                &[json!({"role": "user", "content": "Hi"})],
+                ChatTemplateParams::default(),
+            )
+            .unwrap()
+    };
+
+    let mut tokenizer = load();
+    tokenizer
+        .select_chat_renderer(ChatRenderer::Encoder)
+        .unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+    let error = tokenizer.set_chat_template(PLAIN.into()).unwrap_err();
+    assert!(error.to_string().contains("not GLM-5.3's"), "{error}");
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+    assert_ne!(render(&tokenizer), "<user>Hi");
+    tokenizer.set_chat_template(GLM53.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+
+    let mut tokenizer = load();
+    tokenizer
+        .select_chat_renderer(ChatRenderer::Template)
+        .unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Jinja));
+    tokenizer.set_chat_template(GLM53.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Jinja));
+
+    let mut tokenizer = load();
+    tokenizer.set_chat_template(PLAIN.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Jinja));
+    assert_eq!(render(&tokenizer), "<user>Hi");
+    tokenizer.set_chat_template(GLM53.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+}
+
+/// `template` refuses at load a checkpoint whose configuration names only a
+/// `tool_use` template: a request without tools would have no template to
+/// render through. With a default template beside it, the choice stands.
+#[test]
+fn the_template_choice_refuses_a_checkpoint_with_only_a_tool_use_template() {
+    for (templates, refused) in [
+        (json!([{"name": "tool_use", "template": "tools"}]), true),
+        (
+            json!([
+                {"name": "default", "template": "plain"},
+                {"name": "tool_use", "template": "tools"}
+            ]),
+            false,
+        ),
+    ] {
+        let temp = TempDir::new().unwrap();
+        let tokenizer_path = temp.path().join("tokenizer.json");
+        fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+        fs::write(
+            temp.path().join("tokenizer_config.json"),
+            json!({"chat_template": templates}).to_string(),
+        )
+        .unwrap();
+        let mut tokenizer =
+            HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+        let chosen = tokenizer.select_chat_renderer(ChatRenderer::Template);
+        assert_eq!(chosen.is_err(), refused, "{templates}: {chosen:?}");
+        if let Err(err) = chosen {
+            assert!(
+                err.to_string().contains("for a request without tools"),
+                "{err}"
+            );
+        }
+    }
 }
 
 /// The loader reads a configuration's named templates: `default` renders

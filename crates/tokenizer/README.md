@@ -201,6 +201,27 @@ gateway's request schema.
 - The tokenizer wrapper stores both the template string and its detected content format so callers
   can pre-transform message content correctly.
 
+### Encoder or template (`ChatRenderer`, `--chat-renderer`)
+
+Where the tokenizer has a port of a model's own prompt encoder (DeepSeek V3.2, V4 and V4.1,
+Kimi K2.5 and K3, Inkling2, GLM-5.3), `config.json`'s architecture selects it, whatever chat
+template the checkpoint ships or the operator gives: for DeepSeek's checkpoints that is the
+prompt DeepSeek's API serves. GLM-5.3 is the exception: its encoder is selected only while the
+active template is GLM-5.3's own, so under `auto` a `--chat-template` of another kind renders a
+GLM-5.3 checkpoint through that template. Kimi K2.5's encoder wraps the request's tools and
+renders through the chat template, so it needs one. `Tokenizer::select_chat_renderer` changes
+the selection once, right after the load, and the gateway calls it with `--chat-renderer`:
+
+| Choice | Renders with |
+|---|---|
+| `auto` (default) | the model's encoder where the tokenizer has one, the chat template otherwise |
+| `encoder` | the model's encoder; a checkpoint without one is refused at load |
+| `template` | the Jinja chat template (`--chat-template` or the checkpoint's); a checkpoint without one is refused at load |
+
+A DeepSeek V4-architecture checkpoint that ships a template of its own (`HuggingFaceTB/nanowhale-100m`
+writes DeepSeek-V3's turns there) renders with the V4 encoder under `auto`, as vLLM's and SGLang's
+servers render it, and the load logs a warning naming `--chat-renderer template`.
+
 ### Python chat renderer fallback
 
 For text requests to `/v1/chat/completions`, SMG selects the renderer when
@@ -257,7 +278,7 @@ cargo test -p llm-tokenizer --lib python_chat
 Run the portable offline regression with Transformers installed.
 
 ```sh
-cargo test -p smg --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
+cargo test -p smg-gateway-tests --test grpc_tests python_chat_renderer -- --include-ignored --skip local_checkpoint_matches_direct_python_render
 ```
 
 Set `SMG_TEST_PYTHON_CHAT_CHECKPOINT` to a local checkpoint and drop the skip
@@ -376,7 +397,10 @@ adapter per implementation, so every implementation runs the same cells on the s
   the reference's time divided by SMG's, minus one: positive means SMG is faster.
 - **decode**: a full decode of 2,048 ids of a 32k-token text (30 repetitions); the same ids stepped through one
   `Sequence` (incremental decode and the latency of the first delta); 64 interleaved streams of 256 steps (the step
-  and the first delta as wall time).
+  and the first delta as wall time). The incremental decode figures below (the 1.16.0 run) were measured with the
+  clock read around every step inside the timed stream, so each implementation's figure holds two clock reads, a
+  conversion and a push per token on top of the stream's cost, and that column's margins and changes read closer
+  to zero than the streams' own; the harness has since timed the stream whole (`benches/compare/README.md`).
 - **batch**: the first 1,000 texts of the parity corpus through `encode_batch` on one thread.
 - **load and memory**: one process per implementation and family: the load time and the resident memory after it, the
   high-water mark after one encode of a 1M-token text, and the resident memory per thread with 64 threads alive: its

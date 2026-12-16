@@ -194,6 +194,10 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
   A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
 
+- For the count of gateways that a controller's frames state, either order of an upgrade is safe.
+  A gateway older than the field reads past it.
+  A controller older than the field writes none on its `Welcome`, and its gateway is one host alone from there, whatever it held.
+
 - A gateway can keep one current session.
 
 - A `Hello` veto count must match the list.
@@ -238,6 +242,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A replace or an upsert that is taken over a draining row is the URL's next incarnation, whatever its facts.
   A drain ends with the registration it named, and only a patch or a second drain keeps it.
+
+- An incarnation packs the leader's 31-bit term above a 33-bit count.
+  Each term starts counting from the run's random base below 2^32.
+  Only new registrations and replacements spend counts.
+  Restoring a membership epoch or changing status or overload leaves the count alone.
+
+- A registration reserves a count for each new or replaced rank before writing any row.
+  The reservation and the writes use the same comparison of each rank's facts.
+  If the counts would exceed 2^33 minus one, the controller returns `RESOURCE_EXHAUSTED` and leaves every rank unchanged.
 
 ### Watches and snapshots
 
@@ -336,6 +349,68 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - History gaps require a snapshot.
 
 - The leader can release a stalled restore after 60 seconds.
+
+- At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
+  These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.
+
+- The first check can take up to 1 s to see the last renewal.
+  The standby waits 3 s from that check, plus two renew periods (2 s) if unsynced.
+  It measures the wait between the ends of lease reads.
+
+- A stream that breaks when the leader dies keeps the standby's last frame, so the 4 s bound holds while that frame is within the sync bound.
+  Losing sync during the wait keeps the same first check as its starting point.
+  Regaining sync restores eligibility for the shorter wait.
+
+- A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
+  So does a new stream whose first batch shows the standby behind the head.
+
+- A stream that only ends or times out keeps the last frame until the sync bound lapses.
+
+- After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
+  A new stream after a plain break resumes from the standby's place.
+
+- The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
+  Reads and readiness check its age now.
+  The election checks the current frame against the first sight of the unchanged lease record.
+
+- Each frame identifies the leader by holder, acquire stamp and term.
+  A partial identity or a change on the stream ends it.
+  A frame may arrive before the lease read that confirms it.
+
+- An older leader sends none of those fields.
+  The standby uses the holder and term it dialed.
+  Seeing that holder take the lease again invalidates the old stream too.
+
+- Older leaders can also omit the log head.
+  With no reported head outstanding, an applied batch or a completed restore counts as caught up.
+
+- A release records the original holder, term and acquire stamp, even when the leader raises the term on release.
+  All three must match the last acquisition the standby saw held for its frame to count.
+
+- An older release omits the original holder and term.
+  The standby loses sync on that release but can still honor a matching successor nomination.
+
+- A failed lease read, a holder under a regressed term or an unmatched release invalidates the match.
+  A release or missing record cannot establish it again.
+  A failed read keeps the stream and its place.
+
+- A missing record or an empty record at term zero leaves the last known holder as the reference.
+  A standby can still miss an acquisition if its record disappears between checks.
+
+- A synced standby can take an ordinary release at its first check.
+  An unsynced standby waits two extra renew periods, including on a restart with no running leader.
+  A release that states a remaining wait adds it to both times.
+
+- A matching `StepDown` nomination lets the named successor take the release immediately, even unsynced.
+  Other standbys that read the name check again after one renew period.
+  If unsynced, they wait two renew periods from their first sight of the release.
+
+- The name must match the acquisition the standby last saw held and its release.
+  An older leader names no acquisition, so the standby checks the dialed holder and term.
+  An older standby binds the name by the dialed term.
+
+- A first start with no lease record incurs no extra wait for sync.
+  With replication off, the election never adds a wait for sync.
 
 ### Statuses
 
@@ -457,13 +532,83 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - A row is restored by its id alone where it states no key, or one the controller lists no worker under.
   So is a row whose key's fingerprint two of the controller's workers share.
 
-- A controller that runs alone leads the same term at each start.
-  Where it decides on several threads, it counts its lease ids on behind the highest one it restored.
+- The clock counts whole seconds since 2026-01-01 at midnight UTC.
+  Each take reaches at least the starting second and exceeds every term the controller has seen, saved or accepted as a floor.
+  A controller cannot start past the last 31-bit term.
+
+- A lone controller rechecks its clock after locking any spec store and waits out each term's second before taking it.
+  Successive runs get distinct terms while the clock advances.
+  An initial wait of up to one second is silent.
+  Longer waits and retake waits warn once per term.
+
+- Controllers reject gateway and standby floors more than 65,536 above their term.
+  Lone and Kubernetes leaders refuse a floor above their term until its second passes.
+  They keep leading and spend no terms.
+  Each new high refused by the clock logs one warning with the first retry second.
+
+- A standby can follow a lower term.
+  Each shared take reaches at least the current second because a restored lease file or Kubernetes Lease can look unchanged.
+
+- A candidate takes above the current second if the record disappears, is emptied or falls below a term it saw stored.
+  It still waits for any holder to expire.
+
+- Only a lone controller waits for its clock.
+  A standby whose clock trails the last term still leads within the failover bounds above.
+
+- Two takes in one second, or a successor behind a faster clock, can put a shared term ahead of the clock.
+  A Kubernetes Lease lost then can repeat that term, so replace a Lease only as described below.
+
+- An election never publishes a stored term outside the 31-bit range.
+  A controller using a lease file checks both files and durably saves its term in `<lease-file>.term` before leading.
+  A retry saves the term before refreshing the lease so a standby can take over if the save keeps failing.
+
+- A file elector without a separate term file must confirm the directory sync before leading.
+  A retry confirms a visible take before moving its renewal time.
+
+- Keep `<lease-file>.term` when restoring the lease.
+  It records the term and the latest renewal time.
+  A holder checks the term before renewing and both files before extending its lead.
+  If the term is missing or unreadable, the holder stops renewing.
+
+- A restored lease can hide a later renewal, and a gateway floor can raise a release's term.
+  A standby checks the expired renewal or the releasing holder's original term against the saved record.
+  A mismatch or a pending take costs one renewal deadline before leading.
+
+- A standby that cannot read the saved term, or last saw a lower take held, counts as unsynced.
+  The unreadable file also fails its election step.
+  A nomination it matched before the failure still waives its wait.
+
+- Before replacing a Kubernetes Lease or restoring both files, stop every replica and save the highest term separately.
+  Set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on every replacement, or set `ElectionConfig.last_shared_term` in an embedded controller.
+  Each new take exceeds the saved term even if the clock lags.
+
+- Upgrade all controllers and gateways together.
+  A controller with 24 term bits cannot lead at term 16,777,216 or higher.
+  The two builds also split a worker's `incarnation` at different bits.
+
+- To roll back, drain requests and stop all gateways and controllers.
+  Remove the lease file or recreate the Kubernetes Lease empty before starting the older controllers.
+  Restart every gateway to clear its term floor, even with a lone controller.
+
+- Turning off election in Helm deletes the Lease.
+  First scale the Deployment to zero and wait for all replicas to stop.
+  Save the final term from the Lease's `smg.policy/term` annotation.
+  The `leaseTransitions` field counts acquisitions after the first, regardless of term jumps.
+
+- For a lease file, stop all replicas and save the higher `term` from the lease and its `.term` file.
+
+- When disabling election, set `SMG_GRAND_CENTRAL_LAST_SHARED_TERM` on the lone controller to that saved decimal term.
+  In Helm, pass it as a string through `grandCentral.extraEnv`.
+  A lone controller refuses to start until its clock passes that term.
+
+- A lone controller without that setting cannot detect the switch.
+  Skipping the handoff can reuse an id a gateway still holds.
+
+- A controller started anew counts its lease ids from the first of its new term.
+
+- Where a controller decides on several threads, it counts its lease ids on behind the highest one it restored.
 
 - So one listed id can bring that count to the last quarter of a term's ids, where a leader hands its term over once.
-
-- A controller started anew that restored no lease counts its lease ids from the first again, and so does one that decides on one thread.
-  So it can hand a gateway an id that the gateway still holds from the run before, and that it did not restore.
 
 - A replica that does not lead reads no page.
   It answers `NotLeader` where a page is owed.
@@ -507,7 +652,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
   Without the word, no side is released.
 
-- At that word the controller first drops each ticket that it holds of that gateway, so the room that a release frees goes to a request that waits.
+- At that word the controller first drops each ticket that it holds of that gateway, so the capacity that a release frees goes to a request that waits.
 
 - A session that a newer one replaced drops no ticket and releases nothing more by the word.
   It asks ahead of the drop and of each release, so it ends no ticket and no lease of the newer one.
@@ -584,13 +729,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
 
-- The pin ends as a key of the shortest idle time among the spec's sessions rules does.
+- The pin ends as a key of the shortest idle time among the sessions rules that the spec's bindings name does.
   That is the rule's next sweep once the time has run out, counted from that read.
 
 - A pin past that end is not restored, and a key of a longer rule can be forgotten early.
 
 - Where no rule states an idle time the pin has no end.
-  Under a spec with no sessions rule no pin is restored.
+  Under a spec whose bindings name no sessions rule no pin is restored.
 
 - The first decision that reads the key renews it under its own rule.
 
@@ -706,14 +851,23 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The controller checks the file at startup.
 
-- The watch polls after one second and reads a changed identity after two matching looks.
+- The watch reads a changed identity after two matching looks, one second apart.
+
+- A controller is woken by the file system's change notices, and looks every 30 seconds besides.
+  Under a shared lease it also looks when it starts to lead.
+  Where the file's directory cannot be watched, it looks every second.
 
 - A rejected update leaves the running generation in place.
   It is logged and counted once per settled file state for each take of the lead.
 
+- A read that fails on a file that stands, as when no file descriptor is left, is no state of the file.
+  A leader counts the same error on one state once per lead; a standby counts none.
+  Both read the file again each second until a read works.
+
 - Unchanged specs count as neither apply nor rejection.
 
 - A fast same-size edit can escape detection if the file identity does not move.
+  The limit is the identity's, with change notices or without: a notice wakes a look and adds no word of its own.
   An update that stays unstable can be rejected.
 
 ### From a spec store
@@ -721,7 +875,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - `--spec-store` uses an existing directory with a lock and support for hard links.
   It runs with a process-local lease.
 
-- Startup loads the newest file, or starts with no spec in an empty store.
+- Startup loads the newest file that runs, or starts with no spec in an empty store.
   An empty store can report ready.
   Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
 
@@ -731,7 +885,34 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - As a rule startup runs the newest file under the number in its name.
   It does so also where the host's store already runs that spec under a lower number.
-  Where the newest file does not run, the spec store is not bound, and no older file is tried.
+
+- Where newer files do not run, startup runs the newest one that does: so a spec an older build stored under a looser rule stops no start.
+  A file does not run where this build cannot parse it, or its validator refuses it.
+
+- Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
+
+- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
+  It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
+
+- A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
+  A link under a file's name is not followed, and only a regular file is read.
+
+- After the start, the running spec is the file it applied: its number, digest and bytes.
+  Where the host's store runs a higher number already, the start is refused.
+
+- A refused file stays on file, and the read call answers its bytes as stored.
+  Where this build cannot parse them, as for an unknown key, the answer has no digest and no mode.
+
+- The read call refuses a file over the size bound, by that bound.
+
+- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
+
+- Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
+
+- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
+  The running spec applied again is no change, and is answered, as is an audit that composes it again.
+
+- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
 
 **A generation the store refuses behind its write.**
 
@@ -739,13 +920,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - The store tries to remove that file again before its next write.
 
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest.
+- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
 
 ### Generation numbers
 
 - A zero or omitted number starts at 1 and increments on change.
   A file can claim a higher number.
-  Behind the largest number a `u64` holds, a change that states none is refused.
+  Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
 - Enforce through the store takes the next number.
 
@@ -802,7 +983,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 - A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
 
-- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name.
+- The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
 - A binding takes a shadow where its audited profile states something else than its standing one.
@@ -894,13 +1075,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
 
 - A standby holds its own file as stood where the file is the audit's base, under no number or a lower one.
-  Its take then reads no file.
+  Its take then reads no file, and it reads no difference from its leader.
 
 - The base is the file with its bindings as written.
   A file of one profile is the base with its one binding written out, and with none.
-
-- A standby says nothing of its file while an audit stands, as at any time.
-  No status line, count or readiness word reads it.
 
 - A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
 
@@ -963,11 +1141,25 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 - It validates its own file at startup, and watches without applying it while following.
 
+- While its standby is synced it runs the leader's generation, and compares its file with it.
+  It compares at each file change, entered generation, start of its sync, and end of a restore's loss (below).
+  A difference warns once per generation, and again at the first sync after a lead.
+
+- `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
+  A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
+
+- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
+  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
+  Following a newer leader's place ends nothing.
+
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.
 
 - An unnumbered spec the standby never saw run can take effect on promotion even if its file is older.
   An explicit generation keeps a stale number from taking over.
+
+- A standby sees a file change when the file system tells it, and otherwise at its 30-second look.
+  A change that the file system does not tell, replaced within that time, is one the standby never saw run.
 
 - A controller that holds no spec decides nothing.
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
@@ -977,7 +1169,8 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 
 **A file lease on slow storage.**
 
-- A file lease's renewal is a synced write: the file is synced and renamed, and the directory's sync is best effort.
+- Each renewal syncs and renames the saved term file and the lease file.
+  Directory sync is best effort once the term is durable.
   With the default timings, a slow renewal can stop decisions, close sessions or lose the lease.
 
 - While each write of the lease takes longer than `--lease-renew-deadline-ms` and less than `--lease-duration-ms`, the controller that holds the lease keeps it, and no controller leads.
@@ -1125,8 +1318,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 - A profile keeps its stages where its name and its block are the same in both specs, and so are the spec's `signals` and its `view`.
 
-- One difference of the `view` keeps them too: another header list.
-  No stage is built from that list.
+- Changes confined to `view.headers` and `view.routing_key` keep the stages too.
+  The host reads both for the request.
 
 - A stage that reads a header by a place its host wrote is kept as it stands: it reads that place of the new list.
 
@@ -1240,7 +1433,8 @@ The validator refuses these, among others.
 
 - A binding's range with neither `min` nor `max`, or with `min` above `max`.
 
-- A binding that names no profile or an unknown one, or states its single profile both as `profile` and under `profiles`, and a plan's side left unnamed.
+- A binding that names no profile or an unknown one, or leaves a side unnamed.
+  The validator also refuses a map under `single` or one name under a plan with several sides.
 
 - No bindings at all in a spec of more than one profile.
   A spec of one profile and no binding binds it to every request that takes one worker, and to no other.
@@ -1272,6 +1466,8 @@ apiVersion: smg.policy/v1
 profiles:
   default:
     pick: random
+tenants:
+  acme: {}
 bindings:
   - match: { model: "*", tenant: acme }
     profile: default

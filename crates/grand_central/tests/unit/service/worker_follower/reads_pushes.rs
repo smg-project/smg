@@ -1,5 +1,4 @@
-//! A keeper's reader of the documents its controller pushes
-//! ([`LinkKeeper::read_pushes`]): the reader's life is the keeper's.
+//! The push reader belongs to its link's keeper. See [`LinkKeeper::read_pushes`].
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -22,6 +21,7 @@ use tokio::{
 
 use super::{
     framed, keeping, operator, quiet, settings, until, Leading, LinkKeeper, Serving, WAIT,
+    WELCOMED_AMONG,
 };
 use crate::{
     document::{
@@ -37,7 +37,6 @@ use crate::{
     store::{MemoryStore, StaleGeneration},
 };
 
-/// `document` as the stock stages validate it under the number 1.
 fn validated(document: &str) -> AppliedSpec {
     let mut read = Format::Yaml
         .read(document.as_bytes())
@@ -47,22 +46,18 @@ fn validated(document: &str) -> AppliedSpec {
         .expect("the stock stages hold it")
 }
 
-/// An engine under `document` for the life of the process, as a host's
-/// start answers one.
+/// Like the host, keep the engine alive for the process lifetime.
 pub(super) fn engine_under(document: &str) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(validated(document))))
 }
 
-/// The number and the digest of the document `engine` runs.
 fn runs(engine: &InProcess) -> (u64, Option<Digest>) {
     let spec = engine.spec();
     (spec.generation(), spec.digest())
 }
 
-/// A host's function that applies each document on `engine`. It holds a
-/// clone of `held` for as long as a reader keeps the function: the count
-/// falls to one where the reader's thread has ended, and where a call
-/// dropped the function unused.
+/// The callback holds a clone of `held` until the reader thread ends or the callback is
+/// dropped unused. Either way the test regains the sole reference.
 fn applying(
     engine: &'static InProcess,
     held: &Arc<()>,
@@ -74,8 +69,7 @@ fn applying(
     }
 }
 
-/// A keeper over a store of its own whose controller is never there: the
-/// address of a socket that listens to nobody, kept with the keeper.
+/// Keep the socket bound but idle to test a keeper with no listening controller.
 fn keeping_nobody() -> (LinkKeeper, TcpSocket) {
     let socket = TcpSocket::new_v4().unwrap();
     socket
@@ -86,15 +80,12 @@ fn keeping_nobody() -> (LinkKeeper, TcpSocket) {
     (keeper, socket)
 }
 
-/// A file that holds `document`, for a controller to run.
 pub(super) fn spec_file(document: &str) -> tempfile::NamedTempFile {
     let file = tempfile::NamedTempFile::new().expect("a policy file");
     std::fs::write(file.path(), document).expect("the document is written");
     file
 }
 
-/// The answer the test gateway gave where it took the controller's first
-/// document, as the controller's spec read call lists it.
 pub(super) fn taken() -> proto::GatewayAckRow {
     proto::GatewayAckRow {
         gateway_id: "test-gateway".to_owned(),
@@ -104,9 +95,7 @@ pub(super) fn taken() -> proto::GatewayAckRow {
     }
 }
 
-/// Asks `controller` for the answers its gateways gave its pushed
-/// documents until `wanted` reads them. A gateway has a row there while
-/// its session stands and it gave an answer.
+/// The controller lists a gateway's answer only while its session stands.
 pub(super) async fn answers(
     controller: &mut Serving,
     what: &str,
@@ -127,9 +116,8 @@ pub(super) async fn answers(
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-/// The lines this thread logs from here on, and what keeps them taken. A
-/// second subscriber stays registered beside the taker: with one alone a
-/// line is on or off by the thread that reaches it first.
+/// Keep both guards alive. With a single subscriber the first thread at a call site can
+/// determine whether this thread logs it.
 fn logged() -> (Logged, impl Sized) {
     let lines = Logged::default();
     let writer = lines.clone();
@@ -142,17 +130,12 @@ fn logged() -> (Logged, impl Sized) {
     (lines, (beside, taken))
 }
 
-/// How often `words` stand in the lines taken.
 fn said(lines: &Logged, words: &str) -> usize {
     let taken = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     taken.matches(words).count()
 }
 
-/// A keeper's reader puts the document its controller pushes in force on
-/// the host's engine, under that engine's next number, and the controller
-/// holds the gateway's answer. The stop returns once the reader's thread
-/// has ended: the host's function is dropped by then. The session ends
-/// with the keeper, and the controller lists no gateway.
+/// The engine uses its next generation. The gateway acknowledges the controller's generation.
 #[tokio::test]
 async fn a_keepers_reader_puts_a_pushed_document_in_force_and_answers_its_controller() {
     let file = spec_file(RANDOM);
@@ -187,8 +170,7 @@ async fn a_keepers_reader_puts_a_pushed_document_in_force_and_answers_its_contro
     controller.stop().await;
 }
 
-/// What a reader's function leaves where it is dropped, at the end of the
-/// reader's thread: whether the keeper's task stood then.
+/// Records whether the keeper task was still running when the reader dropped its callback.
 struct AtItsDrop {
     /// Closed once the keeper's task has ended.
     task: watch::Receiver<bool>,
@@ -201,13 +183,8 @@ impl Drop for AtItsDrop {
     }
 }
 
-/// A push whose function runs when the stop is called is not cut. The
-/// stop waits for it, the document is in force, and the answer rides the
-/// session to the controller. The reader ends ahead of the keeper's task:
-/// that task still stood where the reader's thread ended, so a session
-/// that ended under the push would have been dialed again for its answer.
-/// The session ends with the link's last clone, here the case's own, and
-/// the controller then lists no gateway.
+/// Stop waits for the current push while the keeper can still redial for its answer.
+/// Here the test's last link clone keeps the session open until dropped.
 #[tokio::test]
 async fn a_push_in_hand_at_the_stop_is_answered_ahead_of_the_sessions_end() {
     let file = spec_file(RANDOM);
@@ -229,7 +206,6 @@ async fn a_push_in_hand_at_the_stop_is_answered_ahead_of_the_sessions_end() {
         StageRegistry::builtin(),
         Vec::new(),
         move |_, spec| {
-            // The function says that it runs, and waits for the case's word.
             let (_at_its_drop, entered, released) = &kept;
             let _ = entered.send(());
             let _ = released.recv();
@@ -264,8 +240,7 @@ async fn a_push_in_hand_at_the_stop_is_answered_ahead_of_the_sessions_end() {
     controller.stop().await;
 }
 
-/// A keeper dropped unstopped ends its reader too, without the wait a stop
-/// makes: the reader's thread is told, and lets go of the host's function.
+/// Dropping the keeper signals the reader without waiting for it.
 #[tokio::test]
 async fn a_keeper_dropped_unstopped_ends_its_reader() {
     let (mut keeper, _socket) = keeping_nobody();
@@ -284,10 +259,8 @@ async fn a_keeper_dropped_unstopped_ends_its_reader() {
     until("the reader's end", || Arc::strong_count(&held) == 1).await;
 }
 
-/// A runtime that ends under a keeper that still stands is not held by the
-/// keeper's reader. A blocking thread cannot be aborted, and a runtime's
-/// end waits for each one: the reader's thread is told where the runtime
-/// drops the task that waits for it.
+/// The runtime waits for blocking threads it cannot abort. Dropping the task that waits for
+/// the reader must therefore signal the thread to exit.
 #[test]
 fn a_runtime_that_ends_under_a_standing_keeper_is_not_held_by_its_reader() {
     let runtime = Builder::new_multi_thread()
@@ -305,8 +278,7 @@ fn a_runtime_that_ends_under_a_standing_keeper_is_not_held_by_its_reader() {
             Vec::new(),
             applying(engine, &held),
         );
-        // The reader's thread is at its wait by the runtime's end: one
-        // that never started would hold nothing.
+        // Give the reader time to block. An unstarted reader would not hold up shutdown.
         time::sleep(Duration::from_millis(100)).await;
         (keeper, socket)
     });
@@ -323,9 +295,6 @@ fn a_runtime_that_ends_under_a_standing_keeper_is_not_held_by_its_reader() {
     drop(standing);
 }
 
-/// One reader a link: a second call starts no reader, drops its function
-/// unused and says so in one warning. The first reader stands until the
-/// keeper's stop.
 #[tokio::test]
 async fn a_second_call_starts_no_second_reader_and_drops_its_function_unused() {
     let (lines, _taken) = logged();
@@ -355,8 +324,6 @@ async fn a_second_call_starts_no_second_reader_and_drops_its_function_unused() {
     );
 }
 
-/// The frame of a leader's session that pushes `document` under
-/// `generation`.
 fn pushing(generation: u64, document: &str) -> proto::ControllerFrame {
     let push = proto::SpecPush {
         generation,
@@ -371,11 +338,7 @@ fn pushing(generation: u64, document: &str) -> proto::ControllerFrame {
     }
 }
 
-/// One run of a stop under a push that waits behind the one in hand, on
-/// the session of a leader played by hand. The leader pushes its next
-/// document while the host's function holds the first, the stop is
-/// called, and the function is let go. Answers how often the function ran
-/// by the stop's return, and what the engine runs then.
+/// Queue a second push while the first callback blocks. Signal stop before releasing it.
 async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
     let mut leader = Leading::start(|_| quiet()).await;
     let engine = engine_under(LEAST_LOAD);
@@ -396,9 +359,7 @@ async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
         StageRegistry::builtin(),
         Vec::new(),
         move |_, spec| {
-            // The function counts its calls, says that it runs, and waits
-            // for the case's word. A second call finds the word's sender
-            // gone and goes on at once.
+            // A second call would find the sender gone and return from `recv` immediately.
             let (calls, entered, released) = &kept;
             calls.fetch_add(1, Ordering::SeqCst);
             let _ = entered.send(());
@@ -412,8 +373,7 @@ async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
         .expect("the first push reaches the host's function")
         .expect("the reader holds the function");
 
-    // The leader's next document, pushed while the function holds the
-    // first: the case's own reader of the link sees it arrive.
+    // Observe the queued push independently of the blocked reader.
     push(2, LEAST_LOAD);
     let mut pushes = link.spec_pushes();
     let next = async {
@@ -427,7 +387,6 @@ async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
         .await
         .expect("the next push waits on the link");
 
-    // The stop is called, and its signal fired, ahead of the function's end.
     let mut stopping = pin!(keeper.stop());
     let waits = time::timeout(Duration::from_millis(10), &mut stopping).await;
     assert!(waits.is_err(), "the stop waits for the push in hand");
@@ -439,13 +398,8 @@ async fn a_stop_with_a_push_waiting() -> (usize, (u64, Option<Digest>)) {
     (calls.load(Ordering::SeqCst), runs(engine))
 }
 
-/// A push that waits behind the one in hand is not read at a stop: the
-/// stop returns behind the push in hand alone, the host's function ran
-/// once, and the engine runs the push in hand. The reader hands its thread
-/// back behind each push and looks at its stop first. A reader that hands
-/// its thread back and looks at either first by chance reads the push that
-/// waits at one stop in four, so the case stops thirty-two readers: such a
-/// reader passes one trial in ten thousand.
+/// Yield after each push and poll stop first. Random order after yielding would take the
+/// queued push about once in four stops and pass all 32 about once in 10,000 trials.
 #[tokio::test]
 async fn a_push_that_waits_behind_the_one_in_hand_is_not_read_at_a_stop() {
     let in_hand = (1, (2, validated(RANDOM).digest()));
@@ -458,10 +412,7 @@ async fn a_push_that_waits_behind_the_one_in_hand_is_not_read_at_a_stop() {
     }
 }
 
-/// A reader that ends by itself says so in one error line and is not
-/// started again. The host's function panics at the controller's push: the
-/// engine runs the document it ran, and the keeper's stop still returns
-/// and says nothing more.
+/// The keeper does not restart a reader that exits on its own.
 #[tokio::test]
 async fn a_function_that_panics_ends_the_reader_with_one_error_line() {
     let (lines, _taken) = logged();
@@ -486,9 +437,6 @@ async fn a_function_that_panics_ends_the_reader_with_one_error_line() {
     controller.stop().await;
 }
 
-/// A function that panics under a stop is said too, once: the stop waits
-/// for the push in hand, and returns behind one warning that the reader
-/// did not end clean.
 #[tokio::test]
 async fn a_function_that_panics_under_a_stop_is_said_in_one_warning() {
     let (lines, _taken) = logged();
@@ -524,4 +472,84 @@ async fn a_function_that_panics_under_a_stop_is_said_in_one_warning() {
         "and no line of a reader that ended by itself"
     );
     controller.stop().await;
+}
+
+/// Return zero when the host count is absent from the engine's metrics.
+fn hosts(engine: &InProcess) -> u64 {
+    let mut page = String::new();
+    engine.render_series(&mut page);
+    let shown = page
+        .lines()
+        .find_map(|line| line.strip_prefix("smg_policy_hosts "));
+    shown.map_or(0, |count| count.parse().expect("a count"))
+}
+
+/// A frame can update the gateway count without a payload. An omitted count preserves the last one.
+#[tokio::test]
+async fn a_keepers_reader_states_its_controllers_count_of_gateways_to_the_hosts_engine() {
+    let mut leader = Leading::start(|_| quiet()).await;
+    let engine = engine_under(LEAST_LOAD);
+    let held = Arc::new(());
+    let store = Arc::new(MemoryStore::new());
+    let (mut keeper, _) = keeping(settings(leader.address), &store);
+    assert_eq!(hosts(engine), 0, "no count was stated");
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        applying(engine, &held),
+    );
+    let session = leader.session().await;
+    let welcomed = u64::from(WELCOMED_AMONG);
+    until("the welcome's count", || hosts(engine) == welcomed).await;
+
+    let tell = |frame: proto::ControllerFrame| {
+        let frame = http_body::Frame::data(framed([frame]));
+        session.send(Ok(frame)).expect("the session stands");
+    };
+    let moved = proto::ControllerFrame {
+        term: 1,
+        gateways: Some(WELCOMED_AMONG + 2),
+        ..Default::default()
+    };
+    tell(moved);
+    until("the count that moved", || hosts(engine) == welcomed + 2).await;
+
+    tell(pushing(1, RANDOM));
+    let pushed = (2, validated(RANDOM).digest());
+    until("the pushed document in force", || runs(engine) == pushed).await;
+    assert_eq!(hosts(engine), welcomed + 2, "the count before stands");
+    time::timeout(WAIT, keeper.stop())
+        .await
+        .expect("the stop returns");
+}
+
+const AUTO: &str = "apiVersion: smg.policy/v1\n\
+    profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
+    admissions:\n  shared:\n    share: auto\n    rate_limits:\n    \
+    - by: admission\n      requests_per_minute: 600\n\
+    bindings:\n- profile: default\n  admission: shared\n";
+
+/// The reader marks the supplied stage registry as reporting host counts for `share: auto`.
+#[tokio::test]
+async fn a_keepers_reader_takes_a_pushed_share_of_auto_under_a_catalog_that_said_no_count() {
+    let mut leader = Leading::start(|_| quiet()).await;
+    let engine = engine_under(LEAST_LOAD);
+    let held = Arc::new(());
+    let store = Arc::new(MemoryStore::new());
+    let (mut keeper, _) = keeping(settings(leader.address), &store);
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        applying(engine, &held),
+    );
+    let session = leader.session().await;
+    let frame = http_body::Frame::data(framed([pushing(1, AUTO)]));
+    session.send(Ok(frame)).expect("the session stands");
+    until("the pushed document in force", || runs(engine).0 == 2).await;
+    assert_eq!(hosts(engine), u64::from(WELCOMED_AMONG));
+    time::timeout(WAIT, keeper.stop())
+        .await
+        .expect("the stop returns");
 }

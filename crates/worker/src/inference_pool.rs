@@ -39,6 +39,35 @@ use crate::{
 /// [`crate::labels`] re-exports this constant beside the other label names.
 pub const INFERENCE_POOL_LABEL: &str = "smg.ai/inference-pool";
 
+/// Value of [`crate::labels::DISCOVERY_PROVIDER_LABEL`] stamped on workers
+/// registered by `InferencePool` discovery.
+///
+/// Checking this alongside [`INFERENCE_POOL_LABEL`] ensures hand-labelled
+/// admin, classic Kubernetes, or mesh-imported workers cannot join an
+/// `InferencePool` selection scope or pick up pool backend TLS policies.
+/// `smg_service_discovery::DiscoveryKind::InferencePool::as_label()` returns
+/// this exact constant.
+pub const INFERENCE_POOL_DISCOVERY_PROVIDER: &str = "inference-pool";
+
+/// Whether `spec` describes a discovery-owned `InferencePool` worker
+/// (`smg.ai/discovery-provider=inference-pool`).
+pub fn is_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
+    spec.labels
+        .get(crate::labels::DISCOVERY_PROVIDER_LABEL)
+        .map(String::as_str)
+        == Some(INFERENCE_POOL_DISCOVERY_PROVIDER)
+}
+
+/// Whether `spec` describes an `https://` discovery-owned `InferencePool`
+/// worker whose TLS trust roots, SNI hostname, and optional client certificate
+/// come from the process-local `PoolBackendTlsRegistry`.
+pub fn is_https_inference_pool_spec(spec: &crate::worker::WorkerSpec) -> bool {
+    spec.url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        && is_inference_pool_spec(spec)
+}
+
 /// The longest namespace Kubernetes admits (an RFC 1123 label).
 const MAX_NAMESPACE_LEN: usize = 63;
 /// The longest object name Kubernetes admits (an RFC 1123 subdomain).

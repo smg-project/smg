@@ -1,6 +1,6 @@
 //! The cases of an encode request that names its worker: its pair is
 //! counted as a pair's is, a side at a time, by the number its request
-//! carries under the binding's target source, and its items go to encoders
+//! carries under the view's target source, and its items go to encoders
 //! beside the pair the number reaches. The number names no encoder.
 //!
 //! A case that is read against the classic router names its lines: of
@@ -35,8 +35,8 @@ const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
 /// The stock encode document over the pair of the presets `prefill` and
 /// `decode`, its encoders under the preset `encode`, as `edit` changes
-/// it. A side of the pair that is the hash ring brings the binding its
-/// target source.
+/// it. A side of the pair that is the hash ring sets the view's target
+/// source.
 fn stock_of(
     [encode, prefill, decode]: [&str; 3],
     edit: impl FnOnce(&mut PolicySpec),
@@ -86,7 +86,7 @@ fn gold_of(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = presets.expect("presets");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let catalog = StageRegistry::builtin().holding_labels();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
@@ -291,8 +291,8 @@ fn an_encode_request_whose_number_reaches_no_worker_is_shed_on_that_side() {
 /// Where no prefill is counted there is nobody to name: the request leaves
 /// its hold and is placed as an encode request that names no worker,
 /// whatever its header's text. Over prefills that are all over their
-/// thresholds it goes to the one that holds the fewest requests, with its
-/// item on an encoder, as the same request does with no named worker. The
+/// thresholds it goes where its profile places it, with its item on an
+/// encoder, as the same request does with no named worker. The
 /// header is read all the same, once a call: the count is what finds
 /// nobody. The request is placed as it states its items: one that holds
 /// its decode to images, over decodes that take none, is answered the gap
@@ -316,18 +316,15 @@ fn where_no_prefill_is_counted_an_encode_request_leaves_its_hold() {
         (headers.reads.get(), prefill)
     };
     for number in ["1", "7", "one"] {
-        let read = prefill_of(&[(TARGET, number)]);
-        assert_eq!(
-            read,
-            (1, 0),
-            "names {number}: the prefill of the least load"
-        );
+        let (read, _) = prefill_of(&[(TARGET, number)]);
+        assert_eq!(read, 1, "names {number}: read once");
     }
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let keyed = (MANUAL_SESSION_HEADER, key);
-        assert_eq!(prefill_of(&[keyed]), (1, 0), "{key}, no named worker");
+        let (read, alone) = prefill_of(&[keyed]);
+        assert_eq!(read, 1, "{key}, no named worker");
         let named = prefill_of(&[keyed, (TARGET, "1")]);
-        assert_eq!(named, (1, 0), "{key}, names 1");
+        assert_eq!(named, (1, alone), "{key}, names 1");
     }
     // The gap a request that holds its decode to images is answered.
     let to_images = EncodeItems {
@@ -1116,7 +1113,7 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
 }
 
 /// A request that names no worker is placed as under a document with no
-/// target source, whatever it states of its items: its binding's target
+/// target source, whatever it states of its items: the view's target
 /// source costs it one lookup of the header, and changes nothing else of
 /// its answer. Three lists under a binding of the
 /// pair's own plan are a host's wrong hand, which the engine's entry for
@@ -2375,16 +2372,13 @@ fn a_labelled_encode_request_named_on_its_decode_side_alone_counts_the_decodes_i
 /// The stock encode document over a pair of two hash rings, stated by two
 /// bindings, in the engine of a host that keys a request by its own
 /// binding. A prompt of eight token ids or more goes under the first,
-/// which names the ring's target source, and every other request under
-/// the second, whose key names no target source.
+/// and every other request under the second.
 fn rings_by_size() -> &'static InProcess {
     let ring = "consistent_hashing";
     let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
     let mut document = presets.expect("presets");
     document.generation = 1;
-    let mut rest = document.bindings[0].clone();
-    let key = rest.routing_key.as_mut().expect("the ring's key");
-    key.sources.retain(|source| !source.target);
+    let rest = document.bindings[0].clone();
     document.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(8),
         max: None,
@@ -2395,16 +2389,11 @@ fn rings_by_size() -> &'static InProcess {
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// An encode request's number is read off the binding its request takes,
-/// under a document whose bindings ask a fact of the request. A long
-/// prompt's binding names the target source: its request goes to the
-/// worker at its number on each side of its pair, under each routing
-/// value, with its item on an encoder beside them and one read of the
-/// header. A short prompt's binding names none: the header is not read for
-/// it, and it goes to its routing value's owners with a number as without
-/// one.
+/// A prompt of either size goes to the worker at its number on each side
+/// of its pair. Its item goes to an encoder beside them and the target
+/// header is read once.
 #[test]
-fn an_encode_requests_number_is_read_off_the_binding_its_request_takes() {
+fn an_encode_requests_number_is_read_under_either_binding_its_request_takes() {
     let engine = rings_by_size();
     assert!(engine.spec().names_target());
     let three = Three::of([3, 3, 2], |_, _| false);
@@ -2415,18 +2404,15 @@ fn an_encode_requests_number_is_read_off_the_binding_its_request_takes() {
         let pair = placed(engine, &three, &request, 1).expect("a placement");
         (headers.reads.get(), pair)
     };
+    let prompts: [&[u32]; 2] = [&[7; 8], &[7; 7]];
     for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
         let keyed = (MANUAL_SESSION_HEADER, key);
         for place in 0..3 {
             let number = place.to_string();
-            let named = asked(&[7; 8], &[keyed, (TARGET, number.as_str())]);
-            assert_eq!(named, (1, (place, place)), "{key}, names {place}");
-        }
-        let owned = asked(&[7; 7], &[keyed]);
-        assert_eq!(owned.0, 0, "{key}: no read of the header");
-        for number in ["0", "1", "2"] {
-            let numbered = asked(&[7; 7], &[keyed, (TARGET, number)]);
-            assert_eq!(numbered, owned, "{key}: a short prompt, {number}");
+            for tokens in prompts {
+                let named = asked(tokens, &[keyed, (TARGET, number.as_str())]);
+                assert_eq!(named, (1, (place, place)), "{key}, names {place}");
+            }
         }
     }
 }

@@ -2195,7 +2195,7 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
     let registry = WorkerRegistry::new();
     let regular =
         |url: &str, model: &str| worker_with_model_aliases(url, model, &[], WorkerType::Regular);
-    let counts = || (registry.model_count(), registry.get_models().len());
+    let counts = || (registry.indexed_model_count(), registry.get_models().len());
 
     // A model enters with its first worker, not with its second.
     let first = registry
@@ -2232,7 +2232,7 @@ fn the_model_count_is_kept_where_a_model_enters_and_leaves_the_index() {
     let writing = registry.model_index.get_mut("qwen").unwrap();
     let (said, heard) = mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| said.send(registry.model_count()));
+        scope.spawn(|| said.send(registry.indexed_model_count()));
         let read = heard.recv_timeout(std::time::Duration::from_secs(5));
         drop(writing);
         assert_eq!(read, Ok(2), "the count waits for no writer of the index");
@@ -4991,4 +4991,67 @@ fn an_upsert_behind_a_failed_replacement_starts_over_once_for_each_removal() {
         "the returned id names the upserted worker"
     );
     assert_eq!(registry.len(), 1, "one worker stands at the URL");
+}
+
+#[test]
+fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https() {
+    use crate::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        worker::WorkerSpec,
+    };
+
+    let registry = WorkerRegistry::new();
+
+    // 1. https:// InferencePool worker requires process-local BackendTLSPolicy
+    //    and must be skipped on mesh import so local discovery owns it.
+    let mut https_pool = WorkerSpec::new("https://10.0.0.10:8443");
+    https_pool.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    https_pool
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    registry.on_remote_worker_state(&remote_state(
+        "peer-https-pool",
+        "https://10.0.0.10:8443",
+        true,
+        serde_json::to_vec(&https_pool).unwrap(),
+    ));
+    assert!(
+        registry.get_by_url("https://10.0.0.10:8443").is_none(),
+        "https InferencePool workers must not be imported via mesh without local policy"
+    );
+
+    // 2. Plaintext http:// InferencePool workers also require process-local
+    //    transport guards and are skipped on mesh import.
+    let mut http_pool = WorkerSpec::new("http://10.0.0.11:8000");
+    http_pool.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_pool
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    registry.on_remote_worker_state(&remote_state(
+        "peer-http-pool",
+        "http://10.0.0.11:8000",
+        true,
+        serde_json::to_vec(&http_pool).unwrap(),
+    ));
+    assert!(
+        registry.get_by_url("http://10.0.0.11:8000").is_none(),
+        "plaintext InferencePool workers must stay host-local and be skipped on mesh import"
+    );
+
+    // 3. Non-InferencePool https:// workers still import over mesh.
+    let manual_https = WorkerSpec::new("https://10.0.0.12:8443");
+    registry.on_remote_worker_state(&remote_state(
+        "peer-manual-https",
+        "https://10.0.0.12:8443",
+        true,
+        serde_json::to_vec(&manual_https).unwrap(),
+    ));
+    assert!(registry.get_by_url("https://10.0.0.12:8443").is_some());
 }

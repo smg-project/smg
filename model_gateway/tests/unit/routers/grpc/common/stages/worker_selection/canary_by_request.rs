@@ -1,14 +1,6 @@
-//! An `epd` binding's canary beside a match on the request, over the gRPC
-//! stage of the encode mode. One spec stands at a gateway that decides by
-//! itself and at a gateway under a controller. Its two `epd` bindings are
-//! told apart by the prompt's size, and each names a canary by a header
-//! value of its own. An encode request is asked the canary of the binding it
-//! takes: that canary's profiles place its decode and its item's encoder,
-//! and the other binding's canary takes nothing of it.
-//!
-//! Both cases stand beside the stage's cases under a controller, so that one
-//! spec and one body serve both. So the case at a gateway alone is built on
-//! the targets that build a controller, as its sibling is.
+//! Prompt size selects the `epd` binding. Its canary places the decode and encoder only for
+//! its own header value. The other binding's value leaves the selected binding's profiles in use.
+//! Sharing these cases limits the standalone test to targets that build a controller.
 
 use super::*;
 use crate::{
@@ -16,12 +8,9 @@ use crate::{
     routers::common::placement::tests::engine_on,
 };
 
-/// The least count of token ids of a prompt the first binding of
-/// [`canaried_by_size`] takes.
+/// Must match the first binding's minimum prompt length in tokens in [`canaried_by_size`].
 const LONG: usize = 1024;
 
-/// The workers of a case by their roles, at six ports in a row: two
-/// encoders, a prefill and three decodes.
 const ROLES: [WorkerType; 6] = [
     WorkerType::Encode,
     WorkerType::Encode,
@@ -31,36 +20,16 @@ const ROLES: [WorkerType; 6] = [
     WorkerType::Decode,
 ];
 
-/// How many decodes and how many encoders the requests of one kind take
-/// where the first binding's own profiles place them: both keep the first.
 const LONG_OWN: (usize, usize) = (1, 1);
 
-/// The same count under the first binding's canary: both sides in turn, so
-/// each of a case's three decodes and each of its two encoders.
 const LONG_CANARY: (usize, usize) = (3, 2);
 
-/// The same count under the second binding's own profiles: the decodes in
-/// turn, and the first encoder.
 const REST_OWN: (usize, usize) = (3, 1);
 
-/// The same count under the second binding's canary: the first decode, and
-/// the encoders in turn.
 const REST_CANARY: (usize, usize) = (1, 2);
 
-/// A spec whose two `epd` bindings are told apart by the prompt's size, and
-/// each names a canary by the header [`CANARY_HEADER`]. `first` keeps the
-/// first worker that stands, and the two other profiles take theirs in
-/// turn: the decodes one, and the encoders the other.
-///
-/// A prompt of [`LONG`] token ids or more takes the first binding. Its own
-/// profiles keep the first decode and the first encoder, and its canary,
-/// which takes the requests that carry the header under `long`, takes both
-/// in turn. Every other request takes the second binding. Its own profiles
-/// take the decodes in turn and keep the first encoder, and its canary,
-/// which takes the requests that carry the header under `rest`, does the
-/// reverse. So each of the four leaves a count of its own
-/// ([`LONG_OWN`], [`LONG_CANARY`], [`REST_OWN`], [`REST_CANARY`]), and what
-/// a few requests of one kind take says which of them placed the requests.
+/// `first` keeps the first eligible worker. Round-robin on decode, encode, both or neither
+/// gives each binding and its canary a distinct pair of worker counts.
 fn canaried_by_size() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-canary"]},
@@ -70,24 +39,17 @@ fn canaried_by_size() -> PolicySpec {
             "items-in-turn":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
             {"match":{"model":"*","prompt_tokens":{"min":1024}},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"first"},
+             "profile":{"encode":"first","prefill":"first","decode":"first"},
              "canary":{"header":{"name":"x-canary","values":["long"]},
-                       "profiles":{"encode":"items-in-turn","decode":"decodes-in-turn"}}},
+                       "profile":{"encode":"items-in-turn","decode":"decodes-in-turn"}}},
             {"match":{"model":"*"},"plan":"epd",
-             "profiles":{"encode":"first","prefill":"first","decode":"decodes-in-turn"},
+             "profile":{"encode":"first","prefill":"first","decode":"decodes-in-turn"},
              "canary":{"header":{"name":"x-canary","values":["rest"]},
-                       "profiles":{"encode":"items-in-turn","decode":"first"}}}]}"#;
+                       "profile":{"encode":"items-in-turn","decode":"first"}}}]}"#;
     serde_json::from_str(text).expect("a policy spec")
 }
 
-/// The requests a case asks, each by its prompt's size and the value it
-/// carries under [`CANARY_HEADER`], with how many decodes and how many
-/// encoders its kind takes under [`canaried_by_size`].
-///
-/// A long prompt is placed by its binding's own profiles, also where it
-/// carries the other binding's value: that canary is not asked of it, and
-/// its count would be another. Under its own binding's value the canary
-/// places it. A shorter prompt stands likewise under the second binding.
+/// Prompt tokens, `x-canary` value and expected counts of distinct (decodes, encoders).
 const ROWS: [(usize, Option<&str>, (usize, usize)); 6] = [
     (LONG, None, LONG_OWN),
     (LONG, Some("long"), LONG_CANARY),
@@ -97,22 +59,9 @@ const ROWS: [(usize, Option<&str>, (usize, usize)); 6] = [
     (LONG - 1, Some("long"), REST_OWN),
 ];
 
-/// Holds each row of [`ROWS`] at `stage`, a stage of the encode mode under
-/// [`canaried_by_size`]. Each request carries one image, and the stage's ask
-/// states its prompt's size and its headers.
-///
-/// A row is asked six times at the least: a side that comes in turn has
-/// then shown every worker of its role. It is asked on while the decodes
-/// and the encoders its selections took are not the row's own count, 24
-/// times at the most, so a row that another profile places ends in a
-/// failure that names it and not in a wait: at a gateway alone no ask
-/// yields. Under a controller a wait that runs out says the row and what it
-/// took.
-///
-/// `by_controller` says who decides. Under a controller every counted
-/// request is one its controller's own answer placed
-/// ([`the_controller_places_by`]). At a gateway alone the gateway's own
-/// engine places each.
+/// Six placements cover both round-robin cycles. Limit the count because local placement
+/// does not yield to the timeout. With `by_controller`, count only placements made by the
+/// controller from the prompt size and headers sent by the gateway.
 async fn each_row_is_decided_by_its_own_binding(stage: &WorkerSelectionStage, by_controller: bool) {
     const ASKS: (usize, usize) = (6, 24);
     for (tokens, carried, stands) in ROWS {
@@ -150,13 +99,6 @@ async fn each_row_is_decided_by_its_own_binding(stage: &WorkerSelectionStage, by
     }
 }
 
-/// At a gateway that decides by itself, an encode request is asked the
-/// canary of the binding it takes. The gateway's own check takes the spec
-/// of [`canaried_by_size`]: an `epd` binding names a canary beside a match
-/// on the request there. The gateway's own engine then places each row of
-/// [`ROWS`] by the profiles of the request's own binding, or of that
-/// binding's canary where the request carries its value
-/// ([`each_row_is_decided_by_its_own_binding`]).
 #[tokio::test]
 async fn an_encode_request_at_a_gateway_is_asked_the_canary_of_the_binding_it_takes() {
     let document = canaried_by_size();
@@ -184,14 +126,6 @@ async fn an_encode_request_at_a_gateway_is_asked_the_canary_of_the_binding_it_ta
     each_row_is_decided_by_its_own_binding(&stage, false).await;
 }
 
-/// Under a controller, an encode request is asked the canary of the binding
-/// it takes. The controller serves the spec of [`canaried_by_size`] and is
-/// told the six workers, and the gateway takes that spec as its controller
-/// pushes it. The gateway's ask states each request's prompt size and its
-/// headers, and the controller's own answer places each counted request of
-/// [`ROWS`] by the profiles of the request's own binding, or of that
-/// binding's canary where the request carries its value
-/// ([`each_row_is_decided_by_its_own_binding`]).
 #[tokio::test]
 async fn an_encode_request_under_a_controller_is_asked_the_canary_of_the_binding_it_takes() {
     let document = canaried_by_size();

@@ -181,7 +181,7 @@ fn create_only_rejects_the_batch_before_registering_any_worker() {
         worker_at("http://rank0:8080", "new-model"),
         worker_at("http://rank1:8080", "new-model"),
     ];
-    let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly);
+    let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly, None);
 
     assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
     assert!(registry.get_by_url("http://rank0:8080").is_none());
@@ -198,7 +198,7 @@ fn replace_by_id_refuses_a_multi_worker_batch() {
         worker_at("http://worker:8080", "new-model"),
         worker_at("http://worker:8081", "new-model"),
     ];
-    let result = check_batch(&registry, &batch, &replace_by_id(&original_id, 0));
+    let result = check_batch(&registry, &batch, &replace_by_id(&original_id, 0), None);
 
     assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
 }
@@ -253,7 +253,7 @@ fn create_only_rejects_a_batch_that_repeats_a_url() {
         worker_at("http://rank0:8080", "new-model"),
         worker_at("http://rank0:8080", "new-model"),
     ];
-    let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly);
+    let result = check_batch(&registry, &batch, &WorkerRegistrationMode::CreateOnly, None);
 
     assert!(matches!(result, Err(WorkflowError::StepFailed { .. })));
     assert!(registry.get_by_url("http://rank0:8080").is_none());
@@ -358,6 +358,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &[Arc::clone(&first)],
         &WorkerRegistrationMode::CreateOnly,
         None,
+        None,
     )
     .expect("the worker with the override registers");
     assert_eq!(
@@ -373,6 +374,7 @@ async fn a_model_reads_the_gateways_retries_once_no_worker_overrides_them() {
         &app_context,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
     )
     .expect("a spec without an override replaces it");
@@ -404,6 +406,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
             None,
+            None,
         )
         .expect("a worker with the override registers");
     }
@@ -413,6 +416,7 @@ async fn a_model_keeps_the_retries_another_of_its_workers_still_overrides() {
         &app_context,
         &[worker_at(url, "model")],
         &replace_by_id(&id, first.revision()),
+        None,
         None,
     )
     .expect("a spec without an override replaces the first worker");
@@ -447,6 +451,7 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
             &[worker],
             &WorkerRegistrationMode::CreateOnly,
             None,
+            None,
         )
         .expect("a worker of the model registers");
     }
@@ -461,4 +466,71 @@ async fn a_model_reads_the_gateways_retries_once_its_overriding_worker_left() {
         gateway,
         "no worker of the model carries the override any more"
     );
+}
+
+#[test]
+fn check_batch_rejects_stale_or_mismatched_pool_tls_policy_guard() {
+    use smg_worker::{
+        connection::backend_tls::{
+            BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard,
+        },
+        inference_pool::InferencePoolKey,
+    };
+
+    use crate::server::http_client;
+
+    let registry = WorkerRegistry::new();
+    let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+    let pool = InferencePoolKey::new("ml", "llama").unwrap();
+    let policy_v1 = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-v1".to_vec()],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    let policy_v2 = Arc::new(BackendTlsPolicyConfig {
+        ca_certificates: vec![b"ca-v2".to_vec()],
+        sni_hostname: Some("llama.ml.svc".to_string()),
+        ..BackendTlsPolicyConfig::default()
+    });
+    tls_registry.replace(HashMap::from([(pool.clone(), Arc::clone(&policy_v1))]));
+    let guard_v1 =
+        PoolTlsPolicyGuard::new(Arc::clone(&tls_registry), pool.clone(), policy_v1.digest());
+
+    let guarded: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://10.0.0.1:8443")
+            .model(ModelCard::new("llama"))
+            .http_client(Arc::new(http_client()))
+            .http_client_policy_guard(guard_v1)
+            .build(),
+    );
+
+    // Matching live guard passes commit validation.
+    check_batch(
+        &registry,
+        std::slice::from_ref(&guarded),
+        &WorkerRegistrationMode::Upsert,
+        Some(policy_v1.digest()),
+    )
+    .expect("live matching pool TLS guard must be accepted");
+
+    // Wrong expected digest fails closed.
+    let err = check_batch(
+        &registry,
+        std::slice::from_ref(&guarded),
+        &WorkerRegistrationMode::Upsert,
+        Some(policy_v2.digest()),
+    )
+    .expect_err("mismatched expected digest must fail closed");
+    assert!(matches!(err, WorkflowError::StepFailed { .. }));
+
+    // Rotating the policy right before commit fails closed even for policy_v1's digest.
+    tls_registry.replace(HashMap::from([(pool, Arc::clone(&policy_v2))]));
+    let err = check_batch(
+        &registry,
+        std::slice::from_ref(&guarded),
+        &WorkerRegistrationMode::Upsert,
+        Some(policy_v1.digest()),
+    )
+    .expect_err("rotated pool TLS policy must reject worker before commit");
+    assert!(matches!(err, WorkflowError::StepFailed { .. }));
 }

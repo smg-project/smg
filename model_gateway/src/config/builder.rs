@@ -1,6 +1,7 @@
 use std::{collections::HashMap, io::Read, path::Path};
 
 use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
+use llm_tokenizer::ChatRenderer;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use smg_grand_central::document::operator::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_mcp::McpConfig;
@@ -11,8 +12,10 @@ use super::{
     DiscoveryConfig, GroupedDpSticky, HealthCheckConfig, HistoryBackend, KubernetesDiscoveryConfig,
     MemoryConfig, MetricsConfig, OracleConfig, PdPairingMode, PdReadinessConfig, PolicyConfig,
     PostgresConfig, RedisConfig, RetryConfig, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
-    TenantApiKeyEntry, TokenizerCacheConfig, TraceConfig,
+    ServerClientTlsConfig, TenantApiKeyEntry, TlsClientAuthMode, TokenizerCacheConfig, TraceConfig,
+    WorkerTlsCaSource,
 };
+use crate::worker_tls_reload::combine_client_identity_pem;
 
 /// A policy document's bytes from its opened source, where `stated` is the
 /// size the file's metadata states. A file over the controller's bound on
@@ -46,6 +49,8 @@ pub struct RouterConfigBuilder {
     ca_cert_paths: Vec<String>,
     server_cert_path: Option<String>,
     server_key_path: Option<String>,
+    server_client_ca_paths: Vec<String>,
+    server_client_auth: Option<TlsClientAuthMode>,
     mcp_config_path: Option<String>,
 }
 
@@ -98,10 +103,14 @@ impl RouterConfigBuilder {
         self
     }
 
-    /// Put the gateway under the Grand Central controller whose gateway
-    /// listener stands at this address, as `host:port`.
+    /// Set the controller's gateway listeners as comma-separated `host:port` addresses.
     pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
         self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
+    pub fn grand_central_answer_wait_ms(mut self, ms: i64) -> Self {
+        self.config.grand_central_answer_wait_ms = ms;
         self
     }
 
@@ -792,6 +801,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn chat_renderer(mut self, renderer: ChatRenderer) -> Self {
+        self.config.chat_renderer = renderer;
+        self
+    }
+
     /// Alias → canonical model ID map applied to locally created workers.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;
@@ -1050,6 +1064,23 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Client CA certificate files read during build() for inbound mTLS.
+    pub fn add_server_client_ca_paths<I, S>(mut self, ca_paths: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.server_client_ca_paths
+            .extend(ca_paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Inbound client certificate verification mode (`required` or `optional`).
+    pub fn maybe_server_client_auth(mut self, mode: Option<TlsClientAuthMode>) -> Self {
+        self.server_client_auth = mode;
+        self
+    }
+
     // ==================== MCP ====================
 
     /// Config file loaded during build()
@@ -1115,35 +1146,42 @@ impl RouterConfigBuilder {
             self.client_key_path.as_deref(),
             "--client-cert-path and --client-key-path",
         )?;
+        let mut tls_sources = self
+            .config
+            .worker_tls_source_paths
+            .take()
+            .map(|b| *b)
+            .unwrap_or_default();
         if let Some((cert_path, key_path)) = pair {
             let cert = read_file(cert_path, "client certificate")?;
             let key = read_file(key_path, "client key")?;
 
             // Combine cert and key into single PEM for reqwest::Identity
-            // When using rustls, certificate must come first, then key
-            // Ensure proper PEM formatting with newlines
-            let mut combined = cert;
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(&key);
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-
-            self.config.client_identity = Some(combined);
-            self.config.client_key_path = Some(key_path.to_string());
+            // (when using rustls, certificate must come first, then key).
+            self.config.client_identity = Some(combine_client_identity_pem(cert, &key));
+            tls_sources.client_cert_path = Some(cert_path.to_string());
+            tls_sources.client_key_path = Some(key_path.to_string());
         }
 
         for path in &self.ca_cert_paths {
             let cert = read_file(path, "CA certificate")?;
+            tls_sources
+                .ca_certs
+                .push(WorkerTlsCaSource::new(path.clone(), &cert));
             self.config.ca_certificates.push(cert);
+        }
+
+        if tls_sources.client_cert_path.is_some()
+            || tls_sources.client_key_path.is_some()
+            || !tls_sources.ca_certs.is_empty()
+        {
+            self.config.worker_tls_source_paths = Some(Box::new(tls_sources));
         }
 
         Ok(self)
     }
 
-    /// Internal method to read Server TLS certificates from paths
+    /// Internal method to read Server TLS certificates and inbound client CA bundles from paths
     fn read_server_certificates(mut self) -> ConfigResult<Self> {
         let pair = cert_and_key(
             self.server_cert_path.as_deref(),
@@ -1152,8 +1190,38 @@ impl RouterConfigBuilder {
         )?;
         if let Some((cert_path, key_path)) = pair {
             self.config.server_cert = Some(read_file(cert_path, "server certificate")?);
+            self.config.server_cert_path = Some(cert_path.into());
             self.config.server_key = Some(read_file(key_path, "server key")?);
             self.config.server_key_path = Some(key_path.to_string());
+        } else if !self.server_client_ca_paths.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-ca-paths requires --tls-cert-path and --tls-key-path"
+                    .to_string(),
+            });
+        } else if self.server_client_auth.is_some() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth requires --tls-client-ca-paths (with --tls-cert-path and --tls-key-path)"
+                    .to_string(),
+            });
+        }
+
+        if !self.server_client_ca_paths.is_empty() {
+            let mut ca_certs = Vec::with_capacity(self.server_client_ca_paths.len());
+            for ca_path in &self.server_client_ca_paths {
+                ca_certs.push(read_file(ca_path, "server client CA certificate")?);
+            }
+            let ca_paths = std::mem::take(&mut self.server_client_ca_paths);
+            self.config.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+                ca_paths,
+                ca_certs,
+                auth_mode: self.server_client_auth,
+            }));
+        } else if self.server_client_auth.is_some()
+            && self.config.server_client_ca_certs().is_empty()
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--tls-client-auth requires --tls-client-ca-paths".to_string(),
+            });
         }
         Ok(self)
     }

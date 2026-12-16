@@ -12,11 +12,14 @@
 //! The last cases hold the shapes an `epd` binding takes beside a match: a
 //! decode profile for each binding with a profile a request names, an
 //! encode profile for each binding, a shadow for each side of a binding's
-//! pair, labels of a binding's own, a routing key of a binding's own, and
+//! pair, a binding's labels, a sessions rule keyed by its own header, and
 //! a match on the estimate of a prompt's uncached tokens. Each spec is
 //! checked as the first two are, and requests are placed under it.
 
+use std::cell::Cell;
+
 use axum::http::StatusCode;
+use openai_protocol::worker::WorkerStatus;
 use smg_grand_central::{document::PolicySpec, engine::Scorer, stages::StageRegistry};
 
 use super::{
@@ -24,7 +27,7 @@ use super::{
         index_handed_to, said_since, side_shadows, stores_blocks, SaysProfile, BLOCK, BOUND,
         READ_WITHIN,
     },
-    tests::{ec_registry, image_intermediate, prepared_ctx, retained_plan},
+    tests::{ec_registry, image_intermediate, prepared_ctx, prepared_ctx_of, retained_plan},
     *,
 };
 use crate::{
@@ -32,10 +35,7 @@ use crate::{
         types::{PolicyConfig, RoutingKeyOverrideConfig, RoutingMode},
         RouterConfig,
     },
-    middleware::{
-        scheduler::{Class, StaticTenantPolicyResolver},
-        TenantRequestMeta,
-    },
+    middleware::TenantRequestMeta,
     policies::kv_index::index_backend::KvIndex,
     routers::{
         common::{
@@ -52,6 +52,10 @@ use crate::{
 
 const MODEL: &str = "test-model";
 
+thread_local! {
+    pub(super) static PAIR_CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// An encode stage over one encoder, one prefill and one decode of
 /// [`MODEL`], under a spec of the `bindings` given. Each profile of `says`
 /// holds a scorer that says the profile's name, and each profile of
@@ -60,8 +64,8 @@ const MODEL: &str = "test-model";
 ///
 /// The spec is checked as a gateway checks the one it hosts
 /// (`RouterConfig::hosted_policy`), over the table of a gateway in the
-/// encode mode whose scheduler is on (`RouterConfig::stage_table`). Every
-/// tenant's highest class is `system`.
+/// encode mode whose scheduler is on (`RouterConfig::stage_table`). The
+/// spec caps every tenant at 200.
 fn stage_under(
     says: &[&'static str],
     turns: &[&str],
@@ -79,11 +83,11 @@ fn stage_under(
 }
 
 /// [`stage_under`] over the workers of `registry`, under a spec that states
-/// `view` ahead of its profiles: a `view` field with the comma behind it,
-/// or nothing.
+/// `fields` ahead of its profiles: whole fields, each with the comma behind
+/// it, or nothing.
 fn stage_over(
     registry: Arc<WorkerRegistry>,
-    view: &str,
+    fields: &str,
     says: &[&'static str],
     turns: &[&str],
     bindings: &str,
@@ -104,11 +108,18 @@ fn stage_over(
     }
     let profiles = profiles.join(",");
     let text = format!(
-        r#"{{"apiVersion":"smg.policy/v1","generation":1,{view}
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{fields}
+            "tenants":{{"*":{{"max_priority":200}}}},
             "profiles":{{{profiles}}},
             "bindings":[{bindings}]}}"#
     );
-    let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
+    for binding in &document.bindings {
+        let canary = binding.canary.iter().flat_map(|canary| &canary.tenants);
+        for tenant in binding.matcher.tenant.iter().chain(canary) {
+            document.tenants.entry(tenant.clone()).or_default();
+        }
+    }
     let config = RouterConfig {
         mode: RoutingMode::EncodePrefillDecode {
             encode_urls: vec![],
@@ -131,8 +142,6 @@ fn stage_over(
         PolicyConfig::RoundRobin,
         RoutingKeyOverrideConfig::default(),
     );
-    let classes = StaticTenantPolicyResolver::with_default(Class::System);
-    policies.callers().set_classes(classes);
     engine_on(&policies, spec);
     let stage = WorkerSelectionStage::new(
         Arc::clone(&registry),
@@ -152,7 +161,7 @@ fn stage_over(
 fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |prefill: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
+        format!(r#""plan":"epd","profile":{profiles}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -174,8 +183,8 @@ fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
 fn canary_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let binding = format!(
         r#"{{"match":{{"model":"*"}},"plan":"epd",
-            "profiles":{{"encode":"items","prefill":"live","decode":"later"}},
-            "canary":{{"profiles":{{"prefill":"next","decode":"after"}},
+            "profile":{{"encode":"items","prefill":"live","decode":"later"}},
+            "canary":{{"profile":{{"prefill":"next","decode":"after"}},
                        "tenants":["{OWN_TENANT}"]}}}}"#
     );
     stage_under(&["live", "next"], &["items", "later", "after"], &binding)
@@ -212,12 +221,197 @@ fn encoders_of(ctx: &RequestContext) -> usize {
     }
 }
 
+fn overload_stage(refuse: bool) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    use smg_grand_central::document::AppliedSpec;
+
+    let registry = ec_registry(
+        MODEL,
+        &[
+            (9160, WorkerType::Encode, "ECCPUConnector"),
+            (9161, WorkerType::Prefill, "ECCPUConnector"),
+            (9162, WorkerType::Decode, "ECCPUConnector"),
+        ],
+    );
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {"p": {
+            "filter": ["healthy", {"has-capacity": {"refuse_when_all_overloaded": refuse}}],
+            "pick": "round-robin"
+        }},
+        "bindings": [{"plan": "epd", "profile": {"encode": "p", "prefill": "p", "decode": "p"}}]
+    }))
+    .expect("an encode policy");
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(
+        &policies,
+        AppliedSpec::validate(&spec).expect("an overload rule"),
+    );
+    let stage = WorkerSelectionStage::new(
+        Arc::clone(&registry),
+        Arc::new(policies),
+        WorkerSelectionMode::EncodePrefillDecode,
+        None,
+    );
+    (stage, registry)
+}
+
+fn worker_at(registry: &WorkerRegistry, port: u16) -> Arc<dyn Worker> {
+    registry
+        .get_by_url(&format!("grpc://127.0.0.1:{port}"))
+        .expect("registered")
+}
+
+fn selection_sheds(page: &str) -> Option<&str> {
+    let series = r#"smg_worker_overload_shed_total{stage="selection"} "#;
+    page.lines().find_map(|line| line.strip_prefix(series))
+}
+
+#[test]
+fn an_encoder_miss_without_a_partition_does_not_check_every_vision_pair() {
+    let (stage, registry) = overload_stage(true);
+    let plain =
+        BasicWorkerBuilder::carrying(&worker_at(&registry, 9162)).label("supports_vision", "false");
+    registry.register_or_replace(Arc::new(plain.build()));
+    let encoder = worker_at(&registry, 9160);
+    for (ready, overloaded) in [(false, false), (true, true), (true, false)] {
+        encoder.set_status(if ready {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::NotReady
+        });
+        registry.set_worker_overloaded(&encoder, overloaded);
+        PAIR_CHECKS.set(0);
+        let result = stage.select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![1]],
+            tests::one_image(true),
+            None,
+        );
+        match result {
+            Err(EpdSelectionFailure::Unavailable) if !ready => {}
+            Err(EpdSelectionFailure::Placement(failure)) if overloaded => {
+                assert!(matches!(
+                    failure.verdict,
+                    PlacementFailure::AllOverloaded(_)
+                ));
+            }
+            Err(EpdSelectionFailure::DecodeVisionUnsupported) if ready && !overloaded => {}
+            _ => panic!("unexpected refusal with ready={ready}, overloaded={overloaded}"),
+        }
+        assert_eq!(PAIR_CHECKS.get() > 0, ready && !overloaded);
+    }
+}
+
+#[test]
+fn a_pinned_runtime_cannot_turn_a_missing_decode_into_an_overload_refusal() {
+    for refuse in [false, true] {
+        let (stage, registry) = overload_stage(refuse);
+        assert!(registry.set_worker_overloaded(&worker_at(&registry, 9161), true));
+        worker_at(&registry, 9162).set_status(WorkerStatus::NotReady);
+        let demand = EpdDemands {
+            wire: Some(tests::grpc_wire(RuntimeType::Vllm)),
+            ..tests::one_image(false)
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let result = stage.select_encode_prefill_decode_workers(
+            MODEL,
+            PlacementInputs::default(),
+            &[vec![1]],
+            demand,
+            None,
+        );
+        let Err(EpdSelectionFailure::Placement(failure)) = result else {
+            panic!("the pair is unavailable");
+        };
+        let answer = stage.pair_failure(MODEL, *failure);
+        let code = if refuse {
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+        } else {
+            placement::NO_AVAILABLE_WORKERS_CODE
+        };
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error::extract_error_code_from_response(&answer), code);
+        let page = recorder.handle().render();
+        assert_eq!(selection_sheds(&page), refuse.then_some("1"));
+    }
+}
+
+#[tokio::test]
+async fn an_encode_overload_refusal_reaches_the_client_and_counts_once() {
+    use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
+
+    let (stage, registry) = overload_stage(true);
+    let engine_sheds = || {
+        let mut page = String::new();
+        let engine = stage.policy_registry.engine().expect("the encode engine");
+        engine.render_series(&mut page);
+        page.lines()
+            .filter(|line| line.starts_with("smg_policy_sheds_total{"))
+            .map(|line| line.rsplit_once(' ').expect("a series").1)
+            .map(|count| count.parse::<u64>().expect("a count"))
+            .sum::<u64>()
+    };
+    for (port, salt, fields) in [
+        (9160, "", ""),
+        (9161, "", ""),
+        (9162, "", ""),
+        (9160, "s", ""),
+        (9160, "s", "cache_salt"),
+    ] {
+        if !salt.is_empty() {
+            for partner in [9161, 9162] {
+                let member = BasicWorkerBuilder::carrying(&worker_at(&registry, partner))
+                    .label(CACHE_PARTITION_FIELDS_LABEL, fields);
+                registry.register_or_replace(Arc::new(member.build()));
+            }
+        }
+        let worker = worker_at(&registry, port);
+        assert!(registry.set_worker_overloaded(&worker, true));
+        let body = serde_json::json!({"model": MODEL, "text": "Hello", "cache_salt": salt});
+        let mut ctx = prepared_ctx_of(Arc::clone(&registry), None, body);
+        ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let before = engine_sheds();
+        let answer = stage
+            .execute(&mut ctx)
+            .await
+            .expect_err("one overloaded role");
+        assert_eq!(engine_sheds() - before, 1, "one placement on {port}");
+        let code = error::extract_error_code_from_response(&answer);
+        let page = recorder.handle().render();
+        let count = selection_sheds(&page);
+        if salt.is_empty() || fields == "cache_salt" {
+            assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                code,
+                overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE,
+                "{port}"
+            );
+            assert!(answer.headers().contains_key(RETRY_AFTER));
+            assert_eq!(count, Some("1"), "{port}");
+        } else {
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(code, cache_partition::NOT_SUPPORTED_CODE);
+            assert!(!answer.headers().contains_key(RETRY_AFTER));
+            assert_eq!(count, None);
+        }
+        assert!(registry.set_worker_overloaded(&worker, false));
+    }
+}
+
 /// An encode request's first selection states the request's caller off its
 /// input, with an image and with none: the tenant's own profile takes the
 /// requests of its tenant and no other's, and the bands' profile another
 /// tenant's request in a band over `default`. A request whose input holds
-/// no meta states no caller. A request that carries an image is placed an
-/// encoder, and one that carries none is not.
+/// no tenant meta still matches by its priority header. A request that
+/// carries an image gets an encoder.
 #[tokio::test]
 async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = encode_stage();
@@ -227,7 +421,8 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
             (Some(OWN_TENANT), Some("interactive"), "own"),
             (Some("auth:other"), None, "rest"),
             (Some("auth:other"), Some("interactive"), "high"),
-            (None, Some("interactive"), "rest"),
+            (None, Some("interactive"), "high"),
+            (None, None, "rest"),
         ] {
             let mut ctx = encode_ctx(&registry, tenant, class, pictured);
             stage.execute(&mut ctx).await.expect("a placement");
@@ -239,7 +434,7 @@ async fn an_encode_requests_first_selection_is_decided_by_the_binding_its_caller
 }
 
 /// An encode request's retry selects its pair alone, and holds the request
-/// no more. It states the caller again off the meta the build kept, so the
+/// no more. Its retained meta and headers reach the engine, so the
 /// binding its caller names decides each retry as it decided the first
 /// attempt. The caller is read where the retry is made, as a pair's retry
 /// reads it: a retry whose meta names another tenant goes by that tenant's
@@ -346,7 +541,7 @@ async fn refused_naming(
 #[tokio::test]
 async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400() {
     let binding = r#"{"match":{"model":"*"},"plan":"pd-pair",
-        "profiles":{"prefill":"own","decode":"own"},"override":"allowed"}"#;
+        "profile":{"prefill":"own","decode":"own"},"override":"allowed"}"#;
     let (stage, registry, _) = stage_under(&[], &["own", "other"], binding);
     let lacks = "no_policy_plan_for_model".to_owned();
     let unbound = (StatusCode::NOT_IMPLEMENTED, lacks);
@@ -368,7 +563,7 @@ async fn an_encode_request_that_names_no_profile_of_its_binding_is_answered_400(
 fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |decode: &str, named: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"first","decode":"{decode}"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}{named}"#)
+        format!(r#""plan":"epd","profile":{profiles}{named}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -386,7 +581,7 @@ fn decode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
 fn items_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let sides = |encode: &str| {
         let profiles = format!(r#"{{"encode":"{encode}","prefill":"first","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
+        format!(r#""plan":"epd","profile":{profiles}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -466,7 +661,7 @@ fn shadowed_stage(named: [bool; 2]) -> (WorkerSelectionStage, Arc<WorkerRegistry
         let shadow = r#","shadow":{"prefill":"twin","decode":"twin"}"#;
         let shadow = if named { shadow } else { "" };
         let profiles = r#"{"encode":"items","prefill":"first","decode":"later"}"#;
-        format!(r#""plan":"epd","profiles":{profiles}{shadow}"#)
+        format!(r#""plan":"epd","profile":{profiles}{shadow}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
@@ -542,9 +737,9 @@ fn gold_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
         let gold = BasicWorkerBuilder::carrying(&plain).label("tier", "gold");
         registry.register_or_replace(Arc::new(gold.build()));
     }
-    let sides = r#""plan":"epd","profiles":{"encode":"items","prefill":"first","decode":"later"}"#;
+    let sides = r#""plan":"epd","profile":{"encode":"items","prefill":"first","decode":"later"}"#;
     let bindings = format!(
-        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}","labels":["tier=gold"]}},{sides}}},
+        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},"labels":["tier=gold"],{sides}}},
            {{"match":{{"model":"*"}},{sides}}}"#
     );
     let view = r#""view":{"labels":["tier=gold"]},"#;
@@ -602,11 +797,9 @@ async fn an_encode_request_is_held_to_the_labels_of_its_own_binding() {
 }
 
 /// [`stage_over`] two encoders, two prefills and two decodes of [`MODEL`],
-/// each fit for an EPD set, under a spec whose two `epd` bindings state a
-/// routing key each. A request of [`OWN_TENANT`] is keyed by the header
-/// `x-talk`, and every other request by `x-chat`. Both bindings state a
-/// sessions rule that names no header beside the key, so the rule pins the
-/// binding's key. Every profile takes turns.
+/// each fit for an EPD set. The sessions rule for requests of
+/// [`OWN_TENANT`] reads `x-talk`. The rule for other requests reads
+/// `x-chat`. Each rule pins its key. Every profile takes turns.
 fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = ec_registry(
         MODEL,
@@ -619,22 +812,23 @@ fn keyed_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
             (9185, WorkerType::Decode, "ECCPUConnector"),
         ],
     );
-    let sides = |header: &str| {
+    let sides = |rule: &str| {
         format!(
-            r#""plan":"epd","profiles":{{"encode":"items","prefill":"first","decode":"later"}},
-               "routing_key":{{"sources":[{{"header":"{header}"}}]}},
-               "sessions":{{"inflight_cap":65535}}"#
+            r#""plan":"epd","profile":{{"encode":"items","prefill":"first","decode":"later"}},
+               "sessions":"{rule}""#
         )
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
            {{"match":{{"model":"*"}},{rest}}}"#,
-        own = sides("x-talk"),
-        rest = sides("x-chat"),
+        own = sides("talk"),
+        rest = sides("chat"),
     );
-    let view = r#""view":{"headers":["x-talk","x-chat"]},"#;
+    let fields = r#""view":{"headers":["x-talk","x-chat"]},
+        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
+                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},"#;
     let turns = ["items", "first", "later"];
-    let (stage, registry, _) = stage_over(registry, view, &[], &turns, &bindings);
+    let (stage, registry, _) = stage_over(registry, fields, &[], &turns, &bindings);
     (stage, registry)
 }
 
@@ -662,11 +856,11 @@ async fn placed_four(
     placed
 }
 
-/// A routing key that an `epd` binding states beside a match on the request
-/// is read off the request's own binding, through the stage. A tenant's
-/// four requests carry one value under `x-talk` and four under `x-chat`:
-/// the key is the first header's, so the rule's pins hold them to the pair
-/// their first one took. Another caller's four requests are keyed by
+/// The stage reads the key from the sessions rule of the binding that
+/// takes the encode request. A tenant's four requests carry one value
+/// under `x-talk` and four under `x-chat`. The key is the first header's,
+/// so the rule's pins hold them to the pair their first one took. Another
+/// caller's four requests are keyed by
 /// `x-chat` so, whatever they carry under `x-talk`. Four requests that
 /// carry four values under their own binding's header are four keys: their
 /// prefills and their decodes come in turn. The key places no item: the
@@ -736,7 +930,7 @@ fn estimating_stage() -> (
     );
     let sides = |prefill: &str| {
         let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
+        format!(r#""plan":"epd","profile":{profiles}"#)
     };
     let bindings = format!(
         r#"{{"match":{{"model":"*","uncached_tokens":{{"min":{BOUND}}}}},{cold}}},

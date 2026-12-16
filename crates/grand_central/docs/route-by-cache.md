@@ -86,7 +86,14 @@ A standalone service keeps one tree for both kinds of request.
 The stage reads it for a request with token ids only while the index holds no block, and for a request with only its text whatever the index holds.
 [The `index` block](#the-index-block) bounds those trees.
 
-The exception is a profile with a [plugin](policy-spec.md#plugins)'s stage: it reads no such tree, and for the last two rows it reads the record of sent prefixes.
+The exception is a profile that is named no rows.
+Such a profile holds a [plugin](policy-spec.md#plugins)'s stage, a host-registered stage that is shown the whole pool, or two `warmup-slice` windows of different rules.
+
+For the second row such a profile reads the tree for a request that carries no list of block hashes.
+For a request that carries its list it reads the record of sent prefixes.
+An SMG gateway's request carries none, unless a stage of the spec reads the hashes itself.
+Such a stage is `consistent-hash` with `prefix_tokens`, a binding's `match.uncached_tokens`, or a plugin's stage that declares the hashes.
+For the last row it reads the record of sent prefixes.
 
 For one side of such a pair, the stage decides worker by worker.
 A worker with blocks in the index is matched by its cache events, and any other worker by the record of prefixes sent to it.
@@ -172,6 +179,10 @@ This is the preset's spec:
 <!-- preset: prefix_hash -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   prefix_hash:
     filter: [healthy, not-overloaded, not-tried]
@@ -185,9 +196,6 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: prefix_hash
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
 ```
 
 A request with an `x-smg-routing-key` header is placed by that key.
@@ -220,23 +228,26 @@ This is the preset's spec:
 <!-- preset: consistent_hashing -->
 ```yaml
 apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
+      - header: x-forwarded-for
+        client: true
+      - header: cookie
+        client: true
+      - header: x-smg-target-worker
+        target: true
 profiles:
   consistent_hashing:
     filter: [healthy, not-overloaded, not-tried]
-    score: [consistent-hash]
+    score:
+      - consistent-hash:
+          session_key_keeps_overloaded_owner: true
     pick: best
 bindings:
   - match: { model: "*" }
     profile: consistent_hashing
-    routing_key:
-      sources:
-        - header: x-smg-routing-key
-        - header: x-forwarded-for
-          client: true
-        - header: cookie
-          client: true
-        - header: x-smg-target-worker
-          target: true
 ```
 
 A request with a value in `x-smg-target-worker` goes to one worker only: the worker at that position among the workers that can take the request, counted from 0.
@@ -245,8 +256,13 @@ Where no worker at all can take the request, it is placed as one that names no w
 A value with a byte other than a tab or printable ASCII names no worker, and its request is placed as one with no such header.
 
 A request with no such header is placed by its `x-smg-routing-key` header.
-With no routing key, the ring uses the client's key: `x-forwarded-for`, or `cookie` where that is absent.
-With neither, every worker scores the same, and `best` picks one at random.
+While the binding steers, this session key keeps its overloaded owner among regular workers.
+With no session key, the ring uses the client's key from `x-forwarded-for`, or `cookie` where that is absent.
+If its owner is overloaded, a client key moves to the next free worker on the ring.
+With neither key, every eligible worker scores the same and `best` picks one at random.
+
+If every worker is overloaded, the ring places client and keyless requests among them.
+
 [The request's key](policy-spec.md#the-requests-key) has the rules of each source.
 
 ## The `index` block
@@ -310,11 +326,12 @@ A prompt shorter than one block is not recorded there.
 A gateway there hears no cache event, so it hashes a prompt's token ids by the spec's `view.block_size`, or by 16 tokens where the spec states none.
 Set that field to the size of your workers' cache blocks.
 With another size no block of a prompt matches the service's index of cache events, for any stage.
+The service's leader writes one warning for each model whose recorded block size is another, with both sizes.
 
 A gateway that has no token ids for a request hashes its text instead, in windows of a fixed number of bytes.
 The service records such a request by its windows, and a window counts as a block.
-Under the `cache_aware` preset, the service stops using its tree for such a request once the model's index of cache events holds a block.
-The request then has no holder, since Grand Central's own record is not read for it either.
+Under the `cache_aware` preset, the service keeps using its tree for such a request once the model's index of cache events holds a block.
+Such a request reads no cache event, so its holders are the workers that the tree names.
 [A request hashed by its text](stages.md#a-request-hashed-by-its-text) has the rules.
 
 Under `consistent_hashing`, a routing key keeps the worker that the gateway's own ring gives it.

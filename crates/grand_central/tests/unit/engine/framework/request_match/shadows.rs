@@ -1,18 +1,9 @@
-//! Cases of a shadow beside a request match: the shadow of a binding of
-//! one profile, what it reads behind a keeping decision that read no key,
-//! and a shadow that shows its rows.
+//! When request facts select the binding, the live decision must retain its position for the
+//! shadow. A model alone cannot identify it. A canary decision skips the binding's shadow.
 
 use super::*;
 
-/// The shadow of a binding of one profile is taken beside a match on the
-/// request, over the stock catalog, on a binding that asks nothing and on
-/// the one that asks: the engine asks it of a request behind the decision
-/// that finds the request's binding. A list keeps the third word of such
-/// a model, with a canary on another of its bindings or with none, and
-/// the request's own binding says its shadow's word. A shadow whose
-/// profile reads who holds a prompt is refused by the shadow's path: no
-/// caller names such a shadow rows of its own there. A document that
-/// states no request field takes it as before.
+/// With request matching, callers supply no separate holder rows for a single-profile shadow.
 #[test]
 fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first"}"#;
@@ -21,8 +12,7 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first","#,
         r#""shadow":"third"},{"profile":"second"}"#
     );
-    // A fourth profile, for a canary. The catalog is one whose host states
-    // a tenant: a canary names its requests by their tenants over it.
+    // The host supplies tenants for canary selection.
     let built = |bindings: &str| {
         let mut document = document(bindings);
         let fourth = r#"{"filter":["healthy"],"pick":"random"}"#;
@@ -41,11 +31,7 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
             prompt_tokens: tokens,
             ..RequestFacts::default()
         };
-        // What one request's decisions say: the profile its live decision
-        // ran under, the place that decision kept where the binding there
-        // names a shadow, and the profile the shadow ran under, read at
-        // that place. The profiles stand in their names' order: `first`,
-        // `fourth`, `second`, `third`.
+        // Profile numbers follow name order (`first`, `fourth`, `second`, `third`).
         let said = |engine: &Engine, facts: &RequestFacts<'_>| {
             let (rows, cx, of_pool) = (pool(), Constraints::default(), PoolFacts::default());
             let mut scratch = Scratch::new();
@@ -57,8 +43,6 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         };
         let shadowed_at = |at: u32| (Some(2_u16), Some(at), Some(3_u16));
         let unshadowed = (Some(0_u16), None, None);
-        // The shadow on the binding that asks nothing: a short prompt's
-        // own binding names it, and a long prompt's names none.
         let engine = built(&format!("{sized},{shadowed}")).expect("the document validates");
         let at = engine.binding_position("m", Phase::Single);
         assert_eq!(at, None);
@@ -66,7 +50,6 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         assert_eq!(word, Some(Engine::SHADOW_BY_REQUEST));
         assert_eq!(said(&engine, &sized_request(7)), shadowed_at(1));
         assert_eq!(said(&engine, &sized_request(8)), unshadowed);
-        // On the binding that asks.
         let engine = built(asking).expect("the document validates");
         let word = engine.list_word_at(None, "m", Phase::Single);
         assert_eq!(word, Some(Engine::SHADOW_BY_REQUEST));
@@ -75,9 +58,6 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
             (Some(0), Some(0), Some(3))
         );
         assert_eq!(said(&engine, &sized_request(7)), (Some(2), None, None));
-        // A canary beside the shadow, which takes one tenant's requests:
-        // the model keeps the shadow's word, a request the canary decides
-        // asks no shadow, and every other request of the binding asks it.
         let with_canary = concat!(
             r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first"},"#,
             r#"{"profile":"second","shadow":"third","#,
@@ -94,9 +74,6 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         assert_eq!(said(&engine, &of_tenant("other")), shadowed_at(1));
         assert_eq!(said(&engine, &sized_request(7)), shadowed_at(1));
         assert_eq!(said(&engine, &sized_request(8)), unshadowed);
-        // The shadow asked with no keeping decision by a request ahead of
-        // it finds no place, and the entry of a model alone answers none
-        // for such a model.
         let (rows, cx, of_pool) = (pool(), Constraints::default(), PoolFacts::default());
         let mut scratch = Scratch::new();
         let short = sized_request(7);
@@ -107,7 +84,6 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
             .shadow(&short, &of_pool, &rows, &cx, &mut scratch)
             .is_none());
     }
-    // A shadow that reads who holds a prompt.
     let holding = |bindings: &str| {
         let mut document = document(bindings);
         document.profiles.insert("aware".to_owned(), aware());
@@ -127,15 +103,7 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
     assert_eq!(holding(by_holders), Ok(()));
 }
 
-/// A keeping decision by a request that answers before it reads its key
-/// leaves no reading of an earlier one, as the keeping entry of a model
-/// alone leaves none. Here a long prompt's binding pins a session and
-/// names a shadow. The first decision reads the key, and its commit pins
-/// a worker. The same request is decided again over a pool every worker
-/// of which is overloaded: the live filters keep nobody, and the decision
-/// answers before it reads its key. Its shadow, whose filters keep the
-/// pool, reads the pins as they stand: the pinned worker, where its own
-/// stages would place another.
+/// All rows fail the live overload filter before key lookup. The shadow must see the current pin.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() {
@@ -147,9 +115,10 @@ fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() 
                      "score":["least-requests"],"pick":"best"},
           "open":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy"],"pick":"random"}},
+        "sessions":{"sticky":{"sticky_header":"x-talk"}},
         "bindings":[
           {"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"guarded",
-           "shadow":"open","sessions":{"sticky_header":"x-talk"}},
+           "shadow":"open","sessions":"sticky"},
           {"match":{"model":"m"},"profile":"rest"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -192,8 +161,7 @@ fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() 
     assert_eq!(first.map(|target| target.id), Some(rows[0].id));
 }
 
-/// A filter of a host's own build that opens a scope over the rows, as a
-/// plugin's stage does. It keeps every row.
+/// Opens a scope over the rows as a plugin would.
 #[derive(Debug)]
 struct Shown;
 
@@ -219,12 +187,7 @@ impl Filter for Shown {
     }
 }
 
-/// A shadow profile that shows its rows to a plugin gives a matched model
-/// the word that its rows are written, as it gives the model of one
-/// binding. A shadow reads the rows its live decision read, and the engine
-/// declines a profile that shows its rows over a veto stated beside them.
-/// The word is the model's, over the bindings a request of it can take:
-/// the binding that asks names the shadow, or the one behind it does.
+/// A shadow shares live rows. Showing them to a plugin rules out a veto alongside those rows.
 #[test]
 fn a_shadow_that_shows_its_rows_gives_a_matched_model_its_word() {
     const SHADOW: &str = r#","shadow":"seen""#;

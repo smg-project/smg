@@ -1,11 +1,8 @@
-//! The cases of an `epd` binding's canary that names a profile for the
-//! encode side, at a controller's deciding call. An encode request's frame
-//! is decided by the engine's one pass, which asks the canary for that
-//! profile ahead of the pair, by the frame's own facts. So a frame the
-//! canary takes has each item placed by the canary's encode profile and
-//! its pair decided by the canary's, and every other frame has both from
-//! the binding's own. Beside a match on the request the canary is the one
-//! of the binding the frame's facts find.
+//! The matched `epd` binding's canary uses the frame's facts before the pair decision.
+//! Its choice covers both the pair and the items. If the canary omits an encode profile,
+//! the binding's own profile places the items. Under the controller's catalog, a later
+//! decode follows the initial canary choice.
+//! Profile indices follow name order. Header indices follow the view.
 
 use std::{
     sync::{Arc, OnceLock},
@@ -30,8 +27,7 @@ use crate::{
     store::MemoryStore,
 };
 
-/// A filter of a host's own build that refuses one worker: the one its
-/// cell names, once the case has written its workers.
+/// The filter is registered before the fixture knows the worker ID.
 #[derive(Debug)]
 struct Refuses(&'static str, Arc<OnceLock<WorkerId>>);
 
@@ -47,22 +43,9 @@ impl Filter for Refuses {
     }
 }
 
-/// An `epd` binding's canary names a profile for each of the three sides,
-/// and takes the frames that carry its header. The binding's own encode
-/// profile refuses the second encoder and the canary's the first, so an
-/// item's encoder says which profile placed it. A frame that carries the
-/// header is the canary's on both counts: its pair is decided by the
-/// canary's prefill profile, and each of its items goes to the second
-/// encoder. A frame without it is the binding's own on both.
-///
-/// The spec stands over the catalog a controller validates a document
-/// over, which says of itself that a later decode follows its pair's first
-/// decision: the standalone service takes the canary's encode profile
-/// where it takes the pair's canary.
+/// Opposite exclusions identify the encode profile independently of the prefill trace.
 #[test]
 fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
-    // The places of the two prefill profiles among the document's six,
-    // which it orders by name.
     const NEXT_PREFILLS: u16 = 4;
     const PREFILLS: u16 = 5;
     let (first, second) = (Arc::new(OnceLock::new()), Arc::new(OnceLock::new()));
@@ -87,9 +70,9 @@ fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
           },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
               "canary": { "header": { "name": "x-canary", "values": ["on"] },
-                "profiles": { "encode": "next-encoders", "prefill": "next-prefills",
+                "profile": { "encode": "next-encoders", "prefill": "next-prefills",
                               "decode": "next-decodes" } } }
           ]
         }"#,
@@ -112,7 +95,6 @@ fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
         let canary = n % 2 == 0;
         let mut frame = frame_of(ENCODED, n, 2, WireModes::NONE, None);
         if canary {
-            // A frame names a header by its place in the view.
             let facts = frame.facts.as_mut().expect("the case's frame has facts");
             facts.headers = vec![proto::Header {
                 name: 0,
@@ -130,21 +112,9 @@ fn an_encode_frames_items_are_its_canarys_where_its_pair_is_at_a_controller() {
     }
 }
 
-/// Two `epd` bindings by a prompt's size at a controller's deciding call,
-/// each with a canary. A prompt of a hundred tokens or more takes the
-/// first binding, whose canary takes the frames that carry its header and
-/// names a profile for the prefill side and for the encode side. Every
-/// other frame takes the second binding, whose canary takes every frame of
-/// its own and names a prefill profile alone. An encode request's frame is
-/// asked the canary of the binding its own facts find. A long prompt that
-/// carries the header is the first canary's on both counts, and one
-/// without it the bindings' own on both. A short prompt's pair is the
-/// second canary's and its items go by the bindings' own encode profile,
-/// with the header or without it.
+/// The short prompt always takes its prefill-only canary, regardless of the header.
 #[test]
 fn an_encode_frame_beside_a_match_is_asked_the_canary_of_the_binding_its_facts_find() {
-    // The places of the three prefill profiles among the document's six,
-    // which it orders by name.
     const LONG_PREFILLS: u16 = 3;
     const PREFILLS: u16 = 4;
     const SHORT_PREFILLS: u16 = 5;
@@ -170,12 +140,12 @@ fn an_encode_frame_beside_a_match_is_asked_the_canary_of_the_binding_its_facts_f
           },
           "bindings": [
             { "match": { "prompt_tokens": { "min": 100 } }, "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
               "canary": { "header": { "name": "x-canary", "values": ["on"] },
-                "profiles": { "encode": "long-encoders", "prefill": "long-prefills" } } },
+                "profile": { "encode": "long-encoders", "prefill": "long-prefills" } } },
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
-              "canary": { "percent": 100, "profiles": { "prefill": "short-prefills" } } }
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "canary": { "percent": 100, "profile": { "prefill": "short-prefills" } } }
           ]
         }"#,
     )
@@ -199,7 +169,6 @@ fn an_encode_frame_beside_a_match_is_asked_the_canary_of_the_binding_its_facts_f
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
         facts.prompt_tokens = if long { 100 } else { 99 };
         if carried {
-            // A frame names a header by its place in the view.
             facts.headers = vec![proto::Header {
                 name: 0,
                 value: "on".to_owned(),

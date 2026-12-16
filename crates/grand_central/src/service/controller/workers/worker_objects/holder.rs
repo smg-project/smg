@@ -61,10 +61,12 @@ pub(crate) struct FoundDial {
 
 /// The replica's worker objects: their holder and the store their rows
 /// stand in. The registry is built here, and the holder alone
-/// writes it. Each object connects to its engine through the engine clients'
-/// gRPC connector, so a worker of the host-local wire has no connection
-/// here. The replica cannot dial a row that one gateway alone reaches: such
-/// a row's object is built with its checks off, and no probe is sent to it.
+/// writes it. Each object connects to its engine through the holder's
+/// connector: the engine clients' gRPC connector, or the one a controller's
+/// bind states in its place ([`Self::with_connector`]). A worker of the
+/// host-local wire has no connection here. The replica cannot dial a row
+/// that one gateway alone reaches: such a row's object is built with its
+/// checks off, and no probe is sent to it.
 ///
 /// The object of an engine's row states its row's overload thresholds over
 /// the program's default, which the controller's start states
@@ -123,7 +125,8 @@ impl WorkerObjects {
     /// a row lays its object. `overload` is the thresholds the object of an
     /// engine's row states for each signal its row names none for: the
     /// start's. `found` is what the replica's start gives for the workers
-    /// its discovery finds.
+    /// its discovery finds. Each object connects through the engine
+    /// clients' gRPC connector: the stock controller's.
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         overload: OverloadThresholds,
@@ -133,8 +136,11 @@ impl WorkerObjects {
     }
 
     /// [`Self::stating`] with `connector` making each object's engine
-    /// connection.
-    pub(super) fn with_connector(
+    /// connection: the one a host's bind states
+    /// ([`Controller::bind_dialing`](crate::service::controller::Controller::bind_dialing)).
+    /// The discovery's registrations ask the holder for it, so they dial
+    /// through it too.
+    pub(crate) fn with_connector(
         store: Arc<MemoryStore>,
         connector: Arc<dyn EngineConnector>,
         overload: OverloadThresholds,

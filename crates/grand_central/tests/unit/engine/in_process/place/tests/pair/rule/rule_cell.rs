@@ -1,21 +1,17 @@
-//! The cases of the cell a host lends beside a route's rule
-//! ([`RuleCell`], [`PlaceRequest::admits_kept`]). Under a picker that
-//! takes turns a pair's rule is asked of its two lists ahead of the
-//! call's first decision ([`Ahead`]). With a cell lent, the first request
-//! asks, the cell keeps the places the rule takes of each list, and a
-//! later request is held to them with no ask of either list ahead.
+//! A host reusing a `RuleCell` must keep the rule's answers stable. The cell covers
+//! whole lists, so caller-specified places bypass it. A spec-wide mark alone cannot
+//! enable reuse. The pair must qualify for a hold ahead.
 //!
-//! A build with debug assertions asks both lists again at every request
-//! and holds the cell to the answer, so these cases count a rule's calls
-//! by the build they run in.
+//! With round robin here, the first request caches accepted places. Later requests
+//! still check picks. Debug assertions recheck cached lists before deciding and panic
+//! on a mismatch. To simulate a change without tripping that check, the two tests
+//! using `looks` preserve the original answers for the six debug calls per request.
 
 use super::{
     turns::{calls_of, id_at, placed_by, turning},
     *,
 };
 
-/// The places in its two lists one pair of `engine` is placed on over
-/// `lists`, under `admits`, its route's rule, lent with `cell`.
 fn placed_kept(
     engine: &'static InProcess,
     lists: &Lists,
@@ -33,27 +29,16 @@ fn placed_kept(
     [prefill, decode]
 }
 
-/// What `cell` says it keeps of the prefills and of the decodes: `None`
-/// for a list its rule was not asked of yet, `Some(None)` for one of
-/// which the rule refused no worker, and else how many places it keeps.
+/// Per list, `None` means unasked, `Some(None)` means all accepted, and
+/// `Some(Some(n))` counts kept places, including zero.
 fn kept(cell: &RuleCell) -> String {
     format!("{cell:?}")
 }
 
-/// [`kept`]'s words for a cell that keeps `prefills` and `decodes`.
 fn keeps(prefills: &str, decodes: &str) -> String {
     format!("RuleCell {{ prefills: {prefills}, decodes: {decodes} }}")
 }
 
-/// A pair that lends a cell with its rule takes the turns it took with
-/// none. Over three prefills and three decodes that all pair, whichever
-/// worker of either list the rule refuses: six such pairs in a row go to
-/// that list's two others turn about and to the other list's three in
-/// its order, and 600 more go 300 and 300 on the first list and 200, 200
-/// and 200 on the second. The cell keeps two places of the list the rule
-/// narrows, and no list of the one it takes whole. Run 600 times with two
-/// pairs of no rule ahead of each ruled one, the pairs with no rule keep
-/// the narrowed list's turns to themselves.
 #[test]
 fn a_ruled_pair_that_lends_a_cell_takes_the_turns_it_took_with_none() {
     let narrowed = ["Some(Some(2))", "Some(None)"];
@@ -83,14 +68,6 @@ fn a_ruled_pair_that_lends_a_cell_takes_the_turns_it_took_with_none() {
     }
 }
 
-/// The first request that lends a cell asks its rule of both lists, each
-/// worker once, and the cell keeps the places the rule takes. A later
-/// request asks the rule of its pick's two workers alone. Over four
-/// prefills and four decodes with the second and the third of each
-/// refused, six pairs go to the first and the fourth of each list turn
-/// about. The first pays ten calls of its rule: the eight workers, then
-/// the pick's two. Each of the five behind it pays the pick's two, and in
-/// a build with debug assertions the eight ahead of them again.
 #[test]
 fn a_cell_is_filled_by_its_first_request_and_read_by_the_later_ones() {
     let (engine, lists, cell) = (turning(), Lists::of(4, 4), RuleCell::new());
@@ -115,8 +92,6 @@ fn a_cell_is_filled_by_its_first_request_and_read_by_the_later_ones() {
         let about = [one, other, one, other, one, other];
         assert_eq!(turns, about, "list {list}");
     }
-    // The asks ahead a request behind the first is spared: none of them
-    // where the build's own check asks both lists again.
     let spared = |nth: usize| {
         if nth == 0 || cfg!(debug_assertions) {
             0
@@ -131,12 +106,6 @@ fn a_cell_is_filled_by_its_first_request_and_read_by_the_later_ones() {
     assert_eq!(*asked.borrow(), calls, "the two lists once, then each pick");
 }
 
-/// A rule that takes every worker keeps no list in its cell: the cell
-/// says of each list that the rule refused no worker of it. Six such
-/// pairs over three prefills and three decodes go to each list's workers
-/// in its order, twice round, as with no cell. The first pays eight calls
-/// of its rule, and each behind it the pick's two: 18 calls in all, and
-/// 48 in a build with debug assertions.
 #[test]
 fn a_rule_that_takes_every_worker_keeps_no_place_in_its_cell() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
@@ -157,11 +126,6 @@ fn a_rule_that_takes_every_worker_keeps_no_place_in_its_cell() {
     assert_eq!(asked.get(), calls);
 }
 
-/// A cell is read where its caller states no place of either list: it
-/// keeps the rule's word of a list whole. A pair whose caller states the
-/// last three of four prefills, under a rule that refuses the third, is
-/// held as with no cell: six pairs go to the second and the fourth turn
-/// about, the rule is never asked of the first, and the cell stays empty.
 #[test]
 fn a_cell_is_not_read_where_its_caller_states_places() {
     let (engine, lists, cell) = (turning(), Lists::of(4, 3), RuleCell::new());
@@ -197,10 +161,6 @@ fn a_cell_is_not_read_where_its_caller_states_places() {
     assert_eq!(kept(&cell), keeps("None", "None"));
 }
 
-/// A cell is read where the hold stands, and nowhere else. Under a pair
-/// document whose pickers keep no order, a rule that takes every worker
-/// of three prefills and three decodes is asked of the pick's two workers
-/// alone, and the cell lent with it stays empty.
 #[test]
 fn a_cell_is_not_read_under_pickers_that_keep_no_order() {
     let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
@@ -217,12 +177,6 @@ fn a_cell_is_not_read_under_pickers_that_keep_no_order() {
     assert_eq!(kept(&cell), keeps("None", "None"));
 }
 
-/// The cell's road reads the pair's own two pickers, where the call's
-/// opening reads the document's mark alone. Under a document one of whose
-/// pickers takes turns, a pair whose binding's two pickers keep no order
-/// reads no cell: a rule that takes every worker of three prefills and
-/// three decodes is asked of the pick's two workers alone, and the cell
-/// lent with it stays empty.
 #[test]
 fn a_cell_is_not_read_where_another_profiles_picker_takes_turns() {
     let mut document = PolicySpec::pair_presets("power_of_two", "power_of_two").expect("presets");
@@ -232,7 +186,7 @@ fn a_cell_is_not_read_where_another_profiles_picker_takes_turns() {
     let unbound = unbound.expect("the preset's profile");
     document.profiles.insert("unbound".into(), unbound);
     let engine = hosted(engine_of(&document));
-    let marked = engine.spec().engine().some_take_turns();
+    let marked = engine.spec().engine().some_hold_a_pair();
     assert!(marked, "the unbound profile's picker takes turns");
     let (lists, cell) = (Lists::of(3, 3), RuleCell::new());
     let asked = Cell::new(0);
@@ -245,29 +199,12 @@ fn a_cell_is_not_read_where_another_profiles_picker_takes_turns() {
     assert_eq!(kept(&cell), keeps("None", "None"));
 }
 
-/// A rule that turns under its cell breaks its host's promise. The rule
-/// is asked of each pick's two workers all the same, so no pair goes to a
-/// worker it refuses now: where it still takes a kept place, the host
-/// loses the evenness of its turns. Over
-/// three prefills and three decodes the rule first refuses the first
-/// decode, and the cell keeps the two others. Then it refuses the second
-/// decode and takes the first: twelve pairs all go to the third decode,
-/// the one kept place the rule still takes. None goes to the second,
-/// which it refuses now, and none to the first, which the cell does not
-/// keep.
-///
-/// A build with debug assertions looks at both lists again ahead of each
-/// request, six calls here, and panics where the answer moved
-/// ([`a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build`]). So
-/// this rule answers those six calls of a request as it answered at
-/// first, and turns for the calls behind them: the calls a build with no
-/// such check makes.
+/// A changed rule can upset the rotation. Only the third decode is both kept and accepted.
 #[test]
 fn a_rule_that_turns_under_its_cell_sends_no_pair_to_a_worker_it_refuses_now() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
     let decodes = [lists.decode_id(0), lists.decode_id(1)];
     let looks = if cfg!(debug_assertions) { 6 } else { 0 };
-    // Whether the rule turned, and its calls in the request at hand.
     let (turned, asked) = (Cell::new(false), Cell::new(0));
     let admits = |worker: &dyn Worker| {
         asked.set(asked.get() + 1);
@@ -287,26 +224,13 @@ fn a_rule_that_turns_under_its_cell_sends_no_pair_to_a_worker_it_refuses_now() {
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
 }
 
-/// A rule that turns from every place its cell keeps costs its host a
-/// placement. Over three prefills and three decodes the rule first
-/// refuses the first decode, and the cell keeps the two others. Then it
-/// takes the first decode alone. A request that lends the cell is held to
-/// the two kept places: the rule refuses each pick, and the call's asks
-/// behind it find no kept place the rule takes. The request is shed with
-/// no endpoint, under the rule's name, though the rule takes a decode.
-/// The same request with no cell lent is placed on that decode: its rule
-/// is asked of the three decodes ahead.
-///
-/// A build with debug assertions panics ahead of that request's first
-/// decision. This rule answers its six calls as it answered at first, as
-/// the rule of the case above does.
+/// Rechecking picks can exclude kept workers but cannot add a newly accepted decode.
 #[test]
 fn a_rule_that_turns_from_every_kept_place_is_shed_where_no_cell_places() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
     let others = [lists.decode_id(1), lists.decode_id(2)];
     let first = lists.decode_id(0);
     let looks = if cfg!(debug_assertions) { 6 } else { 0 };
-    // Whether the rule turned, and its calls in the request at hand.
     let (turned, asked) = (Cell::new(false), Cell::new(0));
     let admits = |worker: &dyn Worker| {
         asked.set(asked.get() + 1);
@@ -336,19 +260,12 @@ fn a_rule_that_turns_from_every_kept_place_is_shed_where_no_cell_places() {
     };
     assert_eq!(engine.place(&request).err(), Some(shed));
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
-    // With no cell the rule is asked of the three decodes ahead, as it
-    // answers now, and the pair goes to the one it takes.
+    // Without a cell, apply the changed rule from the first list check.
     asked.set(looks);
     let at = placed_by(engine, &lists, Some(&admits));
     assert_eq!(at[1], 0, "the decode the rule takes now");
 }
 
-/// A build with debug assertions holds a host to its promise: it asks
-/// the rule of both lists again at every request that lends a cell, and
-/// panics where the rule takes other places than the cell keeps. The rule
-/// first refuses the first of three decodes, then the second: the second
-/// request's hold panics ahead of its first decision, so no pick is
-/// issued for it, and the cell keeps what it kept.
 #[cfg(debug_assertions)]
 #[test]
 fn a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build() {
@@ -383,12 +300,7 @@ fn a_rule_that_turns_under_its_cell_is_caught_by_a_debug_build() {
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
 }
 
-/// Requests that lend one cell at once fill it together: each asks its
-/// rule where the cell holds no word yet, none waits for another, and one
-/// answer stays. Eight threads place 75 pairs each over three prefills
-/// and three decodes, under a rule that refuses the first decode: the 600
-/// go 300 and 300 on the two other decodes and 200, 200 and 200 on the
-/// prefills, and the cell keeps the two decodes.
+/// Callers finding an empty entry each ask the rule without waiting for one another.
 #[test]
 fn requests_that_fill_one_cell_at_once_keep_one_answer() {
     let (engine, lists, cell) = (turning(), Lists::of(3, 3), RuleCell::new());
@@ -412,14 +324,7 @@ fn requests_that_fill_one_cell_at_once_keep_one_answer() {
     assert_eq!(kept(&cell), keeps("Some(None)", "Some(Some(2))"));
 }
 
-/// A pair that lends a cell with its rule takes no turn of either list
-/// where the rule takes no worker of one, as with no cell: the cell's
-/// word of the two lists is the hold's ([`Ahead`]). Run 600 times, two
-/// pairs with no rule and then one whose rule takes no prefill, or no
-/// decode: the pairs with no rule share each list evenly, 400, 400 and 400
-/// over three and three, and each ruled pair is refused. The cell keeps no
-/// place of the list the rule takes no worker of, and behind such prefills
-/// the decodes are not asked.
+/// Rejecting every prefill skips the early decode check, leaving its cell entry unset.
 #[test]
 fn a_pair_that_lends_a_cell_takes_no_turn_where_its_rule_takes_no_worker_of_a_list() {
     let words = [

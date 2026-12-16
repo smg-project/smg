@@ -1,5 +1,4 @@
-//! The cases of an encode request through the deciding threads, and the
-//! fleet and the frames the frame decision's encode cases share with them.
+//! Encode fixtures shared with the frame decision tests.
 
 use std::sync::atomic::Ordering;
 
@@ -19,13 +18,9 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// The model of the encode request's cases.
 pub(crate) const ENCODED: &str = "model-encoded";
 
-/// The encode plan's document as `generation`, with the stages of
-/// `catalog`: an encode request's three sides, each among the workers its
-/// health filter keeps, by its own picker: the encoders' first of `picks`,
-/// then the prefills', then the decodes'.
+/// `picks` lists encode, prefill and decode pickers in order. Each picks after its health filter.
 pub(crate) fn encode_plan_in(
     catalog: &StageRegistry,
     generation: u64,
@@ -43,7 +38,7 @@ pub(crate) fn encode_plan_in(
           }},
           "bindings": [
             {{ "plan": "epd",
-              "profiles": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
+              "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }} }}
           ]
         }}"#
     );
@@ -53,15 +48,13 @@ pub(crate) fn encode_plan_in(
         .expect("the catalog holds every stage the document names")
 }
 
-/// The encode plan's document of this build's own stages as generation 1:
-/// each side by a seeded draw.
+/// Generation 1 uses a seeded draw on each side.
 pub(crate) fn encode_plan() -> AppliedSpec {
     encode_plan_in(&StageRegistry::builtin(), 1, ["random"; 3])
 }
 
-/// What a member of the cases states beside its role: the wires it is
-/// dialed on, the one gateway that dials it where one alone does, whether
-/// it states its end of the encode handoff, and whether it takes images.
+/// When set, `only` limits reachability to one gateway. For encoders and prefills,
+/// `pushes` advertises their end of the handoff. `vision` means the worker accepts images.
 #[derive(Clone, Copy)]
 pub(crate) struct Stated {
     pub(crate) wires: WireModes,
@@ -70,8 +63,6 @@ pub(crate) struct Stated {
     pub(crate) vision: bool,
 }
 
-/// A member every gateway dials on the HTTP wire, with its end stated,
-/// that takes no images.
 pub(crate) const PUSHING: Stated = Stated {
     wires: WireModes::HTTP,
     only: None,
@@ -79,10 +70,7 @@ pub(crate) const PUSHING: Stated = Stated {
     vision: false,
 };
 
-/// A ready member `name` of `model` in `role` that states `stated`,
-/// written through `objects`. An encoder and a prefill that state their
-/// end state one push between them, under one runtime: one encode class,
-/// which every such prefill names.
+/// `member_stating` with default hard demands.
 pub(crate) fn member_of(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -101,27 +89,24 @@ pub(crate) fn member_of(
     )
 }
 
-/// [`member_of`] for a worker that states `demands` for a request's hard
-/// demands.
 pub(crate) fn member_stating(
     store: &MemoryStore,
     objects: &Objects<Members>,
     model: &str,
     member: (&str, Role),
     stated: Stated,
-    demands: DemandFacts,
+    demands: DemandFacts<()>,
 ) -> WorkerId {
     written_ready(store, objects, member_facts(model, member, stated, demands))
 }
 
-/// The facts [`member_stating`] writes of its member. A case that states
-/// more of a member, as an encoder that processes references, changes
-/// them and writes them itself ([`written_ready`]).
+/// Encoders and prefills with `pushes` share one runtime and push class.
+/// To add capabilities such as reference processing, edit the facts before `written_ready`.
 pub(crate) fn member_facts(
     model: &str,
     (name, role): (&str, Role),
     stated: Stated,
-    demands: DemandFacts,
+    demands: DemandFacts<()>,
 ) -> WorkerFacts {
     let key = format!("http://{name}:8000");
     let encode = match role {
@@ -153,9 +138,7 @@ pub(crate) fn member_facts(
     }
 }
 
-/// The `n`th encode request's frame for `model`: a frame of the encode
-/// phase that carries `keys` keys, each a hash of its own, and what its
-/// gateway states of itself.
+/// Each item gets its own hash within request `n`.
 pub(crate) fn frame_of(
     model: &str,
     n: u8,
@@ -179,14 +162,7 @@ pub(crate) fn frame_of(
     frame
 }
 
-/// An encode request that carries its items is decided by the deciding
-/// threads, as its pair's one request. Its answer carries the pick, a lease
-/// a side of the pair under one id, and each item's encoder beside them. No
-/// lease stands for an encoder and none books one. A frame that states the
-/// later decode is answered the prefill side's lease alone, as a pair's
-/// frame is. A frame of the encode phase that does not state
-/// `DecideRequest.encode` is still answered `Busy` with no reason and
-/// counted with the sides, and its answer names no encoder.
+/// The pair alone gets leases. Naming an item's encoder does not book it.
 #[tokio::test]
 async fn a_served_encode_request_is_answered_its_pairs_leases_and_each_items_encoder() {
     let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
@@ -235,10 +211,7 @@ async fn a_served_encode_request_is_answered_its_pairs_leases_and_each_items_enc
     assert_eq!(bed.store.live(GATEWAY), 2);
 }
 
-/// An encode request whose pair's decode is no member of the store gets no
-/// lease, as a pair's frame gets none: its pair is filed by the pair's
-/// issue. The request leaves as `Busy` with no reason, counted, and
-/// nothing goes on file.
+/// The pair's issue checks store membership for both sides when both are issued.
 #[tokio::test]
 async fn a_served_encode_request_whose_decode_is_no_member_of_the_store_gets_no_lease() {
     let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
@@ -256,11 +229,7 @@ async fn a_served_encode_request_whose_decode_is_no_member_of_the_store_gets_no_
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// A frame with items never stands alone. Under a plan that pairs no side
-/// a prefill frame is decided alone, over the prefills, and is filed a
-/// single's lease. The same model's frame with items is handed to the
-/// engine with them, which declines it by its binding: nothing is filed,
-/// and its answer names no encoder.
+/// Even an empty key list with `encode` present reaches the binding check.
 #[tokio::test]
 async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_no_side() {
     let mut bed = leading([]);
@@ -283,12 +252,7 @@ async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
 }
 
-/// An encode request whose gateway awaits its item's encode ahead of the
-/// pair's send says the pair's dispatch behind the time its lease has for
-/// one. The deadline's sweep ends both sides and gives their counts back.
-/// The late dispatch files the pair's lease again: the controller counts
-/// the request on both of its workers while it runs, and each side's end
-/// is a lease's end.
+/// Encoding can outlast the dispatch deadline. Here late dispatch restores both bookings.
 #[tokio::test]
 async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_while_it_runs() {
     use std::time::Duration;
@@ -314,8 +278,7 @@ async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_wh
     let id = sides.first().expect("a lease a side").0;
     assert_eq!(booked(&bed, [p, d]), [1, 1]);
 
-    // No dispatch is said inside the lease's time: the sweep ends the
-    // pair, where the pair's decider rests.
+    // Expiry can take the file once the pair's decider rests.
     let end = bed.script.taken + DISPATCH_TTL + Duration::from_secs(1);
     settled(|| {
         drop(bed.store.expire(end));
@@ -328,7 +291,6 @@ async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_wh
         "the end gave both counts back"
     );
 
-    // The pair is sent at last, the prefill's first.
     let (hand, late) = (Hand::new(GATEWAY), end + Duration::from_secs(30));
     for side in [proto::Side::Prefill, proto::Side::Decode] {
         let frame = proto::Dispatched {
@@ -351,13 +313,7 @@ async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_wh
     assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
 }
 
-/// An encode request whose gateway says its encode out, as the crate's
-/// client says it where it places the request by the controller's answer,
-/// keeps its pair's lease while the encode runs. The deadline's sweep
-/// passes the lease a second past its time and ten minutes behind its
-/// issue and ends neither side: the controller counts the request on both
-/// of its workers all the while. The pair is sent at last, and each
-/// side's end is a lease's end.
+/// Model the client's encode dispatch report before the pair's dispatch deadline.
 #[tokio::test]
 async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
     use std::time::Duration;
@@ -383,8 +339,6 @@ async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
     let id = sides.first().expect("a lease a side").0;
     assert_eq!(booked(&bed, [p, d]), [1, 1]);
 
-    // The gateway takes the answer inside the lease's time, and says the
-    // encode side's dispatch there.
     let hand = Hand::new(GATEWAY);
     let out = proto::Dispatched {
         side: proto::Side::Encode.into(),
@@ -393,9 +347,7 @@ async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
     let taken = bed.script.taken + Duration::from_secs(1);
     lifecycle::dispatched(&bed.store, &hand, &out, taken).expect("the frame reads");
 
-    // The encode outlasts the lease's time, and runs ten minutes: each
-    // sweep passes the lease, writes its deadline a span on and ends
-    // nothing, where the pair's decider rests.
+    // While the encode is out, a sweep that finds the pair due renews it from the sweep time.
     let deadline = || {
         let filed = bed.store.get(GATEWAY, LeaseId(id));
         filed.map(|filed| filed.dispatch_deadline)
@@ -414,7 +366,6 @@ async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
         assert_eq!(booked(&bed, [p, d]), [1, 1], "with both its counts");
     }
 
-    // The pair is sent at last, the prefill's first, and ends.
     let late = bed.script.taken + Duration::from_secs(601);
     for side in [proto::Side::Prefill, proto::Side::Decode] {
         let frame = proto::Dispatched {
@@ -434,13 +385,7 @@ async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
     assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
 }
 
-/// An encode request's pair is filed as a pair's is, each side under its
-/// own word: under `epd` too the service tells no stage the issue or the
-/// dispatch of a side its sessions rule keeps from the profile. A key's
-/// first encode request is each side's profile's to place, and the stage
-/// hears both issues and both dispatches. The key's next request follows
-/// its pin on both sides. Under `untold` the stage hears nothing of it
-/// ahead of its release. Under `told`, the default, it hears each word.
+/// The notification rule in `pair` also covers both pinned sides under `epd`.
 #[tokio::test]
 async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
     use std::sync::Arc;
@@ -475,14 +420,15 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
             "encoders": { "filter": ["healthy"], "pick": "random" },
             "sides": { "filter": ["healthy"], "pick": "worded" }
           },
+          "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
           "bindings": [
             { "plan": "epd",
-              "profiles": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
-              "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } }
+              "profile": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
+              "sessions": "sticky" }
           ]
         }"#;
         let mut document: PolicySpec = serde_json::from_str(document).expect("a document");
-        let rule = document.bindings[0].sessions.as_mut();
+        let rule = document.rule_mut(0);
         let rule = rule.expect("the plan's rule");
         (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
         let digest = document.digest().expect("the document digests");
@@ -515,7 +461,6 @@ async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
                 lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
             }
         };
-        // A pair's two leases stand under one id.
         let id_of = |answer: &proto::DecideAnswer| {
             let (_, sides) = pair_of(answer);
             sides.first().expect("a lease a side").0

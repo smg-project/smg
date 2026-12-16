@@ -9,7 +9,6 @@ fn the_manual_picker_declines_an_encode_item_under_the_epd_plan() {
         vec![strict_profile(), manual_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Epd { encode: 1 },
             profile: 0,
             decode_profile: Some(0),
@@ -42,7 +41,6 @@ fn epd_engine() -> Engine {
         vec![strict_profile(), least_requests_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Epd { encode: 1 },
             profile: 0,
             decode_profile: Some(0),
@@ -55,10 +53,9 @@ fn epd_engine() -> Engine {
     )
 }
 
-/// A single or an encode request under the pair plan, and a single one
-/// under `epd`, resolve to no profile and are declined by the binding,
-/// as a pair decision under a single binding is; the pair phases and
-/// `epd`'s encode phase resolve to their sides.
+/// A single or encode request passes over a pair binding. With no other
+/// binding, the engine declines it. The sides covered by each plan resolve
+/// to their profiles.
 #[test]
 fn a_single_or_encode_request_under_the_pair_plan_is_declined_by_the_binding() {
     let pair = Engine::new(

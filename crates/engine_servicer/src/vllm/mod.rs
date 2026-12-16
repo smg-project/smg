@@ -63,7 +63,7 @@ use tonic::service::Routes;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
-    kv_events::{record_with_queue, KvEventRelay, RankLoads},
+    kv_events::{record_with_queue, EndpointLocality, RankLoads},
     metrics::{Identity, ServicerMetrics},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
@@ -98,6 +98,10 @@ pub struct VllmModelInfo {
     pub bos_token_id: i32,
     pub default_sampling_params_json: String,
     pub data_parallel_size: i32,
+    /// How many ranks, from rank 0, a multi-node data-parallel leader
+    /// launched on its own host (`--data-parallel-size-local`); `None` where
+    /// not given.
+    pub data_parallel_size_local: Option<u32>,
     /// `GetServerInfo.pairing_protocol` (`SMG_PAIRING_PROTOCOL`).
     pub pairing_protocol: String,
     /// PD disaggregation identity off `kv_transfer_config`: the connector
@@ -237,6 +241,39 @@ pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOut
     }
 }
 
+/// The cap on a request's distinct stop ids that `VLLM_MAX_STOP_TOKEN_IDS`,
+/// `value`, sets on a vLLM engine from 0.35 on. `None` when unset, so the
+/// client keeps vLLM's default, and on a connection not `capped`, whose
+/// engines are older and do not read the variable. Surrounding whitespace is
+/// trimmed and underscores are dropped. A value that `int()` cannot read
+/// stops a 0.35 engine at startup, before this runs, so the looser read
+/// changes nothing. A value that is not a count fails the connection: a
+/// negative one starts the engine but makes it refuse every request.
+pub(super) fn max_stop_token_ids(
+    capped: bool,
+    value: Option<&str>,
+) -> Result<Option<usize>, String> {
+    let (true, Some(value)) = (capped, value) else {
+        return Ok(None);
+    };
+    match value.trim().replace('_', "").parse() {
+        Ok(max) => Ok(Some(max)),
+        Err(_) => Err(format!(
+            "VLLM_MAX_STOP_TOKEN_IDS={value:?} is not a count of stop token ids"
+        )),
+    }
+}
+
+/// How many ranks, from rank 0, this process launched, so they inherit its
+/// `VLLM_MAX_STOP_TOKEN_IDS`; `None`, every rank. Where the launcher counted
+/// none, a rank across hosts is not presumed to be one of them.
+pub(super) fn ranks_launched_here(
+    locality: EndpointLocality,
+    data_parallel_size_local: Option<u32>,
+) -> Option<u32> {
+    data_parallel_size_local.or_else(|| (locality == EndpointLocality::CrossHostTcp).then_some(0))
+}
+
 /// How to bind, where the engine dials in, and what to advertise.
 #[derive(Clone)]
 pub struct VllmServicerConfig {
@@ -361,16 +398,13 @@ impl VllmServicerServer {
         // known until the engines report `kv_events_config` at handshake, so
         // the relay is installed in `engine::connect_engine` instead of
         // dialing loopback ports for remote ranks at boot.
-        let kv_relay = if config.servicer.ipc_base_url.starts_with("tcp://") {
-            servicer::KvRelayState::Pending
-        } else {
-            servicer::KvRelayState::from(KvEventRelay::for_publisher(
-                &config.model.kv_events_endpoint,
-                Some(&config.model.kv_events_replay_endpoint),
-                &config.model.kv_events_topic,
-                u32::try_from(config.model.data_parallel_size).unwrap_or(1),
-            ))
-        };
+        let kv_relay = crate::kv_events::boot_relay_state(
+            &config.servicer.ipc_base_url,
+            &config.model.kv_events_endpoint,
+            Some(&config.model.kv_events_replay_endpoint),
+            &config.model.kv_events_topic,
+            u32::try_from(config.model.data_parallel_size).unwrap_or(1),
+        );
         let metrics = ServicerMetrics::new(
             &Identity {
                 model: config.model.served_model_name.clone(),

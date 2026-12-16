@@ -265,11 +265,8 @@ fn a_pairs_decision_counts_a_list_at_the_requests_places() {
 /// stands, each where wholly over its thresholds. A prefill that pairs
 /// with no decode is no prefill of that list.
 ///
-/// Under a binding that steers a decision says no list, behind a part as
-/// over whole lists. The one prefill is over its thresholds and its
-/// partner is down, so the binding has no pair to steer to. Behind a part
-/// the shed keeps the veto's name, and over whole lists it has no
-/// endpoint.
+/// A steering binding has no endpoint when the overloaded prefill's
+/// partner is down, even if a demand narrowed the lists.
 #[test]
 fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     let engine = |sheds: bool| {
@@ -340,12 +337,21 @@ fn a_pairs_decision_behind_a_part_asks_no_question_of_its_shed() {
     // A binding that steers says no list. The partner is down.
     let down = [pair_row(0, 7, false, true)];
     let apart = Some((ShedReason::NoEndpoints, "partnered"));
-    assert_eq!(said_by(&steers, &[over], &down, true), (saturated, None));
-    assert_eq!(said_by(&steers, &[over], &down, false), (apart, None));
-    assert_eq!(
-        said(&[over], &down, true),
-        (saturated, Some(ShedOver::Prefills))
-    );
+    let mut stalled = over;
+    stalled.health.stalled = true;
+    let prefills = [stalled, pair_row(1, 7, true, false)];
+    for part in [false, true] {
+        assert_eq!(said_by(&steers, &[over], &down, part), (apart, None));
+        assert_eq!(
+            said_by(&steers, &prefills, &down, part),
+            (if part { apart } else { doubt }, None),
+            "only a whole-pool count consults the first ready prefill"
+        );
+        assert_eq!(
+            said(&[over], &down, part),
+            (saturated, Some(ShedOver::Prefills))
+        );
+    }
 }
 
 /// The word of the list a shed was made over is its decision's alone:
@@ -671,46 +677,6 @@ fn a_pair_with_no_decode_at_all_is_dropped_as_unpartnered() {
 }
 
 #[test]
-fn the_pair_takes_its_decode_profile_from_the_binding_the_prefill_resolved() {
-    // A decode-phase binding to the strict profile sits before the pair
-    // binding, whose decode side is lenient; the pair uses its own.
-    let lenient = Profile {
-        name: "lenient".into(),
-        filters: vec![Box::new(Healthy)],
-        scorers: vec![],
-        picker: Box::new(Best),
-    };
-    let engine = Engine::new(
-        vec![lenient, strict_profile()],
-        vec![
-            Binding {
-                model: "*".into(),
-                phases: vec![Phase::Decode],
-                plan: Plan::Single,
-                profile: 1,
-                decode_profile: None,
-                shadow: None,
-                decode_shadow: None,
-                sessions: None,
-            },
-            pair_binding(),
-        ],
-        1,
-        Needs::default(),
-    );
-    let mut prefills = [candidate(0, 0)];
-    prefills[0].pair_class = 7;
-    let mut decodes = [candidate(0, 0)];
-    decodes[0].pair_class = 7;
-    decodes[0].health.overloaded = true;
-    let decision = decide_pair(&engine, &prefills, &decodes);
-    assert!(
-        decision.pick().is_some(),
-        "the pair binding's lenient decode side keeps the overloaded decode: {decision:?}"
-    );
-}
-
-#[test]
 fn a_pair_that_exists_is_found_past_the_prefill_pickers_targets() {
     // Five tied prefills and one decode, partnered with the fifth alone:
     // the prefill pool narrows to that one before the picker's four.
@@ -905,11 +871,7 @@ fn a_class_zero_prefill_is_passed_over_for_a_classed_one() {
     }
 }
 
-/// A pair's decode profile is a decode row of the pair binding's glob,
-/// whatever phases the binding covers: an engine built by hand may bind
-/// a pair for the prefill phase alone, and a decode decision of that
-/// model carries the pair's decode profile. A pair bound off the prefill
-/// phase starts no pair: it writes no decode row.
+/// A pair's decode profile is a decode row of the binding's glob.
 #[test]
 fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
     #[derive(Debug)]
@@ -944,7 +906,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
         vec![quiet, fed],
         vec![Binding {
             model: "pd/*".into(),
-            phases: vec![Phase::Prefill],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -968,7 +929,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
         vec![least_requests_profile(), fed],
         vec![Binding {
             model: "pd/*".into(),
-            phases: vec![Phase::Prefill],
             plan: Plan::Epd { encode: 1 },
             profile: 0,
             decode_profile: Some(0),
@@ -984,28 +944,6 @@ fn a_pairs_decode_profile_is_a_needs_row_of_the_pairs_glob() {
     assert_eq!(engine.needs_for_phase(Phase::Encode), encode);
     assert_eq!(engine.needs_for("pd/x", Phase::Decode), Needs::default());
     assert_eq!(engine.needs_rows(), [("pd/*", Phase::Encode, encode)]);
-    // No prefill lookup resolves to a pair bound for another phase.
-    let fed = Profile {
-        filters: vec![Box::new(Fed)],
-        ..least_requests_profile()
-    };
-    let engine = Engine::new(
-        vec![least_requests_profile(), fed],
-        vec![Binding {
-            model: "pd/*".into(),
-            phases: vec![Phase::Encode],
-            plan: Plan::PdPair,
-            profile: 0,
-            decode_profile: Some(1),
-            shadow: None,
-            decode_shadow: None,
-            sessions: None,
-        }],
-        1,
-        Needs::default(),
-    );
-    assert_eq!(engine.needs_for("pd/x", Phase::Decode), Needs::default());
-    assert!(engine.needs_rows().is_empty(), "{:?}", engine.needs_rows());
 }
 
 #[test]
@@ -1022,7 +960,6 @@ fn the_pair_plan_pairs_the_prefill_with_a_decode_of_its_class() {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(0),
@@ -1146,7 +1083,6 @@ fn a_prefill_without_partners_is_passed_over_for_the_next() {
         vec![least_requests_profile()],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(0),
@@ -1202,14 +1138,17 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
         || Box::new(PowerOfTwo),
         || Box::new(PowerOfTwoCountFirst),
     ];
-    for picker in pickers {
+    for (picker, overloaded) in pickers.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+        for prefill in &mut prefills {
+            prefill.health.overloaded = overloaded;
+        }
         let picker = picker();
         let name = picker.name();
         let engine = Engine::new(
             vec![
                 Profile {
                     name: "prefill".into(),
-                    filters: vec![Box::new(Healthy)],
+                    filters: vec![Box::new(Healthy), Box::new(NotOverloaded)],
                     scorers: vec![WeightedScorer {
                         scorer: Box::new(LeastRequests),
                         weight: 1.0,
@@ -1225,7 +1164,6 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
             ],
             vec![Binding {
                 model: "*".into(),
-                phases: vec![],
                 plan: Plan::PdPair,
                 profile: 0,
                 decode_profile: Some(1),
@@ -1255,7 +1193,7 @@ fn a_prefill_the_picker_passed_over_still_pairs_when_the_one_compared_cannot() {
                 &mut Scratch::new(),
             );
             let Some(pick) = decision.pick() else {
-                panic!("{name}, seed {seed}: no pair in {decision:?}")
+                panic!("{name}, seed {seed}, overloaded {overloaded}: no pair in {decision:?}")
             };
             let first = pick.targets.first().expect("a target");
             assert_eq!(
@@ -1335,7 +1273,6 @@ fn a_passed_over_prefill_pairs_with_every_decode_of_its_class() {
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -1409,26 +1346,27 @@ fn a_pairs_draws_write_their_callers_room_whole_whatever_it_held() {
         let drawn = engine.pair_drawn_for::<false>(facts, &pool, [8, 8], &cx);
         let drawn = drawn.expect("a pair asked by its draws");
         let (mut left, mut right) = ([Candidate::default(); 8], [Candidate::default(); 8]);
-        // A writer says whether its host admits the row's place: each
-        // row here states its own bit.
-        let mut write_left = |fixed: &Candidate, row: &mut Candidate| {
-            *row = *fixed;
-            row.has_capacity
-        };
-        let mut write_right = |fixed: &Candidate, row: &mut Candidate| {
-            *row = *fixed;
-            row.has_room
-        };
-        engine.decide_pair_drawn(
+        // Each row states its own bits, which the profiles' filters read.
+        let mut write_left = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+        let mut write_right = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+        let mut fallback = Default::default();
+        let decided = engine.decide_pair_drawn(
             drawn,
             facts,
             &pool,
             (&prefills, &mut left, &mut write_left),
             (&decodes, &mut right, &mut write_right),
+            || (None, None),
             &cx,
             &mut Scratch::new(),
             room,
-        )
+            &mut fallback,
+        );
+        assert!(
+            !fallback.retried(),
+            "an open pair keeps the original tie stream"
+        );
+        decided
     };
     let mut room = undecided();
     let mut decided = 0u32;

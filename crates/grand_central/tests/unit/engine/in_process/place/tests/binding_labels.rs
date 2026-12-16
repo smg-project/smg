@@ -1,5 +1,5 @@
 //! The cases of a request placed under a document one of whose bindings
-//! holds its workers to labels (`match.labels`). The call that places a
+//! holds its workers to labels (`labels`). The call that places a
 //! request answers a worker that carries every label of the request's
 //! binding, on each way its decision runs, and sheds the request under the
 //! engine's own name for it where no worker it may take carries them.
@@ -22,13 +22,10 @@ use crate::engine::{
     view::{Constraints, PoolFacts},
 };
 
-/// A model of the binding held to `tier=gold`.
 const GOLD: &str = "gold-1";
 
-/// A model of the binding held to `tier=gold` and to a `zone`.
 const ZONED: &str = "zoned-1";
 
-/// A single request's shed with no endpoint under the name `emptied_by`.
 const fn shed_under(emptied_by: &'static str) -> Unplaced {
     Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -38,12 +35,8 @@ const fn shed_under(emptied_by: &'static str) -> Unplaced {
     }
 }
 
-/// The shed of a request none of whose workers carries its binding's
-/// labels.
 const NONE_CARRIES: Unplaced = shed_under("binding-labels");
 
-/// A ready worker at `place` of a case's list whose registration carries
-/// `labels`.
 fn carrying(place: usize, labels: &[(&str, &str)]) -> Arc<dyn Worker> {
     let mut made = <BasicWorkerBuilder>::new(format!("http://worker-{place}:8000"))
         .worker_type(WorkerType::Regular)
@@ -83,12 +76,8 @@ pub(super) fn holding(document: &PolicySpec) -> &'static InProcess {
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// Three bindings, each under a profile of its own name. The requests of
-/// `gold-*` are held to the workers that carry `tier=gold`, those of
-/// `zoned-*` to the workers that carry `tier=gold` and a `zone`, and every
-/// other request to none. `gold` and `rest` take turns, and `zoned` ranks
-/// its workers by their requests. The last binding's `match` takes every
-/// model. Every decision is kept as a sample.
+/// Three bindings, each under a profile of its own name: `gold-*` requests are held to `tier=gold`,
+/// `zoned-*` to `tier=gold` and a `zone`, every other request to none.
 fn labelled() -> &'static InProcess {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
         "view":{"labels":["tier=gold","zone"]},
@@ -97,8 +86,8 @@ fn labelled() -> &'static InProcess {
           "zoned":{"filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"gold"},
-          {"match":{"model":"zoned-*","labels":["zone","tier=gold"]},"profile":"zoned"},
+          {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"gold"},
+          {"match":{"model":"zoned-*"},"labels":["zone","tier=gold"],"profile":"zoned"},
           {"match":{"model":"*"},"profile":"rest"}]}"#;
     holding(&serde_json::from_str(text).expect("a well-formed document"))
 }
@@ -113,15 +102,13 @@ fn long_held() -> &'static InProcess {
           "long":{"filter":["healthy","not-tried"],"pick":"round-robin"},
           "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     holding(&serde_json::from_str(text).expect("a well-formed document"))
 }
 
-/// One binding of every model that lists `labels`, under the rotation
-/// `live`, with `second` as the rest of its text. `next` ranks its
-/// workers by their requests.
+/// One binding of every model that lists `labels`, with `second` as the rest of its text.
 fn with_second(labels: &str, second: &str) -> &'static InProcess {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -131,20 +118,14 @@ fn with_second(labels: &str, second: &str) -> &'static InProcess {
               "next":{{"filter":["healthy","not-tried"],"score":["least-requests"],
                        "pick":"best"}}}},
             "bindings":[
-              {{"match":{{"model":"*","labels":{labels}}},"profile":"live",{second}}}]}}"#
+              {{"match":{{"model":"*"}},"labels":{labels},"profile":"live",{second}}}]}}"#
     );
     holding(&serde_json::from_str(&text).expect("a well-formed document"))
 }
 
-/// Under a document a binding of which lists a label, a list's word asks
-/// a request ahead of its decision where a binding its model's requests
-/// can take lists one: a request of the model the list was first asked
-/// for, and one of another labelled binding's model. A request of the
-/// binding that lists none is asked nothing. Where a prompt's size chooses
-/// between a labelled binding and the next, every request of the model is
-/// asked. No profile of the documents reads a signal, and the list's other
-/// word says so of each. Under a document that lists no label the list
-/// asks no request ahead.
+/// Under a document that lists a label, the list's word asks a request ahead of its decision where
+/// a binding its model's requests can take lists one, and asks nothing of a binding that lists
+/// none; under a document that lists no label it asks no request ahead.
 #[test]
 fn a_list_asks_a_request_ahead_where_its_model_can_take_a_labelled_binding() {
     let engine = labelled();
@@ -173,11 +154,9 @@ fn a_list_asks_a_request_ahead_where_its_model_can_take_a_labelled_binding() {
     assert!(!members.asks_ahead(plain.standing_spec(), GOLD, Phase::Single));
 }
 
-/// A labelled binding's requests go to the workers that carry every label
-/// it lists and to no other, under a picker that takes turns and under one
-/// that ranks: the turns go round those workers alone. The requests of a
-/// binding that lists none go round the whole list. The record kept of a
-/// decision names the request's binding.
+/// A labelled binding's requests go to the workers that carry every label it lists and to no other,
+/// under a picker that takes turns and one that ranks. Requests of a binding that lists none go
+/// round the whole list; the kept record names the request's binding.
 #[test]
 fn a_labelled_bindings_requests_go_to_the_workers_that_carry_its_labels() {
     let engine = labelled();
@@ -205,12 +184,9 @@ fn a_labelled_bindings_requests_go_to_the_workers_that_carry_its_labels() {
     assert_eq!(taken(MODEL), ([2; 6], vec![("rest", Some(2))]));
 }
 
-/// Where no worker of a request's list carries its binding's labels, the
-/// request is shed with no endpoint under the engine's own name for it. It
-/// is handed to no later binding: the document's last takes every model
-/// and holds its requests to no label, and a request of another model is
-/// placed under it over the same list. A worker that joins the list with
-/// the labels takes the next request.
+/// Where no worker of the list carries the binding's labels, the request is shed under the engine's
+/// own name, not handed to a later binding; a worker that joins the list with the labels takes the
+/// next request.
 #[test]
 fn a_request_none_of_whose_workers_carries_the_labels_is_shed_under_their_name() {
     let engine = labelled();
@@ -235,11 +211,9 @@ fn a_request_none_of_whose_workers_carries_the_labels_is_shed_under_their_name()
     assert_eq!(zoned, Some(NONE_CARRIES));
 }
 
-/// A labelled binding takes the requests its other fields take, and its
-/// labels choose none. Here its `match` asks a prompt of eight tokens or
-/// more beside a label. A prompt of that size is held to the workers that
-/// carry the label. A shorter one is the next binding's, and its requests
-/// go round the whole list.
+/// A labelled binding takes the requests its other fields take, and its labels choose none: with a
+/// `match` asking a prompt of eight tokens or more, long prompts are held to the labelled workers;
+/// shorter ones are the next binding's and go round the whole list.
 #[test]
 fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
     let engine = long_held();
@@ -266,17 +240,11 @@ fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
     assert_eq!(taken(&[7; 7]), ([2; 6], vec!["short"]));
 }
 
-/// A request beside a request field is decided by the binding its facts
-/// choose, which the labels' road lends to its decision, over a list under
-/// the draw's floor and over one above it: 8 workers and 64. The first binding
-/// asks a prompt of eight tokens or more and holds its workers to
-/// `tier=gold`. Every worker carries the label, so the cut is the list, or
-/// every third does, so it is not. A long prompt's requests go round the
-/// workers that carry the label and reach each of them, under `long`. A
-/// short prompt's go round the whole list under `short`: the next
-/// binding's, which lists none. A retry of each lands on the same workers
-/// less the one it names tried. A debug build holds the binding a decision
-/// is lent to the one its own lookup finds, at each read.
+/// A request beside a request field is decided by the binding its facts choose, over a list under
+/// the draw's floor (8 workers) and one above it (64), each with every worker labelled and with
+/// every third: long prompts go round the labelled workers under `long`, short ones the whole list
+/// under `short`; a retry lands on the same workers less the one tried. A debug build checks at
+/// each read that the binding lent to a decision is the one its own lookup finds.
 #[test]
 fn a_request_beside_a_request_field_is_decided_by_the_binding_its_facts_choose() {
     let engine = long_held();
@@ -344,11 +312,9 @@ fn a_request_beside_a_request_field_is_decided_by_the_binding_its_facts_choose()
     }
 }
 
-/// A host's filter that asks the engine again from inside a decision. It
-/// copies the facts it is shown, states a prompt of one token in its copy,
-/// and has the engine decide the copy over the rows it was shown. It notes
-/// the profile that decision ran under. A decision asked from inside its
-/// own asks no third.
+/// A host's filter that asks the engine again from inside a decision: it copies the facts, states a
+/// prompt of one token in the copy, decides the copy over the rows it was shown and notes the
+/// profile that ran. A decision asked from inside its own asks no third.
 #[derive(Debug)]
 struct AsksAgain {
     host: Arc<OnceLock<&'static InProcess>>,
@@ -398,15 +364,11 @@ impl Filter for AsksAgain {
     }
 }
 
-/// A stage of a host may ask the engine again from inside a decision, over
-/// a copy of the facts it is shown. The copy is decided by its own
-/// binding. Here the first binding asks a prompt of eight tokens or more
-/// and holds its workers to `tier=gold`, and its profile `long` holds the
-/// filter that asks again. The filter's copy states a prompt of one token,
-/// so it is the next binding's, under `short`. The binding the labels'
-/// road found for the first request is no word of the copy: the request
-/// goes under `long` and the copy under `short`, over a list under the
-/// draw's floor and over one above it.
+/// A stage of a host may ask the engine again from inside a decision, over a copy of the facts; the
+/// copy is decided by its own binding. The first binding asks a prompt of eight tokens or more, and
+/// its profile `long` holds the filter that asks again. The copy states a prompt of one token, so
+/// it is the next binding's, under `short`: the binding the labels' road found for the first
+/// request is no word of the copy. Over a list under the draw's floor and one above it.
 #[test]
 fn a_copy_of_the_facts_a_stage_is_shown_is_decided_by_its_own_binding() {
     let host = Arc::new(OnceLock::new());
@@ -427,7 +389,7 @@ fn a_copy_of_the_facts_a_stage_is_shown_is_decided_by_its_own_binding() {
           "long":{"filter":["healthy","not-tried","asks-again"],"pick":"round-robin"},
           "short":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8},"labels":["tier=gold"]},
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"labels":["tier=gold"],
            "profile":"long"},
           {"match":{"model":"*"},"profile":"short"}]}"#;
     let document = serde_json::from_str(text).expect("a well-formed document");
@@ -454,14 +416,12 @@ fn a_copy_of_the_facts_a_stage_is_shown_is_decided_by_its_own_binding() {
     }
 }
 
-/// A request that states its route's rule is held to the workers that
-/// carry its binding's labels and that the rule takes. Under a picker that
-/// takes turns the workers the rule takes are the call's places ahead of
-/// its first decision, and that decision is held to the meet of the two.
-/// Under a picker that ranks, the rule is asked of the decision's targets,
-/// which carry the labels, and then of the list. A rule that takes none of
-/// the workers that carry the labels leaves the request no worker: it is
-/// shed under the labels' name.
+/// A request that states its route's rule is held to the workers that carry its binding's labels
+/// and that the rule takes. Under a picker that takes turns the workers the rule takes are the
+/// call's places ahead of its first decision, which is held to the meet of the two; under one that
+/// ranks, the rule is asked of the decision's targets (which carry the labels), then of the list. A
+/// rule that takes none of the labelled workers leaves the request no worker: it is shed under the
+/// labels' name.
 #[test]
 fn a_ruled_request_is_held_to_the_meet_of_its_labels_and_its_rule() {
     let engine = labelled();
@@ -488,12 +448,9 @@ fn a_ruled_request_is_held_to_the_meet_of_its_labels_and_its_rule() {
     assert_eq!(shares(ZONED, &[0, 4]), Err(NONE_CARRIES));
 }
 
-/// A request its host holds to no place is decided where it stands: for
-/// the decision's time its places are the list's own cut for its
-/// binding's labels, and it is given back as it was made, held to no
-/// place. A request its host holds to places of its own is decided as a
-/// copy held to the meet of the two, and keeps the places its host
-/// stated. Either pick carries the labels.
+/// A request its host holds to no place is decided over the list's cut for its binding's labels and
+/// given back held to no place. A request its host holds to places is decided as a copy held to the
+/// meet of the two and keeps the places its host stated. Either pick carries the labels.
 #[test]
 fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
     let engine = labelled();
@@ -555,19 +512,17 @@ fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
     }
 }
 
-/// A request with no key under a labelled binding whose profile leaves it
-/// to a draw: under a sessions rule of the assignment `random`, and under
-/// the plain hash ring. Under a binding that lists no label one pick over
-/// the whole list decides such a request. Under one that lists some the
-/// request is decided whole, held to the workers that carry them: 64
-/// requests land on those three alone, and on more than one of them.
+/// A request with no key under a labelled binding whose profile leaves it to a draw (sessions rule
+/// `random`, or the plain hash ring) is decided whole, held to the labelled workers: 64 requests
+/// land on those three alone, and on more than one of them. Under a binding that lists no label one
+/// pick over the whole list decides it.
 #[test]
 fn a_request_with_no_key_is_drawn_among_the_workers_that_carry_the_labels() {
     for preset in ["manual", "consistent_hashing"] {
         let mut document = PolicySpec::preset(preset).expect("a built-in preset");
         document.generation = 1;
         document.view.labels = vec!["tier=gold".to_owned()];
-        document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+        document.bindings[0].labels = vec!["tier=gold".to_owned()];
         let engine = holding(&document);
         let list = six();
         let members = PublishedList::new(Arc::clone(&list));
@@ -582,14 +537,11 @@ fn a_request_with_no_key_is_drawn_among_the_workers_that_carry_the_labels() {
     }
 }
 
-/// A canary's decision, a shadow's and a named profile's are made among
-/// the workers that carry the binding's labels, as the live profile's is.
-/// Three workers carry `tier=gold` and two of the three are busy. A canary
-/// that takes every request and ranks by its workers' requests sends each
-/// one to the third, past the idle workers the labels leave out, and so
-/// does that profile where a request names it. A shadow that ranks so,
-/// beside a rotation over the one worker that carries both labels, agrees
-/// with it every time, though that worker is the busy one.
+/// A canary's, a shadow's and a named profile's decisions are made among the workers that carry the
+/// binding's labels, as the live profile's is. Of three labelled workers two are busy: a ranking
+/// canary, and that profile where named, sends each request to the third, past the idle workers the
+/// labels leave out; a ranking shadow beside a rotation over the one worker that carries both
+/// labels agrees with it every time, though that worker is busy.
 #[test]
 fn a_canary_a_shadow_and_a_named_profile_decide_among_the_labelled_workers() {
     let busy = |places: &[usize]| {
@@ -626,11 +578,9 @@ fn a_canary_a_shadow_and_a_named_profile_decide_among_the_labelled_workers() {
     assert_eq!(shadowed.shadow_kinds(0), [8, 0, 0, 0], "the shadow agrees");
 }
 
-/// A request that states a hard demand beside its binding's labels is held
-/// to the workers that carry the labels and meet the demand. Where workers
-/// meet the demand and none of them carries the labels, the request is
-/// shed under the demand's name: among the workers that carry the labels,
-/// the demand took the last.
+/// A request that states a hard demand beside its binding's labels is held to the workers that
+/// carry the labels and meet the demand. Where workers meet the demand and none carries the labels,
+/// it is shed under the demand's name: among the labelled workers, the demand took the last.
 #[test]
 fn a_demand_is_met_among_the_workers_that_carry_the_labels() {
     let engine = labelled();
@@ -654,7 +604,6 @@ fn a_demand_is_met_among_the_workers_that_carry_the_labels() {
         };
         Ok(went(&list, Ok(engine.place(&request)?)).0)
     };
-    // `tier=gold` stands at 0, 1 and 4.
     let members = taking(&[1, 2, 3]);
     for _ in 0..4 {
         assert_eq!(placed(&members), Ok(1));
@@ -663,19 +612,16 @@ fn a_demand_is_met_among_the_workers_that_carry_the_labels() {
     assert_eq!(placed(&members), Err(shed_under("vision")));
 }
 
-/// A limit of record. A request that names its worker by a number counts
-/// the workers it can be sent to, and its binding's labels are no part of
-/// that count: the number reaches the workers the labels leave out too. A
-/// number that reaches a worker that carries the labels takes the request
-/// there. One that reaches any other worker is shed as a request whose
-/// named worker cannot take it: its decision, held to that worker's
-/// place, is left no worker by the labels.
+/// A limit of record. A request that names its worker by a number counts the workers it can be sent
+/// to, and the binding's labels are no part of that count: the number reaches workers the labels
+/// leave out too. A number that reaches a labelled worker takes the request there; any other is
+/// shed as a request whose named worker cannot take it (the labels leave its decision no worker).
 #[test]
 fn a_number_counts_the_workers_a_bindings_labels_leave_out() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let engine = holding(&document);
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
@@ -696,18 +642,16 @@ fn a_number_counts_the_workers_a_bindings_labels_leave_out() {
     }
 }
 
-/// Where every worker that carries a binding's labels is over its
-/// thresholds, under a binding that sheds such a list, the request is shed
-/// as saturated under the overload veto's name, though a worker that does
-/// not carry them has room. A pair's request reads the same of its
-/// decodes.
+/// Where every worker that carries a binding's labels is over its thresholds, under a binding that
+/// sheds such a list, the request is shed as saturated under the overload veto's name, though an
+/// unlabelled worker has room. A pair's request reads the same of its decodes.
 #[test]
 fn a_request_whose_labelled_workers_are_all_over_their_thresholds_is_shed_as_saturated() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
     let binding = &mut document.bindings[0];
-    binding.matcher.labels = vec!["tier=gold".to_owned()];
+    binding.labels = vec!["tier=gold".to_owned()];
     let mut overload = binding.overload.take().unwrap_or_default();
     overload.shed_when_all_vetoed = true;
     binding.overload = Some(overload);
@@ -727,17 +671,50 @@ fn a_request_whose_labelled_workers_are_all_over_their_thresholds_is_shed_as_sat
     assert_eq!(engine.place(&request).err(), Some(saturated));
 }
 
-/// What the decision declines ahead of a request's rows stands ahead of
-/// the labels' shed, and a list of no worker is shed as under any binding.
-///
-/// A labelled binding's request that states a subset hint, or wires its
-/// list does not hold, is declined under that stage's name: over a list
-/// where workers carry the labels and over one where none does. So a
-/// request's own word is answered the same whatever workers its list
-/// holds. Over a list of no worker such a request reads what a request of
-/// an unlabelled binding reads there, each of the three ways: no stage
-/// emptied that list. The labels' own shed stands where the list holds
-/// workers and none carries them.
+/// A saturated shed judged over the whole list is judged again among the workers the request's
+/// rule takes, under a picker that asks the rule only of its pick. A rule that takes every worker
+/// keeps the first shed, and one that takes none sheds under its own name.
+#[test]
+fn a_ruled_requests_saturated_shed_is_judged_again_among_its_rules_workers() {
+    const SATURATED: Unplaced = Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "not-overloaded",
+        retry_after_secs: 1,
+        side: None,
+    };
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"random"}},
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"gold",
+                     "overload":{"shed_when_all_vetoed":true}}]}"#;
+    let engine = holding(&serde_json::from_str(text).expect("a well-formed document"));
+    // `tier=gold` stands at 0, 1 and 4: the one at 0 is not ready, the other two are over.
+    let list = six();
+    list[0].set_status(WorkerStatus::NotReady);
+    for over in [1, 4] {
+        assert!(list[over].set_overloaded(true));
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let shed = |taken: &[usize]| {
+        let taken = Vec::from_iter(taken.iter().map(|&at| worker_id(list[at].as_ref())));
+        let admits = |worker: &dyn Worker| taken.contains(&worker_id(worker));
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).err()
+    };
+    assert_eq!(shed(&[0, 1, 2, 3, 4, 5]), Some(SATURATED));
+    assert_eq!(shed(&[1, 2]), Some(SATURATED));
+    assert_eq!(shed(&[0, 2, 3, 5]), Some(shed_under("healthy")));
+    assert_eq!(shed(&[]), Some(shed_under("admits")));
+}
+
+/// What the decision declines ahead of a request's rows stands ahead of the labels' shed: a
+/// labelled request that states a subset hint, or wires its list does not hold, is declined under
+/// that stage's name over lists with and without labelled workers. Over a list of no worker it
+/// reads what an unlabelled binding's request reads there, each of the three ways (no stage emptied
+/// that list); the labels' shed stands where the list holds workers and none carries them.
 #[test]
 fn the_declines_and_a_list_of_no_worker_stand_ahead_of_the_labels_shed() {
     use crate::engine::in_process::single::tests::{decided, request, Asks};
@@ -778,24 +755,20 @@ fn the_declines_and_a_list_of_no_worker_stand_ahead_of_the_labels_shed() {
     }
 }
 
-/// A labelled binding under a sessions rule decides a request that states
-/// no key of the rule whole, among the workers that carry its labels. The
-/// rule places no request without a key, so under a binding that lists no
-/// label one pick of the profile's picker places such a request, over the
-/// whole list. One pick would step past the labels: the turns of a
-/// labelled binding go round its three workers alone.
+/// A labelled binding under a sessions rule decides a request that states no key of the rule whole,
+/// among the workers that carry its labels. The rule places no keyless request, so under a binding
+/// that lists no label one pick places it over the whole list; one pick would step past the labels,
+/// as the turns of a labelled binding go round its three workers alone.
 #[test]
 fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
     document.view.headers.clone_from(&manual.view.headers);
-    document.bindings[0]
-        .sessions
-        .clone_from(&manual.bindings[0].sessions);
+    document.set_rule(0, manual.rule(0).cloned());
     document.generation = 1;
     let whole_list = holding(&document);
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let held = holding(&document);
 
     let list = six();
@@ -809,15 +782,12 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
         shares
     };
     assert_eq!(shares(whole_list), [2; 6]);
-    // `tier=gold` stands at 0, 1 and 4.
     assert_eq!(shares(held), [4, 4, 0, 0, 4, 0]);
 }
 
-/// Two bindings that list labels and ask nothing else, under the crate's
-/// own rotation `live`: places one pick decides among the labelled
-/// workers. The requests of `zoned-*` are held to `tier=gold` and a `zone`,
-/// and those of every other model to `tier=gold`. With `sampled`, every
-/// decision is kept as a sample.
+/// Two bindings that list labels and ask nothing else, under the rotation `live`, so one pick
+/// decides among the labelled workers: `zoned-*` is held to `tier=gold` and a `zone`, every other
+/// model to `tier=gold`. With `sampled`, every decision is kept as a sample.
 pub(super) fn turned_among_gold(sampled: bool) -> &'static InProcess {
     holding(&gold_turns(sampled))
 }
@@ -835,18 +805,16 @@ fn gold_turns(sampled: bool) -> PolicySpec {
             "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
                                   "pick":"round-robin"}}}},
             "bindings":[
-              {{"match":{{"model":"zoned-*","labels":["zone","tier=gold"]}},"profile":"live"}},
-              {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
+              {{"match":{{"model":"zoned-*"}},"labels":["zone","tier=gold"],"profile":"live"}},
+              {{"match":{{"model":"*"}},"labels":["tier=gold"],"profile":"live"}}]}}"#
     );
     serde_json::from_str(&text).expect("a well-formed document")
 }
 
-/// [`turned_among_gold`] with the scorer that only scores behind the
-/// rotation: `least-cost` over the tokens a worker's report says wait in
-/// its queue. The rotation reads no score, so the engine leaves the scorer
-/// unasked at a single request's place. Nothing but the labels then stands
-/// between such a place and one pick, as under no scorer. A request made
-/// is decided whole, and its decision asks the scorer.
+/// [`turned_among_gold`] with the scorer that only scores behind the rotation (`least-cost` over
+/// queued tokens). The rotation reads no score, so a single request's place leaves the scorer
+/// unasked and only the labels stand between it and one pick; a request made is decided whole and
+/// asks the scorer.
 fn costed_among_gold() -> &'static InProcess {
     let mut document = gold_turns(false);
     let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
@@ -856,10 +824,9 @@ fn costed_among_gold() -> &'static InProcess {
     holding(&document)
 }
 
-/// The labelled place the engine's value of `members` finds for a single
-/// request of `model` under `engine`: the place of its binding's mask
-/// among the document's masks, where one pick among the labelled workers
-/// decides it. The short path's own word of such a place is `None`.
+/// The labelled place the engine's value of `members` finds for a single request of `model` under
+/// `engine`: its binding's mask among the document's masks where one pick decides it. The short
+/// path's own word of such a place is `None`.
 fn labelled_over(engine: &'static InProcess, members: &PublishedList, model: &str) -> Option<u8> {
     let loaded = engine.loaded();
     let own = loaded.members_of(members.lent());
@@ -869,33 +836,20 @@ fn labelled_over(engine: &'static InProcess, members: &PublishedList, model: &st
     labelled.map(|(_, at, _)| at)
 }
 
-/// A binding that asks nothing but its labels, under the crate's own
-/// rotation, is decided by one pick among the workers that carry them: no
-/// request is made. The pick takes the next turn of the cut's rotation,
-/// which a whole decision held to those workers turns too while it keeps
-/// them all. Here a first attempt is picked, and a later attempt that
-/// tried no worker is a request made: the two take the turns of one
-/// rotation, round the three labelled workers.
-///
-/// Each place reads its own cut of the list. The word names the place of
-/// its binding's mask among the document's two, and the requests of the
-/// binding that lists a second label turn round the two workers that
-/// carry both.
-///
-/// What a host reads of a placement is the same by both roads: the
-/// profile's label, no routing key, no overlap, and nothing owed. Neither
-/// keeps a record under a document that keeps none.
+/// A binding that asks nothing but its labels, under the rotation, is decided by one pick among the
+/// labelled workers, no request made; a first attempt is picked and a later one that tried no
+/// worker is made, and both take turns of one rotation. Each place reads its own cut: the word
+/// names its binding's mask among the two. What a host reads of a placement is the same by both
+/// roads; no record is kept under a document that keeps none.
 #[test]
 fn a_labelled_place_under_the_rotation_takes_one_pick_among_its_workers() {
     one_pick_among_gold(turned_among_gold(false));
 }
 
-/// The rotation's law of a labelled place holds with the scorer that only
-/// scores behind it ([`costed_among_gold`]). A first attempt is one pick's
-/// among the labelled workers, and no request is made for it. A later
-/// attempt is a request made, and its whole decision asks the scorer. The
-/// two still take the turns of one rotation. A caller of picks alone is
-/// still named the labels, where it was named the scorer.
+/// The rotation's law of a labelled place holds with the scorer that only scores behind it
+/// ([`costed_among_gold`]): a first attempt is one pick, a later one is made and asks the scorer,
+/// and the two still take turns of one rotation. A caller of picks alone is named the labels, not
+/// the scorer.
 #[test]
 fn a_labelled_place_under_a_scorer_left_unasked_takes_one_pick_among_its_workers() {
     use crate::engine::framework::{InTheWay, Place};
@@ -912,9 +866,8 @@ fn a_labelled_place_under_a_scorer_left_unasked_takes_one_pick_among_its_workers
     one_pick_among_gold(engine);
 }
 
-/// The law of a labelled place under the rotation, asked of `engine`: the
-/// two cases above ask it, of the rotation with no scorer and with one
-/// left unasked.
+/// The law of a labelled place under the rotation, asked of `engine` (the two cases above: no
+/// scorer, and one left unasked).
 fn one_pick_among_gold(engine: &'static InProcess) {
     use crate::engine::decision::Overlap;
 
@@ -967,9 +920,8 @@ fn one_pick_among_gold(engine: &'static InProcess) {
         let turns = BTreeSet::from_iter(turns.iter().copied());
         assert_eq!(turns, BTreeSet::from([0, 4]), "{zoned:?}");
     }
-    // A host's own maker makes its request of a labelled place, as
-    // before: the pick ahead of a request's making is the placing call's
-    // alone. Its whole decision names a worker that carries the label.
+    // A host's own maker makes its request of a labelled place: the pick ahead of a request's
+    // making is the placing call's alone. Its whole decision names a worker that carries the label.
     let plain = PlaceRequest::of(MODEL, lists);
     let handed = engine.decide_at(&Made::new(engine, &plain, &[]), Instant::now);
     let (handed, _) = handed
@@ -981,41 +933,27 @@ fn one_pick_among_gold(engine: &'static InProcess) {
     assert!(matches!(first, Some(0 | 1 | 4)), "{first:?}");
 }
 
-/// A turn of the cut that lands on a worker out of service is left to the
-/// pass over the cut: the workers that pass take turns by the rotation of
-/// their own set, which a request made turns among them too. One of the
-/// three labelled workers is not ready here, and no request reaches it.
-///
-/// Six picks take two turns of the cut. Two of the six land on the worker
-/// out of service, and the survivors' rotation places one on each of the
-/// other two: three each. Twelve requests, picked and made by turns, go
-/// six to each: the six made turn the survivors' rotation alone. It is one
-/// rotation: the pass and a request made, by turns, take both survivors.
-///
-/// The six picks are told from six requests made by their order. A
-/// request made turns the survivors' rotation alone, which never names one
-/// worker twice in a row. The cut's turns do: the turn that lands on the
-/// worker out is passed on to a survivor, beside that survivor's own turn.
-///
-/// A host's own maker's request is made in this state, as before: its
-/// order is the survivors' rotation alone.
+/// A turn of the cut that lands on a worker out of service is left to the pass over the cut:
+/// survivors take turns by their own rotation, which a request made turns too. One of three
+/// labelled workers is not ready. Six picks take two turns of the cut, three per survivor; twelve
+/// requests picked and made by turns go six each. Picks are told from made requests by order: a
+/// made request never names one worker twice in a row, the cut's turns do (the turn that lands on
+/// the worker out goes to a survivor beside that survivor's own).
 #[test]
 fn a_turn_that_lands_on_a_labelled_worker_out_of_service_is_passed_on() {
     a_missed_turn_among_gold(|| turned_among_gold(false));
 }
 
-/// A missed turn of the cut is passed on by the same law with the scorer
-/// that only scores behind the rotation ([`costed_among_gold`]): the pick,
-/// the pass behind it and a request made, whose whole decision asks the
-/// scorer, turn the rotations they turn under no scorer.
+/// A missed turn of the cut is passed on by the same law with the scorer that only scores behind
+/// the rotation ([`costed_among_gold`]): the pick, the pass behind it and a request made turn the
+/// rotations they turn under no scorer.
 #[test]
 fn a_missed_turn_is_passed_on_among_labelled_workers_under_a_scorer_left_unasked() {
     a_missed_turn_among_gold(costed_among_gold);
 }
 
-/// The law of a missed turn among labelled workers, asked of the engines
-/// `fresh` makes: the two cases above ask it, of the rotation with no
-/// scorer and with one left unasked.
+/// The law of a missed turn among labelled workers, asked of the engines `fresh` makes (the two
+/// cases above: no scorer, and one left unasked).
 fn a_missed_turn_among_gold(fresh: fn() -> &'static InProcess) {
     let order = |attempts: [u8; 2], requests: u8| {
         let engine = fresh();
@@ -1081,9 +1019,8 @@ fn a_missed_turn_among_gold(fresh: fn() -> &'static InProcess) {
         assert_eq!(BTreeSet::from(both), BTreeSet::from([0, 4]));
     }
 
-    // A host's own maker's request reads what it read before in this
-    // state: it is made, and four in a row take the survivors' rotation
-    // alone, turn for turn.
+    // A host's own maker's request is made in this state: four in a row take the survivors'
+    // rotation alone, turn for turn.
     let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let handed = |_| {
         let handed = engine.decide_at(&Made::new(engine, &plain, &[]), Instant::now);
@@ -1100,18 +1037,11 @@ fn a_missed_turn_among_gold(fresh: fn() -> &'static InProcess) {
     assert_eq!(turns[..2], turns[2..], "{turns:?}");
 }
 
-/// The pick leaves the made road what is the made road's. A list none of
-/// whose workers carries the labels, and one whose labelled workers are
-/// all not ready, read what a request made reads there: the document that
-/// keeps a sample makes every request, and answers the same.
-///
-/// No kept decision is a pick's. Under the document that keeps a sample, a
-/// plain request, which one pick decides under the other document, is
-/// made, as a request that states a demand is. The two records read alike
-/// in every field but the turn taken, the seed and the instant: the
-/// binding, the profile's names, the three workers the labels left, one
-/// target and no shadow. A request that states its route's rule is the
-/// made road's too.
+/// The pick leaves the made road what is the made road's: a list none of whose workers carries the
+/// labels, or whose labelled workers are all not ready, reads what a request made reads there.
+/// Under the document that keeps a sample no place is a pick's: a plain request is made, and its
+/// record reads like that of a request that states a demand in every field but the turn, seed and
+/// instant. A request that states its route's rule is the made road's too.
 #[test]
 fn one_pick_of_a_labelled_place_leaves_the_made_road_its_sheds_and_its_records() {
     let (picked, made) = (turned_among_gold(false), turned_among_gold(true));
@@ -1188,11 +1118,9 @@ fn one_pick_of_a_labelled_place_leaves_the_made_road_its_sheds_and_its_records()
     assert_eq!(shares, [0, 4, 0, 0, 4, 0]);
 }
 
-/// One binding of every model that lists `tier=gold` and asks nothing
-/// else, under the profile `live` of the picker `pick` behind the health
-/// filters. The view lists a header that no stage reads: a request that is
-/// made is shown it, and a pick reads no header. With `sampled`, every
-/// decision is kept as a sample.
+/// One binding of every model that lists `tier=gold` and asks nothing else, under the profile
+/// `live` of the picker `pick` behind the health filters. The view lists a header no stage reads: a
+/// made request is shown it, a pick reads none. With `sampled`, every decision is kept as a sample.
 fn picked_among_gold(pick: &str, sampled: bool) -> &'static InProcess {
     let explain = if sampled {
         r#""explain":{"sample":1},"#
@@ -1205,31 +1133,21 @@ fn picked_among_gold(pick: &str, sampled: bool) -> &'static InProcess {
             "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
                                   "pick":"{pick}"}}}},
             "bindings":[
-              {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
+              {{"match":{{"model":"*"}},"labels":["tier=gold"],"profile":"live"}}]}}"#
     );
     holding(&serde_json::from_str(&text).expect("a well-formed document"))
 }
 
-/// The pickers, beside the rotation, under which one pick decides a
-/// labelled place: the two that draw, and the one that picks in a list's
-/// order.
+/// The pickers beside the rotation under which one pick decides a labelled place: two that draw,
+/// one that picks in list order.
 const DRAWN_OR_IN_ORDER: [&str; 3] = ["random", "best", "passthrough"];
 
-/// A binding that asks nothing but its labels is decided by one pick among
-/// the workers that carry them under the crate's own `random`, `best` and
-/// `passthrough` too: no request is made. A request that is made is shown
-/// the header the view lists, and none of these first attempts reads a
-/// header. Each lands on a labelled worker. Under `passthrough` it is the
-/// first of them in the list's order. A draw reaches each of the three in
-/// 48 picks, but once in a hundred million runs.
-///
-/// What a host reads of a placement is what it reads of a request made:
-/// the profile's label, no routing key, no overlap, and nothing owed. No
-/// record is kept under a document that keeps none.
-///
-/// A later attempt that tried no worker is a request made, held to the
-/// same workers: it is shown the header. A host's own maker makes its
-/// request of a labelled place, as before.
+/// A binding that asks nothing but its labels is decided by one pick among the labelled workers
+/// under `random`, `best` and `passthrough` too, no request made; each lands on a labelled worker,
+/// under `passthrough` the first in list order. A made request is shown the view's header; a first
+/// attempt reads none. A draw reaches each of the three in 48 picks, failing once in a hundred
+/// million runs. A later attempt that tried no worker is made, held to the same workers, and shown
+/// the header.
 #[test]
 fn a_labelled_place_under_a_draw_or_an_order_takes_one_pick_among_its_workers() {
     use crate::engine::decision::Overlap;
@@ -1266,7 +1184,6 @@ fn a_labelled_place_under_a_draw_or_an_order_takes_one_pick_among_its_workers() 
                 .position(|worker| Arc::ptr_eq(worker, &placed.worker));
             took.insert(at.expect("a worker of the list"));
         }
-        // `tier=gold` stands at 0, 1 and 4.
         let reached: &[usize] = if pick == "passthrough" {
             &[0]
         } else {
@@ -1299,23 +1216,17 @@ fn a_labelled_place_under_a_draw_or_an_order_takes_one_pick_among_its_workers() 
 /// How many requests each road of the law's case places.
 const DRAWS: u32 = 4_096;
 
-/// The most an eligible worker's share may stand off the even share of
-/// two workers over [`DRAWS`] requests: six standard deviations of a fair
-/// draw, which is 32 requests there. A fair draw stands outside it twice
-/// in a thousand million runs.
+/// The most an eligible worker's share may stand off the even share of two workers over [`DRAWS`]
+/// requests: six standard deviations of a fair draw (32 requests there), outside which a fair draw
+/// stands twice in a thousand million runs.
 const OFF_EVEN: u32 = 192;
 
-/// The law of a draw among labelled workers, in the mixed state: one of
-/// the three labelled workers is out of service. Under `random` and under
-/// `best`, over a run of requests on each road, each of the two eligible
-/// workers takes its even share inside a stated bound, and no request
-/// lands on the worker out or outside the label.
-///
-/// The pick's road is a first attempt's, and the made road a later
-/// attempt's that tried no worker. The first reads no header, and the
-/// second is shown the view's each time. A pick whose eight draws all land
-/// on the worker out leaves its request to be made: one in 6,561 here, so
-/// eight of the first road's requests at the most.
+/// The law of a draw among labelled workers with one of the three out of service: under `random`
+/// and `best` each eligible worker takes its even share inside a stated bound, and no request lands
+/// on the worker out or outside the label. The pick's road is a first attempt's and reads no
+/// header; the made road is a later attempt's that tried no worker, shown the view's header each
+/// time. A pick whose eight draws all land on the worker out is made instead: one in 6,561, so
+/// eight requests of the first road at most.
 #[test]
 fn a_draw_among_labelled_workers_is_even_over_the_eligible_ones_on_both_roads() {
     for pick in ["random", "best"] {
@@ -1355,18 +1266,15 @@ fn a_draw_among_labelled_workers_is_even_over_the_eligible_ones_on_both_roads() 
     }
 }
 
-/// Under `passthrough` the pick of a labelled place is the first labelled
-/// worker of the list's order that is eligible: the worker a request made
-/// names. Here the labelled workers leave service one by one from the
-/// front. The pick passes on to the next of them, past the workers between
-/// that carry no label, and no request is made for it. A later attempt,
-/// which is made, lands where the pick does. With no labelled worker in
-/// service the request is made, and its shed is the made road's.
+/// Under `passthrough` the pick of a labelled place is the first eligible labelled worker in list
+/// order, the worker a request made names: as labelled workers leave service from the front the
+/// pick passes to the next, past unlabelled workers between, and no request is made. A later
+/// attempt, made, lands where the pick does; with no labelled worker in service the request is made
+/// and its shed is the made road's.
 #[test]
 fn a_pick_in_order_takes_the_first_labelled_worker_that_is_eligible() {
     let picked = picked_among_gold("passthrough", false);
     let list = six();
-    // `tier=gold` stands at 0, 1 and 4.
     for first in [0, 1, 4] {
         let members = PublishedList::new(Arc::clone(&list));
         let lists = WorkerLists::Single(members.lent());
@@ -1392,13 +1300,11 @@ fn a_pick_in_order_takes_the_first_labelled_worker_that_is_eligible() {
     assert_eq!(by_pick, made.place(&request).err());
 }
 
-/// Under a draw and under an order too, the pick leaves the made road what
-/// is the made road's. A list none of whose workers carries the labels is
-/// shed under the labels' name by both documents. One whose labelled
-/// workers are all out of service reads what a request made reads there.
-///
-/// Under the document that keeps a sample no place is a pick's. Its plain
-/// request is made, and the kept record names the profile and its picker.
+/// Under a draw and under an order too, the pick leaves the made road what is the made road's: a
+/// list with no labelled worker is shed under the labels' name by both documents, and one whose
+/// labelled workers are all out reads what a request made reads. Under the document that keeps a
+/// sample no place is a pick's: its plain request is made, and the record names the profile and its
+/// picker.
 #[test]
 fn a_pick_under_a_draw_or_an_order_leaves_the_made_road_its_sheds_and_its_records() {
     for pick in DRAWN_OR_IN_ORDER {
@@ -1449,13 +1355,10 @@ fn a_pick_under_a_draw_or_an_order_leaves_the_made_road_its_sheds_and_its_record
     }
 }
 
-/// What a caller of picks alone reads does not move. It is still told
-/// that the labels stand in the way: its pick would be made over every
-/// worker it hands. The document names that place, and not
-/// every single place of it is picked alone. So it is under each of the
-/// crate's own pickers that pick among a part of a list. Under a picker
-/// that does not pick alone the short path is told nothing, and the
-/// request is made as before.
+/// What a caller of picks alone reads does not move: it is told the labels stand in the way (its
+/// pick would be made over every worker it hands), under each crate picker that picks among a part
+/// of a list. Under a picker that does not pick alone the short path is told nothing and the
+/// request is made.
 #[test]
 fn the_labels_still_stand_in_the_way_of_a_callers_own_pick() {
     use crate::engine::framework::{InTheWay, Place};
@@ -1501,7 +1404,7 @@ fn the_labels_still_stand_in_the_way_of_a_callers_own_pick() {
     let mut two = PolicySpec::preset("power_of_two").expect("a built-in preset");
     two.generation = 1;
     two.view.labels = vec!["tier=gold".to_owned()];
-    two.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    two.bindings[0].labels = vec!["tier=gold".to_owned()];
     let two = holding(&two);
     let members = PublishedList::new(six());
     assert_eq!(labelled_over(two, &members, MODEL), None);
@@ -1509,23 +1412,19 @@ fn the_labels_still_stand_in_the_way_of_a_callers_own_pick() {
     assert!(!two.loaded().document.picks_labelled);
 }
 
-/// Under `passthrough` a pick its route's rule refused is asked on of the
-/// list in its order, and that walk reads no label. No labelled request
-/// reaches it. Under `passthrough` a labelled place is one pick's, and
-/// that pick is not asked on: the call is held to the rule's workers, and
-/// its next decision meets them with the labels. So it is under a draw,
-/// whose refused pick is never asked on. Under the rotation the call is
-/// held to the rule's workers ahead of its first ask.
-///
-/// Here the rule refuses the first two labelled workers. Every request
-/// lands on the third, past two workers that the rule takes and the labels
-/// leave out.
+/// Under `passthrough` a pick its route's rule refused is asked on of the list in its order, and
+/// that walk reads no label; no labelled request reaches it. A labelled place is one pick's, and
+/// that pick is not asked on: the call is held to the rule's workers, and its next decision meets
+/// them with the labels. So it is under a draw, whose refused pick is never asked on; under the
+/// rotation the call is held to the rule's workers ahead of its first ask. The rule refuses the
+/// first two labelled workers, so every request lands on the third, past two workers the rule takes
+/// and the labels leave out.
 #[test]
 fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
     let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
     document.generation = 1;
     document.view.labels = vec!["tier=gold".to_owned()];
-    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
     let in_order = holding(&document);
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
@@ -1546,15 +1445,11 @@ fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
     }
 }
 
-/// A labelled binding's requests keep to the workers that carry its labels
-/// over a list long enough for a draw, under each preset whose profile
-/// draws first: 16 workers and 64, of which every third carries the label.
-/// Such a request is held to places, so the host of the records asks no
-/// draw of it and writes its list whole. Every placement lands on a worker
-/// that carries the label. The rotation goes round all of them, the pick
-/// in the list's order takes the first, and the two that draw reach more
-/// than one. A retry that names the first of them tried lands on the
-/// others alone.
+/// A labelled binding's requests keep to the workers that carry its labels over a list long enough
+/// for a draw (16 workers and 64, every third labelled), under each preset whose profile draws
+/// first; such a request is held to places, so the records' host asks no draw of it. Every
+/// placement lands on a labelled worker: the rotation goes round all, the order takes the first,
+/// the draws reach more than one; a retry naming the first tried lands on the others alone.
 #[test]
 fn a_labelled_bindings_requests_keep_to_its_workers_from_the_draws_floor_up() {
     for preset in ["round_robin", "passthrough", "random", "power_of_two"] {
@@ -1562,7 +1457,7 @@ fn a_labelled_bindings_requests_keep_to_its_workers_from_the_draws_floor_up() {
             let mut document = PolicySpec::preset(preset).expect("a built-in preset");
             document.generation = 1;
             document.view.labels = vec!["tier=gold".to_owned()];
-            document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+            document.bindings[0].labels = vec!["tier=gold".to_owned()];
             let engine = holding(&document);
             let carries = |place: usize| place % 3 == 1;
             let list: Arc<[Arc<dyn Worker>]> = (0..size)
@@ -1605,13 +1500,10 @@ fn a_labelled_bindings_requests_keep_to_its_workers_from_the_draws_floor_up() {
     }
 }
 
-/// A host that weighs its lists by the workers a request may be placed on
-/// asks how many workers of a list a model's binding leaves by its labels.
-/// The count is the number of workers the model's placements reach: the
-/// list's own cut for the binding's mask. Over a list of which the labels
-/// leave none the count is nought, and a request placed there is shed
-/// under the labels' name. A worker out of service is counted: the count
-/// reads no worker, as a list's length reads none.
+/// A host that weighs its lists by the workers a request may be placed on asks how many workers of
+/// a list a model's binding leaves by its labels: the list's own cut for the binding's mask, nought
+/// where none carries them (the request is shed under the labels' name). A worker out of service is
+/// counted: the count reads no worker, as a list's length reads none.
 #[test]
 fn the_count_of_a_models_labelled_workers_is_the_workers_its_placements_reach() {
     let engine = labelled();
@@ -1642,13 +1534,10 @@ fn the_count_of_a_models_labelled_workers_is_the_workers_its_placements_reach() 
     }
 }
 
-/// The count answers nothing where no one count holds for every request
-/// of the model at the phase, and its host weighs the list as it did.
-/// Under a document none of whose bindings lists a label. For a model
-/// whose binding lists none, beside another model's labelled binding. For
-/// a model whose first binding asks a fact of the request, whether that
-/// binding or the next lists the label: a request's own binding is found
-/// where the request is decided. For a model no binding names, and at a
+/// The count answers nothing where no one count holds for every request of the model at the phase,
+/// and its host weighs the list as it did: under a document with no label listed, a model whose
+/// binding lists none beside another's labelled one, a model whose first binding asks a fact of the
+/// request (a request's own binding is found where it is decided), a model no binding names, and a
 /// phase the model's binding plans no request of.
 #[test]
 fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels() {
@@ -1679,14 +1568,14 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
         "profiles":{"turns":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns"},
-          {"match":{"model":"*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+          {"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let asked_first = holding(&serde_json::from_str(text).expect("a well-formed document"));
     assert_eq!(count(asked_first, MODEL, Phase::Single), None);
 
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
-        "bindings":[{"match":{"model":"gold-*","labels":["tier=gold"]},"profile":"turns"}]}"#;
+        "bindings":[{"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
     let named_alone = holding(&serde_json::from_str(text).expect("a well-formed document"));
     assert_eq!(count(named_alone, GOLD, Phase::Single), Some(3));
     assert_eq!(
@@ -1696,19 +1585,12 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
     );
 }
 
-/// A host that sends a model's requests down more routes than one asks
-/// whether a binding places the request each route makes. A single
-/// request is placed under the single plan, a pair's two sides under a
-/// pair's, and an encode request under `epd` alone. A model no binding
-/// names is placed at no phase.
-///
-/// At a pair's phase the word answers for a side of a pair. Under a plan
-/// of one profile it says no there, while the document holds a place for
-/// a lone request of that phase: another call's answer.
-///
-/// Where a prompt's size chooses among a model's bindings, the word says
-/// yes where any of them has the side: a single binding behind a pair's
-/// that asks a size places the model's single requests.
+/// A host that sends a model's requests down more routes than one asks whether a binding places the
+/// request each route makes: single under the single plan, a pair's two sides under a pair's, an
+/// encode request under `epd` alone; a model no binding names is placed at no phase. At a pair's
+/// phase under a plan of one profile the word says no while the document holds a place for a lone
+/// request: another call's answer. A single request passes over the pair, and the route serves it
+/// when the binding behind the pair accepts its prompt size.
 #[test]
 fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
     use crate::engine::framework::Place;
@@ -1723,7 +1605,7 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
         let sides = if plan == "single" {
             r#""profile":"first""#.to_owned()
         } else {
-            format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"first","decode":"later"}}"#)
+            format!(r#""plan":"{plan}","profile":{{{encode}"prefill":"first","decode":"later"}}"#)
         };
         let text = format!(
             r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -1747,9 +1629,10 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
 
     let handle = planned("single").spec();
     let lone = handle.place_for(GOLD, Phase::Prefill);
-    assert!(
-        !matches!(lone, Place::Unbound | Place::NoSide),
-        "a lone prefill under a plan of one profile: {lone:?}"
+    assert_ne!(
+        lone,
+        Place::Unbound,
+        "a lone prefill under a plan of one profile"
     );
 
     // Two single bindings, the first of which asks a size: no pair.
@@ -1757,17 +1640,21 @@ fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
     assert!(asked_first.plan_places(MODEL, Phase::Single));
     assert!(!asked_first.plan_places(MODEL, Phase::Prefill));
 
-    // A pair's binding that asks a size, and a single one behind it.
+    // Pair requests take the first binding. The single binding asks a size.
     let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
             "profiles":{{"first":{turns},"later":{turns}}},
             "bindings":[
-              {{"match":{{"model":"gold-*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
-                "profiles":{{"prefill":"first","decode":"later"}}}},
-              {{"match":{{"model":"gold-*","phase":["single"]}},"profile":"first"}}]}}"#
+              {{"match":{{"model":"gold-*"}},"plan":"pd-pair",
+                "profile":{{"prefill":"first","decode":"later"}}}},
+              {{"match":{{"model":"gold-*","prompt_tokens":{{"min":8}}}},"profile":"first"}}]}}"#
     );
     let by_size = holding(&serde_json::from_str(&text).expect("a well-formed document"));
     let said = phases.map(|phase| by_size.plan_places(GOLD, phase));
-    assert_eq!(said, [true, true, true, false], "a size chooses the plan");
+    assert_eq!(
+        said,
+        [true, true, true, false],
+        "a size selects single requests"
+    );
 }

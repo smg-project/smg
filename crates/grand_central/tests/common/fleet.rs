@@ -1,40 +1,12 @@
-//! The end-to-end harness: a controller started on ephemeral loopback ports
-//! in the case's own process, a fleet of mock engines beside it, and one
-//! handle, [`Harness`], through which a case registers the fleet, feeds the
-//! store and asks the service through the crate's reference client.
-//! Included by path beside `common/engines.rs`, `common/net.rs` and
-//! `common/pair.rs` (the including binary names them `engines`, `net` and
-//! `pair`).
+//! In-process end-to-end tests use [`Harness`] to register mock engines with a loopback
+//! controller and ask for decisions through the reference client. Include this module
+//! by path alongside `engines`, `net` and `pair`.
 //!
-//! Every fact the store holds of an engine came from that engine, through a
-//! sink. Loads are the controller's own load monitor's: the harness writes
-//! none. Health is the controller's own too: its prober moves a worker's
-//! status, and the harness's dialer ([`probe`]) writes nothing. It asks
-//! each engine its wire's health check once an interval and keeps how the
-//! dial ended, for a case to read. KV events are the controller's own too:
-//! its feed is the one writer of its worker host's KV tables, and a
-//! listener ([`kv_events`]) holds one event stream an engine and keeps what
-//! the stream said, for a case to read beside the tables. A dial is
-//! bounded, so an engine that stops answering costs a turn that bound and
-//! no more.
-//!
-//! An engine speaks the wire of its kind ([`Shape::runtime`]): the fleet's
-//! first wire, or the one whose load report counts resident tokens. The
-//! controller's load monitor polls each through that kind's own arm, the
-//! prober asks each its own health check, and the subscriber speaks the
-//! first wire alone.
-//!
-//! A fleet registers as an operator's does ([`Harness::register`]): an
-//! engine of one rank is an add on the control listener, under the name the
-//! harness states there. The call makes one rank, so a rank of a wider
-//! engine is still the store's membership write. The rows a case reads
-//! ([`Harness::pool`]) are the store's too: its workers' table, as the
-//! controller's own writers left it, each row with the load monitor's
-//! newest report of it. A case calls the handle alone, so a move of either
-//! rewrites no case.
+//! The controller's prober updates health, its monitor publishes loads and its feed alone
+//! writes its KV tables. [`Harness::feed`] records independent observations for comparison
+//! without writing any of these to the controller.
 
-// The harness is itself included by path, so a plain `mod` line would look for
-// this file in `tests/common/`.
+// A plain `mod` would look in `tests/common/` because this module is included by path.
 #[path = "fleet/kv_events.rs"]
 mod kv_events;
 
@@ -99,56 +71,44 @@ use crate::{
     pair,
 };
 
-/// The leader's address and the standby's of a pair: one host, two
-/// addresses, so both listen on one replication port as replicas
-/// configured alike do. Linux routes the second with no alias; another
-/// host refuses its bind, and a case that binds it is ignored there.
+/// Distinct addresses let replicas share a replication port. Linux routes the second without
+/// an alias. Cases that need it skip where it is unavailable.
 const LEADER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+pub const STANDBY: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 
-/// How often the harness's dialer asks every engine: the check interval of
-/// every registration.
+/// Interval between harness probe turns.
 pub const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
-/// The bound on one dial of an engine, connect included: the timeout of
-/// every registration.
+/// Maximum time per engine in a probe turn, including connection time.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How often the controller's load monitor polls an engine.
+/// The controller's configured load polling interval.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Room for a loaded host on top of a wait's own timing.
 pub const ROOM: Duration = Duration::from_secs(30);
 
-/// The metadata entry a caller states its name in.
 const PRINCIPAL: &str = "x-smg-principal";
 
-/// The name the harness states on the control listener.
 const OPERATOR: &str = "fleet-operator";
 
-/// The tokens a held request asks for: at the engines' decode step it
-/// outlasts any case.
+/// At 10 ms per decode step regardless of batch size, a held request outlasts the test.
 const HELD_TOKENS: u32 = 1 << 20;
 
-/// The tokens a sent request asks for: a few, read to the stream's end.
 const SENT_TOKENS: u32 = 4;
 
 /// The name the harness's client states as its gateway id.
 pub const GATEWAY: &str = "fleet-gateway";
 
-/// One kind of engine in a fleet's table: a model, a role and its
-/// data-parallel ranks.
+/// One mock engine with `ranks` data-parallel ranks. The registered runtime selects its wire.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape {
     pub model: &'static str,
     pub role: Role,
     pub ranks: u16,
-    /// The engine's kind, as its registration states it: the wire it speaks.
     pub runtime: RuntimeType,
 }
 
-/// One row of a pool as the store holds it, named by the engine that
-/// registered it.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
     /// The engine's index in the harness, in registration order.
@@ -159,8 +119,6 @@ pub struct Seen {
     pub load: Option<LoadRow>,
 }
 
-/// One status the store moved, whoever probed: the engine of the row, where
-/// its status came from and where it went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moved {
     pub engine: usize,
@@ -168,42 +126,29 @@ pub struct Moved {
     pub to: WorkerStatus,
 }
 
-/// An engine's death.
 #[derive(Clone, Copy, Debug)]
 pub struct Death {
-    /// When the kill was asked: no socket of the engine had closed yet.
+    /// Time of the kill request, before any sockets close or a hung engine is released.
     pub at: Instant,
 }
 
-/// A mock engine on a runtime and a thread of its own. Its kill drops that
-/// runtime, so every socket of the engine closes at once, as a dead
-/// process's do.
+/// Each engine runs on its own thread. Dropping its runtime closes all its sockets together.
 struct Engine {
     endpoint: String,
-    /// Its kind: the wire a request the harness holds on it is sent on.
     runtime: RuntimeType,
-    /// Where its listener is bound.
     addr: SocketAddr,
     kill: Option<oneshot::Sender<()>>,
-    /// Its sender drops when the engine's thread ends, the runtime gone: a
-    /// wait on it is bounded, where a join of the thread is not.
+    /// Sender drop after runtime shutdown signals thread exit. A join could block the test forever.
     ended: Option<oneshot::Receiver<()>>,
-    /// A connection of the harness's own, opened at the start and never
-    /// written: it reads its end when the engine's sockets close.
+    /// Opened at startup and never written to, so we can watch for the engine to close its end.
     witness: Option<TcpStream>,
-    /// Hangs the engine: its thread waits on the receiver it is sent, so
-    /// nothing of the engine answers while its sockets stay open.
     hang: Option<oneshot::Sender<mpsc::Receiver<()>>>,
-    /// Held while the engine hangs: its drop lets the thread go on to its
-    /// end.
+    /// Dropping this sender lets a hung thread exit.
     release: Option<mpsc::Sender<()>>,
 }
 
 impl Engine {
-    /// Kills the engine: its runtime is dropped, and the call returns once
-    /// its thread has ended and the connection the harness held to it read
-    /// its end, so every socket of the engine closed. A hung engine is let
-    /// go first. `false` for an engine that is dead already.
+    /// Returns `false` for an already dead engine.
     async fn die(&mut self) -> Result<bool, String> {
         let (Some(kill), Some(ended), Some(mut witness)) =
             (self.kill.take(), self.ended.take(), self.witness.take())
@@ -213,10 +158,8 @@ impl Engine {
         self.hang = None;
         self.release = None;
         drop(kill);
-        // The sender's drop is the thread's end: the wait ends on the error.
         let _ = bounded("a killed engine's thread ends", ROOM, ended).await?;
-        // The proof of death is a socket of the harness's own: it reads to
-        // its end once the engine's side closed. A reset is an end too.
+        // A reset also counts as the end of the connection.
         let _ = bounded(
             "a killed engine's sockets close",
             ROOM,
@@ -227,34 +170,27 @@ impl Engine {
     }
 }
 
-/// What the harness's dialer counts.
 #[derive(Default)]
 struct Turns {
     begun: AtomicU64,
-    /// What each dial heard, in the order dialed.
     dialed: Mutex<Vec<Dialed>>,
 }
 
-/// How one dial of an engine ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialEnd {
     /// The engine's wire answered: healthy or not.
     Answered(bool),
-    /// The dial failed inside its bound: a refused connection, a broken
-    /// one.
+    /// No health reply because the connection or RPC failed within the dial limit.
     Failed,
-    /// Nothing came within [`DIAL_TIMEOUT`]: the bound ended the dial.
     TimedOut,
 }
 
 impl DialEnd {
-    /// Whether the engine answered healthy.
     fn healthy(self) -> bool {
         self == Self::Answered(true)
     }
 }
 
-/// One dial of an engine: the turn that dialed it and how it ended.
 #[derive(Clone, Copy, Debug)]
 struct Dialed {
     engine: usize,
@@ -262,8 +198,7 @@ struct Dialed {
     end: DialEnd,
 }
 
-/// An engine as the harness's dialer dials it: its address and the rows its
-/// one answer speaks for.
+/// One health answer covers all ranks of an engine.
 #[derive(Clone)]
 struct Probed {
     engine: usize,
@@ -272,30 +207,21 @@ struct Probed {
     ids: Vec<WorkerId>,
 }
 
-/// A controller in the binary's default shape, served on ephemeral loopback
-/// ports in the case's own process. Its gateway listener takes a gateway's
-/// name as told: the reference client states its own on every call. Its
-/// control listener takes an operator's the same way.
+/// The gateway and control listeners use ephemeral ports and accept caller-supplied
+/// names. The reference client states its gateway ID on each call.
 pub struct Replica {
     gateway: SocketAddr,
     control: SocketAddr,
     replication: SocketAddr,
     store: Arc<MemoryStore>,
-    /// The controller's KV tables: the index its feed writes, its cursors
-    /// and its resync counts.
     tables: Arc<KvTables>,
-    /// The holder of the controller's worker objects: what a membership
-    /// write of the harness's own goes through.
     workers: Arc<Objects<Members>>,
-    /// The channel of the controller's load monitor: what a decision is
-    /// given of its workers' load.
     loads: LoadReceiver,
     readiness: Readiness,
     stop: Option<oneshot::Sender<()>>,
     serve: JoinSet<Result<(), Error>>,
 }
 
-/// The one handle a case holds: register, feed, ask.
 pub struct Harness {
     replica: Replica,
     store: Arc<MemoryStore>,
@@ -307,29 +233,19 @@ pub struct Harness {
     probed: Arc<Mutex<Vec<Probed>>>,
     turns: Arc<Turns>,
     events: Arc<Events>,
-    /// Whether the feeds run: an engine registered after their start gets
-    /// its subscriber at its registration.
     feeding: bool,
-    /// What the next one-rank engines' registrations state for a request's
-    /// hard demands ([`Self::states`]).
     stating: Option<proto::DemandFacts>,
-    /// Whether the next one-rank engines' registrations state that their
-    /// workers take images ([`Self::sees`]).
     seeing: Option<bool>,
     held: Vec<Box<dyn std::any::Any>>,
-    /// The requests sent so far: the next one's lease id.
     sent: u64,
-    /// The spec generations applied so far.
     generation: u64,
     stop_feeds: watch::Sender<bool>,
     feeds: JoinSet<()>,
-    /// Whether the controller the harness asks elects over a lease file: a
-    /// leader that elects can stop leading for a moment.
+    /// A controller elected over a lease file can briefly lose leadership.
     elects: bool,
 }
 
-/// Waits for `check` under the bound named `name`; the error names the
-/// bound that ran out. Returns how long the wait took.
+/// Returns elapsed time on success and names the expired bound on timeout.
 pub async fn within(
     name: &str,
     bound: Duration,
@@ -343,8 +259,6 @@ pub async fn within(
     }
 }
 
-/// `step` under the bound named `name`; the error names the bound that ran
-/// out.
 async fn bounded<T>(
     name: &str,
     bound: Duration,
@@ -359,10 +273,8 @@ fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// The health policy every registration states: one probe turn moves a
-/// rank between ready and unhealthy, at the harness's dialer's interval and
-/// under its dial bound. The controller's prober counts both in whole
-/// seconds: it asks an engine once a second.
+/// Every registration requests `PROBE_INTERVAL` and `DIAL_TIMEOUT`. The controller rounds
+/// both up to whole seconds, so its probe interval is one second.
 fn health_policy() -> HealthPolicy {
     HealthPolicy {
         failure_threshold: 1,
@@ -373,7 +285,6 @@ fn health_policy() -> HealthPolicy {
     }
 }
 
-/// The policy in the contract's form, for an operator's add.
 fn wire_health(policy: HealthPolicy) -> proto::HealthPolicy {
     let mut health_policy = proto::HealthPolicy::default();
     health_policy.failure_threshold = policy.failure_threshold;
@@ -384,7 +295,6 @@ fn wire_health(policy: HealthPolicy) -> proto::HealthPolicy {
     health_policy
 }
 
-/// `role` as the contract names it.
 fn wire_role(role: Role) -> proto::Role {
     match role {
         Role::Single => proto::Role::Single,
@@ -394,8 +304,6 @@ fn wire_role(role: Role) -> proto::Role {
     }
 }
 
-/// A fleet engine's parameters: a decode step of 10 ms whatever the batch,
-/// so a held request stays in the running set for as long as it is held.
 fn engine_params() -> EngineParams {
     EngineParams {
         timing: TimingModel::Linear {
@@ -407,9 +315,7 @@ fn engine_params() -> EngineParams {
     }
 }
 
-/// The mock engine's configuration at `port` for an engine of kind
-/// `runtime`: the fleet's first wire, or the wire whose load report counts
-/// resident tokens, served with its report in full.
+/// Use the full mock load report for TokenSpeed.
 fn wire_config(runtime: RuntimeType, port: u16, ranks: u16) -> EngineConfig {
     let config = engine_config(port, ranks);
     if counts_resident(runtime) {
@@ -423,19 +329,12 @@ fn wire_config(runtime: RuntimeType, port: u16, ranks: u16) -> EngineConfig {
     }
 }
 
-/// Whether an engine of kind `runtime` speaks the wire whose load report
-/// counts resident tokens. The harness's listener speaks the first wire
-/// alone: an engine of this kind states no events signal, and none of its
-/// streams is opened.
+/// TokenSpeed reports resident tokens. Its registrations set the events signal to false
+/// because the harness subscribes to KV events only over vLLM.
 fn counts_resident(runtime: RuntimeType) -> bool {
     runtime == RuntimeType::TokenSpeed
 }
 
-/// One mock engine of kind `kind` with `ranks` ranks, served on a runtime of this thread
-/// until `killed` resolves; the runtime is dropped at the return, and every
-/// task of the engine with it. `bound` takes the listener's address. A
-/// receiver sent on `hung` stops the thread on it: nothing of the engine
-/// answers and its sockets stay open, until that receiver's sender drops.
 fn serve_engine(
     ranks: u16,
     kind: RuntimeType,
@@ -477,8 +376,7 @@ fn serve_engine(
         if bound.send(Ok(addr)).is_err() {
             return;
         }
-        // Held outside the select: a branch's future is dropped before its
-        // arm runs, and this one owns the listener, which a hang keeps.
+        // Keep the listener across a hang. `select!` drops branch futures before the arm runs.
         let mut serving = std::pin::pin!(mock_worker::grpc::serve_with_listener_until(
             config,
             listener,
@@ -488,16 +386,12 @@ fn serve_engine(
             () = &mut serving => {}
             _ = killed => {}
             Ok(release) = hung => {
-                // The thread stops here, and the runtime with it; the
-                // serving future, the listener in it, is still held.
                 let _ = release.recv();
             }
         }
     });
 }
 
-/// Starts one mock engine of kind `runtime` with `ranks` ranks on a runtime and a thread of
-/// its own.
 async fn start_engine(ranks: u16, runtime: RuntimeType) -> Result<Engine, String> {
     let (bound, address) = oneshot::channel::<Result<SocketAddr, String>>();
     let (kill, killed) = oneshot::channel::<()>();
@@ -532,8 +426,6 @@ async fn start_engine(ranks: u16, runtime: RuntimeType) -> Result<Engine, String
     })
 }
 
-/// One rank written through the controller's holder, as a registration
-/// call writes one, pending: a rank of a wider engine under a controller.
 fn written(replica: &Replica, endpoint: &str, shape: &Shape, rank: u16) -> Option<WorkerId> {
     let stated = WorkerFacts {
         key: format!("{endpoint}@{rank}"),
@@ -555,16 +447,6 @@ fn written(replica: &Replica, endpoint: &str, shape: &Shape, rank: u16) -> Optio
     replica.write(stated)
 }
 
-/// Sends one short request named `id` to the engine at `endpoint` on the
-/// fleet's first wire and reads it to its end, the whole under `bound`:
-/// the class the transport read (a stream read to its end, a connection
-/// refused or the bound run out) and the frames read.
-///
-/// The bound is the caller's, by what it waits for. An engine that answers
-/// is waited for under [`ROOM`]: on a loaded host its answer can take
-/// longer than one dial may ([`DIAL_TIMEOUT`]), and the wait ends at the
-/// answer all the same. Only an engine that answers nothing is waited out,
-/// and its caller states the short bound.
 async fn sent(endpoint: &str, id: String, bound: Duration) -> (Class, u32) {
     let request = vllm_proto::GenerateRequest {
         request_id: id,
@@ -601,7 +483,6 @@ async fn sent(endpoint: &str, id: String, bound: Duration) -> (Class, u32) {
     asked.unwrap_or((Class::Timeout, 0))
 }
 
-/// An engine's client on the wire its kind speaks.
 #[derive(Clone)]
 enum EngineClient {
     First(VllmEngineClient),
@@ -609,7 +490,6 @@ enum EngineClient {
 }
 
 impl EngineClient {
-    /// Dials an engine of kind `runtime`.
     async fn connect(runtime: RuntimeType, endpoint: &str) -> Option<Self> {
         if counts_resident(runtime) {
             let client = TokenSpeedSchedulerClient::connect(endpoint).await.ok()?;
@@ -620,7 +500,6 @@ impl EngineClient {
         }
     }
 
-    /// The wire's health answer, when one came.
     async fn healthy(&self) -> Option<bool> {
         match self {
             Self::First(client) => Some(client.health_check().await.ok()?.healthy),
@@ -629,9 +508,7 @@ impl EngineClient {
     }
 }
 
-/// How one dial of an engine ended: its wire's health answer, a failure,
-/// or nothing within [`DIAL_TIMEOUT`]. The connection is kept across turns
-/// and dropped when no answer came, so the next turn dials anew.
+/// Reuse the connection across turns even for an unhealthy answer. Redial after failure or timeout.
 async fn dial(
     clients: &mut HashMap<String, EngineClient>,
     runtime: RuntimeType,
@@ -663,9 +540,6 @@ async fn dial(
     }
 }
 
-/// The harness's dialer: every [`PROBE_INTERVAL`] one turn asks each engine
-/// once and keeps how the dial ended. It writes nothing: the controller
-/// under test probes its own workers.
 async fn probe(
     probed: Arc<Mutex<Vec<Probed>>>,
     turns: Arc<Turns>,
@@ -701,11 +575,9 @@ impl Replica {
         Self::start_over(id, lease, StageRegistry::builtin(), None).await
     }
 
-    /// As [`Replica::start`], over the stages `catalog` holds, a host's own
-    /// among them. With `spec` the controller takes its policy document
-    /// from that file and applies it itself, as a host's own build does: a
-    /// document names a host's stage where the controller bound over that
-    /// catalog validates it, and nowhere else.
+    /// Like [`Self::start`] with a supplied stage registry and optional spec file.
+    /// The controller validates and applies the file itself. A host stage named in the spec
+    /// must be in this registry.
     pub async fn start_over(
         id: &str,
         lease: Option<&Path>,
@@ -715,15 +587,12 @@ impl Replica {
         Self::serve(id, lease, loopback().ip(), 0, false, (Some(catalog), spec)).await
     }
 
-    /// As [`Replica::start`], with every listener on `ip` and the
-    /// replication listener at `port`. Replicas of one lease listen on one
-    /// replication port, each at an address of its own, as replicas
-    /// configured alike do: the one that follows finds its leader's stream
-    /// there, and the leader takes its name as told. `0` takes a number of
-    /// the pairs' own ([`pair::ports`]), the next one free on `ip` and, at
-    /// the leader's address, on the standby's too ([`pair::free`]): a bind
-    /// of port `0` is handed none of them, so the number stays free on the
-    /// address a standby binds it at.
+    /// Like [`Self::start`] with all listeners on `ip` and replication on `port`. Replicas
+    /// sharing a lease use the same replication port on distinct addresses so the standby
+    /// can find its leader's stream. The leader accepts the standby's stated name.
+    ///
+    /// With `port` zero, try ports from `pair::ports` to avoid ephemeral binds. Take the first
+    /// free on `ip`, checking the standby address too when binding the leader address.
     pub async fn start_at(
         id: &str,
         lease: Option<&Path>,
@@ -733,10 +602,6 @@ impl Replica {
         Self::serve(id, lease, ip, port, true, (None, None)).await
     }
 
-    /// Binds and serves the controller over the stages `catalog` holds,
-    /// the stock build's where it names none, and on the `spec` file where
-    /// one is given; with `standbys` its replication listener takes a
-    /// standby's name as told.
     async fn serve(
         id: &str,
         lease: Option<&Path>,
@@ -771,11 +636,7 @@ impl Replica {
             });
             configuration
         };
-        // A pair's first replica draws its replication port from the pairs'
-        // own numbers and takes the next one free on its address. A bind
-        // takes its catalog: the stock build's is made again for each
-        // number, and a host's own is bound once, at the port its start
-        // names.
+        // Binding consumes the registry, so retry only when we can rebuild it from built-ins.
         let drawn = standbys && port == 0 && catalog.is_none();
         let mut numbers = pair::ports(ip);
         let mut host = catalog;
@@ -795,11 +656,9 @@ impl Replica {
             )
             .await?;
             match bound {
-                // In use on this address: the next number.
                 Err(Error::Bind { source, .. })
                     if drawn && source.kind() == ErrorKind::AddrInUse => {}
-                // Held on the standby's address by a standby that outlived
-                // its leader: the next number, and this bind is let go.
+                // A standby may still hold the port after its leader exits.
                 Ok(_)
                     if drawn
                         && ip == LEADER
@@ -814,7 +673,6 @@ impl Replica {
         controller
             .identity_as_told("control")
             .map_err(|error| error.to_string())?;
-        // A standby states its name on its stream, as a gateway does.
         if standbys {
             controller
                 .identity_as_told("replication")
@@ -866,8 +724,7 @@ impl Replica {
         })
     }
 
-    /// Waits, under a bound, until the controller leads or follows. A serve
-    /// that ended first fails the wait with the serve's own end.
+    /// If serving ends before the requested state is reached, report how it ended.
     pub async fn reaches(&mut self, state: State) -> Result<(), String> {
         let name = if state == State::Leader {
             "the controller leads"
@@ -884,8 +741,6 @@ impl Replica {
         ))
     }
 
-    /// How the serve ended, read under a bound: a serve that ends before
-    /// its stop is asked holds the reason in its own result.
     async fn ended(&mut self) -> String {
         match bounded("the serve ends", ROOM, self.serve.join_next()).await {
             Ok(Some(Ok(Ok(())))) => "the serve ended clean".to_owned(),
@@ -896,42 +751,30 @@ impl Replica {
         }
     }
 
-    /// The gateway listener's address.
     pub fn gateway(&self) -> SocketAddr {
         self.gateway
     }
 
-    /// The port of the replication listener. A pair's standby is started
-    /// on the same port, at an address of its own.
     fn replication_port(&self) -> u16 {
         self.replication.port()
     }
 
-    /// What a harness keeps of the controller it asks: the controller's
-    /// store, which the harness applies a document to and reads the leases
-    /// of, and its KV tables, which a case reads beside what an engine's
-    /// stream said. A harness takes the two at once, at its start and at a
-    /// hand-over: one of them from another controller is a fault no case
-    /// would name.
+    /// Take both handles from the same replica at startup and handover. A test could otherwise
+    /// read another controller's KV tables alongside this controller's store.
     fn handles(&self) -> (Arc<MemoryStore>, Arc<KvTables>) {
         (Arc::clone(&self.store), Arc::clone(&self.tables))
     }
 
-    /// The rows of the controller's first copy, by registration key: what
-    /// its worker objects state, each in the status its own store was
-    /// told.
+    /// Checkpoint rows combine worker objects' models with the status published to the store.
     fn rows(&self) -> Vec<WorkerRow> {
         self.workers.checkpoint(&self.store).rows
     }
 
-    /// The row the holder keeps under `id`, as its object states it.
     fn row(&self, id: WorkerId) -> Option<WorkerRow> {
         self.workers.read_row(id)
     }
 
-    /// Writes `stated` through the controller's holder, as a registration
-    /// call writes a row: the row's id, or none where the store took no
-    /// write.
+    /// Returns the row ID or `None` if the store took no write.
     fn write(&self, stated: WorkerFacts) -> Option<WorkerId> {
         let written = self
             .workers
@@ -939,27 +782,21 @@ impl Replica {
         Some(written.id())
     }
 
-    /// The load monitor's newest snapshot: the one the controller hands a
-    /// decision whose document reads loads. A call reads one snapshot and
-    /// holds the monitor's channel no longer than the read.
+    /// Decisions that read load use this snapshot. Release the channel borrow before scanning it.
     fn loads(&self) -> Arc<LoadSnapshot> {
         Arc::clone(&self.loads.borrow())
     }
 
-    /// Where the controller's membership log stands.
     fn log_head(&self) -> Position {
         self.readiness.log_head()
     }
 
-    /// The entries of the controller's membership log after `at`, oldest
-    /// first, into `batch`: one batch at most, so a caller reads on from
-    /// the last entry it took until a read finds nothing.
+    /// One batch at most, oldest first. Resume after the last entry until the batch is empty.
     fn log_after(&self, at: Position, batch: &mut Vec<Entry>) -> Result<(), LogPositionLost> {
         self.readiness.log_after(at, Log::BATCH, batch)
     }
 
-    /// Stops the serve under a bound; it must end clean. A serve that
-    /// ended before its stop fails with its own end.
+    /// Requires a clean shutdown within the bound. An early exit fails even if it was clean.
     pub async fn stop(mut self) -> Result<(), String> {
         let stop = self.stop.take().ok_or("the serve was stopped already")?;
         if stop.send(()).is_err() {
@@ -975,27 +812,20 @@ impl Replica {
 }
 
 impl Harness {
-    /// Starts a lone controller, waits until it leads and connects the
-    /// reference client to its gateway listener and the generated client to
-    /// its control listener, which takes the name its caller states.
+    /// Starts a single controller and connects once it leads.
     pub async fn start() -> Result<Self, String> {
         let replica = Replica::start("fleet-controller", None).await?;
         Self::around(replica).await
     }
 
-    /// Starts a lone controller of a host's own build: over the stages
-    /// `catalog` holds and on the policy document at `spec`, which the
-    /// controller reads and applies itself. The case applies no generation
-    /// in its own process beside it.
+    /// The controller applies the file via [`Replica::start_over`]. The test supplies no
+    /// separate generation.
     #[cfg(feature = "wasm")]
     pub async fn start_hosting(catalog: StageRegistry, spec: &Path) -> Result<Self, String> {
         let replica = Replica::start_over("fleet-controller", None, catalog, Some(spec)).await?;
         Self::around(replica).await
     }
 
-    /// The harness around a controller once it leads: the reference client
-    /// at its gateway listener and the generated client at its control
-    /// listener.
     async fn around(mut replica: Replica) -> Result<Self, String> {
         replica.reaches(State::Leader).await?;
         let (client, operator) = Self::clients(&replica).await?;
@@ -1024,10 +854,7 @@ impl Harness {
         })
     }
 
-    /// Starts two controllers over the lease file `lease`, each at an
-    /// address of its own on one replication port, waits until the first
-    /// leads and the second follows, and returns the harness around the
-    /// leader with its standby.
+    /// Returns the harness for the first controller once it leads and the second follows.
     pub async fn start_pair(lease: &Path) -> Result<(Self, Replica), String> {
         let mut leader = Replica::start_at("fleet-leader", Some(lease), LEADER, 0).await?;
         leader.reaches(State::Leader).await?;
@@ -1039,8 +866,6 @@ impl Harness {
         Ok((harness, standby))
     }
 
-    /// The reference client at `replica`'s gateway listener and the
-    /// generated client at its control listener.
     async fn clients(replica: &Replica) -> Result<(Client, GrandCentralClient<Channel>), String> {
         let gateway = replica.gateway();
         let client = bounded(
@@ -1060,11 +885,8 @@ impl Harness {
         Ok((client, operator))
     }
 
-    /// How many of the fleet's ranks `standby` holds ready in a first copy:
-    /// the rows its worker objects state, each in the status its own store
-    /// was told. It is what a controller that follows has of its leader's
-    /// log. A row no registration made is an error, and so is a load
-    /// report: a leader sends a standby none, and a standby polls nobody.
+    /// Counts ready ranks in the standby's checkpoint. Every row must belong to the fleet.
+    /// The leader sends no load reports to the standby and the standby polls no engines.
     pub fn followed(&self, standby: &Replica) -> Result<usize, String> {
         let rows = standby.rows();
         let reports = standby.loads();
@@ -1086,17 +908,13 @@ impl Harness {
         Ok(held)
     }
 
-    /// Stops the controller the harness asks, the planned stop that
-    /// releases the lease, and turns the harness to `standby` once it
-    /// leads: the two clients connect to its listeners, and the store and
-    /// the KV tables read from here on are its own. The registrations
-    /// stand, since a standby holds its leader's rows under their ids. The
-    /// promoted controller probes its rows from its take on.
+    /// A planned stop releases the lease. The standby retains worker IDs, so registrations
+    /// survive promotion. It starts probing when it takes over. Reconnect both clients
+    /// only once it leads.
     pub async fn hand_over(&mut self, standby: Replica) -> Result<(), String> {
         let stopped = std::mem::replace(&mut self.replica, standby);
-        // Taken with the replica, ahead of the first wait: a hand-over that
-        // ends at one of its waits leaves the harness no controller's store
-        // or tables beside another's replica.
+        // Switch both handles before the first wait so even a failed handover keeps them
+        // paired with the replica.
         (self.store, self.tables) = self.replica.handles();
         stopped.stop().await?;
         self.replica.reaches(State::Leader).await?;
@@ -1106,14 +924,12 @@ impl Harness {
         Ok(())
     }
 
-    /// Whether the controller the harness asks elects over a lease file.
+    /// Whether the controller elects over a lease file.
     pub const fn elects(&self) -> bool {
         self.elects
     }
 
-    /// Opens the harness's session again at the controller it asks, as a
-    /// gateway does whose session that controller ended. The dial is tried
-    /// until the controller welcomes it, inside the room.
+    /// Retry a closed session until welcomed or a dial fails with [`ROOM`] exhausted.
     pub async fn redial(&mut self) -> Result<(), String> {
         let gateway = format!("http://{}", self.replica.gateway());
         let asked = Instant::now();
@@ -1131,52 +947,41 @@ impl Harness {
         }
     }
 
-    /// Ask: who leads, as the reference client hears it on the gateway
-    /// listener.
     pub async fn leader(&mut self) -> Result<LeaderInfo, String> {
         bounded("the leader call answers", ROOM, self.client.leader())
             .await?
             .map_err(|error| error.to_string())
     }
 
-    /// The welcome that answered the harness's client.
     pub fn welcome(&self) -> &Welcome {
         self.client.welcome()
     }
 
-    /// The term floor the harness's client holds.
     pub fn term_floor(&self) -> u64 {
         self.client.term_floor()
     }
 
-    /// The gateway listener's address.
     pub fn gateway(&self) -> SocketAddr {
         self.replica.gateway()
     }
 
-    /// What the one-rank engines registered from now on state for a
-    /// request's hard demands: the block of their add on the control
-    /// listener, or none.
+    /// Sets hard demand facts for subsequent single-rank registrations. `None` omits them.
     pub fn states(&mut self, stated: Option<proto::DemandFacts>) {
         self.stating = stated;
     }
 
-    /// Whether the one-rank engines registered from now on state that their
-    /// workers take images: the bit of their add on the control listener,
-    /// or none.
+    /// Sets image support for subsequent single-rank registrations. `None` leaves it unspecified.
     pub fn sees(&mut self, vision: Option<bool>) {
         self.seeing = vision;
     }
 
-    /// Applies the preset named `preset` as the store's next generation,
-    /// in the case's process: no call of the controller applies a spec yet.
+    /// Applies a named preset via [`Self::apply_document`].
     pub fn apply(&mut self, preset: &str) -> Result<(), String> {
         let document = PolicySpec::preset(preset).map_err(|error| error.to_string())?;
         self.apply_document(document)
     }
 
-    /// Applies `document` as the store's next generation, in the case's
-    /// process: a form of a preset that the catalog spells under no name.
+    /// Sets the next generation in process and applies the spec directly to the store.
     pub fn apply_document(&mut self, mut document: PolicySpec) -> Result<(), String> {
         self.generation += 1;
         document.generation = self.generation;
@@ -1184,19 +989,15 @@ impl Harness {
         self.store.apply(spec).map_err(|error| error.to_string())
     }
 
-    /// The engine and the rank of the row a decision names by `id`, where
-    /// it names a row of the fleet.
+    /// Maps a decision's worker ID to its fleet engine index and rank, if registered.
     pub fn named(&self, id: u64) -> Option<(usize, u16)> {
         self.members.get(&WorkerId(id)).copied()
     }
 
-    /// Register: starts one mock engine per shape and registers each of its
-    /// ranks, pending: only a probe's verdict makes a rank ready. The check
-    /// interval and the timeout are the harness's dialer's own, and both
-    /// thresholds are one, so one probe turn moves a rank between ready and
-    /// not ready; the prober steps a rank that stays not ready on to failed
-    /// three failures later. Returns the engines' indexes, in the shapes'
-    /// order.
+    /// Starts one engine per shape and returns engine indices in shape order.
+    /// Ranks start pending. Only a probe can make them ready. Both thresholds are one.
+    /// A failure takes a ready rank to `NotReady`. One success restores it, but three
+    /// more consecutive failures take it to `Failed`.
     pub async fn register(&mut self, shapes: &[Shape]) -> Result<Vec<usize>, String> {
         let mut started = Vec::with_capacity(shapes.len());
         for shape in shapes {
@@ -1206,8 +1007,7 @@ impl Harness {
             let mut ids = Vec::with_capacity(usize::from(shape.ranks));
             for rank in 0..shape.ranks {
                 let id = self.member(&endpoint, shape, rank).await?;
-                // The registration is in force at its answer: a decision
-                // asked right behind it reads the row.
+                // The row is visible to decisions as soon as registration returns.
                 self.members.insert(id, (engine, rank));
                 ids.push(id);
             }
@@ -1227,9 +1027,7 @@ impl Harness {
         Ok(started)
     }
 
-    /// One rank's registration. An engine of one rank is an operator's add
-    /// on the control listener. The call makes one rank, so a rank of a
-    /// wider engine is the store's membership write.
+    /// The operator's add creates one rank, so multi-rank engines need direct membership writes.
     async fn member(
         &mut self,
         endpoint: &str,
@@ -1243,10 +1041,7 @@ impl Harness {
             .ok_or_else(|| format!("the store took no write of rank {rank} at {endpoint}"))
     }
 
-    /// An operator's add of a one-rank engine. The answer is the row the
-    /// store holds, under the id a sink names it by: registered and pending.
-    /// The call reads its answer behind its write, so a controller that
-    /// probes by itself may have readied the row by then.
+    /// The controller reads the row after writing it. A probe may have made it ready by then.
     async fn add(&mut self, endpoint: &str, shape: &Shape) -> Result<WorkerId, String> {
         let mut request = Request::new({
             let mut register_worker_request = proto::RegisterWorkerRequest::default();
@@ -1299,10 +1094,8 @@ impl Harness {
         }
     }
 
-    /// Feed: starts the dialer and one subscriber an engine, over every
-    /// engine registered now and later. Neither writes to the controller:
-    /// each keeps what an engine said, for a case to read. Loads need no
-    /// start: the controller's own load monitor polls every ready engine.
+    /// Observe health once per engine per turn and KV events on one stream per vLLM engine.
+    /// This covers existing and later registrations. Load monitoring starts independently.
     pub fn feed(&mut self) {
         self.feeds.spawn(probe(
             Arc::clone(&self.probed),
@@ -1318,10 +1111,7 @@ impl Harness {
         self.feeding = true;
     }
 
-    /// Patches the overload thresholds of every rank of the engine at
-    /// `engine` on the control listener, each under the revision its row
-    /// stands at: an operator's patch. The engine's next overload verdict
-    /// reads the thresholds it left.
+    /// Patch each rank at its current revision. The next overload verdict uses the new thresholds.
     pub async fn patch_overload(
         &mut self,
         engine: usize,
@@ -1368,10 +1158,8 @@ impl Harness {
         Ok(())
     }
 
-    /// Whether the controller's load monitor has published, for every row
-    /// of each of `engines`, a report sampled at or after `since`. A
-    /// decision is given the monitor's snapshot, and [`Self::pool`] reads
-    /// the same one: the monitor polls on its own clock.
+    /// Checks one load snapshot for a report sampled at or after `since` for every registered
+    /// rank of the selected engines.
     pub fn monitored(&self, engines: &[usize], since: Instant) -> bool {
         let snapshot = self.replica.loads();
         let mut rows = self.members.iter();
@@ -1387,16 +1175,9 @@ impl Harness {
         })
     }
 
-    /// The pool serving `model` in `role` at this instant, each row named
-    /// by its engine: the rows of the replica's first copy that serve the
-    /// model in that role. A row's models are the ones its worker object
-    /// serves, and its status is the one the store was told.
-    ///
-    /// A row is healthy where its status is ready, and its load is the
-    /// load monitor's newest report of it, as a decision's record states
-    /// it. The rows come in the copy's order, by registration key: no case
-    /// reads their order. The overload verdict is no part of a row here: a
-    /// case reads a veto in the picks the service answers.
+    /// A rank is healthy when the store reports it ready. Rows are in registration key order,
+    /// but tests should not depend on that order. Read overload vetoes from the service's
+    /// picks, since these rows omit them.
     pub fn pool(&self, model: &str, role: Role) -> Result<Vec<Seen>, String> {
         let mut rows = self.replica.rows();
         rows.retain(|row| {
@@ -1421,9 +1202,7 @@ impl Harness {
             .collect()
     }
 
-    /// Holds `count` requests in flight on the engine at `engine`, on the
-    /// engine's own wire: its reports then say so by themselves. A held
-    /// stream is never read and is dropped with the harness.
+    /// Leave streams unread until teardown so the engine itself reports the in-flight requests.
     pub async fn hold(&mut self, engine: usize, count: usize) -> Result<(), String> {
         let (endpoint, runtime) = self
             .engines
@@ -1464,8 +1243,7 @@ impl Harness {
         Ok(())
     }
 
-    /// [`Harness::hold`] on the wire whose load report counts resident
-    /// tokens: the same requests in that wire's form.
+    /// Keep TokenSpeed requests equivalent to the vLLM requests in [`Self::hold`].
     async fn hold_counting(
         &mut self,
         engine: usize,
@@ -1501,8 +1279,9 @@ impl Harness {
         Ok(())
     }
 
-    /// Sends a request on the worker's own wire and reads it to its end,
-    /// the whole under `bound`: [`ROOM`] for an engine that answers.
+    /// For vLLM engines. Returns the transport class and frame count (zero on timeout).
+    /// `bound` covers connection through stream end. Use [`ROOM`] for an answer or refusal,
+    /// since a busy host may take longer than one dial. Use [`DIAL_TIMEOUT`] for silence.
     pub async fn serve_request(
         &self,
         engine: usize,
@@ -1516,16 +1295,9 @@ impl Harness {
         Ok(sent(&worker.endpoint, id, bound).await)
     }
 
-    /// Sends one short request to the engine at `engine` on the engine's own
-    /// wire and reads it to its end, as a gateway that decided by itself
-    /// sends one, the whole under `bound`: [`ROOM`] for an engine that
-    /// answers or refuses, and [`DIAL_TIMEOUT`] for one that answers
-    /// nothing. Then it reports the
-    /// request on the client's session: a `Dispatched`, and a `Completed`
-    /// for the engine's first rank under the class the transport read: a
-    /// stream read to its end, a connection refused, or the bound run out.
-    /// The lease is the harness's own number: no leader issued it. Returns
-    /// the class.
+    /// Models a gateway's own decision. After [`Self::serve_request`], report dispatch and
+    /// completion on the session using a harness-issued lease. Completion names the first
+    /// rank and carries the transport class.
     pub async fn send(&mut self, engine: usize, bound: Duration) -> Result<Class, String> {
         let served = self.worker(engine)?;
         self.sent += 1;
@@ -1575,30 +1347,24 @@ impl Harness {
         Ok(class)
     }
 
-    /// The client: a case reports what the harness has no form for.
     pub fn client(&mut self) -> &mut Client {
         &mut self.client
     }
 
-    /// The leases the store holds for the gateway named `gateway`, issued
-    /// or dispatched: each books a request in flight on its worker.
+    /// Issued and dispatched leases each book a request on their worker.
     pub fn leases(&self, gateway: &str) -> usize {
         let gateway = GatewayId(fingerprint(gateway.as_bytes()));
-        // By the trait's path: in scope, its `get` would meet the rows' own.
         MemoryStore::live(self.store.as_ref(), gateway)
     }
 
-    /// Names the dispatch of the client's lease `lease` on its session, to
-    /// the pick's first target, and waits until the store reads the lease
-    /// dispatched: no dispatch deadline ends it then, so it books its
-    /// worker until its gateway gives it up.
+    /// Calls [`Self::dispatch_at`] for the first target.
     pub async fn dispatch(&mut self, lease: u64) -> Result<(), String> {
         self.dispatch_at(lease, 0).await
     }
 
-    /// As [`Harness::dispatch`], on the target at `target` of the lease's
-    /// pick, best first: a gateway that sent its request past the first
-    /// target names the one it sent to.
+    /// Name the target actually used, indexed best first. Wait for the store to record
+    /// dispatch so the dispatch deadline can no longer end the lease. The worker stays
+    /// booked until the gateway gives up the lease.
     pub async fn dispatch_at(&mut self, lease: u64, target: u32) -> Result<(), String> {
         let mut dispatched = Dispatched::default();
         dispatched.lease_id = lease;
@@ -1619,12 +1385,9 @@ impl Harness {
         .map(|_| ())
     }
 
-    /// Whether the store reads the lease `lease` of the gateway named
-    /// `gateway` dispatched: no dispatch deadline ends it then.
     pub fn dispatched(&self, gateway: &str, lease: u64) -> bool {
         let gateway = GatewayId(fingerprint(gateway.as_bytes()));
         let store = self.store.as_ref();
-        // By the trait's path, as `leases` reads the file.
         MemoryStore::get(store, gateway, LeaseId(lease))
             .is_some_and(|record| matches!(record.state, LeaseState::Dispatched { .. }))
     }
@@ -1638,18 +1401,13 @@ impl Harness {
             .ok_or_else(|| format!("engine {engine} has no registered first rank"))
     }
 
-    /// Kills the engine at `engine`: its runtime is dropped and the call
-    /// returns once its thread has ended and a connection the harness held
-    /// to it read its end, so every socket of the engine closed. A hung
-    /// engine is let go first. The thread is never joined: a thread that
-    /// did not end would hold the test process at its exit.
+    /// Releases a hung engine first. Success requires both the thread's exit signal and the
+    /// end of the witness connection, each under a bound.
     pub async fn kill(&mut self, engine: usize) -> Result<Death, String> {
         let slot = self
             .engines
             .get_mut(engine)
             .ok_or_else(|| format!("no engine {engine}"))?;
-        // Read before a hung engine is let go: its release runs the thread
-        // to its end.
         let at = Instant::now();
         if !slot.die().await? {
             return Err(format!("engine {engine} is dead already"));
@@ -1657,8 +1415,7 @@ impl Harness {
         Ok(Death { at })
     }
 
-    /// Hangs the engine at `engine`: its thread stops, so nothing of it
-    /// answers, and every socket of it stays open. A kill ends the hang.
+    /// Requests a hang. The thread stops answering with sockets open until [`Self::kill`].
     pub fn hang(&mut self, engine: usize) -> Result<(), String> {
         let slot = self
             .engines
@@ -1675,8 +1432,7 @@ impl Harness {
         Ok(())
     }
 
-    /// The first turn, from `turn` on, whose dial of the engine at `engine`
-    /// heard it unhealthy.
+    /// First turn at or after `turn` with an unhealthy reply, dial failure or timeout.
     pub fn first_unhealthy(&self, engine: usize, turn: u64) -> Option<u64> {
         self.turns
             .dialed
@@ -1686,8 +1442,7 @@ impl Harness {
             .map(|dial| dial.turn)
     }
 
-    /// The dials of the turn numbered `turn` so far, in the order dialed:
-    /// each engine, and how its dial ended.
+    /// Completed dials so far in this turn, in dial order.
     pub fn dialed(&self, turn: u64) -> Vec<(usize, DialEnd)> {
         self.turns
             .dialed
@@ -1698,8 +1453,7 @@ impl Harness {
             .collect()
     }
 
-    /// How the dials of the engine at `engine` ended, from the turn
-    /// numbered `turn` on, in the order dialed.
+    /// Outcomes in dial order, starting with `turn` inclusive.
     pub fn ends(&self, engine: usize, turn: u64) -> Vec<DialEnd> {
         self.turns
             .dialed
@@ -1710,8 +1464,7 @@ impl Harness {
             .collect()
     }
 
-    /// Opens a connection to the engine at `engine` and closes it: an
-    /// engine that listens takes it, though it answers nothing.
+    /// A TCP connection may succeed even when the engine answers no requests.
     pub async fn connect(&self, engine: usize) -> Result<(), String> {
         let slot = self
             .engines
@@ -1732,9 +1485,8 @@ impl Harness {
         self.replica.log_head()
     }
 
-    /// Each status of a fleet's row the store moved since `mark`, in the
-    /// order written: the controller's log of it, whoever probes. It reads
-    /// to the log's head as the call finds it, and no write behind that.
+    /// Fleet status changes after `mark` in log order, whoever probed. Stop at the head
+    /// observed on entry, excluding later writes.
     pub fn moved(&self, mark: Position) -> Result<Vec<Moved>, String> {
         let head = self.mark();
         let (mut at, mut moved, mut batch) = (mark, Vec::new(), Vec::new());
@@ -1759,8 +1511,7 @@ impl Harness {
         Ok(moved)
     }
 
-    /// Ends the feeds, the held requests, the engines and the controller,
-    /// each under a bound; the serve must end clean.
+    /// Shutdown bounds apply per wait. The controller must stop cleanly.
     pub async fn stop(mut self) -> Result<(), String> {
         self.stop_feeds.send_replace(true);
         while let Some(joined) = bounded("a feed ends", ROOM, self.feeds.join_next()).await? {

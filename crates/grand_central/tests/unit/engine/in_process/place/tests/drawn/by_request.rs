@@ -1,20 +1,13 @@
-//! The cases of a single request's place drawn under the binding the
-//! request's own facts find ([`drawn_ahead`]), in a document a binding
-//! of which matches by a fact of the request: which documents ask that
-//! draw, that a plain request is drawn under the binding it finds with no
-//! request made, that the place is the one its decision names first at one
-//! seed, over every kind of list, and which requests are asked their
-//! decision as under any document.
+//! When a plain single request has no route rule, the engine can draw under its matching
+//! binding without building the request. If the draw is skipped or finds no worker, the
+//! decision uses the same facts and binding.
 
 use super::{super::bare::of_tokens, *};
 use crate::engine::{framework::InTheWay, in_process::hold::NoAsker};
 
-/// A scorer that says it reads of a request its seed and the decision's
-/// instant alone, and scores a row by its place in its list, a later place
-/// the better: of the two rows a draw names, its profile takes the later
-/// at every seed. It notes the most output tokens a request it scored for
-/// stated. A request made states them, and facts stated with no request
-/// made leave them at zero.
+/// `Later` declares that it needs only the seed and instant. It favors the later of two rows
+/// in these lists. The maximum output token count reveals whether the engine built a request
+/// for scoring (64 here) or passed facts with the default (zero).
 #[derive(Debug)]
 struct Later(Arc<AtomicU32>);
 
@@ -50,11 +43,8 @@ impl Scorer for Later {
     }
 }
 
-/// The preset with a second profile, `long`, under a binding ahead of the
-/// preset's own that asks a prompt of eight tokens or more. `long` is the
-/// preset's profile with [`Later`] for its scorer: every single place is
-/// drawn but for that match, and of two rows drawn the two profiles do not
-/// name the same one at every seed.
+/// The profiles can disagree on the same pair at the same seed. Only the prompt match
+/// prevents the list from naming a single profile.
 fn by_size() -> PolicySpec {
     let mut document = stock();
     let mut long = document.profiles["power_of_two"].clone();
@@ -68,9 +58,7 @@ fn by_size() -> PolicySpec {
     document
 }
 
-/// [`by_size`] where a list wholly over its thresholds is shed under the
-/// preset's own binding, and placed under the first as before: what a
-/// request is answered there says which binding took it.
+/// When all workers are overloaded, lifting the veto distinguishes `long` from the preset.
 fn shedding_short() -> PolicySpec {
     let mut document = by_size();
     document.bindings[1].overload = Some(OverloadSpec {
@@ -80,8 +68,6 @@ fn shedding_short() -> PolicySpec {
     document
 }
 
-/// The crate's own stages and two of these cases, [`Later`] and [`Beside`]
-/// as it reads the request, with what [`Later`] notes.
 fn catalog() -> (StageRegistry, Arc<AtomicU32>) {
     let noted = Arc::new(AtomicU32::new(0));
     let kept = Arc::clone(&noted);
@@ -93,7 +79,6 @@ fn catalog() -> (StageRegistry, Arc<AtomicU32>) {
     (stages, noted)
 }
 
-/// The engine of `document` over [`catalog`], with what [`Later`] notes.
 fn engine_with(document: &PolicySpec) -> (InProcess, Arc<AtomicU32>) {
     let (stages, noted) = catalog();
     let spec = AppliedSpec::validate_in(document, &stages, &[]);
@@ -101,27 +86,17 @@ fn engine_with(document: &PolicySpec) -> (InProcess, Arc<AtomicU32>) {
     (engine, noted)
 }
 
-/// What the document in force on `engine` has a single request over a list
-/// asked first, and whether its draw is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
     (in_force.single_first, in_force.first_ask.drawn_by_request)
 }
 
-/// [`asked_first`] of the engine of `document`.
 fn asked_under(document: &PolicySpec) -> (SingleFirst, bool) {
     asked_first(&engine_with(document).0)
 }
 
-/// A document a binding of which matches by a fact of the request asks a
-/// single request's draw first too, where every single place is drawn but
-/// for its match: one bit beside the document's word says the draw is
-/// under the binding a request's own facts find. A document that states no
-/// request field leaves the bit unset. Each test of the bit has a document
-/// it alone turns: a place that is not drawn, under either binding, a
-/// header in the view, a sample kept and a source of a routing value. A
-/// profile that reads holders has the case below. No answer a caller
-/// reads of the place turns: it is named the match, as before.
+/// The draw flag requires every single place to qualify apart from the request match.
+/// Callers still see `RequestMatch`.
 #[test]
 fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
     assert_eq!(asked_under(&stock()), (SingleFirst::Drawn, false));
@@ -148,18 +123,15 @@ fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
         stages.push("beside".into());
         assert_eq!(asked_under(&read), decided, "{profile} reads the request");
     }
-    // A header the view shows: the facts that find a binding would take a
-    // list of headers made.
+    // Even an unused header in the view would require building the header list.
     let mut shown = by_size();
     shown.view.headers = vec!["x-team".to_owned()];
     assert_eq!(asked_under(&shown), decided, "a header in the view");
     let mut sampled = by_size();
     sampled.explain.sample = 1;
     assert_eq!(asked_under(&sampled), decided, "a sample kept");
-    // A source of a routing value, over a catalog that says its host keys
-    // a request by the binding that takes it.
     let mut keyed = by_size();
-    keyed.bindings[1].routing_key = Some(RoutingKeySpec {
+    keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
             header: Some("x-conversation".to_owned()),
             ..KeySourceSpec::default()
@@ -172,15 +144,8 @@ fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
     assert_eq!(asked_first(&engine), decided, "a source of a routing value");
 }
 
-/// A binding that says `override: allowed` states every profile's needs
-/// for a single request, a profile's that no single place names too
-/// (`Engine::allow_override`). Here that is the `cache_aware` preset's
-/// profile, which reads who holds a prompt. Every single place of the
-/// document is still drawn but for its match and its sends are still
-/// owed alone, and its single decisions are said to read holders: a
-/// list's bare word is refused such a document, and so is the draw under
-/// a request's binding. A request is asked its decision first there, as
-/// before. The same document with its bindings locked keeps the draw.
+/// Allowing overrides includes even unbound profiles in the single phase's needs.
+/// Here `cache_aware` needs holders, ruling out both the list's bare word and the early draw.
 #[test]
 fn a_document_whose_named_profile_reads_holders_is_asked_its_decision_first() {
     let mut named = by_size();
@@ -210,19 +175,7 @@ fn a_document_whose_named_profile_reads_holders_is_asked_its_decision_first() {
     assert_eq!(asked_first(&engine), (SingleFirst::Decision, false));
 }
 
-/// Under such a document the call draws a plain request under the binding
-/// its own facts find, with no request made: a prompt of eight tokens
-/// under `long`, a shorter one and none under the preset's own profile.
-/// What a placement shows parts the two bindings. Its profile's name is
-/// one. A list's first worker is another: `long` takes the later of two
-/// rows drawn and so never names it, and the preset's profile does. And
-/// where every worker is over its threshold the first binding lifts the
-/// veto and places, and the second sheds. So a request drawn under the
-/// other binding fails here. The send is owed, and counted once by its
-/// worker's rank, its size and its instant, where the draw names the place
-/// and where the decision does, over a list of one worker. No lease takes
-/// an id, and no request is made: the scorer of `long` is handed facts
-/// that leave what a request made states at its default.
+/// The send is counted once by rank, size and instant even when a one-worker list needs a decision.
 #[test]
 fn a_plain_request_beside_a_request_field_is_drawn_under_the_binding_it_finds() {
     let (engine, noted) = engine_with(&shedding_short());
@@ -259,9 +212,8 @@ fn a_plain_request_beside_a_request_field_is_drawn_under_the_binding_it_finds() 
                 assert_eq!(sends.len(), sent.len() + 1, "by one instant");
                 placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
             }
-            // Of two rows drawn `long` takes the later: never the first
-            // of its list. Two rows of a list of two or three that tie
-            // are ordered by the seed: the first is named.
+            // In lists of two or three, a seeded tie can pick the first worker. `long` cannot
+            // pick that worker from a pair.
             if size == 2 || size == 3 {
                 let first = placed.contains(&0);
                 assert_eq!(first, profile != "long", "{placed:?} under {profile}");
@@ -291,11 +243,9 @@ fn a_plain_request_beside_a_request_field_is_drawn_under_the_binding_it_finds() 
     assert_eq!(most, 0, "no request is made");
 }
 
-/// Holds the place drawn for a request of `prompt` over `list`, under the
-/// binding its own facts find, to the first target of the decision the
-/// request made is given at one seed and instant, at 64 seeds: a refusal
-/// is compared whole. `label` is the profile that binding names. Answers
-/// the workers placed, by their place in the list.
+/// `label` must name the matching profile. Compare the draw with the full request's first
+/// target at the same seed and instant, including the lifted veto or the entire refusal.
+/// Return the positions placed in `list`.
 fn held_by_its_binding(
     engine: &'static InProcess,
     list: &Arc<[Arc<dyn Worker>]>,
@@ -324,31 +274,29 @@ fn held_by_its_binding(
         let mut whole = loaded.made(&made, true, true);
         whole.facts.seed = seed;
         let mut said = None;
-        let decision =
-            loaded.decide_made(&made, Some(&made), NoAsker, &mut whole, own, now, &mut said);
+        let decision = loaded.decide_made(
+            &made,
+            Some(&made),
+            NoAsker,
+            &mut whole,
+            own,
+            now,
+            &mut said,
+            None,
+        );
         assert!(said.is_none(), "no shadow");
         let first = picked(&decision).and_then(|pick| {
-            let first = pick.targets.first();
-            first.copied().ok_or(Unplaced::NoWorkers)
+            let first = pick.targets.first().ok_or(Unplaced::NoWorkers)?;
+            Ok((*first, pick.trace.lifted))
         });
         assert_eq!(target, first, "seed {seed}");
-        if let Ok(target) = target {
+        if let Ok((target, _)) = target {
             placed.insert(target.position as usize);
         }
     }
     placed
 }
 
-/// The place drawn under the binding a request finds is the first target
-/// of the decision the request made is given, at every seed, for a prompt
-/// either binding takes: over lists that stand, from one worker up, over
-/// a list of which a worker is over its threshold and one whose every
-/// worker is, and over a list that states ranks. Where the draw is not
-/// asked of the list, or names no worker, the decision the same facts are
-/// given names the place, under the same binding. Of two rows drawn `long`
-/// takes the later, so it names no list's first worker, and the preset's
-/// profile does. Where every worker is over its threshold the first
-/// binding lifts the veto and the second sheds.
 #[test]
 fn the_place_drawn_under_a_requests_binding_is_its_decisions_first_target() {
     let engine = hosted(engine_with(&shedding_short()).0);
@@ -368,7 +316,6 @@ fn the_place_drawn_under_a_requests_binding_is_its_decisions_first_target() {
                 assert_eq!(first, !lifts, "{placed:?} of {size} under {label}");
             }
         }
-        // One worker over its threshold is placed under neither.
         let list = pool(8);
         list[3].set_overloaded(true);
         let placed = held_by_its_binding(engine, &list, prompt, label);
@@ -380,17 +327,14 @@ fn the_place_drawn_under_a_requests_binding_is_its_decisions_first_target() {
         }
         let placed = held_by_its_binding(engine, &list, prompt, label);
         assert_eq!(placed.is_empty(), !lifts, "{placed:?} under {label}");
-        // Two engines of four ranks each: a list that holds ranks.
         let (ranks, _) = engines(&[4, 4]);
         let placed = held_by_its_binding(engine, &ranks, prompt, label);
         assert!(!placed.is_empty(), "{placed:?} over ranks under {label}");
     }
 }
 
-/// A request that states a rule of its route, and one that is not plain,
-/// are asked their decision under such a document as under any: each is
-/// made, the rule is asked, and a retry leaves the workers it tried. The
-/// binding its facts find decides it.
+/// With request matching, a route rule or a retry requires building the request here.
+/// The matching binding still decides it.
 #[test]
 fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     let (engine, noted) = engine_with(&by_size());
@@ -406,7 +350,6 @@ fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
         .map(|worker| worker_id(worker.as_ref()))
         .filter(|&id| id != only)
         .collect();
-    // What the request made stated, read once.
     let made = || noted.swap(0, atomic::Ordering::Relaxed);
     for _ in 0..32 {
         let ruled = PlaceRequest {
@@ -429,17 +372,12 @@ fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     }
 }
 
-/// A request no binding takes, and one of a model no binding names, are
-/// asked their decision under such a document as under any: the call
-/// declines each under the binding's name. A request the one binding that
-/// names its model takes is drawn under it.
+/// A short prompt misses the only binding for this model in one spec. In the other,
+/// neither binding names the model. Both refusals come from binding lookup.
 #[test]
 fn a_request_no_binding_takes_is_declined_as_under_any_document() {
-    // The preset's own binding names another model: a shorter prompt of
-    // this one finds no binding.
     let mut untaken = by_size();
     "other-*".clone_into(&mut untaken.bindings[1].matcher.model);
-    // Both bindings name another model: no request of this one finds one.
     let mut unnamed = untaken.clone();
     "other-*".clone_into(&mut unnamed.bindings[0].matcher.model);
     let (long, short) = ([7_u32; 8], [7_u32; 7]);
@@ -463,12 +401,8 @@ fn a_request_no_binding_takes_is_declined_as_under_any_document() {
     assert_eq!(placed.expect("a placement").profile, "long");
 }
 
-/// A list keeps the bindings that its first model's single requests can
-/// take, beside its word of that model, under a document that states a
-/// request field: each binding of this document takes every model. A
-/// request of another model is handed none, and it is drawn under the
-/// binding the engine's lookup finds, as before. Under a document that
-/// states no request field a list keeps none.
+/// The list saves single-request bindings only for its first model and only with a request
+/// field. Other models use engine lookup even when both bindings match every model.
 #[test]
 fn a_list_keeps_the_bindings_its_models_requests_can_take() {
     let engine = hosted(engine_with(&by_size()).0);

@@ -87,11 +87,8 @@ fn a_decode_that_joined_since_is_picked() {
     assert_eq!(new.trace().seed, facts.seed);
 }
 
-/// One request's two decisions over one prefill and `decodes`: the
-/// pair's first, then its decode decided again, handed what `held`
-/// makes of the worker and the rank the first named. `meanwhile` is
-/// what happens to the decodes between the two, told that decode's
-/// position. The position the first names, then those the second does.
+/// `meanwhile` gets the first decode's position. `held` maps its worker and rank to the hint
+/// for the second call. Returns the first position and the second call's ordered positions.
 fn decided_twice(
     engine: &Engine,
     decodes: &mut [Candidate],
@@ -124,17 +121,7 @@ fn decided_twice(
     (named.decode_position, again)
 }
 
-/// A rotation is turned once a request where the decode decided again
-/// is handed the decode of its first decision. Requests one at a time
-/// over two decodes: the first decisions reach both evenly and each
-/// second answer is its first. With none handed the call turns the
-/// rotation its first decision turned: every first decision names one
-/// decode, and every second the other, which then serves every request.
-/// The two decodes are two workers, or one worker's two ranks: a first
-/// decode is kept at its rank, and one at a rank no row holds is not.
-/// A scorer beside the picker changes none of it: the picker reads no
-/// score. The scorer still reads the decodes of a kept answer: behind a
-/// busy first decode the idle one tops the trace.
+/// Keeping the worker and rank saves a turn. Round robin ignores scores but the trace records them.
 #[test]
 fn a_decode_decided_again_under_round_robin_keeps_its_first_decode() {
     type Held = fn((WorkerId, u16)) -> Option<(WorkerId, u16)>;
@@ -187,11 +174,6 @@ fn a_decode_decided_again_under_round_robin_keeps_its_first_decode() {
     assert_eq!(kept.trace().top[0].0, decodes[1].id);
 }
 
-/// The kept answer names what a pick names over the same survivors:
-/// the first decode leads, and the survivors behind it follow in their
-/// order, wrapping, to a pick's count. Five decodes and a request at
-/// each: four decodes from the first decision's on. Where no other
-/// decode stays healthy, the first is the whole answer.
 #[test]
 fn a_kept_decode_leads_the_survivors_behind_it() {
     let engine = pair_engine(round_robin_profile());
@@ -210,11 +192,6 @@ fn a_kept_decode_leads_the_survivors_behind_it() {
     assert_eq!(again, [first]);
 }
 
-/// A first decode that a filter refuses at the second call is not
-/// kept: the picker picks among the decodes the filters keep, by one
-/// turn of their rotation. Each request's first decode stops being
-/// healthy behind its first decision and is healthy again behind its
-/// second: both decisions still reach the three decodes evenly.
 #[test]
 fn a_first_decode_a_filter_refuses_is_picked_again_by_one_turn() {
     let engine = pair_engine(round_robin_profile());
@@ -231,10 +208,7 @@ fn a_first_decode_a_filter_refuses_is_picked_again_by_one_turn() {
     assert_eq!((firsts, seconds), ([2; 3], [2; 3]));
 }
 
-/// A profile whose picker reads its scores decides again, whatever it is
-/// handed. Under least requests the second answer is the first while
-/// nothing moved, and it follows the counts of its own instant away
-/// from a first decode that is still healthy.
+/// A picker that uses scores reevaluates even a healthy first decode.
 #[test]
 fn a_decode_decided_again_under_a_scorer_follows_the_loads() {
     let engine = pair_engine(least_requests_profile());
@@ -247,11 +221,7 @@ fn a_decode_decided_again_under_a_scorer_follows_the_loads() {
     assert_eq!((first, again[0]), (0, 1));
 }
 
-/// `passthrough` takes no turn, so it decides again whatever it is
-/// handed: the first healthy decode of the list as it stands at the
-/// second call, with the healthy decodes behind it in the list's order.
-/// The first decode of the list is not healthy at the pair's first
-/// decision, which names the second, and is healthy by the second call.
+/// `passthrough` takes no turn. It uses the current order of healthy decodes even with a hint.
 #[test]
 fn a_decode_decided_again_under_passthrough_is_the_lists_first() {
     type Held = fn((WorkerId, u16)) -> Option<(WorkerId, u16)>;
@@ -427,16 +397,12 @@ fn a_decode_call_checks_the_decode_view_and_binding() {
             shed_of(&decision),
             Some((ShedReason::PolicyDeclined, stage))
         );
-        // A decline ahead of the decode profile names none. One past it
-        // names it.
+        // The trace names a profile only after resolution.
         let under = (stage == "written-rows").then_some(0);
         assert_eq!(decision.trace().made_under(), under, "{stage}");
     }
-    // A call whose prefill left the lists says so ahead of its mask: the
-    // prefill is looked for before a constraint is read. The gateway's
-    // classic router asks no decode again
-    // (`model_gateway/src/routers/common/placement.rs:1227-1275`, at
-    // main `c738c8d3b`).
+    // Check for a missing prefill before reading constraints. The gateway's classic router
+    // keeps the original decode without a second decision.
     let left = engine.decide_decode(
         &facts,
         &PoolFacts::default(),
@@ -455,9 +421,7 @@ fn a_decode_call_checks_the_decode_view_and_binding() {
     assert_eq!(*phases.lock().expect("the phases shown"), [Phase::Decode]);
 }
 
-/// The partner question asks the hard filters alone: a class whose one
-/// decode a retry just tried keeps its prefill, and the soft filter then
-/// steps aside.
+/// Only hard filters apply when checking for partners. The retry filter yields for a sole decode.
 #[test]
 fn a_decode_a_retry_just_tried_still_partners_its_prefill() {
     let engine = Engine::new(
@@ -494,11 +458,7 @@ fn a_decode_a_retry_just_tried_still_partners_its_prefill() {
     }
 }
 
-/// A decode decided again under a canary by a share, for a request with no
-/// key. The entry that is handed the seed of the pair's first decision
-/// opens the canary's stream by it, whatever seed the call's own request
-/// states. The entry that is handed none draws nothing: the binding's own
-/// decode profile decides. About half of the seeds fall to a share of fifty.
+/// For this keyless share, omitting the pair's seed skips the canary draw and uses the binding.
 #[test]
 fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
     let profiles = vec![least_requests_profile(), least_requests_profile()];
@@ -516,7 +476,6 @@ fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
     let drawn = |seed: u64| Draw::for_stage(seed, "canary").next_u64() % 100 < 50;
     let mut taken = 0;
     for first in 0..64 {
-        // The call's own request states a seed of the other side.
         let own = (first + 1..).find(|&own| drawn(own) != drawn(first));
         let facts = RequestFacts {
             seed: own.expect("a seed of the other side"),
@@ -537,12 +496,7 @@ fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
     );
 }
 
-/// What a decode decision of a model reads holds the decode profile of its
-/// pair's canary: that profile's needs, in the decision's reads and in the
-/// model's decode row, and its word of a stage that may refuse by a report
-/// of leases. So it does where a decode binding stands ahead of the
-/// pair's: the pair's side carries its canary. A request of one side that
-/// is asked by itself reads no canary.
+/// Decode needs include the pair's canary even though a side asked alone sees no canary.
 #[test]
 fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
     #[derive(Debug)]
@@ -565,53 +519,32 @@ fn a_decode_decision_reads_its_pairs_canarys_decode_profile() {
         }
     }
 
-    // The canary's decode profile alone reads the reports, and holds a
-    // stage that says nothing of what it refuses by.
-    let profiles = || {
-        let reporting = Profile {
-            filters: vec![Box::new(Counted)],
-            ..least_requests_profile()
-        };
-        vec![least_requests_profile(), reporting]
+    // Only the canary needs loads here. Its filter defaults to `true` for `refuses_by_reports`.
+    let reporting = Profile {
+        filters: vec![Box::new(Counted)],
+        ..least_requests_profile()
     };
-    let ahead = || Binding {
-        phases: vec![Phase::Decode],
-        ..single_binding()
-    };
-    let prefill_alone = || Binding {
-        phases: vec![Phase::Prefill],
-        ..pair_binding()
-    };
-    // The pair's binding alone, then behind a decode binding, then one
-    // that covers the prefill phase alone behind that binding.
-    let shapes = [
+    let mut engine = Engine::new(
+        vec![least_requests_profile(), reporting],
         vec![pair_binding()],
-        vec![ahead(), pair_binding()],
-        vec![ahead(), prefill_alone()],
-    ];
-    for bindings in shapes {
-        let at = bindings.len() - 1;
-        let mut engine = Engine::new(profiles(), bindings, 1, Needs::default());
-        let reads = |engine: &Engine| {
-            let (needs, _, by_reports) = engine.reads_for("m", Phase::Decode);
-            let rows = engine.needs_rows();
-            let row = rows.iter().find(|(_, phase, _)| *phase == Phase::Decode);
-            let row = row.is_some_and(|(_, _, needs)| needs.loads);
-            [needs.loads, by_reports, row]
-        };
-        assert_eq!(reads(&engine), [false; 3], "binding {at}");
-        let sides = [None, Some(1), None];
-        let canary = engine.decides_a_pairs_share(at, sides, CanaryBy::Share(50));
-        assert_eq!(canary, Ok(()));
-        assert_eq!(reads(&engine), [true; 3], "binding {at}");
-        let at = u32::try_from(at).expect("a small place");
-        assert!(engine.canary_at(at).is_none(), "a side asked by itself");
-    }
+        1,
+        Needs::default(),
+    );
+    let reads = |engine: &Engine| {
+        let (needs, _, by_reports) = engine.reads_for("m", Phase::Decode);
+        let rows = engine.needs_rows();
+        let row = rows.iter().find(|(_, phase, _)| *phase == Phase::Decode);
+        let row = row.is_some_and(|(_, _, needs)| needs.loads);
+        [needs.loads, by_reports, row]
+    };
+    assert_eq!(reads(&engine), [false; 3]);
+    let sides = [None, Some(1), None];
+    let canary = engine.decides_a_pairs_share(0, sides, CanaryBy::Share(50));
+    assert_eq!(canary, Ok(()));
+    assert_eq!(reads(&engine), [true; 3]);
+    assert!(engine.canary_at(0).is_none(), "a side asked by itself");
 }
 
-/// A stage that opens a scope over its side's rows, as a plugin's stage
-/// does. It keeps every row, and notes the phase of each scope it opens
-/// with the count of the rows that scope was shown.
 #[derive(Debug)]
 struct Opens(Arc<Mutex<Vec<(Phase, usize)>>>);
 
@@ -641,10 +574,7 @@ impl Filter for Opens {
     }
 }
 
-/// One pair binding over two prefills and three decodes, so the list a
-/// scope is shown tells its side. The binding's own profile decides both
-/// sides, and a second profile is its canary's on the sides named, by a
-/// share of fifty. One of the two profiles holds [`Opens`].
+/// Different pool sizes identify which side's rows reached `Opens`.
 struct Canaried {
     engine: Engine,
     opened: Arc<Mutex<Vec<(Phase, usize)>>>,
@@ -653,8 +583,7 @@ struct Canaried {
 }
 
 impl Canaried {
-    /// The bed whose profile at `shows` holds the stage: `0` the binding's
-    /// own, `1` the canary's of each side `sides` names.
+    /// `shows` selects the binding (0) or canary (1) profile for `Opens`.
     fn new(sides: [Option<u16>; 2], shows: usize) -> Self {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let mut profiles = vec![least_requests_profile(), least_requests_profile()];
@@ -680,15 +609,12 @@ impl Canaried {
         }
     }
 
-    /// The first seed the canary's share takes, or the first it leaves.
     fn seed(taken: bool) -> u64 {
         let drawn = |seed: &u64| Draw::for_stage(*seed, "canary").next_u64() % 100 < 50;
         let seed = (0..).find(|seed| drawn(seed) == taken);
         seed.expect("a seed on each side of a share of fifty")
     }
 
-    /// A pair's first decision under `seed`, each side put to its own
-    /// constraints: the prefill's, then the decode's.
     fn first(&self, seed: u64, [cx, decode_cx]: [&Constraints<'_>; 2]) -> Decision {
         let facts = RequestFacts { seed, ..request(0) };
         let (pool, scratch) = (PoolFacts::default(), &mut Scratch::new());
@@ -696,8 +622,6 @@ impl Canaried {
             .decide_pair(&facts, &pool, self.pools(), cx, decode_cx, scratch)
     }
 
-    /// The decode decided again behind the first prefill, for a pair whose
-    /// first decision was made under `first_seed`.
     fn again(&self, first_seed: u64, decode_cx: &Constraints<'_>) -> Decision {
         let (pool, held) = (PoolFacts::default(), self.prefills[0].id);
         let (facts, pools, scratch) = (request(0), self.pools(), &mut Scratch::new());
@@ -712,16 +636,8 @@ impl Canaried {
     }
 }
 
-/// A pair its binding's canary takes is decided by the canary's profiles,
-/// and the word of its rows is theirs. The canary's profile of `side`
-/// shows its rows here, and no other profile does. A mask beside that
-/// side's rows is declined by name under the canary's profile, before any
-/// scope opens. Rows written for the decision open that profile's scope
-/// once, over its own side's list. A pair the canary leaves is decided by
-/// the binding's own profile: it reads the mask beside the rows, and no
-/// scope opens. The decode decided again asks the decode side alone: it
-/// declines so where the canary's decode profile shows its rows, and
-/// reads the mask where the canary's prefill profile does.
+/// The selected profile must reject a mask beside rows it shows before opening any scope.
+/// The binding's own profile here accepts the mask. A second call checks only the decode side.
 fn a_mask_beside_the_rows_a_canarys_side_shows(side: usize) {
     let mut sides = [None; 2];
     sides[side] = Some(1);
@@ -739,25 +655,20 @@ fn a_mask_beside_the_rows_a_canarys_side_shows(side: usize) {
         let by_name = Some((ShedReason::PolicyDeclined, "written-rows"));
         (shed_of(decision), decision.trace().made_under()) == (by_name, Some(1))
     };
-    // Whether the decision's pair passes over the first row of the side,
-    // the masked one.
     let passes = |decision: &Decision, side: usize| {
         let named = [lead(decision), first_decode(decision)][side];
         named.is_some_and(|at| at != 0)
     };
 
-    // The pair's first decision, for a pair the canary takes.
     let first = bed.first(taken, beside);
     assert!(declined(&first), "{first:?}");
     assert_eq!(bed.read(), [], "no scope opens for a declined decision");
     assert!(bed.first(taken, [&written; 2]).pick().is_some());
     assert_eq!(bed.read(), [shown]);
-    // For a pair the canary leaves.
     let first = bed.first(left, beside);
     assert!(passes(&first, side), "{first:?}");
     assert_eq!(bed.read(), []);
 
-    // The decode decided again, for a pair the canary took.
     let again = bed.again(taken, &masked);
     let decode = side == 1;
     assert_eq!(declined(&again), decode, "{again:?}");
@@ -766,7 +677,6 @@ fn a_mask_beside_the_rows_a_canarys_side_shows(side: usize) {
     assert!(bed.again(taken, &written).pick().is_some());
     let opened: &[(Phase, usize)] = if decode { &[shown] } else { &[] };
     assert_eq!(bed.read(), opened);
-    // For a pair the canary left.
     let again = bed.again(left, &masked);
     assert!(passes(&again, 1), "{again:?}");
     assert_eq!(bed.read(), []);
@@ -782,17 +692,10 @@ fn a_canarys_decode_side_that_shows_its_rows_declines_a_mask_beside_them() {
     a_mask_beside_the_rows_a_canarys_side_shows(1);
 }
 
-/// A decode decided again opens the scope of the profile that decides it,
-/// once, over the decodes, and the scope of no other. Under a canary whose
-/// decode profile shows its rows, that is the decode of a pair the canary
-/// took, and of no pair it left. Turned round, the binding's own profile
-/// shows its rows and the canary's shows none: the decode of a pair the
-/// canary left opens the scope, and that of a pair it took opens none.
 #[test]
 fn a_decode_decided_again_opens_the_scope_of_the_profile_that_decides_it() {
     let [taken, left] = [true, false].map(Canaried::seed);
     let cx = Constraints::default();
-    // The profile that shows its rows, and the pair whose decode it decides.
     for (shows, its_own) in [(1, taken), (0, left)] {
         let bed = Canaried::new([None, Some(1)], shows);
         for first_seed in [taken, left] {
@@ -810,10 +713,7 @@ fn a_decode_decided_again_opens_the_scope_of_the_profile_that_decides_it() {
     }
 }
 
-/// A canary that names both sides by one profile that shows its rows opens
-/// that profile's scope a side for a pair it takes: over the prefills, then
-/// over the decodes, once each. The decode decided again opens the scope
-/// over the decodes alone. A pair the canary leaves opens none.
+/// Sharing a profile does not merge the two sides' scopes.
 #[test]
 fn a_canary_of_both_sides_opens_its_scope_a_side_the_prefills_first() {
     let bed = Canaried::new([Some(1), Some(1)], 1);

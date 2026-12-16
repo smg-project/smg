@@ -1,20 +1,21 @@
-//! The gateway's command line: `url_port` is what the gateway
-//! reads before clap sees it, `value` the parsers of the flags' values,
-//! `secrets` the settings a secret can come from, `configure` the server
-//! configuration the parsed flags assemble.
+//! Gateway launch options and the Grand Central spec client.
 
 pub(crate) mod configure;
 pub(crate) mod secrets;
+mod spec;
 pub(crate) mod url_port;
 pub(crate) mod value;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{io, path::PathBuf, process::ExitCode};
 
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{builder::TypedValueParser as _, ArgAction, Parser, Subcommand, ValueEnum};
+use llm_tokenizer::ChatRenderer;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
+use smg_grand_central::document::{FilterSpec, PickSpec, PolicySpec, ScoreSpec};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
 
 use self::{
+    configure::PolicySpecPrint,
     secrets::process_env,
     url_port::CommandLine,
     value::{
@@ -26,8 +27,9 @@ use self::{
 };
 use crate::{
     config::{
-        AccessLogField, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        bounds::CONTROLLER_ANSWER_WAIT_MS, validation::ConfigValidator, AccessLogField,
+        ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
+        DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -100,6 +102,7 @@ fn write_flag_value<V: ValueEnum + std::fmt::Debug>(
 Shepherd Model Gateway - Rust-based inference gateway
 
 Usage:
+  smg spec [OPTIONS] <COMMAND>     Manage a Grand Central controller's policy
   smg launch [OPTIONS]             Launch gateway (short command)
   amg launch [OPTIONS]             Launch gateway (alternative)
   shepherd-model-gateway launch [OPTIONS] Launch gateway (full name)
@@ -137,27 +140,11 @@ struct Cli {
 enum Commands {
     /// Launch the router (same as running without subcommand)
     #[command(visible_alias = "start")]
-    Launch {
-        #[command(flatten)]
-        args: CliArgs,
-    },
+    Launch(Box<CliArgs>),
+    Spec(spec::Spec),
 }
 
-// clap renders `--help` by `help_heading`: the headings in first-use order,
-// the fields of a heading in declaration order. The sections below follow
-// that grouping, one header per heading, so a field is added under its
-// heading's header; the Mesh Server section is the exception, its flags
-// carry no heading and `--help` lists them under Options. A field's doc
-// comment is its help text. The second
-// spellings, each a `visible_alias` of its field and mirrored by the Python
-// launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
-// --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
-// (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override), --worker-auto-recovery
-// (--remove-unhealthy-workers) and --policy-controller (--grand-central;
-// --policy-controller is the switch's name before #8451); the hidden ones:
-// --model (--model-path), --runtime (--backend), and `start` for the
-// `launch` subcommand.
+// Mirror visible aliases in Python's RouterArgs. Clap lists Mesh Server flags under Options.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -642,10 +629,10 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 0.15, help_heading = "Routing Policy")]
     least_load_kv_pressure_weight: f64,
 
-    /// Input throughput (tokens/s) for least_load prefill workers; fallback
-    /// output throughput for other workers when no candidate reports a live rate.
-    /// Shared across roles; separate prefill/decode values require constructing
-    /// RouterConfig programmatically in Rust.
+    /// Throughput (tokens/s) used for least_load decode workers, and fallback
+    /// for prefill and regular workers when no candidate in the pool reports a
+    /// usable live rate. Shared across roles; separate prefill/decode values
+    /// require constructing RouterConfig programmatically in Rust.
     #[arg(long, default_value_t = 2000.0, help_heading = "Routing Policy")]
     least_load_default_throughput: f64,
 
@@ -771,9 +758,9 @@ struct RoutingArgs {
     )]
     grand_central: String,
 
-    /// Put this gateway under a Grand Central controller: the address of
-    /// the controller's gateway listener. The controller supplies the
-    /// workers. The gateway follows its worker list, and registers,
+    /// List the Grand Central controller's gateway listeners in the order
+    /// to try them. Separate addresses with commas. The controller supplies
+    /// the workers. The gateway follows its worker list, and registers,
     /// discovers and health-checks no worker of its own and polls no load.
     /// The controller decides a request's worker on the routes that ask it
     /// (crates/grand_central/docs/service.md lists them). The gateway's own
@@ -784,8 +771,19 @@ struct RoutingArgs {
     /// comes, and the gateway asks again. Needs --grand-central on and
     /// Linux or macOS, and is refused beside worker URLs, a discovery
     /// provider or a mesh
-    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
+
+    /// Milliseconds to wait for each controller reply. A controller ticket can extend the wait.
+    #[arg(
+        long,
+        value_name = "1 to 50",
+        default_value_t = DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i64).range(CONTROLLER_ANSWER_WAIT_MS),
+        help_heading = "Routing Policy"
+    )]
+    grand_central_answer_wait_ms: i64,
 
     /// Dial that controller under TLS: the PEM file of the root that proves
     /// the controller's certificate. The gateway trusts that root alone for
@@ -819,24 +817,24 @@ struct RoutingArgs {
     /// checks it: the routing flags, the discovery flags and the tenant
     /// header's name. A Consul address and the Consul environment are
     /// resolved at a start alone. A flag of a wrong shape is refused first,
-    /// as at a start. Nothing is started and no file is read, so no secret
-    /// and no key. A start checks the rest of the command line. A setting the
-    /// document cannot say yet, and a part of the document this build's
-    /// controller does not run yet, is named in one sentence on stderr, and
-    /// the exit is then a failure
+    /// as at a start. Nothing is started, and no secret and no key is read.
+    /// One file is read, where the line names it: the file of
+    /// --priority-scheduler-config. The document caps each tenant's priority
+    /// as that file and --priority-scheduler-default-max-class say, for the
+    /// tenants that --trust-tenant-header lets a request have. A start
+    /// checks the rest of the command line. A setting the document cannot
+    /// say yet, a scheduler setting that cannot be read, and a part of the
+    /// document this build's controller does not run yet, is named in one
+    /// sentence on stderr, and the exit is then a failure
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     print_policy_spec: bool,
 
-    /// Check the file of --policy-spec as a start of this command line
-    /// checks it, say the result in one line, and exit. The whole line is
-    /// read as a start reads it, since a spec's checks read it too: the
-    /// priority scheduler's flags, the tenant header's and the overload
-    /// thresholds. A spec that a start would take is one line on stdout and
-    /// exit 0. One that a start would refuse is the start's own error line
-    /// on stderr and exit 1. A warning that a start logs while it checks
-    /// the spec is a WARNING row on stderr, and changes no exit. Nothing is
-    /// started: no listener, no worker and no dial of a controller. Needs
-    /// --policy-spec, and is refused beside --print-policy-spec
+    /// Check --policy-spec as startup would, including the priority scheduler,
+    /// tenant header and overload settings. A pass lists each profile's stages
+    /// and built-in picker settings on stdout and exits 0. A refusal prints the
+    /// startup error to stderr and exits 1. WARNING rows on stderr leave the
+    /// exit code unchanged. Starts no listener, worker or controller connection.
+    /// Requires --policy-spec and conflicts with --print-policy-spec
     #[arg(
         long,
         default_value_t = false,
@@ -1191,7 +1189,8 @@ struct DiscoveryArgs {
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     decode_selector: Vec<String>,
 
-    /// Label selector for router pod discovery in HA mesh mode (format: key=value)
+    /// Label selector for router pod discovery in HA mesh mode and, with Kubernetes discovery,
+    /// for the count of gateways that divides an admission of `share: auto` (format: key=value)
     #[arg(long, num_args = 0.., help_heading = "Service Discovery (Kubernetes)")]
     router_selector: Vec<String>,
 
@@ -1567,7 +1566,12 @@ struct ServingArgs {
 
     // ==================== Priority Scheduler ====================
     /// Enable the priority-aware admission scheduler. When unset (default),
-    /// the legacy concurrency-limit middleware stays wired.
+    /// the legacy concurrency-limit middleware stays wired. Refused together
+    /// with --grand-central on, where no --policy-spec and no
+    /// --grand-central-address is given and the flags make a pair wait: a
+    /// prefill cap (a pair mode, or --enable-igw), or the decode admission
+    /// (a pair over gRPC or ZMQ, or --enable-igw; not with
+    /// --disable-pd-admission, nor with --pd-admission-wait-secs 0)
     #[arg(long, help_heading = "Priority Scheduler")]
     priority_scheduler_enabled: bool,
 
@@ -1731,6 +1735,25 @@ struct ModelArgs {
     /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
     #[arg(long, help_heading = "Tokenizer")]
     trust_remote_code: bool,
+
+    /// What renders chat prompts: `auto` uses the model's own prompt encoder
+    /// where SMG has one (DeepSeek V3.2/V4/V4.1, Kimi K2.5/K3, Inkling2,
+    /// GLM-5.3; for DeepSeek, the prompt DeepSeek's API serves) and the chat
+    /// template otherwise; `encoder` requires the encoder; `template` renders
+    /// through the chat template (--chat-template or the checkpoint's). Under
+    /// `auto`, --chat-template does not reach a checkpoint the encoder renders,
+    /// except Kimi K2.5, whose encoder renders through it, and GLM-5.3, whose
+    /// encoder renders only GLM-5.3's own template (another one renders as
+    /// given). One choice for every model the gateway loads: `encoder` refuses
+    /// a model without an encoder and `template` one without a template
+    #[arg(
+        long,
+        default_value = "auto",
+        value_parser = clap::builder::PossibleValuesParser::new(ChatRenderer::ALL.map(ChatRenderer::as_str))
+            .map(|value| value.parse::<ChatRenderer>().expect("a listed value parses")),
+        help_heading = "Tokenizer"
+    )]
+    chat_renderer: ChatRenderer,
 
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
@@ -1937,6 +1960,21 @@ struct IntegrationArgs {
     #[arg(long, help_heading = "TLS/mTLS Security")]
     tls_key_path: Option<String>,
 
+    /// CA certificates (PEM) inbound client TLS certificates are verified
+    /// against (mTLS); several paths per flag, and the flag repeats. Requires
+    /// --tls-cert-path and --tls-key-path
+    #[arg(long, num_args = 1.., help_heading = "TLS/mTLS Security")]
+    tls_client_ca_paths: Vec<String>,
+
+    /// Inbound client certificate verification mode when --tls-client-ca-paths
+    /// is set: required (default when CAs are given) or optional
+    #[arg(
+        long,
+        value_parser = ["required", "optional"],
+        help_heading = "TLS/mTLS Security"
+    )]
+    tls_client_auth: Option<String>,
+
     /// Client certificate (PEM) presented to workers for mTLS; with
     /// --client-key-path, both or neither
     #[arg(long, help_heading = "TLS/mTLS Security")]
@@ -2068,10 +2106,13 @@ struct IntegrationArgs {
     secret_files: SecretFiles,
 
     /// Watch the key files (`--api-key-file`, `--tenant-api-keys-file`,
-    /// `--control-plane-api-keys-file`) and put a changed file's keys in
-    /// force, as `POST /secrets/reload` does: a mounted secret rotated in
-    /// place takes effect without a restart. Off by default; a start with no
-    /// key file has nothing to watch and says so.
+    /// `--control-plane-api-keys-file`), server TLS files (`--tls-cert-path`,
+    /// `--tls-key-path`, `--tls-client-ca-paths`), and worker TLS files
+    /// (`--client-cert-path`, `--client-key-path`, `--ca-cert-paths`) and put
+    /// changed files in force without a restart: a mounted secret or
+    /// certificate rotated in
+    /// place takes effect automatically. Off by default; a start with no
+    /// watched file has nothing to watch and says so.
     #[arg(
         long,
         default_value_t = false,
@@ -2157,31 +2198,29 @@ struct IntegrationArgs {
     runtime_worker_threads: Option<usize>,
 }
 
-/// The text a version flag prints, read before anything else is parsed so a
-/// command line with an error elsewhere still answers `--version`.
-fn version_flag(args: &[String]) -> Option<String> {
-    args.iter().find_map(|arg| match arg.as_str() {
+/// A version flag before `--` wins even if other arguments are invalid.
+fn version_flag(args: &[std::ffi::OsString]) -> Option<String> {
+    let mut flags = args.iter().skip(1).take_while(|arg| *arg != "--");
+    flags.find_map(|arg| match arg.to_str()? {
         "--version" | "-V" => Some(version::get_version_string()),
         "--version-verbose" => Some(version::get_verbose_version_string()),
         _ => None,
     })
 }
 
-/// Phase 1, parse: clap over the command line with the `--prefill` /
-/// `--encode` occurrences already taken out, `smg launch ...` and the bare
-/// form alike. A usage error or `--help` ends the process here, before the
-/// banner. Selecting a discovery provider turns IGW mode on here as well, so
-/// the flags are final when this returns and the phases after it only read
-/// them; the second value says whether this call turned IGW on, for the
-/// announcement.
-fn parse_cli_args(clap_args: Vec<String>) -> (CliArgs, bool) {
-    let cli = Cli::parse_from(clap_args);
-    let mut cli_args = match cli.command {
-        Some(Commands::Launch { args }) => args,
-        None => cli.router_args,
-    };
-    let igw_enabled_for_discovery = cli_args.enable_igw_for_discovery();
-    (cli_args, igw_enabled_for_discovery)
+impl Cli {
+    fn launch_args(self) -> Result<CliArgs, clap::Error> {
+        use clap::error::ErrorKind;
+
+        match self.command {
+            Some(Commands::Launch(args)) => Ok(*args),
+            None => Ok(self.router_args),
+            Some(Commands::Spec(_)) => Err(spec::usage_error(
+                ErrorKind::ArgumentConflict,
+                "spec must precede all options",
+            )),
+        }
+    }
 }
 
 /// Phase 4, serve: the async runtime (tokio's container-aware default size
@@ -2204,27 +2243,77 @@ fn serve(
     server::run_with(&runtime, server_config, extensions)
 }
 
-/// Says the refusal of a `--print-policy-spec` on stderr, as its type writes
-/// the sentence, and answers with the failing exit. `main`'s own error
-/// return would print the type's debug form.
-#[expect(
-    clippy::print_stderr,
-    reason = "the refusal of --print-policy-spec, said before any logger is up"
-)]
-fn refused_print(refusal: &str) -> ExitCode {
-    eprintln!("error: {refusal}");
-    ExitCode::FAILURE
+/// A host may exit as soon as the document is printed. Success requires
+/// both a flushed document and a passing check.
+pub(super) fn print_policy_spec(answer: &PolicySpecPrint) -> bool {
+    use std::io::Write as _;
+
+    if let Err(error) = answer.write_document(io::stdout().lock()) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "error: failed to write policy spec: {error}"
+        );
+        return false;
+    }
+    if let Some(refusal) = answer.refusal() {
+        let _ = writeln!(io::stderr().lock(), "error: {refusal}");
+        return false;
+    }
+    true
 }
 
-/// The subscriber of `--check-policy-spec`'s own run. No logger is up at the
-/// check, so this one writes to `out` each warning that a start logs while
-/// it checks the spec: an event at the warning level or above. A warning is
-/// one row in the shape of the command line's own warnings: the word
-/// `WARNING:`, then the event's message and its fields as a line of a
-/// start's text log ends, `message name=value`. The fields are written by
-/// that log's own format ([`TextFields`]), which spells out a line break,
-/// so a warning stays one row. The word stands where the format writes its
-/// clock, so a row holds no time. It holds no level, source or colour.
+pub(super) fn check_policy_spec(
+    config: &ServerConfig,
+    extensions: Extensions,
+) -> Result<(), String> {
+    let router = &config.router_config;
+    ConfigValidator::validate_policy_document(router).map_err(|refusal| refusal.to_string())?;
+    let Some(document) = &router.policy_spec else {
+        let field = "policy_spec".to_owned();
+        return Err(ConfigError::MissingRequired { field }.to_string());
+    };
+    let rows = warning_rows(BoxMakeWriter::new(io::stderr));
+    let _rows_until_the_answer = tracing::subscriber::set_default(rows);
+    server::policy_spec_checked(config, extensions)?;
+    let file = router.policy_spec_path.as_deref().unwrap_or("(inline)");
+    match write_policy_check(io::stdout().lock(), file, document) {
+        // A reader may stop at the original pass line.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|error| format!("failed to write policy spec check: {error}")),
+    }
+}
+
+fn write_policy_check(mut out: impl io::Write, file: &str, spec: &PolicySpec) -> io::Result<()> {
+    writeln!(
+        out,
+        "Grand Central: the policy spec {file} passes this gateway's checks"
+    )?;
+    writeln!(out, "Grand Central: stages named by each profile")?;
+    for (name, profile) in &spec.profiles {
+        let filters: Vec<_> = profile.filter.iter().map(FilterSpec::name).collect();
+        let scores = profile
+            .score
+            .iter()
+            .map(|score| match score {
+                ScoreSpec::Params(_) => serde_json::to_string(score),
+                score => Ok(format!("{:?}", score.name())),
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        let pick = match &profile.pick {
+            pick @ PickSpec::Params(_) => serde_json::to_string(pick)?,
+            pick => format!("{:?}", pick.name()),
+        };
+        writeln!(
+            out,
+            "- {name:?}: filter={filters:?} score=[{scores}] pick={pick}"
+        )?;
+    }
+    out.flush()
+}
+
+/// The check runs before logging starts. Use startup's `TextFields` to escape line breaks
+/// so each warning or error fits one WARNING row without a clock, level, source or colour.
 fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
     let word: fn(&mut Writer<'_>) -> std::fmt::Result = |row| row.write_str("WARNING:");
     tracing_subscriber::fmt()
@@ -2238,61 +2327,52 @@ fn warning_rows(out: BoxMakeWriter) -> impl tracing::Subscriber + Send + Sync {
         .finish()
 }
 
-/// The start-up sequence: parse, resolve the secrets' sources, announce,
-/// configure, serve. The version flags are answered first, before clap sees
-/// the line. `--print-policy-spec` is answered right after the parse, ahead
-/// of the secrets and the banner: its output is the document alone, it
-/// reads no secret, and nothing is started. A refusal of it is a failing
-/// exit with its sentence on stderr; every other failure is the error return.
+/// `spec` skips gateway setup. `--print-policy-spec` reads no secrets and
+/// writes only the document to stdout or its refusal to stderr.
 ///
-/// `--check-policy-spec` is answered behind the secrets' sources and ahead
-/// of the banner. The configuration is built as a start builds it, which
-/// reads the spec's file, and the spec is checked as a start checks it
-/// ([`server::policy_spec_checked`]). A spec that passes is one line on
-/// stdout. A refusal is the error return, so its line is a start's own.
-/// A warning that a start logs in that check is a `WARNING:` row on
-/// stderr ([`warning_rows`]): its subscriber stands from that call to the
-/// answer, and the configuration's build runs ahead of it.
-#[expect(
-    clippy::print_stdout,
-    reason = "the answers of the version flags and of the two policy spec switches"
-)]
+/// `--check-policy-spec` builds the startup configuration, including secrets and the file,
+/// before capturing warnings. It returns startup errors before the banner.
+#[expect(clippy::print_stdout, reason = "the answer of the version flags")]
 pub(super) fn main_from_args(
     extensions: Extensions,
 ) -> Result<ExitCode, Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    use std::ffi::OsString;
+
+    use clap::error::ErrorKind;
+
+    let args: Vec<_> = std::env::args_os().collect();
     if let Some(version) = version_flag(&args) {
         println!("{version}");
         return Ok(ExitCode::SUCCESS);
     }
+    if args.get(1).is_some_and(|name| name == "spec") {
+        return Ok(spec::Spec::parse_from(args.into_iter().skip(1)).run());
+    }
+    let args = args
+        .into_iter()
+        .map(OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|_| clap::Error::new(ErrorKind::InvalidUtf8).exit());
     let command_line = CommandLine::split(&args);
-    let (mut cli_args, igw_enabled_for_discovery) = parse_cli_args(command_line.clap_args);
+    let mut cli_args = Cli::parse_from(command_line.clap_args)
+        .launch_args()
+        .unwrap_or_else(|error| error.exit());
     if cli_args.routing.print_policy_spec {
         let (prefill, encode) = (command_line.prefill_urls, command_line.encode_urls);
         let answer = cli_args.policy_spec_print(prefill, encode);
-        if let Some(document) = answer.document() {
-            print!("{document}");
-        }
-        return Ok(match answer.refusal() {
-            Some(refusal) => refused_print(refusal),
-            None => ExitCode::SUCCESS,
+        return Ok(if print_policy_spec(&answer) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
         });
     }
     cli_args.resolve_secret_sources(&process_env)?;
     if cli_args.routing.check_policy_spec {
         let config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
-        let rows = warning_rows(BoxMakeWriter::new(std::io::stderr));
-        let _rows_until_the_answer = tracing::subscriber::set_default(rows);
-        server::policy_spec_checked(&config, extensions)?;
-        let file = cli_args.routing.policy_spec.as_deref().unwrap_or_default();
-        println!("Grand Central: the policy spec {file} passes this gateway's checks");
+        check_policy_spec(&config, extensions)?;
         return Ok(ExitCode::SUCCESS);
     }
-    cli_args.announce(
-        igw_enabled_for_discovery,
-        &command_line.prefill_urls,
-        &command_line.encode_urls,
-    );
+    cli_args.announce(&command_line.prefill_urls, &command_line.encode_urls);
     let server_config = cli_args.configure(command_line.prefill_urls, command_line.encode_urls)?;
     serve(server_config, extensions)?;
     Ok(ExitCode::SUCCESS)
@@ -2333,10 +2413,7 @@ mod tests {
                         let cli =
                             Cli::try_parse_from(prefix.iter().copied().chain(["--port", "31000"]))
                                 .unwrap();
-                        let mut args = match cli.command {
-                            Some(Commands::Launch { args }) => args,
-                            None => cli.router_args,
-                        };
+                        let mut args = cli.launch_args().unwrap();
                         args.resolve_secret_sources(&|_| Ok(None)).unwrap();
                         let router = args.to_router_config(vec![], vec![]).unwrap();
                         let server = args.to_server_config(router).unwrap();
@@ -2410,15 +2487,9 @@ mod tests {
 
     fn policy_file(
         name: &str,
-    ) -> Result<
-        (
-            tempfile::NamedTempFile,
-            smg_grand_central::document::PolicySpec,
-        ),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<(tempfile::NamedTempFile, PolicySpec), Box<dyn std::error::Error>> {
         let file = tempfile::NamedTempFile::new()?;
-        let document = smg_grand_central::document::PolicySpec::preset(name)?;
+        let document = PolicySpec::preset(name)?;
         serde_yaml::to_writer(file.as_file(), &document)?;
         Ok((file, document))
     }
@@ -2463,9 +2534,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 11] = [
+    const BESIDE_A_DOCUMENT: [&str; 12] = [
         "grand_central",
         "grand_central_address",
+        "grand_central_answer_wait_ms",
         "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
@@ -3003,8 +3075,8 @@ mod tests {
     /// The scheduler's file with the scheduler off. With Grand Central off
     /// the launcher's note reads as it always read, word for word, with
     /// the option written out or left at its default. With Grand Central
-    /// on the note is not said: the engine reads the file's classes for a
-    /// request's priority band there.
+    /// on the note is not said: the spec built from the flags takes the
+    /// file's classes as its tenants' caps there.
     #[test]
     fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
         let file = ["--priority-scheduler-config", "/dev/null"];
@@ -3025,10 +3097,7 @@ mod tests {
             .map(str::to_string)
             .chain(args.iter().map(|s| (*s).to_string()))
             .collect();
-        match Cli::parse_from(argv).command {
-            Some(Commands::Launch { args }) => args,
-            None => panic!("the launch subcommand"),
-        }
+        Cli::parse_from(argv).launch_args().unwrap()
     }
 
     /// A flag whose documented domain has a negative sentinel takes it in the
@@ -3353,7 +3422,7 @@ mod tests {
             config.client_identity.is_some(),
             "certificate and key form the identity"
         );
-        assert_eq!(config.client_key_path.as_deref(), Some(key.as_str()));
+        assert_eq!(config.client_key_path(), Some(key.as_str()));
         assert_eq!(config.ca_certificates.len(), 3);
 
         let err = cli_args_from(&["--client-cert-path", &cert])
@@ -3367,6 +3436,83 @@ mod tests {
             "no flags, no client identity"
         );
         assert!(plain.ca_certificates.is_empty(), "no flags, no CA list");
+    }
+
+    #[test]
+    fn server_tls_client_auth_flags_parse_and_validate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cert = dir.path().join("server.crt");
+        let key = dir.path().join("server.key");
+        let ca1 = dir.path().join("ca1.pem");
+        let ca2 = dir.path().join("ca2.pem");
+        std::fs::write(&cert, b"cert-pem").expect("write cert");
+        std::fs::write(&key, b"key-pem").expect("write key");
+        std::fs::write(&ca1, b"ca1-pem").expect("write ca1");
+        std::fs::write(&ca2, b"ca2-pem").expect("write ca2");
+        let cert_s = cert.to_str().expect("utf8");
+        let key_s = key.to_str().expect("utf8");
+        let ca1_s = ca1.to_str().expect("utf8");
+        let ca2_s = ca2.to_str().expect("utf8");
+
+        // Repeatable --tls-client-ca-paths defaults to required client auth
+        let cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-ca-paths",
+            ca2_s,
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("repeatable client CA paths build");
+        assert_eq!(cfg.server_client_ca_certs().len(), 2);
+        assert_eq!(cfg.server_client_ca_paths(), &[ca1_s, ca2_s]);
+        assert_eq!(
+            cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Required)
+        );
+
+        // Explicit --tls-client-auth optional
+        let opt_cfg = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-ca-paths",
+            ca1_s,
+            "--tls-client-auth",
+            "optional",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect("optional client auth builds");
+        assert_eq!(
+            opt_cfg.effective_server_client_auth(),
+            Some(crate::config::TlsClientAuthMode::Optional)
+        );
+
+        // --tls-client-ca-paths without server cert/key is refused
+        let err = cli_args_from(&["--tls-client-ca-paths", ca1_s])
+            .to_router_config(vec![], vec![])
+            .expect_err("client CAs without server TLS refused");
+        assert!(err.to_string().contains("--tls-cert-path"), "{err}");
+
+        // --tls-client-auth without --tls-client-ca-paths is refused
+        let err = cli_args_from(&[
+            "--tls-cert-path",
+            cert_s,
+            "--tls-key-path",
+            key_s,
+            "--tls-client-auth",
+            "required",
+        ])
+        .to_router_config(vec![], vec![])
+        .expect_err("client auth without CAs refused");
+        assert!(err.to_string().contains("--tls-client-ca-paths"), "{err}");
+
+        // Invalid --tls-client-auth value is rejected by clap
+        assert!(CliArgs::try_parse_from(["smg", "--tls-client-auth", "invalid"]).is_err());
     }
 
     #[test]
@@ -3700,6 +3846,25 @@ mod tests {
                 "{flag} {bad} should be rejected"
             );
         }
+    }
+
+    /// `--chat-renderer` takes `auto` (the default), `encoder` or
+    /// `template` into the routing configuration and refuses any other value
+    /// at parse time.
+    #[test]
+    fn chat_renderer_flows_into_router_config() {
+        for (flags, renderer) in [
+            (&[][..], ChatRenderer::Auto),
+            (&["--chat-renderer", "auto"][..], ChatRenderer::Auto),
+            (&["--chat-renderer", "encoder"][..], ChatRenderer::Encoder),
+            (&["--chat-renderer", "template"][..], ChatRenderer::Template),
+        ] {
+            let config = cli_args_from(flags)
+                .to_router_config(vec![], vec![])
+                .expect("the routing configuration");
+            assert_eq!(config.chat_renderer, renderer, "{flags:?}");
+        }
+        assert!(Cli::try_parse_from(["smg", "--chat-renderer", "jinja"]).is_err());
     }
 
     /// The PD admission wait is a router-only setting and must flow into
@@ -4539,34 +4704,69 @@ mod tests {
         }
     }
 
-    /// IGW mode follows the selected provider, whichever spelling selected it.
     #[test]
     fn selecting_a_discovery_provider_enables_igw() {
-        for selection in [
-            &["--service-discovery"][..],
-            &["--discovery-provider", "kubernetes"][..],
-            &["--discovery-provider", "file", "--discovery-file", "w.json"][..],
-            &[
-                "--discovery-provider",
-                "slurm",
-                "--slurm-job-name",
-                "w",
-                "--slurm-port",
-                "8000",
-            ][..],
-        ] {
-            let mut cli = cli_args_from(selection);
-            assert!(cli.enable_igw_for_discovery(), "{selection:?}");
-            assert!(cli.routing.enable_igw, "{selection:?}");
+        let discovery = (true, Some("service discovery is turned on"));
+        for provider in DiscoveryProvider::value_variants() {
+            let cli = cli_args_from(&["--discovery-provider", &provider.to_string()]);
+            assert_eq!(cli.igw_mode(), discovery, "{provider}");
         }
 
-        let mut already_on = cli_args_from(&["--service-discovery", "--enable-igw"]);
-        assert!(!already_on.enable_igw_for_discovery());
-        assert!(already_on.routing.enable_igw);
+        assert_eq!(
+            cli_args_from(&["--service-discovery"]).igw_mode(),
+            discovery
+        );
+        let explicit = cli_args_from(&["--service-discovery", "--enable-igw"]);
+        assert_eq!(explicit.igw_mode(), (true, None));
+        let native = cli_args_from(&[
+            "--service-discovery",
+            "--epd-disaggregation",
+            "--backend=sglang",
+        ]);
+        assert_eq!(native.igw_mode(), (false, None));
+        assert_eq!(cli_args_from(&[]).igw_mode(), (false, None));
+    }
 
-        let mut no_discovery = cli_args_from(&[]);
-        assert!(!no_discovery.enable_igw_for_discovery());
-        assert!(!no_discovery.routing.enable_igw);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn following_a_controllers_worker_list_enables_igw() {
+        let under = ["--grand-central=on", "--grand-central-address=ctl:30100"];
+        let why =
+            Some("the gateway follows its controller's worker list (--grand-central-address)");
+        for (flags, enabled, reason) in [
+            (&[][..], true, why),
+            (&["--backend", "sglang"], true, why),
+            (&["--backend", "vllm"], true, why),
+            (&["--backend", "trtllm"], true, why),
+            (&["--backend", "tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=tokenspeed"], true, why),
+            (&["--epd-disaggregation", "--backend=sglang"], false, None),
+            (&["--enable-igw"], true, None),
+        ] {
+            let cli = launch_args_from(&[&under[..], flags].concat());
+            let config = cli.to_router_config(vec![], vec![]).expect("valid launch");
+            assert_eq!(config.enable_igw, enabled, "{flags:?}");
+            assert_eq!(cli.igw_mode(), (enabled, reason), "{flags:?}");
+        }
+        for backend in ["openai", "anthropic", "gemini"] {
+            let mut flags = [&under[..], &["--backend", backend]].concat();
+            let cli = launch_args_from(&flags);
+            assert_eq!(cli.igw_mode(), (false, None), "{backend}");
+            let error = cli
+                .to_router_config(vec![], vec![])
+                .expect_err("provider alone");
+            let error = error.to_string();
+            assert!(error.contains("grand_central_address"), "{error}");
+            assert!(error.contains(&format!("mode = {backend}")), "{error}");
+            flags.push("--enable-igw");
+            let explicit = launch_args_from(&flags);
+            assert_eq!(explicit.igw_mode(), (true, None), "{backend}");
+            let config = explicit
+                .to_router_config(vec![], vec![])
+                .expect("explicit IGW");
+            assert!(config.enable_igw);
+            assert_eq!(config.mode_type(), backend);
+        }
     }
 
     /// `--worker-auto-recovery` follows discovery when it is not given:
@@ -6325,3 +6525,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/cli/warning_rows_tests.rs"]
 mod warning_rows_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/check_policy_spec_tests.rs"]
+mod check_policy_spec_tests;

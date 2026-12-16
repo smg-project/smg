@@ -8,7 +8,8 @@
 //! pass over its bytes: it asks the model's own map for every text that may
 //! be a piece, and keeps the library's rule for paths of equal score and
 //! for characters no piece covers. The character map is applied by the
-//! library's own string function, to the stretches of a text it can change.
+//! library's own string function, to the stretches of a text it can change,
+//! and asked directly for a character that is a cluster of its own.
 //!
 //! It takes a `Precompiled` normalizer alone, a `WhitespaceSplit` followed
 //! by a `Metaspace` that marks every word and splits at the marker, a
@@ -45,54 +46,196 @@ struct Best {
     id: u32,
 }
 
-/// The byte lengths of the pieces, by the first byte of a piece: a text is
-/// a piece only at a length that some piece with its first byte has.
-struct Lengths {
-    /// The lengths of the pieces that start with byte `b` are
-    /// `lengths[starts[b]..starts[b + 1]]`, ascending.
-    lengths: Vec<u32>,
-    starts: [u32; 257],
+/// Minimum characters of [`UnigramEncoder::unit`] counted by the scan
+/// (three-byte CJK characters beyond ASCII, or unkept ASCII bytes other than
+/// a carriage return) seen before a stopping character for
+/// [`UnigramEncoder::mapped`] to split a non-empty taken prefix instead of
+/// handing the stretch whole to the library.
+const SPLIT_UNITS: usize = 1;
+// `mapped` reads `bytes[at - 1]` and `at - 3` only once a counted character
+// stands before `at`.
+const _: () = assert!(SPLIT_UNITS >= 1);
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes passed to [`UnigramEncoder::map_taken`] on the current thread,
+    /// used by tests to verify that [`UnigramEncoder::mapped`] matches
+    /// [`UnigramEncoder::taken`], apart from a stretch that opens with a kept
+    /// line feed right before a stopping character.
+    static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Lengths {
-    /// The lengths of `pieces`, from one pass over them and with no sort of
-    /// the vocabulary: a length up to 64 bytes is a bit in the mask of its
-    /// first byte, and the few longer ones are sorted apart.
+/// Second UTF-8 byte of a three-byte scalar value (`U+0800..=U+FFFF`).
+const fn utf8_b1(code: u32) -> u8 {
+    0x80 | ((code >> 6) & 0x3F) as u8
+}
+
+/// Third UTF-8 byte of a three-byte scalar value (`U+0800..=U+FFFF`).
+const fn utf8_b2(code: u32) -> u8 {
+    0x80 | (code & 0x3F) as u8
+}
+
+/// CJK Symbols and Punctuation, up to the tone marks U+302A to U+302F
+/// (class Extend).
+const CJK_PUNCTUATION_FIRST: u32 = 0x3000;
+const CJK_PUNCTUATION_LAST: u32 = 0x3029;
+
+/// CJK Symbols and Punctuation after the tone marks, without the wavy dash
+/// U+3030 (pictographic).
+const CJK_PUNCTUATION_MIDDLE_FIRST: u32 = 0x3031;
+const CJK_PUNCTUATION_MIDDLE_LAST: u32 = 0x303C;
+
+/// CJK Symbols and Punctuation after the part alternation mark U+303D
+/// (pictographic), to the end of the block.
+const CJK_PUNCTUATION_END_FIRST: u32 = 0x303E;
+const CJK_PUNCTUATION_END_LAST: u32 = 0x303F;
+
+/// Hiragana, its assigned letters, up to the voicing marks U+3099 and
+/// U+309A (class Extend).
+const HIRAGANA_FIRST: u32 = 0x3041;
+const HIRAGANA_LAST: u32 = 0x3096;
+
+/// Hiragana after the voicing marks, and Katakana.
+const KANA_FIRST: u32 = 0x309B;
+const KANA_LAST: u32 = 0x30FF;
+
+/// Katakana Phonetic Extensions.
+const KATAKANA_EXTENSIONS_FIRST: u32 = 0x31F0;
+const KATAKANA_EXTENSIONS_LAST: u32 = 0x31FF;
+
+/// CJK Unified Ideographs Extension A.
+const IDEOGRAPHS_EXTENSION_A_FIRST: u32 = 0x3400;
+const IDEOGRAPHS_EXTENSION_A_LAST: u32 = 0x4DBF;
+
+/// CJK Unified Ideographs.
+const IDEOGRAPHS_FIRST: u32 = 0x4E00;
+const IDEOGRAPHS_LAST: u32 = 0x9FFF;
+
+/// CJK Compatibility Ideographs.
+const COMPATIBILITY_IDEOGRAPHS_FIRST: u32 = 0xF900;
+const COMPATIBILITY_IDEOGRAPHS_LAST: u32 = 0xFAFF;
+
+/// Halfwidth and Fullwidth Forms, the fullwidth ones: up to the halfwidth
+/// forms from U+FF61, whose kana voicing marks are of class Extend.
+const FULLWIDTH_FORMS_FIRST: u32 = 0xFF01;
+const FULLWIDTH_FORMS_LAST: u32 = 0xFF60;
+
+/// Which texts may be pieces. A text is asked of the model only where some
+/// piece has its first byte and its length and, for a text of more than one
+/// character, its first byte, its last two bytes and its length. The second
+/// test is a set of bits of a fixed size, one by a hash of those four for
+/// every piece of two bytes or more: a text it turns away is no piece, and
+/// one it lets through may still be none. A vocabulary with many more pieces
+/// than the set has bits sets most of them, and then most texts are let
+/// through and asked of the model: more asks, the same ids.
+struct Candidates {
+    /// Bit `len - 1` of `short[b]`: a piece of `len` bytes, up to
+    /// [`SHORT_PIECE`], starts with byte `b`. Bit [`SHORT_PIECE`]: a longer
+    /// one does.
+    short: [u32; 256],
+    /// The first byte and the length of each piece longer than
+    /// [`SHORT_PIECE`] bytes, sorted, each pair once.
+    long: Vec<(u8, u32)>,
+    /// The bit of each piece of two bytes or more (see [`Candidates::end_bit`]).
+    ends: Box<[u64; END_WORDS]>,
+}
+
+/// The longest piece whose length is a bit of its first byte's mask.
+const SHORT_PIECE: usize = 31;
+/// The bits of the set of [`Candidates`]: a power of two, so that a bit is
+/// the top bits of one product ([`Candidates::end_bit`]), and 4 KB, so that
+/// the set stays in the first-level cache beside the masks of `short`. A
+/// vocabulary of `n` pieces sets at most `n` bits; the more bits are set,
+/// the fewer texts are turned away.
+const END_BITS: usize = 1 << 15;
+/// The words of the set of bits of [`Candidates`].
+const END_WORDS: usize = END_BITS / 64;
+/// The odd multiplier of [`Candidates::end_bit`], a prime near 2^32 over the
+/// golden ratio. Two keys one bit apart never share a bit: their products
+/// differ by the multiplier shifted left, at least 2^17 either way, since no
+/// 15 bits in a row of it are equal.
+const END_KEY_MULTIPLIER: u32 = 0x9E37_79B1;
+
+impl Candidates {
+    /// The candidates of `pieces`, from one pass over them and with no sort
+    /// of the vocabulary.
     fn of<'a>(pieces: impl Iterator<Item = &'a str>) -> Self {
-        let mut short = [0u64; 256];
+        let mut short = [0u32; 256];
         let mut long = Vec::new();
+        let mut ends = Box::new([0u64; END_WORDS]);
         for piece in pieces {
-            let Some(&first) = piece.as_bytes().first() else {
+            let bytes = piece.as_bytes();
+            let Some(&first) = bytes.first() else {
                 continue;
             };
-            match piece.len() {
-                len @ ..=64 => short[usize::from(first)] |= 1 << (len - 1),
-                len => long.push((first, len as u32)),
+            match bytes.len() {
+                len @ ..=SHORT_PIECE => short[usize::from(first)] |= 1 << (len - 1),
+                len => {
+                    short[usize::from(first)] |= 1 << SHORT_PIECE;
+                    long.push((first, len as u32));
+                }
+            }
+            if let Some(&end) = bytes.last_chunk::<2>() {
+                let bit = Self::end_bit(first, end, bytes.len());
+                ends[bit / 64] |= 1 << (bit % 64);
             }
         }
         long.sort_unstable();
         long.dedup();
-        let mut long = long.into_iter().peekable();
-        let mut lengths = Vec::new();
-        let mut starts = [0; 257];
-        for (first, mut mask) in (0u8..=255).zip(short) {
-            starts[usize::from(first)] = lengths.len() as u32;
-            while mask != 0 {
-                lengths.push(mask.trailing_zeros() + 1);
-                mask &= mask - 1;
-            }
-            while let Some((_, len)) = long.next_if(|(byte, _)| *byte == first) {
-                lengths.push(len);
-            }
-        }
-        starts[256] = lengths.len() as u32;
-        Self { lengths, starts }
+        // One pair a long piece was pushed; only the distinct ones stay.
+        long.shrink_to_fit();
+        Self { short, long, ends }
     }
 
-    /// The lengths of the pieces that start with `first`, ascending.
-    fn of_first(&self, first: u8) -> &[u32] {
-        let at = usize::from(first);
-        &self.lengths[self.starts[at] as usize..self.starts[at + 1] as usize]
+    /// The bit of a text of `len` bytes, two or more, that starts with
+    /// `first` and ends with the two bytes `end`. The key holds the length's
+    /// low eight bits, so lengths that differ by a multiple of 256 share a
+    /// bit. The load sets, and the encode tests, the bit this one function
+    /// gives, so a piece always finds its own bit set.
+    fn end_bit(first: u8, end: [u8; 2], len: usize) -> usize {
+        let key = u32::from(first) | u32::from(u16::from_le_bytes(end)) << 8 | (len as u32) << 24;
+        // The product's top bits: together they depend on every bit of the
+        // key, which its low bits do not.
+        (key.wrapping_mul(END_KEY_MULTIPLIER) >> (u32::BITS - END_BITS.trailing_zeros())) as usize
+    }
+
+    /// Whether `text`, starting with `first`, may be a piece by its last two
+    /// bytes: `false` when no piece of its length starts and ends as it
+    /// does. A text of one byte is not tested.
+    fn may_end(&self, first: u8, text: &[u8]) -> bool {
+        debug_assert_eq!(
+            text.first(),
+            Some(&first),
+            "the bit of a text is keyed by its own first byte"
+        );
+        let Some(&end) = text.last_chunk::<2>() else {
+            return true;
+        };
+        let bit = Self::end_bit(first, end, text.len());
+        self.ends[bit / 64] >> (bit % 64) & 1 != 0
+    }
+
+    /// Whether `text` may be a piece: `false` when no piece has its first
+    /// byte and its length, or none of its length starts and ends as it does.
+    fn may_be(&self, text: &[u8]) -> bool {
+        let Some(&first) = text.first() else {
+            return false;
+        };
+        let known = match text.len() {
+            len @ ..=SHORT_PIECE => self.short[usize::from(first)] >> (len - 1) & 1 != 0,
+            len => {
+                u32::try_from(len).is_ok_and(|len| self.long.binary_search(&(first, len)).is_ok())
+            }
+        };
+        known && self.may_end(first, text)
+    }
+
+    /// The pieces longer than [`SHORT_PIECE`] bytes that start with
+    /// `first`, by ascending length.
+    fn long(&self, first: u8) -> &[(u8, u32)] {
+        let from = self.long.partition_point(|&(byte, _)| byte < first);
+        let to = self.long.partition_point(|&(byte, _)| byte <= first);
+        &self.long[from..to]
     }
 }
 
@@ -107,8 +250,8 @@ pub(crate) struct UnigramEncoder {
     suffix: Vec<u32>,
     /// The score of each piece, by id.
     score: Vec<f64>,
-    /// The byte lengths of the pieces, by the first byte of a piece.
-    lengths: Lengths,
+    /// Which texts may be pieces, by their first and last bytes and length.
+    candidates: Candidates,
     /// The id and the score of a character no piece covers.
     unknown: u32,
     unknown_score: f64,
@@ -145,10 +288,10 @@ impl UnigramEncoder {
         let marker = Self::marker(tokenizer)?;
         let (prefix, suffix) = WordPieceEncoder::frame(tokenizer)?;
         let added = Self::added_tokens(tokenizer)?;
-        // One pass over the pieces: the score of each, and its length by
-        // its first byte.
+        // One pass over the pieces: the score of each, and what it adds to
+        // the candidates.
         let mut score = Vec::with_capacity(model.get_vocab_size());
-        let lengths = Lengths::of(model.iter().map(|(piece, piece_score)| {
+        let candidates = Candidates::of(model.iter().map(|(piece, piece_score)| {
             score.push(*piece_score);
             piece.as_str()
         }));
@@ -160,7 +303,7 @@ impl UnigramEncoder {
             unknown: Self::unknown(model)?,
             unknown_score: model.min_score - UNKNOWN_PENALTY,
             score,
-            lengths,
+            candidates,
             kept: Self::kept(normalizer),
         })
     }
@@ -211,33 +354,143 @@ impl UnigramEncoder {
         kept
     }
 
+    /// Whether the map leaves `byte` as it is, so that it is copied as it
+    /// is: a byte of ASCII of [`Self::kept`].
+    fn keeps(&self, byte: u8) -> bool {
+        byte < 0x80 && self.kept[usize::from(byte)]
+    }
+
     /// `text` as the character map leaves it. The map works one cluster at
     /// a time, and between two bytes of ASCII there is always a cluster
     /// boundary (a carriage return before a line feed apart). So a run of
-    /// bytes the map keeps is copied as it is, and the map reads the rest;
-    /// a kept byte beside a character beyond ASCII goes to the map with
-    /// that character, for the two may be one cluster.
-    fn normalized<'a>(
-        &self,
-        map: impl Fn(&str) -> String,
-        text: &'a str,
-        out: &'a mut String,
-    ) -> &'a str {
-        let bytes = text.as_bytes();
-        let fast = |at: usize| bytes[at] < 0x80 && self.kept[usize::from(bytes[at])];
-        if (0..bytes.len()).all(fast) {
+    /// bytes the map keeps is copied as it is, and the rest is mapped by
+    /// [`Self::mapped`]; a kept byte beside a character beyond ASCII goes
+    /// with that character, for the two may be one cluster.
+    fn normalized<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
+        if text.bytes().all(|byte| self.keeps(byte)) {
             return text;
         }
+        self.mapped(map, text, out)
+    }
+
+    /// `text`, which holds a byte the map may change, as the map leaves it:
+    /// each run of bytes the map keeps is copied, and each stretch between
+    /// runs is mapped according to what the scan saw in it. A stretch with
+    /// no stopping character (neither a carriage return nor a character
+    /// beyond ASCII for which [`Self::unit`] is false) is mapped one
+    /// character at a time by [`Self::map_taken`], with no library call. A
+    /// stretch with a stopping character after at least [`SPLIT_UNITS`]
+    /// counted characters (a character of [`Self::unit`] beyond ASCII, or an
+    /// unkept ASCII byte other than a carriage return — line feeds, tabs,
+    /// controls, and map-changed ASCII) and a non-empty taken prefix maps
+    /// that prefix by [`Self::map_taken`] and hands the rest to the library
+    /// in one call. Any other stretch with a stopping character goes to the
+    /// library whole, scanned in a tight loop to the next copied run. Every
+    /// character taken by [`Self::map_taken`] has the stretch's start or a
+    /// taken character on its left (never a carriage return, for
+    /// [`Self::kept`] holds none) and either a line feed's right edge, a
+    /// character of [`Self::unit`], or the stretch's end on its right, so
+    /// under the property [`Self::unit`] states each is a cluster of its
+    /// own. `#[inline(never)]`: a text the map keeps whole pays its check in
+    /// [`Self::normalized`] and nothing of this function.
+    #[inline(never)]
+    fn mapped<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
+        let bytes = text.as_bytes();
         out.clear();
         let mut done = 0;
         let mut at = 0;
+        // Whether `bytes[done..at]` has met a stopping character, how many
+        // counted `unit` characters (CJK beyond ASCII, or unkept ASCII other
+        // than `\r`) appeared before it, whether `at` sits right after a
+        // three-byte CJK character, and the byte offset where the taken
+        // prefix ends when `stopped` is true and `units >= SPLIT_UNITS`.
+        let mut stopped = false;
+        let mut units = 0usize;
+        let mut last_cjk = false;
+        let mut taken_end = 0usize;
         while at < bytes.len() {
-            if !fast(at) {
+            let byte = bytes[at];
+            if byte >= 0x80 {
+                if Self::unit(bytes, at) {
+                    units += 1;
+                    last_cjk = true;
+                    at += 3;
+                    continue;
+                }
+                if units >= SPLIT_UNITS {
+                    taken_end = if last_cjk {
+                        at - 3
+                    } else if bytes[at - 1] != b'\n' {
+                        at - 1
+                    } else {
+                        at
+                    };
+                }
+                stopped = true;
+                at += byte.leading_ones() as usize;
+            } else if !self.keeps(byte) {
+                if byte == b'\r' {
+                    taken_end = at;
+                    stopped = true;
+                } else {
+                    units += 1;
+                    last_cjk = false;
+                    at += 1;
+                    continue;
+                }
                 at += 1;
+            }
+            if stopped {
+                // Tight scan to the next kept run once the stretch has stopped:
+                // no per-byte `stopped` or `unit` checks until the stretch ends.
+                while at < bytes.len() {
+                    if !self.keeps(bytes[at]) {
+                        at += 1;
+                        continue;
+                    }
+                    // Kept inline with its twin in the not-stopped path below so the
+                    // scan stays flat inside `mapped` without extra reloads; a mismatch
+                    // fails `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
+                    let mut start = at;
+                    while at < bytes.len() && self.keeps(bytes[at]) {
+                        at += 1;
+                    }
+                    let mut end = at;
+                    if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
+                        start += 1;
+                    }
+                    if end < bytes.len() && bytes[end] >= 0x80 {
+                        end -= 1;
+                    }
+                    if start < end {
+                        if done < start {
+                            // Kept inline with its twin in the end-of-text tail below so the
+                            // scan stays flat inside `mapped` without extra reloads; a mismatch
+                            // fails `line_feed_and_every_split_class_splits_before_a_stop`.
+                            if units >= SPLIT_UNITS && taken_end > done {
+                                let rest = map.normalize_string(&text[taken_end..start]);
+                                out.reserve((taken_end - done) + rest.len());
+                                Self::map_taken(map, &text[done..taken_end], out);
+                                out.push_str(&rest);
+                            } else {
+                                out.push_str(&map.normalize_string(&text[done..start]));
+                            }
+                        }
+                        out.push_str(&text[start..end]);
+                        done = end;
+                        stopped = false;
+                        units = 0;
+                        last_cjk = false;
+                        break;
+                    }
+                }
                 continue;
             }
+            // Kept inline with its twin in the stopped scan above so the scan
+            // stays flat inside `mapped` without extra reloads; a mismatch fails
+            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
             let mut start = at;
-            while at < bytes.len() && fast(at) {
+            while at < bytes.len() && self.keeps(bytes[at]) {
                 at += 1;
             }
             let mut end = at;
@@ -247,18 +500,176 @@ impl UnigramEncoder {
             if end < bytes.len() && bytes[end] >= 0x80 {
                 end -= 1;
             }
+            last_cjk = false;
             if start < end {
                 if done < start {
-                    out.push_str(&map(&text[done..start]));
+                    Self::map_taken(map, &text[done..start], out);
                 }
                 out.push_str(&text[start..end]);
                 done = end;
+                units = 0;
             }
         }
         if done < bytes.len() {
-            out.push_str(&map(&text[done..]));
+            if !stopped {
+                Self::map_taken(map, &text[done..], out);
+            // Kept inline with its twin in the stopped scan above so the scan
+            // stays flat inside `mapped` without extra reloads; a mismatch fails
+            // `mapped_matches_taken_on_every_pair_and_triple_of_classes`.
+            } else if units >= SPLIT_UNITS && taken_end > done {
+                let rest = map.normalize_string(&text[taken_end..]);
+                out.reserve((taken_end - done) + rest.len());
+                Self::map_taken(map, &text[done..taken_end], out);
+                out.push_str(&rest);
+            } else {
+                out.push_str(&map.normalize_string(&text[done..]));
+            }
         }
         out
+    }
+
+    /// `stretch`, every character of which is a byte of ASCII or a
+    /// three-byte character of [`Self::unit`] taken alone, as the character
+    /// map leaves it, written to `out`.
+    fn map_taken(map: &Precompiled, stretch: &str, out: &mut String) {
+        let bytes = stretch.as_bytes();
+        #[cfg(test)]
+        TAKEN_BYTES.with(|count| count.set(count.get() + bytes.len()));
+        let mut at = 0;
+        while at < bytes.len() {
+            let end = if bytes[at] < 0x80 { at + 1 } else { at + 3 };
+            let character = &stretch[at..end];
+            out.push_str(map.transform(character).unwrap_or(character));
+            at = end;
+        }
+    }
+
+    /// How many bytes from the start of `bytes`, a stretch, are taken one
+    /// character at a time: the prefix rule [`Self::mapped`] computes in
+    /// one pass while finding stretches, except that a stretch which opens
+    /// with a kept line feed right before a stopping character (no counted
+    /// character before the stop) goes to the library whole.
+    #[cfg(test)]
+    fn taken(bytes: &[u8]) -> usize {
+        let mut at = 0;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            let end = if byte < 0x80 {
+                if byte == b'\r' {
+                    break;
+                }
+                at + 1
+            } else if Self::unit(bytes, at) {
+                at + 3
+            } else {
+                break;
+            };
+            if end < bytes.len() && !Self::unit(bytes, end) && byte != b'\n' {
+                break;
+            }
+            at = end;
+        }
+        at
+    }
+
+    /// Whether the character that starts at `at` of `bytes`, valid UTF-8,
+    /// is a byte of ASCII or a character of the ranges from
+    /// [`CJK_PUNCTUATION_FIRST`] to [`FULLWIDTH_FORMS_LAST`], each a part of
+    /// the Unicode block its constant names: two such characters side by
+    /// side are two clusters, a carriage return before a line feed apart.
+    /// Characters of two and four bytes are not, planes 2 and 3 among them.
+    /// The encoder relies on one property of the characters of the ranges:
+    /// the library's grapheme segmenter cuts each of them from a byte of
+    /// ASCII on either side and from a character of the ranges on either
+    /// side, so one with such neighbors, or a stretch's edge, is a cluster
+    /// of its own. Under the segmentation rules of Unicode that holds for
+    /// the class Other, which every one of them has in the data of
+    /// `unicode-segmentation` 1.13 (Unicode 17). The crate does not depend
+    /// on `unicode-segmentation` and cannot read the version the library is
+    /// built with: the test
+    /// `every_character_of_the_ranges_is_cut_from_its_neighbors` holds every
+    /// code point of the ranges to the property in every build. Hangul is
+    /// not taken: its syllables join the jamo after them, and the ranges
+    /// hold characters of the class Other only.
+    #[inline]
+    fn unit(bytes: &[u8], at: usize) -> bool {
+        const E3_PUNC_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_FIRST);
+        const E3_PUNC_LAST: u8 = utf8_b2(CJK_PUNCTUATION_LAST);
+        const E3_MID_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_MIDDLE_FIRST);
+        const E3_MID_LAST: u8 = utf8_b2(CJK_PUNCTUATION_MIDDLE_LAST);
+        const E3_END_FIRST: u8 = utf8_b2(CJK_PUNCTUATION_END_FIRST);
+        const E3_END_LAST: u8 = utf8_b2(CJK_PUNCTUATION_END_LAST);
+        const E3_HIRA_FIRST: u8 = utf8_b2(HIRAGANA_FIRST);
+        const E3_HIRA_LAST: u8 = utf8_b2(HIRAGANA_LAST);
+        const E3_KANA_FIRST: u8 = utf8_b2(KANA_FIRST);
+        const E3_KANA_LAST_B1: u8 = utf8_b1(KANA_LAST);
+        const E3_KATA_EXT_B1: u8 = utf8_b1(KATAKANA_EXTENSIONS_FIRST);
+        const E3_KATA_EXT_FIRST: u8 = utf8_b2(KATAKANA_EXTENSIONS_FIRST);
+        const E3_KATA_EXT_LAST: u8 = utf8_b2(KATAKANA_EXTENSIONS_LAST);
+        const E3_EXT_A_B1: u8 = utf8_b1(IDEOGRAPHS_EXTENSION_A_FIRST);
+        const E4_EXT_A_LAST_B1: u8 = utf8_b1(IDEOGRAPHS_EXTENSION_A_LAST);
+        const E4_IDEO_FIRST_B1: u8 = utf8_b1(IDEOGRAPHS_FIRST);
+        const E9_IDEO_LAST_B0: u8 = 0xE0 | (IDEOGRAPHS_LAST >> 12) as u8;
+        const EF_COMPAT_FIRST_B1: u8 = utf8_b1(COMPATIBILITY_IDEOGRAPHS_FIRST);
+        const EF_COMPAT_LAST_B1: u8 = utf8_b1(COMPATIBILITY_IDEOGRAPHS_LAST);
+        const EF_FULL_FIRST_B1: u8 = utf8_b1(FULLWIDTH_FORMS_FIRST);
+        const EF_FULL_FIRST_B2: u8 = utf8_b2(FULLWIDTH_FORMS_FIRST);
+        const EF_FULL_LAST_B1: u8 = utf8_b1(FULLWIDTH_FORMS_LAST);
+        const EF_FULL_LAST_B2: u8 = utf8_b2(FULLWIDTH_FORMS_LAST);
+
+        let first = bytes[at];
+        match first {
+            ..0x80 | 0xE5..=E9_IDEO_LAST_B0 => true,
+            0xE4 => {
+                let b1 = bytes[at + 1];
+                b1 <= E4_EXT_A_LAST_B1 || b1 >= E4_IDEO_FIRST_B1
+            }
+            0xE3 => {
+                let b1 = bytes[at + 1];
+                if b1 >= E3_EXT_A_B1 {
+                    return true;
+                }
+                let b2 = bytes[at + 2];
+                match b1 {
+                    0x80 => {
+                        (E3_PUNC_FIRST..=E3_PUNC_LAST).contains(&b2)
+                            || (E3_MID_FIRST..=E3_MID_LAST).contains(&b2)
+                            || (E3_END_FIRST..=E3_END_LAST).contains(&b2)
+                    }
+                    0x81 => b2 >= E3_HIRA_FIRST,
+                    0x82 => b2 <= E3_HIRA_LAST || b2 >= E3_KANA_FIRST,
+                    E3_KANA_LAST_B1 => true,
+                    E3_KATA_EXT_B1 => (E3_KATA_EXT_FIRST..=E3_KATA_EXT_LAST).contains(&b2),
+                    _ => false,
+                }
+            }
+            0xEF => match bytes[at + 1] {
+                EF_COMPAT_FIRST_B1..=EF_COMPAT_LAST_B1 => true,
+                EF_FULL_FIRST_B1 => bytes[at + 2] >= EF_FULL_FIRST_B2,
+                EF_FULL_LAST_B1 => bytes[at + 2] <= EF_FULL_LAST_B2,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether `code`, a code point of three bytes in UTF-8, is of the
+    /// ranges [`Self::unit`] takes alone.
+    #[cfg(test)]
+    fn alone(code: u32) -> bool {
+        matches!(code, IDEOGRAPHS_FIRST..=IDEOGRAPHS_LAST)
+            || matches!(
+                code,
+                IDEOGRAPHS_EXTENSION_A_FIRST..=IDEOGRAPHS_EXTENSION_A_LAST
+                    | CJK_PUNCTUATION_FIRST..=CJK_PUNCTUATION_LAST
+                    | CJK_PUNCTUATION_MIDDLE_FIRST..=CJK_PUNCTUATION_MIDDLE_LAST
+                    | CJK_PUNCTUATION_END_FIRST..=CJK_PUNCTUATION_END_LAST
+                    | HIRAGANA_FIRST..=HIRAGANA_LAST
+                    | KANA_FIRST..=KANA_LAST
+                    | KATAKANA_EXTENSIONS_FIRST..=KATAKANA_EXTENSIONS_LAST
+                    | COMPATIBILITY_IDEOGRAPHS_FIRST..=COMPATIBILITY_IDEOGRAPHS_LAST
+                    | FULLWIDTH_FORMS_FIRST..=FULLWIDTH_FORMS_LAST
+            )
     }
 
     /// The id the model gives a character no piece covers: the model is
@@ -321,8 +732,7 @@ impl UnigramEncoder {
         let mut best = Vec::new();
         let mut mapped = String::new();
         let mut span = |text: &str, ids: &mut Vec<u32>| {
-            let normalized =
-                self.normalized(|part| normalizer.normalize_string(part), text, &mut mapped);
+            let normalized = self.normalized(normalizer, text, &mut mapped);
             self.words(model, normalized, &mut piece, &mut best, ids);
         };
         let mut from = 0;
@@ -415,22 +825,58 @@ impl UnigramEncoder {
             let mut covered = false;
             // Every piece that starts here: the model's own map is asked
             // for each text that is as long as some piece with this first
-            // byte, ends within the word and between two characters. So one
-            // long piece is one more text to ask where its first byte
-            // stands, not a longer scan at every character.
-            let rest = bytes.len() - start;
-            for &len in self.lengths.of_first(bytes[start]) {
-                let len = len as usize;
-                if len > rest {
+            // byte, ends within the word and between two characters, and
+            // starts and ends as some piece of its length does. So one long
+            // piece is one more text to ask where its first byte stands, not
+            // a longer scan at every character.
+            let first = bytes[start];
+            // Bit `len - 1` for each short length, ascending, and bit
+            // `SHORT_PIECE` for the long ones after them.
+            let lengths = self.candidates.short[usize::from(first)];
+            if lengths == 0 {
+                // No piece starts with this byte.
+                offer(start + char_len, self.unknown, self.unknown_score + so_far);
+                start += char_len;
+                continue;
+            }
+            let tail = &word[start..];
+            // A refusal is never wrong: every piece set, at load, the bit that
+            // `Candidates::end_bit` gives it, and the same function gives the
+            // bit tested here, so a text the candidates turn away is no piece
+            // and the model would answer `None`. A text they let through in
+            // error is asked of the model, which answers `None`: it costs a
+            // lookup, never an id. So the paths, and the ids, are the ones
+            // every text asked would give. A text of one character is asked
+            // as it is: whether it is a piece decides the unknown one.
+            macro_rules! ask {
+                ($len:expr) => {{
+                    let len = $len;
+                    if let Some(text) = tail.get(..len) {
+                        if len == char_len || self.candidates.may_end(first, text.as_bytes()) {
+                            if let Some(id) = piece_id(text) {
+                                offer(start + len, id, self.score[id as usize] + so_far);
+                                covered |= len == char_len;
+                            }
+                        }
+                    }
+                }};
+            }
+            let mut short = lengths & !(1 << SHORT_PIECE);
+            while short != 0 {
+                let len = short.trailing_zeros() as usize + 1;
+                if len > tail.len() {
                     break;
                 }
-                let end = start + len;
-                if !word.is_char_boundary(end) {
-                    continue;
-                }
-                if let Some(id) = piece_id(&word[start..end]) {
-                    offer(end, id, self.score[id as usize] + so_far);
-                    covered |= len == char_len;
+                ask!(len);
+                short &= short - 1;
+            }
+            if lengths >> SHORT_PIECE != 0 && tail.len() > SHORT_PIECE {
+                for &(_, len) in self.candidates.long(first) {
+                    let len = len as usize;
+                    if len > tail.len() {
+                        break;
+                    }
+                    ask!(len);
                 }
             }
             if !covered {
@@ -438,7 +884,16 @@ impl UnigramEncoder {
             }
             start += char_len;
         }
-        // The path is read from its end, so the ids come out last first.
+        // The path is read from its end, so the ids come out last first. A
+        // run of unknown pieces is asked of the model only where the
+        // candidates let its text through: one they turn away is no piece.
+        let run_id = |run: &str| {
+            if self.candidates.may_be(run.as_bytes()) {
+                piece_id(run).unwrap_or(self.unknown)
+            } else {
+                self.unknown
+            }
+        };
         let from = ids.len();
         let mut end = bytes.len();
         let mut unknown_end = None;
@@ -448,14 +903,14 @@ impl UnigramEncoder {
                 unknown_end.get_or_insert(end);
             } else {
                 if let Some(run_end) = unknown_end.take() {
-                    ids.push(piece_id(&word[end..run_end]).unwrap_or(self.unknown));
+                    ids.push(run_id(&word[end..run_end]));
                 }
                 ids.push(last.id);
             }
             end = last.start as usize;
         }
         if let Some(run_end) = unknown_end {
-            ids.push(piece_id(&word[..run_end]).unwrap_or(self.unknown));
+            ids.push(run_id(&word[..run_end]));
         }
         ids[from..].reverse();
     }

@@ -1,11 +1,6 @@
-//! A load limit that reads the encoders' pool, under an admission of a binding
-//! of the plan `epd`. Such a load limit only gates: it reads what the encoders
-//! report, and every request of the bands its admission holds reads it,
-//! with an item or with none. No request books on it, and an item adds no
-//! part. A request that lends three lists has the encoders' list asked,
-//! once a list, where its own lines may read their pool.
+//! Encoder reports steer requests with media without holding the pair.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use serde_json::{json, Value};
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
@@ -15,18 +10,17 @@ use super::{
     *,
 };
 use crate::{
+    document::spec::ProfileNames,
     engine::{
         framework::admission::LoadLimits,
-        in_process::task::tests::{monitor, settle},
+        in_process::task::tests::{monitor, publish_reports, settle},
     },
     tracking::lease::Side,
 };
 
-/// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// One report an encoder of the rig's third list: the encoder at each
-/// place with that many requests waiting, sampled now.
+/// `waiting` gives queued requests in encoder list order, all sampled at the same instant.
 pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let report = |&waiting| WorkerLoadResponse {
@@ -38,35 +32,30 @@ pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(named).collect()
 }
 
-/// Two load limits: the prefills' counts sends against a capacity no case
-/// reaches, and the encoders' reads the requests that wait at each
-/// encoder, four an encoder.
+/// Keep prefill sends below their limit to isolate the encoder queue limit.
 fn gated() -> Value {
-    load_limited(json!([
-        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity_per_worker": 100 },
-        { "pool": "encode", "used": { "load.queued": 1 }, "capacity_per_worker": 4 },
-    ]))
+    load_limited(json!({
+        "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    }))
 }
 
-/// An engine whose first binding names an admission of those two load limits
-/// ([`gated`]), under a view that reads a report for fifteen seconds.
 fn gating() -> &'static InProcess {
     let mut document = by_turns();
     document.view.max_report_age_ms = Some(15_000);
     admitting(document, gated())
 }
 
-/// [`gating`]'s admission under another model's name. A copy of the stock
-/// binding, and of each profile it names, stands ahead of the stock one
-/// under the model `model-b` and names the admission. The stock binding
-/// names none: no load limit that a request of the rig's model reads counts an
-/// encoder.
+/// Only `model-b` uses the admission. The stock binding has no encoder load limit.
 fn gating_another_model() -> &'static InProcess {
     let mut document = by_turns();
     document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
-    for (side, live) in &mut other.profiles {
+    let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
+        panic!("expected profiles by side");
+    };
+    for (side, live) in sides {
         let copy = format!("{side}-of-model-b");
         let profile = document.profiles[&*live].clone();
         document.profiles.insert(copy.clone(), profile);
@@ -76,8 +65,6 @@ fn gating_another_model() -> &'static InProcess {
     admitting(document, gated())
 }
 
-/// Each load limit of `engine` as a reader is told it: its use, its ceiling and
-/// the workers it counts.
 fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
     let mut load_limits = Vec::new();
     engine.admission_load_limits(|load_limit| {
@@ -86,8 +73,6 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
     load_limits
 }
 
-/// One request of the band -100 over the lists of `three`, with `encode`
-/// its items, placed and sent to both sides of its pair.
 fn sent<'a>(
     engine: &'static InProcess,
     three: &'a Three,
@@ -105,24 +90,50 @@ fn sent<'a>(
     Ok(placement)
 }
 
-/// A load limit of the encoders reads what they report, and gates every request
-/// of the bands its admission holds: one with an item, and one with none,
-/// which goes to no encoder. It is crossed while the reports stand at its
-/// limit, and reopens by a later report. No request books on it and no
-/// send is counted to it: its use is the reports' alone.
+#[test]
+fn each_side_uses_both_limits_of_its_own_pool() {
+    let mut document = by_turns();
+    document.view.max_report_age_ms = Some(15_000);
+    for profile in document.profiles.values_mut() {
+        profile.filter = vec!["healthy".into(), "has-capacity".into()];
+    }
+    let limits = |queued: u32, kv: u32| {
+        json!([
+            { "limit": queued, "metrics": [{ "name": "load.queued" }] },
+            { "limit": kv, "metrics": [{ "name": "load.active_kv_permille" }] }
+        ])
+    };
+    let roles = json!({
+        "prefill": limits(4, 500), "decode": limits(3, 800), "encode": limits(2, 1000)
+    });
+    let engine = admitting(document, json!({ "load_limits": roles }));
+    let three = Three::of([5; 3], |_, _| false);
+    let samples = [(4, 0.0), (3, 0.2), (2, 0.5), (1, 0.8), (0, 1.0)];
+    let mut loads = HashMap::new();
+    for role in ["prefill", "decode", "encoder"] {
+        for (at, (waiting, kv)) in samples.into_iter().enumerate() {
+            let url = format!("http://{role}-{at}:8000");
+            loads.insert(url, one_rank_load_reqs_only(waiting, kv, 0.0));
+        }
+    }
+    publish_reports(engine, &loads);
+    let item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    for _ in 0..3 {
+        let placed = sent(engine, &three, (&[PLAIN; 5], &[1; 5]), Some(item)).expect("room");
+        assert_eq!(three.places(&placed), (1, 2, vec![3]));
+    }
+    assert_eq!(counted(engine), (0, 0));
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
+async fn a_report_limit_on_encoders_counts_no_would_hold() {
     let engine = gating();
     let three = Three::of([2, 2, 1], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 1], &[1; 2]);
-    let (feed, channel) = monitor(&queued(&[3]));
-    engine.set_loads(channel);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the case holds the task's handle and ends the task"
-    )]
-    let task = tokio::spawn(engine.run());
-    settle().await;
+    publish_reports(engine, &queued(&[3]));
     let item = EncodeItems {
         keys: &KEYS,
         ..EncodeItems::default()
@@ -137,37 +148,29 @@ async fn a_load_limit_of_the_encoders_gates_every_request_of_its_bands() {
         "the encoders' load limit reads their reports, and no send"
     );
 
-    feed.publish(&queued(&[5]));
-    settle().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &queued(&[5]));
     assert_eq!(load_limits_of(engine)[1], (5.0, 4.0, 1));
     let second = sent(engine, &three, said, Some(item)).expect("placed at once");
-    assert_eq!(
-        counted(engine),
-        (1, 1),
-        "the encoders' load limit is crossed"
-    );
+    assert_eq!(counted(engine), (2, 0), "the encoder is overloaded");
     let bare = sent(engine, &three, said, None).expect("placed at once");
     assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
-    assert_eq!(counted(engine), (1, 2), "a request with no item reads it");
+    assert_eq!(counted(engine), (3, 0), "no item needs it");
 
-    feed.publish(&queued(&[1]));
-    settle().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    publish_reports(engine, &queued(&[1]));
     let third = sent(engine, &three, said, None).expect("a placement");
-    assert_eq!(counted(engine), (2, 2), "the load limit reopened");
+    assert_eq!(counted(engine), (4, 0), "the load limit reopened");
     assert_eq!(
         load_limits_of(engine)[1],
         (1.0, 4.0, 1),
         "four requests were placed, and none added a part"
     );
     drop((first, second, bare, third));
-    task.abort();
 }
 
-/// A request that lends three lists has the encoders' list asked, with an
-/// item or with none. Three lists with no item take the pair's road, which
-/// asks the pair's two lists alone: the placing call asks the third ahead
-/// of it. So the first request of a model, which states no item, is judged
-/// over the encoders it lends.
+/// When this model has an encoder limit and the caller lends three lists without items,
+/// placement checks the third list before the pair path sees just two.
 #[tokio::test(start_paused = true)]
 async fn a_request_with_no_item_has_the_encoders_list_asked() {
     let engine = gating();
@@ -197,11 +200,8 @@ async fn a_request_with_no_item_has_the_encoders_list_asked() {
     task.abort();
 }
 
-/// A model with no encoder at all: its encoders' load limit counts no worker,
-/// and closes nothing. A request with no item needs no encoder: it is
-/// judged by its pair's load limits alone, and passes, whether it states no
-/// items or a list of none. A request with an item passes its admission
-/// too, and is placed nowhere: its decision finds no encoder.
+/// An empty encoder pool leaves admission open here. Only placement needs an encoder
+/// when the request has an item.
 #[test]
 fn a_model_with_no_encoder_has_its_encoders_load_limit_close_nothing() {
     let engine = gating();
@@ -236,11 +236,8 @@ fn a_model_with_no_encoder_has_its_encoders_load_limit_close_nothing() {
     drop((bare, listed));
 }
 
-/// Three lists with no item ask no encoders' list where the request's own
-/// load limits read no pool of theirs, whatever another admission of the
-/// document writes. The prefills' list says so from its first request on,
-/// which asks the encoders' list still. Behind it a new list of the
-/// encoders is asked nothing.
+/// The first request without items still checks the third list. Once the prefill list knows
+/// this model has no encoder limit, such requests skip even a new encoder list.
 #[test]
 fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let engine = gating_another_model();
@@ -260,13 +257,11 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     drop(sent(engine, &three, said, None).expect("a placement"));
     assert!(
         !asked(&three),
-        "no load limit of the request reads their pool"
+        "no load limit of the request reads the encode role"
     );
 }
 
-/// A host that lends a pair's two lists lends no list of the encoders: the
-/// load limit's pool was never asked, and the load limit closes nothing.
-/// The pair is judged by its own lines alone.
+/// With only two lists, the encoder pool was never consulted. Its limit closes nothing.
 #[test]
 fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_load_limits() {
     let engine = gating();

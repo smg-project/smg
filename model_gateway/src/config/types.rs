@@ -2,6 +2,7 @@ use std::{collections::HashMap, time::Duration};
 
 use clap::ValueEnum;
 pub use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
+use llm_tokenizer::ChatRenderer;
 use openai_protocol::worker::HealthCheckConfig as ProtocolHealthCheckConfig;
 pub use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -27,7 +28,7 @@ use smg_worker::{
     },
 };
 
-use super::{validation::ConfigValidator, ConfigResult};
+use super::{bounds, validation::ConfigValidator, ConfigError, ConfigResult};
 use crate::{
     routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS,
     tenant::DEFAULT_TENANT_HEADER_NAME,
@@ -540,7 +541,10 @@ pub struct RouterConfig {
     pub max_background_responses: usize,
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
-    /// change for existing deployments.
+    /// change for existing deployments. Refused where Grand Central places
+    /// this gateway's requests by the document of its own flags (no spec is
+    /// supplied and no controller is followed) and those flags make a pair
+    /// wait (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
     #[serde(default)]
     pub priority_scheduler_enabled: bool,
     /// Max priority class applied to tenants not listed in the scheduler
@@ -605,6 +609,16 @@ pub struct RouterConfig {
     /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
     #[serde(default)]
     pub trust_remote_code: bool,
+    /// What renders chat prompts: the model's own prompt encoder where the
+    /// tokenizer has one (`auto`, the default: for DeepSeek's checkpoints the
+    /// prompt DeepSeek's API serves), always the encoder (`encoder`), or the
+    /// Jinja chat template (`template`, the checkpoint's or `chat_template`).
+    /// Under `auto`, `chat_template` does not reach a checkpoint the encoder
+    /// renders, except Kimi K2.5, whose encoder renders through it, and
+    /// GLM-5.3, whose encoder renders only GLM-5.3's own template (another
+    /// one renders as given).
+    #[serde(default)]
+    pub chat_renderer: ChatRenderer,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -644,20 +658,32 @@ pub struct RouterConfig {
     /// Server TLS certificate (PEM)
     #[serde(skip)]
     pub server_cert: Option<Vec<u8>>,
+    /// Path the server TLS certificate was read from, used by
+    /// `--secrets-auto-reload` to watch and reload the certificate in place
+    #[serde(skip)]
+    pub server_cert_path: Option<Box<str>>,
     /// Server TLS private key (PEM)
     #[serde(skip)]
     pub server_key: Option<Vec<u8>>,
     /// Path the server TLS private key was read from: the start-up check of
-    /// who else can read that file names it (the key itself is `server_key`)
+    /// who else can read that file names it (the key itself is `server_key`),
+    /// and `--secrets-auto-reload` watches it for rotation
     #[serde(skip)]
     pub server_key_path: Option<String>,
-    /// Path the mTLS client private key was read from, for the same check
-    /// (the key itself is in `client_identity`)
-    #[serde(skip)]
-    pub client_key_path: Option<String>,
+    /// Inbound client certificate authentication (mTLS) configuration for the
+    /// server HTTPS listener, boxed to keep `RouterConfig` compact inside
+    /// startup futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
     /// Combined certificate + key in PEM format, loaded from client_cert_path and client_key_path during config creation
     #[serde(skip)]
     pub client_identity: Option<Vec<u8>>,
+    /// Source paths for outbound worker TLS files (`--client-cert-path`,
+    /// `--client-key-path`, `--ca-cert-paths`) used for file-permission checks
+    /// and hot reload under `--secrets-auto-reload`. Boxed to keep
+    /// `RouterConfig` compact when worker TLS files are unset.
+    #[serde(skip)]
+    pub worker_tls_source_paths: Option<Box<WorkerTlsSourcePaths>>,
     /// PEM format, loaded from ca_cert_paths during config creation
     #[serde(default)]
     pub ca_certificates: Vec<Vec<u8>>,
@@ -679,29 +705,26 @@ pub struct RouterConfig {
     /// When set, wraps all storage backends with hook-based interceptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_hook_wasm_path: Option<String>,
-    /// Select Grand Central for this process. The classic policies
-    /// are the default. Written where it is on.
+    /// Use Grand Central instead of the default classic policies. Written only when enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grand_central: bool,
-    /// Path to the policy document the controller runs in place of the one
-    /// the routing settings mean. Requires Grand Central.
+    /// Policy file in place of the routing settings. Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_spec_path: Option<String>,
-    /// The policy document the controller runs. The builder loads it from
-    /// `policy_spec_path`; a host may set it directly. Requires Grand
-    /// Central.
+    /// Policy from `policy_spec_path` or the host. Requires Grand Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
-    /// The Grand Central controller this gateway is under: the address of
-    /// the controller's gateway listener, as `host:port`. The gateway
+    /// The controller's gateway listeners as a comma-separated list of
+    /// `host:port` addresses in the order to try them. The gateway
     /// follows the controller's worker list in place of workers of its own.
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
-    /// The PEM file of the root that proves that controller's certificate.
-    /// With it the gateway dials its controller under TLS and trusts that
-    /// root alone. With none the dial is plain. Requires
-    /// `grand_central_address`.
+    /// Milliseconds per controller answer, from 1 to 50. Defaults to 5.
+    #[serde(default = "bounds::default_answer_wait_ms")]
+    #[serde(deserialize_with = "bounds::read_answer_wait_ms")]
+    pub grand_central_answer_wait_ms: i64,
+    /// PEM file with the sole TLS root. Requires `grand_central_address`. Omit for plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_ca_cert_path: Option<String>,
     /// Native Kubernetes Gateway API & GAIE InferencePool gateway mode
@@ -709,6 +732,46 @@ pub struct RouterConfig {
     #[cfg(feature = "gateway-api")]
     #[serde(default)]
     pub gateway_api: crate::gateway_api::GatewayApiConfig,
+}
+
+/// A file-backed CA bundle tracked for hot reload together with the BLAKE3
+/// digest of the PEM bytes loaded from it at config construction time.
+///
+/// Requiring the load-time digest on every file-backed CA source preserves
+/// provenance across path renames, symlink aliases, `ca_certificates`
+/// reordering, post-build registrations, and startup-time file rotations
+/// without parallel-vector drift or filesystem re-reads during reloader setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTlsCaSource {
+    /// Filesystem path watched and re-read on `--secrets-auto-reload`.
+    pub path: String,
+    /// BLAKE3 digest of the PEM bytes loaded from `path` into
+    /// `RouterConfig::ca_certificates`.
+    pub loaded_digest: [u8; 32],
+}
+
+impl WorkerTlsCaSource {
+    /// Record a file-backed CA source together with the PEM bytes loaded from
+    /// it.
+    pub fn new(path: impl Into<String>, loaded_pem: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            loaded_digest: *blake3::hash(loaded_pem).as_bytes(),
+        }
+    }
+}
+
+/// Source paths for outbound worker TLS files (`--client-cert-path`,
+/// `--client-key-path`, `--ca-cert-paths`) loaded by
+/// [`crate::config::RouterConfigBuilder`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTlsSourcePaths {
+    /// Path the mTLS client certificate was read from.
+    pub client_cert_path: Option<String>,
+    /// Path the mTLS client private key was read from.
+    pub client_key_path: Option<String>,
+    /// File-backed CA certificate sources (`path` + required load-time digest).
+    pub ca_certs: Vec<WorkerTlsCaSource>,
 }
 
 /// Capacity threshold for one PD role.
@@ -990,6 +1053,7 @@ const fn default_max_background_responses() -> usize {
     1024
 }
 
+pub(crate) const DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS: i64 = 5;
 pub const DEFAULT_PREFILL_QUEUE_SIZE: usize = 100;
 pub const DEFAULT_PREFILL_QUEUE_TIMEOUT_SECS: u64 = 60;
 
@@ -1594,8 +1658,10 @@ pub enum PolicyConfig {
         /// when a request's token count is unknown at routing time.
         #[serde(default = "default_least_load_mean_prefill")]
         mean_prefill_tokens: u32,
-        /// Throughput (tokens/s) for prefill workers, and fallback for other
-        /// workers when no candidate reports a live `gen_throughput`. Set to per-replica input
+        /// Throughput (tokens/s) used for decode workers, and fallback for
+        /// prefill and regular workers when no candidate in the pool reports a
+        /// usable live rate (measured input capacity for prefill; live
+        /// `gen_throughput` for regular workers). Set to per-replica input
         /// tokens/s for prefill, output tokens/s otherwise; co-tunes with
         /// `kv_pressure_weight`. The CLI shares one value across roles; use
         /// programmatically constructed `prefill_policy` / `decode_policy` for
@@ -2129,6 +2195,7 @@ impl Default for RouterConfig {
             tokenizer_path: None,
             chat_template: None,
             trust_remote_code: false,
+            chat_renderer: ChatRenderer::Auto,
             disable_tokenizer_autoload: false,
             model_aliases: HashMap::new(),
             history_backend: default_history_backend(),
@@ -2149,18 +2216,97 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_answer_wait_ms: bounds::default_answer_wait_ms(),
             grand_central_ca_cert_path: None,
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,
+            server_cert_path: None,
             server_key: None,
             server_key_path: None,
-            client_key_path: None,
+            server_client_tls: None,
+            worker_tls_source_paths: None,
+        }
+    }
+}
+
+/// Inbound client certificate authentication (mTLS) configuration for the
+/// server HTTPS listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerClientTlsConfig {
+    /// Paths to CA certificate bundles (PEM) for verifying inbound client TLS
+    /// certificates, watched under `--secrets-auto-reload`.
+    #[serde(skip)]
+    pub ca_paths: Vec<String>,
+    /// Inbound client CA certificates (PEM), loaded from `--tls-client-ca-paths`.
+    #[serde(default)]
+    pub ca_certs: Vec<Vec<u8>>,
+    /// Inbound client certificate verification mode when `ca_certs` is
+    /// non-empty (`required` by default when client CAs are configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<TlsClientAuthMode>,
+}
+
+/// Client certificate verification mode for inbound HTTPS listeners (mTLS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsClientAuthMode {
+    /// Require every client to present a certificate chain verified against
+    /// the configured client CA bundle (`--tls-client-ca-paths`).
+    Required,
+    /// Verify a client certificate if presented, and allow connections
+    /// without a client certificate. A certificate that fails verification
+    /// is still rejected.
+    Optional,
+}
+
+impl TlsClientAuthMode {
+    /// Canonical lowercase CLI/config spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        }
+    }
+}
+
+impl std::fmt::Display for TlsClientAuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TlsClientAuthMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "required" => Ok(Self::Required),
+            "optional" => Ok(Self::Optional),
+            other => Err(ConfigError::invalid_value(
+                "tls_client_auth",
+                other,
+                "expected 'required' or 'optional'",
+            )),
         }
     }
 }
 
 impl RouterConfig {
+    /// Path the outbound mTLS client private key was read from, if configured.
+    pub fn client_key_path(&self) -> Option<&str> {
+        self.worker_tls_source_paths
+            .as_deref()
+            .and_then(|s| s.client_key_path.as_deref())
+    }
+
+    /// The gateway's own key, handed to a worker it starts with or discovers. A `grpc://` address
+    /// is handed none; at a bare address the registration withholds it if gRPC answers.
+    pub fn worker_key_for(&self, url: &str) -> Option<String> {
+        let grpc = ConnectionMode::from_url(url) == Some(ConnectionMode::Grpc);
+        self.api_key.clone().filter(|_| !grpc)
+    }
+
     /// SGLang's explicit EPD routing mode selects the managed protocol, without a second switch.
     pub fn is_sglang_epd(&self) -> bool {
         matches!(self.mode, RoutingMode::EncodePrefillDecode { .. })
@@ -2179,6 +2325,33 @@ impl RouterConfig {
     /// Validate the configuration
     pub fn validate(&self) -> ConfigResult<()> {
         ConfigValidator::validate(self)
+    }
+
+    /// Effective inbound client certificate verification mode: `None` when no
+    /// client CAs are configured, otherwise the explicit mode or
+    /// [`TlsClientAuthMode::Required`] by default.
+    pub fn effective_server_client_auth(&self) -> Option<TlsClientAuthMode> {
+        let client_tls = self.server_client_tls.as_deref()?;
+        if client_tls.ca_certs.is_empty() {
+            None
+        } else {
+            Some(client_tls.auth_mode.unwrap_or(TlsClientAuthMode::Required))
+        }
+    }
+
+    /// Configured inbound client CA PEM bundles (empty when mTLS is off).
+    pub fn server_client_ca_certs(&self) -> &[Vec<u8>] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_certs.as_slice())
+    }
+
+    /// Configured inbound client CA file paths (empty when mTLS is off or
+    /// configured in-memory).
+    pub fn server_client_ca_paths(&self) -> &[String] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_paths.as_slice())
     }
 
     /// The load monitor's interval: `load_monitor_interval_ms` where it is
@@ -2598,6 +2771,26 @@ mod tests {
         let with: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(with.admin_port, Some(9001));
         assert_eq!(with.admin_host.as_deref(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn test_chat_renderer_serde_roundtrip_and_backward_compat() {
+        // A config file that predates the field reads as `auto`.
+        let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
+        assert_eq!(json["chat_renderer"], "auto");
+        json.as_object_mut().unwrap().remove("chat_renderer");
+        let without: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(without.chat_renderer, ChatRenderer::Auto);
+
+        // A choice round-trips under its command-line spelling.
+        let config = RouterConfig::builder()
+            .regular_mode(vec![])
+            .chat_renderer(ChatRenderer::Template)
+            .build_unchecked();
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["chat_renderer"], "template");
+        let with: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(with.chat_renderer, ChatRenderer::Template);
     }
 
     #[test]

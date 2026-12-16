@@ -75,8 +75,10 @@ pub mod reasons {
     pub const NOT_SUPPORTED_BY_PARENT: &str = "NotSupportedByParent";
     /// A policy conflicts with an older policy targeting the same backend.
     pub const CONFLICTED: &str = "Conflicted";
-    /// A `BackendTLSPolicy` CA certificate reference could not be resolved.
+    /// A CA certificate reference could not be resolved.
     pub const INVALID_CA_CERTIFICATE_REF: &str = "InvalidCACertificateRef";
+    /// A frontend CA certificate reference names an unsupported group or kind.
+    pub const INVALID_CA_CERTIFICATE_KIND: &str = "InvalidCACertificateKind";
     /// No valid CA certificate was resolved for a `BackendTLSPolicy`.
     pub const NO_VALID_CA_CERTIFICATE: &str = "NoValidCACertificate";
 }

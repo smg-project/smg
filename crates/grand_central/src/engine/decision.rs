@@ -112,6 +112,32 @@ impl Pair {
     }
 }
 
+/// After either side retries, the whole pass needs its own stream.
+/// Only a failed draw with a gate refusal pauses later draws.
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default)]
+pub(crate) enum PairFallback {
+    #[default]
+    NoRetry,
+    Retried,
+    GateRefused,
+}
+
+#[cfg(feature = "in-process")]
+impl PairFallback {
+    pub(crate) fn retry(&mut self, gate_refused: bool) {
+        if gate_refused {
+            *self = Self::GateRefused;
+        } else if !self.retried() {
+            *self = Self::Retried;
+        }
+    }
+
+    pub(crate) const fn retried(&self) -> bool {
+        !matches!(self, Self::NoRetry)
+    }
+}
+
 /// One side of a pair decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -442,6 +468,8 @@ pub enum LimitAmount {
     /// The part of the prompts that a worker takes from a cache: a budget
     /// of cached input tokens.
     CachedTokens,
+    /// The whole of the prompts, cached or not: a budget of input tokens.
+    InputTokens,
 }
 
 impl LimitAmount {
@@ -455,6 +483,7 @@ impl LimitAmount {
             Self::OutputTokens => "output_tokens",
             Self::UncachedTokens => "uncached_tokens",
             Self::CachedTokens => "cached_tokens",
+            Self::InputTokens => "input_tokens",
         }
     }
 }
@@ -463,10 +492,9 @@ impl LimitAmount {
 /// decision that drew first ([`Trace::drew_first`]) asked the filters about
 /// the rows it drew alone and holds no count of the pool: [`Survivors::get`]
 /// answers `None` there, never a zero, and a reader prints the word, not a
-/// number. A pair decided by each side's draw is no such decision: its draw
-/// is asked only where the whole pass keeps every row, and it writes the
-/// count that pass writes, the size of its prefill list. The default is a
-/// count of zero.
+/// number. A pair decided by each side's draw holds a count only where its
+/// prefill draw refused no row and drew over every place: the size of its
+/// prefill list. The default is a count of zero.
 ///
 /// The count and its absence are one word of the record, written by one
 /// store as the bare count was: a trace that says whether it counted is the
@@ -513,10 +541,8 @@ impl fmt::Debug for Survivors {
 /// worker. A key handed on at its sessions rule's in-flight cap writes it
 /// too, where the veto as it stands kept no worker. So does a pair placed
 /// by its prefill profile that weighs load against affinity, where the veto
-/// as it stands kept no prefill. Every
-/// other pick reads `None`, the default. One mark is the decision's, since
-/// the pick and its alternates are of the one lifted pool. The mark sits in
-/// a byte the record had spare: the trace is no larger for it.
+/// as it stands kept no prefill. An encode request includes the overload
+/// veto lifted for its encoders. The pick and its alternates share one mark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -625,9 +651,8 @@ impl Trace {
     /// the mark with no draw, a pin followed or a ring walked
     /// ([`Engine::decide_keyed`](crate::engine::Engine::decide_keyed)): no
     /// pass ran for it either, and `top` is of the rows it hands out. A
-    /// pair decided by each side's draw does not carry it: that draw stands
-    /// for a pass that keeps every row, and the trace holds the count that
-    /// pass writes.
+    /// pair decided by each side's draw carries it only where its prefill
+    /// draw retried or excluded a place. Otherwise it counts all prefills.
     pub const fn drew_first(&self) -> bool {
         self.survivors.get().is_none()
     }
@@ -929,7 +954,7 @@ pub enum PlacedBy {
 /// a pick the binding's sessions rule placed, whether that rule keeps it
 /// from the profile ([`RulePlaced::Untold`]).
 ///
-/// A booked word is its plain word with one bit more ([`Self::BOOKED`]),
+/// A booked word is its plain word with one bit more (`Self::BOOKED`),
 /// and the word of a pick kept from the profile holds a bit that no other
 /// plain word holds. So each of the two is read by one test of the byte,
 /// booked or not.
@@ -1145,8 +1170,8 @@ pub struct Shed {
     pub emptied_by: &'static str,
     /// The seconds after which a retry may find room: the host's retry
     /// hint, one at least. Under [`ADMISSION_LIMIT`] alone zero is said
-    /// too: no retry helps, because the request asks more than a whole
-    /// budget of a limit that refused it.
+    /// too: no retry helps, because the request asks more than a limit
+    /// that refused it states for a minute.
     pub retry_after_secs: u16,
     /// The binding's scale-from-zero budget lets the host hold the request.
     pub wait_allowed: bool,
@@ -1443,9 +1468,13 @@ pub const ADMISSION_CLOSED: &str = "admission-closed";
 pub const ADMISSION_LIMIT: &str = "admission-limit";
 
 /// The name a placed request is refused under ([`ShedReason::Saturated`])
-/// where a request of a band that may preempt put it out, ahead of the
-/// first byte of its answer: a queue of its admission's scheduler says
-/// `can_preempt`. Its host hears the refusal where it waits for that word
+/// where a request of a band that may preempt put it out and it is not put
+/// back: a queue of its admission's scheduler says `can_preempt`, and
+/// the request's own queue lets it be put out (`preemptible`). A request
+/// that is put out ahead of the first byte of its answer is put back, and
+/// refused nothing. One that is put out behind that byte ends under this
+/// name, and so does one that its controller's answer placed. Its host
+/// hears the refusal where it waits for that word
 /// (`Preemptible::preempted`). A caller that reads the name answers that
 /// the request was preempted, with the retry hint.
 pub const ADMISSION_PREEMPTED: &str = "admission-preempted";
@@ -1490,6 +1519,8 @@ pub(crate) const REFERENCES: &str = "references";
 /// ([`UnmetDemand::Pipeline`](crate::engine::demands::UnmetDemand::Pipeline)).
 pub(crate) const PIPELINE: &str = "pipeline";
 
+pub(crate) const CACHE_PARTITION: &str = "cache-partition";
+
 /// The stage a pool is shed under when each of its rows states a context
 /// window that holds less than the request needs
 /// ([`UnmetDemand::Window`](crate::engine::demands::UnmetDemand::Window)).
@@ -1519,6 +1550,7 @@ impl crate::engine::UnmetDemand {
             Self::Vision => VISION,
             Self::References => REFERENCES,
             Self::Pipeline => PIPELINE,
+            Self::CachePartition => CACHE_PARTITION,
             Self::Window => CONTEXT_WINDOW,
             Self::Decoding => DECODING,
             Self::Realtime => REALTIME,
@@ -1611,7 +1643,7 @@ pub(crate) const ADMITS: &str = "admits";
 pub(crate) const BUDGET: &str = "budget";
 
 /// What a request is shed under where its binding holds its workers to
-/// labels (`match.labels`) and none of the workers its host lets it take
+/// its `labels` and none of the workers its host lets it take
 /// carries them: with no endpoint, as under a route's rule that takes no
 /// worker ([`ADMITS`]). A worker that registers with the labels answers
 /// the next request.
@@ -1640,7 +1672,7 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 36] = [
+pub(crate) const KEPT: [&str; 37] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
@@ -1654,6 +1686,7 @@ pub(crate) const KEPT: [&str; 36] = [
     VISION,
     REFERENCES,
     PIPELINE,
+    CACHE_PARTITION,
     CONTEXT_WINDOW,
     DECODING,
     REALTIME,

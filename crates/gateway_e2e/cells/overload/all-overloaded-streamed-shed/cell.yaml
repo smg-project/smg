@@ -1,0 +1,63 @@
+shows: An open circuit neither causes nor hides overload. A streamed request is shed once, only where a worker the breaker allows is overloaded.
+
+# One attempt a request: the gateway streams each body unread.
+gateway:
+  args: [--request-timeout-secs, "5", --cb-failure-threshold, "1", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--context-length, "65536", --gen-ms, "60000"]
+  - name: a
+    args: [--context-length, "32768"]
+  - name: b
+    args: [--context-length, "32768"]
+
+script:
+  # The timeout opens the only matching circuit while a and b are idle.
+  - send: { as: trip, headers: { x-pin: slow } }
+  - state_load: { worker: slow, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: unavailable, headers: { x-pin: slow } }
+  - state_load: { worker: slow, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - send: { as: mixed, headers: { x-pin: all } }
+
+expect:
+  - answers: { of: trip, status: 504, code: call_upstream_timeout }
+  - answers:
+      of: unavailable
+      status: 503
+      code: no_available_workers
+      headers: { retry-after: "1" }
+  - answers:
+      of: mixed
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: "1" }
+  - received: { slow: 1, a: 0, b: 0 }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 2
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: no_available_worker }
+      is: 1
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: no-endpoints, name: healthy }
+      is: 1
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 1
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
