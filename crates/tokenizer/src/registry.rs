@@ -291,6 +291,22 @@ impl TokenizerRegistry {
             .and_then(|id| self.tokenizers.get(id.as_str()).map(|e| e.clone()))
     }
 
+    /// Run `f` on the entry published under `name` (`None` when the name has
+    /// none) while holding that publication: no load publishes an entry
+    /// under the name, and no removal takes one from it, until `f` returns.
+    /// State a caller keeps of a name's entry, written from `f` after each
+    /// change to the name, ends as the name's last entry says, whatever
+    /// order those writes run in: each reads the entry current when it
+    /// writes. `f` must not load or remove a tokenizer.
+    pub fn with_entry_of<R>(&self, name: &str, f: impl FnOnce(Option<&TokenizerEntry>) -> R) -> R {
+        // The name first, then the entry: the order `get` nests in.
+        let published = self.name_to_id.get(name);
+        let entry = published
+            .as_ref()
+            .and_then(|id| self.tokenizers.get(id.as_str()));
+        f(entry.as_deref())
+    }
+
     /// Get a tokenizer (for backward compatibility, tries name first then ID)
     pub fn get(&self, name_or_id: &str) -> Option<Arc<dyn Tokenizer>> {
         let by_name = self.name_to_id.get(name_or_id).and_then(|id| {
@@ -409,7 +425,7 @@ mod tests {
     use std::{
         future::Future,
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
         task::{Context, Waker},
@@ -420,6 +436,43 @@ mod tests {
     use tokio::{sync::oneshot, time::sleep};
 
     use crate::{mock::MockTokenizer, traits::Tokenizer, LoadError, TokenizerRegistry};
+
+    /// A removal of the name waits for `with_entry_of` to return, and a
+    /// read after it finds the name's last entry, none once it is removed.
+    #[test]
+    fn a_name_is_not_removed_while_its_entry_is_read() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let id = TokenizerRegistry::generate_id();
+        assert_eq!(
+            registry.register(
+                &id,
+                "model1",
+                "path/to/model",
+                Arc::new(MockTokenizer::default())
+            ),
+            Some(id.clone())
+        );
+        let removed = Arc::new(AtomicBool::new(false));
+        let remover = registry.with_entry_of("model1", |entry| {
+            assert_eq!(entry.map(|entry| entry.id.as_str()), Some(id.as_str()));
+            let remover = std::thread::spawn({
+                let (registry, removed) = (Arc::clone(&registry), Arc::clone(&removed));
+                move || {
+                    registry.remove("model1");
+                    removed.store(true, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !removed.load(Ordering::SeqCst),
+                "the removal waits for the read"
+            );
+            remover
+        });
+        remover.join().unwrap();
+        assert!(removed.load(Ordering::SeqCst));
+        assert!(registry.with_entry_of("model1", |entry| entry.is_none()));
+    }
 
     #[tokio::test]
     async fn test_basic_operations() {

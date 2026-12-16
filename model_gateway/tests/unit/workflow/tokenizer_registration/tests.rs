@@ -641,6 +641,36 @@ async fn a_deepseek_v4_checkpoint_under_an_opaque_name_reads_the_deepseek_contra
     }
 }
 
+/// A load's outcome noted late, after its tokenizer was removed and another
+/// checkpoint's registered under the name, leaves the name the record of the
+/// tokenizer it holds now: the note reads the name's current entry, not the
+/// one its outcome names.
+#[tokio::test]
+async fn a_late_outcome_leaves_the_record_of_the_names_current_tokenizer() {
+    // A name unique to this test: the profile table is process-wide.
+    const NAME: &str = "opaque-name-of-a-replaced-v41-checkpoint";
+    let app_context = app_context(WorkerRegistry::new());
+    let v41 = checkpoint_dir(
+        &serde_json::json!({"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}),
+    );
+    let first_request = request(NAME, v41.path());
+    let first = registered(&app_context, first_request.clone()).await;
+    assert_eq!(ProviderProfile::for_model(NAME), ProviderProfile::DeepSeek);
+
+    app_context.tokenizer_registry.remove(NAME).unwrap();
+    let llama = checkpoint_dir(&serde_json::json!({"architectures": ["LlamaForCausalLM"]}));
+    registered(&app_context, request(NAME, llama.path())).await;
+    assert_eq!(ProviderProfile::for_model(NAME), ProviderProfile::Generic);
+
+    note_load_outcome(
+        &app_context,
+        &first_request,
+        &LoadOutcome::Loaded { id: first.id },
+    )
+    .unwrap();
+    assert_eq!(ProviderProfile::for_model(NAME), ProviderProfile::Generic);
+}
+
 /// Any other checkpoint registered under an opaque name keeps the default
 /// profile: DeepSeek V3.2 (the contract was calibrated on V4 and V4.1),
 /// another architecture, and a tokenizer without a configuration.

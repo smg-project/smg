@@ -10,7 +10,7 @@ use llm_tokenizer::{
     chat_template::ChatTemplateLoadError,
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
-    traits::{CheckpointFamily, Tokenizer},
+    traits::Tokenizer,
 };
 use openai_protocol::profile::ProviderProfile;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ use crate::{
         common::snapshot::WorkerRegistry,
         grpc::{
             backend_client::get_backend_client,
+            checkpoint_contract,
             multimodal::{
                 load_image_preprocessor_config, load_video_preprocessor_config,
                 MultimodalModelConfig,
@@ -386,7 +387,7 @@ async fn load_from_source(
 }
 
 /// Look up vocabulary size by the outcome ID, which can differ from the requested ID
-/// on a duplicate, and give the name the contract of the checkpoint it now holds.
+/// on a duplicate, and give the name the contract of the checkpoint it holds now.
 fn note_load_outcome(
     app_context: &AppContext,
     config: &TokenizerConfigRequest,
@@ -394,11 +395,11 @@ fn note_load_outcome(
 ) -> WorkflowResult<Option<usize>> {
     let name = &config.name;
 
-    let entry = app_context.tokenizer_registry.get_by_id(outcome.id());
-    let vocab_size = entry.as_ref().map(|e| e.tokenizer.vocab_size());
-    if let Some(entry) = &entry {
-        register_checkpoint_contract(name, entry.tokenizer.as_ref());
-    }
+    let vocab_size = app_context
+        .tokenizer_registry
+        .get_by_id(outcome.id())
+        .map(|e| e.tokenizer.vocab_size());
+    note_checkpoint_contract(&app_context.tokenizer_registry, name);
 
     match outcome {
         LoadOutcome::Loaded { id } => {
@@ -425,29 +426,26 @@ fn note_load_outcome(
     Ok(vocab_size)
 }
 
-/// Give the model registered under `name` the provider contract its
-/// checkpoint carries, whatever the name: a DeepSeek V4 or V4.1 checkpoint
-/// takes DeepSeek's, read from its architecture rather than from the
-/// renderer that renders its prompts. Any other checkpoint, DeepSeek V3.2
-/// and older among them, carries none: the DeepSeek contract was calibrated
-/// on V4 and V4.1. A name that selects a vendor contract of its own, and one
-/// a configured alias gave a contract, keep theirs
-/// ([`ProviderProfile::register_checkpoint_contract`]).
-fn register_checkpoint_contract(name: &str, tokenizer: &dyn Tokenizer) {
-    let family = tokenizer.checkpoint_family();
-    let profile = if matches!(
-        family,
-        Some(CheckpointFamily::DeepseekV4 | CheckpointFamily::DeepseekV41)
-    ) {
-        ProviderProfile::DeepSeek
-    } else {
-        ProviderProfile::Generic
-    };
-    if ProviderProfile::register_checkpoint_contract(name, profile) {
+/// Bring the provider contract recorded for `name` in line with the tokenizer registered under
+/// it now ([`checkpoint_contract`]), read while the registry holds the name's publication
+/// (`TokenizerRegistry::with_entry_of`): a load, replacement or removal of the name waits for the
+/// write. Every load, release and removal of a name calls this after its change, so the record
+/// ends as the name's last tokenizer says, whatever order the calls run in: a delayed call reads
+/// the tokenizer that replaced the one it was called for, and a name with none left clears what
+/// its checkpoint recorded. A name that selects a vendor contract of its own, and one a configured
+/// alias gave a contract, keep theirs ([`ProviderProfile::register_checkpoint_contract`]).
+pub(crate) fn note_checkpoint_contract(registry: &TokenizerRegistry, name: &str) {
+    let (changed, family) = registry.with_entry_of(name, |entry| {
+        let family = entry.and_then(|entry| entry.tokenizer.checkpoint_family());
+        let changed =
+            ProviderProfile::register_checkpoint_contract(name, checkpoint_contract(family));
+        (changed, family)
+    });
+    if changed {
         info!(
             model = %name,
             ?family,
-            ?profile,
+            profile = ?checkpoint_contract(family),
             "the model's provider contract follows its checkpoint"
         );
     }
