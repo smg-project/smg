@@ -5580,15 +5580,11 @@ const NANOWHALE_TEMPLATE: &str = r"{% if not add_generation_prompt is defined %}
 
 /// A DeepSeek V4-architecture checkpoint that ships DeepSeek-V3's turns as
 /// its chat template (nanowhale-100m-base, the bellwether's one such
-/// checkpoint, which the parity run renders under `--chat-renderer
-/// template`): under `auto` the V4 encoder renders the shapes of its render
-/// sets (a system prompt, a multi-turn chat, a tool call and its result
-/// beside declared tools) without error, and under `template` the template
-/// renders them.
+/// checkpoint): the V4 encoder renders the shapes of its render sets (a
+/// system prompt, a multi-turn chat, a tool call and its result beside
+/// declared tools) without error.
 #[test]
-fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder_under_auto() {
-    use llm_tokenizer::traits::ChatRenderer;
-
+fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("tokenizer.json"),
@@ -5610,14 +5606,10 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder_under_aut
     )
     .unwrap();
     std::fs::write(dir.path().join("chat_template.jinja"), NANOWHALE_TEMPLATE).unwrap();
-    let tokenizer_path = dir.path().join("tokenizer.json");
-    let load = |renderer: ChatRenderer| {
-        let mut tokenizer =
-            llm_tokenizer::HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
-                .unwrap();
-        tokenizer.select_chat_renderer(renderer).unwrap();
-        tokenizer
-    };
+    let encoder = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
     let requests = [
         json!({"model": "m", "messages": [
             {"role": "system", "content": "Be brief."},
@@ -5645,7 +5637,6 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder_under_aut
             .text
     };
 
-    let encoder = load(ChatRenderer::Auto);
     for request in &requests {
         let text = render(&encoder, request);
         assert!(
@@ -5657,15 +5648,5 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder_under_aut
     assert!(
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
-    );
-
-    let template = load(ChatRenderer::Template);
-    assert_eq!(
-        render(&template, &requests[0]),
-        "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜>"
-    );
-    assert_eq!(
-        render(&template, &requests[1]),
-        "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜>"
     );
 }
