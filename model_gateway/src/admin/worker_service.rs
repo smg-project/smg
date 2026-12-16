@@ -21,7 +21,7 @@ use smg_service_discovery::{DISCOVERY_LABEL_PREFIX, DISCOVERY_PROVIDER_LABEL};
 use smg_worker::{
     health::manager::MAX_PROBE_DELAY,
     identity::{
-        basic::{merge_labels, worker_to_info, Worker, WorkerType},
+        basic::{worker_to_info, Worker, WorkerType},
         endpoint::Endpoint,
         metadata::check_worker_key,
     },
@@ -43,6 +43,7 @@ use crate::{
     },
     workflow::{
         job_queue::{add_worker_in_flight, cancel_registration},
+        steps::UpdateWorkerPropertiesStep,
         Job, JobQueue, WorkerRegistrationMode,
     },
 };
@@ -267,22 +268,15 @@ fn shown_key(key: &str) -> String {
     format!("{head:?}... ({} bytes)", key.len())
 }
 
-/// The labels a PATCH would leave on the worker: the request's merged into
-/// the existing ones (`UpdateWorkerPropertiesStep` keeps every key it does not
-/// name, except a running window under the other name when the request sets
-/// one, see `merge_labels`), held to the same cap as a registration, so repeated updates cannot
-/// grow a worker past it; an update that adds no key (a rewrite of keys the
-/// worker has) passes, so a worker over the cap through the labels discovered
-/// at registration can still be updated. This is the early check against the
-/// labels the worker has when the request arrives, for a clear 400; the merge
-/// runs later in the queued job, where `UpdateWorkerPropertiesStep` holds the
-/// cap again, under the same condition, over the labels it actually merges,
-/// so PATCHes queued together cannot pass it between them.
+/// Reject a PATCH that grows the effective label set past the cap.
+/// The step checks again because earlier queued jobs can change the worker.
 fn validate_merged_labels(
-    existing: &HashMap<String, String>,
+    worker: &Arc<dyn Worker>,
     update: &HashMap<String, String>,
 ) -> Result<(), WorkerServiceError> {
-    let merged = merge_labels(existing, update).len();
+    let existing = &worker.metadata().spec.labels;
+    let (labels, _) = UpdateWorkerPropertiesStep::patched_labels(worker, update);
+    let merged = labels.len();
     if merged > existing.len() && merged > MAX_WORKER_LABELS {
         return Err(bad_request(format!(
             "{merged} labels on the worker after this update ({} now, {} new); at most \
@@ -1152,7 +1146,7 @@ impl WorkerService {
             .map_err(|why| bad_request(why.to_owned()))?;
         self.check_key_for(&url, update.api_key.as_deref())?;
         if let (Some(labels), Some(worker)) = (&update.labels, &worker) {
-            validate_merged_labels(&worker.metadata().spec.labels, labels)?;
+            validate_merged_labels(worker, labels)?;
         }
         let job = Job::UpdateWorker {
             url: url.clone(),

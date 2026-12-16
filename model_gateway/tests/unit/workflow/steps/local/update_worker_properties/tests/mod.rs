@@ -716,10 +716,9 @@ async fn a_rank_workers_window_follows_the_engine_in_rank_space() {
         Some(16),
         "the operator's hand-set window wins over the engine's share"
     );
-    assert_eq!(
-        pinned_now.revision(),
-        pinned.revision(),
-        "nothing to follow on the pinned rank: it is not rebuilt"
+    assert!(
+        Arc::ptr_eq(&pinned_now, &pinned),
+        "a masked engine window must not replace the rank and clear its overload state"
     );
 }
 

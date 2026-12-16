@@ -129,13 +129,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
                                     ),
                                 });
                             }
-                            if DP_WIDTH_LABELS.iter().any(|key| new_labels.contains_key(*key)) {
-                                let (labels, report) = patch_rank_width(worker, new_labels);
-                                discovered = Some(report);
-                                labels
-                            } else {
-                                merge_labels(existing, new_labels)
-                            }
+                            let (labels, report) = Self::patched_labels(worker, new_labels);
+                            discovered = report;
+                            labels
                         }
                         None => existing.clone(),
                     };
@@ -525,26 +521,41 @@ impl EngineKvMetadata {
     }
 }
 
-/// Reapply the operator's overrides to the original engine report. This
-/// restores a subgroup hidden by an earlier opt-out and keeps a hand-set
-/// limit intact while resizing only the engine's share.
-fn patch_rank_width(
-    worker: &Arc<dyn Worker>,
-    patch: &HashMap<String, String>,
-) -> (HashMap<String, String>, HashMap<String, String>) {
-    let metadata = worker.metadata();
-    let current = operator_labels(&metadata.spec.labels, &metadata.discovered_labels);
-    let overrides = merge_labels(&current, patch);
-    let mut report = engine_report(worker);
-    // The registration record can still contain the dedicated KV fields.
-    EngineKvMetadata::take(&mut report);
-    let width_source = merge_labels(&report, &overrides);
-    let ranked = report_for_rank(
-        &report,
-        worker.dp_rank().zip(worker.dp_size()),
-        &width_source,
-    );
-    (merge_labels(&ranked, &overrides), ranked)
+type Labels = HashMap<String, String>;
+
+impl UpdateWorkerPropertiesStep {
+    /// Project the same labels for the admin cap check and the queued update.
+    /// A width change also resizes the discovered window and may restore a
+    /// subgroup hidden by an earlier opt-out.
+    pub(crate) fn patched_labels(
+        worker: &Arc<dyn Worker>,
+        patch: &Labels,
+    ) -> (Labels, Option<Labels>) {
+        let metadata = worker.metadata();
+        let existing = &metadata.spec.labels;
+        if !DP_WIDTH_LABELS.iter().any(|key| patch.contains_key(*key)) {
+            return (merge_labels(existing, patch), None);
+        }
+        let current = operator_labels(existing, &metadata.discovered_labels);
+        let overrides = merge_labels(&current, patch);
+        let mut report = engine_report(worker);
+        // The registration record can still contain the dedicated KV fields.
+        EngineKvMetadata::take(&mut report);
+        let width_source = merge_labels(&report, &overrides);
+        let ranked = report_for_rank(
+            &report,
+            worker.dp_rank().zip(worker.dp_size()),
+            &width_source,
+        );
+        let mut labels = merge_labels(&ranked, &overrides);
+        // Only a hidden width can reappear from discovery on PATCH.
+        labels.retain(|key, _| {
+            existing.contains_key(key)
+                || patch.contains_key(key)
+                || DP_WIDTH_LABELS.contains(&key.as_str())
+        });
+        (labels, Some(ranked))
+    }
 }
 
 /// Recover the unsplit engine limits before applying new width overrides.
@@ -559,11 +570,21 @@ fn engine_report(worker: &Arc<dyn Worker>) -> HashMap<String, String> {
 /// limit can round to the same share. Keep both for the next PATCH.
 fn rank_inputs_changed(worker: &Arc<dyn Worker>, fresh: &HashMap<String, String>) -> bool {
     let before = engine_report(worker);
-    let current = &worker.metadata().spec.labels;
-    DP_WIDTH_LABELS.into_iter().chain(WINDOW_LABELS).any(|key| {
-        (!current.contains_key(key) || before.contains_key(key))
-            && before.get(key) != fresh.get(key)
-    })
+    let metadata = worker.metadata();
+    let pinned = |key: &str| {
+        metadata
+            .spec
+            .labels
+            .get(key)
+            .is_some_and(|value| metadata.discovered_labels.get(key) != Some(value))
+    };
+    let changed = |key: &str| before.get(key) != fresh.get(key);
+    // Either spelling pins the whole window. Replacing a worker for a
+    // masked change would clear its overload state.
+    DP_WIDTH_LABELS
+        .into_iter()
+        .any(|key| !pinned(key) && changed(key))
+        || (!WINDOW_LABELS.into_iter().any(pinned) && WINDOW_LABELS.into_iter().any(changed))
 }
 
 /// Operator-owned values survive a rediscovery or a rank projection.

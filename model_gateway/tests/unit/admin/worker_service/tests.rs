@@ -1100,10 +1100,20 @@ fn the_early_cap_check_counts_the_labels_the_merge_leaves() {
     full.insert("max_num_seqs".to_string(), "256".to_string());
     assert_eq!(full.len(), MAX_WORKER_LABELS);
     let swap = HashMap::from([("max_running_requests".to_string(), "512".to_string())]);
-    assert!(validate_merged_labels(&full, &swap).is_ok());
-    assert_eq!(merge_labels(&full, &swap).len(), MAX_WORKER_LABELS);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://decode:8000")
+            .labels(full)
+            .build(),
+    );
+    assert!(validate_merged_labels(&worker, &swap).is_ok());
+    assert_eq!(
+        UpdateWorkerPropertiesStep::patched_labels(&worker, &swap)
+            .0
+            .len(),
+        MAX_WORKER_LABELS
+    );
     let new_key = HashMap::from([("k_new".to_string(), "v".to_string())]);
-    let message = validate_merged_labels(&full, &new_key)
+    let message = validate_merged_labels(&worker, &new_key)
         .expect_err("a 129th label")
         .to_string();
     assert!(
@@ -1123,10 +1133,15 @@ fn the_early_cap_check_counts_the_labels_the_merge_leaves() {
 #[tokio::test]
 async fn update_worker_holds_the_label_cap_over_the_merged_labels() {
     let registry = Arc::new(WorkerRegistry::new());
-    let full: HashMap<String, String> = (0..MAX_WORKER_LABELS)
+    let mut full: HashMap<String, String> = (0..MAX_WORKER_LABELS - 1)
         .map(|i| (format!("k{i}"), "v".to_string()))
         .collect();
+    full.insert("enable_dp_attention".to_string(), "false".to_string());
     let worker = BasicWorkerBuilder::new("grpc://10.0.0.6:8000")
+        .discovered_labels(HashMap::from([(
+            "attn_dp_size".to_string(),
+            "4".to_string(),
+        )]))
         .worker_type(WorkerType::Regular)
         .model(ModelCard::new("m"))
         .labels(full)
@@ -1134,16 +1149,21 @@ async fn update_worker_holds_the_label_cap_over_the_merged_labels() {
     registry.register(Arc::new(worker)).unwrap();
     let id = registry.reserve_id_for_url("grpc://10.0.0.6:8000");
     let service = make_service(Arc::clone(&registry));
-    let one_more: WorkerUpdateRequest =
-        serde_json::from_value(json!({"labels": {"k_new": "v"}})).expect("an update");
-    let err = service
-        .update_worker(id.as_str(), one_more)
-        .await
-        .expect_err("a 129th label");
-    assert!(
-        matches!(&err, WorkerServiceError::BadRequest { message } if message.contains("129 labels on the worker")),
-        "{err}"
-    );
+    // Turning the flag back on restores the engine's hidden width.
+    for labels in [
+        json!({"k_new": "v"}),
+        json!({"enable_dp_attention": "true"}),
+    ] {
+        let update = serde_json::from_value(json!({"labels": labels})).expect("an update");
+        let err = service
+            .update_worker(id.as_str(), update)
+            .await
+            .expect_err("a 129th label");
+        assert!(
+            matches!(&err, WorkerServiceError::BadRequest { message } if message.contains("129 labels on the worker")),
+            "{err}"
+        );
+    }
     let rewrite: WorkerUpdateRequest =
         serde_json::from_value(json!({"labels": {"k0": "w", "k1": "w"}})).expect("an update");
     assert!(matches!(
