@@ -2499,10 +2499,13 @@ impl Relaying<'_> {
     /// `true` once the replay answered (batches, or an empty buffer: the
     /// engine is up and has nothing yet), `false` when it could not be
     /// reached or did not finish, to be asked again. Pages cut short after
-    /// the first (a page that failed or went silent, or the page or time
-    /// budget spent) still settle the start: a later page may come from a
-    /// restarted engine, so the rest is not asked from where the pages
-    /// stopped but filled as the gap before the next live batch.
+    /// the first (a page that failed or went silent, the page or time
+    /// budget spent, or a page that starts past where the one before
+    /// stopped, the engine's buffer having rolled between them) still settle
+    /// the start: a later page may come from a restarted engine, so the rest
+    /// is not asked from where the pages stopped but filled as the gap before
+    /// the next live batch. A roll is not marked lost at once: the live
+    /// socket may still hold what it skipped, queued while the pages ran.
     ///
     /// The trade-off: until that live batch comes, the record ends where
     /// the pages stopped. An engine that goes idle right after a start
@@ -2526,7 +2529,7 @@ impl Relaying<'_> {
         let mut first = None;
         let mut unknown_before = 0;
         let (mut expected, mut taken, mut last) = (0u64, 0u64, 0u64);
-        loop {
+        'pages: loop {
             let page = match replay.next_page().await {
                 Ok(Some(page)) => page,
                 Ok(None) => break,
@@ -2565,7 +2568,22 @@ impl Relaying<'_> {
                     continue;
                 }
                 if expected < sequence {
-                    self.lose(expected, sequence - 1);
+                    // A page's batches run consecutively, so this is a later
+                    // page starting past where the one before stopped: the
+                    // engine's buffer rolled between them. The live socket
+                    // may still hold the skipped sequences, queued while the
+                    // pages ran, and under a cursor moved past them those
+                    // would read as a restart. So the start replay ends
+                    // here, cut short: the next live batch settles the rest.
+                    debug!(
+                        endpoint = %self.source.endpoint,
+                        rank = self.source.rank,
+                        expected,
+                        sequence,
+                        "KV event replay buffer rolled between start replay pages; the start \
+                         replay ends before the roll"
+                    );
+                    break 'pages;
                 }
                 self.relay(sequence, &payload);
                 taken += 1;

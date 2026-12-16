@@ -3146,6 +3146,74 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     );
 }
 
+/// The engine's buffer rolls between two start replay pages while the live
+/// socket queues what it publishes: page two starts past where page one
+/// stopped. The start replay stops before the roll rather than mark the
+/// skipped sequences lost, so their queued live batches carry on from page
+/// one's end instead of reading as a regression under a cursor past them.
+#[tokio::test]
+async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_before_the_roll() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    for sequence in 2..=5 {
+        lab.publish(sequence, &batch2).await;
+    }
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 6).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.publisher_gaps,
+            counts.gap_batches_lost,
+            counts.live_duplicates,
+        ),
+        (6, 2, 0, 0, 0, 0),
+        "{counts:?}"
+    );
+}
+
+/// The same roll between start replay pages with nothing queued live: the
+/// next live batch fills what the start replay left as its gap, and loses
+/// what the engine's buffer no longer holds.
+#[tokio::test]
+async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    lab.publish(6, &batch2).await;
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.publisher_restarts,
+        ),
+        (5, 2, 2, 2, 0),
+        "{counts:?}"
+    );
+}
+
 /// A start replay whose page after the first fails still settles the
 /// start (the next page may come from a restarted engine, so it is not
 /// asked from where the pages stopped): the next live batch fills the rest
