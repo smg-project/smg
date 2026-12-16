@@ -3875,8 +3875,10 @@ mod avx2 {
         let (r0_bytes, win) = win.split_at(row_len);
         let (r1_bytes, win) = win.split_at(row_len);
         let (r2_bytes, r3_bytes) = win.split_at(row_len);
-        let [r0, r1, r2, r3] =
-            [r0_bytes, r1_bytes, r2_bytes, r3_bytes].map(|r| r.as_chunks::<32>().0);
+        let r0 = r0_bytes.as_chunks::<32>().0;
+        let r1 = r1_bytes.as_chunks::<32>().0;
+        let r2 = r2_bytes.as_chunks::<32>().0;
+        let r3 = r3_bytes.as_chunks::<32>().0;
         let n_chunks = out_a.len().min(out_b.len());
         if r0.len() < n_chunks || r1.len() < n_chunks || r2.len() < n_chunks || r3.len() < n_chunks
         {
@@ -4013,6 +4015,19 @@ mod avx2 {
         }
     }
 
+    /// Cold fallback for zero-tap rows and guarded wide-road exits, kept out of
+    /// line so [`v_band_wide`]'s hot loops avoid call-clobber spills.
+    #[cold]
+    #[inline(never)]
+    fn v_band_fallback(
+        src: &[u8],
+        kernel: &FixedKernel,
+        (first_row, row_len, y): (usize, usize, usize),
+        band: &mut [u8],
+    ) {
+        super::pil_v_band(src, first_row, kernel, row_len, y, band);
+    }
+
     /// [`v_band_wide`] over the taps' split halves, or over `WHOLE` taps: one
     /// multiply-add a pair of rows into the one accumulator, nothing to
     /// recombine. Caller guarantees `row_len >= V_BAND_WIDE_MIN_ROW`.
@@ -4064,7 +4079,7 @@ mod avx2 {
                         ok
                     };
                     if !wrote {
-                        super::pil_v_band(src, first_row, kernel, row_len, y0 + i, pair_band);
+                        v_band_fallback(src, kernel, (first_row, row_len, y0 + i), pair_band);
                     }
                     i += 2;
                     tap_off += 2 * split.pairs;
@@ -4073,28 +4088,25 @@ mod avx2 {
             }
             let (out_row, next) = rest_band.split_at_mut(row_len);
             rest_band = next;
-            if pairs == 0 {
-                out_row.fill(kernel.clip8(kernel.half()));
-            } else {
-                let wrote = {
-                    let (chunks, rest) = out_row.as_chunks_mut::<32>();
-                    let (row, taps) = ((start, n), (hi, lo));
-                    let ok = match pairs {
-                        1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
-                        2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
-                        3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
-                        4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
-                        _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
-                    };
-                    if ok && !rest.is_empty() {
-                        let done = chunks.len() * 32;
-                        v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
-                    }
-                    ok
+            let wrote = {
+                let (chunks, rest) = out_row.as_chunks_mut::<32>();
+                let (row, taps) = ((start, n), (hi, lo));
+                let ok = match pairs {
+                    0 => false,
+                    1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
+                    2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
+                    3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
+                    4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
+                    _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
                 };
-                if !wrote {
-                    super::pil_v_band(src, first_row, kernel, row_len, y0 + i, out_row);
+                if ok && !rest.is_empty() {
+                    let done = chunks.len() * 32;
+                    v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
                 }
+                ok
+            };
+            if !wrote {
+                v_band_fallback(src, kernel, (first_row, row_len, y0 + i), out_row);
             }
             i += 1;
             tap_off += split.pairs;
