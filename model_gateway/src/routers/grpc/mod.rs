@@ -56,11 +56,10 @@ pub fn is_harmony_card(architectures: &[String], hf_model_type: Option<&str>, id
 
 /// Python and serving give a model id the provider contract of the checkpoint served under it,
 /// unless the id selects a vendor's profile itself: DeepSeek's for a DeepSeek V4 or V4.1
-/// checkpoint, by the family its
-/// `config.json` declares (`Tokenizer::checkpoint_family`), not by the renderer in use. Any other
-/// checkpoint carries none, DeepSeek V3.2 and older among them (the contract was calibrated on
-/// V4 and V4.1), and so does no checkpoint. The caller records it for the id
-/// ([`ProviderProfile::register_checkpoint_contract`]).
+/// checkpoint, by the family its `config.json` declares (`Tokenizer::checkpoint_family`), not by
+/// the renderer in use. Any other checkpoint carries none, DeepSeek V3.2 and older among them (the
+/// contract was calibrated on V4 and V4.1), and so does no checkpoint. The caller records it for
+/// the id ([`ProviderProfile::register_checkpoint_contract`]).
 pub fn checkpoint_contract(family: Option<CheckpointFamily>) -> ProviderProfile {
     if matches!(
         family,
