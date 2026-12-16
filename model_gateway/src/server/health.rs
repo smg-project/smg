@@ -52,6 +52,10 @@
 //! pair's placement reads them: a policy spec's own where the gateway runs
 //! one, else the gateway's two settings.
 //!
+//! SGLang EPD can still serve text during an encoder outage. The gateway
+//! reports `degraded_mode: "text_only"` when a compatible pair remains but
+//! no model has a complete pipeline. Role and model diagnostics stay visible.
+//!
 //! # Drain semantics
 //!
 //! Once graceful shutdown begins (`InFlightRequestTracker::begin_drain`),
@@ -121,7 +125,8 @@ use crate::{
     routers::{
         common::{
             overload,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            pair_index::PdWire,
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::multimodal::{mm_settings, models_without_media_processing},
     },
@@ -151,8 +156,10 @@ pub(crate) const NO_COUNT_OF_GATEWAYS: &str =
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReadinessSnapshot {
     /// Per-mode worker capacity: any healthy worker in IGW/single-pool modes,
-    /// or every pipeline role meeting its configured threshold in PD/EPD.
+    /// or the required roles meeting their configured thresholds in PD/EPD.
     pub workers_ready: bool,
+    /// SGLang EPD has a text pair but no complete pipeline.
+    pub text_only: bool,
     /// Tokenizer-autoload gate: every healthy gRPC/ZMQ worker's tokenizer is
     /// registered (`true` when autoload is disabled — the gateway does not
     /// manage tokenizers at all then).
@@ -497,7 +504,9 @@ impl ProbeState {
                 let prefill = role_snapshot(WorkerType::Prefill, thresholds.prefill);
                 let decode = role_snapshot(WorkerType::Decode, thresholds.decode);
                 (
-                    encode.ready && prefill.ready && decode.ready,
+                    (router_config.is_sglang_epd() || encode.ready)
+                        && prefill.ready
+                        && decode.ready,
                     Some(ReadinessRolesSnapshot {
                         encode: Some(encode),
                         prefill,
@@ -548,21 +557,42 @@ impl ProbeState {
         model_ids.sort_unstable();
         let pairing = self.pairing_in_force(router_config);
         let shed = worker_registry.overload_shed_enabled();
+        let mut full_pipeline = false;
+        let mut text_pair = false;
         let models: Vec<_> = model_ids
             .into_iter()
             .filter(|model| model != UNKNOWN_MODEL_ID)
             .filter_map(|model| {
-                let of_model = worker_registry.get_by_model(&model);
-                (!of_model.is_empty()).then(|| {
-                    ModelReadiness::derive(
-                        model,
-                        &of_model,
-                        router_config,
-                        pairing,
-                        shed,
-                        &tokenizer_registered,
-                    )
-                })
+                let workers = worker_registry.model_routing_snapshot(&model)?;
+                if workers.is_empty() {
+                    return None;
+                }
+                let mut entry = ModelReadiness::derive(
+                    model,
+                    &workers,
+                    router_config,
+                    pairing,
+                    shed,
+                    &tokenizer_registered,
+                );
+                if router_config.is_sglang_epd() {
+                    let has_encoder = workers
+                        .iter()
+                        .any(|w| *w.worker_type() == WorkerType::Encode);
+                    if entry.ready && has_encoder {
+                        full_pipeline = true;
+                    } else if entry.ready || entry.reason == Some("no_healthy_encode_worker") {
+                        // Keep the model's encoder failure visible even when the
+                        // gateway can keep serving its plain-text requests.
+                        if text_pair_ready(&workers, pairing, shed) {
+                            text_pair = true;
+                        } else if entry.ready {
+                            entry.ready = false;
+                            entry.reason = Some("no_compatible_epd_pipeline");
+                        }
+                    }
+                }
+                Some(entry)
             })
             .collect();
         {
@@ -589,7 +619,8 @@ impl ProbeState {
 
         self.readiness.store(Arc::new(ReadinessSnapshot {
             workers_ready: workers_ready
-                && (!router_config.is_sglang_epd() || models.iter().any(|m| m.ready)),
+                && (!router_config.is_sglang_epd() || full_pipeline || text_pair),
+            text_only: text_pair && !full_pipeline,
             tokenizers_ready,
             healthy_workers: healthy_workers.len(),
             total_workers: workers.len(),
@@ -657,6 +688,10 @@ impl ProbeState {
                 "healthy_workers": snapshot.healthy_workers,
                 "total_workers": snapshot.total_workers
             });
+            if snapshot.text_only {
+                body["degraded"] = json!(true);
+                body["degraded_mode"] = json!("text_only");
+            }
             if let Some(roles) = snapshot.roles {
                 body["roles"] = json!(roles);
             }
@@ -948,6 +983,34 @@ pub(crate) fn start_probe_listener_with_handle(
     ))
 }
 
+fn admitted(worker: &dyn Worker, shed: bool) -> bool {
+    worker.is_available() || (!shed && overload::vetoed_by_overload_alone(worker))
+}
+
+/// Use the routing index for wire, runtime and pairing-mode compatibility.
+/// A bare pair can carry text, but a malformed capability is never bare.
+fn text_pair_ready(workers: &ModelWorkerSnapshot, mode: PdPairingMode, shed: bool) -> bool {
+    let pairs = workers.pd_pairs(PdWire::Grpc, mode);
+    let bare = |w: &dyn Worker| {
+        !w.metadata()
+            .spec
+            .labels
+            .contains_key(prepared_input::CAPABILITY_LABEL)
+    };
+    pairs
+        .prefill
+        .iter()
+        .zip(&pairs.partners)
+        .any(|(p, partners)| {
+            admitted(p.as_ref(), shed)
+                && partners.iter().any(|d| {
+                    admitted(d.as_ref(), shed)
+                        && ((bare(p.as_ref()) && bare(d.as_ref()))
+                            || prepared_input::pd_pair_fits(p.as_ref(), d.as_ref()))
+                })
+        })
+}
+
 /// Whether the admitted workers hold one prepared-input pipeline: an encoder, a prefill
 /// and a decode under the contracts, the pairing rule and the overload fallback that
 /// request placement applies.
@@ -959,7 +1022,7 @@ pub(crate) fn prepared_pipeline_ready(
     let admitted: Vec<&dyn Worker> = workers
         .iter()
         .map(|w| w.as_ref())
-        .filter(|w| w.is_available() || (!overload_shed && overload::vetoed_by_overload_alone(*w)))
+        .filter(|w| admitted(*w, overload_shed))
         .filter(|w| w.prepared_input().is_some())
         .collect();
     let of = |pool: RoutingPool| -> Vec<&dyn Worker> {

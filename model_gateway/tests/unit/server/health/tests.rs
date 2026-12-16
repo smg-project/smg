@@ -677,6 +677,8 @@ fn recompute_resolves_tokenizers_through_registry() {
 /// The model the prepared-input cases serve.
 const PREPARED_MODEL: &str = "served-qwen";
 
+const PREPARED_ENCODER: &str = "grpc://127.0.0.1:9501";
+
 /// The decode worker of [`prepared_pool`].
 const PREPARED_DECODE: &str = "grpc://127.0.0.1:9503";
 
@@ -707,7 +709,7 @@ fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
 
     let registry = WorkerRegistry::new();
     for (url, role, kv) in [
-        ("grpc://127.0.0.1:9501", WorkerType::Encode, "mooncake"),
+        (PREPARED_ENCODER, WorkerType::Encode, "mooncake"),
         ("grpc://127.0.0.1:9502", WorkerType::Prefill, "mooncake"),
         (PREPARED_DECODE, WorkerType::Decode, decode_kv),
     ] {
@@ -746,6 +748,88 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
         snapshot.models[0].reason,
         Some("no_compatible_epd_pipeline")
     );
+}
+
+/// Encoder health changes the service level, while PD capacity, tokenizer
+/// registration and drain still gate traffic.
+#[tokio::test]
+async fn prepared_epd_reports_text_only_during_an_encoder_outage() {
+    let registry = prepared_pool("mooncake");
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    let state = probe_state();
+    let mut config = prepared_config();
+    for status in [
+        WorkerStatus::Ready,
+        WorkerStatus::NotReady,
+        WorkerStatus::Ready,
+    ] {
+        encoder.set_status(status);
+        recompute(&state, &registry, &config);
+        let response = state.readiness_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        let full = status == WorkerStatus::Ready;
+        assert_eq!(body["roles"]["encode"]["ready"], full);
+        assert_eq!(body["models"][0]["ready"], full);
+        if full {
+            assert!(body.get("degraded").is_none());
+            assert!(body.get("degraded_mode").is_none());
+        } else {
+            assert_eq!(body["degraded"], true);
+            assert_eq!(body["degraded_mode"], "text_only");
+            assert_eq!(body["models"][0]["reason"], "no_healthy_encode_worker");
+        }
+    }
+
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    recompute(&state, &registry, &config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_of(response).await["degraded_mode"], "text_only");
+
+    config.disable_tokenizer_autoload = false;
+    state.recompute(&registry, &TokenizerRegistry::new(), &config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(json_of(response).await.get("degraded").is_none());
+
+    recompute(&state, &registry, &config);
+    state.inflight_tracker.begin_drain();
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+/// A missing encoder cannot make an incompatible or unavailable pair usable.
+#[tokio::test]
+async fn text_only_requires_an_admitted_pair_for_one_model() {
+    let state = probe_state();
+    let registry = prepared_pool("nixl");
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    recompute(&state, &registry, &prepared_config());
+    assert!(!state.readiness().workers_ready);
+    assert!(!state.readiness().models[0].ready);
+
+    let registry = pool_the_words_tell_apart();
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    for pairing in [PdPairingMode::Lenient, PdPairingMode::Strict] {
+        let config = RouterConfig {
+            pd_pairing_mode: pairing,
+            ..prepared_config()
+        };
+        for shed in [false, true] {
+            registry.set_overload_shed(shed);
+            recompute(&state, &registry, &config);
+            assert_eq!(
+                state.readiness().workers_ready,
+                holds_a_pipeline(pairing, shed)
+            );
+        }
+    }
+    registry.remove_by_url(PREPARED_DECODE).unwrap();
+    recompute(&state, &registry, &prepared_config());
+    assert!(!state.readiness().workers_ready);
 }
 
 /// A pool the two words tell apart ([`prepared_pool`], one fitting
