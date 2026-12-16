@@ -3624,3 +3624,22 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         "<system>[Be terse.]{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"Be terse.\"}]}",
     );
 }
+
+/// A thinking switch is a name the template reads from its context, where a
+/// request's kwargs reach it. LFM2.5's template reads `thinking` only as the
+/// loop-local it sets from a history message, and NVIDIA Nemotron Nano 9B
+/// v2's reads `enable_thinking` only as an attribute of the namespace it sets
+/// from the messages' `/think`: neither has a switch a request sets, and the
+/// parser starts where their prompts leave the model, inside `<think>`.
+#[test]
+fn a_switch_name_the_template_does_not_read_from_its_context_is_no_switch() {
+    for template in [
+        include_str!("../../../tests/fixtures/lfm25/chat_template.jinja"),
+        include_str!("../../../tests/fixtures/nemotron_nano_v2/chat_template.jinja"),
+    ] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert_eq!(state.thinking_key_name(), None);
+        assert_eq!(state.thinking_toggle(), ThinkingToggle::None);
+        assert!(state.prefill_opens_think_block());
+    }
+}
