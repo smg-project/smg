@@ -366,6 +366,8 @@ mod refusal_statuses;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
     use smg_grand_central::engine::{Demands, LentList, ListCell};
@@ -377,7 +379,9 @@ mod tests {
     use super::*;
     use crate::{
         policies::{CacheAwarePolicy, SelectWorkerInfo, TEXT_MARKER_LEN},
-        routers::grpc::backend_client::BasicWorkerBuilder,
+        routers::{
+            common::snapshot::test_support::counted, grpc::backend_client::BasicWorkerBuilder,
+        },
     };
 
     const MODEL: &str = "m";
@@ -823,12 +827,17 @@ mod tests {
 
     #[test]
     fn a_retry_finds_its_tried_workers_without_walking_the_list() {
+        let reads = Arc::new(AtomicUsize::new(0));
         let mut members: Vec<_> = (0..64)
-            .map(|at| worker(&format!("http://w{at}:1")))
+            .map(|at| {
+                let unrelated = BasicWorkerBuilder::new(format!("http://w{at}:1")).build();
+                counted(unrelated, Arc::clone(&reads))
+            })
             .collect();
         members.push(ranked("http://b:1", 0));
         members.push(ranked("http://b:1", 1));
         let snapshot = RoutingSnapshot::of(Arc::from(members));
+        reads.store(0, Ordering::Relaxed);
         let ranks = snapshot.ranks_at(RoutingPool::HttpRegular, "http://b:1");
         let id = |at: usize| worker_id(ranks[at].as_ref());
         let mut ids = TriedIds::new();
@@ -844,6 +853,7 @@ mod tests {
         let gone = ["http://gone:1".to_owned()];
         tried_ids(&snapshot, RoutingPool::HttpRegular, &gone, &mut ids);
         assert!(ids.is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "unrelated workers read");
     }
 
     #[test]
