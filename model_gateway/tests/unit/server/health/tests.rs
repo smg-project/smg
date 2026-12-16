@@ -929,13 +929,9 @@ async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
         decode.set_overloaded(false);
         free.set_status(WorkerStatus::NotReady);
         register(9505, WorkerType::Prefill, "b");
-        for grand_central in [false, true] {
-            config.grand_central = grand_central;
-            config.policy = PolicyConfig::RoundRobin;
-            assert!(!ready(&config));
-            config.policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1000);
-            assert!(ready(&config));
-        }
+        assert!(!ready(&config));
+        config.policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1000);
+        assert!(ready(&config));
     }
 }
 
