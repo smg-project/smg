@@ -995,6 +995,9 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let flag = entry.flag();
         if flag.wrapping_sub(TEXT) < self.fast_limit {
             let text = &self.table.text[entry.span()];
+            // Never taken: `push` admits only non-empty (`settled`) text to the
+            // text store. Kept for codegen: with it the compiler drops register
+            // spills around `push_str` on this fast path.
             if text.is_empty() {
                 return Ok(false);
             }
