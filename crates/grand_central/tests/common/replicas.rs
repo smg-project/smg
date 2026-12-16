@@ -587,6 +587,10 @@ impl Replica {
         Ok(status)
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Sum readable per-thread CPU times in nanoseconds from `/proc`, or zero if none.
     pub fn cpu_nanos(&self) -> u64 {
         let tasks = format!("/proc/{}/task", self.child.id());

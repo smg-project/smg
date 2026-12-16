@@ -74,16 +74,25 @@ use preformed::{char_len, code_point, is_continuation, Preformed, Raws, NO_CHAR}
 /// Entries of one bucket of the pair table: sixteen bytes each, so a bucket
 /// is one 64-byte cache line, read whole.
 const BUCKET: usize = 4;
-/// Pieces of up to this many symbols merge on stack arrays, a [`ShortMerge`]:
-/// a run of forty CJK ideographs, a word of a script without word spaces, a
-/// long identifier. A piece of up to [`SHORT_PIECE_TINY`] symbols, a word,
-/// takes arrays of that size, one of up to [`SHORT_PIECE_SMALL`] the next,
-/// so a word's set-up is a few stores.
+/// Pieces of up to this many symbols merge without heap allocations: 1 to 3
+/// directly (`merge_pair` and `merge_triple`), 4 to [`SHORT_PIECE_FLAT`] as a
+/// flat [`ShortMerge`] on 8-, 16- or 32-slot stack arrays, and 26 to
+/// `SHORT_PIECE_SYMBOLS` as a [`ShortMergeChunked`] on 32-, 64- or 128-slot
+/// stack arrays. Covers a run of forty CJK ideographs, a word of a script
+/// without word spaces, or a long identifier.
 const SHORT_PIECE_SYMBOLS: usize = 128;
+/// The upper-middle arrays of a short merge.
+const SHORT_PIECE_MEDIUM: usize = 64;
 /// The middle arrays of a short merge.
 const SHORT_PIECE_SMALL: usize = 32;
-/// The smallest arrays of a short merge: a word.
+/// The largest piece that uses the flat [`ShortMerge`] scan: up to 24 pairs
+/// (three eight-key chunks), below which per-chunk minima cost more than
+/// scanning the active chunks in line.
+const SHORT_PIECE_FLAT: usize = 25;
+/// The small arrays of a short merge.
 const SHORT_PIECE_TINY: usize = 16;
+/// The smallest arrays of a short merge: a short word or CJK run.
+const SHORT_PIECE_MICRO: usize = 8;
 /// Bits of a position in a short merge's key, the pair's [`Merge`] word over
 /// its position (`merge << SHORT_KEY_BITS | position`: rank, product,
 /// position). A minimum over the keys is the least rank and, among its
@@ -142,8 +151,10 @@ const HOT_SIDE: u32 = 1 << HOT_SIDE_BITS;
 /// The window base of a table without the grid: past every 32-bit id, so
 /// that no pair reaches the window (the base is 64 bits for it).
 const NO_HOT_BASE: u64 = 1 << 32;
-/// The first merges of a list that [`MergeTable::merges_build_up`] reads
-/// before the walk is asked for: a list of fewer is not walked.
+/// The first merges of a byte-level list that [`MergeTable::merges_build_up`]
+/// reads before the walk is asked for, and the minimum merge count that starts
+/// the walk on the sentencepiece path (where nothing is sampled): a list of
+/// fewer merges is not walked on either path.
 pub(super) const WHOLE_SAMPLE: usize = 32;
 /// The merges of the sample that must build on bytes and on each other
 /// for the walk to start: a list in learned order builds nearly all of its
@@ -319,7 +330,7 @@ pub(super) struct MergeTable {
 pub(super) struct WholeTokens(Box<[u64]>);
 
 impl WholeTokens {
-    /// Whether `id` merges whole from its own bytes.
+    /// Whether `id` merges whole from its own leaves.
     #[inline]
     pub(super) fn holds(&self, id: u32) -> bool {
         self.0
@@ -895,17 +906,17 @@ impl MergeTable {
             .collect()
     }
 
-    /// The tokens of `0..tokens` whose own bytes merge to them whole under
+    /// The tokens of `0..tokens` whose own leaves merge to them whole under
     /// the table, as far as a walk of `merges` (the merges the table was made
     /// of, in rank order: the file's read of them) proves it: the
     /// vocabulary seed takes a proven token's id as its ids without merging
-    /// its bytes (`NativeEncoder::vocabulary_seed_proven`), and merges the
-    /// bytes of every token the walk does not prove. The set may miss tokens
+    /// its symbols (`NativeEncoder::vocabulary_seed_proven`), and merges the
+    /// symbols of every token the walk does not prove. The set may miss tokens
     /// that merge whole; it holds none that does not.
     ///
     /// The proof is the one [`Self::from_ranks`] runs. A merge `(a, b)` of
-    /// rank `r` proves its product when each half is a byte's token or was
-    /// proven at a rank under `r`, and no pair across the cut merges first.
+    /// rank `r` proves its product when each half is a leaf (see below) or
+    /// was proven at a rank under `r`, and no pair across the cut merges first.
     /// Within each half the merges run in rising rank (every merge of a
     /// proven token ranks over the merges that formed its halves, so the
     /// least pair the merge can take next ranks over the one it took), and
@@ -914,7 +925,7 @@ impl MergeTable {
     /// last (the higher rank; of one token formed on both sides, the right
     /// one, as the leftmost of a tie merges first) and checks that the pair
     /// across the cut before that step did not merge first, down to the two
-    /// halves' bytes.
+    /// halves' leaves.
     ///
     /// The table keeps a pair listed twice at its later rank, so a merge
     /// proves only at the rank the table holds its pair at.
@@ -926,19 +937,32 @@ impl MergeTable {
     /// order prove next to nothing). A stop keeps what the walk proved
     /// before it. Holds `tokens` ids of state while it runs; the answer is a
     /// bit per token.
+    ///
+    /// `leaves` are the tokens a piece starts from: the bytes' tokens on the
+    /// byte-level path ([`Self::byte_tokens`]), the characters' tokens on
+    /// the sentencepiece path (`CharSymbols::char_tokens`). A proven
+    /// token's halves, taken apart down to leaves, spell it (each product is
+    /// the vocabulary's entry for its halves' spellings joined), so on a
+    /// vocabulary with one spelling an id the leaves are the symbols the
+    /// merge of its spelling starts from.
     #[inline(never)]
-    pub(super) fn tokens_merged_whole(&self, merges: &[[u32; 3]], tokens: usize) -> WholeTokens {
-        // A token's state: unset, a byte's token, or two over the rank of
-        // the merge that proved it (zero for unset, so that the list is a
-        // zeroed allocation rather than a fill).
+    pub(super) fn tokens_merged_whole(
+        &self,
+        merges: &[[u32; 3]],
+        tokens: usize,
+        leaves: impl Iterator<Item = u32>,
+    ) -> WholeTokens {
+        // A token's state: unset, a leaf, or two over the rank of the merge
+        // that proved it (zero for unset, so that the list is a zeroed
+        // allocation rather than a fill).
         const UNSET: u32 = 0;
-        const BYTE: u32 = 1;
+        const LEAF: u32 = 1;
         #[cfg(test)]
         self.walks.fetch_add(1, super::Ordering::Relaxed);
         let mut formed = vec![UNSET; tokens];
-        for &id in &self.byte_ids {
+        for id in leaves {
             if let Some(state) = formed.get_mut(id as usize) {
-                *state = BYTE;
+                *state = LEAF;
             }
         }
         let mut whole = WholeTokens(vec![0; tokens.div_ceil(64)].into_boxed_slice());
@@ -953,7 +977,7 @@ impl MergeTable {
                 // Ranks stay under `MAX_RANKS`: they fit a rank.
                 let rank = at as u32;
                 at += 1;
-                // Each half formed (a byte, or proven at a lower rank: the
+                // Each half formed (a leaf, or proven at a lower rank: the
                 // walk runs in rank order), the product not formed yet, and
                 // the table holding the pair at this rank (a pair listed
                 // again it keeps at its later listing).
@@ -969,10 +993,10 @@ impl MergeTable {
                 }
                 let (mut x, mut y, mut of_x, mut of_y) = (a, b, of_a, of_b);
                 let proven_here = loop {
-                    if of_x == BYTE && of_y == BYTE {
+                    if of_x == LEAF && of_y == LEAF {
                         break true;
                     }
-                    if of_y == BYTE || (of_x != BYTE && of_x > of_y) {
+                    if of_y == LEAF || (of_x != LEAF && of_x > of_y) {
                         // The left half's last symbol formed last: before it,
                         // its right half stood beside `y`, and that pair must
                         // not merge first (an equal rank is the same pair, to
@@ -1048,6 +1072,11 @@ impl MergeTable {
             })
             .count();
         built >= WHOLE_SAMPLE_BUILT
+    }
+
+    /// The tokens of the bytes, the leaves of the byte-level walk.
+    pub(super) fn byte_tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        self.byte_ids.iter().copied()
     }
 
     /// Reads one word of every line of the table, the buckets first, then
@@ -1315,39 +1344,138 @@ impl MergeTable {
         }
     }
 
+    /// Merges two initial symbols directly without stack arrays.
+    #[inline(always)]
+    fn merge_pair(&self, a: u32, b: u32, ids: &mut Vec<u32>) {
+        let m = self.merge_of(a, b);
+        if m == Merge::NONE {
+            ids.extend_from_slice(&[a, b]);
+        } else {
+            ids.push(m.product());
+        }
+    }
+
+    /// Merges three initial symbols directly: the pair of lesser rank merges
+    /// first (leftmost on a rank tie), and the remaining pair merges by
+    /// [`Self::merge_pair`].
+    #[inline(always)]
+    fn merge_triple(&self, a: u32, b: u32, c: u32, ids: &mut Vec<u32>) {
+        let ab = self.merge_of(a, b);
+        let bc = self.merge_of(b, c);
+        if ab == Merge::NONE && bc == Merge::NONE {
+            ids.extend_from_slice(&[a, b, c]);
+        } else if ab.rank() <= bc.rank() {
+            self.merge_pair(ab.product(), c, ids);
+        } else {
+            self.merge_pair(a, bc.product(), ids);
+        }
+    }
+
+    /// Merges `n` (`26..=N`) initial `symbols` via [`ShortMergeChunked`], kept
+    /// out of line so smaller arms do not carry its stack arrays.
+    #[inline(never)]
+    fn merge_chunked<const N: usize, const C: usize>(
+        &self,
+        symbols: impl Iterator<Item = u32>,
+        n: usize,
+        ids: &mut Vec<u32>,
+    ) {
+        ShortMergeChunked::<N, C>::of(symbols, n).run(self, ids);
+    }
+
     /// Appends the ids `symbols` merge to under the table: initial symbols
     /// of any kind, a character's token or a byte's, as the model's
     /// `merge_word` makes them for a vocabulary with byte fallback (see
     /// `sentencepiece`); the merge is the one of a piece.
     #[inline(never)]
     pub(super) fn merge_symbols(&self, symbols: &[u32], ids: &mut Vec<u32>) {
-        if symbols.is_empty() {
-            return;
-        }
-        if symbols.len() <= SHORT_PIECE_SYMBOLS {
-            self.merge_short(symbols.iter().copied(), symbols.len(), ids);
-        } else {
-            self.merge_long(symbols.iter().copied(), ids);
+        match *symbols {
+            [] => {}
+            [a] => ids.push(a),
+            [a, b] => self.merge_pair(a, b, ids),
+            [a, b, c] => self.merge_triple(a, b, c, ids),
+            _ => {
+                let n = symbols.len();
+                // Keep this ladder separate from `Self::merge_short`: a shared
+                // `#[inline(always)]` helper grows `merge_symbols` by 1,921 B
+                // (inlining `merge_long`) and adds +0.16..+0.29 % on 9..=16-symbol
+                // pieces (`gemma-4` 16-symbol 256 B +0.294 % / +184, `gemma-3`
+                // +0.286 % / +184, 2 KB +0.282 % / +1,581). Both entries are pinned
+                // across 1..=140 symbols by
+                // `every_short_merge_arm_and_chunk_boundary_merges_to_the_models_ids`.
+                if n <= SHORT_PIECE_MICRO {
+                    ShortMerge::<SHORT_PIECE_MICRO>::of(symbols.iter().copied(), n).run(self, ids);
+                } else if n <= SHORT_PIECE_TINY {
+                    ShortMerge::<SHORT_PIECE_TINY>::of(symbols.iter().copied(), n).run(self, ids);
+                } else if n <= SHORT_PIECE_FLAT {
+                    ShortMerge::<SHORT_PIECE_SMALL>::of(symbols.iter().copied(), n).run(self, ids);
+                } else if n <= SHORT_PIECE_SMALL {
+                    self.merge_chunked::<SHORT_PIECE_SMALL, 4>(symbols.iter().copied(), n, ids);
+                } else if n <= SHORT_PIECE_MEDIUM {
+                    self.merge_chunked::<SHORT_PIECE_MEDIUM, 8>(symbols.iter().copied(), n, ids);
+                } else if n <= SHORT_PIECE_SYMBOLS {
+                    self.merge_chunked::<SHORT_PIECE_SYMBOLS, 16>(symbols.iter().copied(), n, ids);
+                } else {
+                    self.merge_long(symbols.iter().copied(), ids);
+                }
+            }
         }
     }
 
-    /// The merge of `n` (`1..=SHORT_PIECE_SYMBOLS`) initial `symbols` as a
-    /// [`ShortMerge`] on stack arrays, the smaller ones for a piece that fits
-    /// them. `n` is the iterator's length, passed by the caller: taken from
-    /// the iterator it cost one to two instructions per token on cold text.
+    /// The merge of `n` (`1..=SHORT_PIECE_SYMBOLS`) initial `symbols` without
+    /// heap allocations: 1 to 3 directly (`merge_pair` and `merge_triple`), 4
+    /// to [`SHORT_PIECE_FLAT`] as a flat [`ShortMerge`] (8, 16 or 32 slots),
+    /// and 26 to [`SHORT_PIECE_SYMBOLS`] as a [`ShortMergeChunked`] (32, 64 or
+    /// 128 slots). `n` is the iterator's length, passed by the caller: taken
+    /// from the iterator it cost one to two instructions per token on cold
+    /// text.
     fn merge_short(
         &self,
-        symbols: impl ExactSizeIterator<Item = u32>,
+        mut symbols: impl ExactSizeIterator<Item = u32>,
         n: usize,
         ids: &mut Vec<u32>,
     ) {
         debug_assert_eq!(symbols.len(), n);
-        if n <= SHORT_PIECE_TINY {
+        // Keep this ladder separate from `Self::merge_symbols`: a shared
+        // `#[inline(always)]` helper grows `merge_symbols` by 1,921 B
+        // (inlining `merge_long`) and adds +0.16..+0.29 % on 9..=16-symbol
+        // pieces (`gemma-4` 16-symbol 256 B +0.294 % / +184, `gemma-3`
+        // +0.286 % / +184, 2 KB +0.282 % / +1,581). Both entries are pinned
+        // across 1..=140 symbols by
+        // `every_short_merge_arm_and_chunk_boundary_merges_to_the_models_ids`.
+        if n <= 3 {
+            match n {
+                1 => {
+                    if let Some(a) = symbols.next() {
+                        ids.push(a);
+                    }
+                }
+                2 => {
+                    if let (Some(a), Some(b)) = (symbols.next(), symbols.next()) {
+                        self.merge_pair(a, b, ids);
+                    }
+                }
+                3 => {
+                    if let (Some(a), Some(b), Some(c)) =
+                        (symbols.next(), symbols.next(), symbols.next())
+                    {
+                        self.merge_triple(a, b, c, ids);
+                    }
+                }
+                _ => {}
+            }
+        } else if n <= SHORT_PIECE_MICRO {
+            ShortMerge::<SHORT_PIECE_MICRO>::of(symbols, n).run(self, ids);
+        } else if n <= SHORT_PIECE_TINY {
             ShortMerge::<SHORT_PIECE_TINY>::of(symbols, n).run(self, ids);
-        } else if n <= SHORT_PIECE_SMALL {
+        } else if n <= SHORT_PIECE_FLAT {
             ShortMerge::<SHORT_PIECE_SMALL>::of(symbols, n).run(self, ids);
+        } else if n <= SHORT_PIECE_SMALL {
+            self.merge_chunked::<SHORT_PIECE_SMALL, 4>(symbols, n, ids);
+        } else if n <= SHORT_PIECE_MEDIUM {
+            self.merge_chunked::<SHORT_PIECE_MEDIUM, 8>(symbols, n, ids);
         } else {
-            ShortMerge::<SHORT_PIECE_SYMBOLS>::of(symbols, n).run(self, ids);
+            self.merge_chunked::<SHORT_PIECE_SYMBOLS, 16>(symbols, n, ids);
         }
     }
 
@@ -1462,35 +1590,79 @@ struct ShortMerge<const N: usize> {
     n: usize,
 }
 
+/// Initial `next` links (`[1, 2, ..., N]`) for a short merge of `N` slots.
+const fn init_next<const N: usize>() -> [u8; N] {
+    let mut links = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        links[i] = (i + 1) as u8;
+        i += 1;
+    }
+    links
+}
+
+/// Initial `prev` links (`[255, 0, 1, ..., N - 2]`) for a short merge of `N` slots.
+const fn init_prev<const N: usize>() -> [u8; N] {
+    let mut links = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        links[i] = (i as u8).wrapping_sub(1);
+        i += 1;
+    }
+    links
+}
+
 impl<const N: usize> ShortMerge<N> {
     /// The list of the `n` initial `symbols` (`1..=N`), no pair looked up.
     #[inline(always)]
     fn of(symbols: impl Iterator<Item = u32>, n: usize) -> Self {
         const { assert!(N.is_multiple_of(8) && N <= SHORT_PIECE_SYMBOLS) };
         debug_assert!(0 < n && n <= N);
-        let mut merge = Self {
-            symbols: [0; N],
-            keys: [NO_KEY; N],
-            next: [0; N],
-            prev: [0; N],
-            n,
-        };
-        for (at, id) in symbols.take(N).enumerate() {
-            merge.symbols[at] = id;
-            merge.next[at] = (at + 1) as u8;
-            merge.prev[at] = (at as u8).wrapping_sub(1);
+        // Two initializers by size: `N <= 16` writes links in the single
+        // symbol loop so `ShortMerge::<16>` avoids a stack copy, while
+        // `N >= 32` loads constant links with `zip` so LLVM avoids a
+        // scalar fallback on 17..=19 symbols.
+        if N <= SHORT_PIECE_TINY {
+            let mut merge = Self {
+                symbols: [0; N],
+                keys: [NO_KEY; N],
+                next: [0; N],
+                prev: [0; N],
+                n,
+            };
+            for (at, id) in symbols.take(N).enumerate() {
+                merge.symbols[at] = id;
+                merge.next[at] = (at + 1) as u8;
+                merge.prev[at] = (at as u8).wrapping_sub(1);
+            }
+            merge
+        } else {
+            let mut merge = Self {
+                symbols: [0; N],
+                keys: [NO_KEY; N],
+                next: const { init_next::<N>() },
+                prev: const { init_prev::<N>() },
+                n,
+            };
+            for (slot, id) in merge.symbols.iter_mut().zip(symbols) {
+                *slot = id;
+            }
+            merge
         }
-        merge
     }
 
     /// Merges until no live pair is a merge, and appends the ids to `ids`.
     #[inline(always)]
-    fn run(mut self, table: &MergeTable, ids: &mut Vec<u32>) {
+    fn run(&mut self, table: &MergeTable, ids: &mut Vec<u32>) {
         let pairs = self.n.saturating_sub(1);
         let mut best = NO_KEY;
         for at in 0..pairs {
             let merge = table.merge_of(self.symbols[at], self.symbols[at + 1]);
             best = best.min(self.set_pair(at, merge));
+        }
+        if best >= NO_MERGE {
+            ids.extend_from_slice(&self.symbols[..self.n]);
+            return;
         }
         self.settle(table, best, ids);
     }
@@ -1560,14 +1732,155 @@ impl<const N: usize> ShortMerge<N> {
     /// The first group stands before the loop: most pieces have no second.
     #[inline(always)]
     fn least(&self, len: usize) -> u64 {
-        let (first, rest) = self.keys.as_chunks::<8>().0.split_at(1);
-        let mut best = least_of_eight(&first[0]);
-        if len > 8 {
-            for chunk in &rest[..(len - 1) / 8] {
+        let chunks = self.keys.as_chunks::<8>().0;
+        let mut best = least_of_eight(&chunks[0]);
+        if N > 8 && len > 8 {
+            for chunk in &chunks[1..1 + (len - 1) / 8] {
                 best = best.min(least_of_eight(chunk));
             }
         }
         best
+    }
+}
+
+/// Stack-array merge for pieces of 26 to [`SHORT_PIECE_SYMBOLS`] symbols
+/// (`N = 8 * C`, `C` in `{4, 8, 16}`): maintains the minimum key of each
+/// eight-key group in `chunk_min`, refreshing only the groups touched by
+/// `left`, `at` and `dead` after each merge.
+struct ShortMergeChunked<const N: usize, const C: usize> {
+    symbols: [u32; N],
+    keys: [u64; N],
+    /// The least key of each group of eight in `keys`, always equal to it: a
+    /// write to `keys[i]` refreshes `chunk_min[i / 8]` (see [`Self::merge_at`]).
+    chunk_min: [u64; C],
+    next: [u8; N],
+    prev: [u8; N],
+    n: usize,
+}
+
+impl<const N: usize, const C: usize> ShortMergeChunked<N, C> {
+    /// The list of the `n` initial `symbols` (`1..=N`), no pair looked up.
+    #[inline(always)]
+    fn of(symbols: impl Iterator<Item = u32>, n: usize) -> Self {
+        const { assert!(N == C * 8 && (C == 4 || C == 8 || C == 16) && N <= SHORT_PIECE_SYMBOLS) };
+        debug_assert!(0 < n && n <= N);
+        let mut merge = Self {
+            symbols: [0; N],
+            keys: [NO_KEY; N],
+            chunk_min: [NO_KEY; C],
+            next: const { init_next::<N>() },
+            prev: const { init_prev::<N>() },
+            n,
+        };
+        for (slot, id) in merge.symbols.iter_mut().zip(symbols) {
+            *slot = id;
+        }
+        merge
+    }
+
+    /// Merges until no live pair is a merge, and appends the ids to `ids`.
+    #[inline(always)]
+    fn run(&mut self, table: &MergeTable, ids: &mut Vec<u32>) {
+        let pairs = self.n.saturating_sub(1);
+        let active_chunks = pairs.div_ceil(8);
+        let mut best = NO_KEY;
+        for c in 0..active_chunks {
+            let base = c * 8;
+            let end = (base + 8).min(pairs);
+            let mut cmin = NO_KEY;
+            for at in base..end {
+                let merge = table.merge_of(self.symbols[at], self.symbols[at + 1]);
+                let key = merge.0 << SHORT_KEY_BITS | at as u64;
+                self.keys[at] = key;
+                cmin = cmin.min(key);
+            }
+            self.chunk_min[c] = cmin;
+            best = best.min(cmin);
+        }
+        if best >= NO_MERGE {
+            ids.extend_from_slice(&self.symbols[..self.n]);
+            return;
+        }
+        self.settle(table, best, active_chunks, ids);
+    }
+
+    /// Merges from `best`, the least key of the first round, across
+    /// `active_chunks` groups until no live pair is a merge, and appends the
+    /// ids to `ids`.
+    #[inline(always)]
+    fn settle(
+        &mut self,
+        table: &MergeTable,
+        mut best: u64,
+        active_chunks: usize,
+        ids: &mut Vec<u32>,
+    ) {
+        while best < NO_MERGE {
+            best = self.merge_at(table, best, active_chunks);
+        }
+        let mut at = 0;
+        while at < self.n {
+            ids.push(self.symbols[at]);
+            at = self.next[at] as usize;
+        }
+    }
+
+    /// Merges the pair `key` names, refreshes every touched group of
+    /// `chunk_min`, and answers the least key across `active_chunks` groups.
+    #[inline(always)]
+    fn merge_at(&mut self, table: &MergeTable, key: u64, active_chunks: usize) -> u64 {
+        let at = (key & u64::from(SHORT_KEY_MASK)) as usize;
+        self.symbols[at] = (key >> SHORT_KEY_BITS) as u32;
+        let dead = self.next[at] as usize;
+        let right = self.next[dead] as usize;
+        self.next[at] = right as u8;
+        let left = self.prev[at] as usize;
+        self.keys[dead] = NO_KEY;
+        let ahead = if right < self.n {
+            self.prev[right] = at as u8;
+            table.merge_of(self.symbols[at], self.symbols[right])
+        } else {
+            Merge::NONE
+        };
+        let behind = if left < self.n {
+            table.merge_of(self.symbols[left], self.symbols[at])
+        } else {
+            Merge::NONE
+        };
+        self.keys[at] = ahead.0 << SHORT_KEY_BITS | at as u64;
+        if left < self.n {
+            self.keys[left] = behind.0 << SHORT_KEY_BITS | left as u64;
+        }
+        let chunks = self.keys.as_chunks::<8>().0;
+        let c_at = at >> 3;
+        self.chunk_min[c_at] = least_of_eight(&chunks[c_at]);
+        let c_dead = dead >> 3;
+        if c_dead != c_at {
+            self.chunk_min[c_dead] = least_of_eight(&chunks[c_dead]);
+        }
+        if left < self.n {
+            let c_left = left >> 3;
+            if c_left != c_at {
+                self.chunk_min[c_left] = least_of_eight(&chunks[c_left]);
+            }
+        }
+        match C {
+            4 => self.chunk_min[0]
+                .min(self.chunk_min[1])
+                .min(self.chunk_min[2].min(self.chunk_min[3])),
+            8 => {
+                let m = self.chunk_min.as_chunks::<8>().0;
+                least_of_eight(&m[0])
+            }
+            _ => {
+                let m = self.chunk_min.as_chunks::<8>().0;
+                let mut best = least_of_eight(&m[0]);
+                if active_chunks > 8 {
+                    best = best.min(least_of_eight(&m[1]));
+                }
+                best
+            }
+        }
     }
 }
 

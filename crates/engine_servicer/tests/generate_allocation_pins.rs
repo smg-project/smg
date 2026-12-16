@@ -329,6 +329,14 @@ async fn handshaken_mocks(
             EngineId::from_engine_index(index),
             EngineCoreReadyResponse {
                 data_parallel_rank: index,
+                // A release before the stop-id cap: the shell's
+                // `VLLM_MAX_STOP_TOKEN_IDS` is not read. A handshake that
+                // names its own release (the SGLang plugin) keeps it.
+                vllm_version: if ready.vllm_version == default_ready_response().vllm_version {
+                    "0.33.0".to_string()
+                } else {
+                    ready.vllm_version.clone()
+                },
                 ..ready.clone()
             },
         )

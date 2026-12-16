@@ -140,7 +140,8 @@ fn a_document_that_states_no_request_field_names_holders_by_its_lists_table() {
 }
 
 /// With `asking_by_placing_calls`, the two profiles can use separate caps. Their tables share the
-/// model's record, so the wide profile can see both workers the narrow profile sent to.
+/// model's record, so the wide profile can see both workers the narrow profile sent to, and the
+/// list's rows by id, built once for the list and not again for the later set.
 #[test]
 fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() {
     use crate::{
@@ -188,6 +189,19 @@ fn two_profiles_that_read_rows_of_their_own_are_each_named_by_their_own_table() 
     assert_eq!(
         (cap(&bed.pool), later.len(), cap(&later[0])),
         (Some(16), 1, Some(1))
+    );
+    assert!(
+        Arc::ptr_eq(
+            bed.pool.rows.get().expect("rows"),
+            later[0].rows.get().expect("rows")
+        ),
+        "one list, one set of its rows"
+    );
+    let table = |pool: &PoolAffinity| pool.table.load_full().expect("the set's table");
+    let (own, theirs) = (table(&bed.pool), table(&later[0]));
+    assert!(
+        own.by_id.is(&theirs.by_id),
+        "the later set's table reads the list's map"
     );
     assert_eq!(rows(&prompt(5_000, 5)), [(1, 0, 3), (2, 0, 3)]);
 }

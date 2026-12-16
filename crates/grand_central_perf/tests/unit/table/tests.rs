@@ -109,6 +109,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("spec-apply", Some("spec-validate")),
             ("list-new", Some("decide-at")),
             ("sessions-million", None),
+            ("served", None),
         ]
     );
     // Even the shorter run must outlast the list's warm-up and the caller's.
