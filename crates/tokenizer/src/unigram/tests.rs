@@ -1276,8 +1276,8 @@ enum Out {
 const OUTSIDE: &[(u32, Out)] = &[
     (0x2FFF, Out::Cut),
     (0x302A, Out::Extend),
-    (0x3030, Out::Cut),
-    (0x303D, Out::Cut),
+    (0x3030, Out::Pictographic),
+    (0x303D, Out::Pictographic),
     (0x3040, Out::Cut),
     (0x3097, Out::Cut),
     (0x309A, Out::Extend),
@@ -1334,107 +1334,98 @@ const PUNCT_OUTSIDE: &[(u32, Out)] = &[
 /// The property [`Admitted`] states, for every code point of every static and
 /// map-checked candidate range: the library cuts it from a byte of ASCII on
 /// each side and from a character of the ranges on each side, and none of the
-/// newly admitted two-byte or General Punctuation ranges is
-/// `Extended_Pictographic`. Under `first_bytes_map`, the library names each
-/// cluster of under six bytes by its first byte: `a c a` reads `<a>`, `c`'s
-/// first byte and `<a>`, three clusters; U+0600 `c c` reads U+0600's first
-/// byte and `c`'s; and `\u{a9}\u{200d}{c}` (`©` + ZWJ = 5 bytes `<c2>`) reads
-/// `<c2><lead>` for ordinary code points whereas an `Extended_Pictographic`
-/// joins into a 7- or 8-byte cluster and falls back per character to
-/// `<c2><e2><lead>`. `OUTSIDE`, `TWO_BYTE_OUTSIDE`, and `PUNCT_OUTSIDE` name
-/// every code point just outside each range.
+/// ranges is `Extended_Pictographic`. Under `first_bytes_map`, the library
+/// names each cluster of under six bytes by its first byte: `a c a` reads
+/// `<a>`, `c`'s first byte and `<a>`, three clusters; U+0600 `c c` reads
+/// U+0600's first byte and `c`'s; and `\u{a9}\u{200d}{c}` (`©` + ZWJ = 5 bytes
+/// `<c2>`) reads `<c2><lead>` for ordinary code points whereas an
+/// `Extended_Pictographic` joins into a 7- or 8-byte cluster and falls back
+/// per character to `<c2><e2><lead>`. `OUTSIDE`, `TWO_BYTE_OUTSIDE`, and
+/// `PUNCT_OUTSIDE` name every code point just outside each range.
 #[test]
 fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
     let (_, map) = with_map(&first_bytes_map());
     let (empty_encoder, _) = with_map(&json!(character_map(&[] as &[(&str, &str)])));
     let name = |c: char| format!("<{:x}>", c.to_string().as_bytes()[0]);
-    let check_range_set =
-        |ranges: &[RangeInclusive<u32>], outside_table: &[(u32, Out)], check_gb11: bool| -> usize {
-            let mut taken = 0;
-            for range in ranges {
-                for code in range.clone() {
-                    let c = char::from_u32(code).expect("the ranges hold scalar values");
-                    assert!(
-                        empty_encoder.unit(c.to_string().as_bytes(), 0),
-                        "{c:?} is taken alone on an empty map"
-                    );
+    let check_range_set = |ranges: &[RangeInclusive<u32>], outside_table: &[(u32, Out)]| -> usize {
+        let mut taken = 0;
+        for range in ranges {
+            for code in range.clone() {
+                let c = char::from_u32(code).expect("the ranges hold scalar values");
+                assert!(
+                    empty_encoder.unit(c.to_string().as_bytes(), 0),
+                    "{c:?} is taken alone on an empty map"
+                );
+                assert_eq!(
+                    map.normalize_string(&format!("a{c}a")),
+                    format!("<a>{}<a>", name(c)),
+                    "{c:?} is cut from a byte of ASCII on each side"
+                );
+                assert_eq!(
+                    map.normalize_string(&format!("\u{600}{c}{c}")),
+                    format!("<d8>{}", name(c)),
+                    "{c:?} is cut from itself and joins Prepend"
+                );
+                assert_eq!(
+                    map.normalize_string(&format!("\u{a9}\u{200d}{c}")),
+                    format!("<c2>{}", name(c)),
+                    "{c:?} is not Extended_Pictographic"
+                );
+                taken += 1;
+            }
+        }
+        let mut outside: Vec<u32> = ranges
+            .iter()
+            .flat_map(|range| [*range.start() - 1, *range.end() + 1])
+            .collect();
+        outside.sort_unstable();
+        outside.dedup();
+        let named: Vec<u32> = outside_table.iter().map(|&(code, _)| code).collect();
+        assert_eq!(
+            named, outside,
+            "outside table names every code point beside a range"
+        );
+        for &(code, why) in outside_table {
+            let c = char::from_u32(code).expect("a scalar value");
+            let bytes = c.to_string();
+            assert!(!empty_encoder.unit(bytes.as_bytes(), 0), "{c:?}");
+            let read = map.normalize_string(&format!("a{c}a"));
+            match why {
+                Out::Extend => assert_eq!(read, "<a><a>", "{c:?} joins the a before it"),
+                Out::Prepend => {
                     assert_eq!(
-                        map.normalize_string(&format!("a{c}a")),
-                        format!("<a>{}<a>", name(c)),
-                        "{c:?} is cut from a byte of ASCII on each side"
+                        read,
+                        format!("<a>{}", name(c)),
+                        "{c:?} joins the a after it"
                     );
+                }
+                Out::Control => {
+                    assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut");
                     assert_eq!(
                         map.normalize_string(&format!("\u{600}{c}{c}")),
-                        format!("<d8>{}", name(c)),
-                        "{c:?} is cut from itself and joins Prepend"
+                        format!("<d8>{}{}", name(c), name(c)),
+                        "{c:?} is Control and breaks after Prepend"
                     );
-                    if check_gb11 {
-                        assert_eq!(
-                            map.normalize_string(&format!("\u{a9}\u{200d}{c}")),
-                            format!("<c2>{}", name(c)),
-                            "{c:?} is not Extended_Pictographic"
-                        );
-                    }
-                    taken += 1;
                 }
-            }
-            let mut outside: Vec<u32> = ranges
-                .iter()
-                .flat_map(|range| [*range.start() - 1, *range.end() + 1])
-                .collect();
-            outside.sort_unstable();
-            outside.dedup();
-            let named: Vec<u32> = outside_table.iter().map(|&(code, _)| code).collect();
-            assert_eq!(
-                named, outside,
-                "outside table names every code point beside a range"
-            );
-            for &(code, why) in outside_table {
-                let c = char::from_u32(code).expect("a scalar value");
-                let bytes = c.to_string();
-                assert!(!empty_encoder.unit(bytes.as_bytes(), 0), "{c:?}");
-                let read = map.normalize_string(&format!("a{c}a"));
-                match why {
-                    Out::Extend => assert_eq!(read, "<a><a>", "{c:?} joins the a before it"),
-                    Out::Prepend => {
-                        assert_eq!(
-                            read,
-                            format!("<a>{}", name(c)),
-                            "{c:?} joins the a after it"
-                        );
-                    }
-                    Out::Control => {
-                        assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut");
-                        assert_eq!(
-                            map.normalize_string(&format!("\u{600}{c}{c}")),
-                            format!("<d8>{}{}", name(c), name(c)),
-                            "{c:?} is Control and breaks after Prepend"
-                        );
-                    }
-                    Out::Pictographic => {
-                        assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut");
-                        if check_gb11 {
-                            assert_eq!(
-                                map.normalize_string(&format!("\u{a9}\u{200d}{c}")),
-                                format!("<c2><e2>{}", name(c)),
-                                "{c:?} is Extended_Pictographic"
-                            );
-                        }
-                    }
-                    Out::Cut => assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut"),
+                Out::Pictographic => {
+                    assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut");
+                    assert_eq!(
+                        map.normalize_string(&format!("\u{a9}\u{200d}{c}")),
+                        format!("<c2><e2>{}", name(c)),
+                        "{c:?} is Extended_Pictographic"
+                    );
                 }
+                Out::Cut => assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut"),
             }
-            taken
-        };
-    assert_eq!(check_range_set(&ALONE, OUTSIDE, false), 28_451);
+        }
+        taken
+    };
+    assert_eq!(check_range_set(&ALONE, OUTSIDE), 28_451);
     assert_eq!(
-        check_range_set(super::TWO_BYTE_CANDIDATES, TWO_BYTE_OUTSIDE, true),
+        check_range_set(super::TWO_BYTE_CANDIDATES, TWO_BYTE_OUTSIDE),
         1_389
     );
-    assert_eq!(
-        check_range_set(super::PUNCT_CANDIDATES, PUNCT_OUTSIDE, true),
-        71
-    );
+    assert_eq!(check_range_set(super::PUNCT_CANDIDATES, PUNCT_OUTSIDE), 71);
 }
 
 #[test]
@@ -2265,11 +2256,11 @@ fn malformed_character_map(key: &str, replacement: &str, bad_offset: u32) -> Val
     json!(STANDARD.encode(raw))
 }
 
-/// A malformed precompiled character map whose candidate replacement offset
-/// points past the replacement blob or inside a multi-byte UTF-8 character
-/// returns `Declined` at construction instead of panicking, so the tokenizer
-/// loads through the fallback path and encodes ASCII input identically to the
-/// library; valid maps agree with `Precompiled::transform` across every probe.
+/// A malformed precompiled character map whose non-ASCII candidate replacement
+/// offset points past the replacement blob or inside a multi-byte UTF-8
+/// character declines to the fallback path so the tokenizer still loads and
+/// encodes text that does not touch the corrupt key; valid maps agree with
+/// `Precompiled::transform` across every probe.
 #[test]
 fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
     for (label, offset) in [("past blob", 999u32), ("mid character", 1u32)] {
@@ -2278,13 +2269,30 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
             malformed_character_map("\u{e9}", "\u{4e2d}", offset);
         let lib = library(&def);
         assert!(
-            UnigramEncoder::from_tokenizer(&*lib).is_err(),
-            "{label}: malformed map must return Declined instead of panicking"
+            matches!(
+                UnigramEncoder::from_tokenizer(&*lib),
+                Err(super::UnigramLoadError::Declined(_))
+            ),
+            "{label}: corrupt non-ASCII candidate must decline rather than error or panic at load"
         );
         let tok = HuggingFaceTokenizer::from_tokenizer(lib.clone());
         let got = tok.encode("a b", false).expect("fallback encodes ASCII");
         let want = lib.encode("a b", false).expect("library encodes ASCII");
         assert_eq!(got.token_ids(), want.get_ids(), "{label}: ASCII ids match");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&def).expect("json")).expect("write");
+        let from_file = HuggingFaceTokenizer::from_file(path.to_str().expect("utf8 path"))
+            .expect("corrupt non-ASCII key still loads from file");
+        assert_eq!(
+            from_file
+                .encode("a b", false)
+                .expect("file fallback encodes ASCII")
+                .token_ids(),
+            want.get_ids(),
+            "{label}: from_file ASCII ids match"
+        );
     }
 
     // Checked `Charsmap::transform` agrees with `Precompiled::transform` on
@@ -2315,5 +2323,204 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
                 );
             }
         }
+    }
+}
+
+/// A corrupt replacement offset on an ASCII key must fail at load rather than
+/// falling back and deferring a panic into request handling: fallible file and
+/// factory loaders return `Err`, and infallible `from_tokenizer` panics at load.
+#[test]
+fn corrupt_ascii_precompiled_map_fails_at_load() {
+    for (label, offset) in [("mid character", 1u32), ("past blob", 999u32)] {
+        let mut def = definition();
+        def["normalizer"]["precompiled_charsmap"] =
+            malformed_character_map("b", "\u{4e2d}", offset);
+        let lib = library(&def);
+        assert!(
+            matches!(
+                UnigramEncoder::from_tokenizer(&*lib),
+                Err(super::UnigramLoadError::CorruptCharsmap(_))
+            ),
+            "{label}: corrupt ASCII entry must report CorruptCharsmap"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&def).expect("json")).expect("write");
+        let path_str = path.to_str().expect("utf8 path");
+        let file_err = HuggingFaceTokenizer::from_file(path_str)
+            .err()
+            .expect("from_file must fail at load on corrupt ASCII charsmap");
+        assert!(
+            file_err.to_string().contains("precompiled character map"),
+            "{label}: error names precompiled character map: {file_err}"
+        );
+        assert!(
+            crate::create_tokenizer_from_file(path_str).is_err(),
+            "{label}: create_tokenizer_from_file must fail at load"
+        );
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = HuggingFaceTokenizer::from_tokenizer(lib);
+        }));
+        assert!(
+            panicked.is_err(),
+            "{label}: infallible from_tokenizer must panic at load"
+        );
+    }
+}
+
+/// A double-array trie walk that leaves the array returns an error from
+/// `Charsmap::unit` instead of indexing `trie_raw` out of bounds: an ASCII-
+/// reachable walk fails at load (`CorruptCharsmap` / `from_file` `Err` /
+/// `from_tokenizer` panic), while a non-ASCII-only walk declines and loads.
+#[test]
+fn precompiled_map_oob_trie_walk_fails_at_load() {
+    // One unit whose root offset (1) sends ASCII byte 2 to unit 3, past the
+    // single-unit array. `UnigramEncoder::from_tokenizer` must return
+    // `CorruptCharsmap` without panicking inside `Charsmap::unit`.
+    let mut def = definition();
+    def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode([4u8, 0, 0, 0, 0, 4, 0, 0]));
+    let lib = library(&def);
+    assert!(
+        matches!(
+            UnigramEncoder::from_tokenizer(&*lib),
+            Err(super::UnigramLoadError::CorruptCharsmap(_))
+        ),
+        "ASCII-reachable OOB trie walk must return CorruptCharsmap"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, serde_json::to_vec(&def).expect("json")).expect("write");
+    assert!(
+        HuggingFaceTokenizer::from_file(path.to_str().expect("utf8 path")).is_err(),
+        "from_file must return Err at load on ASCII-reachable OOB trie"
+    );
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = HuggingFaceTokenizer::from_tokenizer(lib);
+    }));
+    assert!(
+        panicked.is_err(),
+        "from_tokenizer must panic at load on ASCII-reachable OOB trie"
+    );
+
+    // 129 units: root offset 1 keeps every ASCII byte `0..128` in bounds
+    // (`1 ^ b <= 127 < 129`) with no match, while non-ASCII lead `0xC2`
+    // steps to `1 ^ 0xC2 = 195 >= 129`. Loads via fallback and encodes ASCII.
+    let mut raw = Vec::with_capacity(4 + 129 * 4);
+    raw.extend_from_slice(&(129u32 * 4).to_le_bytes());
+    raw.extend_from_slice(&(1u32 << 10).to_le_bytes());
+    raw.resize(4 + 129 * 4, 0);
+    let mut non_ascii_def = definition();
+    non_ascii_def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode(raw));
+    let non_ascii_lib = library(&non_ascii_def);
+    assert!(
+        matches!(
+            UnigramEncoder::from_tokenizer(&*non_ascii_lib),
+            Err(super::UnigramLoadError::Declined(_))
+        ),
+        "non-ASCII-only OOB trie walk must decline to fallback"
+    );
+    let tok = HuggingFaceTokenizer::from_tokenizer(non_ascii_lib.clone());
+    assert_eq!(
+        tok.encode("a b", false)
+            .expect("fallback encodes")
+            .token_ids(),
+        non_ascii_lib
+            .encode("a b", false)
+            .expect("lib encodes")
+            .get_ids()
+    );
+}
+
+/// Checks every NUL boundary of `Charsmap::transform`: a replacement blob
+/// without a trailing NUL (last byte non-NUL), a replacement whose terminating
+/// NUL sits at the last byte of the blob, and input chunks ending in NUL.
+#[test]
+fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
+    // 1. Replacement blob with NO trailing NUL (last byte is part of the
+    //    replacement text) across ASCII `kept`, two-byte, and General
+    //    Punctuation `Admitted::of` roads.
+    for (key, replacement, expect_same) in [
+        ("b", "xy", false),
+        ("b", "b", true),
+        ("\u{e9}", "xy", false),
+        ("\u{e9}", "\u{e9}", true),
+        ("\u{2014}", "xy", false),
+        ("\u{2014}", "\u{2014}", true),
+    ] {
+        let mut raw = STANDARD
+            .decode(character_map(&[(key, replacement)]))
+            .expect("valid base64");
+        assert_eq!(raw.pop(), Some(0), "builder ends replacement blob with NUL");
+        let charsmap_json = json!(STANDARD.encode(raw));
+        let (encoder, map) = with_map(&charsmap_json);
+        let checked = super::Charsmap::from_precompiled(&map).expect("unterminated blob parses");
+        assert_eq!(
+            checked.transform(key).expect("transform"),
+            Some(replacement),
+            "unterminated replacement for {key:?} must include its final byte"
+        );
+        assert_eq!(
+            checked.transform(key).expect("transform"),
+            map.transform(key)
+        );
+        if key == "b" {
+            assert_eq!(encoder.keeps(b'b'), expect_same);
+        } else if key == "\u{e9}" {
+            assert_eq!(encoder.admitted.keeps_two_byte(0xC3, 0xA9), expect_same);
+        } else {
+            assert_eq!(encoder.admitted.keeps_punct(0x80, 0x94), expect_same);
+        }
+    }
+
+    // 2. Replacement whose terminating NUL is the very last byte of `norm`
+    //    across ASCII `kept`, two-byte, and General Punctuation roads, plus
+    //    input chunks with NUL at the start or last byte (`"\0"`, `"\0b"`, `"b\0"`).
+    for (key, replacement, expect_same) in [
+        ("b", "b", true),
+        ("\u{e9}", "\u{e9}", true),
+        ("\u{2014}", "\u{2014}", true),
+    ] {
+        let map_json = json!(character_map(&[(key, replacement)]));
+        let (encoder, map) = with_map(&map_json);
+        let checked = super::Charsmap::from_precompiled(&map).expect("valid map");
+        assert_eq!(checked.norm.as_bytes().last(), Some(&0u8));
+        assert_eq!(checked.transform(key).expect("key"), Some(replacement));
+        assert_eq!(checked.transform(key).expect("key"), map.transform(key));
+        if key == "b" {
+            assert_eq!(encoder.keeps(b'b'), expect_same);
+        } else if key == "\u{e9}" {
+            assert_eq!(encoder.admitted.keeps_two_byte(0xC3, 0xA9), expect_same);
+        } else {
+            assert_eq!(encoder.admitted.keeps_punct(0x80, 0x94), expect_same);
+        }
+    }
+
+    let single = json!(character_map(&[("b", "xy")]));
+    let (encoder, map) = with_map(&single);
+    let checked = super::Charsmap::from_precompiled(&map).expect("valid map");
+    assert_eq!(checked.norm.as_bytes().last(), Some(&0u8));
+    assert_eq!(checked.transform("b").expect("b"), Some("xy"));
+    assert_eq!(checked.transform("\0").expect("nul"), None);
+    assert_eq!(checked.transform("\0b").expect("nul+b"), None);
+    assert_eq!(checked.transform("b\0").expect("b+nul"), Some("xy"));
+    assert_eq!(
+        checked.transform("b\0").expect("b+nul"),
+        map.transform("b\0")
+    );
+    assert!(!encoder.keeps(b'b'));
+
+    let mut def = definition();
+    def["normalizer"]["precompiled_charsmap"] = single;
+    let lib = library(&def);
+    let tok = HuggingFaceTokenizer::from_tokenizer(lib.clone());
+    for input in ["\0", "a\0", "b\0", "a b\0"] {
+        assert_eq!(
+            tok.encode(input, false).expect("crate encodes").token_ids(),
+            lib.encode(input, false).expect("lib encodes").get_ids(),
+            "encode parity with trailing NUL on {input:?}"
+        );
     }
 }
