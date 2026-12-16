@@ -854,8 +854,8 @@ const STARTED: Option<RequestProgress> = Some(RequestProgress {
     generated: false,
 });
 
-fn overflow_cancellations(rank: &mut RankAccounting, retention: KvRetention) {
-    for i in 0..=MAX_PENDING_ABORTS_PER_RANK {
+fn cancel_through(rank: &mut RankAccounting, retention: KvRetention, last: usize) {
+    for i in 0..=last {
         let id = format!("overflow-{i}");
         rank.reserve(&id, retention);
         let entry = rank.inflight.remove(&id).unwrap();
@@ -864,7 +864,7 @@ fn overflow_cancellations(rank: &mut RankAccounting, retention: KvRetention) {
         rank.mark_abort_queued(&id, rec, now);
         rank.mark_abort_admitted(&id, rec, now);
     }
-    assert!(rank.pending_id(&format!("overflow-{MAX_PENDING_ABORTS_PER_RANK}")));
+    assert!(rank.pending_id(&format!("overflow-{last}")));
 }
 
 /// A fresh connection can prove idle, but an unknown finish cannot overrule a busy rank.
@@ -931,47 +931,53 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     client.abort(&engine, "later").await.unwrap();
     assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
 
-    // A zero sampled before an overflowed prefill finishes cannot unpin it.
-    overflow_cancellations(
-        client.inner.routing.lock().ranks.get_mut(&0).unwrap(),
-        KvRetention {
-            on_finish: true,
-            ..PLAIN
-        },
-    );
-    assert_eq!(report(1, None, 0.0).active_kv_usage, None);
+    // Draining all named keys must not release the 513th cancellation.
+    let prefill = KvRetention {
+        on_finish: true,
+        ..PLAIN
+    };
+    let saturate = |last| {
+        cancel_through(
+            client.inner.routing.lock().ranks.get_mut(&0).unwrap(),
+            prefill,
+            last,
+        );
+    };
+    saturate(MAX_PENDING_ABORTS_PER_RANK);
+    for i in 0..MAX_PENDING_ABORTS_PER_RANK {
+        report(0, Some(&format!("overflow-{i}")), 0.0);
+    }
+    assert_eq!(report(0, None, 0.0).active_kv_usage, None);
     let overflow = format!("overflow-{MAX_PENDING_ABORTS_PER_RANK}");
-    let finish = |normal| {
+    assert!(client.inner.routing.lock().ranks[&0].pending_id(&overflow));
+    let finish = |id: &str, normal| {
         client.inner.release_finished(
             BatchAccounting {
                 engine_index: 0,
                 held: true,
-                batch_retains_kv: false,
                 raw_counts: None,
                 received_at: Instant::now(),
             },
-            [(overflow.as_str(), normal)],
+            [(id, normal, false)],
             [],
         );
     };
-    finish(true);
+    finish(&overflow, true);
     let _next = client.submit(request_for("next", 0)).await.unwrap();
     assert_eq!(report(0, Some("next"), 0.5).active_kv_usage, None);
     assert!(client.inner.routing.lock().ranks[&0].is_pending_aborts_empty());
+    assert!(client.inner.routing.lock().ranks[&0].pending_id(&overflow));
     assert_eq!(report(0, None, 0.0).active_kv_usage, Some(0.0));
 
-    // The same overflow with a failed terminal must not create a pin later.
-    overflow_cancellations(
-        client.inner.routing.lock().ranks.get_mut(&0).unwrap(),
-        KvRetention {
-            on_finish: true,
-            ..PLAIN
-        },
-    );
-    finish(false);
-    for i in 0..MAX_PENDING_ABORTS_PER_RANK {
-        report(0, Some(&format!("overflow-{i}")), 0.0);
-    }
+    assert!(!client.inner.routing.lock().ranks[&0].pending_id(&overflow));
+
+    // Exact key 257 supplies ordering evidence for the first 256. Keep
+    // occupancy positive so the test cannot clear an erroneous pin.
+    saturate(256);
+    finish("overflow-256", false);
+    assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
+    saturate(256);
+    observe_request(&client, "overflow-256", false);
     assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
     let _after = client.submit(request_for("after", 0)).await.unwrap();
     assert_eq!(report(0, Some("after"), 0.5).active_kv_usage, Some(0.0));
@@ -1563,11 +1569,14 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
     .await;
     // Submit an ordinary (non-transfer) request reusing the same request ID.
     let mut reused = client.submit(request_for("reused-id", 0)).await.unwrap();
-    engines[0].recv_request().await.unwrap();
+    let EngineInbound::Add(retry) = engines[0].recv().await.unwrap() else {
+        panic!("expected retry")
+    };
+    assert_ne!(retry.request_id, "reused-id");
     let reused_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
         outputs: vec![EngineCoreOutput {
-            request_id: "reused-id".into(),
+            request_id: retry.request_id.into(),
             new_token_ids: vec![5],
             finish_reason: Some(EngineCoreFinishReason::Stop),
             ..Default::default()
@@ -2070,11 +2079,30 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         stream: true,
         ..SglangGenerateReq::default()
     });
-    // Another rank's overflow must not reject a fresh external encoder id.
-    overflow_cancellations(
+    // A filter-only hit means backpressure, not an exact duplicate.
+    cancel_through(
         sg_client.inner.routing.lock().ranks.entry(1).or_default(),
         PLAIN,
+        MAX_PENDING_ABORTS_PER_RANK,
     );
+    let original = {
+        let mut routing = sg_client.inner.routing.lock();
+        let rank = routing.ranks.get_mut(&1).unwrap();
+        std::mem::replace(&mut rank.overflow_ids.words, vec![u64::MAX; 1024])
+    };
+    assert!(matches!(
+        sg_client.submit(sg_req.clone()).await,
+        Err(Error::CancellationCapacity)
+    ));
+    sg_client
+        .inner
+        .routing
+        .lock()
+        .ranks
+        .get_mut(&1)
+        .unwrap()
+        .overflow_ids
+        .words = original;
     let sg_aborted = sg_client.submit(sg_req.clone()).await.unwrap();
     sg_engine.recv_request().await.unwrap();
     drop(sg_aborted);
@@ -2113,7 +2141,6 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         BatchAccounting {
             engine_index: 0,
             held: true,
-            batch_retains_kv: false,
             raw_counts: Some((0, 0)),
             received_at: base + Duration::from_millis(59),
         },
@@ -2132,7 +2159,6 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         BatchAccounting {
             engine_index: 0,
             held: true,
-            batch_retains_kv: false,
             raw_counts: Some((0, 0)),
             received_at: base + Duration::from_millis(61),
         },
@@ -2535,8 +2561,19 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         .ranks
         .get_mut(&0)
         .unwrap()
-        .fenced_ids = vec![u64::MAX; 1024];
+        .overflow_ids
+        .words = vec![u64::MAX; 1024];
     let retry = client.submit(request_for("dup-x", 0)).await.unwrap();
+    client
+        .inner
+        .routing
+        .lock()
+        .ranks
+        .get_mut(&0)
+        .unwrap()
+        .overflow_ids
+        .words
+        .clear();
     let EngineInbound::Add(req) = engines[0].recv().await.unwrap() else {
         panic!("expected retry")
     };
@@ -2616,7 +2653,6 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         BatchAccounting {
             engine_index: 0,
             held: true,
-            batch_retains_kv: false,
             raw_counts: None,
             received_at: Instant::now(),
         },
@@ -2789,9 +2825,12 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     )
     .await;
     assert_eq!(reconciled_z.active_kv_usage, Some(0.0));
-    // Submit ordinary `ovf-z`, then overflow `pending_aborts` with 257 other IDs.
+    // Submit ordinary `ovf-z`, then overflow `pending_aborts` with unrelated ids.
     let mut plain_z = client.submit(request_for("ovf-z", 0)).await.unwrap();
-    engines[0].recv_request().await.unwrap();
+    let EngineInbound::Add(retry) = engines[0].recv().await.unwrap() else {
+        panic!("expected retry")
+    };
+    assert_ne!(retry.request_id, "ovf-z");
     for i in 0..=MAX_PENDING_ABORTS_PER_RANK {
         let id = format!("unrelated-{i}");
         let (_, seq) = client.inner.select_engine(Some(0), &id, PLAIN).unwrap();
@@ -2804,7 +2843,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     let plain_z_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
         outputs: vec![EngineCoreOutput {
-            request_id: "ovf-z".into(),
+            request_id: retry.request_id.into(),
             new_token_ids: vec![11],
             finish_reason: Some(EngineCoreFinishReason::Stop),
             ..Default::default()
@@ -3257,6 +3296,10 @@ async fn persistent_decode_errors_fail_inflight_requests() {
         .unwrap();
     engine.recv_request().await.unwrap();
 
+    let mut parked = Box::pin(client.submit(request_for("parked", 0)));
+    assert!(parked.as_mut().now_or_never().is_none());
+    engine.recv_request().await.unwrap();
+
     // One bad message is tolerated; a run of them is a schema mismatch the
     // client cannot recover from, so the request fails instead of hanging.
     for _ in 0..MAX_CONSECUTIVE_DECODE_ERRORS {
@@ -3268,6 +3311,11 @@ async fn persistent_decode_errors_fail_inflight_requests() {
 
     let result = stream.next().await.expect("an error item");
     assert!(matches!(result, Err(Error::Shared(_))), "{result:?}");
+    drop(parked);
+    assert!(
+        matches!(tokio::time::timeout(TIMEOUT, engine.recv()).await.unwrap().unwrap(),
+        EngineInbound::Abort(ids) if ids == ["parked"])
+    );
 }
 
 #[tokio::test]

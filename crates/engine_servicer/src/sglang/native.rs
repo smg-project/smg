@@ -460,6 +460,7 @@ pub(crate) fn definitely_unsubmitted(error: &Status) -> bool {
                     | engine_zmq_client::Error::ClientClosed { .. }
                     | engine_zmq_client::Error::DuplicateRequestId { .. }
                     | engine_zmq_client::Error::CancellationPending { .. }
+                    | engine_zmq_client::Error::CancellationCapacity
                     | engine_zmq_client::Error::InvalidDataParallelRank { .. }
                     | engine_zmq_client::Error::Encode { .. }
                     | engine_zmq_client::Error::WireLayoutMismatch { .. }

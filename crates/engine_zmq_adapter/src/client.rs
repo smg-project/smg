@@ -2516,6 +2516,7 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
         | Error::Transport(_)
         | Error::ClientClosed { .. }
         | Error::CancellationPending { .. }
+        | Error::CancellationCapacity
         | Error::EngineInputBlocked { .. }
         | Error::EngineInputFull { .. }
         | Error::EngineInputBytesFull { .. }
