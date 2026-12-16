@@ -14,8 +14,8 @@
 //!
 //! The same pass checks each loaded model's thinking switch ([`thinking_switch`]): one user
 //! turn with the switch on, off and absent, rendered as the gateway renders it, must leave the
-//! prompt where the gateway's reasoning parser starts. Unlisted disagreements and stale entries
-//! in [`KNOWN_THINKING_DIFFERENCES`] fail the run.
+//! prompt where the gateway's thinking switch says the model starts. Unlisted disagreements and
+//! stale entries in [`KNOWN_THINKING_DIFFERENCES`] fail the run.
 //!
 //! The test prints the path to `bellwether_render_parity.txt` under `BELLWETHER_REPORT_DIR`
 //! (default `target/tmp`). The report includes set counts, differences with any listed reasons,
@@ -924,7 +924,7 @@ impl Report {
             .collect();
         if !unexpected.is_empty() {
             failures.push(format!(
-                "thinking requests whose prompt and parser disagree, not listed in \
+                "thinking requests whose prompt and thinking switch disagree, not listed in \
                  KNOWN_THINKING_DIFFERENCES: {}:\n{}",
                 unexpected.len(),
                 unexpected.join("\n")
@@ -1549,8 +1549,8 @@ fn window(text: &str, at: usize) -> &str {
 /// The one user turn of every request of the thinking check.
 const THINKING_TURN: &str = "What is 2 + 2?";
 
-/// One thinking request's prompt and whether the parser starts in reasoning on it, or why the
-/// request did not render ([`ask_thinking`]).
+/// One thinking request's prompt and whether the gateway's thinking switch is on for it, or why
+/// the request did not render ([`ask_thinking`]).
 type Asked = Result<(String, bool), String>;
 
 /// What the thinking check found for one model ([`thinking_switch`]).
@@ -1571,23 +1571,25 @@ struct Thinking {
 }
 
 /// Ask each of the model's thinking requests ([`thinking_requests`]) as the gateway does: the
-/// prompt `process_chat_messages` renders, and where the reasoning parser starts on it
-/// (`chat_reasoning_starts_in_rendered_prefill`, the gateway's thinking resolution). The two
-/// disagree where:
-/// - requests that render one prompt start the parser apart. The prompt's first request in this
+/// prompt `process_chat_messages` renders, and the gateway's thinking switch for it
+/// (`chat_reasoning_starts_in_rendered_prefill`, the gateway's thinking resolution). The switch
+/// is where the reasoning parser starts unless a Symphony table's replay of the prompt decides:
+/// a table that reads a closed think block overrides it, and this check does not replay.
+/// The two disagree where:
+/// - requests that render one prompt read the switch apart. The prompt's first request in this
 ///   order sets its reading: a request that sets the model's own key ([`key_requests`]), whose
-///   value a template follows wherever it is given and the parser reads as given; then the one
+///   value a template follows wherever it is given and the switch reads as given; then the one
 ///   that sets no switch; then the rest, in their order;
-/// - a generation prompt leaves `<think>` open ([`think_after_turn`]) and the parser starts
-///   outside reasoning;
-/// - a generation prompt closes the think block and the parser starts in reasoning;
-/// - a model whose parser reads no switch (no default, `ThinkingToggle::None`: the parser
-///   follows the template's prefill alone) starts the parser in reasoning on a prompt that
-///   leaves no `<think>` open.
+/// - a generation prompt leaves `<think>` open ([`think_after_turn`]) and the switch is off;
+/// - a generation prompt closes the think block and the switch is on;
+/// - a model whose switch reads no request (no default, `ThinkingToggle::None`: it follows the
+///   template's prefill alone) has it on for a prompt that leaves no `<think>` open.
 ///
-/// The parser in reasoning on a generation prompt with no think tag at all is no disagreement
-/// where the parser reads a switch: Qwen3's templates open nothing with thinking on, and the
-/// model writes `<think>` itself.
+/// The switch on for a generation prompt with no think tag at all is no disagreement where it
+/// reads the request: Qwen3's templates open nothing with thinking on, and the model writes
+/// `<think>` itself. The tag rules apply only where the turn's text is found in the prompt, so
+/// that the generation prompt is known; a template that rewrites the turn is held to the first
+/// rule alone.
 fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
     let asked: Vec<(String, Asked)> = thinking_requests(tok)
         .into_iter()
@@ -1609,13 +1611,7 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
     let mut order: Vec<usize> = (0..asked.len()).collect();
     order.sort_by_key(|&at| (rank(&asked[at].0), at));
     let switchless = tok.thinking_toggle() == ThinkingToggle::None;
-    let starts = |reasoning: bool| {
-        if reasoning {
-            "in reasoning"
-        } else {
-            "outside reasoning"
-        }
-    };
+    let reads = |on: bool| if on { "on" } else { "off" };
     // Each prompt's number for the report, in the order its first request is listed.
     let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
     for (_, outcome) in &asked {
@@ -1637,26 +1633,25 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
             .or_insert((name.as_str(), *reasoning));
         if first_reasoning != *reasoning {
             why.push(format!(
-                "renders the prompt of {first_name}, which starts the parser {}, but starts it {}",
-                starts(first_reasoning),
-                starts(*reasoning)
+                "renders the prompt of {first_name}, for which the gateway's thinking switch is \
+                 {}, but is {}",
+                reads(first_reasoning),
+                reads(*reasoning)
             ));
         }
-        let think = think_after_turn(prompt);
-        if think == Some(true) && !reasoning {
-            why.push(
-                "the prompt leaves <think> open, but the parser starts outside reasoning".into(),
-            );
-        } else if think == Some(false) && *reasoning {
-            why.push(
-                "the prompt closes the think block, but the parser starts in reasoning".into(),
-            );
-        } else if switchless && *reasoning && think.is_none() {
-            why.push(
-                "the parser reads no switch and starts in reasoning, but the prompt leaves no \
-                 <think> open"
+        match (think_after_turn(prompt), *reasoning) {
+            (Some(Think::Open), false) => why.push(
+                "the prompt leaves <think> open, but the gateway's thinking switch is off".into(),
+            ),
+            (Some(Think::Closed), true) => why.push(
+                "the prompt closes the think block, but the gateway's thinking switch is on".into(),
+            ),
+            (Some(Think::Untagged), true) if switchless => why.push(
+                "the gateway's thinking switch reads no request and is on, but the prompt leaves \
+                 no <think> open"
                     .into(),
-            );
+            ),
+            _ => {}
         }
         if !why.is_empty() {
             differences.push((format!("{slug}/thinking/{name}"), why.join("; ")));
@@ -1677,9 +1672,9 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
     for (name, outcome) in &asked {
         match outcome {
             Ok((prompt, reasoning)) => lines.push_str(&format!(
-                "  thinking {name}: prompt {}, parser starts {}\n",
+                "  thinking {name}: prompt {}, switch {}\n",
                 numbers[prompt.as_str()],
-                starts(*reasoning)
+                reads(*reasoning)
             )),
             Err(why) => {
                 unrendered += 1;
@@ -1764,8 +1759,8 @@ fn key_requests(tok: &dyn Tokenizer) -> Vec<String> {
     }
 }
 
-/// The prompt one thinking request renders and whether the reasoning parser starts in reasoning
-/// on it, as the gateway prepares a chat request (see [`render`]).
+/// The prompt one thinking request renders and whether the gateway's thinking switch is on for
+/// it, as the gateway prepares a chat request (see [`render`]).
 fn ask_thinking(tok: &dyn Tokenizer, model: &str, fields: &Value) -> Asked {
     let mut body = json!({"messages": [{"role": "user", "content": THINKING_TURN}]});
     if let (Some(body), Some(fields)) = (body.as_object_mut(), fields.as_object()) {
@@ -1806,21 +1801,34 @@ fn switch_of(tok: &dyn Tokenizer) -> String {
     format!("thinking switch {} ({})", key.as_kwarg(), traits.join(", "))
 }
 
+/// Where a generation prompt leaves the think block ([`think_after_turn`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Think {
+    /// Its last `<think>` after its last `</think>`: the test the tokenizer gives a generation
+    /// prompt's text.
+    Open,
+    /// A `</think>` after its last `<think>`, or a `</think>` alone, as DeepSeek V3.1's off
+    /// prompt writes it.
+    Closed,
+    /// No think tag at all: Qwen3's on prompt.
+    Untagged,
+}
+
 /// Where the generation prompt of `prompt`, the text after its one turn ([`THINKING_TURN`]),
-/// leaves the think block: `Some(true)` open (its last `<think>` after its last `</think>`, the
-/// test the tokenizer gives a generation prompt's text), `Some(false)` closed (a `</think>`
-/// after its last `<think>`, or a `</think>` alone, as DeepSeek V3.1's off prompt writes it),
-/// `None` with no think tag (Qwen3's on prompt). A system preamble that names `<think>` is not
-/// read.
-fn think_after_turn(prompt: &str) -> Option<bool> {
-    let generation = prompt
-        .rfind(THINKING_TURN)
-        .map_or(prompt, |at| &prompt[at + THINKING_TURN.len()..]);
-    match (generation.rfind("<think>"), generation.rfind("</think>")) {
-        (None, None) => None,
-        (Some(open), Some(close)) => Some(open > close),
-        (open, _) => Some(open.is_some()),
-    }
+/// leaves the think block; `None` where the turn's text is not in the prompt (a template that
+/// rewrites it), so the generation prompt is not known. A system preamble that names `<think>`
+/// is not read.
+fn think_after_turn(prompt: &str) -> Option<Think> {
+    let at = prompt.rfind(THINKING_TURN)?;
+    let generation = &prompt[at + THINKING_TURN.len()..];
+    Some(
+        match (generation.rfind("<think>"), generation.rfind("</think>")) {
+            (Some(open), Some(close)) if open > close => Think::Open,
+            (Some(_), None) => Think::Open,
+            (None, None) => Think::Untagged,
+            _ => Think::Closed,
+        },
+    )
 }
 
 /// Up to the last 60 bytes of `prompt`, rounded outward to a UTF-8 boundary.
@@ -2889,10 +2897,11 @@ fn templated(template: &str) -> Result<(tempfile::TempDir, Arc<dyn Tokenizer>), 
 
 /// A template keyed on `enable_thinking` that follows `thinking` where its key is not given
 /// agrees with the parser on every request. One that opens `<think>` whatever its `thinking`
-/// switch says disagrees wherever the parser starts outside reasoning, and one whose second
-/// boolean closes the think block disagrees where the parser starts in reasoning on it.
+/// switch says disagrees wherever the switch is off, and one whose second boolean closes the
+/// think block disagrees where the switch is on for it. A template that rewrites the turn is
+/// held to the same-prompt rule alone.
 #[test]
-fn the_thinking_check_holds_each_prompt_to_where_the_parser_starts() {
+fn the_thinking_check_holds_each_prompt_to_the_gateway_s_thinking_switch() {
     let turns = "{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}";
     let (_dir, alias) = templated(&format!(
         "{turns}{{%- set thinking = thinking | default(true) -%}}\
@@ -2943,14 +2952,14 @@ fn the_thinking_check_holds_each_prompt_to_where_the_parser_starts() {
     );
     assert!(
         checked.differences.iter().all(|(_, why)| why
-            == "the prompt leaves <think> open, but the parser starts outside reasoning"),
+            == "the prompt leaves <think> open, but the gateway's thinking switch is off"),
         "{:?}",
         checked.differences
     );
 
     // An `enable_thinking` that switches the template and loses to its `thinking` key, but
     // closes the think block where the key's off prompt has no tag, is no alias: the parser
-    // reads none, takes the default (on), and starts in reasoning on a closed prompt.
+    // reads none, takes the default (on), and is on for a closed prompt.
     let (_dir, closes) = templated(&format!(
         "{turns}{{%- if add_generation_prompt -%}}<A>\
          {{%- if thinking is defined -%}}{{%- if thinking -%}}<think>{{%- endif -%}}\
@@ -2964,16 +2973,34 @@ fn the_thinking_check_holds_each_prompt_to_where_the_parser_starts() {
         checked.differences,
         [(
             "m/thinking/enable_thinking-off".to_string(),
-            "the prompt closes the think block, but the parser starts in reasoning".to_string()
+            "the prompt closes the think block, but the gateway's thinking switch is on"
+                .to_string()
         )],
         "{}",
         checked.lines
     );
+
+    // A template that rewrites the turn (here, lowercased) leaves its generation prompt unknown,
+    // so a preamble that names a closed think block is not read as the prompt's state.
+    let (_dir, rewritten) = templated(
+        "Write your thoughts in <think></think> first.\
+         {%- for m in messages -%}<U>{{ m.content | lower }}{%- endfor -%}\
+         {%- if add_generation_prompt -%}<A>\
+         {%- if enable_thinking is defined and not enable_thinking -%}<think></think>{%- endif -%}\
+         {%- endif -%}",
+    )
+    .unwrap();
+    let checked = thinking_switch(rewritten.as_ref(), "m", "org/m");
+    assert_eq!(
+        checked.switch,
+        "thinking switch enable_thinking (on by default)"
+    );
+    assert_eq!(checked.differences, Vec::new(), "{}", checked.lines);
 }
 
-/// Requests that render one prompt start the parser alike, the key's own request setting the
-/// reading; a model with no switch starts it in reasoning only on a prompt that leaves `<think>`
-/// open. A disagreement fails the run unless listed, and a listed entry that covers no
+/// Requests that render one prompt read the gateway's thinking switch alike, the key's own
+/// request setting the reading; a switch that reads no request is on only for a prompt that
+/// leaves `<think>` open. A disagreement fails the run unless listed, and a listed entry that covers no
 /// disagreement or no request asked fails it too.
 #[test]
 fn a_thinking_disagreement_fails_the_run_unless_listed_and_a_stale_entry_fails_it() {
@@ -3020,12 +3047,12 @@ fn a_thinking_disagreement_fails_the_run_unless_listed_and_a_stale_entry_fails_i
     assert_eq!(
         failures,
         [
-            "thinking requests whose prompt and parser disagree, not listed in \
+            "thinking requests whose prompt and thinking switch disagree, not listed in \
              KNOWN_THINKING_DIFFERENCES: 2:\n\
-             m/thinking/enable_thinking-off: renders the prompt of enable_thinking-on, which \
-             starts the parser in reasoning, but starts it outside reasoning\n\
-             m/thinking/thinking.type-disabled: renders the prompt of enable_thinking-on, which \
-             starts the parser in reasoning, but starts it outside reasoning"
+             m/thinking/enable_thinking-off: renders the prompt of enable_thinking-on, for which \
+             the gateway's thinking switch is on, but is off\n\
+             m/thinking/thinking.type-disabled: renders the prompt of enable_thinking-on, for \
+             which the gateway's thinking switch is on, but is off"
         ],
         "{stdout}"
     );
@@ -3058,7 +3085,7 @@ fn a_thinking_disagreement_fails_the_run_unless_listed_and_a_stale_entry_fails_i
         ]
     );
 
-    // A model whose parser reads no switch, whose tokenizer says its prompt opens a think block
+    // A switch that reads no request, from a tokenizer that says its prompt opens a think block
     // that the prompt does not open.
     let said_open = MockTokenizer::new().with_prefill_opens_think_block(true);
     let checked = thinking_switch(&said_open, "m", model);
@@ -3070,8 +3097,8 @@ fn a_thinking_disagreement_fails_the_run_unless_listed_and_a_stale_entry_fails_i
     );
     assert!(
         checked.differences.iter().all(|(_, why)| why
-            == "the parser reads no switch and starts in reasoning, but the prompt leaves no \
-                <think> open"),
+            == "the gateway's thinking switch reads no request and is on, but the prompt leaves \
+                no <think> open"),
         "{:?}",
         checked.differences
     );
