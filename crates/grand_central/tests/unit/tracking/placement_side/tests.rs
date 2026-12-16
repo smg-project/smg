@@ -1683,3 +1683,30 @@ fn the_readers_of_a_shared_end_each_add_their_part() {
     assert_eq!((heard.tokens_in, heard.tokens_out), (13, 9));
     assert_eq!((heard.status, heard.class), (200, TransportClass::Ok));
 }
+
+/// A sibling still open behind another reader's failure can still state its first-token time.
+#[test]
+fn a_shared_ends_time_to_a_first_token_stands_behind_a_siblings_failure() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::tracking::{RequestEnd, SharedEnd};
+
+    let host = Host::of_singles();
+    let mut side = host.single();
+    side.sent();
+    let worker = Arc::clone(&host.workers[0]);
+    let guard = WorkerLoadGuard::with_key(worker, None).keeping(Box::new(side));
+    let shared = SharedEnd::among(RequestEnd::of(&guard));
+    let (first, second) = (shared.reader(), shared.reader());
+    let end = first.take(true);
+    end.report(500, || true);
+    second.state_ttft(Duration::from_micros(1500));
+    assert!(second.take(false).is_empty());
+    shared.state_ttft(Duration::from_micros(200));
+    drop((end, guard));
+    let heard = one_end(&host);
+    assert_eq!(
+        (heard.class, heard.status, heard.ttft_micros),
+        (TransportClass::ServerError, 500, 1500)
+    );
+}
