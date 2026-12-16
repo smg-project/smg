@@ -1284,6 +1284,42 @@ DEFAULT_REASONING_EFFORT = "high""#;
         );
     }
 
+    /// A V4 checkpoint that ships a chat template walking a message's
+    /// content parts renders with the V4 encoder under `auto`, and the
+    /// encoder reads a message's content as one string: the tokenizer
+    /// answers the string format, so the gateway joins the text parts
+    /// before the render instead of handing the encoder a list it reads as
+    /// no text. Under `template` the template's own format answers.
+    #[test]
+    fn a_v4_checkpoint_with_a_parts_template_answers_the_encoders_string_format() {
+        use llm_tokenizer::traits::ChatRenderer;
+        let (tmp, tok) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}",
+        )
+        .unwrap();
+        let mut tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        assert_eq!(
+            tokenizer.chat_template_content_format(),
+            ChatTemplateContentFormat::String
+        );
+        for has_tools in [false, true] {
+            assert_eq!(
+                tokenizer.chat_template_content_format_for_request(has_tools),
+                ChatTemplateContentFormat::String,
+                "{has_tools}"
+            );
+        }
+        tokenizer
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap();
+        assert_eq!(
+            tokenizer.chat_template_content_format(),
+            ChatTemplateContentFormat::OpenAI
+        );
+    }
+
     #[test]
     fn deepseek_profile_thinking_matches_both_native_renderers() {
         use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};

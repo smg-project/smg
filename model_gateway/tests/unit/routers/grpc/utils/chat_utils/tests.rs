@@ -5524,3 +5524,48 @@ fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker
         &[("made", true), ("owned descriptions", false)],
     );
 }
+
+/// A DeepSeek V4 checkpoint whose chat template walks a message's content
+/// parts renders with the V4 encoder under `auto`, which reads one string
+/// per message: a user message sent as text parts keeps its text in the
+/// prompt.
+#[test]
+fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"chat_template":
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}"})
+        .to_string(),
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Hello"},
+            {"type": "text", "text": "there"}
+        ]}]
+    }))
+    .unwrap();
+    let text = process_chat_messages(&request, tok.as_ref(), None)
+        .unwrap()
+        .text;
+    assert!(
+        text.contains("<\u{FF5C}User\u{FF5C}>Hello\nthere<\u{FF5C}Assistant\u{FF5C}>"),
+        "{text:?}"
+    );
+}
