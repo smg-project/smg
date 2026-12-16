@@ -475,6 +475,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
                 },
             );
         Self {
+            is_placeholder: load.is_placeholder,
             dp_rank: load.dp_rank,
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
@@ -666,6 +667,7 @@ mod load_conversion_tests {
             version: "dsv4-engine/0.1.0".to_owned(),
             dp_rank_count: 1,
             loads: vec![tokenspeed_proto::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank: 0,
                 num_running_reqs: 3,
                 num_waiting_reqs: 2,

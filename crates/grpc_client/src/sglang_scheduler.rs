@@ -664,6 +664,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             // ranks, not which worker they came from.
             worker: None,
             worker_type: None,
+            is_placeholder: load.is_placeholder,
             dp_rank: load.dp_rank,
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,

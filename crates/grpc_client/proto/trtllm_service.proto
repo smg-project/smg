@@ -542,6 +542,9 @@ message SchedulerLoad {
   int32 num_waiting_uncached_tokens = 12;
   // Computed input tokens per active prefill second; absent if unknown or stale.
   optional double prefill_throughput = 13;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
 }
 
 // ============================================================================

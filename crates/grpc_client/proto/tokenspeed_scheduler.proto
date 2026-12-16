@@ -438,6 +438,9 @@ message SchedulerLoad {
   // about that value. A value's age_ms is its sample's age as the answer is
   // made. An old worker's answer has no list and states no value.
   repeated smg.grpc.common.NamedValue values = 24;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
 }
 
 message MemoryMetrics {

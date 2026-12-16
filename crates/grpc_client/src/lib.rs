@@ -628,6 +628,7 @@ macro_rules! impl_rank_load_conversions {
         impl From<$proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
             fn from(load: $proto::SchedulerLoad) -> Self {
                 Self {
+                    is_placeholder: load.is_placeholder,
                     dp_rank: load.dp_rank,
                     num_running_reqs: load.num_running_reqs,
                     num_waiting_reqs: load.num_waiting_reqs,

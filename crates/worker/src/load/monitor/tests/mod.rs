@@ -5777,7 +5777,7 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
     );
 
     // 11. Stale `Some(0)` placeholder within 20 ms after a 0/0 retraction
-    // remains `RowWidth::Placeholder` (`1/2`, `!lists_every_rank()`).
+    // remains a placeholder (`1/2`, `!lists_every_rank()`).
     let w_stale_ph = grpc_worker("grpc://stale-placeholder-retract:9000", None);
     registry.register(Arc::clone(&w_stale_ph)).unwrap();
     let ts0 = Instant::now();
@@ -5874,7 +5874,7 @@ async fn rank_width_rejects_omitted_legacy_rows_across_a_swap() {
 /// Both an attested contradiction and an untrusted fallback can imply two ranks.
 #[tokio::test]
 async fn rank_width_fresh_pushes_retire_a_union_floor() {
-    for unverified in [true, false] {
+    for (unverified, push_first) in [(true, true), (false, true), (true, false)] {
         let (registry, monitor) = build_monitor();
         let w = grpc_worker("grpc://union-floor:9000", None);
         registry.register(Arc::clone(&w)).unwrap();
@@ -5884,8 +5884,10 @@ async fn rank_width_fresh_pushes_retire_a_union_floor() {
         } else {
             pushed(1)
         };
-        monitor.apply_pushed_load(&w, 1, &record, t);
-        monitor.flush_pushed();
+        if push_first {
+            monitor.apply_pushed_load(&w, 1, &record, t);
+            monitor.flush_pushed();
+        }
         let asked = t + Duration::from_secs(1);
         monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0)], 1, unverified), asked);
         for (delay, expected) in [(1, None), (3, Some(1))] {
@@ -5908,31 +5910,51 @@ async fn rank_width_fresh_pushes_retire_a_union_floor() {
 /// A legacy push inherits a positive width even if that width arrived out of order.
 #[tokio::test]
 async fn rank_width_keeps_explicit_evidence_after_poll_start() {
-    for reordered in [false, true] {
+    for (prior, width) in [
+        (None, 2),
+        (Some(0), 2),
+        (Some(2), 2),
+        (Some(2), 1),
+        (Some(4), 2),
+    ] {
         let (registry, monitor) = build_monitor();
         let w = grpc_worker("grpc://racing-width:9000", None);
         registry.register(Arc::clone(&w)).unwrap();
         let asked = Instant::now();
         let at = |ms| asked + Duration::from_millis(ms) + PUSHED_ONE_WAY_MARGIN;
-        if reordered {
+        if let Some(prev) = prior {
+            if prev > 0 {
+                monitor.apply_pushed_load(
+                    &w,
+                    0,
+                    &pushed(1).dp_rank_count(prev),
+                    asked - Duration::from_secs(1),
+                );
+            }
             monitor.apply_pushed_load(&w, 0, &pushed(0).dp_rank_count(0), at(40));
         }
         let explicit = PushedRecord {
             age: Duration::from_millis(20),
-            ..pushed(1).dp_rank_count(2)
+            ..pushed(1).dp_rank_count(width)
         };
         monitor.apply_pushed_load(&w, 0, &explicit, at(50));
         monitor.apply_pushed_load(&w, 0, &pushed(1), at(60));
         polled_at(&monitor, &w, asked, poll_response(&[(0, 1000)], 1, false));
-        let report = published_report(&monitor, w.url());
-        assert_eq!(report.dp_rank_count, 2, "reordered={reordered}");
-        assert_eq!(report.verified_dp_rank_count(), None);
+        for step in 0..=1 {
+            if step == 1 {
+                monitor.apply_pushed_load(&w, 0, &pushed(1), at(100));
+                monitor.flush_pushed();
+            }
+            let report = published_report(&monitor, w.url());
+            assert_eq!(report.dp_rank_count, width as i32, "prior={prior:?}");
+            assert_eq!(report.verified_dp_rank_count(), (width == 1).then_some(1));
+        }
     }
 }
 
-/// An idle poll-only rank remains unresolved across identical fallback polls.
+/// An idle poll-only rank stays partial until the servicer clears its marker.
 #[tokio::test]
-async fn rank_width_repeated_fallback_waits_for_poll_only_activity() {
+async fn rank_width_repeated_fallback_waits_for_poll_only_snapshot() {
     let (registry, monitor) = build_monitor();
     let w = grpc_worker("grpc://poll-only-placeholder:9000", None);
     registry.register(Arc::clone(&w)).unwrap();
@@ -5942,7 +5964,7 @@ async fn rank_width_repeated_fallback_waits_for_poll_only_activity() {
     let mut poll = poll_response(&[(0, 1000), (1, 1000)], 2, true);
     poll.loads[0].num_running_reqs = 1;
     for i in 1..=3 {
-        poll.loads[1].num_running_reqs = i32::from(i == 3);
+        poll.loads[1].is_placeholder = i != 3;
         polled_at(&monitor, &w, t + Duration::from_secs(i), poll.clone());
         assert_eq!(
             published_report(&monitor, w.url()).lists_every_rank(),
@@ -6002,4 +6024,57 @@ async fn rank_width_matches_the_polled_members_before_legacy_verification() {
             "delay={delay}"
         );
     }
+}
+
+/// The first and last polls name the same rank, but the middle poll widened the set.
+#[tokio::test]
+async fn rank_width_unverified_shrink_retires_the_old_anchor() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://legacy-anchor:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |i| t + Duration::from_secs(i);
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 1000)], 1, false), t);
+    monitor.apply_polled_load(w.url(), &poll_response(&[(1, 0)], 2, false), at(1));
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 1000)], 1, true), at(2));
+    for (delay, record, expected) in [
+        (0, pushed(1), None),
+        (1, pushed(1), None),
+        (2, pushed(1).dp_rank_count(1), Some(1)),
+    ] {
+        monitor.apply_pushed_load(&w, 0, &record, at(2 + delay));
+        monitor.flush_pushed();
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            expected
+        );
+    }
+}
+
+/// Stale polls must still count ranks outside the returned set.
+#[tokio::test]
+async fn rank_width_stale_generation_floors_the_outgoing_union() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://stale-union:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    monitor.apply_pushed_load(&w, 2, &pushed(0).dp_rank_count(0), t);
+    monitor.flush_pushed();
+    let asked = t + Duration::from_secs(1);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), asked + PUSHED_ONE_WAY_MARGIN);
+    let mut reports = monitor.pushed_reports.lock();
+    let file = reports.get_mut(w.url()).unwrap();
+    file.samples[0].version = Some((2, 1));
+    let mut poll = poll_response(&[(0, 0), (1, 0)], 2, true);
+    poll.loads[1].num_running_reqs = 1;
+    monitor.lay_polled(
+        file,
+        &mut poll,
+        None,
+        (asked, asked + Duration::from_secs(1)),
+        Some((1, 1)),
+    );
+    monitor.floor_rank_count(&w, Some(file), &mut poll, 2);
+    assert_eq!(poll.dp_rank_count, 3);
+    assert!(!poll.lists_every_rank());
 }

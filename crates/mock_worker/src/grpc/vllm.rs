@@ -520,6 +520,7 @@ impl VllmEngine for MockScheduler {
             .load_rows(wanted)?
             .into_iter()
             .map(|(dp_rank, s, fields)| vllm::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,

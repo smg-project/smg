@@ -671,6 +671,7 @@ mod tests {
             dp_rank_count: 2,
             loads: vec![
                 proto::SchedulerLoad {
+                    is_placeholder: false,
                     dp_rank: 0,
                     num_running_reqs: 3,
                     num_waiting_reqs: 1,

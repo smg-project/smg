@@ -179,9 +179,15 @@ pub(super) fn rank_load_with_status(
 }
 
 /// One rank's entry from its figures and the servicer's own estimate for it.
-fn entry(figures: &RankFigures, capacity: &Capacity, estimate: LoadEstimate) -> trt::SchedulerLoad {
+fn entry(
+    figures: &RankFigures,
+    capacity: &Capacity,
+    estimate: LoadEstimate,
+    is_placeholder: bool,
+) -> trt::SchedulerLoad {
     trt::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -214,6 +220,7 @@ fn reported_entry(
             .shared
             .loads
             .estimate(load.dp_rank, load.num_waiting_reqs),
+        false,
     )
 }
 
@@ -232,5 +239,6 @@ fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> trt::Sc
         &zero,
         capacity,
         state.shared.loads.estimate(dp_rank, i32::MAX),
+        true,
     )
 }

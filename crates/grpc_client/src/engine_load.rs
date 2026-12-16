@@ -202,6 +202,32 @@ mod tests {
 
     use super::*;
 
+    /// Each wire preserves the distinction between a placeholder and a legacy idle rank.
+    #[test]
+    fn every_engine_preserves_the_polled_placeholder_marker() {
+        macro_rules! check {
+            ($proto:ident) => {{
+                for is_placeholder in [false, true] {
+                    let row = $proto::SchedulerLoad {
+                        is_placeholder,
+                        ..Default::default()
+                    };
+                    let wire = row.encode_to_vec();
+                    assert_eq!(wire.is_empty(), !is_placeholder);
+                    let decoded = $proto::SchedulerLoad::decode(wire.as_slice()).unwrap();
+                    assert_eq!(
+                        SchedulerLoadSnapshot::from(decoded).is_placeholder,
+                        is_placeholder
+                    );
+                }
+            }};
+        }
+        check!(sglang_proto);
+        check!(tokenspeed_proto);
+        check!(trtllm_proto);
+        check!(vllm_proto);
+    }
+
     /// Every engine's poll carries the measured input capacity the same way
     /// into the record and back to the snapshot, present or absent.
     #[test]
@@ -358,6 +384,7 @@ mod tests {
     /// the poll's values are set to those for the comparison.
     fn sglang_rank() -> sglang_proto::SchedulerLoad {
         sglang_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 2,
             num_running_reqs: 7,
             num_waiting_reqs: 3,
@@ -432,6 +459,7 @@ mod tests {
     #[test]
     fn a_tokenspeed_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = tokenspeed_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 1,
             num_running_reqs: 4,
             num_waiting_reqs: 2,
@@ -477,6 +505,7 @@ mod tests {
     #[test]
     fn a_vllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = vllm_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 0,
             num_running_reqs: 9,
             num_waiting_reqs: 0,
@@ -510,6 +539,7 @@ mod tests {
     #[test]
     fn a_trtllm_rank_reads_the_same_from_the_record_as_from_the_poll() {
         let rank = trtllm_proto::SchedulerLoad {
+            is_placeholder: false,
             dp_rank: 1,
             num_running_reqs: 3,
             num_waiting_reqs: 2,
