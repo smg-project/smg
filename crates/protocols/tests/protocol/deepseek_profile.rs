@@ -80,7 +80,6 @@ fn deepseek_effort_aliases_preserve_thinking_and_normalize_levels() {
 #[test]
 fn deepseek_rejects_unsupported_thinking_and_effort() {
     for extra in [
-        json!({"thinking": {"type": "adaptive"}}),
         json!({"reasoning_effort": "turbo"}),
         json!({"thinking": {"effort": "turbo"}, "reasoning_effort": "high"}),
     ] {
@@ -167,6 +166,41 @@ fn deepseek_projects_one_thinking_decision_for_validation_and_rendering() {
                 once,
                 "normalization must be idempotent"
             );
+        }
+    }
+}
+
+/// `thinking.type: adaptive` reads as `enabled`, as DeepSeek's API reads it
+/// (measured 2026-12-16 on deepseek-v4-pro and deepseek-flash: each effort
+/// renders the prompt of `enabled` with that effort, and `none` keeps
+/// thinking on): it validates, wins over the effort's `none` as `enabled`
+/// does, and leaves the effort level to `reasoning_effort`.
+#[test]
+fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
+    for model in ["deepseek-v4-pro", "deepseek-ai/DeepSeek-V4.1-Flash"] {
+        for effort in [None, Some("none"), Some("low"), Some("high"), Some("max")] {
+            let mut extra = json!({"model": model});
+            if let Some(effort) = effort {
+                extra["reasoning_effort"] = json!(effort);
+            }
+            let as_enabled = |thinking: &str| {
+                let mut extra = extra.clone();
+                extra["thinking"] = json!({"type": thinking});
+                let req = request(extra);
+                assert!(req.validate().is_ok(), "{thinking} {effort:?}");
+                (
+                    serde_json::to_value(&req).unwrap()["thinking"].clone(),
+                    req.chat_template_kwargs
+                        .as_ref()
+                        .and_then(|k| k.get("thinking"))
+                        .cloned(),
+                    req.effective_reasoning_effort().map(str::to_owned),
+                )
+            };
+            let adaptive = as_enabled("adaptive");
+            assert_eq!(adaptive, as_enabled("enabled"), "{model} {effort:?}");
+            assert_eq!(adaptive.0, json!({"type": "enabled"}));
+            assert_eq!(adaptive.1, Some(json!(true)), "{model} {effort:?}");
         }
     }
 }
