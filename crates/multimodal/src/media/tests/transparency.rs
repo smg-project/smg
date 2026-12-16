@@ -403,11 +403,17 @@ fn luma_a_composite_matches_reference_for_all_65536_pairs_and_every_lane() {
         assert_eq!(by_arith.as_slice(), via_rgba.as_raw().as_slice());
 
         // Exercise all 16 lane positions in the 256-bit AVX2 kernel.
+        let kernel = std::arch::is_x86_feature_detected!("avx2") && !cfg!(target_feature = "avx2");
         for rot in 0..16 {
             let mut expected = vec![0u8; pairs.len() * 3];
             blend_luma_a_by_table(&pairs, &mut expected);
             let mut out = vec![0xA5u8; pairs.len() * 3];
             let done = blend_avx2::luma_a_in_sixteens(&pairs, &mut out);
+            assert_eq!(
+                done,
+                if kernel { pairs.len() } else { 0 },
+                "AVX2 luma_a dispatch count on rotation {rot}"
+            );
             assert_eq!(
                 &out[..done * 3],
                 &expected[..done * 3],
@@ -486,6 +492,12 @@ fn luma_a_composite_holds_at_every_tail_length_opaque_lead_and_overlong_containe
 /// 65,536 high-byte pairs and varied low bytes.
 #[test]
 fn luma_a16_narrowing_and_composite_match_rgba_reference() {
+    // Built directly from the 16-bit high bytes apart from the narrowing: a
+    // narrowing that rounds (low byte 0x80 and up) fails here.
+    let high = image::GrayAlphaImage::from_fn(256, 256, |luma, alpha| {
+        image::LumaA([luma as u8, alpha as u8])
+    });
+    let expected = composite_over_white(&image::DynamicImage::ImageLumaA8(high).to_rgba8());
     for low_byte in [0x00u16, 0x7f, 0x80, 0xff] {
         let wide =
             image::ImageBuffer::<image::LumaA<u16>, Vec<u16>>::from_fn(256, 256, |luma, alpha| {
@@ -495,7 +507,10 @@ fn luma_a16_narrowing_and_composite_match_rgba_reference() {
                 ])
             });
         let narrowed = narrow_sixteen_bit_colour(image::DynamicImage::ImageLumaA16(wide));
-        let expected = composite_over_white(&narrowed.to_rgba8());
+        assert!(
+            matches!(narrowed, image::DynamicImage::ImageLumaA8(_)),
+            "low_byte={low_byte:#x}"
+        );
         let direct = apply_transparency(narrowed, &[], TransparencyPolicy::CompositeOverWhite);
         assert_eq!(
             direct.to_rgb8().as_raw(),
@@ -528,9 +543,109 @@ fn luma_a_composite_and_drop_alpha_use_pool_buffers() {
         // Output 480,000 B buffer (512 KiB class) was also from the pool.
         assert_eq!(MINE.held(), 2 * (512 << 10));
 
-        let la2 = image::GrayAlphaImage::from_fn(400, 400, |x, y| image::LumaA([x as u8, y as u8]));
-        let dropped = drop_luma_a_alpha(&la2);
-        buffer_pool::recycle_image(image::DynamicImage::ImageRgb8(dropped));
+        let mut src2 = buffer_pool::take(400 * 400 * 2);
+        for (i, pair) in src2.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = [(i * 5) as u8, (i * 11) as u8];
+        }
+        let la2 = image::GrayAlphaImage::from_raw(400, 400, src2).expect("400x400 LA8");
+        assert_eq!(MINE.held(), 512 << 10);
+        let dropped = apply_transparency(
+            image::DynamicImage::ImageLumaA8(la2),
+            &[],
+            TransparencyPolicy::DropAlpha,
+        );
+        // One 512 KiB buffer backs `dropped` and `la2`'s buffer was recycled:
+        // an unpooled `la.to_rgb8()` output would leave both pooled buffers idle.
+        assert_eq!(MINE.held(), 512 << 10);
+        buffer_pool::recycle_image(dropped);
         assert_eq!(MINE.held(), 2 * (512 << 10));
     });
+}
+
+/// Gray-alpha headers (`La8`, `La16`, and 16-bit greyscale PNGs with a `tRNS`
+/// key whose header reports `La16`) keep `main`'s decode reservation across
+/// unresized, capped keyed-16-bit, and narrow-strip inputs.
+#[test]
+fn gray_alpha_and_keyed_16bit_gray_reservations_match_main() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & (0_u32.wrapping_sub(crc & 1)));
+            }
+        }
+        !crc
+    }
+
+    fn png_header(w: u32, h: u32, bit_depth: u8, color_type: u8, trns: Option<&[u8]>) -> Vec<u8> {
+        let mut out = PNG_SIGNATURE.to_vec();
+        let mut push_chunk = |kind: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
+        };
+        let mut ihdr = [0u8; 13];
+        ihdr[..4].copy_from_slice(&w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+        ihdr[8] = bit_depth;
+        ihdr[9] = color_type;
+        push_chunk(b"IHDR", &ihdr);
+        if let Some(t) = trns {
+            push_chunk(b"tRNS", t);
+        }
+        push_chunk(b"IDAT", &[]);
+        push_chunk(b"IEND", &[]);
+        out
+    }
+
+    let charge = |bytes: &[u8], cap: Option<u32>, policy: TransparencyPolicy| -> usize {
+        let total = AtomicUsize::new(0);
+        let reserve: &ByteReservation<'_> = &|n| {
+            total.fetch_add(n, Ordering::Relaxed);
+            Ok(())
+        };
+        read_image_header(bytes, cap, policy, Some(reserve)).expect("PNG header");
+        total.load(Ordering::Relaxed)
+    };
+
+    // Unresized La8 (10 B/px) and La16 (11 B/px) under CompositeOverWhite.
+    let la8 = png_header(100, 50, 8, 4, None);
+    assert_eq!(
+        charge(&la8, None, TransparencyPolicy::CompositeOverWhite),
+        100 * 50 * 10
+    );
+    let la16 = png_header(100, 50, 16, 4, None);
+    assert_eq!(
+        charge(&la16, None, TransparencyPolicy::CompositeOverWhite),
+        100 * 50 * 11
+    );
+
+    // Keyed 16-bit greyscale PNG (reports La16) capped 1008x1008 -> 504:
+    // reserves 11,176,704 B, above the 8,128,512 B RGBA32F generic resize pass.
+    let keyed_l16 = png_header(1008, 1008, 16, 0, Some(&[0x01, 0x30]));
+    assert_eq!(
+        charge(
+            &keyed_l16,
+            Some(504),
+            TransparencyPolicy::CompositeOverWhite
+        ),
+        11_176_704
+    );
+
+    // Narrow 4x2016 La8 capped to 504: reserves 80,640 B, above the 56,384 B
+    // RGB source + vertical Catmull-Rom filter weights.
+    let narrow_la8 = png_header(4, 2016, 8, 4, None);
+    assert_eq!(
+        charge(
+            &narrow_la8,
+            Some(504),
+            TransparencyPolicy::CompositeOverWhite
+        ),
+        80_640
+    );
 }
