@@ -6,7 +6,7 @@ use std::{
 use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use futures::StreamExt;
 use smg_grpc_client::common_proto::{kv_cache_event, KvCacheLocality, KvCacheTier};
-use tokio::time::timeout;
+use tokio::{sync::oneshot, time::timeout};
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
@@ -3726,6 +3726,39 @@ async fn a_busy_lease_is_not_taken_back_and_an_idle_one_is() {
     assert_eq!(relay.counts().snapshot_permits_revoked, 1);
 }
 
+/// Work a lease waits on keeps it busy while it is pending, however long;
+/// once the work wakes the poll and nobody polls again, the lease is idle
+/// and is taken back after the stall, and the next poll learns so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_is_idle_once_the_work_it_waits_on_is_ready_and_unpolled() {
+    const STALL: Duration = Duration::from_millis(50);
+    let relay = relay_with_snapshot(1, 0);
+    let permits = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&permits)
+        .try_acquire_owned()
+        .expect("the one permit");
+    let lease = SnapshotLease::start(permit, STALL, &relay.shared, "test");
+    let (done, work) = oneshot::channel::<()>();
+    let mut wait = Box::pin(lease.wait(work));
+    assert!(timeout(STALL * 4, wait.as_mut()).await.is_err());
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "pending work keeps the lease busy"
+    );
+    done.send(()).expect("the wait is alive");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while permits.available_permits() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the lease whose work was ready was never taken back"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(wait.await.is_none(), "the poll after it learns so");
+    assert_eq!(relay.counts().snapshot_permits_revoked, 1);
+}
+
 /// A stream waiting out the pacer is being read: it keeps its permit past
 /// the stall time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3742,6 +3775,36 @@ async fn a_stream_paced_past_its_stall_time_keeps_its_permit() {
         started.elapsed()
     );
     assert_eq!(relay.counts().snapshot_permits_revoked, 0);
+}
+
+/// A read abandoned while its chunk is paced leaves the stream's poll in
+/// flight; nobody polls it again. Once the pacer's wait is over the stream
+/// is idle, so its permit is taken back after the stall time, and the
+/// stream ends with `RESOURCE_EXHAUSTED` when it is read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_left_unread_mid_poll_gives_its_permit_back_after_its_wait() {
+    const RATE: u64 = 16 << 10;
+    let relay = relay_with_snapshot_stall(1, RATE, 4, Duration::from_millis(200));
+    let mut stream = subscribe_from_zero(&relay);
+    assert!(
+        timeout(Duration::from_millis(100), stream.next())
+            .await
+            .is_err(),
+        "the chunk is paced past the read's deadline"
+    );
+    assert_eq!(relay.snapshot_permits.available_permits(), 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while relay.snapshot_permits.available_permits() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the permit of a stream nobody polls after its wait was never taken back"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(relay.counts().snapshot_permits_revoked, 1);
+    let status = read_error(&mut stream).await;
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    read_end(&mut stream).await;
 }
 
 /// The relay sends its snapshot bytes no faster than its rate, past one burst.

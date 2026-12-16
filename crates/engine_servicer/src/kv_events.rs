@@ -76,13 +76,13 @@
 //!   stream past the cap is cut only once it holds a permit, so its cut is
 //!   no older than its turn; it sends nothing, load records included, while
 //!   it waits. A stream that goes [`DEFAULT_SNAPSHOT_STALL`] mid-snapshot
-//!   without being asked for its next chunk (its reader stopped reading)
-//!   loses its permit to the streams waiting and ends with
-//!   `RESOURCE_EXHAUSTED` when it is polled again (the gateway subscribes
-//!   from zero again, with no mark against the worker's liveness). A stale
-//!   cursor below the window stays `OUT_OF_RANGE`: the gateway clears,
-//!   resubscribes from zero and receives the snapshot. Before anything was
-//!   relayed, zero is live only.
+//!   without being asked for its next chunk, or without being polled for
+//!   one that is ready (its reader stopped reading), loses its permit to
+//!   the streams waiting and ends with `RESOURCE_EXHAUSTED` when it is
+//!   polled again (the gateway subscribes from zero again, with no mark
+//!   against the worker's liveness). A stale cursor below the window stays
+//!   `OUT_OF_RANGE`: the gateway clears, resubscribes from zero and receives
+//!   the snapshot. Before anything was relayed, zero is live only.
 //!
 //! The publisher's own sequence numbers are kept, per rank. A sequence the
 //! relay did not receive is asked of that rank's replay socket (vLLM's and
@@ -169,8 +169,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::Future,
     ops::RangeInclusive,
+    pin::pin,
     sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -2118,17 +2121,58 @@ impl SnapshotPhase {
 /// good. A stream whose permit was taken ends with `RESOURCE_EXHAUSTED` at
 /// its next poll: the gateway abandons the partial snapshot and subscribes
 /// again from zero, with no mark against the worker's liveness.
+///
+/// A poll in flight is busy only while it waits on the stream's own work
+/// (the build, a chunk, the pacer; see [`Self::wait`]): once that work
+/// wakes the poll, the stream is idle until it is polled again. A reader
+/// that stops polling mid-poll (the RPC layer sends what it buffered and
+/// then waits for the peer's flow-control window, not for the stream) is
+/// as stalled as one that stops asking for items.
 struct SnapshotLease {
     state: Arc<parking_lot::Mutex<LeaseState>>,
+    /// The waker a wait of the stream's own work is polled with.
+    wake: Arc<LeaseWake>,
 }
 
 /// One lock over both, so the watchdog's "idle for the stall time, so take
 /// the permit" and a poll's "busy unless taken" exclude each other.
 struct LeaseState {
     permit: Option<OwnedSemaphorePermit>,
-    /// Since when the stream has not been asked for an item; `None` while a
-    /// poll for one is in flight.
+    /// Since when the stream has not been asked for an item, or since the
+    /// work its poll waited on woke it; `None` while a poll is in flight
+    /// and not yet woken.
     idle_since: Option<Instant>,
+    /// The waker of the poll in flight, woken once the work it waits on is.
+    waker: Option<Waker>,
+}
+
+/// Marks a lease idle from the moment the work its poll waits on is ready,
+/// then wakes the poll's own waker: whether or not anyone polls it again,
+/// the wait is over.
+struct LeaseWake {
+    state: Weak<parking_lot::Mutex<LeaseState>>,
+}
+
+impl Wake for LeaseWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let waker = {
+            let mut state = state.lock();
+            if state.idle_since.is_none() {
+                state.idle_since = Some(Instant::now());
+            }
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
 }
 
 impl SnapshotLease {
@@ -2143,7 +2187,11 @@ impl SnapshotLease {
         let state = Arc::new(parking_lot::Mutex::new(LeaseState {
             permit: Some(permit),
             idle_since: Some(Instant::now()),
+            waker: None,
         }));
+        let wake = Arc::new(LeaseWake {
+            state: Arc::downgrade(&state),
+        });
         if !stall.is_zero() {
             let watched = Arc::downgrade(&state);
             // Weak: a finished lease's watchdog, asleep for up to a stall,
@@ -2195,12 +2243,13 @@ impl SnapshotLease {
                 }
             }));
         }
-        Self { state }
+        Self { state, wake }
     }
 
     /// A poll for the stream's next item starts: `false` if the watchdog
     /// took the permit back first, else the lease is busy until
-    /// [`Self::idle`] and cannot be taken back meanwhile.
+    /// [`Self::idle`], or until the work [`Self::wait`] waits on wakes it,
+    /// and cannot be taken back meanwhile.
     fn busy(&self) -> bool {
         let mut state = self.state.lock();
         if state.permit.is_none() {
@@ -2213,6 +2262,31 @@ impl SnapshotLease {
     /// The stream returned an item, or none; idle from now.
     fn idle(&self) {
         self.state.lock().idle_since = Some(Instant::now());
+    }
+
+    /// `work`, the stream's own, awaited for its poll: busy while it is
+    /// polled, idle from when it wakes the poll (see [`LeaseWake`]); `None`
+    /// if the permit was taken back while nobody polled.
+    async fn wait<F: Future>(&self, work: F) -> Option<F::Output> {
+        let mut work = pin!(work);
+        std::future::poll_fn(|cx| {
+            {
+                let mut state = self.state.lock();
+                if state.permit.is_none() {
+                    return Poll::Ready(None);
+                }
+                state.idle_since = None;
+                match &state.waker {
+                    Some(waker) if waker.will_wake(cx.waker()) => {}
+                    _ => state.waker = Some(cx.waker().clone()),
+                }
+            }
+            let waker = Waker::from(Arc::clone(&self.wake));
+            work.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .map(Some)
+        })
+        .await
     }
 }
 
@@ -2554,7 +2628,8 @@ impl Subscriber {
     }
 
     /// The stream's next item, with its snapshot lease (if any) kept from
-    /// the watchdog while the poll for it is in flight.
+    /// the watchdog while the poll for it runs or waits on the stream's own
+    /// work, not once that work is ready and nobody polls again.
     async fn next(&mut self) -> Option<Item> {
         if self.done {
             return None;
@@ -2615,10 +2690,13 @@ impl Subscriber {
                     }
                     continue;
                 }
-                SnapshotPhase::Building { build, .. } => {
+                SnapshotPhase::Building { build, permit } => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
-                    let outcome = match built.wait_for(Option::is_some).await {
+                    let Some(waited) = permit.wait(built.wait_for(Option::is_some)).await else {
+                        return Some(self.revoked());
+                    };
+                    let outcome = match waited {
                         Ok(outcome) => outcome.clone(),
                         Err(_) => None,
                     };
@@ -2679,8 +2757,14 @@ impl Subscriber {
                         let chunk = chunks.chunk(index)?;
                         let bytes = prost::Message::encoded_len(&chunk);
                         Some((chunk, bytes))
-                    })
-                    .await;
+                    });
+                    let built = match permit.as_ref() {
+                        Some(lease) => match lease.wait(built).await {
+                            Some(built) => built,
+                            None => return Some(self.revoked()),
+                        },
+                        None => built.await,
+                    };
                     match built {
                         Ok(Some((chunk, bytes))) => {
                             *next += 1;
@@ -2693,7 +2777,20 @@ impl Subscriber {
                                 // bytes' time back to the pacer, and counts
                                 // none of it as paced.
                                 let refund = PacerRefund::new(&self.snapshot_pacer, bytes);
-                                tokio::time::sleep(delay).await;
+                                let paced = tokio::time::sleep(delay);
+                                let waited = match permit.as_ref() {
+                                    Some(lease) => lease.wait(paced).await.is_some(),
+                                    None => {
+                                        paced.await;
+                                        true
+                                    }
+                                };
+                                if !waited {
+                                    // Its bytes were not sent: their time
+                                    // goes back to the pacer.
+                                    drop(refund);
+                                    return Some(self.revoked());
+                                }
                                 refund.sent();
                                 lock(&self.shared).counts.snapshot_paced_ms += ceil_ms(delay);
                             }
