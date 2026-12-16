@@ -398,7 +398,7 @@ pub(crate) const REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS: &str =
 pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds";
 
 /// Exclude the interval from the first pending body read until the reader releases the body.
-/// Multipart routes measure it separately because they bypass the request-body deadline layer.
+/// Multipart uploads use the same measure in the body timeout layer's stall-only mode.
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
 
@@ -1311,7 +1311,7 @@ pub struct StreamingMetricsParams<'a> {
     pub backend_type: &'static str,
     pub model_id: &'a str,
     pub endpoint: &'static str,
-    /// Time to first token (None if no tokens were generated)
+    /// Time to first token. `None` for collected answers or streams without a first-token timestamp.
     pub ttft: Option<Duration>,
     /// Edge entry to the answering attempt's RPC dispatch, or `None` without an entry stamp.
     /// For later Responses tool turns, measure from the start of the turn.
