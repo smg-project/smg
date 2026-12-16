@@ -11,11 +11,19 @@ import json
 import logging
 
 import pytest
+from infra.constants import is_trtllm, trtllm_runs_engines_own_servicer
 
 logger = logging.getLogger(__name__)
 
 # API key is not validated by the gateway, but required for OpenAI-compatible headers
 API_KEY = "not-used"
+
+# TRT-LLM's own gRPC server names no grammar start, so the gateway holds a forced reply to its
+# JSON schema alone, which that engine applies before the model can think.
+needs_a_grammar_start = pytest.mark.skipif(
+    is_trtllm() and trtllm_runs_engines_own_servicer(),
+    reason="TRT-LLM's own gRPC server names no constrained_decoding_start",
+)
 
 
 # =============================================================================
@@ -119,12 +127,8 @@ class TestEnableThinking:
 
     # Qwen3's chat template leaves `<think>` to the model. On a worker that applies the grammar
     # from the first token, the grammar must write `<think>`, or the thought comes back in content.
-    # TRT-LLM's own gRPC server names no grammar start, so the reply is held to its JSON schema
-    # alone, which that engine applies before the model can think.
 
-    @pytest.mark.skip_for_runtime(
-        "trtllm", reason="TRT-LLM's own gRPC server names no constrained_decoding_start"
-    )
+    @needs_a_grammar_start
     def test_json_schema_answer_with_reasoning(self, model, api_client):
         """Test json_schema with enable_thinking=True: thought in reasoning, JSON in content."""
 
@@ -158,9 +162,7 @@ class TestEnableThinking:
         assert message.reasoning_content, "The thought should be in reasoning_content"
         assert set(json.loads(message.content)) == {"city", "country"}
 
-    @pytest.mark.skip_for_runtime(
-        "trtllm", reason="TRT-LLM's own gRPC server names no constrained_decoding_start"
-    )
+    @needs_a_grammar_start
     def test_required_tool_call_with_reasoning(self, model, api_client):
         """Test tool_choice="required" with enable_thinking=True: the thought is reasoning."""
 
