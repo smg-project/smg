@@ -3343,7 +3343,10 @@ pub(crate) mod tests {
         );
         assert_eq!(seq.finish().expect("finish"), "");
 
-        // Immediate finish after the 2^32 seed also suppresses prompt text.
+        // `Sequence::finish` resets without calling `finish_into` when nothing
+        // was appended, so this only checks that path; the decoder's own
+        // immediate-finish suppression at 2^32 is `above_u32` in
+        // `seed_fed_fits_in_64_bytes_and_handles_u32_bound_without_wraparound`.
         let mut imm = Sequence::with_tokens_and_options(tok, vec![0, 2], true);
         assert_eq!(imm.finish().expect("immediate finish"), "");
     }
