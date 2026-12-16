@@ -1,6 +1,6 @@
 shows: With a success threshold of 2, one good trial after the breaker's timeout leaves it half-open, and the second closes it.
 
-# One trip opens the breaker, which turns half-open two seconds later.
+# One trip opens the breaker for two seconds: the first request picked after them puts it half-open.
 gateway:
   args: [--request-timeout-secs, "1", --cb-failure-threshold, "1", --cb-timeout-duration-secs, "2", --cb-success-threshold, "2", --retry-max-retries, "1"]
 
