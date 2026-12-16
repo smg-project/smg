@@ -1,7 +1,7 @@
 //! The gateway of a bed: its command, the wait until it serves every
 //! worker, and what its worker list says of a worker's load.
 
-use std::{path::Path, time::Instant};
+use std::{ffi::OsStr, path::Path, time::Instant};
 
 use anyhow::{anyhow, ensure, Result};
 use reqwest::Client;
@@ -123,35 +123,35 @@ impl Bed {
     /// the harness sets for the cell stand among its own words, ahead of
     /// the cell's: none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
-        let harness = cell.harness_flags().flat_map(|flag| {
-            let value = match flag {
-                HarnessFlag::OneAttempt => "1",
-                HarnessFlag::Tokenizer => TOKENIZER,
-            };
-            [flag.word(), value]
-        });
+        let harness: Vec<_> = cell
+            .harness_flags()
+            .map(|flag| {
+                let value = match flag {
+                    HarnessFlag::OneAttempt => "1",
+                    HarnessFlag::Tokenizer => TOKENIZER,
+                };
+                (flag.word(), value)
+            })
+            .collect();
+        let spec = dir.join(SPEC_FILE);
+        let workers: Vec<&str> = self
+            .workers
+            .iter()
+            .map(|worker| worker.url.as_str())
+            .collect();
         let mut command = Command::new(program);
-        command
-            .arg("launch")
-            .args(["--host", HOST, "--port", &ports.0.to_string()])
-            .args(["--prometheus-host", HOST])
-            .args(["--prometheus-port", &ports.1.to_string()])
-            .args(["--grand-central", "on", "--policy-spec"])
-            .arg(dir.join(SPEC_FILE))
-            .arg("--debug-headers");
-        let Some(address) = &self.controller else {
-            command
-                .args(["--load-monitor-interval-ms", LOAD_READ_MS])
-                .args(harness)
-                .arg("--worker-urls")
-                .args(self.workers.iter().map(|worker| worker.url.as_str()))
-                .args(&cell.gateway.args);
-            return command;
-        };
-        command
-            .args(harness)
-            .args(["--grand-central-address", address])
-            .args(&cell.gateway.args);
+        command.arg("launch");
+        each_bed_flag(
+            &spec,
+            ports,
+            self.controller.as_deref(),
+            &workers,
+            &harness,
+            |flag, _, values| {
+                command.arg(flag).args(values);
+            },
+        );
+        command.args(&cell.gateway.args);
         command
     }
 
@@ -161,6 +161,73 @@ impl Bed {
         let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
     }
+}
+
+/// Emits every gateway flag the bed sets itself, in command order: the flag,
+/// any other CLI word the gateway reads as the same setting, and its values.
+/// Both `Bed::launch` and `owned_flags` read from here so they cannot drift.
+fn each_bed_flag<'a>(
+    spec: &'a Path,
+    ports: (u16, u16),
+    controller: Option<&'a str>,
+    workers: &[&'a str],
+    harness: &[(&'static str, &'static str)],
+    mut emit: impl FnMut(&'static str, &'static [&'static str], &[&OsStr]),
+) {
+    let port = ports.0.to_string();
+    let metrics_port = ports.1.to_string();
+    emit("--host", &[], &[HOST.as_ref()]);
+    emit("--port", &[], &[port.as_ref()]);
+    emit("--prometheus-host", &[], &[HOST.as_ref()]);
+    emit("--prometheus-port", &[], &[metrics_port.as_ref()]);
+    emit(
+        "--grand-central",
+        &["--policy-controller"],
+        &["on".as_ref()],
+    );
+    emit("--policy-spec", &[], &[spec.as_os_str()]);
+    emit("--debug-headers", &[], &[]);
+    match controller {
+        None => {
+            emit(
+                "--load-monitor-interval-ms",
+                &["--load-monitor-interval"],
+                &[LOAD_READ_MS.as_ref()],
+            );
+            for &(flag, value) in harness {
+                emit(flag, &[], &[value.as_ref()]);
+            }
+            let urls: Vec<&OsStr> = workers.iter().map(OsStr::new).collect();
+            emit("--worker-urls", &[], &urls);
+        }
+        Some(address) => {
+            for &(flag, value) in harness {
+                emit(flag, &[], &[value.as_ref()]);
+            }
+            emit("--grand-central-address", &[], &[address.as_ref()]);
+        }
+    }
+}
+
+/// Every gateway flag the bed sets itself (standalone or under a controller),
+/// paired with any other CLI word the gateway reads as the same setting.
+pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
+    let mut flags = Vec::new();
+    for controller in [None, Some("")] {
+        each_bed_flag(
+            Path::new(""),
+            (0, 0),
+            controller,
+            &[],
+            &[],
+            |flag, aliases, _| {
+                if !flags.iter().any(|&(seen, _)| seen == flag) {
+                    flags.push((flag, aliases));
+                }
+            },
+        );
+    }
+    flags
 }
 
 /// Whether the gateway's worker list names every one of `urls` as a healthy

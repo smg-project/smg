@@ -1725,3 +1725,69 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
         }
     }
 }
+
+/// Every gateway flag the harness sets itself is refused in `gateway.args`,
+/// whether given as a single-value flag, with `=`, or as `--worker-urls`.
+#[test]
+fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
+    let cases = [
+        ("--port, \"8080\"", "`gateway.args` names `--port`: the harness sets it"),
+        ("--port=8080", "`gateway.args` names `--port`: the harness sets it"),
+        (
+            "--worker-urls, \"http://127.0.0.1:9\"",
+            "`gateway.args` names `--worker-urls`: the harness sets it",
+        ),
+        (
+            "--worker-urls=http://127.0.0.1:9",
+            "`gateway.args` names `--worker-urls`: the harness sets it",
+        ),
+        ("--host, 127.0.0.1", "`gateway.args` names `--host`: the harness sets it"),
+        (
+            "--prometheus-host, 127.0.0.1",
+            "`gateway.args` names `--prometheus-host`: the harness sets it",
+        ),
+        (
+            "--prometheus-port, \"9090\"",
+            "`gateway.args` names `--prometheus-port`: the harness sets it",
+        ),
+        (
+            "--grand-central, off",
+            "`gateway.args` names `--grand-central`: the harness sets it",
+        ),
+        (
+            "--policy-controller, off",
+            "`gateway.args` names `--policy-controller`: the harness sets `--grand-central`",
+        ),
+        (
+            "--policy-spec, other.yaml",
+            "`gateway.args` names `--policy-spec`: the harness sets it",
+        ),
+        (
+            "--debug-headers",
+            "`gateway.args` names `--debug-headers`: the harness sets it",
+        ),
+        (
+            "--load-monitor-interval-ms, \"500\"",
+            "`gateway.args` names `--load-monitor-interval-ms`: the harness sets it",
+        ),
+        (
+            "--load-monitor-interval, \"5\"",
+            "`gateway.args` names `--load-monitor-interval`: the harness sets `--load-monitor-interval-ms`",
+        ),
+        (
+            "--grand-central-address, 127.0.0.1:9",
+            "`gateway.args` names `--grand-central-address`: the harness sets it",
+        ),
+    ];
+    for (args, expected) in cases {
+        let text = edited("args: [--log-level, debug]", &format!("args: [{args}]"));
+        let refused = refusal(&text);
+        assert!(refused.contains(expected), "{args}: {refused}");
+    }
+    // A flag that only begins like a harness flag stays allowed.
+    let prefixed = edited(
+        "args: [--log-level, debug]",
+        "args: [--grand-central-answer-wait-ms, \"50\"]",
+    );
+    parse(&prefixed).unwrap();
+}

@@ -8,7 +8,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | Word | What it is |
 |---|---|
 | `shows` | What the cell shows, in one sentence. |
-| `gateway.args` | Words added to the gateway's command line. |
+| `gateway.args` | Words added to the gateway's command line. A flag the harness sets itself is refused. |
 | `workers` | The mock workers, each a process of its own that speaks HTTP. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |

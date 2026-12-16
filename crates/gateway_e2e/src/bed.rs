@@ -34,9 +34,9 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
+pub(crate) use self::{gateway::owned_flags as gateway_flags, run_folder::own_run_folder};
 use self::{
     gateway::Gateway,
     ports::{Ports, HANDED},

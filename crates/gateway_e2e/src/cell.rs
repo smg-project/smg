@@ -56,7 +56,7 @@ pub use self::{
     worker::{Joins, Provider, Role, Wire, Worker},
 };
 use crate::{
-    files,
+    bed, files,
     metrics::COUNTED_AT_DECISION,
     suite,
     written::{key_written, Written},
@@ -476,6 +476,15 @@ impl Cell {
         if let Some((index, word)) = under_controller {
             let at = format!("step {} of the script", index + 1);
             return Err(not_supported_yet(&format!("{word} under `controller`"))).context(at);
+        }
+        for (flag, aliases) in bed::gateway_flags() {
+            let words = iter::once(flag).chain(aliases.iter().copied());
+            if let Some(word) = first_named(&self.gateway.args, words) {
+                if word == flag {
+                    bail!("`gateway.args` names `{word}`: the harness sets it");
+                }
+                bail!("`gateway.args` names `{word}`: the harness sets `{flag}`");
+            }
         }
         for flag in self.harness_flags() {
             let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
