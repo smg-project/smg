@@ -269,11 +269,11 @@ impl<O: EngineOutput> RequestRegistry<O> {
     /// before; a registered prompt whose add fails or is refused before this
     /// point (no engine for its rank, a frame refused at a blocked input's
     /// bound) retires with nothing to take out of the bound.
-    fn handed(&mut self, request_id: &str) {
+    fn handed(&mut self, request_id: &str, attempt: u64) {
         let Some(entry) = self.requests.get_mut(request_id) else {
             return;
         };
-        if entry.handed {
+        if entry.attempt != attempt || entry.handed {
             return;
         }
         entry.handed = true;
@@ -598,8 +598,8 @@ struct PendingAbort {
     observed: bool,
     /// A cancelled receive can still own blocks until it generates tokens.
     receiving: bool,
-    /// Lost the individual transfer marker to overflow. A zero-KV report
-    /// cannot release this potential pin before the cancellation drains.
+    /// Lost the individual transfer marker to overflow. Only a matching
+    /// normal terminal can turn this potential handoff into a pin.
     untracked_prefill: bool,
     /// Per-rank sequence stamped once the abort frame is queued to the FIFO
     /// input writer (`u64::MAX` while the abort frame is still being enqueued).
@@ -659,9 +659,13 @@ struct RankAccounting {
     /// abort metadata in `pending_aborts_overflow`.
     pending_aborts: HashMap<String, PendingAbort>,
     pending_aborts_overflow: Option<PendingAbort>,
-    /// Lazily allocated Bloom filter for overflowed wire ids. A false positive
-    /// fences one id, instead of treating every submission as a retry.
-    overflow_ids: Vec<u64>,
+    /// Keep the identities of a bounded burst separately from its shared
+    /// writer state. A filter hit alone cannot acknowledge a cancellation.
+    overflow_keys: HashMap<String, KvRetention>,
+    overflow_saturated: bool,
+    /// Overflow and cancelled receives can outlive individual queue records.
+    /// A filter hit can trigger a retry but never veto a generated wire id.
+    fenced_ids: Vec<u64>,
     /// Number of overflowed local aborts whose abort frame has not yet been
     /// queued to the input writer; `pending_aborts_overflow.abort_seq` stays
     /// `u64::MAX` until this reaches zero.
@@ -716,8 +720,8 @@ impl RankAccounting {
         seq
     }
 
-    // Four 16-bit positions in an 8 KiB filter, only on ranks in overflow.
-    fn overflow_bits(&self, id: &str) -> impl Iterator<Item = (usize, u64)> + use<> {
+    // Four 16-bit positions in an 8 KiB filter allocated on first use.
+    fn fence_bits(&self, id: &str) -> impl Iterator<Item = (usize, u64)> + use<> {
         let hash = self.pending_aborts.hasher().hash_one(id);
         [0, 16, 32, 48].into_iter().map(move |shift| {
             let bit = ((hash >> shift) & 0xffff) as usize;
@@ -725,12 +729,29 @@ impl RankAccounting {
         })
     }
 
+    fn fence_id(&mut self, id: &str) {
+        self.fenced_ids.resize(1024, 0);
+        for (word, mask) in self.fence_bits(id) {
+            self.fenced_ids[word] |= mask;
+        }
+    }
+
     fn pending_id(&self, id: &str) -> bool {
         self.pending_aborts.contains_key(id)
-            || (self.pending_aborts_overflow.is_some()
+            || self.overflow_keys.contains_key(id)
+            || (!self.fenced_ids.is_empty()
                 && self
-                    .overflow_bits(id)
-                    .all(|(word, mask)| self.overflow_ids[word] & mask != 0))
+                    .fence_bits(id)
+                    .all(|(word, mask)| self.fenced_ids[word] & mask != 0))
+    }
+
+    fn clear_released_ids(&mut self) {
+        if !self.fenced_ids.is_empty()
+            && !self.kv_pinned_by_transfer
+            && self.is_pending_aborts_empty()
+        {
+            self.fenced_ids = Vec::new();
+        }
     }
 
     /// Record a locally cancelled request id in bounded abort maps with
@@ -772,6 +793,11 @@ impl RankAccounting {
             // A reconciled prefill's marker does not belong to this new Add.
             self.transfer_backed_aborts.remove(request_id);
         }
+        // vLLM keeps the id while a remote pull owns destination blocks,
+        // even after the scheduler's queues have drained.
+        if pending.receiving {
+            self.fence_id(request_id);
+        }
         if self.pending_aborts.len() < MAX_PENDING_ABORTS_PER_RANK
             || self.pending_aborts.contains_key(request_id)
         {
@@ -779,9 +805,20 @@ impl RankAccounting {
             AbortRecorded::Tracked(abort_gen)
         } else {
             let epoch = self.overflow_epoch;
-            self.overflow_ids.resize(1024, 0);
-            for (word, mask) in self.overflow_bits(request_id) {
-                self.overflow_ids[word] |= mask;
+            if self.overflow_keys.len() < MAX_PENDING_ABORTS_PER_RANK {
+                self.overflow_keys.insert(
+                    request_id.to_owned(),
+                    KvRetention {
+                        on_abort: pending.receiving,
+                        on_finish: entry.retention.on_finish,
+                    },
+                );
+                // The aggregate only needs transfer flags for ids it cannot name.
+                pending.receiving = false;
+                pending.untracked_prefill = false;
+            } else {
+                self.overflow_saturated = true;
+                self.fence_id(request_id);
             }
             if let Some(prev) = self.pending_aborts_overflow {
                 pending.observed &= prev.observed;
@@ -903,17 +940,15 @@ impl RankAccounting {
         };
         self.pending_aborts.retain(|_, pending| {
             let cleared = can_clear_pending(pending);
-            self.kv_pinned_by_transfer |=
-                cleared && (pending.receiving || pending.untracked_prefill);
+            // Only a normal terminal can establish a prefill pin. A receive
+            // can still hold blocks without a terminal.
+            self.kv_pinned_by_transfer |= cleared && pending.receiving;
             !cleared
         });
         if let Some(overflow) = self.pending_aborts_overflow.filter(can_clear_pending) {
-            self.kv_pinned_by_transfer |= overflow.receiving || overflow.untracked_prefill;
-            self.pending_aborts_overflow = None;
-            self.overflow_ids = Vec::new();
-            self.overflow_unqueued = 0;
-            self.overflow_unadmitted = 0;
-            self.overflow_epoch = self.overflow_epoch.saturating_add(1);
+            self.kv_pinned_by_transfer |=
+                overflow.receiving || self.overflow_keys.values().any(|r| r.on_abort);
+            self.clear_overflow();
         }
         // Retain unresolved transfer-backed abort markers until matching
         // retirement or a causally newer completion proves via FIFO input
@@ -926,6 +961,15 @@ impl RankAccounting {
                         .is_some_and(|elapsed| elapsed >= cache_window))
             });
         }
+    }
+
+    fn clear_overflow(&mut self) {
+        self.overflow_keys.clear();
+        self.overflow_saturated = false;
+        self.pending_aborts_overflow = None;
+        self.overflow_unqueued = 0;
+        self.overflow_unadmitted = 0;
+        self.overflow_epoch = self.overflow_epoch.saturating_add(1);
     }
 
     /// Re-run reconciliation against a stats-only `(0, 0)` snapshot that
@@ -946,6 +990,7 @@ impl RankAccounting {
         if zero_kv {
             self.kv_pinned_by_transfer = false;
         }
+        self.clear_released_ids();
         if self.is_pending_aborts_empty() && !self.kv_pinned_by_transfer {
             if self.inflight.is_empty() {
                 let changed = !self.confirmed_idle;
@@ -1405,6 +1450,9 @@ impl<P: EngineProtocol> ClientInner<P> {
                 pending.receiving &= !generated;
                 pending.aborted_at = pending.aborted_at.max(received_at);
             } else if rank.pending_aborts_overflow.is_some() && rank.pending_id(request_id) {
+                if let Some(retention) = rank.overflow_keys.get_mut(request_id) {
+                    retention.on_abort &= !generated;
+                }
                 if let Some(overflow) = &mut rank.pending_aborts_overflow {
                     live_aborted = true;
                     overflow.aborted_at = overflow.aborted_at.max(received_at);
@@ -1431,7 +1479,15 @@ impl<P: EngineProtocol> ClientInner<P> {
             } else {
                 None
             };
-            matched_finish |= aborted_entry.is_some() || handed_entry.is_some();
+            let overflow = rank.overflow_keys.remove(request_id);
+            if let Some(retention) = overflow {
+                rank.kv_pinned_by_transfer |= retention.on_abort && !via_normal_completion;
+                if rank.overflow_keys.is_empty() && !rank.overflow_saturated {
+                    rank.clear_overflow();
+                }
+            }
+            matched_finish |=
+                aborted_entry.is_some() || handed_entry.is_some() || overflow.is_some();
             let marker = rank.transfer_backed_aborts.remove(request_id);
             let was_transfer_backed = if let Some(entry) = handed_entry {
                 finished_from_inflight = finished_from_inflight.saturating_add(1);
@@ -1439,14 +1495,15 @@ impl<P: EngineProtocol> ClientInner<P> {
                 entry.retention.on_finish
             } else {
                 marker.is_some()
-                    || aborted_entry.map_or_else(
-                        || {
-                            rank.pending_aborts_overflow
-                                .is_some_and(|p| p.untracked_prefill)
-                                && rank.pending_id(request_id)
-                        },
-                        |pending| pending.untracked_prefill,
-                    )
+                    || aborted_entry.is_some_and(|p| p.untracked_prefill)
+                    || overflow.is_some_and(|p| p.on_finish)
+                    || (aborted_entry.is_none()
+                        && overflow.is_none()
+                        && rank.overflow_saturated
+                        && rank
+                            .pending_aborts_overflow
+                            .is_some_and(|p| p.untracked_prefill)
+                        && rank.pending_id(request_id))
             };
             // Only a normal terminal output means the prefill actually finished
             // and pinned blocks; an abort or request error (or an out-of-band
@@ -1496,6 +1553,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             rank.confirmed_idle = false;
             rank.pending_idle_confirm = false;
         }
+        rank.clear_released_ids();
         let mark_idle = handed_empty
             && !live_aborted
             && (matched_finish || raw_counts == Some((0, 0)))
@@ -2701,18 +2759,21 @@ impl<P: EngineProtocol> Client<P> {
             let mut caller_id = None;
             let routing = self.inner.routing.lock();
             if routing.ranks.values().any(|r| r.pending_id(&request_id)) {
-                // A per-registry salt avoids colliding with caller-chosen ids
-                // even when overflow has discarded individual wire keys.
-                let salt = registry.requests.hasher().hash_one(registry.next_attempt);
-                let wire = format!("smg-{salt:016x}-{request_id}");
+                // A unique generation with a per-registry salt cannot repeat an
+                // earlier retry key. Only exact matches can veto the new key.
+                let generation = registry.next_attempt;
+                let salt = registry.requests.hasher().hash_one(generation);
+                let wire = format!("smg-{salt:016x}-{generation}-{request_id}");
                 if registry.requests.contains_key(&request_id)
                     || registry.retry_ids.contains_key(&request_id)
-                    || routing.ranks.values().any(|r| r.pending_id(&wire))
+                    || routing.ranks.values().any(|r| {
+                        r.pending_aborts.contains_key(&wire) || r.overflow_keys.contains_key(&wire)
+                    })
                 {
                     return Err(Error::DuplicateRequestId { request_id });
                 }
                 let Some(id) = P::retry_id_mut(&mut request) else {
-                    return Err(Error::DuplicateRequestId { request_id });
+                    return Err(Error::CancellationPending { request_id });
                 };
                 id.clone_from(&wire);
                 caller_id = Some(std::mem::replace(&mut request_id, wire));
@@ -2764,6 +2825,7 @@ impl<P: EngineProtocol> Client<P> {
             inner: &self.inner,
             engine_id: self.inner.engines[position].engine_id.clone(),
             request_id,
+            attempt,
             armed: true,
         };
         // The registration may have started the engine's silence count
@@ -2807,7 +2869,10 @@ impl<P: EngineProtocol> Client<P> {
             return Err(error);
         }
         // Charge an accepted or owned queued prompt to the silence allowance.
-        self.inner.registry.lock().handed(&guard.request_id);
+        self.inner
+            .registry
+            .lock()
+            .handed(&guard.request_id, attempt);
         self.inner.loads_moved();
 
         // SGLang has independent ranks. Ordinary submits still wake peers only
@@ -3624,6 +3689,7 @@ struct SubmitGuard<'a, P: EngineProtocol> {
     inner: &'a ClientInner<P>,
     engine_id: EngineId,
     request_id: String,
+    attempt: u64,
     armed: bool,
 }
 
@@ -3633,6 +3699,10 @@ impl<P: EngineProtocol> SubmitGuard<'_, P> {
     fn take_back(&mut self, abort: bool) {
         self.armed = false;
         let mut registry = self.inner.registry.lock();
+        // A fast terminal can retire this attempt before submit resumes.
+        if registry.attempt_of(&self.request_id) != self.attempt {
+            return;
+        }
         let recorded = self.inner.release_one(
             &self.engine_id,
             &self.request_id,

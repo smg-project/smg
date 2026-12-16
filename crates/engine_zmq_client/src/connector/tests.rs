@@ -907,6 +907,8 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     observe_request(&client, "recv", false);
     assert_eq!(report(0, None, 0.5).active_kv_usage, None);
 
+    assert!(client.inner.routing.lock().ranks[&0].pending_id("recv"));
+
     // Once decoding starts, cancellation cannot leave a receive in flight.
     let _decode = client
         .submit(pd_request("progress", 0, true))
@@ -918,6 +920,8 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     // An unrelated cancellation must not hide the release of the earlier pin.
     assert_eq!(report(1, None, 0.0).active_kv_usage, None);
     assert_eq!(report(0, Some("progress"), 0.5).active_kv_usage, Some(0.0));
+
+    assert!(!client.inner.routing.lock().ranks[&0].pending_id("recv"));
 
     // Progress from a later Add orders the snapshot after the earlier abort.
     let _early = client.submit(request_for("early", 0)).await.unwrap();
@@ -936,10 +940,41 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
         },
     );
     assert_eq!(report(1, None, 0.0).active_kv_usage, None);
+    let overflow = format!("overflow-{MAX_PENDING_ABORTS_PER_RANK}");
+    let finish = |normal| {
+        client.inner.release_finished(
+            BatchAccounting {
+                engine_index: 0,
+                held: true,
+                batch_retains_kv: false,
+                raw_counts: None,
+                received_at: Instant::now(),
+            },
+            [(overflow.as_str(), normal)],
+            [],
+        );
+    };
+    finish(true);
     let _next = client.submit(request_for("next", 0)).await.unwrap();
     assert_eq!(report(0, Some("next"), 0.5).active_kv_usage, None);
     assert!(client.inner.routing.lock().ranks[&0].is_pending_aborts_empty());
     assert_eq!(report(0, None, 0.0).active_kv_usage, Some(0.0));
+
+    // The same overflow with a failed terminal must not create a pin later.
+    overflow_cancellations(
+        client.inner.routing.lock().ranks.get_mut(&0).unwrap(),
+        KvRetention {
+            on_finish: true,
+            ..PLAIN
+        },
+    );
+    finish(false);
+    for i in 0..MAX_PENDING_ABORTS_PER_RANK {
+        report(0, Some(&format!("overflow-{i}")), 0.0);
+    }
+    assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
+    let _after = client.submit(request_for("after", 0)).await.unwrap();
+    assert_eq!(report(0, Some("after"), 0.5).active_kv_usage, Some(0.0));
 
     let mut notice = pd_request("notice", 0, true);
     notice.abort_immediately = true;
@@ -1863,8 +1898,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     // the writer runs `mark_admitted` right before `send_message`,
     // `release_finished` retires `inflight` while `submit` is still parked.
     let engine = &mut engines[0];
-    let submit_fut = client.submit(request_for("fast-race", 0));
-    tokio::pin!(submit_fut);
+    let mut submit_fut = Box::pin(client.submit(request_for("fast-race", 0)));
     assert!(
         submit_fut.as_mut().now_or_never().is_none(),
         "submit must park in await_writes on first poll"
@@ -1914,8 +1948,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     })
     .await
     .expect("fast terminal output must retire inflight while submit is still parked");
-    let mut fast_stream = submit_fut.await.unwrap();
-    while fast_stream.next().await.is_some() {}
+
     assert_eq!(
         client
             .engine_load(0)
@@ -1923,6 +1956,20 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
             .active_kv_usage,
         Some(0.0),
         "fast completion racing await_writes must report zero active KV"
+    );
+    let retry = client.submit(request_for("fast-race", 0)).await.unwrap();
+    let EngineInbound::Add(add) = engine.recv().await.unwrap() else {
+        panic!("expected Add")
+    };
+    assert_eq!(add.request_id, "fast-race");
+    drop(submit_fut);
+    assert_eq!(
+        client.inner.registry.lock().attempt_of(&add.request_id),
+        retry.attempt
+    );
+    drop(retry);
+    assert!(
+        matches!(engine.recv().await.unwrap(), EngineInbound::Abort(ids) if ids == [add.request_id])
     );
 }
 
@@ -2035,7 +2082,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
 
     assert!(matches!(
         sg_client.submit(sg_req).await,
-        Err(Error::DuplicateRequestId { .. })
+        Err(Error::CancellationPending { .. })
     ));
 
     // Deterministically verify SGLang's exact 60 ms cache window: 59 ms after
@@ -2480,6 +2527,15 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     client.abort(&engine_id, "dup-x").await.unwrap();
     engines[0].recv_request().await.unwrap();
     let old_gen = client.inner.routing.lock().ranks[&0].pending_aborts["dup-x"].abort_gen;
+    // Simulate a saturated filter. It must never reject a newly generated wire id.
+    client
+        .inner
+        .routing
+        .lock()
+        .ranks
+        .get_mut(&0)
+        .unwrap()
+        .fenced_ids = vec![u64::MAX; 1024];
     let retry = client.submit(request_for("dup-x", 0)).await.unwrap();
     let EngineInbound::Add(req) = engines[0].recv().await.unwrap() else {
         panic!("expected retry")
@@ -6537,7 +6593,7 @@ fn an_add_the_engine_never_received_queues_no_allowance() {
         registry.work_end.saturating_duration_since(before),
         Duration::ZERO
     );
-    registry.handed("req-1");
+    registry.handed("req-1", registry.attempt_of("req-1"));
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
@@ -6545,8 +6601,8 @@ fn an_add_the_engine_never_received_queues_no_allowance() {
         "a million tokens of prefill in hand: {in_hand:?}"
     );
     // Handed before, or gone: nothing more.
-    registry.handed("req-1");
-    registry.handed("req-2");
+    registry.handed("req-1", registry.attempt_of("req-1"));
+    registry.handed("req-2", registry.attempt_of("req-2"));
     assert_eq!(registry.prefill_pending_tokens(), 1_000_000);
     assert_eq!(registry.work_end.saturating_duration_since(before), in_hand);
     // Withdrawn before its first output: pending no more, the allowance
@@ -6570,8 +6626,8 @@ fn the_default_prefill_allowance_is_500_s_per_million_tokens() {
     let before = Instant::now();
     let _first = registry.register("req-1".to_string(), 1_000_000, true);
     let _second = registry.register("req-2".to_string(), 1_000_000, true);
-    registry.handed("req-1");
-    registry.handed("req-2");
+    registry.handed("req-1", registry.attempt_of("req-1"));
+    registry.handed("req-2", registry.attempt_of("req-2"));
     let in_hand = registry.work_end.saturating_duration_since(before);
     assert!(
         in_hand >= Duration::from_secs(1_000) && in_hand < Duration::from_secs(1_001),

@@ -2515,6 +2515,7 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
         | Error::Io(_)
         | Error::Transport(_)
         | Error::ClientClosed { .. }
+        | Error::CancellationPending { .. }
         | Error::EngineInputBlocked { .. }
         | Error::EngineInputFull { .. }
         | Error::EngineInputBytesFull { .. }
@@ -3076,6 +3077,10 @@ mod tests {
             request_id: "r".to_string(),
         };
         assert_eq!(zmq_status(stream_closed()).code(), Code::Unavailable);
+        let pending = Error::CancellationPending {
+            request_id: "r".into(),
+        };
+        assert_eq!(zmq_status(pending).code(), Code::Unavailable);
         let shared_dead = Error::Shared(Arc::new(Error::EngineCoreDead));
         assert_eq!(zmq_status(shared_dead).code(), Code::Unavailable);
         let shared_closed = Error::Shared(Arc::new(closed()));
