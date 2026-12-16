@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "engine-zmq-client"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -3870,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "llm-tokenizer"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
