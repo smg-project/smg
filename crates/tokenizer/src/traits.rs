@@ -219,13 +219,13 @@ pub trait IncrementalDecoder: Send + Sync {
     /// Position a fresh (or just reset) decoder after `ids` of prompt context
     /// without emitting their text. The default steps each id and drops the
     /// output; a decoder whose seeded state differs from stepping (for example,
-    /// standalone `Metaspace` when the seed ends in U+FFFD) overrides it and
-    /// may rebuild its state from `ids` alone. The crate's decoders suppress
-    /// any seed-held text if `finish_into` is called before any token is
-    /// stepped; a decoder using the default may release what the seed left at
-    /// `finish_into`, so a caller that may finish without stepping calls
-    /// `reset()`. If seeding returns an error, the decoder is left reset (as
-    /// [`Self::reset`] leaves it) so no prompt text remains pending.
+    /// standalone `Metaspace` or `WordPiece` when the seed ends in U+FFFD)
+    /// overrides it and may rebuild its state from `ids` alone. The crate's
+    /// decoders suppress any seed-held text if `finish_into` is called before
+    /// any token is stepped; a decoder using the default may release what the
+    /// seed left at `finish_into`, so a caller that may finish without stepping
+    /// calls `reset()`. If seeding returns an error, the decoder is left reset
+    /// (as [`Self::reset`] leaves it) so no prompt text remains pending.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         let mut discard = String::new();
         for &id in ids {
@@ -916,9 +916,9 @@ pub trait Decoder: Send + Sync {
     /// A per-stream decoder for a stream that starts at the sequence's first
     /// token, such as [`crate::Sequence`]. Unlike
     /// [`incremental_decoder`](Self::incremental_decoder), it may depend on a
-    /// token's position (standalone `Metaspace` renders the first kept token
-    /// differently), so callers that replay context windows must use
-    /// [`incremental_decoder`](Self::incremental_decoder). Defaults to
+    /// token's position (standalone `Metaspace` or `WordPiece` renders the
+    /// first kept token differently), so callers that replay context windows
+    /// must use [`incremental_decoder`](Self::incremental_decoder). Defaults to
     /// [`incremental_decoder`](Self::incremental_decoder).
     #[inline]
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
