@@ -1775,30 +1775,51 @@ async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
         16
     );
     assert_eq!(w.max_running_requests(), Some(20));
+    // An unprofiled reply can understate the width and omit a live peer.
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(3995));
+    }
+    polled_between(
+        &monitor,
+        &w,
+        (at(4000), at(4005)),
+        poll_response(&[(0, 0)], 1, true),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
 }
 
 #[tokio::test]
-async fn rank_width_receipt_silence_spends_accumulated_progress_credit() {
-    let (monitor, w) = rank_monitor("grpc://silent-receipts:9000");
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
-    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
-    let mut slow = rank_push(2, 4);
-    for (ms, age) in [(100, 3080), (1100, 1080), (3100, 3079)] {
-        slow.age = Duration::from_millis(age);
-        for rank in [0, 1] {
-            monitor.apply_pushed_load(&w, rank, &slow, at(ms));
-        }
-        monitor.flush_pushed();
-        if ms == 3100 {
-            assert_eq!(mode(ms + 10), PollMode::Fallback);
-        } else {
-            assert_eq!(mode(ms + 10), PollMode::Suppressed);
-        }
-        if ms == 1100 {
-            assert_eq!(mode(2110), PollMode::Fallback);
-            monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(2110), None);
+async fn rank_width_fallback_spends_accumulated_progress_credit() {
+    for disagree in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://silent-receipts:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+        polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+        let mut slow = rank_push(2, 4);
+        for (ms, age) in [(100, 3080), (1100, 1080), (3100, 3079)] {
+            slow.age = Duration::from_millis(age);
+            for rank in [0, 1] {
+                monitor.apply_pushed_load(&w, rank, &slow, at(ms));
+            }
+            monitor.flush_pushed();
+            if ms == 3100 {
+                assert_eq!(mode(ms + 10), PollMode::Fallback);
+            } else {
+                assert_eq!(mode(ms + 10), PollMode::Suppressed);
+            }
+            if ms == 1100 {
+                if disagree {
+                    for rank in [0, 1] {
+                        let mut row = rank_push(2 + rank as u32, 4);
+                        row.age = Duration::from_millis(2080);
+                        monitor.apply_pushed_load(&w, rank, &row, at(2100));
+                    }
+                    monitor.flush_pushed();
+                }
+                assert_eq!(mode(2110), PollMode::Fallback);
+                monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(2110), None);
+            }
         }
     }
 }
@@ -1838,4 +1859,51 @@ async fn rank_width_dropping_one_floor_keeps_other_ranks_progress() {
         }
     }
     assert_eq!(w.max_running_requests(), Some(12));
+}
+
+#[tokio::test]
+async fn rank_width_advancing_samples_catch_up_after_a_missed_beat() {
+    let (monitor, w) = rank_monitor("grpc://missed-beat:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    for i in 0..11 {
+        let ms = i * 1000 + 100;
+        if i % 3 != 2 {
+            let mut row = rank_push(2, 4);
+            row.age = Duration::from_millis(if i % 3 == 0 { 2280 } else { 1080 });
+            for rank in [0, 1] {
+                monitor.apply_pushed_load(&w, rank, &row, at(ms));
+            }
+            monitor.flush_pushed();
+        }
+        if monitor.poll_mode_for(&w, at(ms + 10), Duration::from_secs(1)) == PollMode::Fallback {
+            polled_at(&monitor, &w, at(ms + 10), poll_response(&[(0, 0)], 2, true));
+        }
+    }
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_an_out_of_order_batch_cannot_turn_a_replay_into_progress() {
+    let (monitor, w) = rank_monitor("grpc://repeated-batch:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+    }
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(3000), poll_with_slots(&[(0, 1000)], 1, 4));
+    let push = |received, sampled| {
+        let mut row = rank_push(1, 4);
+        row.age = Duration::from_millis(received - sampled - 20);
+        monitor.apply_pushed_load(&w, 0, &row, at(received));
+        monitor.flush_pushed();
+    };
+    push(3100, 2000);
+    push(3200, 1000);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    assert_eq!(mode(4000), PollMode::Suppressed);
+    push(4100, 2000);
+    assert_eq!(mode(5000), PollMode::Fallback);
 }

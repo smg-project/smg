@@ -1571,15 +1571,16 @@ async fn rank_width_an_unresolved_shrink_does_not_retire_an_unrelated_rank() {
     monitor.apply_pushed_load(&w, 0, &rank_push(4, 8), at(100));
     let mut row = pushed(1);
     row.snapshot.max_running_requests = 4;
-    monitor.apply_pushed_load(&w, 3, &row, at(1005));
     monitor.apply_pushed_load(&w, 0, &row, at(1010));
+    monitor.apply_pushed_load(&w, 3, &row, at(1030));
     polled_between(
         &monitor,
         &w,
-        (at(1000), at(1020)),
+        (at(1000), at(1040)),
         poll_with_slots(&ranks[..3], 3, 4),
     );
     row.age = Duration::from_millis(1000);
+    row.snapshot.max_running_requests = 8;
     monitor.apply_pushed_load(&w, 1, &row, at(2010));
     polled_between(
         &monitor,
@@ -1587,5 +1588,79 @@ async fn rank_width_an_unresolved_shrink_does_not_retire_an_unrelated_rank() {
         (at(2000), at(2030)),
         poll_with_slots(&ranks, 4, 4),
     );
-    assert_eq!(w.max_running_requests(), Some(16));
+    assert_eq!(w.max_running_requests(), Some(20));
+}
+
+#[tokio::test]
+async fn rank_width_late_token_counts_have_independent_clocks() {
+    let (monitor, w) = rank_monitor("grpc://late-counts:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms) + PUSHED_ONE_WAY_MARGIN;
+    monitor.apply_pushed_load(&w, 0, &pushed(1).used_tokens(100).total_tokens(1000), at(0));
+    monitor.apply_pushed_load(&w, 0, &pushed(2).total_tokens(2000), at(100));
+    let mut late = pushed(7).used_tokens(900).total_tokens(1500);
+    late.age = Duration::from_millis(60);
+    monitor.apply_pushed_load(&w, 0, &late, at(120));
+    monitor.flush_pushed();
+    let check = |age| {
+        let report = published_report(&monitor, w.url());
+        let row = &report.loads[0];
+        assert_eq!(row.num_running_reqs, 2);
+        assert_eq!((row.num_used_tokens, row.max_total_num_tokens), (900, 2000));
+        assert_eq!(row.kept_used_tokens_age_ms, Some(age));
+    };
+    check(40);
+    monitor.apply_pushed_load(&w, 0, &pushed(2), at(150));
+    monitor.flush_pushed();
+    check(90);
+    let mut total = pushed(7).total_tokens(3000);
+    total.age = Duration::from_millis(30);
+    monitor.apply_pushed_load(&w, 0, &total, at(160));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[0];
+    assert_eq!(row.max_total_num_tokens, 3000);
+    assert_eq!(row.kept_total_tokens_age_ms, Some(20));
+    assert_eq!(row.kept_used_tokens_age_ms, Some(90));
+}
+
+#[tokio::test]
+async fn rank_width_expansion_keeps_the_current_measurement_after_a_late_repeat() {
+    let (monitor, w) = rank_monitor("grpc://late-expansion:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    let mut row = rank_push(2, 4);
+    monitor.apply_pushed_load(&w, 1, &row, at(1080));
+    row.age = Duration::from_millis(60);
+    monitor.apply_pushed_load(&w, 1, &row, at(1100));
+    let mut poll = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    poll.loads[1].max_running_requests = 16;
+    polled_between(&monitor, &w, (at(1000), at(1050)), poll);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_first_complete_departure_dates_the_survivor() {
+    let (monitor, w) = rank_monitor("grpc://first-departure:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 2, 4));
+    let mut row = rank_push(2, 4);
+    monitor.apply_pushed_load(&w, 1, &row, at(900));
+    monitor.flush_pushed();
+    row.age = Duration::from_millis(200);
+    monitor.apply_pushed_load(&w, 1, &row, at(1010));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1030)),
+        poll_with_slots(&[(0, 1000)], 1, 4),
+    );
+    let mut late = pushed(1);
+    late.age = Duration::from_millis(100);
+    late.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 0, &late, at(1040));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
 }
