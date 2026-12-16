@@ -536,7 +536,9 @@ impl TokenTextTable {
     /// text on its own, the prefix of the window it becomes. `None` for a
     /// token the step algorithm skips or holds: absent, a skipped special,
     /// an empty text, a text ending in the replacement character.
-    #[inline]
+    // Kept out of line so `HuggingFaceTokenizer::decode_step_into` keeps its
+    // register frame for byte-fallback decoders (matching `PieceTable::plain_text`).
+    #[inline(never)]
     pub(crate) fn step_texts(
         &self,
         id: TokenIdType,
