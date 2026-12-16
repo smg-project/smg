@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Instant};
+use std::{mem, sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
@@ -25,7 +25,9 @@ pub(super) struct Paid {
     /// When its turn came; `None` for a waiting ticket, which stands under its admission alone.
     turned: Option<Instant>,
     deadline: Instant,
-    counts: Counts,
+    owed: bool,
+    /// Kept when its end is counted: a request whose turn came starved is never put out.
+    starved: bool,
 }
 
 impl Paid {
@@ -38,7 +40,7 @@ impl Paid {
     /// Whether this replica still owes the ticket's end: [`ChargedHere::applied`] counts it
     /// where a later spec holds the ticket no more.
     pub(super) fn owed(&self) -> bool {
-        self.counts != Counts::Nothing
+        self.owed
     }
 
     /// What the ticket's end counts where its request files again: its starved turn keeps it
@@ -53,7 +55,7 @@ impl Paid {
 
     /// Whether the ticket's turn came starved ([`Counts::Aged`]).
     pub(super) fn starved(&self) -> bool {
-        self.counts == Counts::Aged
+        self.starved
     }
 
     /// From when the sweep would have counted the ticket's age ([`Ticket::stale_since`]).
@@ -62,16 +64,21 @@ impl Paid {
     }
 
     /// Counts the ticket's end by `end`, its wait running to its turn or to `until`, unless it
-    /// was counted already.
-    pub(super) fn ended(&self, rooms: &impl Rooms, end: TicketEnd, until: Instant) {
-        if self.counts == Counts::Nothing {
+    /// was counted already: every end of a dropped ticket is counted here, once.
+    pub(super) fn ended(&mut self, rooms: &impl Rooms, end: TicketEnd, until: Instant) {
+        if !mem::take(&mut self.owed) {
             return;
         }
         let waited = self
             .turned
             .unwrap_or(until)
             .saturating_duration_since(self.issued);
-        rooms.unheld(&self.admission, self.band, self.counts.end_as(end), waited);
+        rooms.unheld(
+            &self.admission,
+            self.band,
+            self.counts().end_as(end),
+            waited,
+        );
     }
 }
 
@@ -111,7 +118,8 @@ impl ChargedHere {
                 pools: ticket.pools,
                 turned,
                 deadline: ticket.waiter.deadline,
-                counts: ticket.counts,
+                owed: ticket.counts != Counts::Nothing,
+                starved: ticket.counts == Counts::Aged,
             };
             Some((id, paid))
         };
@@ -137,13 +145,14 @@ impl ChargedHere {
     }
 
     /// Counts as a turn the end of each entry whose admission `rooms` no longer holds at its
-    /// band, as `Tickets::applied` does a ticket's on file. The entry keeps its charge.
+    /// band, as `Tickets::applied` does a ticket's on file. The entry keeps its charge and its
+    /// starved turn. An entry the sweep would have ended goes first, ended as the sweep does.
     pub(super) fn applied(&mut self, rooms: &impl Rooms, now: Instant) {
+        self.expire(rooms, now);
         for paid in self.0.values_mut() {
             let room = rooms.room(&paid.admission, &paid.model, paid.pools);
-            if paid.owed() && !room.is_some_and(|room| room.holds(paid.band)) {
+            if !room.is_some_and(|room| room.holds(paid.band)) {
                 paid.ended(rooms, TicketEnd::Turn, now);
-                paid.counts = Counts::Nothing;
             }
         }
     }
@@ -160,7 +169,7 @@ impl ChargedHere {
         if self.0.get(&id).is_none_or(|paid| paid.gateway != gateway) {
             return;
         }
-        if let Some(paid) = self.0.remove(&id) {
+        if let Some(mut paid) = self.0.remove(&id) {
             paid.ended(rooms, TicketEnd::Client, now);
         }
     }
@@ -216,7 +225,7 @@ impl ChargedHere {
         if self.0.get(&id)?.gateway != asked.gateway {
             return None;
         }
-        let paid = self.0.remove(&id)?;
+        let mut paid = self.0.remove(&id)?;
         if paid.is_of(asked.gateway, asked.admission, asked.model, asked.pools) {
             return Some(paid);
         }

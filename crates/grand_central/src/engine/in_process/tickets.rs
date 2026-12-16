@@ -540,8 +540,9 @@ pub(crate) enum Admitted {
         /// Whether the request had a ticket here that a take of the lead dropped, its end still
         /// owed ([`Paid::owed`]).
         returned: bool,
-        /// Whether that ticket's turn came starved: its request is never put out.
-        starved: bool,
+        /// Whether the request had a ticket here that a take of the lead dropped, and its turn
+        /// never came starved ([`Paid::starved`]): it may be put out, though it states a ticket.
+        listable: bool,
     },
     /// The request takes a ticket.
     Held {
@@ -2403,7 +2404,7 @@ impl Tickets {
         // A request an earlier lead held keeps the charge it paid there, and was counted held
         // there unless a later spec counted its end.
         let returned = paid.as_ref().is_some_and(Paid::owed);
-        let starved = paid.as_ref().is_some_and(Paid::starved);
+        let listable = paid.as_ref().is_some_and(|paid| !paid.starved());
         let mut deferred_left = None;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
@@ -2459,7 +2460,7 @@ impl Tickets {
                 break 'admit Admitted::Arrived {
                     booked: None,
                     returned,
-                    starved,
+                    listable,
                 };
             }
             let mut terms = room.terms();
@@ -2537,7 +2538,7 @@ impl Tickets {
                 break 'admit Admitted::Arrived {
                     booked: Some((asked.part, asked.pools)),
                     returned,
-                    starved,
+                    listable,
                 };
             }
             if file.closed || full || !asked.holds {
@@ -2652,7 +2653,7 @@ impl Tickets {
         };
         // Decided at once, a returned request ends its dropped ticket: as a turn where it passes,
         // and where it is refused as the close or a ticket handed back ends one on file.
-        if let Some(paid) = paid {
+        if let Some(mut paid) = paid {
             let end = match answer {
                 Admitted::Passed { .. } | Admitted::Arrived { .. } | Admitted::Held { .. } => {
                     TicketEnd::Turn

@@ -591,7 +591,7 @@ fn a_turn_that_came_starved_before_a_take_keeps_its_request_starved() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: true,
-            starved: true,
+            listable: false,
         }
     );
     let ends: Vec<_> = by_name(&spec).into_iter().map(|(.., end, _)| end).collect();
@@ -599,18 +599,29 @@ fn a_turn_that_came_starved_before_a_take_keeps_its_request_starved() {
 }
 
 /// A later spec that holds a dropped ticket's admission no more counts its end, as it does a
-/// ticket's on file: its request asked again is counted held as a new arrival.
+/// ticket's on file, unless the sweep would have ended the ticket by then: its request asked
+/// again is counted held as a new arrival.
 #[cfg(feature = "controller")]
 #[test]
 fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec() {
-    for asks_again in [false, true] {
+    let past_its_end = TERMS.queue_timeout + DISPATCH_TTL;
+    let cases = [
+        (
+            Duration::from_secs(2),
+            TicketEnd::Turn,
+            Duration::from_secs(2),
+        ),
+        (past_its_end, TicketEnd::Waited, TERMS.queue_timeout),
+    ];
+    for ((after, end, waited), asks_again) in
+        cases.into_iter().flat_map(|c| [(c, false), (c, true)])
+    {
         let (tickets, before, now) = (Tickets::default(), Spec::of(0), Instant::now());
         let id = held(tickets.admit(&under(1, NORTH, 1), before.pool(), &before, now));
         assert!(tickets.lead_taken(&before, led(3), now));
-        let (gone, applied) = (Spec::default().later(), now + Duration::from_secs(2));
+        let (gone, applied) = (Spec::default().later(), now + after);
         tickets.pushing().applied(&gone, applied);
-        let turn = (ADMISSION.to_owned(), -100, TicketEnd::Turn, applied - now);
-        assert_eq!(by_name(&gone), [turn]);
+        assert_eq!(by_name(&gone), [(ADMISSION.to_owned(), -100, end, waited)]);
 
         let back = Spec::of(0).later();
         if asks_again {
@@ -626,6 +637,78 @@ fn a_dropped_ticket_whose_admission_a_later_spec_holds_no_more_ends_at_that_spec
         } else {
             assert!(tickets.give_up_of(NORTH, id, &back, applied));
             assert!(by_name(&back).is_empty(), "its end was counted at the spec");
+        }
+    }
+}
+
+/// A later spec that counts a dropped ticket's end leaves the charge and the starved turn of its
+/// request: asked again, held or fitting at once, it is kept from eviction only if it starved.
+#[cfg(feature = "controller")]
+#[test]
+fn a_dropped_tickets_charge_and_starved_turn_outlive_a_spec_that_counts_its_end() {
+    let ages = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: 3,
+        queue_order: QueueOrder::Fifo,
+        reserved_share: 0.0,
+    };
+    let spec = || {
+        let pool = Pool {
+            entries: BandEntries::of([ages]),
+            ..Pool::with_room(0)
+        };
+        Spec::default().with(ADMISSION, MODEL, pool)
+    };
+    for (starved, fits) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (tickets, before, now) = (Tickets::default(), spec(), Instant::now());
+        let id = held(tickets.admit(&under(1, NORTH, 1), before.pool(), &before, now));
+        let aged = now + Duration::from_millis(500);
+        if starved {
+            before.pool().free.set(2);
+            let higher = Asked {
+                band: -10,
+                ..under(1, SOUTH, 2)
+            };
+            tickets.admit(&higher, before.pool(), &before, aged);
+            assert_eq!(stands(&tickets, id), Some(Wait::Now));
+        }
+        assert!(tickets.lead_taken(&before, led(3), aged));
+        tickets.pushing().applied(&Spec::default().later(), aged);
+        let back = spec().later().later();
+        tickets.pushing().applied(&back, aged);
+        let charged = || tickets.own_under(id, NORTH, ADMISSION, MODEL, 1);
+        assert_eq!(charged(), Some(before.number()), "{starved} {fits}");
+
+        back.pool().free.set(if fits { 10 } else { 0 });
+        let again = Asked {
+            ticket: Some(id),
+            ..under(3, NORTH, 1)
+        };
+        let answer = tickets.admit(&again, back.pool(), &back, aged);
+        if fits {
+            let (booked, listable) = (Some((PART, 1)), !starved);
+            let arrived = Admitted::Arrived {
+                booked,
+                returned: false,
+                listable,
+            };
+            assert_eq!(answer, arrived);
+        } else {
+            assert!(
+                matches!(answer, Admitted::Held { filed: true, .. }),
+                "{answer:?}"
+            );
+            let counts = tickets
+                .file
+                .lock()
+                .tickets
+                .get(&id)
+                .map(|ticket| ticket.counts);
+            let starved_turn = if starved { Counts::Aged } else { Counts::End };
+            assert_eq!(counts, Some(starved_turn));
+            assert_eq!(charged(), Some(before.number()), "{starved} {fits}");
         }
     }
 }

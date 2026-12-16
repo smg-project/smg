@@ -689,8 +689,8 @@ impl<'m> Unfiled<'m> {
 ///   [`first_ask`] says is no first ask, goes on with no ticket, booking or count.
 /// - Not counted again: a pass at a ticket's turn (it is the ticket's), a waiting ticket answered
 ///   again, an answer to a request this replica counted held before a take of the lead dropped
-///   its ticket, and under `enforce` any answer on a ticket its host minted itself
-///   ([`first_answer`]).
+///   its ticket while that ticket's end is owed, and under `enforce` any answer on a ticket its
+///   host minted itself ([`first_answer`]).
 /// - A host without reports skips holds that all depend on them.
 /// - Under `count-only` no ticket is issued or taken back: a request that does not pass is counted
 ///   `would-hold` and decided unbooked, but passes unbooked where a pool of its road holds no worker.
@@ -951,7 +951,8 @@ fn hosts_own(asked: &Asked<'_>, stated: u64) -> bool {
 /// file judges and books such a request as a new arrival, and the hold counts none of its answers.
 /// A ticket is read under `enforce` alone, so where a later document turns the admission to
 /// `count-only` while such a ticket waits, the request is counted by that mode. Nor is it where the
-/// replica counted the request held before a take of the lead dropped its ticket (`returned`).
+/// replica counted the request held before a take of the lead dropped its ticket, and no later
+/// spec has counted that ticket's end since (`returned`).
 #[inline(always)]
 fn first_answer(asked: &Asked<'_>, stated: Option<u64>, returned: bool) -> bool {
     !returned && !stated.is_some_and(|stated| hosts_own(asked, stated))
@@ -1021,7 +1022,7 @@ fn filed<'m>(
         tickets::Admitted::Arrived {
             booked,
             returned,
-            starved,
+            listable,
         } => {
             // Under entries that may put a placed request out, an arrival that passes here with its
             // part booked, having not fit at the step, is offered to the list as one that fits at the
@@ -1029,7 +1030,7 @@ fn filed<'m>(
             if booked.is_some() && room.hold().entries.puts_out() {
                 offered(
                     room,
-                    asker.ticket.is_none() || (returned && !starved),
+                    asker.ticket.is_none() || listable,
                     (part, booked_on),
                     facts,
                 );
