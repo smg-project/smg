@@ -174,8 +174,11 @@ impl PoolMembers {
         let mut find = || {
             let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
             reopened = woke;
-            // What an encode request reads off its prefills' list.
-            self.keep_encoders_load_limit(&found);
+            // What an encode request reads off its prefills' list. An empty list may return before
+            // the lookup, so its answer is not kept.
+            if !self.workers.is_empty() {
+                self.keep_encoders_load_limit(&found);
+            }
             found
         };
         let (named, word) = self

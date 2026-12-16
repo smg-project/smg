@@ -14,6 +14,9 @@ script:
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 8 }
+  # The engine reads the report after the gateway shows it: 16 of 16.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, load_limit: "0" }, is: 1 }
   - send: { as: shed, headers: { x-session-id: talk-1 } }
   # Both under the load limit: the shed moved no pin.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
@@ -22,6 +25,8 @@ script:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
       report_read: { worker: b, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, load_limit: "0" }, is: 0 }
   - send: { as: back, count: 4, headers: { x-session-id: talk-1 } }
   # No key: round-robin takes both workers.
   - send: { as: unkeyed, count: 2 }
