@@ -2295,18 +2295,25 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
         );
     }
 
-    // Checked `Charsmap::transform` agrees with `Precompiled::transform` on
-    // every ASCII byte and every candidate code point for valid maps.
+    // Checked `Charsmap::transform` and `Charsmap::leaves_unchanged` agree with
+    // `Precompiled::transform` on every ASCII byte and every candidate code
+    // point for valid maps.
     for (name, charsmap) in compared_maps() {
         let (_, map) = with_map(&charsmap);
         let checked = super::Charsmap::from_precompiled(&map).expect("valid map parses");
         let mut buf = [0u8; 4];
         for byte in 0u8..128 {
             let text: &str = char::from(byte).encode_utf8(&mut buf);
+            let lib_res = map.transform(text);
             assert_eq!(
                 checked.transform(text).expect("valid ASCII"),
-                map.transform(text),
+                lib_res,
                 "{name}: ASCII {byte}"
+            );
+            assert_eq!(
+                checked.leaves_unchanged(text).expect("valid ASCII"),
+                lib_res.is_none_or(|to| to == text),
+                "{name}: leaves_unchanged ASCII {byte}"
             );
         }
         for range in super::TWO_BYTE_CANDIDATES
@@ -2316,10 +2323,16 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
             for code in range.clone() {
                 let c = char::from_u32(code).expect("scalar");
                 let text: &str = c.encode_utf8(&mut buf);
+                let lib_res = map.transform(text);
                 assert_eq!(
                     checked.transform(text).expect("valid candidate"),
-                    map.transform(text),
+                    lib_res,
                     "{name}: U+{code:04X}"
+                );
+                assert_eq!(
+                    checked.leaves_unchanged(text).expect("valid candidate"),
+                    lib_res.is_none_or(|to| to == text),
+                    "{name}: leaves_unchanged U+{code:04X}"
                 );
             }
         }
@@ -2440,8 +2453,11 @@ fn shadowed_corrupt_deeper_leaf_loads_and_serves() {
         json!(STANDARD.encode(raw))
     };
 
-    // 1. Valid `\r -> " "` shadows corrupt `\r\n` leaf (both mid-char and past-blob).
-    for offset in [1u32, 999u32] {
+    // 1. Valid `\r -> " "` shadows corrupt `\r\n` leaf (both mid-char and past-blob):
+    //    `character_map` lays out the blob as ` \0中\0`, so offset 1 is the NUL
+    //    terminator after ` ` (a valid empty replacement) while offset 3 hits
+    //    continuation byte `0xB8` inside `中`.
+    for offset in [3u32, 999u32] {
         let mut def = definition();
         def["normalizer"]["precompiled_charsmap"] =
             corrupt_key_in_map(&[(b"\r", " "), (b"\r\n", "\u{4e2d}")], b"\r\n", offset);
@@ -2462,6 +2478,7 @@ fn shadowed_corrupt_deeper_leaf_loads_and_serves() {
 
     // 2. Valid `a -> A` shadows corrupt `a\u{0301}` leaf, and an overlong
     //    unreachable continuation `a\xE0\x80\x80` does not block loading.
+    //    Both blobs are `A\0中\0`, so offset 3 falls inside `中`.
     for (entries, bad_key, sample) in [
         (
             &[(b"a".as_slice(), "A"), ("a\u{0301}".as_bytes(), "\u{4e2d}")][..],
@@ -2478,7 +2495,7 @@ fn shadowed_corrupt_deeper_leaf_loads_and_serves() {
         ),
     ] {
         let mut def = definition();
-        def["normalizer"]["precompiled_charsmap"] = corrupt_key_in_map(entries, bad_key, 1);
+        def["normalizer"]["precompiled_charsmap"] = corrupt_key_in_map(entries, bad_key, 3);
         let lib = library(&def);
         assert!(UnigramEncoder::from_tokenizer(&*lib).is_ok());
         let tok = HuggingFaceTokenizer::from_tokenizer(lib.clone());
@@ -2591,13 +2608,17 @@ fn precompiled_map_oob_trie_walk_fails_at_load() {
 fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
     // 1. Replacement blob with NO trailing NUL (last byte is part of the
     //    replacement text) across ASCII `kept`, two-byte, and General
-    //    Punctuation `Admitted::of` roads.
+    //    Punctuation `Admitted::of` roads, including replacements that merely
+    //    start with the key followed by another byte.
     for (key, replacement, expect_same) in [
         ("b", "xy", false),
+        ("b", "bx", false),
         ("b", "b", true),
         ("\u{e9}", "xy", false),
+        ("\u{e9}", "\u{e9}x", false),
         ("\u{e9}", "\u{e9}", true),
         ("\u{2014}", "xy", false),
+        ("\u{2014}", "\u{2014}x", false),
         ("\u{2014}", "\u{2014}", true),
     ] {
         let mut raw = STANDARD
@@ -2616,6 +2637,11 @@ fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
             checked.transform(key).expect("transform"),
             map.transform(key)
         );
+        assert_eq!(
+            checked.leaves_unchanged(key).expect("leaves_unchanged"),
+            expect_same,
+            "unterminated leaves_unchanged for {key:?} -> {replacement:?}"
+        );
         if key == "b" {
             assert_eq!(encoder.keeps(b'b'), expect_same);
         } else if key == "\u{e9}" {
@@ -2626,12 +2652,16 @@ fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
     }
 
     // 2. Replacement whose terminating NUL is the very last byte of `norm`
-    //    across ASCII `kept`, two-byte, and General Punctuation roads, plus
-    //    input chunks with NUL at the start or last byte (`"\0"`, `"\0b"`, `"b\0"`).
+    //    across ASCII `kept`, two-byte, and General Punctuation roads (both
+    //    exact match and longer prefix match), plus input chunks with NUL at
+    //    the start or last byte (`"\0"`, `"\0b"`, `"b\0"`).
     for (key, replacement, expect_same) in [
         ("b", "b", true),
+        ("b", "bx", false),
         ("\u{e9}", "\u{e9}", true),
+        ("\u{e9}", "\u{e9}x", false),
         ("\u{2014}", "\u{2014}", true),
+        ("\u{2014}", "\u{2014}x", false),
     ] {
         let map_json = json!(character_map(&[(key, replacement)]));
         let (encoder, map) = with_map(&map_json);
@@ -2639,6 +2669,10 @@ fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
         assert_eq!(checked.norm.as_bytes().last(), Some(&0u8));
         assert_eq!(checked.transform(key).expect("key"), Some(replacement));
         assert_eq!(checked.transform(key).expect("key"), map.transform(key));
+        assert_eq!(
+            checked.leaves_unchanged(key).expect("leaves_unchanged"),
+            expect_same
+        );
         if key == "b" {
             assert_eq!(encoder.keeps(b'b'), expect_same);
         } else if key == "\u{e9}" {
@@ -2647,6 +2681,21 @@ fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
             assert_eq!(encoder.admitted.keeps_punct(0x80, 0x94), expect_same);
         }
     }
+
+    // Embedded NUL in `chunk` when `norm` has two trailing NULs (`"b\0\0"`):
+    // `Precompiled::transform("b\0")` stops at the first NUL (`Some("b") !=
+    // "b\0"`), so `leaves_unchanged("b\0")` must return `false`.
+    let mut double_nul = STANDARD
+        .decode(character_map(&[("b", "b")]))
+        .expect("valid base64");
+    double_nul.push(0);
+    let (_, double_nul_map) = with_map(&json!(STANDARD.encode(double_nul)));
+    let double_nul_checked = super::Charsmap::from_precompiled(&double_nul_map).expect("valid map");
+    assert_eq!(double_nul_map.transform("b\0"), Some("b"));
+    assert!(!double_nul_checked
+        .leaves_unchanged("b\0")
+        .expect("embedded nul"));
+    assert!(double_nul_checked.leaves_unchanged("b").expect("plain b"));
 
     let single = json!(character_map(&[("b", "xy")]));
     let (encoder, map) = with_map(&single);
@@ -2660,6 +2709,8 @@ fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
         checked.transform("b\0").expect("b+nul"),
         map.transform("b\0")
     );
+    assert!(checked.leaves_unchanged("\0").expect("nul"));
+    assert!(!checked.leaves_unchanged("b\0").expect("b+nul"));
     assert!(!encoder.keeps(b'b'));
 
     let mut def = definition();
@@ -2673,4 +2724,39 @@ fn precompiled_map_nul_at_last_byte_and_unterminated_replacement() {
             "encode parity with trailing NUL on {input:?}"
         );
     }
+}
+
+/// Every non-ASCII candidate pointing at one shared multi-megabyte replacement
+/// (even one whose prefix matches a candidate character) must be rejected in
+/// O(1) bytes per candidate rather than scanning to the trailing NUL.
+#[test]
+fn hostile_shared_long_replacement_admission_is_bounded() {
+    let mut units = vec![0u32; 768];
+    units[0] = 256u32 << 10;
+    for b in (0xC2u32..=0xDBu32).chain(std::iter::once(0xE2u32)) {
+        let pos = 256usize ^ (b as usize);
+        let off = (pos ^ 512) as u32;
+        units[pos] = (off << 10) | (1u32 << 8) | b;
+    }
+    units[512] = 1u32 << 31;
+
+    let mut raw = Vec::with_capacity(4 + units.len() * 4 + (1 << 20) + 4);
+    raw.extend_from_slice(&((units.len() * 4) as u32).to_le_bytes());
+    for u in units {
+        raw.extend_from_slice(&u.to_le_bytes());
+    }
+    // Start with valid candidate `\u{00e9}` followed by 1 MiB of `'x'` before
+    // the NUL: `\u{00e9}` matches its first two bytes and must still reject on
+    // byte 2 without scanning the rest of the blob.
+    raw.extend_from_slice("\u{00e9}".as_bytes());
+    raw.resize(raw.len() + (1 << 20), b'x');
+    raw.push(0);
+
+    let mut def = definition();
+    def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode(raw));
+    let lib = library(&def);
+    let encoder =
+        UnigramEncoder::from_tokenizer(&*lib).expect("loads without scanning 1 MiB * 1460");
+    assert!(!encoder.admitted.keeps_two_byte(0xC3, 0xA9));
+    assert!(!encoder.admitted.keeps_punct(0x80, 0x94));
 }
