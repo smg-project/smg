@@ -1764,3 +1764,29 @@ async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
         PollMode::Fallback
     );
 }
+
+#[tokio::test]
+async fn rank_width_receipt_silence_spends_accumulated_progress_credit() {
+    let (monitor, w) = rank_monitor("grpc://silent-receipts:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let mut slow = rank_push(2, 4);
+    for (ms, age) in [(100, 3080), (1100, 1080), (3100, 3079)] {
+        slow.age = Duration::from_millis(age);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &slow, at(ms));
+        }
+        monitor.flush_pushed();
+        if ms == 3100 {
+            assert_eq!(mode(ms + 10), PollMode::Fallback);
+        } else {
+            assert_eq!(mode(ms + 10), PollMode::Suppressed);
+        }
+        if ms == 1100 {
+            assert_eq!(mode(2110), PollMode::Fallback);
+            monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(2110), None);
+        }
+    }
+}

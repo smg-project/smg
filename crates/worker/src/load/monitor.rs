@@ -2182,6 +2182,15 @@ impl<G: Generation> WorkerMonitor<G> {
         else {
             return PollMode::Poll;
         };
+        if mode == PollMode::Fallback {
+            // A silent stream has stalled even if the fallback RPC fails.
+            // Keep the sample baseline but discard any catch-up credit.
+            if let Some(progress) = &mut file.confirmation.progress {
+                progress.surplus = Duration::ZERO;
+                progress.deferred = false;
+            }
+            return mode;
+        }
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
         let advertised = file
@@ -2195,8 +2204,7 @@ impl<G: Generation> WorkerMonitor<G> {
             advertised > 0 && file.report.loads.len() >= advertised && observed > advertised;
         // Widthless streams can grow too. Do not suppress the only poll
         // that can reconcile ranks outside the last complete listing.
-        if mode == PollMode::Suppressed
-            && file.report.dp_rank_count_unverified
+        if file.report.dp_rank_count_unverified
             && (file.confirmation.required
                 || excess_ids
                 || file.outside_polled_set()
