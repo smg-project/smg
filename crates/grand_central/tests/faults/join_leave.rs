@@ -1,10 +1,12 @@
 //! An engine listed at the controller's discovery file and taken off it again,
 //! timed from each rename of the file to the first and the last request the
-//! gateway places on it. `SMG_GC_FAULTS_FAST` runs one round at the least
-//! interval.
+//! gateway places on it. The engine is unlisted at its first request, so its
+//! leave can overlap the end of its join. `SMG_GC_FAULTS_FAST` runs one round
+//! at the least interval.
 
 use std::{
     ffi::OsStr,
+    future::{ready, Future},
     io::{self, Write},
     path::Path,
     time::{Duration, Instant},
@@ -15,7 +17,8 @@ use tokio::time;
 
 use crate::{
     bed::{Controllers, Fleet, Gateway, Replication},
-    load::Load,
+    load::{Load, REQUEST_WAIT},
+    replicas::ROOM,
 };
 
 /// Two engines stay listed; the last of the fleet joins and leaves.
@@ -25,7 +28,6 @@ const HOLD: Duration = Duration::from_millis(10);
 const RATE: u32 = 50;
 /// No request may reach the engine this many check intervals after its last.
 const QUIET_INTERVALS: u32 = 3;
-const CASE: Duration = Duration::from_secs(15 * 60);
 
 const SPEC: &str = r#"apiVersion: smg.policy/v1
 profiles:
@@ -63,6 +65,20 @@ impl Mode {
             }
         }
     }
+
+    /// Every start and every wait of every round at its limit, so the wait
+    /// that fails names its round and side.
+    fn limit(&self) -> Duration {
+        let rounds = u32::try_from(self.rounds).expect("a few rounds");
+        self.intervals
+            .iter()
+            .map(|&interval| {
+                let period = Duration::from_secs(interval);
+                let round = 2 * wait_limit(period) + QUIET_INTERVALS * period + ROOM + REQUEST_WAIT;
+                3 * ROOM + rounds * round
+            })
+            .sum()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -84,9 +100,10 @@ async fn an_engine_listed_and_unlisted_at_a_discovery_file_is_timed_to_its_first
         }
         Ok::<_, String>(results)
     };
-    let results = time::timeout(CASE, case)
+    let limit = mode.limit();
+    let results = time::timeout(limit, Box::pin(case))
         .await
-        .unwrap_or_else(|_| Err(format!("the case passed {CASE:?}; logs in {logs}")))
+        .unwrap_or_else(|_| Err(format!("the case passed {limit:?}; logs in {logs}")))
         .expect("each wait ends within its limit");
     for (interval, rounds) in results {
         for (metric, side) in [("join", 0), ("leave", 1)] {
@@ -147,26 +164,19 @@ async fn timed(interval: u64, mode: &Mode, dir: &Path) -> Result<Vec<[f64; 2]>, 
     )
     .await
     .expect("a gateway");
-    let load = Load::start([gateway.address(); 2], RATE);
 
-    let period = Duration::from_secs(interval);
-    let mut arrivals = Arrivals {
-        fleet: &workers,
-        next: 0,
-        engine: WORKERS - 1,
-        limit: 4 * period + Duration::from_secs(10),
-        quiet: QUIET_INTERVALS * period,
-    };
+    let mut arrivals = Arrivals::new(&workers, WORKERS - 1, Duration::from_secs(interval));
     let mut rounds = Vec::with_capacity(mode.rounds);
     for round in 1..=mode.rounds {
-        list(&file, &fleet);
-        let joining = Instant::now();
+        // Each round's requests are all answered before the next listing, so
+        // none the gateway placed on the engine's old row arrives as a join.
+        let load = Load::start([gateway.address(); 2], RATE);
+        let joining = list(&file, &fleet);
         let joined = arrivals
             .first(joining)
             .await
             .map_err(|error| failure(round, "join", error))?;
-        list(&file, listed);
-        let leaving = Instant::now();
+        let leaving = list(&file, listed);
         let left = arrivals
             .last(joined, leaving)
             .await
@@ -176,6 +186,16 @@ async fn timed(interval: u64, mode: &Mode, dir: &Path) -> Result<Vec<[f64; 2]>, 
             .until_workers(listed, None)
             .await
             .map_err(|error| failure(round, "leave", format!("kept the engine: {error}")))?;
+        let outcomes = load.stop().await;
+        arrivals
+            .none_on_engine(Instant::now())
+            .await
+            .map_err(|error| failure(round, "leave", error))?;
+        let failed = outcomes.failed();
+        if !failed.is_empty() {
+            let error = format!("failed {} of {}: {failed:?}", failed.len(), outcomes.len());
+            return Err(failure(round, "round's requests", error));
+        }
         let times = [after(joining, joined), after(leaving, left)];
         say(&format!(
             "round={round} interval_s={interval} join_s={:.3} leave_s={:.3}{}",
@@ -183,49 +203,96 @@ async fn timed(interval: u64, mode: &Mode, dir: &Path) -> Result<Vec<[f64; 2]>, 
         ));
         rounds.push(times);
     }
-    let outcomes = load.stop().await;
-    arrivals
-        .none_on_engine()
-        .await
-        .map_err(|error| failure(mode.rounds, "leave", error))?;
-    let failed = outcomes.failed();
-    assert!(
-        failed.is_empty(),
-        "at interval {interval} s, {} of {} requests failed: {failed:?}; logs in {}",
-        failed.len(),
-        outcomes.len(),
-        dir.display()
-    );
     Ok(rounds)
 }
 
-/// The fleet's receipts in the order the requests arrived.
-struct Arrivals<'a> {
-    fleet: &'a Fleet,
+/// The longest wait for a join or a leave, from the rename.
+fn wait_limit(period: Duration) -> Duration {
+    4 * period + Duration::from_secs(10)
+}
+
+/// Where the arrivals are read: the fleet's receipts, or a table in a test.
+trait Source {
+    /// The `slot`th arrival, by its worker's place in the fleet, where it came by `by`.
+    fn arrival_by(
+        &self,
+        slot: usize,
+        by: Instant,
+    ) -> impl Future<Output = Option<(usize, Instant)>>;
+}
+
+impl Source for Fleet {
+    async fn arrival_by(&self, slot: usize, by: Instant) -> Option<(usize, Instant)> {
+        time::timeout_at(time::Instant::from_std(by), self.arrival(slot))
+            .await
+            .ok()
+            .filter(|&(_, arrived)| arrived <= by)
+    }
+}
+
+impl Source for [(usize, Instant)] {
+    fn arrival_by(
+        &self,
+        slot: usize,
+        by: Instant,
+    ) -> impl Future<Output = Option<(usize, Instant)>> {
+        ready(
+            self.get(slot)
+                .copied()
+                .filter(|&(_, arrived)| arrived <= by),
+        )
+    }
+}
+
+/// The fleet's arrivals in the order they came.
+struct Arrivals<'a, S: ?Sized> {
+    source: &'a S,
     next: usize,
     /// The engine that joins and leaves, by its place in the fleet.
     engine: usize,
-    /// The longest wait for a join or a leave, from the rename.
     limit: Duration,
     quiet: Duration,
+    /// One check interval: a timed window with no arrival anywhere for as long
+    /// had no load, so it proves nothing.
+    stall: Duration,
+    /// The last arrival in the timed window, or its start; none outside one.
+    latest: Option<Instant>,
 }
 
-impl Arrivals<'_> {
+impl<'a, S: Source + ?Sized> Arrivals<'a, S> {
+    fn new(source: &'a S, engine: usize, period: Duration) -> Self {
+        Self {
+            source,
+            next: 0,
+            engine,
+            limit: wait_limit(period),
+            quiet: QUIET_INTERVALS * period,
+            stall: period,
+            latest: None,
+        }
+    }
+
     /// The next arrival, where it came by `deadline`.
-    async fn next_by(&mut self, deadline: Instant) -> Option<(usize, Instant)> {
-        let wait = time::Instant::from_std(deadline);
-        let arrival = time::timeout_at(wait, self.fleet.arrival(self.next))
-            .await
-            .ok()
-            .filter(|&(_, arrived)| arrived <= deadline)?;
+    async fn next_by(&mut self, deadline: Instant) -> Result<Option<(usize, Instant)>, String> {
+        let by = self
+            .latest
+            .map_or(deadline, |latest| deadline.min(latest + self.stall));
+        let Some((worker, arrived)) = self.source.arrival_by(self.next, by).await else {
+            if by < deadline {
+                return Err(format!("saw no request anywhere for {:?}", self.stall));
+            }
+            return Ok(None);
+        };
         self.next += 1;
-        Some(arrival)
+        self.latest = self.latest.map(|latest| latest.max(arrived));
+        Ok(Some((worker, arrived)))
     }
 
     /// When the first request reached the engine the file listed at `listed`.
     async fn first(&mut self, listed: Instant) -> Result<Instant, String> {
+        self.latest = Some(listed);
         loop {
-            let Some((worker, arrived)) = self.next_by(listed + self.limit).await else {
+            let Some((worker, arrived)) = self.next_by(listed + self.limit).await? else {
                 return Err(format!("passed its limit of {:?}", self.limit));
             };
             if worker != self.engine {
@@ -243,12 +310,13 @@ impl Arrivals<'_> {
 
     /// When the last request reached the engine the file stopped listing at
     /// `unlisted`, once a request reached another engine `quiet` after it and
-    /// after the rename. `served` is an earlier arrival on it.
+    /// after the rename. `served` is the latest arrival read, on the engine.
     async fn last(&mut self, mut served: Instant, unlisted: Instant) -> Result<Instant, String> {
+        self.latest = Some(served);
         let deadline = unlisted + self.limit + self.quiet;
         loop {
             let settled = served.max(unlisted) + self.quiet;
-            let Some((worker, arrived)) = self.next_by(deadline).await else {
+            let Some((worker, arrived)) = self.next_by(deadline).await? else {
                 return Err(format!(
                     "saw no request past its quiet window of {:?} by {:?} after the rename",
                     self.quiet,
@@ -278,9 +346,11 @@ impl Arrivals<'_> {
         }
     }
 
-    /// Reads the arrivals left once the load stopped: none may be on the engine.
-    async fn none_on_engine(&mut self) -> Result<(), String> {
-        while let Some((worker, _)) = self.next_by(Instant::now()).await {
+    /// Reads the arrivals left by `drained`, once the load stopped: none may be
+    /// on the engine.
+    async fn none_on_engine(&mut self, drained: Instant) -> Result<(), String> {
+        self.latest = None;
+        while let Some((worker, _)) = self.next_by(drained).await? {
             if worker == self.engine {
                 return Err("found a request on the engine after its removal".to_owned());
             }
@@ -289,8 +359,9 @@ impl Arrivals<'_> {
     }
 }
 
-/// Replaces the discovery file whole, so its source never reads half of it.
-fn list(file: &Path, urls: &[&str]) {
+/// Replaces the discovery file whole, so its source never reads half of it,
+/// and returns when the new version took its place, or just before.
+fn list(file: &Path, urls: &[&str]) -> Instant {
     let workers: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
     let next = file.with_extension("next");
     std::fs::write(
@@ -298,7 +369,9 @@ fn list(file: &Path, urls: &[&str]) {
         json!({ "version": 1, "workers": workers }).to_string(),
     )
     .expect("the discovery file's next version");
+    let listed = Instant::now();
     std::fs::rename(&next, file).expect("the discovery file");
+    listed
 }
 
 /// Seconds from `from` to `to`, below zero where `to` came first.
@@ -311,4 +384,103 @@ fn after(from: Instant, to: Instant) -> f64 {
 
 fn say(line: &str) {
     writeln!(io::stdout().lock(), "{line}").expect("stdout");
+}
+
+/// Worker 2 is the engine, under a 1 s interval: a 14 s limit, a 3 s quiet window.
+#[tokio::test]
+async fn a_round_is_timed_only_on_its_own_steady_arrivals() {
+    enum Wait {
+        Join,
+        Leave,
+        Drain,
+    }
+    let survivors = |from: u64, to: u64| -> Vec<(usize, u64)> {
+        (from..=to).step_by(100).map(|ms| (0, ms)).collect()
+    };
+    let rows = [
+        (
+            "the join is the engine's first request after its listing",
+            Wait::Join,
+            vec![survivors(900, 1_400), vec![(2, 1_150)]],
+            Ok(1_150),
+        ),
+        (
+            "a request on the engine before its listing fails the join",
+            Wait::Join,
+            vec![survivors(900, 1_400), vec![(2, 950)]],
+            Err("before its listing"),
+        ),
+        (
+            "a stalled load fails the join",
+            Wait::Join,
+            vec![survivors(900, 1_000), vec![(0, 2_100), (2, 2_150)]],
+            Err("no request anywhere"),
+        ),
+        (
+            "no request on the engine by its limit fails the join",
+            Wait::Join,
+            vec![survivors(900, 15_100)],
+            Err("passed its limit"),
+        ),
+        (
+            "the leave is the engine's last request once others served a quiet window",
+            Wait::Leave,
+            vec![survivors(1_200, 4_400), vec![(2, 1_300)]],
+            Ok(1_300),
+        ),
+        (
+            "a stalled load proves no quiet window",
+            Wait::Leave,
+            vec![vec![(2, 1_300), (0, 1_400), (0, 5_400)]],
+            Err("no request anywhere"),
+        ),
+        (
+            "a request on the engine after its quiet window fails the leave",
+            Wait::Leave,
+            vec![survivors(1_200, 4_200), vec![(2, 1_300), (2, 4_350)]],
+            Err("after its last"),
+        ),
+        (
+            "an engine still served past its limit fails the leave",
+            Wait::Leave,
+            vec![(1_200..=15_400).step_by(100).map(|ms| (2, ms)).collect()],
+            Err("passed its limit"),
+        ),
+        (
+            "a request on the engine once the load stopped fails the drain",
+            Wait::Drain,
+            vec![vec![(0, 4_500), (2, 4_600)]],
+            Err("after its removal"),
+        ),
+        (
+            "the drain reads past a gap, the load being stopped",
+            Wait::Drain,
+            vec![vec![(0, 1_300), (1, 4_500)]],
+            Ok(0),
+        ),
+    ];
+    let (listed, served, unlisted, drained) = (1_000, 1_150, 1_200, 5_000);
+    let base = Instant::now();
+    let at = |ms: u64| base + Duration::from_millis(ms);
+    for (name, wait, parts, expected) in rows {
+        let mut table = parts.concat();
+        table.sort_by_key(|&(_, ms)| ms);
+        let table: Vec<_> = table
+            .into_iter()
+            .map(|(worker, ms)| (worker, at(ms)))
+            .collect();
+        let mut arrivals = Arrivals::new(table.as_slice(), 2, Duration::from_secs(1));
+        let outcome = match wait {
+            Wait::Join => arrivals.first(at(listed)).await,
+            Wait::Leave => arrivals.last(at(served), at(unlisted)).await,
+            Wait::Drain => arrivals.none_on_engine(at(drained)).await.map(|()| base),
+        }
+        .map(|found| found.duration_since(base));
+        let holds = match (&outcome, expected) {
+            (Ok(found), Ok(ms)) => *found == Duration::from_millis(ms),
+            (Err(error), Err(part)) => error.contains(part),
+            _ => false,
+        };
+        assert!(holds, "{name}: {outcome:?}");
+    }
 }
