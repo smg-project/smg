@@ -336,6 +336,7 @@ impl Scanner {
     /// own loop. `f` is taken by value, so that a caller's closure can ask
     /// to be compiled into the walk (`#[inline(always)]` on the closure, as
     /// the encoder's probe does).
+    #[cfg(test)]
     pub(super) fn pieces<F: FnMut(usize, usize)>(&self, text: &str, words: bool, mut f: F) {
         if self.by_blocks(text, words) {
             if words {
@@ -343,6 +344,26 @@ impl Scanner {
             } else {
                 self.pieces_by_blocks::<false, F>(text, &mut f);
             }
+        } else if words {
+            self.pieces_as::<true, F>(text, &mut f);
+        } else {
+            self.pieces_as::<false, F>(text, &mut f);
+        }
+    }
+
+    /// Walks `text` through [`Self::pieces_by_blocks`] with word scans on
+    /// (`WORDS = true`). Separated from [`Self::pieces_other`] so callers can
+    /// compile a different per-piece callback into the template and non-word
+    /// loops without perturbing the block-words loop's register allocation.
+    pub(super) fn pieces_block_words<F: FnMut(usize, usize)>(&self, text: &str, mut f: F) {
+        self.pieces_by_blocks::<true, F>(text, &mut f);
+    }
+
+    /// Walks `text` through the remaining chain loops (`pieces_by_blocks`
+    /// with `WORDS = false`, or [`Self::pieces_as`] with word scans on or off).
+    pub(super) fn pieces_other<F: FnMut(usize, usize)>(&self, text: &str, words: bool, mut f: F) {
+        if self.by_blocks(text, words) {
+            self.pieces_by_blocks::<false, F>(text, &mut f);
         } else if words {
             self.pieces_as::<true, F>(text, &mut f);
         } else {
@@ -361,7 +382,7 @@ impl Scanner {
     /// text in another script pays the test and keeps the scanner's own
     /// loop.
     #[inline]
-    fn by_blocks(&self, text: &str, words: bool) -> bool {
+    pub(super) fn by_blocks(&self, text: &str, words: bool) -> bool {
         self.blocks
             && text.len() >= block::MIN_BYTES
             && (words || text.len() >= block::SAMPLE)
@@ -507,6 +528,9 @@ impl Scanner {
     /// one piece, as a group of a digit class is, and the stages applied
     /// here would cut nothing in it. So the pieces are the stages' for any
     /// classes.
+    /// Out of line so a single-caller instantiation for
+    /// [`Self::pieces_block_words`] is not inlined into `pieces_by_blocks`.
+    #[inline(never)]
     fn group_pieces<const WORDS: bool, F: FnMut(usize, usize)>(
         &self,
         text: &str,

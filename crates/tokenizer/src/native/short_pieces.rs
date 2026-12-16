@@ -111,6 +111,20 @@ impl Vacancy {
     }
 }
 
+/// Classification of one piece range by [`ShortPieceKey::in_window_split`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum WindowKey {
+    /// Piece of `1..=15` bytes with at least sixteen bytes remaining from its
+    /// start, ready for [`ShortPieceTable::lookup_inline`].
+    Hit(ShortPieceKey),
+    /// Piece longer than [`SHORT_PIECE_MAX_BYTES`], routed directly to the
+    /// slow path without touching the sixteen-byte window or re-testing length.
+    Long,
+    /// Empty, reversed, or within fifteen bytes of the end of the text, routed
+    /// to the cold off-loop path.
+    Edge,
+}
+
 /// A piece of 1..=15 bytes as one integer: the bytes little-endian in the
 /// low 120 bits, the length above them, so two keys are equal exactly when
 /// the pieces are.
@@ -191,6 +205,30 @@ impl ShortPieceKey {
                 };
                 Some(Self(bytes | ((len as u128) << LENGTH_SHIFT)))
             }
+        }
+    }
+
+    /// [`Self::in_window`] split into [`WindowKey::Hit`], [`WindowKey::Long`],
+    /// and [`WindowKey::Edge`] so the chain loop sends pieces past
+    /// [`SHORT_PIECE_MAX_BYTES`] to its slow path directly without reading the
+    /// sixteen-byte window or re-testing `piece.len()` on a miss, keeping the
+    /// slow call out of the `Hit` fall-through block.
+    #[inline(always)]
+    pub(super) fn in_window_split(text: &[u8], start: usize, end: usize) -> WindowKey {
+        #[cfg(test)]
+        super::Walks::count_folded_read();
+        #[cfg(test)]
+        super::Walks::count_split_read();
+        let len = end.wrapping_sub(start);
+        if len.wrapping_sub(1) < SHORT_PIECE_MAX_BYTES {
+            match text.get(start..).and_then(|rest| rest.first_chunk::<16>()) {
+                Some(window) => WindowKey::Hit(Self::of_window(window, len)),
+                None => WindowKey::Edge,
+            }
+        } else if end > start {
+            WindowKey::Long
+        } else {
+            WindowKey::Edge
         }
     }
 
