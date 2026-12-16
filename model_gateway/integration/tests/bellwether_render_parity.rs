@@ -121,6 +121,34 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          (smg-project/smg#2434, the rule of smg-project/smg#4280)",
     ),
     (
+        "deepseek-v4-flash/render/text-developer-role",
+        "the vendor-code reference drops a developer message ahead of the last user turn in \
+         thinking mode; the gateway hands it to the encoder as DeepSeek's API does, a system \
+         message ahead of the conversation, which the API's `prompt_tokens` follow \
+         (smg-project/smg#12503)",
+    ),
+    (
+        "deepseek-v4-flash/render/text-system-after-user",
+        "the vendor-code reference writes a system message where it stands, between two user \
+         turns; the gateway hands the conversation to the encoder as DeepSeek's API does, the \
+         system message ahead of it and the user turns, adjacent then, merged with a blank \
+         line, which the API's `prompt_tokens` follow (smg-project/smg#12503)",
+    ),
+    (
+        "deepseek-v4-flash/render/text-system-before-assistant",
+        "the vendor-code reference writes a system message where it stands, between the user \
+         turn and the assistant's; the gateway hands it to the encoder as DeepSeek's API does, \
+         ahead of the conversation, which the API's `prompt_tokens` follow \
+         (smg-project/smg#12503)",
+    ),
+    (
+        "deepseek-v4-flash/render/text-system-last",
+        "the vendor-code reference writes a system message that ends the conversation where \
+         it stands; the gateway hands it to the encoder as DeepSeek's API does, joined to the \
+         leading system message by a blank line ahead of the conversation, which the API's \
+         `prompt_tokens` follow (smg-project/smg#12503)",
+    ),
+    (
         "deepseek-v4.1-flash/render/continue-final-message",
         "the engine's copy of this checkpoint's encoder, which the gateway ports, reads no \
          `continue_final_message`: the vendor-code reference renders the final assistant \
@@ -143,6 +171,12 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          checkpoint's Jinja template cannot read JSON text and writes the string whole as a \
          single `arguments` parameter, so the reference is the template's own rendering of \
          a call history, not the encoder's (the cases without a call history match)",
+    ),
+    (
+        "deepseek-v4.1-flash/render/text-developer-role",
+        "the vendor-code reference drops a developer message ahead of the last user turn in \
+         thinking mode; the gateway hands it to the encoder as DeepSeek's API does, a system \
+         message, which the API's `prompt_tokens` follow (smg-project/smg#12503)",
     ),
     (
         "granite-4.1-3b-llmon-preview/render/*",
