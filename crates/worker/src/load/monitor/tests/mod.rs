@@ -1,6 +1,7 @@
 mod joined;
 mod prom_scrape;
 mod rank_coverage;
+mod rank_merge;
 mod worker_load_manager;
 
 use std::{collections::HashMap, sync::mpsc};
@@ -4924,4 +4925,21 @@ fn rank_push(width: u32, slots: i32) -> PushedRecord {
     let mut record = pushed(1).dp_rank_count(width);
     record.snapshot.max_running_requests = slots;
     record
+}
+
+fn versioned_poll(
+    monitor: &WorkerMonitor,
+    w: &Arc<dyn Worker>,
+    asked: Instant,
+    answer: WorkerLoadResponse,
+) -> WorkerLoadResponse {
+    let mut engine = [(Arc::clone(w), Some(answer))];
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut engine,
+        (asked, asked + Duration::from_millis(60)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    engine[0].1.take().unwrap()
 }

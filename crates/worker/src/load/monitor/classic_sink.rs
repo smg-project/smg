@@ -61,24 +61,22 @@ impl<G: Generation> ClassicLoadSink<G> {
         received_at: Instant,
         version: Option<(u64, u64)>,
     ) {
-        let url = worker.url();
-        // The receipt proves the stream works regardless of the engine's clock.
-        // Copy the key only for the first record.
-        {
-            let mut receipts = self.pushed_at.lock();
-            if let Some(ranks) = receipts.get_mut(url) {
-                ranks.insert(rank, received_at);
-            } else {
-                receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
-            }
-        }
+        self.record_receipt(worker.url(), rank, received_at);
         self.apply_overload_verdict(worker, Some(report), "pushed record", version);
     }
 
-    // A poll reads the rows a push's verdict reads, under either sink. A
-    // report made entirely of pushes has already voted in `record_at`. The
-    // default sink judges it again if the poll took a row out of the rows
-    // that vote read. A writer does not: it would count one push twice.
+    // A retired reading still proves that the rank's stream works.
+    pub(super) fn record_receipt(&self, url: &str, rank: i32, received_at: Instant) {
+        let mut receipts = self.pushed_at.lock();
+        if let Some(ranks) = receipts.get_mut(url) {
+            ranks.insert(rank, received_at);
+        } else {
+            receipts.insert(url.to_string(), BTreeMap::from([(rank, received_at)]));
+        }
+    }
+
+    // Replaying an unchanged set of pushes casts no new vote. A poll
+    // removing a voter changes the verdict, including for a versioned writer.
     pub(super) fn judge_poll(
         &self,
         worker: &Arc<dyn Worker>,
@@ -87,14 +85,22 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) {
-        let rejudge = version.is_none() && merged.dropped_from_verdict;
-        if merged.pushed == report.loads.len() && !rejudge {
+        if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
             return;
         }
         let reading = match file {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
+        // A versioned writer counts clear readings. No surviving row
+        // or a replay of idle placeholders supplies no new reading.
+        if version.is_some()
+            && (reading.loads.is_empty()
+                || (merged.pushed == report.loads.len()
+                    && reading.loads.iter().all(|row| row.is_placeholder)))
+        {
+            return;
+        }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
     }
 
@@ -112,6 +118,19 @@ impl<G: Generation> ClassicLoadSink<G> {
             return;
         }
         let verdict = load.is_some_and(|load| overload.is_overloaded(load));
+        // Before the first batch, a connected scheduler is idle unless
+        // the servicer has already queued work for it. Idle ranks count
+        // toward mean KV pressure and let a restarted worker recover.
+        if !verdict
+            && load.is_some_and(|report| {
+                report
+                    .loads
+                    .iter()
+                    .any(|row| row.is_placeholder && row.num_waiting_uncached_tokens > 0)
+            })
+        {
+            return;
+        }
         let changed = match self.load_consumer.overload_writer() {
             Some(writer) => version.is_some_and(|v| writer.write(worker, verdict, v)),
             None => self.worker_registry.set_worker_overloaded(worker, verdict),
