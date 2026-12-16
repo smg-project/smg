@@ -878,6 +878,49 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
         .unwrap()
         .renders_without_tools());
 
+    // Taken as the default, the processor's template prepares every
+    // request, so it is taken only when it agrees with `tool_use` on how a
+    // request's thinking is prepared and read (here: a toggle `tool_use`
+    // has none of) and on how a history tool call's arguments are written
+    // (here: `tool_use` concatenates them, the processor's quotes them
+    // again); one that disagrees is not used either.
+    let thinking_processor =
+        "processor:{% if enable_thinking %}<think>{% endif %}{{ messages[0]['content'] }}";
+    let disagreeing_on_thinking =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some(thinking_processor.to_string()))
+            .unwrap();
+    assert!(!disagreeing_on_thinking.renders_without_tools());
+    assert_eq!(
+        disagreeing_on_thinking
+            .apply(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
+    );
+    let arguments_concatenated = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                                  {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+    let concatenating_tool_use = || ConfigChatTemplates {
+        default: None,
+        tool_use: Some(arguments_concatenated.to_string()),
+    };
+    let quoting = ChatTemplateState::from_checkpoint(
+        concatenating_tool_use(),
+        Some(
+            "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+             {{ c.function.arguments | tojson }}{% endfor %}{% endfor %}"
+                .to_string(),
+        ),
+    )
+    .unwrap();
+    assert!(quoting.raw_tool_call_arguments());
+    assert!(!quoting.renders_without_tools());
+    let concatenating_too = ChatTemplateState::from_checkpoint(
+        concatenating_tool_use(),
+        Some(format!("processor:{arguments_concatenated}")),
+    )
+    .unwrap();
+    assert!(concatenating_too.raw_tool_call_arguments());
+    assert!(concatenating_too.renders_without_tools());
+
     // A processor template that disagrees with the default one on how a
     // request's thinking is prepared (here: a toggle the default has
     // none of) is not used: the render would not match the parse.

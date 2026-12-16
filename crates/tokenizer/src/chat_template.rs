@@ -4765,14 +4765,18 @@ impl ChatTemplateState {
     /// The templates of a configuration (see [`ConfigChatTemplates`]): the
     /// default one, and the `tool_use` one for requests that declare tools.
     pub fn from_config(templates: ConfigChatTemplates) -> Result<Self> {
-        Self::with_tool_use(Self::new(templates.default)?, templates.tool_use)
+        let state = Self::new(templates.default)?;
+        let tool_use = templates
+            .tool_use
+            .map(|template| Self::new(Some(template)))
+            .transpose()?;
+        Ok(Self::with_tool_use(state, tool_use))
     }
 
     /// `state`, the default template, paired with a configuration's
     /// `tool_use` one (see [`Self::from_config`]).
-    fn with_tool_use(mut state: Self, tool_use: Option<String>) -> Result<Self> {
-        if let Some(template) = tool_use {
-            let tool_use = Self::new(Some(template))?;
+    fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
+        if let Some(tool_use) = tool_use {
             // A request is prepared (its content shape, its thinking switch)
             // and its answer read (the prefill's think block) by the default
             // template's answers before the template is chosen; a pair that
@@ -4807,7 +4811,7 @@ impl ChatTemplateState {
             }
             state.tool_use = Some(Box::new(tool_use));
         }
-        Ok(state)
+        state
     }
 
     /// The templates of a checkpoint: the configuration's (see
@@ -4833,32 +4837,61 @@ impl ChatTemplateState {
     /// ([`Self::content_format_for_tools`]).
     ///
     /// A configuration that names only a `tool_use` template takes the
-    /// processor's as its default, as a named pair: a request without tools
-    /// renders through it, one with tools through `tool_use`, and both are
-    /// prepared by its answers, as by a named default's. Without it the
-    /// engine's tokenizer has no template for a request without tools. One
-    /// that does not compile is not used, and such a request has no
-    /// template, as before. Beside a configuration without any template the
-    /// processor's is not kept: the loaders that discover a checkpoint's
-    /// files already take the legacy file as its one template.
+    /// processor's as its default, as a named pair, when the two agree on the
+    /// answers above: a request without tools renders through it, one with
+    /// tools through `tool_use`, and both are prepared by the same answers.
+    /// Without it the engine's tokenizer has no template for a request
+    /// without tools. One that disagrees, like one that does not compile, is
+    /// not used: such a request has no template, as before, and the load
+    /// says why. Beside a configuration without any template the processor's
+    /// is not kept: the loaders that discover a checkpoint's files already
+    /// take the legacy file as its one template.
     pub fn from_checkpoint(
         templates: ConfigChatTemplates,
         processor: Option<String>,
     ) -> Result<Self> {
-        if templates.default.is_none() && templates.tool_use.is_some() {
-            let default = match processor.map(|template| Self::new(Some(template))) {
-                Some(Ok(processor)) => processor,
-                Some(Err(e)) => {
-                    tracing::warn!(
-                        "the checkpoint's processor chat template does not compile and is not \
-                         used; a request without tools has no chat template to render through: \
-                         {e}"
-                    );
-                    Self::new(None)?
-                }
-                None => Self::new(None)?,
-            };
-            return Self::with_tool_use(default, templates.tool_use);
+        if templates.default.is_none() {
+            if let Some(template) = templates.tool_use {
+                let tool_use = Self::new(Some(template))?;
+                let default = match processor.map(|template| Self::new(Some(template))) {
+                    Some(Ok(processor)) if tool_use.prepares_thinking_as(&processor) => processor,
+                    Some(Ok(processor)) => {
+                        tracing::warn!(
+                            tool_use_thinking_toggle = ?tool_use.thinking_toggle,
+                            processor_thinking_toggle = ?processor.thinking_toggle,
+                            tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                            processor_thinking_key_name = ?processor.thinking_key_name,
+                            tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                            processor_enable_thinking_alias = processor.enable_thinking_alias,
+                            tool_use_thinking_mode_words = tool_use.thinking_mode_words,
+                            processor_thinking_mode_words = processor.thinking_mode_words,
+                            tool_use_think_in_prefill = tool_use.think_in_prefill,
+                            processor_think_in_prefill = processor.think_in_prefill,
+                            tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
+                            processor_prefill_opens_think_block =
+                                processor.prefill_opens_think_block,
+                            tool_use_raw_tool_call_arguments = tool_use.raw_tool_call_arguments,
+                            processor_raw_tool_call_arguments = processor.raw_tool_call_arguments,
+                            "the checkpoint's processor chat template disagrees with its \
+                             `tool_use` template on how a request's thinking is prepared and \
+                             read or on how a history tool call's arguments are written, and is \
+                             not used; a request without tools has no chat template to render \
+                             through"
+                        );
+                        Self::new(None)?
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(
+                            "the checkpoint's processor chat template does not compile and is \
+                             not used; a request without tools has no chat template to render \
+                             through: {e}"
+                        );
+                        Self::new(None)?
+                    }
+                    None => Self::new(None)?,
+                };
+                return Ok(Self::with_tool_use(default, Some(tool_use)));
+            }
         }
         let processor = processor.filter(|template| {
             templates
@@ -5843,7 +5876,9 @@ impl ChatTemplateState {
         // In a named pair the `tool_use` template is the one with the
         // tool-call branch, and every request that renders a tool call goes
         // through it; the default template (plain chat, as a rule) has no
-        // answer of its own.
+        // answer of its own, and a processor's template is taken as the
+        // default only when it answers as `tool_use` does (see
+        // `Self::from_checkpoint`).
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {
