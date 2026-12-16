@@ -265,18 +265,17 @@ fn member_write_beside_spread_vetoes(c: &mut Criterion) {
     landed(&store, turn.epoch);
 }
 
-/// With families, zones and labels declared, a join or leave should not require
-/// checking all 512 existing members against the lists again.
+/// The gate times joins and leaves with engine families, zones and label selectors.
 fn member_write_under_lists(c: &mut Criterion) {
     member_write_under(c, "policy_store", "member_write_listed", true);
 }
 
-/// Label selectors alone cannot leave a member outside the lists, so no such check
-/// is needed. The gate skips this case.
+/// Label selectors alone cannot leave a member outside the lists. The gate skips this case.
 fn member_write_under_labels_alone(c: &mut Criterion) {
     member_write_under(c, "policy_store_labels", "member_write", false);
 }
 
+/// In both cases the store reads none of the spec's view lists on a join or leave.
 fn member_write_under(c: &mut Criterion, group: &str, cell: &str, places: bool) {
     const MEMBERS: usize = 512;
     let store = MemoryStore::new();
@@ -395,8 +394,8 @@ fn pair_writes(c: &mut Criterion) {
     }
 }
 
-/// Refresh a single-model worker. The gate gives a different worker 1,024 models
-/// to catch writes that scan earlier entries for each model in that list.
+/// Refresh a single-model worker beside one listing `ids` models. The gate selects the
+/// 1,024-model case to catch writes that scan earlier entries for each model in the list.
 fn member_write_beside_many_models(c: &mut Criterion) {
     let facts_of = |key: String, models: Vec<String>| WorkerFacts {
         engine: key.clone(),
@@ -440,9 +439,9 @@ fn member_write_beside_many_models(c: &mut Criterion) {
 }
 
 fn store_view(c: &mut Criterion) {
-    // Place buffers once per size before building any store. Rechecking rejected addresses
-    // exhausts the fifth search for that size. Stores exceed the runner's program break
-    // limit, so later buffers get separate mappings that miss the page boundary.
+    // Place each size once, before any store. A fifth call for the same size hits the retry
+    // limit because the allocator reuses rejected addresses. Under Callgrind the stores exceed
+    // the program break limit, so later buffers get separate mappings that miss the page boundary.
     let placed: Vec<Vec<Candidate>> = SIZES.iter().map(|&n| page_start_buffer(n)).collect();
     let mut fixtures: Vec<Fixture> = SIZES
         .iter()
