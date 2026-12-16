@@ -1175,6 +1175,7 @@ mod tests {
         let thinking_on = [
             serde_json::json!({}),
             serde_json::json!({"thinking": {"type": "enabled"}}),
+            serde_json::json!({"thinking": {"type": "adaptive"}}),
             serde_json::json!({"chat_template_kwargs": {"thinking": true}}),
             serde_json::json!({"reasoning_effort": "high"}),
         ];
@@ -1194,17 +1195,6 @@ mod tests {
                 }
             }
         }
-        // The adaptive thinking type is still no DeepSeek V4 setting.
-        let mut req = request(
-            "deepseek-v4.1-flash",
-            named,
-            serde_json::json!({"thinking": {"type": "adaptive"}}),
-        );
-        ProviderProfile::DeepSeek.normalize_chat(&mut req);
-        assert_eq!(
-            code(ProviderProfile::DeepSeek, &req).as_deref(),
-            Some("thinking_type_not_supported")
-        );
     }
 
     /// A tool result no call of the assistant turn right before it issued is
