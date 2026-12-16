@@ -9455,3 +9455,30 @@ fn a_gateway_says_a_pairs_issued_session_id_on_the_decodes_answer() {
         assert_eq!(sent(back), owners, "turn {turn}");
     }
 }
+
+#[test]
+fn a_wire_pinned_retry_reads_the_snapshots_list() {
+    let registry = registry_with(&[
+        ("grpc://a:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+        ("grpc://b:1", ConnectionMode::Grpc, RuntimeType::Vllm),
+        ("grpc://c:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+    ]);
+    let wire = Some(WireConstraint {
+        runtime: RuntimeType::Sglang,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    });
+    let read = || candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, wire);
+    let (first, second) = (read(), read());
+    let first = first.shared().expect("the snapshot's own list");
+    assert!(Arc::ptr_eq(first, second.shared().expect("the same list")));
+    let urls: Vec<_> = first.iter().map(|worker| worker.url()).collect();
+    assert_eq!(
+        urls,
+        ["grpc://a:1", "grpc://c:1"],
+        "the pool's part on the wire"
+    );
+}
