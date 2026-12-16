@@ -1,0 +1,30 @@
+# A request of 16 prompt tokens or more uses the profile long, whose
+# admission lets the worker carry one such request and hold one more.
+# Every other request uses short, with no admission. A text prompt is
+# sized by its bytes over four.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  long:
+    pick: round-robin
+  short:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running, multiplier: 2 }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*", prompt_tokens: { min: 16 } }
+    profile: long
+    admission: gate
+  - match: { model: "*" }
+    profile: short

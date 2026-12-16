@@ -343,15 +343,33 @@ pub fn should_mark_reasoning_started(
 /// for Qwen3, `thinking` for Kimi-K2.5), plus vLLM's `enable_thinking` alias
 /// for renderers that declare it (`RendererCapabilities::enable_thinking_alias`).
 /// This prevents mismatches where the user passes a key name the template
-/// ignores. A template keyed on `reasoning_effort` is read from the value it
-/// sees: the request-level field written over a kwargs entry, as the render's
-/// merge does.
+/// ignores. A renderer that takes a `thinking_mode` of `"thinking"` or
+/// `"chat"` ahead of its boolean key (`RendererCapabilities::thinking_mode_words`,
+/// DeepSeek-V4.1's templates) is read from that word first, as it renders. A
+/// template keyed on `reasoning_effort` is read from the value it sees: the
+/// request-level field written over a kwargs entry, as the render's merge
+/// does.
 pub(crate) fn extract_thinking_from_kwargs(
     kwargs: Option<&std::collections::HashMap<String, Value>>,
     reasoning_effort: Option<&str>,
     tokenizer: &dyn Tokenizer,
 ) -> Option<bool> {
-    match tokenizer.thinking_key_name() {
+    let key = tokenizer.thinking_key_name();
+    if matches!(
+        key,
+        Some(ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking)
+    ) && tokenizer.renderer_capabilities().thinking_mode_words
+    {
+        match kwargs
+            .and_then(|kwargs| kwargs.get("thinking_mode"))
+            .and_then(Value::as_str)
+        {
+            Some("thinking") => return Some(true),
+            Some("chat") => return Some(false),
+            _ => {}
+        }
+    }
+    match key {
         Some(ThinkingKeyName::EnableThinking) => {
             kwargs?.get("enable_thinking").and_then(Value::as_bool)
         }
