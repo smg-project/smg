@@ -21,38 +21,131 @@ use crate::{
     word_cache::{decode_entries, Listing},
 };
 
-/// What an id contributes to a decode. The two kinds a decode always reads
-/// stand ahead of the two it can skip: the skip test a window step asks of
-/// every id is then one compare of the kind. A `<0xHH>` token the added
-/// vocabulary calls special is a `Special` piece whose text is its token:
-/// skipped, it is a special token like any other (the `tokenizers` decode
-/// drops it before `ByteFallback` reads the run, so the bytes on its two
-/// sides meet); kept, the readers of a kept special token read that text as
-/// the byte it stands for, which is what the chain reads it as.
+/// Flags packed into the low byte of [`Entry::flag_len`].
+///
+/// Ordered so:
+/// - non-skipped tokens (`TEXT_*`, `BYTE`) sit below `SPECIAL_PLAIN`, giving
+///   `skips` a single compare (`flag < SPECIAL_PLAIN`) on every text and byte
+///   token without testing `skip_special_tokens`,
+/// - special tokens are `flag.wrapping_sub(SPECIAL_PLAIN) < 3`, and
+/// - settled plain packed entries sit adjacent at `TEXT_PLAIN` /
+///   `SPECIAL_PLAIN`.
+///
+/// Overflow entries (`TEXT_OVERFLOW`, `SPECIAL_OVERFLOW`) store their index
+/// into [`PieceTable::overflow`] in `start` and are read cold and out of line.
+const TEXT_OVERFLOW: u8 = 0;
+const TEXT_ODD: u8 = 1;
+const BYTE: u8 = 2;
+const TEXT_PLAIN: u8 = 3;
+const SPECIAL_PLAIN: u8 = 4;
+const SPECIAL_ODD: u8 = 5;
+const SPECIAL_OVERFLOW: u8 = 6;
+const ABSENT: u8 = 7;
+
+/// Longest single piece byte length [`Entry`] encodes inline (24 bits, 16 MiB - 1).
+const MAX_ENTRY_LEN: usize = 0xFF_FFFF;
+
+/// One id's classification and store span (or byte value for `BYTE`, or side
+/// index into [`PieceTable::overflow`] for `*_OVERFLOW`) packed into 8 bytes:
+/// `flag_len` holds the flag in its low byte and the 24-bit byte length (or
+/// byte value for `BYTE`) in its upper 24 bits; `start` holds the 32-bit start
+/// offset in `text` (with `end <= u32::MAX`) or the overflow table index.
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Piece {
-    /// A piece of text (its bytes in the table).
-    Text,
-    /// A `<0xHH>` token: one byte of a byte run.
-    Byte(u8),
-    /// A special added token: text when kept (one byte of a byte run when
-    /// the text is a `<0xHH>` token), nothing when `skip_special_tokens`
-    /// strips it.
-    Special,
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
+struct Entry {
+    flag_len: u32,
+    start: u32,
 }
 
-/// Per-id text and kind for a vocabulary whose decoder chain is the one this
-/// module describes (see [`PieceTable::build`]).
+impl Entry {
+    const ABSENT: Self = Self {
+        flag_len: ABSENT as u32,
+        start: 0,
+    };
+
+    #[inline(always)]
+    const fn byte(value: u8) -> Self {
+        Self {
+            flag_len: (BYTE as u32) | ((value as u32) << 8),
+            start: 0,
+        }
+    }
+
+    fn try_text(flag: u8, start: usize, end: usize) -> Option<Self> {
+        let len = end.checked_sub(start)?;
+        if end > u32::MAX as usize || len > MAX_ENTRY_LEN {
+            return None;
+        }
+        Some(Self {
+            flag_len: (flag as u32) | ((len as u32) << 8),
+            start: start as u32,
+        })
+    }
+
+    fn overflow(special: bool, side_index: usize) -> Option<Self> {
+        let idx = u32::try_from(side_index).ok()?;
+        let flag = if special {
+            SPECIAL_OVERFLOW
+        } else {
+            TEXT_OVERFLOW
+        };
+        Some(Self {
+            flag_len: flag as u32,
+            start: idx,
+        })
+    }
+
+    #[inline(always)]
+    const fn flag(self) -> u8 {
+        self.flag_len as u8
+    }
+
+    #[inline(always)]
+    const fn byte_value(self) -> u8 {
+        (self.flag_len >> 8) as u8
+    }
+
+    #[inline(always)]
+    const fn start(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline(always)]
+    const fn len(self) -> usize {
+        (self.flag_len >> 8) as usize
+    }
+
+    #[inline(always)]
+    const fn span(self) -> std::ops::Range<usize> {
+        let start = self.start();
+        start..start + self.len()
+    }
+
+    #[inline(always)]
+    const fn is_special(self) -> bool {
+        self.flag().wrapping_sub(SPECIAL_PLAIN) < 3
+    }
+
+    #[inline(always)]
+    const fn is_overflow(self) -> bool {
+        self.flag() == TEXT_OVERFLOW || self.flag() == SPECIAL_OVERFLOW
+    }
+}
+
+/// Per-id packed entry and text store for a vocabulary whose decoder chain is
+/// the one this module describes (see [`PieceTable::build`]).
 pub(crate) struct PieceTable {
-    /// `offsets[id]..offsets[id + 1]` indexes `text` for token `id`.
-    offsets: Vec<usize>,
+    entries: Vec<Entry>,
     text: String,
-    piece: Vec<Piece>,
+    /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
+    /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
+    /// ordinary vocabularies.
+    overflow: Box<[(usize, usize)]>,
     /// The chain ends in `Strip(" ", 1, 0)`: one leading space of the whole
     /// text goes.
     strips_leading_space: bool,
+    /// Whether any special added token's decode spelling parses as `<0xHH>`.
+    has_special_byte: bool,
 }
 
 const WORD_MARKER: char = '\u{2581}';
@@ -60,7 +153,9 @@ const WORD_MARKER: char = '\u{2581}';
 impl PieceTable {
     /// `None` unless the decoder is an optional `Replace(U+2581 -> " ")`,
     /// then `ByteFallback` and `Fuse`, then an optional `Strip(" ", 1, 0)`;
-    /// any other chain keeps the `tokenizers` decode.
+    /// any other chain keeps the `tokenizers` decode. Entries exceeding 24-bit
+    /// inline length or 32-bit offsets spill into [`Self::overflow`] and are
+    /// read cold and out of line.
     pub(crate) fn build(tokenizer: &HfTokenizer) -> Option<Arc<Self>> {
         Self::build_with_max_id(tokenizer, None, None)
     }
@@ -71,6 +166,33 @@ impl PieceTable {
         tokenizer: &HfTokenizer,
         model_max_id: Option<u32>,
         listing: Option<&Listing>,
+    ) -> Option<Arc<Self>> {
+        Self::build_inner(
+            tokenizer,
+            model_max_id,
+            listing,
+            u32::MAX as usize,
+            MAX_ENTRY_LEN,
+        )
+    }
+
+    /// Test constructor with lowered inline limits to exercise overflow spans
+    /// without gigabyte vocabularies.
+    #[cfg(test)]
+    pub(crate) fn build_with_limits(
+        tokenizer: &HfTokenizer,
+        max_end: usize,
+        max_len: usize,
+    ) -> Option<Arc<Self>> {
+        Self::build_inner(tokenizer, None, None, max_end, max_len)
+    }
+
+    fn build_inner(
+        tokenizer: &HfTokenizer,
+        model_max_id: Option<u32>,
+        listing: Option<&Listing>,
+        max_end: usize,
+        max_len: usize,
     ) -> Option<Arc<Self>> {
         let chain = serde_json::to_value(tokenizer.get_decoder()?).ok()?;
         let decoders = chain.get("decoders")?.as_array()?;
@@ -97,59 +219,105 @@ impl PieceTable {
         // vocabulary's own notion of special, as the byte-level table reads
         // it (`decode_entries`).
         let max_id = max_token_id(tokenizer, model_max_id)?;
-        let ids = max_id as usize + 1;
-        let mut offsets = Vec::with_capacity(ids + 1);
-        offsets.push(0);
+        let ids = usize::try_from(max_id).ok()? + 1;
+        let mut entries = Vec::with_capacity(ids);
         let mut text = String::with_capacity(ids * 4);
-        let mut piece = Vec::with_capacity(ids);
+        let mut overflow = Vec::new();
+        let mut has_special_byte = false;
         for entry in decode_entries(tokenizer, listing, max_id) {
-            let kind = match entry {
-                None => Piece::Absent,
-                // A special byte token keeps its text: see `Piece`.
+            let packed = match entry {
+                None => Entry::ABSENT,
+                // A special byte token keeps its text so skipped vs kept
+                // follows `skip_special_tokens`.
                 Some((token, special)) => match byte_token(&token).filter(|_| !special) {
-                    Some(byte) => Piece::Byte(byte),
+                    Some(byte) => Entry::byte(byte),
                     None => {
-                        for ch in token.chars() {
-                            text.push(if replaces_marker && ch == WORD_MARKER {
-                                ' '
+                        let start = text.len();
+                        if !replaces_marker {
+                            text.push_str(&token);
+                        } else if let Some(rest) = token.strip_prefix(WORD_MARKER) {
+                            text.push(' ');
+                            if rest.as_bytes().contains(&0xE2) {
+                                for ch in rest.chars() {
+                                    text.push(if ch == WORD_MARKER { ' ' } else { ch });
+                                }
                             } else {
-                                ch
-                            });
-                        }
-                        if special {
-                            Piece::Special
+                                text.push_str(rest);
+                            }
+                        } else if token.as_bytes().contains(&0xE2) {
+                            for ch in token.chars() {
+                                text.push(if ch == WORD_MARKER { ' ' } else { ch });
+                            }
                         } else {
-                            Piece::Text
+                            text.push_str(&token);
+                        }
+                        let end = text.len();
+                        let len = end - start;
+                        let bytes = &text.as_bytes()[start..end];
+                        let is_special_byte =
+                            special && len == 6 && byte_token(&text[start..end]).is_some();
+                        has_special_byte |= is_special_byte;
+                        if end <= max_end && len <= max_len {
+                            let plain = !is_special_byte
+                                && len > 0
+                                && !bytes.ends_with(&[0xEF, 0xBF, 0xBD])
+                                && !(strips_leading_space && len == 1 && bytes[0] == b' ');
+                            let flag = match (special, plain) {
+                                (false, true) => TEXT_PLAIN,
+                                (false, false) => TEXT_ODD,
+                                (true, true) => SPECIAL_PLAIN,
+                                (true, false) => SPECIAL_ODD,
+                            };
+                            Entry::try_text(flag, start, end)?
+                        } else {
+                            let side_index = overflow.len();
+                            overflow.push((start, end));
+                            Entry::overflow(special, side_index)?
                         }
                     }
                 },
             };
-            offsets.push(text.len());
-            piece.push(kind);
+            entries.push(packed);
         }
         text.shrink_to_fit();
         Some(Arc::new(Self {
-            offsets,
+            entries,
             text,
-            piece,
+            overflow: overflow.into_boxed_slice(),
             strips_leading_space,
+            has_special_byte,
         }))
     }
 
-    fn piece(&self, id: TokenIdType) -> Piece {
-        usize::try_from(id)
-            .ok()
-            .and_then(|index| self.piece.get(index).copied())
-            .unwrap_or(Piece::Absent)
+    #[inline(always)]
+    fn entry(&self, id: TokenIdType) -> Entry {
+        self.entries
+            .get(id as usize)
+            .copied()
+            .unwrap_or(Entry::ABSENT)
     }
 
-    fn text_of(&self, id: TokenIdType) -> &str {
-        let index = id as usize;
-        // The offsets are the ends of whole pieces: a slice of the text
-        // checks its two boundaries, where a conversion reads every byte.
-        self.text
-            .get(self.offsets[index]..self.offsets[index + 1])
-            .unwrap_or_default()
+    #[cold]
+    #[inline(never)]
+    fn overflow_text(&self, index: usize) -> &str {
+        let Some(&(start, end)) = self.overflow.get(index) else {
+            return "";
+        };
+        self.text.get(start..end).unwrap_or_default()
+    }
+
+    /// Reads a guaranteed-packed [`Entry`] directly without checking overflow.
+    #[inline(always)]
+    fn packed_text_of(&self, entry: Entry) -> &str {
+        &self.text[entry.span()]
+    }
+
+    #[inline(always)]
+    fn text_of(&self, entry: Entry) -> &str {
+        if entry.is_overflow() {
+            return self.overflow_text(entry.start());
+        }
+        self.packed_text_of(entry)
     }
 
     /// The text of `ids` as the vocabulary's decoder chain renders it.
@@ -170,19 +338,12 @@ impl PieceTable {
         run: &mut Vec<u8>,
     ) {
         let start = out.len();
-        for &id in ids {
-            match self.piece(id) {
-                Piece::Absent => {}
-                Piece::Special if skip_special_tokens => {}
-                Piece::Byte(byte) => run.push(byte),
-                Piece::Special => self.push_kept_special(id, out, run),
-                Piece::Text => {
-                    if !run.is_empty() {
-                        close_run(out, run);
-                    }
-                    out.push_str(self.text_of(id));
-                }
-            }
+        if !self.overflow.is_empty() {
+            self.render_into_overflow(ids, skip_special_tokens, out, run);
+        } else if skip_special_tokens {
+            self.render_into_inner::<true, false>(ids, out, run);
+        } else {
+            self.render_into_inner::<false, false>(ids, out, run);
         }
         close_run(out, run);
         if self.strips_leading_space && out[start..].starts_with(' ') {
@@ -190,16 +351,59 @@ impl PieceTable {
         }
     }
 
-    /// A kept special token in [`Self::render_into`]: a byte of the run when
-    /// its text is a `<0xHH>` token, else its text. Out of the walk's loop: a
-    /// decode meets a special token a few times at most, and every other id
-    /// keeps the loop's code as it is without this case (a fifth kind of
-    /// piece, or a test of the token in the loop, measured more instructions
-    /// a token or a call).
     #[cold]
     #[inline(never)]
-    fn push_kept_special(&self, id: TokenIdType, out: &mut String, run: &mut Vec<u8>) {
-        let text = self.text_of(id);
+    fn render_into_overflow(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+        run: &mut Vec<u8>,
+    ) {
+        if skip_special_tokens {
+            self.render_into_inner::<true, true>(ids, out, run);
+        } else {
+            self.render_into_inner::<false, true>(ids, out, run);
+        }
+    }
+
+    #[inline(always)]
+    fn render_into_inner<const SKIP: bool, const OVERFLOW: bool>(
+        &self,
+        ids: &[TokenIdType],
+        out: &mut String,
+        run: &mut Vec<u8>,
+    ) {
+        let entries = self.entries.as_slice();
+        for &id in ids {
+            let entry = entries.get(id as usize).copied().unwrap_or(Entry::ABSENT);
+            let flag = entry.flag();
+            if flag == BYTE {
+                run.push(entry.byte_value());
+            } else if (SKIP && flag >= SPECIAL_PLAIN) || (!SKIP && flag == ABSENT) {
+                continue;
+            } else if !SKIP && flag >= SPECIAL_PLAIN {
+                self.push_kept_special(entry, out, run);
+            } else {
+                if !run.is_empty() {
+                    close_run(out, run);
+                }
+                let text = if OVERFLOW {
+                    self.text_of(entry)
+                } else {
+                    self.packed_text_of(entry)
+                };
+                out.push_str(text);
+            }
+        }
+    }
+
+    /// A kept special token in [`Self::render_into`]: a byte of the run when
+    /// its text is a `<0xHH>` token, else its text.
+    #[cold]
+    #[inline(never)]
+    fn push_kept_special(&self, entry: Entry, out: &mut String, run: &mut Vec<u8>) {
+        let text = self.text_of(entry);
         if let Some(byte) = byte_token(text) {
             run.push(byte);
         } else {
@@ -227,17 +431,24 @@ impl PieceTable {
     /// character, which the step algorithm would hold as a possibly
     /// incomplete character.
     pub(crate) fn plain_text(&self, id: TokenIdType, skip_special_tokens: bool) -> Option<&str> {
-        let text = match self.piece(id) {
-            Piece::Text => self.text_of(id),
-            Piece::Special if !skip_special_tokens => {
-                let text = self.text_of(id);
-                if byte_token(text).is_some() {
-                    return None;
-                }
-                text
-            }
-            Piece::Absent | Piece::Special | Piece::Byte(_) => return None,
-        };
+        let entry = self.entry(id);
+        let flag = entry.flag();
+        if flag == TEXT_PLAIN || (flag == SPECIAL_PLAIN && !skip_special_tokens) {
+            return Some(self.packed_text_of(entry));
+        }
+        if flag == BYTE || flag == ABSENT || (skip_special_tokens && flag >= SPECIAL_PLAIN) {
+            return None;
+        }
+        self.plain_text_slow(entry)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn plain_text_slow(&self, entry: Entry) -> Option<&str> {
+        let text = self.text_of(entry);
+        if entry.is_special() && self.has_special_byte && byte_token(text).is_some() {
+            return None;
+        }
         (!text.is_empty() && !text.ends_with('\u{FFFD}')).then_some(text)
     }
 
@@ -245,17 +456,18 @@ impl PieceTable {
     /// among the ids: a special token the decode strips under
     /// `skip_special_tokens`, or an id the vocabulary has no token for.
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
-        match self.piece(id) {
-            Piece::Absent => true,
-            Piece::Special => skip_special_tokens,
-            Piece::Text | Piece::Byte(_) => false,
-        }
+        let floor = if skip_special_tokens {
+            SPECIAL_PLAIN
+        } else {
+            ABSENT
+        };
+        self.entry(id).flag() >= floor
     }
 
     /// Whether `id` is a special token (its decode spelling is, a special
     /// byte token too): what the decode drops under `skip_special_tokens`.
     pub(crate) fn is_special(&self, id: TokenIdType) -> bool {
-        self.piece(id) == Piece::Special
+        self.entry(id).is_special()
     }
 
     /// Whether the text [`Self::render`] gives ends in a replacement
@@ -264,12 +476,26 @@ impl PieceTable {
     /// no: what its run renders depends on the run (a special one's text,
     /// its token, ends in `>`).
     pub(crate) fn ends_in_replacement(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
-        match self.piece(id) {
-            Piece::Text => {}
-            Piece::Special if !skip_special_tokens => {}
-            Piece::Absent | Piece::Special | Piece::Byte(_) => return false,
+        if !self.overflow.is_empty() {
+            return self.ends_in_replacement_overflow(id, skip_special_tokens);
         }
-        self.text_of(id).ends_with('\u{FFFD}')
+        let entry = self.entry(id);
+        let flag = entry.flag();
+        (flag == TEXT_ODD || (flag == SPECIAL_ODD && !skip_special_tokens))
+            && self.packed_text_of(entry).ends_with('\u{FFFD}')
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ends_in_replacement_overflow(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
+        let entry = self.entry(id);
+        match entry.flag() {
+            TEXT_ODD | TEXT_OVERFLOW => self.text_of(entry).ends_with('\u{FFFD}'),
+            SPECIAL_ODD | SPECIAL_OVERFLOW if !skip_special_tokens => {
+                self.text_of(entry).ends_with('\u{FFFD}')
+            }
+            _ => false,
+        }
     }
 }
 
