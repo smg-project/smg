@@ -16,6 +16,7 @@ script:
       metric:
         name: smg_policy_admission_load_limit_workers
         labels: { admission: gate }
+        # One worker counted on each of the two load_limits rows; the harness sums the rows.
         is: 2
   - until:
       metric:

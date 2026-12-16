@@ -1,13 +1,14 @@
-# Two gRPC workers publish KV cache events: `a` holds 10 blocks (160 tokens)
-# and `b` holds the first 2 blocks (32 tokens). With max_block_hashes capped
-# at 2, both workers tie at 2 matched blocks so least-load picks idle `b`.
-# Without the cap, `a` matches 10 blocks against `b`'s 2 and prefix-affinity
-# outweighs least-load.
+# Three gRPC workers publish KV cache events: `a` holds 10 blocks (heavy load),
+# `b` holds 2 blocks (light load), and `c` holds 1 block (idle). With
+# max_block_hashes capped at 2, `a` and `b` tie at 2 matched blocks above `c`
+# so `b` wins on load. Uncapped, `a` wins on depth; capped at 1 or with no
+# matches, all three tie on affinity and idle `c` wins.
 apiVersion: smg.policy/v1
 view:
   max_block_hashes: 2
-  headers: [x-pin]
-  labels: [max_context_length=65536, max_context_length=49152]
+  headers: [x-pin, x-setup]
+  labels: [max_context_length=65536, max_context_length=49152, max_context_length=32768]
+  max_report_age_ms: 5000
 profiles:
   cache:
     filter: [healthy]
@@ -18,12 +19,26 @@ profiles:
   pinned:
     filter: [healthy]
     pick: round-robin
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*", header: { name: x-pin, values: [a] } }
     labels: [max_context_length=65536]
     profile: pinned
   - match: { model: "*", header: { name: x-pin, values: [b] } }
     labels: [max_context_length=49152]
+    profile: pinned
+  - match: { model: "*", header: { name: x-pin, values: [c] } }
+    labels: [max_context_length=32768]
     profile: pinned
   - match: { model: "*" }
     profile: cache

@@ -1,5 +1,10 @@
 shows: Under prefix-affinity with decay, a deeper KV-cache holder with a heavy waiting backlog loses to a shallower holder with no backlog.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
     wire: grpc
@@ -9,6 +14,9 @@ workers:
     args: [--context-length, "49152", --engine, realistic]
 
 script:
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # Prime `a` with 10 blocks (160 tokens) and `b` with the first 5 blocks (80 tokens).
   - send:
       as: warm-a
@@ -22,12 +30,18 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103" }] }
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 5 }
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  # Running count 2 on both workers marks the reports for the engine barrier: 2 - 4/128 = 1.96875.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      report_read: { worker: a, waiting: 4 }
+      report_read: { worker: a, running: 2, waiting: 4 }
   - until:
-      report_read: { worker: b, running: 1, waiting: 0 }
+      report_read: { worker: b, running: 2, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
   # Without decay, `a` (10 blocks) beats `b` (5 blocks). With decay 4.0, `a`'s
   # waiting uncached tokens decay its standing below `b`.
   - send:
@@ -36,7 +50,8 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers: { of: warm-a, status: 200, worker: { a: 1 } }
   - answers: { of: warm-b, status: 200, worker: { b: 1 } }
   - answers: { of: probe, status: 200, worker: { b: 4 } }
-  - received: { a: 1, b: 5 }
+  - received: { a: 2, b: 6 }

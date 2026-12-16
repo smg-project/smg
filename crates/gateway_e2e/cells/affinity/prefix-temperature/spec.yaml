@@ -1,6 +1,6 @@
-# Two gRPC workers hold different prefix depths: `a` holds 10 blocks and `b`
-# holds 5 blocks. At temperature 10.0 prefix-affinity draws between both
-# holders instead of sending every request to the deepest holder `a`.
+# Two gRPC workers hold different prefix depths for each of 40 independent
+# prefixes: `a` holds 2 blocks and `b` holds 1 block. At temperature 10.0
+# prefix-affinity draws between both holders instead of always picking `a`.
 apiVersion: smg.policy/v1
 view:
   headers: [x-pin]

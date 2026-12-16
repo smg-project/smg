@@ -5,8 +5,9 @@
 # idle `c` wins.
 apiVersion: smg.policy/v1
 view:
-  headers: [x-pin]
+  headers: [x-pin, x-setup]
   labels: [max_context_length=65536, max_context_length=49152]
+  max_report_age_ms: 5000
 profiles:
   cache:
     filter: [healthy]
@@ -17,7 +18,18 @@ profiles:
   pinned:
     filter: [healthy]
     pick: round-robin
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.running }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*", header: { name: x-pin, values: [a] } }
     labels: [max_context_length=65536]
     profile: pinned
