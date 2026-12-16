@@ -323,6 +323,19 @@ pub(super) struct ShortPieceTable {
     mask: usize,
 }
 
+/// What [`ShortPieceTable::vacancy_state`] finds at a waiting piece's recorded
+/// vacancy when no clear has occurred since the probe that produced it.
+pub(super) enum VacancyState<'a> {
+    /// Table mask is unchanged and the vacancy's slot is still empty: the key
+    /// is absent from the table and the vacancy stays valid for insertion.
+    Empty,
+    /// Table mask is unchanged and the vacancy's slot already holds the
+    /// vacancy's key (inserted for an earlier copy in the same batch).
+    Hit(&'a Entry),
+    /// Table grew or another key collided into the slot: re-probe required.
+    Other,
+}
+
 impl ShortPieceTable {
     /// A thread's table: [`MIN_SLOTS`] slots in a reservation of
     /// [`THREAD_BACKING_SLOTS`], grown in place (see [`Self::insert`]).
@@ -554,7 +567,14 @@ impl ShortPieceTable {
     /// slot when the table does not hold the piece.
     #[inline(always)]
     pub(super) fn probe(&self, key: ShortPieceKey) -> Result<&Entry, Vacancy> {
-        let (mut slot, tag) = self.first_slot(key);
+        self.probe_hashed(key, Self::hash_of(key))
+    }
+
+    /// [`Self::probe`] from the key's precomputed hash ([`Self::hash_of`]).
+    #[inline(always)]
+    pub(super) fn probe_hashed(&self, key: ShortPieceKey, hash: u64) -> Result<&Entry, Vacancy> {
+        debug_assert_eq!(hash, Self::hash_of(key));
+        let (mut slot, tag) = self.home(hash);
         loop {
             let found = self.tags[slot];
             if found == tag {
@@ -571,6 +591,27 @@ impl ShortPieceTable {
                 });
             }
             slot = (slot + 1) & self.mask;
+        }
+    }
+
+    /// Inspects `vacancy`'s recorded slot in one direct read when no clear
+    /// happened since the probe that created `vacancy`. Because entries are
+    /// never removed without a clear or grow, an empty slot with an unchanged
+    /// mask proves `vacancy.key` is still absent from this table and `vacancy`
+    /// remains its exact insertion slot.
+    #[inline(always)]
+    pub(super) fn vacancy_state(&self, vacancy: &Vacancy) -> VacancyState<'_> {
+        if vacancy.mask as usize != self.mask {
+            return VacancyState::Other;
+        }
+        let slot = vacancy.slot as usize;
+        let found = self.tags[slot];
+        if found == EMPTY_TAG {
+            VacancyState::Empty
+        } else if found == vacancy.tag && self.entries[slot].key & KEY_MASK == vacancy.key.0 {
+            VacancyState::Hit(&self.entries[slot])
+        } else {
+            VacancyState::Other
         }
     }
 
@@ -654,6 +695,30 @@ impl ShortPieceTable {
             || vacancy.mask as usize != self.mask
             || self.len >= self.fill_bound()
             || self.tags[slot] != EMPTY_TAG
+            || !run_fits(&self.tags, self.mask, slot, self.len)
+        {
+            return false;
+        }
+        debug_assert!(
+            self.occupied_up_to(vacancy.key, slot),
+            "a vacancy of the table as it is: no clear between the probe and the copy"
+        );
+        self.tags[slot] = vacancy.tag;
+        self.entries[slot] = *entry;
+        self.len += 1;
+        true
+    }
+
+    /// [`Self::keep`] where the caller already verified `vacancy.mask ==
+    /// self.mask` and `self.tags[vacancy.slot] == EMPTY_TAG` via
+    /// [`Self::vacancy_state`].
+    #[inline(always)]
+    pub(super) fn keep_empty(&mut self, vacancy: Vacancy, entry: &Entry) -> bool {
+        let slot = vacancy.slot as usize;
+        debug_assert_eq!(vacancy.mask as usize, self.mask);
+        debug_assert_eq!(self.tags[slot], EMPTY_TAG);
+        if (entry.key >> COUNT_SHIFT) as usize > INLINE_IDS
+            || self.len >= self.fill_bound()
             || !run_fits(&self.tags, self.mask, slot, self.len)
         {
             return false;
