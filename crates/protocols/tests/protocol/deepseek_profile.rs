@@ -672,25 +672,25 @@ fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
 }
 
 /// DeepSeek's API writes the tool list on a system message at the start of
-/// the conversation, and puts an empty one there first when another role
-/// opens it (deepseek-recipe 0.2.3; measured on deepseek-flash 2026-12-15: a
-/// user, a system and a user message with one tool count the prompt tokens of
-/// the tools written on that empty message). A V4.1 request whose prompt
-/// lists its tools gains that message under every choice that lists one (a
-/// named choice and an allowed-tools choice included), whatever role opens
-/// the conversation; a system message further on keeps its place.
-/// Normalizing again adds no second one.
+/// the conversation, and puts an empty one there first when a user or an
+/// assistant message opens it (deepseek-recipe 0.2.3; measured on
+/// deepseek-flash 2026-12-15: a user, a system and a user message with one
+/// tool count the prompt tokens of the tools written on that empty message).
+/// A V4.1 request whose prompt lists its tools gains that message under every
+/// choice that lists one (a named choice and an allowed-tools choice
+/// included); a system message further on keeps its place. Normalizing again
+/// adds no second one. A developer message first gets the same message for
+/// now, the gateway's shape and not the API's: the API reads `developer` as
+/// `system` (deepseek-recipe's request schema) and writes the tools on it,
+/// which the gateway does once a developer message reads as a system message
+/// (smg-project/smg#12660, which runs first; this rule then inserts nothing).
 #[test]
 fn deepseek_v41_opens_a_conversation_with_a_system_message_for_its_tools() {
     let tools = json!([{"type": "function", "function": {"name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
     let user = |text: &str| json!({"role": "user", "content": text});
     let system = json!({"role": "system", "content": "S"});
-    let openers = [
-        user("a"),
-        json!({"role": "assistant", "content": "a"}),
-        json!({"role": "developer", "content": "a"}),
-    ];
+    let openers = [user("a"), json!({"role": "assistant", "content": "a"})];
     for model in [
         "deepseek-flash",
         "deepseek-v4.1-flash",
@@ -731,33 +731,34 @@ fn deepseek_v41_opens_a_conversation_with_a_system_message_for_its_tools() {
             }
         }
     }
+    // The gateway's interim shape for a developer message first, not the
+    // API's: until a developer message reads as a system message here, the
+    // empty message goes ahead of it.
+    let developer = json!({"role": "developer", "content": "a"});
+    let req = request(json!({
+        "model": "deepseek-flash",
+        "tools": tools,
+        "messages": [developer, system, user("b")],
+    }));
+    assert_eq!(
+        serde_json::to_value(&req.messages).unwrap(),
+        json!([{"role": "system", "content": ""}, developer, system, user("b")])
+    );
 }
 
-/// The message is V4.1's, and its tools' alone: a conversation a system
+/// The message is the listed tools': a DeepSeek V4.1 conversation a system
 /// message opens, a request with no tool or an empty list, one under
 /// `tool_choice: none` (the API lists no tool then) and one whose
 /// allowed-tools choice allows none keep their messages, and a request with
-/// no message is still refused. V4, whose renderer opens such a conversation
-/// with the same message itself, DeepSeek V3.x and other models keep theirs
-/// whatever the request holds.
+/// no message is still refused.
 #[test]
-fn a_conversation_whose_prompt_lists_no_tools_keeps_its_messages() {
+fn a_deepseek_v41_conversation_whose_prompt_lists_no_tools_keeps_its_messages() {
     let tools = json!([{"type": "function", "function": {"name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
     let user_then_system = json!([
         {"role": "user", "content": "a"},
         {"role": "system", "content": "S"},
     ]);
-    let as_sent = |model: &str, extra: &Value| {
-        let mut body = extra.clone();
-        body["model"] = json!(model);
-        let req = request(body.clone());
-        assert_eq!(
-            serde_json::to_value(&req.messages).unwrap(),
-            body["messages"],
-            "{body}: the messages as sent"
-        );
-    };
     for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
         for extra in [
             json!({"tools": tools, "messages": [
@@ -771,21 +772,43 @@ fn a_conversation_whose_prompt_lists_no_tools_keeps_its_messages() {
             json!({"messages": user_then_system}),
             json!({"tools": [], "messages": user_then_system}),
         ] {
-            as_sent(model, &extra);
+            let mut body = extra.clone();
+            body["model"] = json!(model);
+            let req = request(body.clone());
+            assert_eq!(
+                serde_json::to_value(&req.messages).unwrap(),
+                body["messages"],
+                "{body}: the messages as sent"
+            );
         }
         let empty = request(json!({"model": model, "tools": tools, "messages": []}));
         assert!(empty.messages.is_empty(), "{model}");
         assert!(empty.validate().is_err(), "{model}: no message is refused");
     }
+}
+
+/// The message is V4.1's: a DeepSeek V4 request whose prompt lists its tools
+/// keeps its messages, as V4's renderer opens such a conversation with the
+/// same message itself, and so do DeepSeek V3.x and other models.
+#[test]
+fn a_v4_v3_or_other_models_request_keeps_its_messages_when_its_prompt_lists_tools() {
+    let tools = json!([{"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+    let messages = json!([
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": "S"},
+    ]);
     for model in [
         "deepseek-v4-pro",
         "deepseek-ai/DeepSeek-V4-Flash",
         "deepseek-ai/DeepSeek-V3.2",
         "m",
     ] {
-        as_sent(
-            model,
-            &json!({"tools": tools, "messages": user_then_system}),
+        let req = request(json!({"model": model, "tools": tools, "messages": messages}));
+        assert_eq!(
+            serde_json::to_value(&req.messages).unwrap(),
+            messages,
+            "{model}: the messages as sent"
         );
     }
 }

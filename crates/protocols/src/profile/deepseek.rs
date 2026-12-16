@@ -36,13 +36,11 @@
 //! The prompt lists only the tools a `tool_choice` lets the model call, as the
 //! vendor's API renders it (see `prompt_tools`).
 
-use std::borrow::Cow;
-
 use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
-    common::{invalid, FunctionCall, FunctionChoice, Tool, ToolChoice, ToolChoiceValue},
+    common::{invalid, Tool, ToolChoice, ToolChoiceValue, ToolReference},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -105,11 +103,11 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
 }
 
 /// The vendor's API writes the tool list on a system message at the start of
-/// the conversation, and puts an empty one there first when another role
-/// opens it (its request conversion, deepseek-recipe 0.2.3:
-/// `render_conversation` for V4.1). V4.1's encoder writes the tools on the
-/// first system message wherever it stands, so a V4.1 request whose prompt
-/// lists tools (`lists_tools`) and whose first message is not a system
+/// the conversation, and puts an empty one there first when a user,
+/// assistant or tool message opens it (its request conversion, deepseek-recipe
+/// 0.2.3: `render_conversation` for V4.1). V4.1's encoder writes the tools on
+/// the first system message wherever it stands, so a V4.1 request whose
+/// prompt lists tools (`lists_tools`) and whose first message is not a system
 /// message gets that empty message here; a system message further on keeps
 /// its place, without the tools. Measured on deepseek-flash (2026-12-15): a
 /// user, a system and a user message with one tool, thinking off, count 267
@@ -117,6 +115,16 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
 /// the prompt counts 266. A request whose prompt lists no tool, under
 /// `tool_choice: none` among others, is left as sent: the API puts no
 /// message there for tools.
+///
+/// A developer message that opens the conversation gets the empty message
+/// ahead of it too, the gateway's shape until a developer message reads as a
+/// system message here (smg-project/smg#12660, which runs first in
+/// `normalize_chat`; this rule then inserts nothing). The API reads
+/// `developer` as `system` and writes the tools on that message instead.
+///
+/// The Responses and Messages APIs build their conversations without
+/// `normalize`, so their prompts keep the encoder's placement: the tools on
+/// the first system message wherever it stands.
 ///
 /// A V4 request keeps its messages: V4's renderer already opens such a
 /// conversation with the same empty message, so its prompt would not change
@@ -130,7 +138,11 @@ fn open_with_a_system_message_for_tools(req: &mut ChatCompletionRequest) {
         .messages
         .first()
         .is_some_and(|message| !matches!(message, ChatMessage::System { .. }));
-    if opens_with_another_role && is_v41(&req.model) && lists_tools(req) {
+    if opens_with_another_role
+        && req.declared_functions().next().is_some()
+        && is_v41(&req.model)
+        && lists_tools(req)
+    {
         req.messages.insert(
             0,
             ChatMessage::System {
@@ -142,48 +154,38 @@ fn open_with_a_system_message_for_tools(req: &mut ChatCompletionRequest) {
     }
 }
 
-/// Whether the request's prompt lists tools: the tools `prompt_tools` keeps of
-/// those the request declares under its choice, every declared tool where it
-/// narrows nothing. The request is read as `normalize` leaves it, since it
-/// migrates the deprecated fields after the profile's rewrites: `functions`
-/// stand for absent `tools`, `function_call` for an absent `tool_choice`, and
-/// a request with neither choice lists its tools (`auto`).
-#[expect(
-    deprecated,
-    reason = "the deprecated fields read as their migration after the profile's rewrites reads them"
-)]
+/// Whether the request's prompt lists a tool: whether `prompt_tools` keeps
+/// one of the tools the request declares under its choice, or the choice
+/// narrows nothing (`ToolChoice::narrow_tools` answers `None`) and the request
+/// declares one. It reads the request in place and copies no tool, matching
+/// tools by name as `narrow_tools` does: `none` lists nothing; a named choice
+/// lists a declared tool of its name; an allowed-tools choice lists the
+/// declared tools among the functions it names; `auto`, `required` and an
+/// absent choice list every declared tool. An allowed-tools choice is asked
+/// about the first function it names: validation refuses one that names a
+/// function the request does not declare, so for every request the gateway
+/// renders, the first is declared exactly when any is. Searching every name
+/// against every tool would take time in the product of two lengths the
+/// client sets. The request is read as `normalize` leaves it, through the
+/// readers its migration of the deprecated fields uses
+/// (`declared_functions`, `tool_choice_after_migration`), since the
+/// profile's rewrites run before that migration.
 fn lists_tools(req: &ChatCompletionRequest) -> bool {
-    let declared: Cow<'_, [Tool]> = match (&req.tools, &req.functions) {
-        (Some(tools), _) => Cow::Borrowed(tools),
-        (None, Some(functions)) => functions
+    let declares = |wanted: &str| {
+        req.declared_functions()
+            .any(|function| function.name == wanted)
+    };
+    match req.tool_choice_after_migration().as_deref() {
+        Some(ToolChoice::Value(ToolChoiceValue::None)) => false,
+        Some(ToolChoice::Function { function, .. }) => declares(&function.name),
+        Some(ToolChoice::AllowedTools { tools: allowed, .. }) => allowed
             .iter()
-            .map(|function| Tool {
-                tool_type: "function".to_string(),
-                function: function.clone(),
-            })
-            .collect(),
-        (None, None) => return false,
-    };
-    if declared.is_empty() {
-        return false;
-    }
-    let migrated;
-    let choice = match (&req.tool_choice, &req.function_call) {
-        (Some(choice), _) => choice,
-        (None, Some(call)) => {
-            migrated = match call {
-                FunctionCall::None => ToolChoice::Value(ToolChoiceValue::None),
-                FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
-                FunctionCall::Function { name } => ToolChoice::Function {
-                    tool_type: "function".to_string(),
-                    function: FunctionChoice { name: name.clone() },
-                },
-            };
-            &migrated
+            .find_map(ToolReference::function_name)
+            .is_some_and(declares),
+        Some(ToolChoice::Value(ToolChoiceValue::Auto | ToolChoiceValue::Required)) | None => {
+            req.declared_functions().next().is_some()
         }
-        (None, None) => return true,
-    };
-    prompt_tools(&declared, choice).is_none_or(|listed| !listed.is_empty())
+    }
 }
 
 /// The vendor's reading of the effort for a request the gateway forwards to
@@ -321,4 +323,114 @@ fn is_v41(model: &str) -> bool {
                     .any(|v41| segment.eq_ignore_ascii_case(v41))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+    use validator::Validate;
+
+    use super::{lists_tools, prompt_tools};
+    use crate::{chat::ChatCompletionRequest, common::ToolChoice, validated::Normalizable};
+
+    /// `lists_tools` answers what `prompt_tools` keeps, without copying a
+    /// tool: for each choice, typed or deprecated, and each declared list,
+    /// the prompt lists a tool exactly when `prompt_tools` keeps one of the
+    /// tools the migrated request declares, or narrows nothing and it
+    /// declares one. They part only where an allowed-tools choice names a
+    /// function the request does not declare first, a request validation
+    /// refuses.
+    #[test]
+    fn lists_tools_agrees_with_prompt_tools_on_every_request_validation_accepts() {
+        let tool = |name: &str| {
+            json!({"type": "function", "function": {"name": name,
+                "parameters": {"type": "object", "properties": {}}}})
+        };
+        let function =
+            |name: &str| json!({"name": name, "parameters": {"type": "object", "properties": {}}});
+        let named = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let allowed = |names: &[&str]| {
+            let tools: Vec<Value> = names
+                .iter()
+                .map(|name| json!({"type": "function", "name": name}))
+                .collect();
+            json!({"type": "allowed_tools", "mode": "auto", "tools": tools})
+        };
+        let mut declarations = vec![json!({})];
+        for names in [&[][..], &["a"], &["a", "b"]] {
+            let tools: Vec<Value> = names.iter().map(|name| tool(name)).collect();
+            let functions: Vec<Value> = names.iter().map(|name| function(name)).collect();
+            declarations.push(json!({"tools": tools}));
+            declarations.push(json!({"functions": functions}));
+        }
+        let mut choices = vec![json!({})];
+        for choice in [
+            json!("none"),
+            json!("auto"),
+            json!("required"),
+            named("a"),
+            named("b"),
+            named("c"),
+            allowed(&[]),
+            allowed(&["a"]),
+            allowed(&["b"]),
+            allowed(&["c"]),
+            allowed(&["a", "b"]),
+            allowed(&["a", "c"]),
+            allowed(&["c", "a"]),
+        ] {
+            choices.push(json!({"tool_choice": choice}));
+        }
+        for call in [
+            json!("none"),
+            json!("auto"),
+            json!({"name": "a"}),
+            json!({"name": "c"}),
+        ] {
+            choices.push(json!({"function_call": call}));
+        }
+        let (mut agreed, mut parted) = (0, 0);
+        for declaration in &declarations {
+            for choice in &choices {
+                let mut body = json!({
+                    "model": "deepseek-flash",
+                    "messages": [{"role": "user", "content": "q"}],
+                });
+                for (key, value) in declaration.as_object().into_iter().flatten() {
+                    body[key] = value.clone();
+                }
+                for (key, value) in choice.as_object().into_iter().flatten() {
+                    body[key] = value.clone();
+                }
+                let sent: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+                let mut migrated = sent.clone();
+                migrated.normalize();
+                let declared = migrated.tools.as_deref().unwrap_or_default();
+                let kept = migrated
+                    .tool_choice
+                    .as_ref()
+                    .and_then(|choice| prompt_tools(declared, choice));
+                let expected = kept.map_or(!declared.is_empty(), |listed| !listed.is_empty());
+                if lists_tools(&sent) == expected {
+                    agreed += 1;
+                    continue;
+                }
+                assert!(
+                    matches!(migrated.tool_choice, Some(ToolChoice::AllowedTools { .. })),
+                    "{body}: only an allowed-tools choice parts"
+                );
+                assert!(
+                    migrated.validate().is_err(),
+                    "{body}: validation refuses it"
+                );
+                parted += 1;
+            }
+        }
+        // The allowed-tools choice of c then a, under each of the four
+        // declarations of a: tools or functions, of a alone or of a and b.
+        assert_eq!(
+            (agreed, parted),
+            (declarations.len() * choices.len() - 4, 4)
+        );
+    }
 }

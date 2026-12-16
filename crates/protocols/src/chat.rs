@@ -1255,6 +1255,67 @@ impl ChatCompletionRequest {
             None => tools,
         }
     }
+
+    /// The functions of the tools the request declares once `normalize` has
+    /// migrated the deprecated fields, read in place: those of its `tools`,
+    /// else its deprecated `functions` ([`migrated_tool`] makes each a tool).
+    /// The migration reads them through this; so does a provider profile's
+    /// rewrite, which runs before it.
+    #[expect(
+        deprecated,
+        reason = "the deprecated functions read as their migration to tools reads them"
+    )]
+    pub(crate) fn declared_functions(&self) -> impl Iterator<Item = &Function> + Clone {
+        let functions = match &self.tools {
+            Some(_) => None,
+            None => self.functions.as_deref(),
+        };
+        self.tools
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|tool| &tool.function)
+            .chain(functions.into_iter().flatten())
+    }
+
+    /// The `tool_choice` the request holds once `normalize` has migrated the
+    /// deprecated fields: its own, else the one its deprecated
+    /// `function_call` migrates to ([`migrated_tool_choice`]), which is the
+    /// one copy made. `None` where it has neither; `normalize` then defaults
+    /// the choice from the tools. The migration reads it through this; so
+    /// does a provider profile's rewrite, which runs before it.
+    #[expect(
+        deprecated,
+        reason = "the deprecated function_call read as its migration to tool_choice reads it"
+    )]
+    pub(crate) fn tool_choice_after_migration(&self) -> Option<Cow<'_, ToolChoice>> {
+        match (&self.tool_choice, &self.function_call) {
+            (Some(choice), _) => Some(Cow::Borrowed(choice)),
+            (None, Some(call)) => Some(Cow::Owned(migrated_tool_choice(call))),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The tool a deprecated `functions` entry migrates to: a function tool that
+/// declares it.
+fn migrated_tool(function: &Function) -> Tool {
+    Tool {
+        tool_type: "function".to_string(),
+        function: function.clone(),
+    }
+}
+
+/// The `tool_choice` a deprecated `function_call` migrates to.
+fn migrated_tool_choice(call: &FunctionCall) -> ToolChoice {
+    match call {
+        FunctionCall::None => ToolChoice::Value(ToolChoiceValue::None),
+        FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
+        FunctionCall::Function { name } => ToolChoice::Function {
+            tool_type: "function".to_string(),
+            function: FunctionChoice { name: name.clone() },
+        },
+    }
 }
 
 // ============================================================================
@@ -1284,15 +1345,7 @@ impl Normalizable for ChatCompletionRequest {
         )]
         if self.tools.is_none() && self.functions.is_some() {
             tracing::warn!("functions is deprecated, use tools instead");
-            self.tools = self.functions.as_ref().map(|functions| {
-                functions
-                    .iter()
-                    .map(|func| Tool {
-                        tool_type: "function".to_string(),
-                        function: func.clone(),
-                    })
-                    .collect()
-            });
+            self.tools = Some(self.declared_functions().map(migrated_tool).collect());
             self.functions = None; // Clear deprecated field
         }
 
@@ -1303,14 +1356,7 @@ impl Normalizable for ChatCompletionRequest {
         )]
         if self.tool_choice.is_none() && self.function_call.is_some() {
             tracing::warn!("function_call is deprecated, use tool_choice instead");
-            self.tool_choice = self.function_call.as_ref().map(|fc| match fc {
-                FunctionCall::None => ToolChoice::Value(ToolChoiceValue::None),
-                FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
-                FunctionCall::Function { name } => ToolChoice::Function {
-                    tool_type: "function".to_string(),
-                    function: FunctionChoice { name: name.clone() },
-                },
-            });
+            self.tool_choice = self.tool_choice_after_migration().map(Cow::into_owned);
             self.function_call = None; // Clear deprecated field
         }
 
