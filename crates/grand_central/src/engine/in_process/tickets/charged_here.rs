@@ -2,7 +2,9 @@ use std::{sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{Asked, GatewayId, Stands, Ticket, DISPATCH_TTL};
+use super::{Asked, GatewayId, DISPATCH_TTL};
+#[cfg(any(test, feature = "controller"))]
+use super::{Stands, Ticket};
 
 /// What a request paid on this replica's counters, as its dropped ticket stated it.
 #[derive(Debug)]
