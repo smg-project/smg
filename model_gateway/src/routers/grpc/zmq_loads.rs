@@ -2,6 +2,7 @@
 
 use std::{collections::VecDeque, time::Instant};
 
+use engine_zmq_client::protocol::EngineLoad as NativeLoad;
 use futures::stream;
 use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch};
 use smg_worker::connection::engine::LoadRecordStream;
@@ -15,7 +16,7 @@ struct ZmqLoads {
     updates: watch::Receiver<()>,
     ranks: Vec<(i32, u32)>,
     seen: Vec<Option<Instant>>,
-    pending: VecDeque<KvEventBatch>,
+    pending: VecDeque<(i32, NativeLoad, Instant)>,
     sample: u64,
 }
 
@@ -40,19 +41,9 @@ impl ZmqLoads {
                 self.updates.borrow_and_update();
             }
             ensure_alive(&self.client)?;
-            if let Some(batch) = self.pending.pop_front() {
-                return Ok(batch);
-            }
-            for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
-                let Some((load, received_at)) = self.client.engine_load_observation(index) else {
-                    continue;
-                };
-                if self.seen[slot] == Some(received_at) {
-                    continue;
-                }
-                self.seen[slot] = Some(received_at);
+            if let Some((rank, load, received_at)) = self.pending.pop_front() {
                 self.sample += 1;
-                self.pending.push_back(KvEventBatch {
+                return Ok(KvEventBatch {
                     sequence_number: 0,
                     timestamp: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
                     dp_rank: Some(rank),
@@ -68,8 +59,6 @@ impl ZmqLoads {
                         num_resident_tokens: load.num_resident_tokens,
                         estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
                         estimated_prefill_token_rate: load.estimated_prefill_token_rate,
-                        age_ms: u32::try_from(received_at.elapsed().as_millis())
-                            .unwrap_or(u32::MAX),
                         engine_silence_ms: self
                             .client
                             .output_silence()
@@ -78,12 +67,25 @@ impl ZmqLoads {
                         prefill_pending_tokens: Some(
                             u32::try_from(self.client.prefill_pending_tokens()).unwrap_or(u32::MAX),
                         ),
+                        // Include time in the queue and round up to avoid dating the sample too late.
+                        age_ms: u32::try_from(received_at.elapsed().as_nanos().div_ceil(1_000_000))
+                            .unwrap_or(u32::MAX),
                         sample: self.sample,
                         load_only: true,
                         ..Default::default()
                     }),
                     ..Default::default()
                 });
+            }
+            for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
+                let Some((load, received_at)) = self.client.engine_load_observation(index) else {
+                    continue;
+                };
+                if self.seen[slot] == Some(received_at) {
+                    continue;
+                }
+                self.seen[slot] = Some(received_at);
+                self.pending.push_back((rank, load, received_at));
             }
             if self.pending.is_empty() {
                 self.updates.changed().await.map_err(|_| closed())?;

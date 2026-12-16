@@ -359,7 +359,7 @@ fn credit_released(
 struct ReportFacts {
     /// Waiting-queue token-work (see `LeastLoadPolicy::queued_tokens`).
     queued_tokens: f64,
-    /// Running requests priced at the mean prefill.
+    /// Running work for expected-wait scoring, zero for resident-work scoring.
     running_estimated_tokens: f64,
     /// Running plus waiting requests: what the report says the worker holds.
     reported_requests: u64,
@@ -502,16 +502,14 @@ impl LeastLoadPolicy {
     /// release)` for the worker's url and its report's sample instant: the
     /// dispatches made at or before the sample are the engine's by now and
     /// leave the credit, the later ones stay. The two guard shapes answer it
-    /// differently ([`credit_read`], [`credit_released`]). `pressure_scored`
-    /// says whether the decision's score reads a report's KV pressure
-    /// ([`Self::report_facts`]).
+    /// differently ([`credit_read`], [`credit_released`]).
     fn resolve(
         &self,
         idx: usize,
         worker: &Arc<dyn Worker>,
         snapshot: Option<&LoadSnapshot>,
         read_credit: &mut impl FnMut(&str, Option<Instant>) -> (u64, u64, bool),
-        pressure_scored: bool,
+        expected_wait: bool,
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
@@ -523,7 +521,7 @@ impl LeastLoadPolicy {
             // instant: the dispatches made at or before it are the engine's
             // by then, whatever the report says of its pressure.
             report: report.and_then(|(load, sampled_at)| {
-                self.report_facts(worker, load, pressure_scored, sampled_at)
+                self.report_facts(worker, load, expected_wait, sampled_at)
             }),
             since_poll_tokens,
             since_poll_requests,
@@ -532,25 +530,13 @@ impl LeastLoadPolicy {
         }
     }
 
-    /// What the score reads of `worker`'s report. `None` when the score reads
-    /// the KV pressure (`pressure_scored`) and the report's is NaN: the
-    /// report has no reading, and its worker is scored as one without a
-    /// report. Scored, such a worker's wait is NaN too, no comparison holds
-    /// against it, and the argmin keeps it or skips it by its position alone.
-    ///
-    /// Nothing else is dropped. An infinite pressure is a number: the wait
-    /// clamps it into its range, a full cache or an empty one, as it does
-    /// any ratio outside it. The resident-work score does not read the
-    /// pressure, so under it every report keeps its facts.
+    /// Expected-wait scoring rejects NaN KV pressure or an invalid prefill
+    /// estimate. Resident-work scoring keeps the resident counts in either case.
     ///
     /// The pressure is the one ratio the score reads: a rank's active usage,
     /// or its usage where the rank states none. Beside a stated active usage
     /// a usage that is NaN is no input of the score, and the report reads
     /// on: the resident usage mean is a fact of the trace record alone.
-    ///
-    /// The test reads a figure the facts already hold, so a decision pays one
-    /// comparison a candidate for it and the credit read does not wait on the
-    /// report.
     ///
     /// Inlined into `Self::resolve` explicitly: left to the inliner it stays
     /// a call, and the facts it returns are copied into the candidate by
@@ -561,12 +547,14 @@ impl LeastLoadPolicy {
         &self,
         worker: &Arc<dyn Worker>,
         load: &WorkerLoadResponse,
-        pressure_scored: bool,
+        expected_wait: bool,
         sampled_at: Instant,
     ) -> Option<ReportFacts> {
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
-            running_estimated_tokens: if worker.worker_type() == &WorkerType::Prefill {
+            running_estimated_tokens: if !expected_wait {
+                0.0
+            } else if worker.worker_type() == &WorkerType::Prefill {
                 self.running_estimated_tokens(load, sampled_at, Instant::now())?
             } else {
                 load.loads
@@ -585,7 +573,7 @@ impl LeastLoadPolicy {
                 .map(|tokens| tokens.max(0) as f64),
             live_rate: Self::live_drain_rate(worker, load),
         };
-        (!(pressure_scored && facts.kv_pressure.is_nan())).then_some(facts)
+        (!(expected_wait && facts.kv_pressure.is_nan())).then_some(facts)
     }
 
     /// Test-only: the candidates of an expected-wait decision over `indices`,
@@ -1067,9 +1055,7 @@ impl LeastLoadPolicy {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
-        // The expected wait reads a report's KV pressure. The resident-work
-        // score does not, and keeps every report's facts.
-        let pressure_scored = matches!(objective, Objective::ExpectedWait);
+        let expected_wait = matches!(objective, Objective::ExpectedWait);
         resolved.clear();
         match held.as_deref_mut() {
             Some(tally) => {
@@ -1081,7 +1067,7 @@ impl LeastLoadPolicy {
                         &workers[idx],
                         snapshot,
                         &mut read_credit,
-                        pressure_scored,
+                        expected_wait,
                     )
                 }));
             }
@@ -1097,7 +1083,7 @@ impl LeastLoadPolicy {
                         &workers[idx],
                         snapshot,
                         &mut read_credit,
-                        pressure_scored,
+                        expected_wait,
                     )
                 }));
             }
@@ -1394,6 +1380,19 @@ mod tests {
         );
         report.loads[0].estimated_prefill_token_rate = Some(8000.);
         assert_eq!(policy.running_estimated_tokens(&report, start, start), None);
+    }
+
+    #[test]
+    fn a_partial_prefill_estimate_preserves_resident_tokens() {
+        let policy = LeastLoadPolicy::new();
+        let worker = worker_of("http://a:8000", WorkerType::Prefill);
+        let mut report = one_rank_load(0, 0.5, 100.0);
+        report.loads[0].num_resident_tokens = Some(4000);
+        report.loads[0].estimated_running_prefill_tokens = Some(100.);
+        let now = Instant::now();
+        assert!(policy.report_facts(&worker, &report, true, now).is_none());
+        let facts = policy.report_facts(&worker, &report, false, now).unwrap();
+        assert_eq!(facts.resident_tokens, Some(4000.));
     }
 
     #[test]
