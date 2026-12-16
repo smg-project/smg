@@ -3572,4 +3572,135 @@ mod tests {
         });
     }
 
+    /// Pins direct resized `bfloat16` strip writing (both AVX2 and portable)
+    /// against `(x / 255 - mean) / std` with tie-to-even rounding into `0xA5`
+    /// dirty buffers, plus end-to-end boundaries, dtypes, and zero-sided
+    /// refusals.
+    #[test]
+    fn resized_bf16_direct_wire_matches_float_path_across_edges_and_dirty_buffers() {
+        use crate::test_support::lcg_rgb_image;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let patch_bytes = PATCH_VALUES * 2;
+            let cols = 3usize;
+            let out_w = cols * PATCH_SIZE;
+            let strip: Vec<f32> = (0..PATCH_SIZE * out_w * 3)
+                .map(|i| {
+                    let base = ((i * 73 + 17) % 256) as f32;
+                    if i % 5 == 0 {
+                        base + 0.5
+                    } else {
+                        base + ((i % 7) as f32) * 0.125
+                    }
+                })
+                .collect();
+            let mean = CLIP_MEAN.map(|m| m as f32);
+            let std = CLIP_STD.map(|s| s as f32);
+            let (pixels, _) = strip.as_chunks::<3>();
+            let mut expected = Vec::with_capacity(cols * patch_bytes);
+            for col in 0..cols {
+                for c in 0..3 {
+                    for dy in 0..PATCH_SIZE {
+                        let row = &pixels[dy * out_w + col * PATCH_SIZE..][..PATCH_SIZE];
+                        for v in normalized_block(row, c, mean[c], std[c]) {
+                            expected.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                    }
+                }
+            }
+
+            let mut dirty_avx = vec![0xA5u8; cols * patch_bytes + 13];
+            assert!(write_resized_bf16_strip(
+                &strip,
+                cols,
+                &mut dirty_avx[..cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert_eq!(&dirty_avx[..cols * patch_bytes], expected.as_slice());
+            assert!(dirty_avx[cols * patch_bytes..].iter().all(|&b| b == 0xA5));
+
+            let mut dirty_scalar = vec![0xA5u8; cols * patch_bytes + 13];
+            assert!(write_resized_bf16_strip_scalar(
+                &strip,
+                cols,
+                &mut dirty_scalar[..cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert_eq!(&dirty_scalar[..cols * patch_bytes], expected.as_slice());
+            assert!(dirty_scalar[cols * patch_bytes..]
+                .iter()
+                .all(|&b| b == 0xA5));
+
+            let mut short_runs = vec![0xA5u8; (cols - 1) * patch_bytes];
+            assert!(!write_resized_bf16_strip(
+                &strip,
+                cols,
+                &mut short_runs.chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip_scalar(
+                &strip,
+                cols,
+                &mut short_runs.chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip(
+                &strip[..strip.len() - 3],
+                cols,
+                &mut vec![0u8; cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip_scalar(
+                &strip[..strip.len() - 3],
+                cols,
+                &mut vec![0u8; cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+        }
+
+        let proc = NemotronOmniProcessor::new();
+        for (w, h) in [
+            (1u32, 1u32),
+            (1, 17),
+            (17, 1),
+            (15, 15),
+            (16, 16),
+            (17, 17),
+            (65, 15),
+            (256, 256),
+            (640, 479),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 41 + h);
+            let floats = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want = floats.write_as(EncoderDtype::BFloat16);
+            buffer_pool::recycle(vec![0xA5u8; want.len().max(262_144)]);
+            let got = proc
+                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(got, want, "dirty pool resized bf16 {w}x{h}");
+            assert_eq!(
+                proc.preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap(),
+                floats.write_as(EncoderDtype::Float32)
+            );
+            assert!(proc
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .is_none());
+            assert!(proc.preprocess_wire(&[&img], EncoderDtype::Uint8).is_none());
+        }
+
+        for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            let want_err = proc.preprocess(&[&empty]).unwrap_err().to_string();
+            let got_err = proc
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(got_err, want_err, "zero {w}x{h}");
+        }
+    }
 }
