@@ -53,8 +53,8 @@ use crate::{
             buffer_over_decoder_limit, center_crop, crop_rgb, expand_to_square,
             extend_planes_by_table, mean_to_rgb, paste_rgb, pil_to_filter, resize,
             resize_bicubic_torch_aa, resize_bicubic_torch_aa_cropped,
-            resize_bicubic_torch_aa_squared, rgb_bytes, stack_batch, to_tensor_by_table,
-            TransformError, RGB_PIXEL_BYTES, TENSOR_PIXEL_BYTES,
+            resize_bicubic_torch_aa_squared, rgb_bytes, squared_resize_serves, stack_batch,
+            to_tensor_by_table, TransformError, RGB_PIXEL_BYTES, TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -389,13 +389,7 @@ impl LlavaProcessor {
                         u64::from(side),
                         RGB_PIXEL_BYTES,
                     );
-                    if rows.is_none()
-                        && cfg!(target_arch = "x86_64")
-                        && w != h
-                        && side != new_w
-                        && new_w != 0
-                        && w.min(h) != 0
-                    {
+                    if rows.is_none() && squared_resize_serves(w, h, new_w) {
                         return Ok(());
                     }
                 }
