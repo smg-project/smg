@@ -780,10 +780,11 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
 /// Whether a whole sub-patch of `patch` pixels a side goes to
 /// [`RgbSplitter::split_rows_short`] (sides eight to fifteen, GLM's fourteen
 /// among them) rather than [`RgbSplitter::split_rows`]. On x86-64 with AVX2
-/// the short form takes each row's one or two eight-pixel steps in place,
-/// where `split_rows` enters the split of one run once a row; on every other
-/// target (AArch64, x86-64 without AVX2) both are a split call a row. The
-/// planes are the same bytes on every target.
+/// the short form takes one sixteen-pixel step a row at fourteen whenever 48
+/// bytes remain from the row's start (and one or two eight-pixel steps
+/// otherwise) in place, where `split_rows` enters the split of one run once a
+/// row; on every other target (AArch64, x86-64 without AVX2) both are a split
+/// call a row. The planes are the same bytes on every target.
 pub(super) fn splits_short_rows(patch: usize) -> bool {
     (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch)
 }
@@ -833,7 +834,6 @@ fn write_wire_blocks<const SHORT_ROWS: bool>(
                 // the frame in view on SHORT_ROWS lets the last row of a 14-pixel
                 // patch take the 16-pixel step except at the bottom-right corner.
                 let first = top * content_w + left;
-                debug_assert!(rgb.len() >= (first + (patch - 1) * content_w + patch) * 3);
                 if SHORT_ROWS {
                     splitter.split_rows_short(
                         &rgb[first * 3..],

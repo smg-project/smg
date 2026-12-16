@@ -388,7 +388,6 @@ impl SplitSubPatch for SplitShortRows {
         patch_size: usize,
         [red, green, blue]: [&mut [u8]; 3],
     ) {
-        debug_assert!(raw.len() >= (first + (patch_size - 1) * width + patch_size) * 3);
         splitter.split_rows_short(&raw[first * 3..], width, red, green, blue, patch_size);
     }
 }
@@ -1588,9 +1587,6 @@ impl QwenVLProcessorBase {
                         let raw = frame.data.as_ref();
                         // The patch's rows lie a frame width apart.
                         let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
-                        debug_assert!(
-                            raw.len() >= (first + (patch_size - 1) * width + patch_size) * 3
-                        );
                         let at = tp * patch_size * patch_size;
                         let plane = at..at + patch_size * patch_size;
                         splitter.split_rows_short(
@@ -3757,11 +3753,15 @@ mod layout_tests {
     /// The split each layout takes at every patch side from 1 to 40, where no
     /// byte tells them apart: a call a row under eight pixels (image layouts;
     /// the video layout takes one call there as before), in-place steps from
-    /// eight to fifteen, one step a row at eight and two past it, and one
-    /// call from sixteen. Only this test sees the path: side 8 sent to the
-    /// row loop, side 15 to the whole split, the video layout's short band
-    /// calling `split_rows`, or the short split going back to a call a row
-    /// writes the same bytes, and every byte test passes.
+    /// eight to fifteen — one eight-pixel step a row at eight, one
+    /// sixteen-pixel step a row at fourteen whenever 48 bytes remain (falling
+    /// back to two eight-pixel steps only on each frame's bottom-right last
+    /// row), and two eight-pixel steps a row for the rest — and one call from
+    /// sixteen. Only this test sees the path: side 8 sent to the row loop,
+    /// side 15 to the whole split, the video layout's short band calling
+    /// `split_rows`, a fourteen-pixel caller slicing off the trailing bytes,
+    /// or the short split going back to a call a row writes the same bytes,
+    /// and every byte test passes.
     #[test]
     fn each_patch_side_takes_the_split_of_its_run() {
         use crate::vision::rgb_runs::{split_counts, RgbSplitter, SHORT_RUN, WHOLE_RUN};

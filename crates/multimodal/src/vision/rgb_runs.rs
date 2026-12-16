@@ -105,10 +105,14 @@ impl RgbSplitter {
     }
 
     /// [`split_rows`](Self::split_rows) for runs of eight to fifteen pixels
-    /// (the rows of a fourteen-pixel patch): on the vector path each row is
-    /// the one or two eight-pixel steps the run's own split takes, in place,
-    /// with no call a row. Every other path splits each row as `split_rows`
-    /// does.
+    /// (the rows of a fourteen-pixel patch): on the vector path a run of
+    /// fourteen whose row has 48 bytes from its start is one sixteen-pixel
+    /// step (falling back to two eight-pixel steps only when fewer than 48
+    /// bytes remain), and every other run of eight to fifteen is the one or
+    /// two eight-pixel steps the run's own split takes, in place, with no call
+    /// a row. `pixels` may extend past the last run, so pass the rest of the
+    /// frame rather than slicing at the last pixel. Every other path splits
+    /// each row as `split_rows` does.
     #[inline]
     pub(crate) fn split_rows_short(
         self,
@@ -126,6 +130,10 @@ impl RgbSplitter {
         debug_assert!(r.len().is_multiple_of(run));
         debug_assert_eq!(r.len(), g.len());
         debug_assert_eq!(r.len(), b.len());
+        debug_assert!(
+            r.is_empty() || pixels.len() >= 3 * ((r.len() / run - 1) * stride + run),
+            "the last run ends past `pixels`"
+        );
         #[cfg(test)]
         SHORT_CALLS.set(SHORT_CALLS.get() + 1);
         #[cfg(target_arch = "x86_64")]
