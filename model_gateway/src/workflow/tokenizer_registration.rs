@@ -1,7 +1,7 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -10,7 +10,7 @@ use llm_tokenizer::{
     chat_template::ChatTemplateLoadError,
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
-    traits::Tokenizer,
+    traits::{ChatRenderer, Tokenizer},
 };
 use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
@@ -310,8 +310,11 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         }
     }
 
-    fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true
+    fn is_retryable(&self, error: &WorkflowError) -> bool {
+        !matches!(
+            error,
+            WorkflowError::StepFailed { message, .. } if message.starts_with(ChatRendererRefused::PREFIX)
+        )
     }
 }
 
@@ -335,11 +338,21 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
+    let base_tokenizer = match load_from_source(
+        source,
+        chat_template,
+        trust_remote_code,
+        config.chat_renderer,
+    )
+    .await
+    {
         Ok(tok) => tok,
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
         }
+        // A checkpoint the choice refuses is refused in a worker's bundle of
+        // it too: no fallback, and the step does not retry it.
+        Err(error) if error.is::<ChatRendererRefused>() => return Err(error.to_string()),
         Err(local_err) => {
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
@@ -347,39 +360,54 @@ async fn load_tokenizer(
                 );
 
             fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+                .await
+                .map_err(|worker_err| fallback_failure(&local_err, worker_err))?
         }
     };
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
+/// The failure of a load that fell back to the workers: a worker's bundle
+/// the `--chat-renderer` choice refuses fails with the refusal alone, as a
+/// local refusal does, so the step does not retry it; any other failure
+/// names both attempts.
+fn fallback_failure(local_err: &anyhow::Error, worker_err: anyhow::Error) -> String {
+    if worker_err.is::<ChatRendererRefused>() {
+        return worker_err.to_string();
+    }
+    format!(
+        "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+    )
+}
+
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
+/// A tokenizer is shared only within one `--chat-renderer` choice, which the load selects.
 /// With remote code disabled (`None`), the factory skips Python renderer discovery.
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
     trust_remote_code: Option<bool>,
+    chat_renderer: ChatRenderer,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
-        move || FilesRead::of(&source, chat_template.as_deref())
+        move || {
+            FilesRead::of(&source, chat_template.as_deref())
+                .map(|files| files.rendered_by(chat_renderer))
+        }
     };
     tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {
-            match trust_remote_code {
+            let tokenizer = match trust_remote_code {
                 Some(trust) => {
                     factory::create_registered_tokenizer(source, chat_template, trust).await
                 }
                 None => {
                     factory::create_tokenizer_async_with_chat_template(source, chat_template).await
                 }
-            }
+            }?;
+            select_chat_renderer(tokenizer, chat_renderer)
         })
         .await
 }
@@ -537,67 +565,114 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
-        return Err(format!(
+        return Err(anyhow::anyhow!(
             "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
         ));
     }
 
+    first_installed(
+        model_id,
+        workers,
+        |worker| {
+            format!(
+                "worker {} (runtime: {})",
+                worker.redacted_url(),
+                worker.metadata().spec.runtime_type
+            )
+        },
+        |worker| async move {
+            info!(
+                "Fetching tokenizer from worker: {} (runtime: {})",
+                worker.redacted_url(),
+                worker.metadata().spec.runtime_type
+            );
+            let bundle = fetch_bundle(worker.as_ref())
+                .await
+                .map_err(WorkerFailure::Fetch)?;
+            install_bundle(
+                app_context,
+                tokenizer_id,
+                model_id,
+                bundle,
+                chat_template_path,
+            )
+            .await
+            .map_err(WorkerFailure::Install)
+        },
+    )
+    .await
+}
+
+/// Why a worker handed over no tokenizer: its bundle was not fetched (the
+/// message names the worker), or it did not install.
+enum WorkerFailure {
+    Fetch(String),
+    Install(anyhow::Error),
+}
+
+/// The tokenizer of the first of `workers` whose bundle installs, each tried
+/// in turn by `install` and named by `name` in the failures. A bundle the
+/// `--chat-renderer` choice refuses does not stop the others: a worker
+/// exports the files it holds, so another's bundle may carry what this one's
+/// lacks (a chat template, under `template`). When every worker's bundle is
+/// refused, the first refusal is the error, typed, so the step does not
+/// retry it; otherwise the first failure, which the step retries, as a
+/// retry may reach a worker that failed for another reason.
+async fn first_installed<W, F, Fut>(
+    model_id: &str,
+    workers: Vec<W>,
+    name: impl Fn(&W) -> String,
+    mut install: F,
+) -> anyhow::Result<Arc<dyn Tokenizer>>
+where
+    F: FnMut(W) -> Fut,
+    Fut: Future<Output = Result<Arc<dyn Tokenizer>, WorkerFailure>>,
+{
+    let worker_count = workers.len();
     // A failed job retains its error. Keep just the first failure to bound its size.
     // For bundle installation errors, warn only on the first per fetch for the same reason.
     let mut first_failure: Option<String> = None;
+    let mut refused: Option<anyhow::Error> = None;
+    let mut every_one_refused = true;
     let mut load_warned = false;
-    let mut keep_first = |failure: String| {
+    for worker in workers {
+        let named = name(&worker);
+        let failure = match install(worker).await {
+            Ok(tokenizer) => return Ok(tokenizer),
+            Err(WorkerFailure::Fetch(failure)) => {
+                every_one_refused = false;
+                failure
+            }
+            Err(WorkerFailure::Install(error)) => {
+                let failure = format!("{named} {error}");
+                if !load_warned {
+                    load_warned = true;
+                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
+                }
+                if !error.is::<ChatRendererRefused>() {
+                    every_one_refused = false;
+                } else if refused.is_none() {
+                    refused = Some(error);
+                }
+                failure
+            }
+        };
         if first_failure.is_none() {
             first_failure = Some(failure);
         } else {
             debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
         }
-    };
-    let worker_count = workers.len();
-
-    for worker in workers {
-        let runtime = worker.metadata().spec.runtime_type;
-        info!(
-            "Fetching tokenizer from worker: {} (runtime: {})",
-            worker.redacted_url(),
-            runtime
-        );
-
-        let bundle = match fetch_bundle(worker.as_ref()).await {
-            Ok(bundle) => bundle,
-            Err(failure) => {
-                keep_first(failure);
-                continue;
-            }
-        };
-
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok(tokenizer),
-            Err(e) => {
-                let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
-                    load_warned = true;
-                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
-                }
-                keep_first(failure);
-            }
-        };
     }
 
+    if let Some(refused) = refused.filter(|_| every_one_refused) {
+        return Err(refused);
+    }
     let first_failure = first_failure.unwrap_or_default();
-    Err(format!(
+    Err(anyhow::anyhow!(
         "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
     ))
 }
@@ -653,20 +728,23 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
 }
 
 /// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
+/// configuration under the tokenizer ID. A refusal of the `--chat-renderer` choice comes
+/// back as the typed [`ChatRendererRefused`].
 async fn install_bundle(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
     let (tokenizer, mm_config) = on_the_pool(move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
-    .await?;
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let tokenizer = select_chat_renderer(tokenizer, app_context.router_config.chat_renderer)?;
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry
@@ -678,6 +756,41 @@ async fn install_bundle(
         );
     }
     Ok(tokenizer)
+}
+
+/// The operator's `--chat-renderer` on a tokenizer just loaded, before it is
+/// shared or cached: `auto` keeps what the load picked; another choice needs
+/// the only handle on it, which a fresh load is.
+fn select_chat_renderer(
+    mut tokenizer: Arc<dyn Tokenizer>,
+    chat_renderer: ChatRenderer,
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
+    if chat_renderer != ChatRenderer::Auto {
+        let refused = |reason: String| ChatRendererRefused {
+            chat_renderer,
+            reason,
+        };
+        Arc::get_mut(&mut tokenizer)
+            .ok_or_else(|| refused("the loaded tokenizer is shared".to_string()))?
+            .select_chat_renderer(chat_renderer)
+            .map_err(|error| refused(format!("{error:#}")))?;
+    }
+    Ok(tokenizer)
+}
+
+/// The operator's `--chat-renderer` refused for a checkpoint: a configuration
+/// error that no other source of the same checkpoint and no retry can mend.
+#[derive(Debug, thiserror::Error)]
+#[error("--chat-renderer {chat_renderer}: {reason}")]
+struct ChatRendererRefused {
+    chat_renderer: ChatRenderer,
+    reason: String,
+}
+
+impl ChatRendererRefused {
+    /// How every refusal's message begins, so the step's retry rule can tell
+    /// it from a load that may succeed on another attempt.
+    const PREFIX: &'static str = "--chat-renderer ";
 }
 
 /// Propagate a panic to the caller so the engine ends the attempt without retrying.

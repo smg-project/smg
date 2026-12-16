@@ -1,0 +1,26 @@
+shows: A worker held overloaded through a burst sent at once gets none of it, and takes its turn in the next burst once it states it is under.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests put a at the default overload threshold.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: over, count: 10, at_once: true }
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: back, count: 10, at_once: true }
+
+expect:
+  - answers: { of: over, status: 200, worker: { b: 10 } }
+  # One turn counter for the profile: ten picks at once alternate.
+  - answers: { of: back, status: 200, worker: { a: 5, b: 5 } }
+  - received: { a: 5, b: 15 }
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 0

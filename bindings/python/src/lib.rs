@@ -556,6 +556,7 @@ struct Router {
     cb_success_threshold: u32,
     cb_timeout_duration_secs: u64,
     cb_window_duration_secs: u64,
+    chat_renderer: String,
     chat_template: Option<String>,
     check_policy_spec: bool,
     client_cert_path: Option<String>,
@@ -1590,6 +1591,13 @@ impl Router {
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())
+            .chat_renderer(self.chat_renderer.parse().map_err(|reason| {
+                config::ConfigError::InvalidValue {
+                    field: "chat_renderer".to_string(),
+                    value: self.chat_renderer.clone(),
+                    reason,
+                }
+            })?)
             .trust_remote_code(self.trust_remote_code)
             .model_aliases(self.model_aliases.clone())
             .maybe_oracle(oracle)
@@ -1699,6 +1707,7 @@ impl Router {
         cb_success_threshold = 3,
         cb_timeout_duration_secs = 60,
         cb_window_duration_secs = 120,
+        chat_renderer = String::from("auto"),
         chat_template = None,
         check_policy_spec = false,
         client_cert_path = None,
@@ -1952,6 +1961,7 @@ impl Router {
         cb_success_threshold: u32,
         cb_timeout_duration_secs: u64,
         cb_window_duration_secs: u64,
+        chat_renderer: String,
         chat_template: Option<String>,
         check_policy_spec: bool,
         client_cert_path: Option<String>,
@@ -2270,6 +2280,7 @@ impl Router {
             cb_success_threshold,
             cb_timeout_duration_secs,
             cb_window_duration_secs,
+            chat_renderer,
             chat_template,
             check_policy_spec,
             client_cert_path,

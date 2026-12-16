@@ -394,6 +394,9 @@ class RouterArgs:
     cb_success_threshold: int = 3
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
+    # What renders chat prompts: auto (the model's own encoder where SMG has
+    # one, the chat template otherwise), encoder, or template
+    chat_renderer: str = "auto"
     chat_template: str | None = None
     # Check the policy_spec file as a start would, say the result, start nothing
     check_policy_spec: bool = False
@@ -2923,6 +2926,21 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.trust_remote_code,
             help="Allow Python chat rendering from --tokenizer-path or, if unset, --model-path",
+        )
+        tokenizer_group.add_argument(
+            f"--{prefix}chat-renderer",
+            type=str,
+            default=RouterArgs.chat_renderer,
+            choices=["auto", "encoder", "template"],
+            help="What renders chat prompts: `auto` uses the model's own prompt encoder where "
+            "SMG has one (DeepSeek V3.2/V4/V4.1, Kimi K2.5/K3, Inkling2, GLM-5.3; for DeepSeek, "
+            "the prompt DeepSeek's API serves) and the chat template otherwise; `encoder` "
+            "requires the encoder; `template` renders through the chat template (--chat-template "
+            "or the checkpoint's). Under `auto`, --chat-template does not reach a checkpoint the "
+            "encoder renders, except Kimi K2.5, whose encoder renders through it, and GLM-5.3, "
+            "whose encoder renders only GLM-5.3's own template (another one renders as given). "
+            "One choice for every model the gateway loads: `encoder` refuses a model without an "
+            "encoder and `template` one without a template",
         )
         tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",
