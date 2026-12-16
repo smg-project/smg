@@ -10590,11 +10590,12 @@ mod tests {
     }
 
     /// Direct parity of the AVX2 whole-tap width pass (`h_whole_band`,
-    /// `h_whole_fours_one_long`, `h_whole_fours_two_long`,
+    /// `h_whole_band_long`, `h_whole_fours_one_long`, `h_whole_fours_two_long`,
     /// `h_whole_outputs_long`, `pair_sums_one_long`, `pair_sums_two_long`, and
     /// `whole_output_two_rows`) against the `i64` reference across group counts
     /// 1..=6, 7, 8, 9, 10, 12, 13, 18, 24, 25, 40 and >128:1 Pillow whole-tap
-    /// downscales, rows 1, 2, 3 and 11, outputs 1..=33, and 1, 3, 4 channels.
+    /// downscales, rows 1, 2, 3 and 11, output widths 1, 2, 3, 4, 5, 61, 101,
+    /// and 103, and 1, 3, 4 channels.
     #[test]
     fn whole_tap_width_pass_equals_the_i64_reference_across_every_road() {
         #[cfg(target_arch = "x86_64")]
@@ -10722,31 +10723,14 @@ mod tests {
                 (2350, 3, 101), // G=24 (rem 0)
                 (2450, 3, 101), // G=25 (rem 1)
                 (3950, 3, 101), // G=40 (rem 0)
-                (650, 1, 101),  // 1-row odd path (pair_sums)
+                (650, 1, 101),  // 1-row odd path (pair_sums_one_long)
                 (650, 2, 101),  // 2-row path (pair_sums_two_long)
                 (850, 11, 101), // many rows
                 (1200, 1, 1),   // out_w=1, 1 row (h_whole_outputs_long)
                 (1200, 2, 1),   // out_w=1, 2 rows (h_whole_outputs_long)
                 (1200, 3, 2),   // out_w=2, 3 rows
                 (1200, 3, 3),   // out_w=3, 3 rows
-                (1200, 3, 5),   // fours=4 + 1 tail output
-                // Narrow long windows: out_w = 1, 2, 3, 4 at G = 7, 8, 9, 1 and 2 rows.
-                (28, 1, 1),
-                (28, 2, 1),
-                (32, 1, 1),
-                (36, 1, 1),
-                (14, 1, 2),
-                (14, 2, 2),
-                (16, 1, 2),
-                (18, 1, 2),
-                (21, 1, 3),
-                (21, 2, 3),
-                (24, 1, 3),
-                (27, 1, 3),
-                (28, 1, 4),
-                (28, 2, 4),
-                (32, 1, 4),
-                (36, 1, 4),
+                (1200, 3, 5),   // narrow out_w=5 across safe/tail splits
             ];
             for filter in [
                 PilResizeFilter::Bicubic,
@@ -10767,6 +10751,65 @@ mod tests {
                     }
                 }
             }
+            // Narrow long windows: out_w = 1, 2, 3, 4 at G = 7, 8, 9 (and 10),
+            // both 1 and 2 rows, asserting each case individually exceeds
+            // SPLIT_FOURS_MAX_GROUPS under Bicubic (and Lanczos).
+            let narrow_long_bicubic: &[(usize, usize, usize, usize)] = &[
+                (28, 1, 1, 7),
+                (28, 2, 1, 7),
+                (32, 1, 1, 8),
+                (32, 2, 1, 8),
+                (36, 1, 1, 9),
+                (36, 2, 1, 9),
+                (28, 1, 2, 7),
+                (28, 2, 2, 7),
+                (32, 1, 2, 8),
+                (32, 2, 2, 8),
+                (36, 1, 2, 9),
+                (36, 2, 2, 9),
+                (28, 1, 3, 7),
+                (28, 2, 3, 7),
+                (32, 1, 3, 8),
+                (32, 2, 3, 8),
+                (36, 1, 3, 9),
+                (36, 2, 3, 9),
+                (32, 1, 4, 7),
+                (32, 2, 4, 7),
+                (36, 1, 4, 8),
+                (36, 2, 4, 8),
+                (40, 1, 4, 9),
+                (40, 2, 4, 9),
+            ];
+            for (i, &(in_w, rows, out_w, expected_g)) in narrow_long_bicubic.iter().enumerate() {
+                let g_bic = check_whole(
+                    in_w,
+                    rows,
+                    out_w,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                    i * 23 + 5,
+                );
+                assert!(
+                    g_bic > SPLIT_FOURS_MAX_GROUPS,
+                    "narrow bicubic {in_w}x{rows}->{out_w} stayed on short path (G={g_bic})"
+                );
+                assert_eq!(
+                    g_bic, expected_g,
+                    "unexpected bicubic group count for {in_w}->{out_w}"
+                );
+                let g_lan = check_whole(
+                    in_w,
+                    rows,
+                    out_w,
+                    PilResizeFilter::Lanczos,
+                    KernelQuantization::TorchUint8,
+                    i * 29 + 7,
+                );
+                assert!(
+                    g_lan > SPLIT_FOURS_MAX_GROUPS,
+                    "narrow lanczos {in_w}x{rows}->{out_w} stayed on short path (G={g_lan})"
+                );
+            }
             // Extreme Pillow >128:1 downscale where 22-bit taps fit in i16 (`split.whole == true`).
             check_whole(
                 1000,
@@ -10785,8 +10828,125 @@ mod tests {
         }
     }
 
-    /// 4K pool reuse (stale pooled bytes) and concurrent 8- and 32-thread
-    /// execution of long-window whole-tap width passes (`G = 7..=40`).
+    /// Degenerate inputs (0 columns, 0 rows, 1 column, 1 row, target 1 column,
+    /// `out_w = 1..=4` at `G >= 7`, and zero-tap windows) through every width
+    /// resize entry into dirty (`0xA5`) destinations match the portable/i64
+    /// reference byte-for-byte.
+    #[test]
+    fn whole_tap_width_pass_degenerate_inputs_match_reference() {
+        // 1. Public & crate Pillow resize entries on 0-column, 0-row, 1-column,
+        //    1-row, and narrow >150:1 whole-tap images with dirty destinations.
+        for &(in_w, in_h, out_w, out_h) in &[
+            (0_u32, 4, 1, 4),
+            (0, 4, 4, 4),
+            (0, 4, 0, 4),
+            (28, 0, 1, 0),
+            (1000, 0, 10, 0),
+            (1000, 0, 10, 1),
+            (1, 4, 1, 4),
+            (1, 4, 5, 4),
+            (1, 1, 1, 1),
+            (28, 1, 1, 1),
+            (1000, 1, 1, 1),
+            (1000, 1, 4, 1),
+            (1600, 1, 2, 1),
+            (1600, 2, 3, 2),
+        ] {
+            let raw: Vec<u8> = (0..(in_w as usize) * (in_h as usize) * 3)
+                .map(|i| ((i * 37 + 11) & 0xff) as u8)
+                .collect();
+            let img = DynamicImage::ImageRgb8(RgbImage::from_raw(in_w, in_h, raw.clone()).unwrap());
+            let mut dirty = vec![0xA5_u8; (out_w as usize) * (out_h as usize) * 3];
+            resize_bilinear_pil_pooled_into(&img, out_w, out_h, &mut dirty);
+            let bil = resize_bilinear_pil(&img, out_w, out_h).into_bytes();
+            assert_eq!(
+                dirty, bil,
+                "pooled_into vs bilinear {in_w}x{in_h}->{out_w}x{out_h}"
+            );
+            let bic = resize_bicubic_pil(&img, out_w, out_h).into_bytes();
+            let lan = resize_lanczos_pil(&img, out_w, out_h).into_bytes();
+            assert_eq!(bic.len(), (out_w as usize) * (out_h as usize) * 3);
+            assert_eq!(lan.len(), (out_w as usize) * (out_h as usize) * 3);
+            if in_w == 0 || in_h == 0 {
+                assert!(bil.iter().all(|&b| b == 0), "bil nonzero on empty src");
+                assert!(bic.iter().all(|&b| b == 0), "bic nonzero on empty src");
+                assert!(lan.iter().all(|&b| b == 0), "lan nonzero on empty src");
+            }
+            if in_w > 0 && in_h > 0 && out_w > 0 && out_h > 0 {
+                assert_eq!(
+                    resize_bicubic_pil_rgb(&raw, in_w, in_h, out_w, out_h)
+                        .unwrap()
+                        .into_raw(),
+                    bic
+                );
+                assert_eq!(
+                    resize_bilinear_pil_rgb(&raw, in_w, in_h, out_w, out_h)
+                        .unwrap()
+                        .into_raw(),
+                    bil
+                );
+                let torch_fresh = resize_bicubic_torch_aa_rgb(&raw, in_w, in_h, out_w, out_h)
+                    .unwrap()
+                    .into_raw();
+                let torch_pooled = resize_bicubic_torch_aa_pooled(&img, out_w, out_h).into_bytes();
+                assert_eq!(torch_pooled, torch_fresh);
+                let bil_bytes = resize_bilinear_torch_aa_rgb_bytes(&raw, in_w, in_h, out_w, out_h);
+                assert_eq!(bil_bytes.len(), torch_fresh.len());
+                let raw4: Vec<u8> = (0..(in_w as usize) * (in_h as usize) * 4)
+                    .map(|i| ((i * 29 + 3) & 0xff) as u8)
+                    .collect();
+                let rgba =
+                    DynamicImage::ImageRgba8(image::RgbaImage::from_raw(in_w, in_h, raw4).unwrap());
+                let rgba_out = resize_bicubic_pil_rgba(&rgba, out_w, out_h).into_raw();
+                assert_eq!(rgba_out.len(), (out_w as usize) * (out_h as usize) * 4);
+            } else {
+                assert!(resize_bicubic_torch_aa_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+                assert!(resize_bicubic_pil_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+                assert!(resize_bilinear_pil_rgb(&raw, in_w, in_h, out_w, out_h).is_err());
+            }
+        }
+
+        // 2. Direct WidthPass::Avx2 vs WidthPass::Portable on 0-row, 1-row,
+        //    0-column, and a synthetic zero-tap output inside a G=7 long band.
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut k_zero_tap = FixedKernel::new(
+                650,
+                5,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            k_zero_tap.bounds[0] = (0, 0);
+            k_zero_tap.bounds[4] = (650, 0);
+            let s3 = SplitTaps::of_width::<3>(&k_zero_tap);
+            assert!(s3.whole && s3.pairs / 2 > SPLIT_FOURS_MAX_GROUPS);
+            for rows in [0_usize, 1, 2, 3] {
+                let src: Vec<u8> = (0..rows * 650 * 3)
+                    .map(|i| ((i * 19 + 5) & 0xff) as u8)
+                    .collect();
+                let mut got = vec![0xA5_u8; rows * 5 * 3];
+                let mut want = vec![0xA5_u8; rows * 5 * 3];
+                let mut sc1 = BandScratch::default();
+                let mut sc2 = BandScratch::default();
+                WidthPass::Avx2(SplitTaps::of_width::<3>(&k_zero_tap)).rows::<3>(
+                    &src,
+                    &k_zero_tap,
+                    650,
+                    5,
+                    0,
+                    &mut got,
+                    &mut sc1,
+                );
+                WidthPass::Portable.rows::<3>(&src, &k_zero_tap, 650, 5, 0, &mut want, &mut sc2);
+                assert_eq!(got, want, "synthetic zero-tap mismatch rows={rows}");
+            }
+        }
+    }
+
+    /// Isolated pool reuse with a dirty (`0xA5`-filled) kept buffer of the
+    /// target's size class verifies address reuse and exact overwrite across
+    /// long whole-tap windows, alongside forced `WidthPass::Avx2` and native
+    /// 8- and 32-thread concurrency checks against the `i64` reference.
     #[test]
     fn whole_tap_long_window_reuses_4k_pool_and_matches_under_8_and_32_threads() {
         let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
@@ -10794,27 +10954,76 @@ mod tests {
                 .map(|i| ((i.wrapping_mul(31) ^ (i >> 4)).wrapping_add(seed)) as u8)
                 .collect()
         };
-        // Dirty the buffer pool with a 4K resize first.
-        let big = make_rgb(3840, 2160, 1);
-        let big_out = resize_bicubic_torch_aa_rgb(&big, 3840, 2160, 336, 189).expect("4k");
-        buffer_pool::recycle(big_out.into_raw());
+        let ref_width = |src: &[u8], in_w: usize, rows: usize, out_w: usize, k: &FixedKernel| {
+            let mut out = vec![0_u8; rows * out_w * 3];
+            let mut sc = BandScratch::default();
+            WidthPass::Portable.rows::<3>(src, k, in_w, out_w, 0, &mut out, &mut sc);
+            out
+        };
 
-        let cases: &[(u32, u32, u32, u32)] = &[
-            (650, 3, 101, 3),  // G=7
-            (850, 2, 101, 2),  // G=9
-            (1150, 4, 101, 4), // G=12
-            (2350, 3, 101, 3), // G=24
-            (3950, 2, 101, 2), // G=40
-            (1200, 3, 1, 3),   // out_w=1
+        // 1. Isolated pool seeded with a dirty buffer of the target class.
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let cases: &[(usize, usize, usize)] = &[
+            (650, 3, 101),  // G=7
+            (850, 2, 101),  // G=9
+            (1150, 4, 101), // G=12
+            (2350, 3, 101), // G=24
+            (3950, 2, 101), // G=40
+            (28, 1, 2),     // narrow G=7, 1 row
+            (32, 2, 3),     // narrow G=8, 2 rows
+            (1200, 3, 1),   // out_w=1
         ];
-        let expected: Vec<Vec<u8>> = cases
+        buffer_pool::with_pool(&MINE, || {
+            for (idx, &(iw, ih, ow)) in cases.iter().enumerate() {
+                let len = ow * ih * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xA5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let raw = make_rgb(iw, ih, idx + 3);
+                let kernel = FixedKernel::new(
+                    iw,
+                    ow,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let expected = ref_width(&raw, iw, ih, ow, &kernel);
+                let got = resize_pil_bytes_in::<3>(
+                    &raw,
+                    (iw as u32, ih as u32),
+                    (ow as u32, ih as u32),
+                    (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8),
+                    Buffers::Pooled,
+                );
+                assert_eq!(
+                    got.as_ptr(),
+                    addr,
+                    "pooled output did not reuse dirty buffer for {iw}x{ih}->{ow}x{ih}"
+                );
+                assert_eq!(
+                    got, expected,
+                    "pooled bytes mismatch for {iw}x{ih}->{ow}x{ih}"
+                );
+                buffer_pool::recycle(got);
+            }
+        });
+
+        // 2. Concurrent 8- and 32-thread verification: explicit WidthPass::Avx2
+        //    when AVX2 is detected, plus native dispatch, both checked against
+        //    the independent portable reference.
+        let expected: Vec<(FixedKernel, Vec<u8>, Vec<u8>)> = cases
             .iter()
             .enumerate()
-            .map(|(idx, &(iw, ih, ow, oh))| {
-                let raw = make_rgb(iw as usize, ih as usize, idx + 3);
-                resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
-                    .expect("expected")
-                    .into_raw()
+            .map(|(idx, &(iw, ih, ow))| {
+                let raw = make_rgb(iw, ih, idx + 3);
+                let k = FixedKernel::new(
+                    iw,
+                    ow,
+                    PilResizeFilter::Bicubic,
+                    KernelQuantization::TorchUint8,
+                );
+                let exp = ref_width(&raw, iw, ih, ow, &k);
+                (k, raw, exp)
             })
             .collect();
         for threads in [8_usize, 32] {
@@ -10823,12 +11032,22 @@ mod tests {
                     let expected = &expected;
                     s.spawn(move || {
                         let idx = t % cases.len();
-                        let (iw, ih, ow, oh) = cases[idx];
-                        let raw = make_rgb(iw as usize, ih as usize, idx + 3);
-                        let got = resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
-                            .expect("threaded")
-                            .into_raw();
-                        assert_eq!(got, expected[idx], "thread {t} mismatch on case {idx}");
+                        let (iw, ih, ow) = cases[idx];
+                        let (ref k, ref raw, ref exp) = expected[idx];
+                        #[cfg(target_arch = "x86_64")]
+                        if std::arch::is_x86_feature_detected!("avx2") {
+                            let mut got = vec![0xA5_u8; ih * ow * 3];
+                            let mut sc = BandScratch::default();
+                            WidthPass::Avx2(SplitTaps::of_width::<3>(k))
+                                .rows::<3>(raw, k, iw, ow, 0, &mut got, &mut sc);
+                            assert_eq!(got, *exp, "AVX2 thread {t} mismatch on case {idx}");
+                        }
+                        let native = resize_bicubic_torch_aa_rgb(
+                            raw, iw as u32, ih as u32, ow as u32, ih as u32,
+                        )
+                        .expect("threaded")
+                        .into_raw();
+                        assert_eq!(native, *exp, "native thread {t} mismatch on case {idx}");
                     });
                 }
             });
