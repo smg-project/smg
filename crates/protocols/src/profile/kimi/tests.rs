@@ -1276,6 +1276,15 @@ fn finite_schemas_are_served_on_the_work_they_need() {
     item_rules.extend(vec![json!({"anyOf": [{"maxItems": 0}, false]}); 8]);
     let endless_list = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
     let choices = vec![json!({"anyOf": [{}, {}]}); 12];
+    let twice_negated_roots = vec![json!({"not": {"not": {"$ref": "#"}}}); 512];
+    let alias_ring: Map<String, Value> = (0..256)
+        .map(|at| {
+            (
+                format!("r{at}"),
+                json!({"$ref": format!("#/$defs/r{}", (at + 1) % 256)}),
+            )
+        })
+        .collect();
     let one_name_each: Vec<_> = (0..150)
         .map(|i| json!({"required": [format!("k{i}")]}))
         .collect();
@@ -1396,6 +1405,38 @@ fn finite_schemas_are_served_on_the_work_they_need() {
             "an optional cycle beside a oneOf of many required names",
             json!({"type": "object", "properties": {"next": {"$ref": "#"}},
                    "oneOf": one_name_each}),
+        ),
+        (
+            "a double negation whose properties no annotation evaluates",
+            json!({"type": "object", "unevaluatedProperties": false,
+                   "not": {"not": {"properties": {"next": {"$ref": "#/$defs/Loop"}}}},
+                   "$defs": {"Loop": endless_list}}),
+        ),
+        (
+            "a double negation whose items no annotation evaluates",
+            json!({"type": "array", "unevaluatedItems": false,
+                   "not": {"not": {"prefixItems": [{"$ref": "#/$defs/Loop"}]}},
+                   "$defs": {"Loop": endless_list}}),
+        ),
+        (
+            "a size cap twice negated across an embedded resource",
+            json!({"type": "array", "not": {"$id": "urn:example:cap", "not": {"maxItems": 0}},
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+        ),
+        (
+            "choices every value meets, twice negated beside an optional cycle",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "not": {"not": {"allOf": choices}}}),
+        ),
+        (
+            "many positions that each twice negate the root",
+            json!({"type": "array", "prefixItems": twice_negated_roots}),
+        ),
+        (
+            "many positions that miss a clause reached through a reference ring",
+            json!({"type": "array", "prefixItems": vec![json!({"type": "object"}); 512],
+                   "contains": {"$ref": "#/$defs/r0"}, "minContains": 0, "maxContains": 0,
+                   "$defs": alias_ring}),
         ),
     ];
     let refused: Vec<_> = cases

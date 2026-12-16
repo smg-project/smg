@@ -553,19 +553,6 @@ fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
     }
 }
 
-/// The schema a `not` holds when the schema it negates asserts only a `not` of
-/// its own: a value misses that schema exactly when it holds the inner one.
-fn twice_negated(negated: &Value) -> Option<&Value> {
-    let mut asserted = negated
-        .as_object()?
-        .iter()
-        .filter(|(key, _)| !annotation(key));
-    match (asserted.next(), asserted.next()) {
-        (Some((key, inner)), None) if key == "not" => Some(inner),
-        _ => None,
-    }
-}
-
 /// Bounds a request's time and memory: its strict schemas share this work.
 const WORK_PER_REQUEST: usize = 1 << 18;
 const BYTES_PER_STEP: usize = 64;
@@ -1103,7 +1090,6 @@ impl<'a> SchemaGraph<'a> {
             let Some(part) = local else { continue };
             parts.push(part);
             held_schemas.push(schema);
-            pending.extend(part.get("not").and_then(twice_negated));
             if named == OBJECT {
                 self.hold_names(part, &mut held, &mut pending)?;
             }
@@ -1136,10 +1122,8 @@ impl<'a> SchemaGraph<'a> {
         let mut minimum = u64::from(next.nonempty & named != 0);
         let mut maximum = u64::MAX;
         let (mut missed_properties, mut absent) = (Vec::new(), Vec::new());
-        // A value misses the schema of its `not` as it misses an excluded one;
-        // a double negation was read above as the schema it holds.
+        // A value misses the schema of its `not` as it misses an excluded one.
         let negated = parts.iter().filter_map(|&part| part.get("not"));
-        let negated = negated.filter(|schema| twice_negated(schema).is_none());
         for schema in next.excluded.iter().copied().chain(negated) {
             let kinds = self.named_bounds(schema)?.kinds;
             if kinds.possible & named & !kinds.guaranteed == 0 {
@@ -1190,7 +1174,7 @@ impl<'a> SchemaGraph<'a> {
         schema: &'a Value,
         kind: Kinds,
     ) -> WalkResult<Option<Miss<'a>>> {
-        let (mut target, mut seen) = (self.resolved(schema)?, HashSet::new());
+        let (mut target, mut seen) = (schema, HashSet::new());
         let (keywords, word, value) = loop {
             let (_, Some(keywords)) = self.reference_and_keywords(target)? else {
                 return Ok(None);
@@ -1230,6 +1214,7 @@ impl<'a> SchemaGraph<'a> {
                 [name] => name.as_str().map(Miss::Absent),
                 _ => None,
             },
+            (OBJECT | ARRAY, "not", _) => self.settled_hold(value, kind)?,
             // Missing only the empty container of this kind leaves larger ones.
             (OBJECT | ARRAY, "const" | "enum", _) => {
                 let literals = match value {
@@ -1246,6 +1231,31 @@ impl<'a> SchemaGraph<'a> {
                     (true, _) => None,
                 }
             }
+            _ => None,
+        })
+    }
+
+    /// Missing a `not` is holding the schema it negates, so a size bound held
+    /// alone is a miss of that bound's other side. No other hold is settled.
+    fn settled_hold(&mut self, held: &'a Value, kind: Kinds) -> WalkResult<Option<Miss<'a>>> {
+        let target = self.resolved(held)?;
+        let (_, Some(keywords)) = self.reference_and_keywords(target)? else {
+            return Ok(None);
+        };
+        self.spend(1)?;
+        let mut asked = keywords.iter().filter(|&(word, value)| {
+            word != "type" && !annotation(word) && !holds_for_every_value(word, value)
+        });
+        let (Some((word, _)), None) = (asked.next(), asked.next()) else {
+            return Ok(None);
+        };
+        Ok(match (kind, word.as_str()) {
+            (OBJECT, "minProperties") | (ARRAY, "minItems") => {
+                limit(keywords, word, 0).checked_sub(1).map(Miss::Above)
+            }
+            (OBJECT, "maxProperties") | (ARRAY, "maxItems") => limit(keywords, word, u64::MAX)
+                .checked_add(1)
+                .map(Miss::Below),
             _ => None,
         })
     }
@@ -2606,16 +2616,21 @@ impl<'a> SchemaGraph<'a> {
 
     /// Only references without sibling constraints share their target's identity.
     /// Each link of a chain ends where the chain does, so it is followed once.
-    /// Where a cycle closes depends on its start, so a cycle is not remembered.
+    /// A cycle closes where it is entered, so each of its links ends at itself.
     fn resolved(&mut self, mut at: &'a Value) -> WalkResult<&'a Value> {
-        let mut chain = HashSet::new();
+        let (mut chain, mut places) = (Vec::new(), HashMap::new());
         let end = loop {
             if let Some(&end) = self.aliases.get(&from_ref(at)) {
                 break end;
             }
-            if !chain.insert(from_ref(at)) {
-                return Ok(at);
+            if let Some(&entry) = places.get(&from_ref(at)) {
+                let cycle = chain.split_off(entry);
+                self.aliases
+                    .extend(cycle.into_iter().map(|link| (from_ref(link), link)));
+                break at;
             }
+            places.insert(from_ref(at), chain.len());
+            chain.push(at);
             let (targets, local) = self.reference_and_keywords(at)?;
             let target = match targets.as_slice() {
                 &[Some(target)]
@@ -2634,7 +2649,7 @@ impl<'a> SchemaGraph<'a> {
             at = target;
         };
         self.aliases
-            .extend(chain.into_iter().map(|link| (link, end)));
+            .extend(chain.into_iter().map(|link| (from_ref(link), end)));
         Ok(end)
     }
 
