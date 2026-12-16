@@ -16,22 +16,22 @@ script:
   - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
-  # a holds 750 thousandths of KV, over the room of 700; b holds 500.
-  - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.75 } }
+  # a holds 750 thousandths of KV, over the room of 700; b holds 500. The
+  # running counts mark these reports: one sent while `prime` ran shows 1.
+  - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.75 } }
   - state_load: { worker: b, load: { num_running_reqs: 2, token_usage: 0.5 } }
   - until:
-      report_read: { worker: a, running: 1 }
+      report_read: { worker: a, running: 2 }
   - until:
       report_read: { worker: b, running: 2 }
-  # The engine keeps a report after the gateway lists it: here 2 - 3/128.
+  # The engine keeps a report after the gateway lists it: here 2 - 4/128.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.9765625
+        is: 1.96875
   - send: { as: over, count: 6 }
-  # 600 thousandths is under the room: a is open again. The running count
-  # marks the record that carries the new usage: 2 - 5/128.
+  # 600 thousandths is under the room: a opens again at 3 running, 2 - 5/128.
   - state_load: { worker: a, load: { num_running_reqs: 3, token_usage: 0.6 } }
   - until:
       report_read: { worker: a, running: 3 }
