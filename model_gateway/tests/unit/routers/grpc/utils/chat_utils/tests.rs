@@ -5571,3 +5571,101 @@ fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
         "{text:?}"
     );
 }
+
+/// The chat template `HuggingFaceTB/nanowhale-100m-base` ships beside its
+/// DeepSeek V4 architecture: DeepSeek-V3's turns.
+const NANOWHALE_TEMPLATE: &str = r"{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% set ns = namespace(is_first=false, is_tool=false, is_output_first=true, system_prompt='', is_first_sp=true) %}{%- for message in messages %}{%- if message['role'] == 'system' %}{%- if ns.is_first_sp %}{% set ns.system_prompt = ns.system_prompt + message['content'] %}{% set ns.is_first_sp = false %}{%- else %}{% set ns.system_prompt = ns.system_prompt + '
+
+' + message['content'] %}{%- endif %}{%- endif %}{%- endfor %}{{bos_token}}{{ns.system_prompt}}{%- for message in messages %}{%- if message['role'] == 'user' %}{%- set ns.is_tool = false -%}{{'<｜User｜>' + message['content']}}{%- endif %}{%- if message['role'] == 'assistant' and message['content'] is not none %}{%- if ns.is_tool %}{{'<｜tool▁outputs▁end｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- set ns.is_tool = false -%}{%- else %}{{'<｜Assistant｜>' + message['content'] + '<｜end▁of▁sentence｜>'}}{%- endif %}{%- endif %}{%- endfor -%}{% if add_generation_prompt %}{{'<｜Assistant｜>'}}{% endif %}";
+
+/// A DeepSeek V4-architecture checkpoint that ships DeepSeek-V3's turns as
+/// its chat template (nanowhale-100m-base, the bellwether's one such
+/// checkpoint, which the parity run renders under `--chat-renderer
+/// template`): under `auto` the V4 encoder renders the shapes of its render
+/// sets (a system prompt, a multi-turn chat, a tool call and its result
+/// beside declared tools) without error, and under `template` the template
+/// renders them.
+#[test]
+fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder_under_auto() {
+    use llm_tokenizer::traits::ChatRenderer;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        json!({"bos_token": "<｜begin▁of▁sentence｜>", "eos_token": "<｜end▁of▁sentence｜>"})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), NANOWHALE_TEMPLATE).unwrap();
+    let tokenizer_path = dir.path().join("tokenizer.json");
+    let load = |renderer: ChatRenderer| {
+        let mut tokenizer =
+            llm_tokenizer::HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap())
+                .unwrap();
+        tokenizer.select_chat_renderer(renderer).unwrap();
+        tokenizer
+    };
+    let requests = [
+        json!({"model": "m", "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"}
+        ]}),
+        json!({"model": "m", "messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello."},
+            {"role": "user", "content": "Bye"}
+        ]}),
+        json!({"model": "m",
+        "tools": [{"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+        "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "18C"}
+        ]}),
+    ];
+    let render = |tokenizer: &llm_tokenizer::HuggingFaceTokenizer, request: &Value| {
+        let request: ChatCompletionRequest = serde_json::from_value(request.clone()).unwrap();
+        process_chat_messages(&request, tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+
+    let encoder = load(ChatRenderer::Auto);
+    for request in &requests {
+        let text = render(&encoder, request);
+        assert!(
+            text.starts_with("<｜begin▁of▁sentence｜>") && text.ends_with("<｜Assistant｜><think>"),
+            "{text:?}"
+        );
+    }
+    let tool_turn = render(&encoder, &requests[2]);
+    assert!(
+        tool_turn.contains("<tool_result>18C</tool_result>"),
+        "{tool_turn:?}"
+    );
+
+    let template = load(ChatRenderer::Template);
+    assert_eq!(
+        render(&template, &requests[0]),
+        "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜>"
+    );
+    assert_eq!(
+        render(&template, &requests[1]),
+        "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>Hello.<｜end▁of▁sentence｜><｜User｜>Bye<｜Assistant｜>"
+    );
+}
