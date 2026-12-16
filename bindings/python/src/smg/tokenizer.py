@@ -414,8 +414,12 @@ class Tokenizer:
         gateway's Hub download fetches, with ``config.json`` and
         ``generation_config.json``, and DeepSeek V4.1's
         ``encoding/encoding.py``, which that download does not fetch):
-        tokenizers with one fingerprint render and encode alike, and a file
-        edited in place changes it."""
+        tokenizers with one fingerprint render and encode alike under the
+        same :attr:`provider_profile`, and a file edited in place changes it.
+        It does not cover the process's checkpoint record: while another live
+        tokenizer under the same id decides it, the profile can differ and
+        change when that tokenizer is collected, so a cache keyed on renders
+        should key on :attr:`provider_profile` too."""
         fingerprint: str = self._inner.fingerprint
         return fingerprint
 
