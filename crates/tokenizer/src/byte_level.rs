@@ -803,6 +803,7 @@ impl Withheld {
     /// final, so the whole is converted once, at the step that emits it,
     /// and not at every token of a run that stays withheld (a run of U+FFFD
     /// tokens, or of bytes that never form a character).
+    #[inline(always)]
     fn settled(&mut self) -> bool {
         let mut rest = &self.bytes[self.checked..];
         loop {
@@ -1008,6 +1009,51 @@ impl ByteLevelIncremental {
         self.step_withheld(entry, &mut out);
         out
     }
+    /// Updates `pending` and `fast_limit` for a seed entry that did not pass
+    /// the inline fast/skip/absent checks (a byte piece, any token arriving
+    /// while bytes are withheld, or an `OVERFLOW_*` entry). Kept cold so the
+    /// plain/special/absent seed loop keeps a minimal register frame and
+    /// `withhold_into` keeps `Withheld::settled` inlined.
+    #[cold]
+    #[inline(never)]
+    fn seed_entry(&mut self, entry: Entry, token_index: usize) {
+        let bytes = if entry.flag() == BYTES {
+            &self.table.bytes[entry.span()]
+        } else if entry.flag().wrapping_sub(BYTES) < 4 {
+            let store = if entry.flag().wrapping_sub(TEXT) < 2 {
+                self.table.text.as_bytes()
+            } else {
+                self.table.bytes.as_slice()
+            };
+            &store[entry.span()]
+        } else {
+            if self.pending.bytes.is_empty() && entry.is_text() {
+                return;
+            }
+            self.table.overflow_bytes(entry)
+        };
+        self.pending.bytes.extend_from_slice(bytes);
+        if self.pending.settled() {
+            if !self.reported && std::str::from_utf8(&self.pending.bytes).is_err() {
+                self.reported = true;
+                tracing::warn!(
+                    token_index,
+                    "invalid UTF-8 bytes in the token stream decoded to U+FFFD"
+                );
+            }
+            self.pending.clear();
+            self.fast_limit = active_limit(self.skip_special_tokens);
+        } else if !self.pending.bytes.is_empty() {
+            self.fast_limit = 0;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_unknown_seed(&mut self, id: TokenIdType) -> anyhow::Error {
+        self.reset();
+        anyhow!("unknown token id {id}")
+    }
 }
 
 /// Adds `bytes` to the withheld run and, where its text settles, appends it
@@ -1133,20 +1179,38 @@ impl IncrementalDecoder for ByteLevelIncremental {
         self.seed_fed = 0;
     }
 
-    #[cold]
-    #[inline(never)]
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut discard = String::new();
-        for &id in ids {
-            discard.clear();
-            if let Err(err) = self.step_into(id, &mut discard) {
-                self.reset();
-                return Err(err);
+        let skip = self.skip_special_tokens;
+        let reject = matches!(self.unknown, UnknownId::Reject);
+        let base_fed = self.fed;
+        for (offset, &id) in ids.iter().enumerate() {
+            let Some(&entry) = self.table.entries.get(id as usize) else {
+                if reject {
+                    return Err(self.reject_unknown_seed(id));
+                }
+                continue;
+            };
+            let flag = entry.flag();
+            if flag.wrapping_sub(TEXT) < self.fast_limit {
+                continue;
             }
+            if flag >= SPECIAL_TEXT {
+                if skip && flag != ABSENT {
+                    continue;
+                }
+                if flag == ABSENT {
+                    if reject {
+                        return Err(self.reject_unknown_seed(id));
+                    }
+                    continue;
+                }
+            }
+            self.seed_entry(entry, base_fed + offset);
         }
+        self.fed = base_fed + ids.len();
         self.seed_fed = if self.pending.bytes.is_empty() {
             0
         } else {
