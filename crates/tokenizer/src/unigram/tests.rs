@@ -2326,48 +2326,198 @@ fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
     }
 }
 
-/// A corrupt replacement offset on an ASCII key must fail at load rather than
-/// falling back and deferring a panic into request handling: fallible file and
-/// factory loaders return `Err`, and infallible `from_tokenizer` panics at load.
+/// A corrupt replacement offset on any ASCII lookup read at load (every single
+/// ASCII byte including `\r`, and `"\r\n"`) or an OOB `\r -> \n` transition
+/// must fail at load rather than deferring a panic into request handling:
+/// fallible file and factory loaders return `Err`, and infallible
+/// `from_tokenizer` panics at load with a message naming the character map.
 #[test]
 fn corrupt_ascii_precompiled_map_fails_at_load() {
-    for (label, offset) in [("mid character", 1u32), ("past blob", 999u32)] {
+    let panic_message = |payload: Box<dyn std::any::Any + Send>| -> String {
+        if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else {
+            String::new()
+        }
+    };
+
+    for key in ["b", "\r", "\r\n"] {
+        for (label, offset) in [("mid character", 1u32), ("past blob", 999u32)] {
+            let mut def = definition();
+            def["normalizer"]["precompiled_charsmap"] =
+                malformed_character_map(key, "\u{4e2d}", offset);
+            let lib = library(&def);
+            assert!(
+                matches!(
+                    UnigramEncoder::from_tokenizer(&*lib),
+                    Err(super::UnigramLoadError::CorruptCharsmap(_))
+                ),
+                "key={key:?} {label}: corrupt ASCII entry must report CorruptCharsmap"
+            );
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, serde_json::to_vec(&def).expect("json")).expect("write");
+            let path_str = path.to_str().expect("utf8 path");
+            let file_err = HuggingFaceTokenizer::from_file(path_str)
+                .err()
+                .expect("from_file must fail at load on corrupt ASCII charsmap");
+            assert!(
+                file_err.to_string().contains("precompiled character map"),
+                "key={key:?} {label}: error names precompiled character map: {file_err}"
+            );
+            assert!(
+                crate::create_tokenizer_from_file(path_str).is_err(),
+                "key={key:?} {label}: create_tokenizer_from_file must fail at load"
+            );
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = HuggingFaceTokenizer::from_tokenizer(lib);
+            }));
+            let payload = panicked.expect_err("infallible from_tokenizer must panic at load");
+            let msg = panic_message(payload);
+            assert!(
+                msg.contains("precompiled character map"),
+                "key={key:?} {label}: panic message names precompiled character map: {msg:?}"
+            );
+        }
+    }
+
+    // A `\r` node whose child offset sends `\n` out of the trie fails at load.
+    let mut raw = STANDARD
+        .decode(character_map(&[("\r", "\r")]))
+        .expect("valid base64");
+    let trie_len = u32::from_le_bytes(raw[..4].try_into().expect("header")) as usize / 4;
+    let u0 = u32::from_le_bytes(raw[4..8].try_into().expect("u0")) as usize;
+    let root = (u0 >> 10) << ((u0 & (1 << 9)) >> 6);
+    let cr_pos = root ^ usize::from(b'\r');
+    let bad_off = ((trie_len + 64) ^ cr_pos) as u32;
+    let bad_unit = (bad_off << 10) | u32::from(b'\r');
+    raw[4 + cr_pos * 4..8 + cr_pos * 4].copy_from_slice(&bad_unit.to_le_bytes());
+    let mut crlf_oob_def = definition();
+    crlf_oob_def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode(raw));
+    let crlf_lib = library(&crlf_oob_def);
+    assert!(
+        matches!(
+            UnigramEncoder::from_tokenizer(&*crlf_lib),
+            Err(super::UnigramLoadError::CorruptCharsmap(_))
+        ),
+        "OOB \\r -> \\n transition must fail at load"
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, serde_json::to_vec(&crlf_oob_def).expect("json")).expect("write");
+    assert!(HuggingFaceTokenizer::from_file(path.to_str().expect("utf8 path")).is_err());
+
+    // Healthy map with `\r -> \r` loads cleanly and still excludes `\r` from `kept`.
+    let (cr_enc, _) = with_map(&json!(character_map(&[("\r", "\r"), ("\r\n", "\n")])));
+    assert!(!cr_enc.keeps(b'\r'), "\\r is never kept");
+}
+
+/// Because `Precompiled::transform` uses only `results[0]` (the shortest
+/// matching prefix leaf), a deeper leaf shadowed by a valid shorter leaf is
+/// never sliced at request time: it must load cleanly and serve identically to
+/// the library rather than triggering a false load refusal.
+#[test]
+fn shadowed_corrupt_deeper_leaf_loads_and_serves() {
+    let corrupt_key_in_map = |entries: &[(&[u8], &str)], key: &[u8], bad_offset: u32| -> Value {
+        let mut raw = STANDARD.decode(character_map(entries)).expect("base64");
+        let unit = |buf: &[u8], pos: usize| -> usize {
+            u32::from_le_bytes(buf[4 + pos * 4..8 + pos * 4].try_into().expect("unit")) as usize
+        };
+        let mut pos = 0usize;
+        let u0 = unit(&raw, pos);
+        pos ^= (u0 >> 10) << ((u0 & (1 << 9)) >> 6);
+        for &c in key {
+            pos ^= usize::from(c);
+            let u = unit(&raw, pos);
+            pos ^= (u >> 10) << ((u & (1 << 9)) >> 6);
+        }
+        let corrupted = (1u32 << 31) | bad_offset;
+        raw[4 + pos * 4..8 + pos * 4].copy_from_slice(&corrupted.to_le_bytes());
+        json!(STANDARD.encode(raw))
+    };
+
+    // 1. Valid `\r -> " "` shadows corrupt `\r\n` leaf (both mid-char and past-blob).
+    for offset in [1u32, 999u32] {
         let mut def = definition();
         def["normalizer"]["precompiled_charsmap"] =
-            malformed_character_map("b", "\u{4e2d}", offset);
+            corrupt_key_in_map(&[(b"\r", " "), (b"\r\n", "\u{4e2d}")], b"\r\n", offset);
         let lib = library(&def);
         assert!(
-            matches!(
-                UnigramEncoder::from_tokenizer(&*lib),
-                Err(super::UnigramLoadError::CorruptCharsmap(_))
-            ),
-            "{label}: corrupt ASCII entry must report CorruptCharsmap"
+            UnigramEncoder::from_tokenizer(&*lib).is_ok(),
+            "shadowed corrupt \\r\\n (off={offset}) must load on Native road"
         );
+        let tok = HuggingFaceTokenizer::from_tokenizer(lib.clone());
+        for text in ["a\r\nb", "a\rb", "a b"] {
+            assert_eq!(
+                tok.encode(text, false).expect("crate").token_ids(),
+                lib.encode(text, false).expect("lib").get_ids(),
+                "shadowed \\r\\n parity on {text:?}"
+            );
+        }
+    }
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("tokenizer.json");
-        std::fs::write(&path, serde_json::to_vec(&def).expect("json")).expect("write");
-        let path_str = path.to_str().expect("utf8 path");
-        let file_err = HuggingFaceTokenizer::from_file(path_str)
-            .err()
-            .expect("from_file must fail at load on corrupt ASCII charsmap");
-        assert!(
-            file_err.to_string().contains("precompiled character map"),
-            "{label}: error names precompiled character map: {file_err}"
-        );
-        assert!(
-            crate::create_tokenizer_from_file(path_str).is_err(),
-            "{label}: create_tokenizer_from_file must fail at load"
-        );
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = HuggingFaceTokenizer::from_tokenizer(lib);
-        }));
-        assert!(
-            panicked.is_err(),
-            "{label}: infallible from_tokenizer must panic at load"
+    // 2. Valid `a -> A` shadows corrupt `a\u{0301}` leaf, and an overlong
+    //    unreachable continuation `a\xE0\x80\x80` does not block loading.
+    for (entries, bad_key, sample) in [
+        (
+            &[(b"a".as_slice(), "A"), ("a\u{0301}".as_bytes(), "\u{4e2d}")][..],
+            "a\u{0301}".as_bytes(),
+            "a a\u{0301} b",
+        ),
+        (
+            &[
+                (b"a".as_slice(), "A"),
+                (b"a\xE0\x80\x80".as_slice(), "\u{4e2d}"),
+            ][..],
+            b"a\xE0\x80\x80".as_slice(),
+            "a b",
+        ),
+    ] {
+        let mut def = definition();
+        def["normalizer"]["precompiled_charsmap"] = corrupt_key_in_map(entries, bad_key, 1);
+        let lib = library(&def);
+        assert!(UnigramEncoder::from_tokenizer(&*lib).is_ok());
+        let tok = HuggingFaceTokenizer::from_tokenizer(lib.clone());
+        assert_eq!(
+            tok.encode(sample, false).expect("crate").token_ids(),
+            lib.encode(sample, false).expect("lib").get_ids(),
         );
     }
+}
+
+/// A hostile 1,031-byte bushy cyclic double-array trie (`trie[0] = 0`,
+/// `trie[c] = (c << 10) | c` for `c = 1..=255`) must execute only a bounded
+/// number of unit reads at load (fixed 129 ASCII/CRLF lookups + 1,460
+/// non-ASCII candidate probes, zero recursive DFS).
+#[test]
+fn hostile_cyclic_trie_load_is_bounded() {
+    let mut raw = Vec::with_capacity(4 + 256 * 4 + 3);
+    raw.extend_from_slice(&(256u32 * 4).to_le_bytes());
+    raw.extend_from_slice(&0u32.to_le_bytes());
+    for c in 1u32..=255 {
+        raw.extend_from_slice(&((c << 10) | c).to_le_bytes());
+    }
+    raw.extend_from_slice(b"ok\0");
+    assert_eq!(raw.len(), 1_031);
+
+    let mut def = definition();
+    def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode(raw));
+    let lib = library(&def);
+
+    super::CHARS_TRIE_STEPS.with(|steps| steps.set(0));
+    assert!(
+        UnigramEncoder::from_tokenizer(&*lib).is_ok(),
+        "cyclic trie with no leaves must load cleanly"
+    );
+    let steps = super::CHARS_TRIE_STEPS.with(Cell::get);
+    assert!(
+        steps <= 10_000,
+        "load must stay O(probes) on hostile cyclic trie, got {steps} unit reads"
+    );
 }
 
 /// A double-array trie walk that leaves the array returns an error from
