@@ -229,14 +229,23 @@ fn refreshing_a_rank_preserves_the_operator_attention_dp_opt_out() {
 #[tokio::test]
 async fn patching_attention_dp_resizes_the_discovered_window_immediately() {
     let raw = labels_of(&[("max_num_seqs", "128"), ("enable_dp_attention", "true")]);
+    let mut recorded = raw.clone();
+    recorded.extend(labels_of(&[
+        ("kv_connector", "NixlConnector"),
+        ("kv_role", "kv_consumer"),
+        ("kv_engine_id", "engine-1"),
+    ]));
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://decode:8000")
             .worker_type(WorkerType::Decode)
             .connection_mode(ConnectionMode::Grpc)
             .dp_config(1, 4)
             .labels(merge_labels(&raw, &labels_of(&[("attn_dp_size", "1")])))
+            .kv_connector("NixlConnector")
+            .kv_role("kv_consumer")
+            .kv_engine_id("engine-1")
             .engine_windows(&raw)
-            .discovered_labels(raw)
+            .discovered_labels(recorded)
             .status(WorkerStatus::Ready)
             .build(),
     );
@@ -255,6 +264,15 @@ async fn patching_attention_dp_resizes_the_discovered_window_immediately() {
             expected.to_string()
         );
         if width == "4" {
+            let rank = get();
+            let spec = &rank.metadata().spec;
+            for key in ["kv_connector", "kv_role", "kv_engine_id"] {
+                assert!(!spec.labels.contains_key(key));
+                assert!(!rank.metadata().discovered_labels.contains_key(key));
+            }
+            assert_eq!(spec.kv_connector.as_deref(), Some("NixlConnector"));
+            assert_eq!(spec.kv_role.as_deref(), Some("kv_consumer"));
+            assert_eq!(rank.kv_engine_id().as_deref(), Some("engine-1"));
             let fresh = labels_of(&[("max_num_seqs", "129"), ("enable_dp_attention", "true")]);
             let mut refresh = make_refresh_context(Arc::clone(&app), get(), fresh);
             step_succeeds(UpdateWorkerPropertiesStep.execute(&mut refresh).await);

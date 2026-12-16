@@ -535,7 +535,9 @@ fn patch_rank_width(
     let metadata = worker.metadata();
     let current = operator_labels(&metadata.spec.labels, &metadata.discovered_labels);
     let overrides = merge_labels(&current, patch);
-    let report = engine_report(worker);
+    let mut report = engine_report(worker);
+    // The registration record can still contain the dedicated KV fields.
+    EngineKvMetadata::take(&mut report);
     let width_source = merge_labels(&report, &overrides);
     let ranked = report_for_rank(
         &report,
