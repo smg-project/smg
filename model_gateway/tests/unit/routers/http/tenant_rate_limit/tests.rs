@@ -687,8 +687,9 @@ fn embeddings_and_classify_reserve_each_input_shape() {
     }
 }
 
-/// The instructions and the function calls and their outputs count with
-/// the messages routing reads.
+/// The instructions count once, in the routing text that leads with them;
+/// the function calls and their outputs count with the messages routing
+/// reads.
 #[test]
 fn a_responses_request_reserves_its_instructions_and_function_calls() {
     let instructed: ResponsesRequest = request(json!({
@@ -696,7 +697,9 @@ fn a_responses_request_reserves_its_instructions_and_function_calls() {
         "instructions": TEN_WORDS,
         "input": "hello world",
     }));
-    assert_eq!(instructed.estimated_input_tokens(Some("hello world")), 16);
+    let routing_text = instructed.routing_text();
+    assert_eq!(instructed.estimated_input_tokens(Some(&routing_text)), 16);
+    assert_eq!(instructed.estimated_input_tokens(None), 16);
 
     let tool_turn: ResponsesRequest = request(json!({
         "model": "m",
