@@ -3498,3 +3498,55 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         "<system>[Be terse.]{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"Be terse.\"}]}",
     );
 }
+
+/// A thinking switch is a name the template reads from its context, where a
+/// request's kwargs reach it. LFM2.5's templates read `thinking` only as the
+/// loop-local they set from a history message, and NVIDIA Nemotron Nano 9B
+/// v2's reads `enable_thinking` only as an attribute of the namespace it sets
+/// from the messages' `/think`: neither has a switch a request sets, and the
+/// parser starts where the prefill leaves the model. A `thinking` read before
+/// the `set` that defaults it is the request's.
+#[test]
+fn a_name_the_template_binds_before_it_reads_it_or_reads_as_an_attribute_is_no_switch() {
+    let lfm25 = "{%- for message in messages -%}\
+        {%- set thinking = message.thinking or message.reasoning_content -%}\
+        {%- set thinking = thinking if thinking is string else '' -%}\
+        {%- if thinking -%}{{- '<think>' + thinking + '</think>' -}}{%- endif -%}\
+        {{- message.content -}}{%- endfor -%}\
+        {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- endif -%}";
+    let nemotron_nano = "{%- set ns = namespace(enable_thinking=true) -%}\
+        {%- for message in messages -%}{%- if '/no_think' in message['content'] -%}\
+        {%- set ns.enable_thinking = false -%}{%- endif -%}{{- message['content'] -}}\
+        {%- endfor -%}{%- if add_generation_prompt -%}{{- 'Assistant\\n' -}}\
+        {%- if ns.enable_thinking is defined and ns.enable_thinking is false -%}\
+        {{- '<think></think>' -}}{%- else -%}{{- '<think>\\n' -}}{%- endif -%}{%- endif -%}";
+    for template in [lfm25, nemotron_nano] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert_eq!(state.thinking_key_name(), None, "{template}");
+        assert_eq!(state.thinking_toggle(), ThinkingToggle::None, "{template}");
+        assert!(state.prefill_opens_think_block(), "{template}");
+    }
+    let defaulted = "{%- set thinking = thinking | default(true) -%}\
+        {%- if add_generation_prompt and thinking -%}<think>{%- endif -%}";
+    let state = ChatTemplateState::new(Some(defaulted.to_string())).unwrap();
+    assert_eq!(state.thinking_key_name(), Some(ThinkingKeyName::Thinking));
+}
+
+/// The prefill opens a think block where the rendered bare turn leaves
+/// `<think>` open after the turn, though the source walk reads none: MiniMax
+/// M2's templates build it by concatenation, and ERNIE 4.5 21B A3B Thinking's
+/// writes it outside the `add_generation_prompt` branch.
+#[test]
+fn a_prefill_that_opens_think_by_concatenation_or_outside_the_generation_branch_opens_it() {
+    let minimax_m2 = "{%- for message in messages -%}{{- ']~b]user' ~ '\\n' -}}\
+        {{- message.content -}}{{- '[e~[' ~ '\\n' -}}{%- endfor -%}\
+        {%- if add_generation_prompt -%}{{- ']~b]ai' ~ '\\n' ~ '<think>' ~ '\\n' -}}{%- endif -%}";
+    let ernie_thinking = "{%- for message in messages -%}\
+        {{- '<|im_start|>user\\n' + message.content + '<|im_end|>\\n\\n' -}}{%- endfor -%}\
+        {{- '<|im_start|>assistant\\n<think>\\n' -}}";
+    for template in [minimax_m2, ernie_thinking] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert_eq!(state.thinking_toggle(), ThinkingToggle::None, "{template}");
+        assert!(state.prefill_opens_think_block(), "{template}");
+    }
+}
