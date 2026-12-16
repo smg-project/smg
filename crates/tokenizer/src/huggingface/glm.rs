@@ -48,11 +48,16 @@ impl Checkpoint {
         }
     }
 
-    /// Opt out of preprocessing only when the active template preserves reminders.
+    /// Opt out of preprocessing only when the active template preserves
+    /// reminders: the one a request without tools renders through and the
+    /// one a request that declares tools does (a named `tool_use` template),
+    /// since the gateway decides media handling once for both.
     pub(super) fn media_handling(&self, template: &ChatTemplateState) -> MediaHandling {
         if matches!(self, Self::Text)
-            && template.content_format() == ChatTemplateContentFormat::OpenAI
-            && renders_media_reminders(template)
+            && [false, true].into_iter().all(|has_tools| {
+                template.content_format_for_tools(has_tools) == ChatTemplateContentFormat::OpenAI
+                    && renders_media_reminders(template, has_tools)
+            })
         {
             MediaHandling::TemplateText
         } else {
@@ -69,7 +74,14 @@ impl Checkpoint {
 /// a request's media parts (`image_url`, `video_url`, `audio_url`,
 /// `input_audio`) to the bare `image`, `video` and `audio` kinds before it
 /// renders, so how a template treats the request spellings never decides.
-fn renders_media_reminders(template: &ChatTemplateState) -> bool {
+/// With `has_tools` the probes declare an empty tools list, which selects
+/// the template a request with tools renders through.
+fn renders_media_reminders(template: &ChatTemplateState, has_tools: bool) -> bool {
+    let no_tools: [serde_json::Value; 0] = [];
+    let params = || ChatTemplateParams {
+        tools: has_tools.then_some(&no_tools[..]),
+        ..Default::default()
+    };
     for modality in ["image", "video", "audio"] {
         let visible_text = format!(
             "before<reminder>You are unable to process this {modality} because you don't have \
@@ -83,8 +95,8 @@ fn renders_media_reminders(template: &ChatTemplateState) -> bool {
             let text = [serde_json::json!({"role": role, "content": [
                 {"type": "text", "text": visible_text}
             ]})];
-            let actual = template.apply(&media, ChatTemplateParams::default());
-            let expected = template.apply(&text, ChatTemplateParams::default());
+            let actual = template.apply(&media, params());
+            let expected = template.apply(&text, params());
             if !matches!((actual, expected), (Ok(actual), Ok(expected))
                 if actual == expected && actual.contains(&visible_text))
             {
@@ -216,6 +228,35 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(tokenizer.renderer_capabilities().media_handling, Preprocess);
+    }
+
+    /// The gateway decides media handling once for a checkpoint, and a
+    /// request that declares tools renders through the `tool_use` template of
+    /// a named pair (or of a processor template taken as the default): media
+    /// stays text only when that template keeps the reminder too. One that
+    /// takes a message as one string would drop a tool request's media.
+    #[test]
+    fn media_policy_requires_every_template_a_request_renders_through() {
+        use MediaHandling::{Preprocess, TemplateText};
+
+        use crate::chat_template::ConfigChatTemplates;
+
+        let pair = |tool_use: &str| {
+            ChatTemplateState::from_config(ConfigChatTemplates {
+                default: Some(TEMPLATE.to_string()),
+                tool_use: Some(tool_use.to_string()),
+            })
+            .unwrap()
+        };
+        let string_format = "{% for m in messages %}{{ m['content'] }}{% endfor %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&pair(string_format)),
+            Preprocess
+        );
+        assert_eq!(
+            Checkpoint::Text.media_handling(&pair(TEMPLATE)),
+            TemplateText
+        );
     }
 
     #[test]
