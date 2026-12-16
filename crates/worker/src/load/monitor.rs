@@ -600,9 +600,9 @@ struct WidthAnchor {
     polled: Option<(usize, Instant, Instant)>,
     floor_at: Option<(Instant, Instant)>,
     polled_mask: u64,
-    /// A push-only set can later lose a rank to a poll. Remember its
-    /// members without treating the set as poll corroboration.
-    pushed_mask: u64,
+    /// Last membership confirmed by a poll or unanimous pushes. A
+    /// complete but unverified poll can change only the listed mask.
+    confirmed_mask: u64,
     /// A contradiction revoked verification. Keep the last announced
     /// width (zero if unknown) solely to reject overfull unions.
     conflict: Option<usize>,
@@ -628,7 +628,8 @@ impl WidthAnchor {
         self.joined_at = None;
     }
 
-    fn confirm_members(&mut self, previous: u64, current: u64, asked: Instant) {
+    fn confirm_members(&mut self, current: u64, asked: Instant) {
+        let previous = std::mem::replace(&mut self.confirmed_mask, current);
         if previous & !current != 0 {
             self.retire_before(asked);
         } else if previous != 0 && previous != current {
@@ -644,7 +645,6 @@ impl WidthAnchor {
                 added &= added - 1;
             }
         }
-        self.pushed_mask = 0;
     }
 
     fn retired(&self, rank: i32, at: Instant) -> bool {
@@ -699,7 +699,7 @@ impl WidthAnchor {
     ) {
         if w.retraction {
             self.retire_before(asked);
-            self.pushed_mask = 0;
+            self.confirmed_mask = 0;
             self.coverage = RankCoverage {
                 expected: w.declared,
                 // A retraction covers only rows older than the poll.
@@ -754,7 +754,7 @@ impl WidthAnchor {
             let prev = std::mem::replace(&mut self.polled_mask, w.mask);
             let remapped = prev != 0 && prev != w.mask;
             if full_listing {
-                self.confirm_members(prev | self.pushed_mask, w.mask, asked);
+                self.confirm_members(w.mask, asked);
             }
             self.conflict.take().is_some() || remapped
         };
@@ -1195,8 +1195,8 @@ impl PushedFile {
             );
         self.report.dp_rank_count_unverified = !ok;
         if ok {
-            if unanimous && !pinned && w.polled_mask == 0 {
-                self.width.pushed_mask = rank_mask(&self.report);
+            if unanimous && !pinned && self.samples.iter().all(|s| s.pushed_sample_at.is_some()) {
+                self.width.confirmed_mask = rank_mask(&self.report);
             }
             self.confirmation = Confirmation::Idle;
         }
@@ -2236,7 +2236,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // A replacement retires the old membership. A pure expansion
         // still needs to reconcile a narrower concurrent advertisement.
         let anchor = file.width.clone();
-        let previous = anchor.polled_mask | anchor.pushed_mask;
+        let previous = anchor.confirmed_mask;
         let confirming = !stale && polled_verified.is_some() && (width.complete || can_remap);
         let remapped = confirming && previous & !width.mask != 0;
         let added = if confirming && previous != 0 {
@@ -2274,7 +2274,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 && confirming
                 && sample
                     .pushed_sample_at
-                    .is_some_and(|at| anchor.retired(*rank, at))
+                    .is_some_and(|at| anchor.retired(*rank, at) || (remapped && at < asked))
                 && sample.last_pushed_at.is_none_or(|at| at < asked)
             {
                 return false;

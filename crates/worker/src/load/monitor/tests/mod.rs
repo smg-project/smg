@@ -7599,6 +7599,78 @@ async fn rank_width_confirming_poll_skips_only_retired_omissions() {
 }
 
 #[tokio::test]
+async fn rank_width_unverified_poll_cannot_hide_an_expansion() {
+    for racing in [false, true] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://confirmation-after-expansion:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(&monitor, &w, t, poll_response(&[(0, 1000)], 1, false));
+        let mut full = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+        for row in &mut full.loads {
+            row.max_running_requests = 4;
+        }
+        polled_at(&monitor, &w, at(1000), full.clone());
+        full.dp_rank_count_unverified = false;
+        let mut stale = pushed(1).dp_rank_count(2);
+        stale.age = Duration::from_secs(4);
+        stale.snapshot.max_running_requests = 16;
+        if racing {
+            monitor.apply_pushed_load(&w, 1, &stale, at(2010));
+        }
+        polled_between(&monitor, &w, (at(2000), at(2050)), full);
+        assert_eq!(w.max_running_requests(), Some(8));
+        let mut current = pushed(1).dp_rank_count(2);
+        current.snapshot.max_running_requests = 4;
+        monitor.apply_pushed_load(&w, 0, &current, at(2100));
+        monitor.apply_pushed_load(&w, 1, &stale, at(2200));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+        assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        stale.age = Duration::ZERO;
+        monitor.apply_pushed_load(&w, 1, &stale, at(2300));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(20));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_omission_on_the_remapping_poll_respects_sample_time() {
+    for late in [true, false] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://racing-departure:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let mut initial = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+        for row in &mut initial.loads {
+            row.max_running_requests = 8;
+        }
+        polled_at(&monitor, &w, t, initial);
+        let asked = t + Duration::from_secs(1);
+        let mut push = pushed(1).dp_rank_count(2);
+        if late {
+            push.age = Duration::from_millis(100);
+        }
+        monitor.apply_pushed_load(&w, 1, &push, asked + Duration::from_millis(50));
+        let mut poll = poll_response(&[(0, 1000), (2, 1000)], 2, false);
+        for row in &mut poll.loads {
+            row.max_running_requests = 4;
+        }
+        polled_between(
+            &monitor,
+            &w,
+            (asked, asked + Duration::from_millis(60)),
+            poll,
+        );
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.lists_every_rank(), late);
+        assert_eq!(monitor.has_receipt(w.url(), 1), !late);
+        assert_eq!(w.max_running_requests(), Some(if late { 8 } else { 16 }));
+    }
+}
+
+#[tokio::test]
 async fn rank_width_expansion_rejects_old_readings_only_for_new_members() {
     let (registry, monitor) = build_monitor();
     let w = grpc_worker("grpc://expansion-age:9000", None);
