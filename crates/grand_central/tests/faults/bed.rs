@@ -809,6 +809,8 @@ impl Gateway {
     /// Starts the gateway under the controller whose gateway listener is at
     /// `controller`, and returns once it is ready and lists every one of
     /// `workers`: a process that answers on a taken port lists none of them.
+    /// Two starts at once may pick the same port and both take the gateway
+    /// that binds it, so gateways of one fleet start one at a time.
     pub async fn start(
         controller: SocketAddr,
         workers: &[&str],
@@ -926,6 +928,8 @@ impl KillAt {
 const AHEAD_OF_RENEWAL: Duration = Duration::from_millis(50);
 const LEASE_LOOK: Duration = Duration::from_millis(1);
 const KILL_TOLERANCE: Duration = Duration::from_millis(20);
+/// Terms count whole seconds from 2026-01-01T00:00:00Z.
+const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
 
 struct LeaseRead {
     started: time::Instant,
@@ -953,11 +957,22 @@ impl LeaseRead {
         Ok(sample)
     }
 
-    fn promoted(&self, file: &mut FileLease, holder: &str, term: u64) -> Result<Self, String> {
+    /// A shared take reaches at least the current second and exceeds the term it replaces.
+    fn promoted(
+        &self,
+        file: &mut FileLease,
+        holder: &str,
+        term: u64,
+        killed: SystemTime,
+    ) -> Result<Self, String> {
         let previous = self.record.term;
-        if term != previous + 1 {
+        let second = killed
+            .duration_since(UNIX_EPOCH + TERMS_FROM)
+            .map_err(|_| format!("SIGKILL at {killed:?} precedes the first term"))?
+            .as_secs();
+        if term <= previous || term < second {
             return Err(format!(
-                "expected one takeover from term {previous}, saw term {term}"
+                "expected a take above term {previous} at second {second} or later, saw term {term}"
             ));
         }
         Self::agreed(file, holder, term)
@@ -1169,6 +1184,12 @@ impl Controllers {
         self.processes.replicas[1].gateway
     }
 
+    /// The process ids of the leader and of the standby.
+    pub fn pids(&self) -> [u32; 2] {
+        let replicas = &self.processes.replicas;
+        [replicas[self.leads].pid(), replicas[1 - self.leads].pid()]
+    }
+
     async fn control(&self) -> Result<GrandCentralClient<Channel>, String> {
         let control = self.processes.replicas[self.leads].control;
         let channel = Channel::from_shared(format!("http://{control}"))
@@ -1290,6 +1311,7 @@ impl Controllers {
             &mut self.lease_file,
             &self.processes.replicas[1].identity(),
             answer.info.term,
+            killed,
         )?;
         self.latest.confirm(Some(&answer.info))?;
         self.leads = 1;
@@ -1297,11 +1319,18 @@ impl Controllers {
     }
 
     /// The time and sync state must come from the same term's first leading line.
+    /// The standby never led before the kill, so one takeover leads in one term.
     pub async fn promotion_after(&self, killed: SystemTime) -> Result<(Duration, bool), String> {
         let replica = &self.processes.replicas[self.leads];
         let term = self.latest.record.term;
         if !replica.logs(|r| r.takes().contains(&term)).await {
             return Err(format!("no leading line for term {term}"));
+        }
+        let takes = replica.takes();
+        if takes.iter().any(|&taken| taken != term) {
+            return Err(format!(
+                "expected one takeover, to term {term}; the standby led terms {takes:?}"
+            ));
         }
         promotion_after(&replica.log(), term, killed)
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))

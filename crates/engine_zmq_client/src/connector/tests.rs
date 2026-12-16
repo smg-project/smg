@@ -67,6 +67,7 @@ async fn an_engine_whose_declared_layout_moved_a_field_is_refused_by_name() {
         ns.output_endpoint(),
     );
     let mut moved = default_ready_response();
+    moved.vllm_version = "sglang-0.5.21".to_string();
     moved.positional_layouts.insert(
         "SamplingParams".to_string(),
         ["max_new_tokens", "stop", "watermark"]
@@ -4478,7 +4479,8 @@ fn a_disagreeing_rank_in_the_middle_of_the_group_fails_the_agreement() {
     assert_eq!(
         connection_layout::<SglangProtocol>(&agreeing),
         SglangLayout {
-            tensor_aux_frames: true
+            tensor_aux_frames: true,
+            ..SglangLayout::default()
         }
     );
     let middle_rank_behind = [engine(true), engine(false), engine(true)];
@@ -4576,7 +4578,10 @@ async fn each_scheduler_of_a_group_is_sent_a_large_tensor_as_it_declared() {
             }),
             ..TokenizedGenerateReqInput::default()
         });
-        let layout = SglangLayout { tensor_aux_frames };
+        let layout = SglangLayout {
+            tensor_aux_frames,
+            ..SglangLayout::default()
+        };
         let (payload, aux) = SglangProtocol::encode_add(&request, &layout).unwrap();
         assert_eq!(aux.is_empty(), !tensor_aux_frames);
         streams.push(client.submit(request).await.unwrap());
