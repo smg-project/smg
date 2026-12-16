@@ -583,7 +583,7 @@ impl<'a> Asks<'a> {
     }
 
     /// Whether the request lets the model make calls in parallel.
-    fn parallel(self) -> bool {
+    pub(crate) fn parallel(self) -> bool {
         match self {
             Self::Chat(request) => !request.disables_parallel_tool_calls(),
             Self::Messages { request, .. } => !request.disables_parallel_tool_use(),

@@ -213,9 +213,13 @@ async fn stream_bytes(scenario: &Scenario) -> Vec<u8> {
         ::symphony::formats::Table::Qwen3
     };
     let schema = request.tool_choice.as_ref().and_then(|choice| {
-        forced_call_schema(request.tools.as_deref().unwrap_or_default(), choice)
-            .expect("fixture tool schema")
-            .map(|constraint| constraint.to_tuple())
+        forced_call_schema(
+            request.tools.as_deref().unwrap_or_default(),
+            choice,
+            !request.disables_parallel_tool_calls(),
+        )
+        .expect("fixture tool schema")
+        .map(|constraint| constraint.to_tuple())
     });
     let mut spec = ChatResponseSpec::from(&request);
     spec.symphony = assign_for(
