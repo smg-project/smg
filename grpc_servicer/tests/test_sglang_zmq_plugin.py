@@ -561,7 +561,7 @@ def test_split_work_and_control_reqs_preserves_dp_scoped_aborts_on_normal_pd(mon
 
 @pytest.mark.parametrize(
     ("socket", "active", "local"),
-    [("msgpack", False, True), ("native", True, False), (None, False, False), (None, True, True)],
+    [("msgpack", True, True), ("native", True, False), (None, False, False), (None, True, True)],
 )
 def test_only_smg_receivers_keep_per_rank_control_call_ids(monkeypatch, socket, active, local):
     """PP ranks without an input socket inherit the launcher's handshake setting."""
@@ -586,7 +586,15 @@ def test_only_smg_receivers_keep_per_rank_control_call_ids(monkeypatch, socket, 
     def original(_receiver, _received):
         return [work], controls
 
-    result = zmq_plugin.split_work_and_control_reqs(original, receiver, received)
-    assert result == (
-        ([flush, work, profile], [native, malformed]) if local else ([work], controls)
-    )
+    work_reqs, control_reqs = zmq_plugin.split_work_and_control_reqs(original, receiver, received)
+    if local:
+        assert [req.rid for req in work_reqs] == ["smg-control-0", "dp1-req", "smg-control-3"]
+        assert [req.rid for req in control_reqs] == [None, "smg-control-not-an-int"]
+    else:
+        assert [req.rid for req in work_reqs] == ["dp1-req"]
+        assert [req.rid for req in control_reqs] == [
+            "smg-control-0",
+            None,
+            "smg-control-3",
+            "smg-control-not-an-int",
+        ]

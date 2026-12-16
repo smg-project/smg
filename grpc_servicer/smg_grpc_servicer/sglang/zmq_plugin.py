@@ -202,12 +202,14 @@ def split_work_and_control_reqs(original, receiver, recv_reqs, *args, **kwargs):
     (``smg-control-<call_id>``: ``FlushCacheReqInput``, ``ProfileReq``) directly to each owning
     DP rank. Without moving them out of ``control_reqs``, SGLang's DP-attention broadcast would
     overwrite ``DP > 0`` control lists from global rank 0, dropping aborts and replacing each
-    ``DP > 0`` control request's ``call_id`` with rank 0's so ``control_on_every_rank`` hangs.
+    ``DP > 0`` control request's ``call_id`` with rank 0's so the other ranks time out.
     """
     work_reqs, control_reqs = original(receiver, recv_reqs, *args, **kwargs)
     if not control_reqs:
         return work_reqs, control_reqs
     recv = receiver.recv_from_tokenizer
+    # Only the first pipeline stage has a tokenizer socket. Later leaders
+    # split the same rank-local requests relayed by the preceding stage.
     if not isinstance(recv, MsgpackRecvSocket) and not (recv is None and active()):
         return work_reqs, control_reqs
 
