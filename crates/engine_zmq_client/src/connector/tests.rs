@@ -979,8 +979,36 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     saturate(256);
     observe_request(&client, "overflow-256", false);
     assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
+    // Neither a failed saturated prefill nor a filter collision on an
+    // ordinary cancellation establishes a transfer lease.
+    saturate(MAX_PENDING_ABORTS_PER_RANK);
+    finish(&overflow, false);
     let _after = client.submit(request_for("after", 0)).await.unwrap();
     assert_eq!(report(0, Some("after"), 0.5).active_kv_usage, Some(0.0));
+
+    let _plain = client.submit(request_for("plain", 0)).await.unwrap();
+    client.abort(&engine, "plain").await.unwrap();
+    client
+        .inner
+        .routing
+        .lock()
+        .ranks
+        .get_mut(&0)
+        .unwrap()
+        .overflow_prefills
+        .insert("plain");
+    finish("plain", true);
+    assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
+
+    // A stats-only drain clears queue overflow but must preserve the
+    // prefill marker for a delayed normal terminal.
+    saturate(MAX_PENDING_ABORTS_PER_RANK - 1);
+    let _late = client.submit(pd_prefill_request("late", 0)).await.unwrap();
+    observe_request(&client, "late", false);
+    client.abort(&engine, "late").await.unwrap();
+    assert_eq!(report(0, None, 0.5).active_kv_usage, Some(0.0));
+    finish("late", true);
+    assert_eq!(report(0, None, 0.5).active_kv_usage, None);
 
     let mut notice = pd_request("notice", 0, true);
     notice.abort_immediately = true;
@@ -3296,6 +3324,17 @@ async fn persistent_decode_errors_fail_inflight_requests() {
         .unwrap();
     engine.recv_request().await.unwrap();
 
+    let mut retired = Box::pin(client.submit(request_for("parked", 0)));
+    assert!(retired.as_mut().now_or_never().is_none());
+    engine.recv_request().await.unwrap();
+    engine.send_output(finished_output("parked")).await.unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while client.inner.routing.lock().has_inflight("parked") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let mut parked = Box::pin(client.submit(request_for("parked", 0)));
     assert!(parked.as_mut().now_or_never().is_none());
     engine.recv_request().await.unwrap();
@@ -3311,6 +3350,12 @@ async fn persistent_decode_errors_fail_inflight_requests() {
 
     let result = stream.next().await.expect("an error item");
     assert!(matches!(result, Err(Error::Shared(_))), "{result:?}");
+    drop(retired);
+    client
+        .abort(&engines_id(&client, 0), "probe")
+        .await
+        .unwrap();
+    assert!(matches!(engine.recv().await.unwrap(), EngineInbound::Abort(ids) if ids == ["probe"]));
     drop(parked);
     assert!(
         matches!(tokio::time::timeout(TIMEOUT, engine.recv()).await.unwrap().unwrap(),

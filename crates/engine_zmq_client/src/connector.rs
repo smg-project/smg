@@ -91,6 +91,8 @@ type OutputReceiver<O> = mpsc::UnboundedReceiver<Result<O>>;
 struct RequestRegistry<O> {
     closed: bool,
     next_attempt: u64,
+    /// Only guards still registered at dispatcher failure may roll back a queued Add.
+    drained_attempts: HashSet<u64>,
     requests: HashMap<String, InFlight<O>>,
     /// Caller id to wire id, only for live retries of a cancelled request.
     retry_ids: HashMap<String, String>,
@@ -186,6 +188,7 @@ impl<O> Default for RequestRegistry<O> {
         Self {
             closed: false,
             next_attempt: 0,
+            drained_attempts: HashSet::new(),
             requests: HashMap::new(),
             retry_ids: HashMap::new(),
             utility_calls: HashMap::new(),
@@ -556,6 +559,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
         self.closed = true;
         self.retry_ids.clear();
         for (_, entry) in self.requests.drain() {
+            self.drained_attempts.insert(entry.attempt);
             let _ = entry.sender.send(Err(Error::Shared(error.clone())));
         }
         self.in_flight_since = None;
@@ -598,6 +602,8 @@ struct PendingAbort {
     observed: bool,
     /// A cancelled receive can still own blocks until it generates tokens.
     receiving: bool,
+    /// Exact sender information takes precedence over a filter collision.
+    on_finish: bool,
     /// Per-rank sequence stamped once the abort frame is queued to the FIFO
     /// input writer (`u64::MAX` while the abort frame is still being enqueued).
     abort_seq: u64,
@@ -705,8 +711,8 @@ struct RankAccounting {
     overflow_unadmitted: usize,
     /// Locally cancelled transfer-backed request ids mapped to their abort
     /// metadata (bounded by `MAX_PENDING_ABORTS_PER_RANK`) so a racing normal
-    /// terminal output still marks `kv_pinned_by_transfer`. Overflow keeps
-    /// the potential pin on the cancellation until it drains.
+    /// terminal output still marks `kv_pinned_by_transfer`. Additional
+    /// markers go to `overflow_prefills`.
     transfer_backed_aborts: HashMap<String, PendingAbort>,
     /// Whether a completed prefill or cancelled receive may still pin KV blocks.
     /// Preserves measured `kv_cache_usage` while idle until the engine reports
@@ -790,6 +796,7 @@ impl RankAccounting {
             add_seq: entry.seq,
             observed: progress.started,
             receiving: entry.retention.on_abort && !progress.generated,
+            on_finish: entry.retention.on_finish,
             abort_seq: u64::MAX,
             aborted_at: now,
             admitted_at: None,
@@ -1480,6 +1487,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                 finished_from_inflight = finished_from_inflight.saturating_add(1);
                 rank.highest_finished_seq = rank.highest_finished_seq.max(entry.seq);
                 entry.retention.on_finish
+            } else if let Some(pending) = aborted_entry {
+                pending.on_finish
             } else {
                 marker.is_some() || rank.overflow_prefills.contains(request_id)
             };
@@ -1487,7 +1496,11 @@ impl<P: EngineProtocol> ClientInner<P> {
             // and pinned blocks; an abort or request error (or an out-of-band
             // finished_requests entry after a local abort) freed blocks right away.
             if (was_transfer_backed || handoff) && via_normal_completion {
-                rank.lease_ids.insert(request_id);
+                // A cancelled caller cannot know that the handoff succeeded.
+                // Ordinary PD dispatches already mint a fresh id per attempt.
+                if handed_entry.is_none() {
+                    rank.lease_ids.insert(request_id);
+                }
                 retains_kv = true;
             }
         }
@@ -3688,9 +3701,10 @@ impl<P: EngineProtocol> SubmitGuard<'_, P> {
         self.armed = false;
         let mut registry = self.inner.registry.lock();
         // A fast terminal can retire this attempt before submit resumes.
-        // Dispatcher shutdown drains the registry even if the independent
-        // writer can still deliver this Add. No retry can register once closed.
-        if !registry.closed && registry.attempt_of(&self.request_id) != self.attempt {
+        // After shutdown the writer may still deliver an Add that was in flight.
+        if registry.attempt_of(&self.request_id) != self.attempt
+            && !registry.drained_attempts.remove(&self.attempt)
+        {
             return;
         }
         let recorded = self.inner.release_one(
