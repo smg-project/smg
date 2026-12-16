@@ -41,8 +41,9 @@ def grpc_code_for(exc: BaseException) -> grpc.StatusCode:
 
 
 # How vLLM's scheduler words a grammar it failed to compile (RequestError "validation_error"):
-# this head, a space and the reason. vLLM's VLLMError.message strips the space an empty reason
-# leaves, so the head alone is a failed compile too.
+# this head, a space and the reason. Nothing on this servicer's path strips the space an empty
+# reason leaves (only the HTTP frontend's sanitize_message does); the head alone is still taken
+# as a failed compile, defensively.
 _COMPILE_FAILURE_HEAD = "Invalid structured outputs:"
 
 

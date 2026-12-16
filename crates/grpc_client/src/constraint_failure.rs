@@ -55,7 +55,8 @@ pub fn is_constraint_failure(status: &Status) -> bool {
 /// The gRPC trailer on a worker's refusal of a constraint its engine cannot
 /// enforce, before the engine sees the request (an xgrammar backend that
 /// would drop a schema keyword, a backend that does not compile the kind, a
-/// disabled backend). The status is `INVALID_ARGUMENT`, which a router that
+/// disabled backend) or once the engine has failed to compile its grammar,
+/// after the call returned (vLLM's `validation_error`). The status is `INVALID_ARGUMENT`, which a router that
 /// predates the trailer answers as a 400 under the code of whatever failed
 /// (on a disaggregated pair, `prefill_worker_failed_to_start`). A router that
 /// reads the trailer answers the client for the constraint instead: a 400
