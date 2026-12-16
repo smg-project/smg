@@ -216,12 +216,13 @@ the selection once, right after the load, and the gateway calls it with `--chat-
 |---|---|
 | `auto` (default) | the model's encoder where the tokenizer has one, the chat template otherwise |
 | `encoder` | the model's encoder; a checkpoint without one is refused at load |
-| `template` | the Jinja chat template (`--chat-template` or the checkpoint's); a checkpoint without one is refused at load, and so is a Kimi K2.5 or K3 checkpoint |
+| `template` | the Jinja chat template (`--chat-template` or the checkpoint's); a checkpoint without one is refused at load, and so is a Kimi K2.5 or K3 checkpoint loaded from its tiktoken file |
 
 The tiktoken tokenizer (Kimi, and Mistral's `tekken.json`) switches no renderer: it accepts the
 choice that names the renderer its load picked and refuses the other. Kimi K2.5 and K3 keep their
 encoders, so `template` is refused for them; Kimi-K2 and the Mistral checkpoints render through
-their template, so `encoder` is refused for them.
+their template, so `encoder` is refused for them. A Kimi checkpoint that ships `tokenizer.json`
+loads through the Hugging Face tokenizer, which has no Kimi encoder, and renders through its template.
 
 A DeepSeek V4-architecture checkpoint that ships a template of its own (`HuggingFaceTB/nanowhale-100m`
 writes DeepSeek-V3's turns there) renders with the V4 encoder under `auto`, as vLLM's and SGLang's

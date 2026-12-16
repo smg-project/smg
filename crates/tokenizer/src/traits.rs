@@ -95,7 +95,7 @@ pub enum ChatRenderer {
     /// The Jinja chat template (the checkpoint's, or the one given in its
     /// place), even where the Hugging Face tokenizer has the model's encoder;
     /// a checkpoint without a template is refused, and so is a Kimi K2.5 or
-    /// K3 checkpoint, whose encoder the tiktoken tokenizer keeps.
+    /// K3 checkpoint the tiktoken tokenizer loads, which keeps its encoder.
     Template,
 }
 
