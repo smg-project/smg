@@ -1925,4 +1925,130 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn seeded_plain_tail_preserves_leading_space_under_strip_and_empty_seed_strips_it() {
+        use crate::{
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+        };
+
+        let hf = HuggingFaceTokenizer::from_tokenizer(synthetic(true));
+        let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+        let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+        for skip in [false, true] {
+            // Plain-tail seed enters STREAM_FAST directly so a leading `\u{2581}` on the next
+            // token is preserved (`" world"`), matching the window decoder with zero renders.
+            let mut raw = ByteFallbackStream::new(
+                Arc::clone(&table),
+                Arc::clone(&direct),
+                skip,
+                false,
+                Some(4),
+            );
+            assert_eq!(raw.state, STREAM_FAST);
+            assert!(raw.window.is_none());
+            let mut raw_out = String::new();
+            assert!(raw.step_into(5, &mut raw_out).unwrap());
+            assert_eq!(raw_out, " world");
+            assert!(raw.window.is_none());
+
+            let before = rendered_ids();
+            let mut sd = Seq::with_tokens_and_options(Arc::clone(&direct), vec![4], skip);
+            let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), vec![4], skip);
+            let mut d_out = String::new();
+            let mut w_out = String::new();
+            assert!(sd.append_token_into(5, &mut d_out).unwrap());
+            assert_eq!(rendered_ids() - before, 0);
+            assert!(sw.append_token_into(5, &mut w_out).unwrap());
+            assert_eq!(d_out, " world");
+            assert_eq!(d_out, w_out);
+
+            // Empty seed starts in STREAM_EMPTY so `Strip(" ", 1, 0)` strips the leading space
+            // of the first `\u{2581}`-prefixed token (`"world"`), still with zero renders.
+            let mut empty_raw =
+                ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), skip, false, None);
+            assert_eq!(empty_raw.state, STREAM_EMPTY);
+            let mut empty_raw_out = String::new();
+            assert!(empty_raw.step_into(5, &mut empty_raw_out).unwrap());
+            assert_eq!(empty_raw_out, "world");
+            assert_eq!(empty_raw.state, STREAM_FAST);
+            assert!(empty_raw.window.is_none());
+
+            let before_empty = rendered_ids();
+            let mut ed = Seq::with_tokens_and_options(Arc::clone(&direct), Vec::new(), skip);
+            let mut ew = Seq::with_tokens_and_options(Arc::clone(&window), Vec::new(), skip);
+            let mut ed_out = String::new();
+            let mut ew_out = String::new();
+            assert!(ed.append_token_into(5, &mut ed_out).unwrap());
+            assert_eq!(rendered_ids() - before_empty, 0);
+            assert!(ew.append_token_into(5, &mut ew_out).unwrap());
+            assert_eq!(ed_out, "world");
+            assert_eq!(ed_out, ew_out);
+        }
+    }
+
+    #[test]
+    fn seeded_trailing_skip_boundary_takes_fast_at_sixteen_and_window_at_seventeen() {
+        use crate::{
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+        };
+
+        let hf = HuggingFaceTokenizer::from_tokenizer(synthetic(true));
+        let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+        let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+        // Exactly 16 trailing skipped special tokens after a plain piece enter STREAM_FAST.
+        let seed_16: Vec<u32> = std::iter::once(4)
+            .chain(std::iter::repeat_n(1, 16))
+            .collect();
+        assert_eq!(table.seeded_plain_tail(&seed_16, true), Some(4));
+        let mut raw_16 =
+            ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), true, false, None);
+        raw_16
+            .seed(&seed_16)
+            .expect("16 trailing skipped tokens enter STREAM_FAST");
+        assert_eq!(raw_16.state, STREAM_FAST);
+        assert!(raw_16.window.is_none());
+
+        let before_16 = rendered_ids();
+        let mut sd_16 = Seq::with_tokens_and_options(Arc::clone(&direct), seed_16.clone(), true);
+        let mut sw_16 = Seq::with_tokens_and_options(Arc::clone(&window), seed_16, true);
+        let mut d16 = String::new();
+        let mut w16 = String::new();
+        assert!(sd_16.append_token_into(5, &mut d16).unwrap());
+        assert_eq!(rendered_ids() - before_16, 0);
+        assert!(sw_16.append_token_into(5, &mut w16).unwrap());
+        assert_eq!(d16, " world");
+        assert_eq!(d16, w16);
+
+        // 17 trailing skipped special tokens exceed the bound and fall to the window road.
+        let seed_17: Vec<u32> = std::iter::once(4)
+            .chain(std::iter::repeat_n(1, 17))
+            .collect();
+        assert_eq!(table.seeded_plain_tail(&seed_17, true), None);
+        let mut raw_17 =
+            ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), true, false, None);
+        assert!(raw_17.seed(&seed_17).is_err());
+        assert!(raw_17.window.is_none());
+
+        let before_17 = rendered_ids();
+        let mut sd_17 = Seq::with_tokens_and_options(Arc::clone(&direct), seed_17.clone(), true);
+        let mut sw_17 = Seq::with_tokens_and_options(Arc::clone(&window), seed_17, true);
+        let mut d17 = String::new();
+        let mut w17 = String::new();
+        assert!(sd_17.append_token_into(5, &mut d17).unwrap());
+        assert!(rendered_ids() > before_17);
+        assert!(sw_17.append_token_into(5, &mut w17).unwrap());
+        assert_eq!(d17, " world");
+        assert_eq!(d17, w17);
+    }
 }
