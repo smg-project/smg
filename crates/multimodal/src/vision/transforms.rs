@@ -10657,41 +10657,83 @@ mod tests {
                     let expected = match c {
                         1 => {
                             let s1 = SplitTaps::of_width::<1>(&kernel);
-                            WidthPass::Avx2(s1).rows::<1>(
-                                &src,
-                                &kernel,
-                                in_w,
-                                out_w,
-                                0,
-                                &mut got,
-                                &mut scratch,
-                            );
+                            if s1.pairs / 8 > 4 {
+                                assert!(
+                                    s1.fours.is_empty() && s1.fours.capacity() == 0,
+                                    "C=1 {filter:?} {in_w}->{out_w} ({} sixteens) skips fours",
+                                    s1.pairs / 8
+                                );
+                            } else if !four_starts::<1>(&kernel.bounds).is_empty() {
+                                assert_eq!(
+                                    s1.fours.len(),
+                                    out_w / 4,
+                                    "C=1 {filter:?} {in_w}->{out_w} ({} sixteens) builds fours",
+                                    s1.pairs / 8
+                                );
+                            }
+                            let expected_bytes = capacity_bytes(&s1.lo);
+                            let skip_fours = s1.pairs / 8 > 4;
+                            let pass = WidthPass::Avx2(s1);
+                            if skip_fours {
+                                assert_eq!(
+                                    pass.heap_bytes(),
+                                    expected_bytes,
+                                    "C=1 {filter:?} {in_w}->{out_w}: no FourStarts bytes kept"
+                                );
+                            }
+                            pass.rows::<1>(&src, &kernel, in_w, out_w, 0, &mut got, &mut scratch);
                             reference_width_i64::<1>(&src, in_w, rows, out_w, &kernel)
                         }
                         3 => {
                             let s3 = SplitTaps::of_width::<3>(&kernel);
-                            WidthPass::Avx2(s3).rows::<3>(
-                                &src,
-                                &kernel,
-                                in_w,
-                                out_w,
-                                0,
-                                &mut got,
-                                &mut scratch,
-                            );
+                            if groups > SPLIT_FOURS_MAX_GROUPS {
+                                assert!(
+                                    s3.fours.is_empty() && s3.fours.capacity() == 0,
+                                    "C=3 {filter:?} {in_w}->{out_w} ({groups} groups) skips fours"
+                                );
+                            } else if !four_starts::<3>(&kernel.bounds).is_empty() {
+                                assert_eq!(
+                                    s3.fours.len(),
+                                    out_w / 4,
+                                    "C=3 {filter:?} {in_w}->{out_w} ({groups} groups) builds fours"
+                                );
+                            }
+                            let expected_bytes = capacity_bytes(&s3.lo) + capacity_bytes(&s3.wide);
+                            let pass = WidthPass::Avx2(s3);
+                            if groups > SPLIT_FOURS_MAX_GROUPS {
+                                assert_eq!(
+                                    pass.heap_bytes(),
+                                    expected_bytes,
+                                    "C=3 {filter:?} {in_w}->{out_w}: no FourStarts bytes kept"
+                                );
+                            }
+                            pass.rows::<3>(&src, &kernel, in_w, out_w, 0, &mut got, &mut scratch);
                             reference_width_i64::<3>(&src, in_w, rows, out_w, &kernel)
                         }
                         _ => {
                             let s4 = SplitTaps::of_width::<4>(&kernel);
-                            WidthPass::Avx2(s4).rows::<4>(
-                                &src,
-                                &kernel,
-                                in_w,
-                                out_w,
-                                0,
-                                &mut got,
-                                &mut scratch,
-                            );
+                            if groups > SPLIT_FOURS_MAX_GROUPS {
+                                assert!(
+                                    s4.fours.is_empty() && s4.fours.capacity() == 0,
+                                    "C=4 {filter:?} {in_w}->{out_w} ({groups} groups) skips fours"
+                                );
+                            } else if !four_starts::<4>(&kernel.bounds).is_empty() {
+                                assert_eq!(
+                                    s4.fours.len(),
+                                    out_w / 4,
+                                    "C=4 {filter:?} {in_w}->{out_w} ({groups} groups) builds fours"
+                                );
+                            }
+                            let expected_bytes = capacity_bytes(&s4.lo) + capacity_bytes(&s4.wide);
+                            let pass = WidthPass::Avx2(s4);
+                            if groups > SPLIT_FOURS_MAX_GROUPS {
+                                assert_eq!(
+                                    pass.heap_bytes(),
+                                    expected_bytes,
+                                    "C=4 {filter:?} {in_w}->{out_w}: no FourStarts bytes kept"
+                                );
+                            }
+                            pass.rows::<4>(&src, &kernel, in_w, out_w, 0, &mut got, &mut scratch);
                             reference_width_i64::<4>(&src, in_w, rows, out_w, &kernel)
                         }
                     };
@@ -10821,6 +10863,64 @@ mod tests {
                 PilResizeFilter::Bilinear,
                 KernelQuantization::Pillow,
                 99,
+            );
+            // 4K -> 336 Bicubic (G = 12): `four_starts` would keep 84 entries
+            // (672 B), yet long whole-tap three- and four-channel windows leave
+            // `fours` empty and keep zero `FourStarts` bytes.
+            let g_4k = check_whole(
+                3840,
+                2,
+                336,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                131,
+            );
+            assert_eq!(g_4k, 12);
+            let k_4k = FixedKernel::new(
+                3840,
+                336,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            assert_eq!(four_starts::<3>(&k_4k.bounds).len(), 84);
+            let s_4k = SplitTaps::of_width::<3>(&k_4k);
+            assert!(s_4k.fours.is_empty() && s_4k.fours.capacity() == 0);
+            // One-channel whole taps on both sides of `h_near_levels`' four-
+            // sixteen ceiling (`pairs / 8 == 4` builds `fours`; `== 5` skips).
+            let k_c1_short = FixedKernel::new(
+                1550,
+                101,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            let s_c1_short = SplitTaps::of_width::<1>(&k_c1_short);
+            assert_eq!(s_c1_short.pairs / 8, 4);
+            assert_eq!(s_c1_short.fours.len(), 101 / 4);
+            let k_c1_long = FixedKernel::new(
+                1650,
+                101,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            let s_c1_long = SplitTaps::of_width::<1>(&k_c1_long);
+            assert_eq!(s_c1_long.pairs / 8, 5);
+            assert!(!four_starts::<1>(&k_c1_long.bounds).is_empty());
+            assert!(s_c1_long.fours.is_empty() && s_c1_long.fours.capacity() == 0);
+            check_whole(
+                1550,
+                2,
+                101,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                137,
+            );
+            check_whole(
+                1650,
+                2,
+                101,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+                139,
             );
             for g in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 18, 24, 25, 40] {
                 assert!(
@@ -11018,38 +11118,65 @@ mod tests {
         }
 
         // 2. Direct WidthPass::Avx2 vs WidthPass::Portable on 0-row, 1-row,
-        //    0-column, and a synthetic zero-tap output inside a G=7 long band.
+        //    2-row, 3-row, and synthetic zero-tap outputs inside the first safe
+        //    packed 4-output group (`fours >= 4`, `0..4`) of a G=7 long band.
+        //    No real `FixedKernel` (`in_w >= 1`) produces a zero-count output
+        //    inside a packed group (`support >= 1.0` ensures `count >= 1` for
+        //    every output, and `in_w == 0` yields `safe == 0, fours == 0`), so
+        //    this exercises the defensive `g == 0` guard via a synthetic kernel.
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             let mut k_zero_tap = FixedKernel::new(
                 650,
-                5,
+                101,
                 PilResizeFilter::Bicubic,
                 KernelQuantization::TorchUint8,
             );
-            k_zero_tap.bounds[0] = (0, 0);
-            k_zero_tap.bounds[4] = (650, 0);
+            let mut tap_rows: Vec<Vec<i32>> = k_zero_tap.taps.iter().map(<[i32]>::to_vec).collect();
+            for empty in [0_usize, 1, 2] {
+                k_zero_tap.bounds[empty] = (0, 0);
+                tap_rows[empty].clear();
+            }
+            k_zero_tap.taps = KernelTaps::from(tap_rows);
             let s3 = SplitTaps::of_width::<3>(&k_zero_tap);
             assert!(s3.whole && s3.pairs / 2 > SPLIT_FOURS_MAX_GROUPS);
+            let groups = s3.pairs / 2;
+            let reach = 4 * 3 * (groups - 1) + 16;
+            let safe = k_zero_tap
+                .bounds
+                .iter()
+                .position(|&(x0, _)| x0 * 3 + reach > 650 * 3)
+                .unwrap_or(101);
+            assert!(
+                safe >= 4,
+                "empty outputs 0..=2 must lie inside the first packed four (safe={safe})"
+            );
             for rows in [0_usize, 1, 2, 3] {
                 let src: Vec<u8> = (0..rows * 650 * 3)
                     .map(|i| ((i * 19 + 5) & 0xff) as u8)
                     .collect();
-                let mut got = vec![0xA5_u8; rows * 5 * 3];
-                let mut want = vec![0xA5_u8; rows * 5 * 3];
+                let mut got = vec![0xA5_u8; rows * 101 * 3];
+                let mut want = vec![0xA5_u8; rows * 101 * 3];
                 let mut sc1 = BandScratch::default();
                 let mut sc2 = BandScratch::default();
                 WidthPass::Avx2(SplitTaps::of_width::<3>(&k_zero_tap)).rows::<3>(
                     &src,
                     &k_zero_tap,
                     650,
-                    5,
+                    101,
                     0,
                     &mut got,
                     &mut sc1,
                 );
-                WidthPass::Portable.rows::<3>(&src, &k_zero_tap, 650, 5, 0, &mut want, &mut sc2);
+                WidthPass::Portable.rows::<3>(&src, &k_zero_tap, 650, 101, 0, &mut want, &mut sc2);
                 assert_eq!(got, want, "synthetic zero-tap mismatch rows={rows}");
+                for r in 0..rows {
+                    assert_eq!(
+                        &got[r * 101 * 3..r * 101 * 3 + 9],
+                        &[0_u8; 9],
+                        "packed empty outputs 0..=2 must be zero-filled (rows={rows}, r={r})"
+                    );
+                }
             }
         }
     }
