@@ -2928,6 +2928,40 @@ fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
     }
 }
 
+/// A processor template keyed on `thinking` alone disagrees with a default
+/// template that takes `enable_thinking` as that key's alias: the gateway
+/// reads a request's `enable_thinking` by the default template's answer, so
+/// a tool-less request rendered through such a processor template would
+/// think where the parser was told it does not. It is not used.
+#[test]
+fn a_processor_template_without_the_enable_thinking_alias_is_not_used() {
+    let default = r#"{%- if thinking is defined and thinking is not none -%}{%- set mode = "thinking" if thinking else "chat" -%}{%- elif enable_thinking is defined and enable_thinking is not none -%}{%- set mode = "thinking" if enable_thinking else "chat" -%}{%- else -%}{%- set mode = "thinking" -%}{%- endif -%}default:{{ mode }}"#;
+    let without_alias = r"{%- if thinking is defined and thinking is not none and not thinking -%}processor:chat{%- else -%}processor:thinking{%- endif -%}";
+    let with_alias = format!("processor:{default}");
+    let templates = || ConfigChatTemplates {
+        default: Some(default.to_string()),
+        tool_use: None,
+    };
+    let kwargs = HashMap::from([("enable_thinking".to_string(), serde_json::json!(false))]);
+    let switched_off = || ChatTemplateParams {
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+
+    let state =
+        ChatTemplateState::from_checkpoint(templates(), Some(without_alias.to_string())).unwrap();
+    assert!(state.takes_enable_thinking_alias());
+    assert!(format!("{state:?}").contains("has_processor: false"));
+    assert_eq!(state.apply(&[], switched_off()).unwrap(), "default:chat");
+
+    let state = ChatTemplateState::from_checkpoint(templates(), Some(with_alias)).unwrap();
+    assert!(format!("{state:?}").contains("has_processor: true"));
+    assert_eq!(
+        state.apply(&[], switched_off()).unwrap(),
+        "processor:default:chat"
+    );
+}
+
 /// A template that only binds the name `thinking` and switches on
 /// `enable_thinking` is keyed on `enable_thinking`: a `set` target, a
 /// macro's parameter and the parameter read inside the macro, a keyword

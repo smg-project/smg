@@ -4982,6 +4982,7 @@ impl ChatTemplateState {
             if tool_use.content_format != state.content_format
                 || tool_use.thinking_toggle != state.thinking_toggle
                 || tool_use.thinking_key_name != state.thinking_key_name
+                || tool_use.takes_enable_thinking_alias() != state.takes_enable_thinking_alias()
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
             {
@@ -4992,6 +4993,8 @@ impl ChatTemplateState {
                     tool_use_thinking_toggle = ?tool_use.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                    default_enable_thinking_alias = state.takes_enable_thinking_alias(),
+                    tool_use_enable_thinking_alias = tool_use.takes_enable_thinking_alias(),
                     default_think_in_prefill = state.think_in_prefill,
                     tool_use_think_in_prefill = tool_use.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -5018,14 +5021,15 @@ impl ChatTemplateState {
     ///
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
-    /// toggle and its key, the prefill's think block) and on how a history
-    /// tool call's arguments are written: those answers are read from the
-    /// default template before the request's template is chosen, so a
-    /// processor template that disagrees would render a prompt the parser is
-    /// not set up for. Such a template, like one that does not compile, is
-    /// not used, every request renders through the tokenizer's templates as
-    /// before, and the load says why. The content format may differ: it
-    /// follows the selected template ([`Self::content_format_for_tools`]).
+    /// toggle, its key and whether `enable_thinking` is that key's alias, the
+    /// prefill's think block) and on how a history tool call's arguments are
+    /// written: those answers are read from the default template before the
+    /// request's template is chosen, so a processor template that disagrees
+    /// would render a prompt the parser is not set up for. Such a template,
+    /// like one that does not compile, is not used, every request renders
+    /// through the tokenizer's templates as before, and the load says why.
+    /// The content format may differ: it follows the selected template
+    /// ([`Self::content_format_for_tools`]).
     pub fn from_checkpoint(
         templates: ConfigChatTemplates,
         processor: Option<String>,
@@ -5047,6 +5051,8 @@ impl ChatTemplateState {
                     processor_thinking_toggle = ?processor.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     processor_thinking_key_name = ?processor.thinking_key_name,
+                    default_enable_thinking_alias = state.takes_enable_thinking_alias(),
+                    processor_enable_thinking_alias = processor.takes_enable_thinking_alias(),
                     default_think_in_prefill = state.think_in_prefill,
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -5073,6 +5079,9 @@ impl ChatTemplateState {
     fn prepares_thinking_as(&self, other: &Self) -> bool {
         other.thinking_toggle == self.thinking_toggle
             && other.thinking_key_name == self.thinking_key_name
+            // The gateway reads `enable_thinking` as the switch's alias by the
+            // default template's answer.
+            && other.takes_enable_thinking_alias() == self.takes_enable_thinking_alias()
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
             // The answer the gateway reads: a named pair's comes from its
