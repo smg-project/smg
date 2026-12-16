@@ -1717,4 +1717,169 @@ pub(crate) mod tests {
         assert!(!dec.finish_into(&mut out).expect("finish after reset"));
         assert_eq!(out, "");
     }
+
+    /// The original forward walk over every seed id, kept as the oracle for
+    /// the backward tail read in [`MetaspaceStream::seed`].
+    fn seed_forward_oracle(
+        table: &TokenTextTable,
+        skip_special_tokens: bool,
+        ids: &[TokenIdType],
+    ) -> (bool, String, u8, bool) {
+        let mut seen_kept = false;
+        let mut ends_fffd = false;
+        for &id in ids {
+            let Some(index) = table.kept(id, skip_special_tokens) else {
+                continue;
+            };
+            let piece = if seen_kept {
+                table.later_text(table.later[index])
+            } else {
+                seen_kept = true;
+                table.text_of(table.first[index])
+            };
+            if !piece.is_empty() {
+                ends_fffd = piece.ends_with('\u{FFFD}');
+            }
+        }
+        let mut pending = String::new();
+        let fast_limit = if !seen_kept {
+            0
+        } else if ends_fffd {
+            table.render_into(ids, skip_special_tokens, &mut pending);
+            0
+        } else {
+            active_limit(skip_special_tokens)
+        };
+        let seed_held = !pending.is_empty();
+        (seen_kept, pending, fast_limit, seed_held)
+    }
+
+    /// The backward tail read in [`MetaspaceStream::seed`] leaves the exact
+    /// same `(seen_kept, pending, fast_limit, seed_held)` state as the
+    /// forward walk over three Metaspace vocabularies (`Always`, `First`,
+    /// `Never`) across every piece kind (lone marker whose `first` is empty
+    /// and `later` is a space, `x\u{FFFD}\u{2581}` whose `first` ends in
+    /// U+FFFD while `later` ends in a space, empty pieces, specials kept and
+    /// skipped, absent ids, and U+FFFD at every distance from the end) and
+    /// produces the same `Sequence` output as the window step.
+    #[test]
+    fn metaspace_seed_tail_matches_forward_oracle_and_window_step() {
+        let schemes = [
+            ("always", PrependScheme::Always),
+            ("first", PrependScheme::First),
+            ("never", PrependScheme::Never),
+        ];
+        // All 21 ids of `rich_metaspace` plus three absent ids (just past,
+        // sparse gap, and `u32::MAX`).
+        let pool: [u32; 24] = [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            99,
+            u32::MAX,
+        ];
+        let total_random: usize = std::env::var("SEED_ORACLE_SEEDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15_000);
+        let per_vocab = total_random.div_ceil(schemes.len());
+
+        let mut rng = 0x5EED_7A11_2026_1215u64;
+        let next_u64 = |state: &mut u64| -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        };
+
+        for (name, scheme) in schemes {
+            let hf = rich_metaspace('\u{2581}', scheme);
+            let table = TokenTextTable::build(&hf).expect("metaspace table");
+            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+
+            let check_seed = |seed: &[u32], skip: bool, check_window: bool| {
+                let want = seed_forward_oracle(&table, skip, seed);
+                let mut stream = MetaspaceStream::new(Arc::clone(&table), skip);
+                stream.seed(seed).expect("tail seed");
+                let got = (
+                    stream.seen_kept,
+                    stream.pending.clone(),
+                    stream.fast_limit,
+                    stream.seed_held,
+                );
+                assert_eq!(got, want, "{name} skip={skip} seed={seed:?}");
+
+                if check_window {
+                    let follow = [5u32, 3, 12, 6];
+                    let (want_steps, want_tail) = window_stream(&*smg, seed, &follow, skip);
+                    let mut seq =
+                        Sequence::with_tokens_and_options(Arc::clone(&smg), seed.to_vec(), skip);
+                    let mut got_steps = Vec::with_capacity(follow.len());
+                    for &id in &follow {
+                        let mut piece = String::new();
+                        let appended = seq.append_token_into(id, &mut piece).expect("step");
+                        got_steps.push((appended, piece));
+                    }
+                    let got_tail = seq.finish().expect("finish");
+                    assert_eq!(got_steps, want_steps, "{name} skip={skip} seed={seed:?}");
+                    assert_eq!(got_tail, want_tail, "{name} skip={skip} seed={seed:?}");
+                }
+            };
+
+            // Targeted boundary seeds: empty, every single token, `x\u{FFFD}\u{2581}`
+            // as first kept vs later kept, lone marker first vs later, and U+FFFD
+            // placed at every distance from the end behind empty/skipped tails.
+            for skip in [false, true] {
+                check_seed(&[], skip, true);
+                for &id in &pool {
+                    check_seed(&[id], skip, true);
+                    check_seed(&[0, id], skip, true);
+                    check_seed(&[5, id], skip, true);
+                }
+                for fffd in [12u32, 13, 14, 18] {
+                    for tail_fill in [0u32, 10, 3, 21, 5] {
+                        for dist in 0..=6 {
+                            let mut seed = vec![0u32, 1, fffd];
+                            seed.extend(std::iter::repeat_n(tail_fill, dist));
+                            check_seed(&seed, skip, true);
+                        }
+                    }
+                }
+            }
+
+            // Random seeds across every piece kind, length 0..=16.
+            let mut seed = Vec::with_capacity(16);
+            for round in 0..per_vocab {
+                let skip = (round & 1) == 1;
+                let len = (next_u64(&mut rng) as usize) % 17;
+                seed.clear();
+                for _ in 0..len {
+                    let pick = pool[(next_u64(&mut rng) as usize) % pool.len()];
+                    seed.push(pick);
+                }
+                check_seed(&seed, skip, round < 200);
+            }
+        }
+    }
 }
