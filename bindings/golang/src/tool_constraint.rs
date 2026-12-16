@@ -56,11 +56,12 @@ pub(crate) fn tools_keep_special_tokens(
 /// and the request declares none, or narrows the tools to none (a function
 /// the request does not declare, an allowed-tools list naming none of them),
 /// each worded as the gateway's validation words its refusal, or when two
-/// tools define one `$defs` name differently. The gateway does not refuse
-/// the first for a DeepSeek V4 or V4.1 model: that profile drops a forced
-/// choice on a request without tools before validation, and serves it as
-/// `auto`. This binding reads the request without that normalization and
-/// refuses it.
+/// tools define one `$defs` name differently. For a DeepSeek V4 or V4.1
+/// model the gateway does not refuse `required` or a named choice of type
+/// `function` on a request without tools: that profile drops the choice
+/// before validation and serves the request as `auto`. It still refuses an
+/// allowed-tools choice. This binding reads the request without that
+/// normalization and refuses all of them.
 pub(crate) fn tool_constraint_for(
     request: &ChatCompletionRequest,
 ) -> Result<Option<(String, String)>, String> {
