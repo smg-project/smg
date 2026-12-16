@@ -205,10 +205,13 @@ impl Piece<'_> {
 /// strings already. Tokens that are whole on their own (valid UTF-8 not ending
 /// in U+FFFD) live in the text store so a step emits each as `&str` without
 /// validation; the others live in the byte store. Each id occupies one 8-byte
-/// packed [`Entry`] plus its token bytes.
+/// packed [`Entry`] plus its token bytes (an oversized id whose length exceeds
+/// 24 bits or whose store end passes `u32::MAX` also takes a 16-byte
+/// `(usize, usize)` slot in `overflow`).
 #[derive(Default)]
 pub(crate) struct ByteLevelTable {
-    /// `entries[id]` packs the flag and store span for token `id` into 8 bytes.
+    /// `entries[id]` packs the flag and store span for token `id` into 8 bytes,
+    /// or the flag and an index into `overflow` for an oversized id.
     entries: Vec<Entry>,
     text: String,
     bytes: Vec<u8>,
@@ -537,6 +540,10 @@ impl ByteLevelTable {
     #[cold]
     #[inline(never)]
     fn overflow_span(&self, entry: Entry) -> Range<usize> {
+        debug_assert!(
+            !entry.is_absent() && entry.flag().wrapping_sub(BYTES) >= 4,
+            "overflow_span expects an OVERFLOW_* entry"
+        );
         let (start, end) = self.overflow[entry.overflow_index()];
         start..end
     }
@@ -569,10 +576,13 @@ impl ByteLevelTable {
         &store[self.overflow_span(entry)]
     }
 
-    /// The raw bytes of a packed [`Entry`], from whichever store its flag names,
-    /// without the UTF-8 boundary checks of slicing `text`.
+    /// The raw bytes of a present [`Entry`], packed or `OVERFLOW_*`, from
+    /// whichever store its flag names, without the UTF-8 boundary checks of
+    /// slicing `text`. Never [`Entry::ABSENT`]: its flag passes the overflow
+    /// test below, and `overflow_index()` would read `overflow[0]`.
     #[inline]
     fn bytes_at(&self, entry: Entry) -> &[u8] {
+        debug_assert!(!entry.is_absent(), "bytes_at expects a present entry");
         if entry.flag().wrapping_sub(BYTES) >= 4 {
             return self.overflow_bytes(entry);
         }
@@ -963,10 +973,11 @@ impl ByteLevelIncremental {
         emitted
     }
 
-    /// Handles byte pieces and tokens arriving while bytes are withheld.
-    /// Absent ids and skipped special tokens are filtered in the caller so
-    /// this road receives only active entries and stays hot for multi-token
-    /// UTF-8 streams.
+    /// Handles byte pieces, tokens arriving while bytes are withheld, and every
+    /// `OVERFLOW_*` entry, withheld or not (none passes the `fast_limit`
+    /// compare). Absent ids and skipped special tokens are filtered in the
+    /// caller so this road receives only active entries and stays hot for
+    /// multi-token UTF-8 streams.
     #[inline(never)]
     fn step_withheld(&mut self, entry: Entry, out: &mut String) -> bool {
         debug_assert!(
