@@ -161,8 +161,10 @@ pub(crate) unsafe fn start_chat_stream(
 
     let request_id = format!("chatcmpl-{}", Uuid::now_v7());
     // Decided from the rendered prompt, as the gateway decides it: a renderer
-    // with an encoder of its own writes the generation header whatever the
-    // request asked, and its prompt starts the reasoning as before.
+    // with an encoder of its own writes the generation header where that
+    // encoder does (the DeepSeek encoders after a final user turn whatever
+    // the request asked), so the request alone does not say whether the
+    // prompt starts the reasoning.
     let require_reasoning = chat_reasoning_starts_in_rendered_prefill(
         &request,
         generation_prompt,

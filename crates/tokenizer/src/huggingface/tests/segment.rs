@@ -156,11 +156,11 @@ fn chat_params() -> ChatTemplateParams<'static> {
     }
 }
 
-/// The native renderers write the generation header whatever the request
-/// asked, as the engines' own encoders do, and report it: a prompt
-/// rendered under `add_generation_prompt: false` still ends in the header
-/// and the open think block, so the gateway keeps its reasoning parser
-/// armed for it.
+/// After a final user turn the native renderers write the generation
+/// header whatever the request asked, as the engines' own encoders do, and
+/// report it: a prompt rendered under `add_generation_prompt: false` still
+/// ends in the header and the open think block, so the gateway keeps its
+/// reasoning parser armed for it.
 #[test]
 fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked() {
     let messages = [json!({"role": "user", "content": "hi"})];
@@ -185,8 +185,9 @@ fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked(
 
 /// V4.1 continues a trailing assistant message when `continue_final_message`
 /// asks (no EOS, no header: the prompt is not rendered for generation);
-/// `add_generation_prompt: false` alone is not read, and the message is
-/// closed as the renderer's reference closes it, with no header after it.
+/// `add_generation_prompt: false` alone continues nothing: the message is
+/// closed as the renderer's reference closes it, and the flag keeps the
+/// reference's ending, with no header after it.
 #[test]
 fn v41_continues_the_final_message_only_when_asked() {
     let tok = v41_like(&ADDED);
@@ -422,6 +423,50 @@ fn v41_reports_the_generation_header_for_every_shape_the_header_rule_moves() {
     );
     assert!(rendered.continued_final_message);
     assert!(!rendered.generation_prompt);
+}
+
+/// A final assistant message that carries `wo_eos` itself is left open as
+/// one `continue_final_message` asks to continue, without the request asking:
+/// the render reports a continuation and no generation header, even for an
+/// empty message whose own header ends the prompt, and the key is read as
+/// the encoder reads it, marks stripped.
+#[test]
+fn v41_reports_a_final_message_its_own_wo_eos_leaves_open_as_continued() {
+    let tok = v41_like(&ADDED);
+    let system = json!({"role": "system", "content": "S"});
+    for (last, ending) in [
+        (
+            json!({"role": "assistant", "content": "", "wo_eos": true}),
+            "S<｜Assistant｜></think>",
+        ),
+        (
+            json!({"role": "assistant", "content": "Sure,", "wo_eos": true}),
+            "S<｜Assistant｜></think>Sure,",
+        ),
+        (
+            json!({"role": "assistant", "content": "", "wo\u{FDD0}_eos": true}),
+            "S<｜Assistant｜></think>",
+        ),
+    ] {
+        let messages = [system.clone(), last];
+        for add_generation_prompt in [false, true] {
+            let params = ChatTemplateParams {
+                add_generation_prompt,
+                thinking: Some(false),
+                ..Default::default()
+            };
+            let rendered = tok
+                .apply_chat_template_with_encoding(&messages, params, None)
+                .expect("the renderer renders the conversation");
+            let case = format!(
+                "{}, add_generation_prompt {add_generation_prompt}: {}",
+                messages[1], rendered.text
+            );
+            assert!(rendered.text.ends_with(ending), "{case}");
+            assert!(rendered.continued_final_message, "{case}");
+            assert!(!rendered.generation_prompt, "{case}");
+        }
+    }
 }
 
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
@@ -899,8 +944,13 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         if let Some(effort) = &case.reasoning_effort {
             kwargs.insert("reasoning_effort".to_string(), effort.clone());
         }
+        // The recordings are the checkpoint script's prompts, whose ending
+        // the renderer keeps when the request asks for no generation prompt:
+        // after a final assistant message it would otherwise write the header
+        // DeepSeek's API writes there, which the recordings lack (the encoder
+        // and render tests pin both).
         let params = ChatTemplateParams {
-            add_generation_prompt: !case.continue_final_message,
+            add_generation_prompt: false,
             continue_final_message: case.continue_final_message,
             tools: case.tools.as_deref(),
             template_kwargs: Some(&kwargs),

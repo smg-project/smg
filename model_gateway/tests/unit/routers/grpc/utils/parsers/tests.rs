@@ -512,11 +512,11 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         &tok
     ));
     // The gateway decides from the rendered prompt, not the request: a
-    // renderer with an encoder of its own writes the header whatever the
-    // request asked (the DeepSeek ports, as the engine's own encoders
-    // do), so its prompt arms as before; one that honoured the request
-    // rendered no header and does not; a continued message keeps the
-    // native rule.
+    // renderer with an encoder of its own writes the header where that
+    // encoder does (the DeepSeek ports after a final user turn whatever the
+    // request asked, as the engine's own encoders do), so its prompt arms
+    // when the header ends it; one that honoured the request rendered no
+    // header and does not; a continued message keeps the native rule.
     assert!(chat_reasoning_starts_in_rendered_prefill(
         &closed(false, "user"),
         true,

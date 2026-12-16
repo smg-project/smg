@@ -84,9 +84,10 @@ pub fn text_only_output_refusal(request: &ChatCompletionRequest) -> Option<(&'st
     ))
 }
 
-/// Reasoning decisions follow the rendered `ChatTemplateOutput` flags. A renderer with its
-/// own encoder writes the generation header even when the request asks to omit it.
-/// The multimodal intermediate lives on `ProcessingState`.
+/// Reasoning decisions follow the rendered `ChatTemplateOutput` flags, not the request. A
+/// renderer with an encoder of its own writes the generation header where that encoder does:
+/// the DeepSeek encoders write it after a final user turn even when the request asks to omit
+/// it. The multimodal intermediate lives on `ProcessingState`.
 #[derive(Debug)]
 pub struct ProcessedMessages {
     pub text: String,
