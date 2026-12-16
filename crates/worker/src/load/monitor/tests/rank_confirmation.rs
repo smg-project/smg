@@ -1826,39 +1826,43 @@ async fn rank_width_fallback_spends_accumulated_progress_credit() {
 
 #[tokio::test]
 async fn rank_width_dropping_one_floor_keeps_other_ranks_progress() {
-    let (monitor, w) = rank_monitor("grpc://independent-progress:9000");
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    let ranks = &[(0, 1000), (1, 1000)];
-    polled_at(&monitor, &w, t, poll_with_slots(ranks, 2, 8));
-    for i in 1..=8 {
-        let tick = i * 1000;
-        for rank in 0..if i == 1 { 1 } else { 3 } {
-            let mut row = rank_push(3, 4);
-            if rank == 1 {
-                row.age = Duration::from_secs(1);
-                if i == 2 {
-                    row.snapshot.max_running_requests = 64;
-                    row.snapshot.num_waiting_reqs = 8;
+    // Both a known member and the joining rank can lag behind the poll.
+    for lagging in [1, 2] {
+        let (monitor, w) = rank_monitor("grpc://independent-progress:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let ranks = &[(0, 1000), (1, 1000)];
+        polled_at(&monitor, &w, t, poll_with_slots(ranks, 2, 8));
+        for i in 1..=8 {
+            let tick = i * 1000;
+            for rank in 0..if i == 1 { 1 } else { 3 } {
+                let mut row = rank_push(3, 4);
+                if rank == lagging {
+                    row.age = Duration::from_secs(1);
+                    if i == 2 {
+                        row.snapshot.max_running_requests = 64;
+                        row.snapshot.num_waiting_reqs = 8;
+                    }
                 }
+                monitor.apply_pushed_load(&w, rank, &row, at(tick - 100));
             }
-            monitor.apply_pushed_load(&w, rank, &row, at(tick - 100));
+            monitor.flush_pushed();
+            if i == 2 {
+                // The old measurement cannot contribute capacity or a veto.
+                assert_eq!(w.max_running_requests(), Some(16));
+                let reports = monitor.pushed_reports.lock();
+                let file = &reports[w.url()];
+                assert_eq!(file.for_verdict(&file.report, None).total_waiting_reqs(), 2);
+            }
+            if i == 1
+                || monitor.poll_mode_for(&w, at(tick), Duration::from_secs(1))
+                    != PollMode::Suppressed
+            {
+                polled_at(&monitor, &w, at(tick), poll_with_slots(ranks, 2, 0));
+            }
         }
-        monitor.flush_pushed();
-        if i == 2 {
-            // The old measurement cannot contribute capacity or a veto.
-            assert_eq!(w.max_running_requests(), Some(16));
-            let reports = monitor.pushed_reports.lock();
-            let file = &reports[w.url()];
-            assert_eq!(file.for_verdict(&file.report, None).total_waiting_reqs(), 2);
-        }
-        if i == 1
-            || monitor.poll_mode_for(&w, at(tick), Duration::from_secs(1)) != PollMode::Suppressed
-        {
-            polled_at(&monitor, &w, at(tick), poll_with_slots(ranks, 2, 0));
-        }
+        assert_eq!(w.max_running_requests(), Some(12));
     }
-    assert_eq!(w.max_running_requests(), Some(12));
 }
 
 #[tokio::test]

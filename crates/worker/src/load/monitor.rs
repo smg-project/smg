@@ -2097,19 +2097,17 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // A lagging member can be catching up even when every poll
         // retires its measurements. Keep only its clock for confirmation.
-        // Replayed samples and departed ranks provide no progress.
+        // Joining ranks count too. Deferral still requires every rank
+        // to agree on the width and the oldest sample to advance.
         let sample = &file.samples[at];
         let delayed = stated
             .filter(|&n| {
                 n > 0
                     && sample.last_pushed_at.is_none_or(|last| sampled_at > last)
-                    && if retired {
-                        file.width.confirmed_mask & rank_bit(dp_rank) != 0
-                    } else {
-                        keep_live
+                    && (retired
+                        || (keep_live
                             && sample.pushed_sample_at.is_none()
-                            && sample.explicit_width == Some((n, sampled_at))
-                    }
+                            && sample.explicit_width == Some((n, sampled_at))))
             })
             .map(|n| (received_at, n, sampled_at));
         if keep_live {
