@@ -273,9 +273,21 @@ def _compute_aggregate_protobuf(
     )
 
 
-class NoEncoderRegistered(Exception):
-    """A language-side worker's receiver had no encoder to send a request's
-    media to: the request is refused, never run as text."""
+class NoEncoderForMedia(Exception):
+    """No encoder can take a request's media references (this worker runs no
+    encode dispatch, or its receiver has no encoder registered): the request
+    is refused, never run as text."""
+
+
+def _refuse_a_reserved_request_id(request_id: str) -> None:
+    """``HEALTH_CHECK`` begins only this servicer's own probe ids: SGLang's
+    scheduler skips such a request while it is busy, and the request
+    manager's abort paths leave it to the probe."""
+    if request_id.startswith("HEALTH_CHECK"):
+        raise ValueError(
+            f"request id {request_id!r} begins with HEALTH_CHECK, which the engine "
+            "reserves for its own health checks"
+        )
 
 
 def _scheduler_abort_detail(finish_reason: dict) -> str:
@@ -390,6 +402,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         response_generator = None
         pending_encode_failures: set[asyncio.Task[None]] = set()
         try:
+            _refuse_a_reserved_request_id(request.request_id)
             # Convert gRPC request to internal format
             tokenized_req = self._convert_generate_request(request)
 
@@ -464,7 +477,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         except grpc.aio.AbortError:
             raise
-        except NoEncoderRegistered as e:
+        except NoEncoderForMedia as e:
             logger.warning(f"Generate refused request {request.request_id}: {e}")
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         except ValueError as e:
@@ -494,6 +507,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         logger.info(f"Receive embedding request: {request.request_id}")
 
         try:
+            _refuse_a_reserved_request_id(request.request_id)
             tokenized_req = self._convert_embed_request(request)
 
             future = await self.request_manager.embedding_request(
@@ -598,9 +612,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                 # here, in the probe's own task, rather than whenever the
                 # garbage collector finalizes the abandoned stream.
                 async with aclosing(
-                    self.request_manager.generate_request(
-                        obj=health_req, request_id=rid, is_health_check=True
-                    )
+                    self.request_manager.generate_request(obj=health_req, request_id=rid)
                 ) as outputs:
                     async for _ in outputs:
                         # Got at least one response, server is healthy
@@ -1126,10 +1138,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         request manager on each request the scheduler receives (each choice of
         an n>1 request under its own id, as the Rust servicer dispatches
         them); ``None`` when there is nothing to dispatch, preprocessed pixels
-        included. The scheduler's request then carries what the receiver set:
-        the wait flag, the per-encoder assignment and the encoder list."""
-        if self.encode_dispatch is None:
-            return None
+        included, and references refused on any other worker. The scheduler's
+        request then carries what the receiver set: the wait flag, the
+        per-encoder assignment and the encoder list."""
         mm_inputs = grpc_req.mm_inputs
         image_urls, video_urls, audio_urls = (
             list(mm_inputs.image_urls),
@@ -1138,6 +1149,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         )
         if mm_inputs.HasField("pixel_values") or not (image_urls or video_urls or audio_urls):
             return None
+        if self.encode_dispatch is None:
+            raise NoEncoderForMedia(
+                "multimodal payload carries media references but no preprocessed tensors, "
+                "and this worker runs no encode dispatch (not a language-only worker of an "
+                "encode/prefill-disaggregated deployment)"
+            )
         if self.encode_dispatch.transport_mode == "grpc" and (video_urls or audio_urls):
             raise ValueError(
                 "multimodal payload names video or audio references; the encoders' gRPC "
@@ -1167,7 +1184,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             if not request.need_wait_for_mm_inputs:
                 if release is not None:
                     release()
-                raise NoEncoderRegistered(
+                raise NoEncoderForMedia(
                     "no encoder is registered with this language-only worker: the "
                     "request's media cannot be encoded"
                 )
@@ -1190,8 +1207,10 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         frontend sends it (``EncoderDispatchErrorReq``): the scheduler fails
         the request waiting for its media under that exact id, with the
         receiver's message and code. A request that has finished, or whose id
-        a later request has taken, is not reported. A notice the scheduler
-        cannot be sent ends the request here, with the same message and code."""
+        a later request has taken, is not reported. A notice that fails, or is
+        not sent in time, ends the request here with the same message and code;
+        one still queued is not withdrawn, so a scheduler that later receives
+        the request receives its failure too."""
 
         def waiting() -> bool:
             return self.request_manager.rid_to_state.get(rid) is state and not state.finished
@@ -1209,10 +1228,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                     EncoderDispatchErrorReq(rid=rid, error_msg=message, error_code=code)
                 )
                 if sent is not None:
-                    await asyncio.wait_for(sent, timeout=ENCODE_FAILURE_SEND_TIMEOUT)
+                    await asyncio.wait_for(
+                        asyncio.shield(sent), timeout=ENCODE_FAILURE_SEND_TIMEOUT
+                    )
             except Exception:
                 logger.exception(
-                    "The encode failure of request %s could not reach the scheduler", rid
+                    "The encode failure of request %s did not reach the scheduler in time", rid
                 )
                 if waiting():
                     await self.request_manager._handle_abort_req(

@@ -260,14 +260,16 @@ def test_the_receiver_is_released_once_the_request_is_on_the_scheduler_socket(
     assert held_at_send[0]
 
 
-def test_a_worker_with_no_encoder_refuses_the_request(
-    manager, monkeypatch, servicer_mod, sglang, caplog
+@pytest.mark.parametrize("encoders", [None, []], ids=["no dispatch", "no encoder registered"])
+def test_media_that_no_encoder_can_take_is_refused(
+    manager, monkeypatch, servicer_mod, sglang, caplog, encoders
 ):
-    servicer = _servicer(servicer_mod, monkeypatch, _bridge(sglang, []), manager)
+    bridge = None if encoders is None else _bridge(sglang, encoders)
+    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
 
     async def scenario():
         task, context = await _start(servicer, _request(servicer_mod, "r0"))
-        await task
+        await asyncio.wait_for(task, timeout=1.0)
         return context
 
     with caplog.at_level(logging.WARNING, logger=servicer_mod.logger.name):
@@ -323,7 +325,7 @@ def test_a_failure_the_scheduler_cannot_be_told_ends_the_request_with_the_receiv
     assert manager.rid_to_state == {}
 
 
-def test_a_stalled_scheduler_send_times_out_to_the_local_failure_fallback(
+def test_a_notice_not_sent_in_time_ends_the_request_and_stays_queued(
     manager, monkeypatch, servicer_mod, sglang, scheduler_notices
 ):
     error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
@@ -347,7 +349,7 @@ def test_a_stalled_scheduler_send_times_out_to_the_local_failure_fallback(
         task, context = await _start(servicer, _request(servicer_mod, "r8"))
         sglang["receiver"].threads[-1].join(timeout=5)
         await asyncio.wait_for(task, timeout=1.0)
-        assert stalled and stalled[0].cancelled()
+        assert stalled and not stalled[0].done()
         return context
 
     context = asyncio.run(scenario())
@@ -356,7 +358,7 @@ def test_a_stalled_scheduler_send_times_out_to_the_local_failure_fallback(
     assert manager.rid_to_state == {}
 
 
-def test_cancelling_a_request_cancels_its_pending_encode_failure_forward(
+def test_cancelling_a_request_ends_it_at_once_and_leaves_its_failure_notice_queued(
     manager, monkeypatch, servicer_mod, sglang, scheduler_notices
 ):
     error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
@@ -383,32 +385,70 @@ def test_cancelling_a_request_cancels_its_pending_encode_failure_forward(
         assert stalled and not stalled[0].done()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await task
-        await _settle()
-        assert stalled[0].cancelled()
+            await asyncio.wait_for(task, timeout=1.0)
+        assert not stalled[0].done()
 
     asyncio.run(scenario())
 
     assert manager.rid_to_state == {}
 
 
-def test_a_client_request_with_the_health_check_prefix_gets_the_local_failure_fallback(
-    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
+@pytest.mark.parametrize(
+    ("request_id", "refused"),
+    [
+        ("HEALTH_CHECK", True),
+        ("HEALTH_CHECK-client", True),
+        ("HEALTH_CHECK_1", True),
+        ("health_check-1", False),
+        ("r-HEALTH_CHECK", False),
+    ],
+)
+def test_only_a_request_id_with_the_health_probes_prefix_is_refused(
+    manager, monkeypatch, servicer_mod, sglang, request_id, refused
 ):
-    error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
-    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
-    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
-    _scheduler_socket(manager, refuse_notices=True)
+    servicer = _servicer(servicer_mod, monkeypatch, None, manager)
+    pb = servicer_mod.sglang_scheduler_pb2
 
     async def scenario():
-        task, context = await _start(servicer, _request(servicer_mod, "HEALTH_CHECK-client"))
-        sglang["receiver"].threads[-1].join(timeout=5)
+        task, generate = await _start(servicer, pb.GenerateRequest(request_id=request_id))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        embed = Context()
+        with pytest.raises(grpc.aio.AbortError):
+            await servicer.Embed(pb.EmbedRequest(request_id=request_id), embed)
+        return generate, embed
+
+    generate, embed = asyncio.run(scenario())
+
+    assert (generate.aborted is not None) == refused
+    assert (_generations(manager) == []) == refused
+    assert ("reserves" in embed.aborted[1]) == refused
+    if refused:
+        assert generate.aborted == (grpc.StatusCode.INVALID_ARGUMENT, embed.aborted[1])
+
+
+def test_a_request_its_scheduler_send_fails_ends_with_that_error(
+    manager, monkeypatch, servicer_mod, sglang
+):
+    servicer = _servicer(servicer_mod, monkeypatch, None, manager)
+
+    def send_pyobj(obj):
+        manager.sent.append(obj)
+        future = asyncio.get_running_loop().create_future()
+        future.set_exception(OSError("the scheduler socket is closed"))
+        return future
+
+    manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
+    request = servicer_mod.sglang_scheduler_pb2.GenerateRequest(request_id="r10")
+
+    async def scenario():
+        task, context = await _start(servicer, request)
         await asyncio.wait_for(task, timeout=1.0)
         return context
 
     context = asyncio.run(scenario())
 
-    assert context.aborted == (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image")
+    assert context.aborted == (grpc.StatusCode.INTERNAL, "the scheduler socket is closed")
     assert manager.rid_to_state == {}
 
 
