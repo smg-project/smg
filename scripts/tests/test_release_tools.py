@@ -2703,6 +2703,23 @@ def test_the_registry_ignores_only_version_changes_in_a_lock(repo: Sandbox) -> N
     missed = "1 commit(s) after its bump; the registry gave no publish time"
     assert f"smg-symphony 0.6.0 ({missed})" in moved.stdout
 
+    # a merge whose lock neither parent has: its combined diff carries the change
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("switch", "--quiet", "-c", "side")
+    repo.put("docs/side.md", "a side change\n")
+    repo.git("add", "docs/side.md")
+    repo.git("commit", "--quiet", "-m", "docs: a side change")
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("merge", "--quiet", "--no-ff", "--no-commit", "side")
+    serde_json = '\n[[package]]\nname = "serde_json"\nversion = "1.0.0"\n'
+    repo.put(lock, repo.read(lock) + serde_json + registry)
+    repo.git("commit", "--quiet", "-am", "Merge side: the bench takes serde_json")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    merged = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    missed = "2 commit(s) after its bump; the registry gave no publish time"
+    assert f"smg-symphony 0.6.0 ({missed})" in merged.stdout
+
 
 SYMPHONY_MANIFEST = "crates/symphony/Cargo.toml"
 SYMPHONY_README = "crates/symphony/README.md"
@@ -2761,6 +2778,22 @@ SYMPHONY_LIB = "crates/symphony/src/lib.rs"
             "0.6.0",
             "{since} commit(s) after it was published ({published})",
         ),
+        # a tag that is not a release's, on the published head, is no baseline
+        (
+            "1.14.0",
+            [{SYMPHONY_LIB: "pub fn later() {}\n"}, "v1"],
+            2,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # an older line's patch that reads the version but was committed after its publish time published nothing
+        (
+            "1.14.0",
+            [{SYMPHONY_README: 'smg-symphony = "0.6" # later\n'}, "v1.13.1"],
+            0,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
     ],
     ids=[
         "back-to-the-tag",
@@ -2768,18 +2801,20 @@ SYMPHONY_LIB = "crates/symphony/src/lib.rs"
         "no-tag",
         "candidate-tag",
         "published-before-the-tag",
+        "alias-tag",
+        "older-line-tagged-after-publishing",
     ],
 )
 def test_a_version_a_final_tag_published_is_compared_with_that_tag(
     repo: Sandbox,
     tag: str,
-    changes: list[dict[str, str | None]],
+    changes: list[dict[str, str | None] | str],
     published: int | str,
     held: str,
     missed: str | None,
 ) -> None:
-    """A manifest value is a version, other values a file's text, None the file as tagged; an int publishes the held
-    version after that many changes."""
+    """A manifest value is a version, other values a file's text, None the file as tagged; a str tags the branch head;
+    an int publishes the held version after that many steps."""
     repo.cut()  # smg-symphony 0.6.0
     repo.git("switch", "--quiet", "release/1.14")
     repo.put(SYMPHONY_README, 'smg-symphony = "0.6"\n')
@@ -2799,6 +2834,9 @@ def test_a_version_a_final_tag_published_is_compared_with_that_tag(
             time.sleep(1.1)
         if change is None:
             break
+        if isinstance(change, str):
+            repo.git("tag", change, "origin/release/1.14")
+            continue
         repo.git("switch", "--quiet", "release/1.14")
         repo.git("pull", "--quiet", "--ff-only", "origin", "release/1.14")
         for path, value in change.items():
@@ -2823,18 +2861,33 @@ def test_a_version_a_final_tag_published_is_compared_with_that_tag(
         assert f"smg-symphony {held} ({after})" in done.stdout
 
 
+HISTORY_UNREAD = "the commits on crates/symphony could not be read"
+TAGS_UNREAD = "the release tags could not be read"
+TAG_UNCOMPARED = "crates/symphony could not be compared with v1.14.0"
+
+
 @pytest.mark.parametrize(
-    "tool,pattern,status",
+    "tool,pattern,status,error",
     [
-        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128),
-        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128),
-        ("git", "rev-list *:(glob)crates/symphony/*", 128),
-        ("git", "show *:(glob)crates/symphony/*", 128),
-        ("awk", "*version*", 1),
-        ("awk", "*version*", 2),
+        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128, HISTORY_UNREAD),
+        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("git", "rev-list *:(glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("git", "show *:(glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("awk", "*version*", 1, HISTORY_UNREAD),
+        ("awk", "*version*", 2, HISTORY_UNREAD),
+        ("git", "tag --list *--sort=version:refname", 128, TAGS_UNREAD),
+        ("git", "rev-list --no-walk --before=* v1.14.0", 128, TAGS_UNREAD),
+        ("git", "ls-tree --name-only v1.14.0 -- crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("git", "cat-file blob v1.14.0:crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("git", "diff --name-only * v1.14.0 *", 128, TAG_UNCOMPARED),
+        ("git", "diff * -U0 v1.14.0 *", 128, TAG_UNCOMPARED),
+        ("awk", "*version*", 2, TAG_UNCOMPARED),
     ],
 )
-def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, status: int) -> None:
+def test_history_errors_block_dispatch(
+    repo: Sandbox, tool: str, pattern: str, status: int, error: str
+) -> None:
+    """Without a publish time the commits after the bump are read; with one, the tag that published it."""
     repo.cut("1.14.0")
     repo.git("switch", "--quiet", "release/1.14")
     repo.put("crates/symphony/bench/Cargo.lock", harness_lock("0.6.0"))
@@ -2849,8 +2902,10 @@ def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, s
         f'exec {shutil.which(tool)} "$@"\n'
     )
     stub.chmod(0o755)
-    env = {"FAIL_ARGS": pattern, "CRATES_STUB": "smg-symphony=0.6.0"}
-    error = "the commits on crates/symphony could not be read"
+    held = "smg-symphony=0.6.0"
+    if error != HISTORY_UNREAD:
+        held += "@" + utc_second_after(repo.git("log", "-1", "--format=%cI", "v1.14.0"))
+    env = {"FAIL_ARGS": pattern, "CRATES_STUB": held}
     gate = repo.tool("check", "1.14.0", check=False, **env)
     assert gate.returncode == 1 and error in gate.stderr
     assert "[FAIL] registry:" in gate.stdout and "the report is short" in gate.stdout

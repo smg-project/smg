@@ -854,9 +854,9 @@ component_list() { # <ref> <file>: publishable's lines into <file>, or a failure
 # --- the registries ---------------------------------------------------------------------
 # crates.io and PyPI take a version once: a component whose version at the branch head is published already is skipped
 # by its publish dispatch, and when its code changed after that version was published the release ships none of those
-# changes while every repository-side check reads green. When the first final tag whose manifest reads a held version
-# was committed before the registry's publish time of it (the sparse index line's pubtime, PyPI's upload time), that
-# tag's dispatch published it, and it misses the files that differ from that tag. Any other held version misses the
+# changes while every repository-side check reads green. When a final tag committed before the registry's publish time
+# of a held version (the sparse index line's pubtime, PyPI's upload time) reads that version, the first such tag's
+# dispatch published it, and it misses the files that differ from that tag. Any other held version misses the
 # commits since that publish time (one published on main the older way, at its bump, counts every commit since), or
 # since its bump when the registry gives no time. The reads run one at a time: crates.io through the sparse index cargo itself reads (one static file per
 # crate, no API call: the API asks its clients for one request a second), PyPI's JSON API at most once a second; 20 s
@@ -910,18 +910,28 @@ after_text() { # <count> <bump|publish time|tag>: what a published version misse
     *) printf '%s commit(s) after it was published (%s)' "$1" "$2" ;;
   esac
 }
-lock_changes() { # reads a -U0 diff of lock files: each lock file in it where a line other than a version line changed
-  awk '/^diff --git / { file = $NF; next }
-    /^[-+]/ && !/^(---|\+\+\+) / && !/^[-+][ \t]*version[ \t]*=/ && !seen[file]++ { print file }'
+lock_changes() { # reads a -U0 diff of lock files, a merge's combined diff too: each lock file where a line other than
+  # a version line changed. A hunk header has one @ more than the diff has prefix columns (one column per parent).
+  awk '/^diff --(git|cc|combined) / { file = $NF; columns = 0; next }
+    /^@@/ { match($0, /^@+/); columns = RLENGTH - 1; next }
+    columns && substr($0, 1, columns) ~ /[-+]/ && substr($0, columns + 1) !~ /^[ \t]*version[ \t]*=/ &&
+      !seen[file]++ { print file }'
 }
-publishing_tag() { # <manifest> <version> <publish time>: the first final tag whose <manifest> reads <version>, when its
-  # commit is not after <publish time>; nothing when none reads it or the version was published before that commit
-  local tags tag committed
+publishing_tag() { # <manifest> <version> <publish time>: the release tag whose dispatch published <version>, if one did
+  # The first final tag vX.Y.Z, in version order, committed by <publish time> and whose <manifest> reads <version>.
+  # A read that fails fails the search: an unread tag must not pass for one that reads another version.
+  local tags tag committed listed text
   tags=$(git tag --list 'v[0-9]*' --sort=version:refname) || return 1
   for tag in $tags; do
-    is_final "$tag" && [ "$(ref_version "$tag" "$1")" = "$2" ] || continue
+    version_ok "${tag#v}" || continue
+    is_final "$tag" || continue
     committed=$(git rev-list --no-walk --before="$3" "$tag") || return 1
-    [ -z "$committed" ] || printf '%s' "$tag"
+    [ -n "$committed" ] || continue
+    listed=$(git ls-tree --name-only "$tag" -- "$1") || return 1
+    [ -n "$listed" ] || continue
+    text=$(git cat-file blob "$tag:$1") || return 1
+    [ "$(sed -n 's/^version = "\(.*\)"$/\1/p' <<< "$text" | head -n 1)" = "$2" ] || continue
+    printf '%s' "$tag"
     return 0
   done
 }
