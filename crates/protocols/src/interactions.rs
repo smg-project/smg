@@ -383,7 +383,7 @@ enum MarkedContent<'a> {
     },
     ResultMedia {
         tag: &'static [u8],
-        value: &'a Value,
+        fields: &'a Map<String, Value>,
     },
 }
 
@@ -393,22 +393,21 @@ enum MarkedContent<'a> {
 /// [`PART_MARKERS_A_REQUEST`] media markers at their positions using the same
 /// `emitted` separator state as text pieces.
 fn joined_text<const INCLUDE_NON_TEXT: bool>(input: &InteractionsInput) -> String {
-    fn is_media_object(value: &Value) -> bool {
+    fn has_nonblank_media_payload(data: Option<&str>, uri: Option<&str>) -> bool {
+        let is_nonblank = |s: &str| s.chars().any(|c| !c.is_whitespace());
+        data.is_some_and(is_nonblank) || uri.is_some_and(is_nonblank)
+    }
+
+    fn is_media_map(map: &Map<String, Value>) -> bool {
         let has_media_type = matches!(
-            value.get("type").and_then(Value::as_str),
+            map.get("type").and_then(Value::as_str),
             Some("image" | "audio" | "video" | "document")
         );
-        if !has_media_type {
-            return false;
-        }
-        value
-            .get("data")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.chars().any(|c| !c.is_whitespace()))
-            || value
-                .get("uri")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.chars().any(|c| !c.is_whitespace()))
+        has_media_type
+            && has_nonblank_media_payload(
+                map.get("data").and_then(Value::as_str),
+                map.get("uri").and_then(Value::as_str),
+            )
     }
 
     fn emit_content(
@@ -436,24 +435,24 @@ fn joined_text<const INCLUDE_NON_TEXT: bool>(input: &InteractionsInput) -> Strin
         }
         match value {
             Value::Object(map) => {
-                if is_media_object(value) {
+                if is_media_map(map) {
                     emit_content(
                         buffer,
                         emitted,
                         markers,
-                        MarkedContent::ResultMedia { tag, value },
+                        MarkedContent::ResultMedia { tag, fields: map },
                     );
                 } else if let Some(Value::Array(items)) = map.get("items") {
                     for item in items {
                         if *markers >= PART_MARKERS_A_REQUEST {
                             break;
                         }
-                        if is_media_object(item) {
+                        if let Some(fields) = item.as_object().filter(|m| is_media_map(m)) {
                             emit_content(
                                 buffer,
                                 emitted,
                                 markers,
-                                MarkedContent::ResultMedia { tag, value: item },
+                                MarkedContent::ResultMedia { tag, fields },
                             );
                         }
                     }
@@ -464,12 +463,12 @@ fn joined_text<const INCLUDE_NON_TEXT: bool>(input: &InteractionsInput) -> Strin
                     if *markers >= PART_MARKERS_A_REQUEST {
                         break;
                     }
-                    if is_media_object(item) {
+                    if let Some(fields) = item.as_object().filter(|m| is_media_map(m)) {
                         emit_content(
                             buffer,
                             emitted,
                             markers,
-                            MarkedContent::ResultMedia { tag, value: item },
+                            MarkedContent::ResultMedia { tag, fields },
                         );
                     }
                 }
@@ -573,6 +572,9 @@ fn joined_text<const INCLUDE_NON_TEXT: bool>(input: &InteractionsInput) -> Strin
                         resolution,
                     } = item
                     {
+                        if !has_nonblank_media_payload(data.as_deref(), uri.as_deref()) {
+                            continue;
+                        }
                         emit_content(
                             buffer,
                             emitted,
@@ -738,8 +740,17 @@ fn push_content_marker(buffer: &mut String, content: MarkedContent<'_>, sep: boo
             }
             fold_media_payload(state, uri, data, &mut budget)
         }
-        MarkedContent::ResultMedia { tag, value } => {
-            fold_value(fnv1a(FNV_OFFSET, tag), value, &mut budget)
+        MarkedContent::ResultMedia { tag, fields } => {
+            let mut state = fnv1a(FNV_OFFSET, tag);
+            if let Some(kind) = fields.get("type").and_then(Value::as_str) {
+                state = fold_capped(fnv1a(state, b"type"), kind, &mut budget, 32);
+            }
+            // Cap auxiliary metadata so many or oversized extra fields cannot
+            // starve the primary uri/data payload that follows.
+            state = fold_result_media_metadata(state, fields, &mut budget);
+            let uri = fields.get("uri").and_then(Value::as_str);
+            let data = fields.get("data").and_then(Value::as_str);
+            fold_media_payload(state, uri, data, &mut budget)
         }
     };
     buffer.reserve(usize::from(sep) + PART_MARKER_WIDTH);
@@ -774,6 +785,37 @@ fn fold_resolution(state: u64, resolution: Option<&MediaResolution>) -> u64 {
         MediaResolution::UltraHigh => 4,
     };
     fnv1a(fnv1a(state, b"res"), &[tag])
+}
+
+fn fold_result_media_metadata(state: u64, fields: &Map<String, Value>, budget: &mut usize) -> u64 {
+    const MAX_META_BUDGET: usize = 256;
+    let is_extra = |key: &str| !matches!(key, "type" | "uri" | "data");
+    let extra_count = fields.keys().filter(|k| is_extra(k)).count();
+    if extra_count == 0 {
+        return state;
+    }
+    let allowance = (*budget / 4).min(MAX_META_BUDGET);
+    let share = allowance / extra_count;
+    let mut members = [0u64; MAX_META_BUDGET / 8];
+    let mut read = 0;
+    if share >= 8 {
+        let mut left = 0;
+        for ((name, field), member) in fields.iter().filter(|(k, _)| is_extra(k)).zip(&mut members)
+        {
+            let mut own = share;
+            *member = fold_value(fold_sampled(FNV_OFFSET, name, &mut own), field, &mut own);
+            left += own;
+        }
+        *budget -= (extra_count * share).saturating_sub(left);
+        read = extra_count;
+    }
+    let members = members.get_mut(..read).unwrap_or_default();
+    members.sort_unstable();
+    let count = u64::try_from(extra_count).unwrap_or(u64::MAX);
+    members.iter().fold(
+        fnv1a(fnv1a(state, b"meta"), &count.to_le_bytes()),
+        |state, member| fnv1a(state, &member.to_le_bytes()),
+    )
 }
 
 fn fold_media_payload(
@@ -3203,6 +3245,20 @@ mod tests {
                 items_req(serde_json::json!({"type": "audio", "uri": "u1"})).routing_text(),
                 items_req(serde_json::json!({"type": "audio", "uri": "u2"})).routing_text()
             );
+            assert_ne!(
+                items_req(
+                    serde_json::json!({"type": "audio", "uri": "u1", "mime_type": "audio/wav"})
+                )
+                .routing_text(),
+                items_req(
+                    serde_json::json!({"type": "audio", "uri": "u1", "mime_type": "audio/mp3"})
+                )
+                .routing_text()
+            );
+            assert_ne!(
+                items_req(serde_json::json!({"type": "image", "uri": "u1"})).routing_text(),
+                items_req(serde_json::json!({"type": "document", "uri": "u1"})).routing_text()
+            );
         }
 
         // 32-marker cap: 32nd image still parts two keys, 33rd does not, and
@@ -3287,5 +3343,85 @@ mod tests {
             with_noise_and_real_a.routing_text(),
             with_noise_and_real_b.routing_text()
         );
+
+        // Payloadless thought-summary images must not consume marker slots and hide
+        // later real media, while non-blank thought images still emit markers.
+        let empty_thought_images: Vec<Value> = (0..40)
+            .map(|i| {
+                if i % 2 == 0 {
+                    serde_json::json!({"type": "image"})
+                } else {
+                    serde_json::json!({"type": "image", "uri": "  ", "data": "\t"})
+                }
+            })
+            .collect();
+        let thought_noise_a = make(serde_json::json!([
+            {"type": "thought", "summary": empty_thought_images},
+            img_uri("https://example.com/after-thought-a.png")
+        ]));
+        let thought_noise_b = make(serde_json::json!([
+            {"type": "thought", "summary": empty_thought_images},
+            img_uri("https://example.com/after-thought-b.png")
+        ]));
+        assert_eq!(thought_noise_a.routing_text().len(), 256);
+        assert_ne!(
+            thought_noise_a.routing_text(),
+            thought_noise_b.routing_text()
+        );
+
+        // Tool-result media with many or oversized extra fields still reserves
+        // digest budget for its primary uri/data payload.
+        let mut bloated_a = Map::new();
+        bloated_a.insert("type".to_string(), serde_json::json!("image"));
+        bloated_a.insert(
+            "uri".to_string(),
+            serde_json::json!("https://example.com/tool-a.png"),
+        );
+        for i in 0..126 {
+            bloated_a.insert(format!("extra_{i:03}"), serde_json::json!(i));
+        }
+        let mut bloated_b = bloated_a.clone();
+        bloated_b.insert(
+            "uri".to_string(),
+            serde_json::json!("https://example.com/tool-b.png"),
+        );
+        for kind in ["function_result", "mcp_server_tool_result"] {
+            assert_ne!(
+                make(serde_json::json!({
+                    "type": kind,
+                    "call_id": "c1",
+                    "result": Value::Object(bloated_a.clone())
+                }))
+                .routing_text(),
+                make(serde_json::json!({
+                    "type": kind,
+                    "call_id": "c1",
+                    "result": Value::Object(bloated_b.clone())
+                }))
+                .routing_text()
+            );
+            assert_ne!(
+                make(serde_json::json!({
+                    "type": kind,
+                    "call_id": "c1",
+                    "result": {
+                        "type": "image",
+                        "caption": "x".repeat(4000),
+                        "data": payload_base
+                    }
+                }))
+                .routing_text(),
+                make(serde_json::json!({
+                    "type": kind,
+                    "call_id": "c1",
+                    "result": {
+                        "type": "image",
+                        "caption": "x".repeat(4000),
+                        "data": payload_tail
+                    }
+                }))
+                .routing_text()
+            );
+        }
     }
 }
