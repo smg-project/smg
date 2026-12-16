@@ -1073,7 +1073,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
 
         async for batch in subscribe_kv_events(
             self._kv_events_config,
-            self.server_args,
+            resolved_server_args(self.server_args),
             request.start_sequence_number,
             context,
             load_source=self._load_record,

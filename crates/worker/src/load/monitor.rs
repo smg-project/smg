@@ -735,17 +735,14 @@ impl PushedFile {
         }
     }
 
-    /// Whether any row in `load` matches a rank on file whose latest sample is
-    /// still an unready `Some(0)` placeholder.
-    fn load_contains_placeholder(&self, load: &WorkerLoadResponse) -> bool {
-        load.loads.iter().any(|row| {
-            self.report
-                .loads
-                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
-                .ok()
-                .and_then(|i| self.samples.get(i))
-                .is_some_and(|sample| sample.pushed_placeholder)
-        })
+    /// The latest sample for a rank that has pushed at least once.
+    fn sample_for_rank(&self, rank: i32) -> Option<&RankSample> {
+        let i = self
+            .report
+            .loads
+            .binary_search_by_key(&rank, |r| r.dp_rank)
+            .ok()?;
+        self.samples.get(i)
     }
 
     /// Count distinct ranks present in either `load` or `self.report`.
@@ -1543,17 +1540,17 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Keep `dp_rank_count` at or above the rows the file carried into the poll,
-    /// any learned unpinned per-rank width (already updated by `lay_polled` on
-    /// confirmed shrinks), `load.loads.len() + 1` when an outgoing row is still
-    /// a `Some(0)` placeholder, and the distinct union of retained and returned
-    /// ranks on unverified polls that cannot establish membership.
+    /// Floor the merged count at the expanded row count, retained rows, learned
+    /// width (including fallback unions) and widest outstanding push. An outgoing
+    /// placeholder needs one more than the row count to keep the report partial.
+    /// That extra slot is temporary and never becomes a learned rank.
     fn floor_rank_count(
         &self,
         worker: &Arc<dyn Worker>,
         file: Option<&PushedFile>,
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
+        poll_unverified: bool,
     ) {
         let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
         let mut min_count = if load.loads.len() > polled_rows {
@@ -1566,25 +1563,10 @@ impl<G: Generation> WorkerMonitor<G> {
             && carries_per_rank_telemetry(is_grpc, load)
         {
             let learned = match file {
-                Some(file) => {
-                    let pushed_floor = if file.load_contains_placeholder(load) {
-                        file.advertised_pushed_dp_ranks()
-                            .max(load.loads.len().saturating_add(1))
-                    } else {
-                        file.advertised_pushed_dp_ranks()
-                    };
-                    let unverified_union = if load.verified_dp_rank_count().is_none()
-                        && !confirms_complete_ranks(load)
-                    {
-                        file.union_rank_count(load)
-                    } else {
-                        0
-                    };
-                    file.expected_dp_ranks
-                        .max(pushed_floor)
-                        .max(file.report.loads.len())
-                        .max(unverified_union)
-                }
+                Some(file) => file
+                    .expected_dp_ranks
+                    .max(file.advertised_pushed_dp_ranks())
+                    .max(file.report.loads.len()),
                 None => self
                     .polled_dp_ranks
                     .lock()
@@ -1593,6 +1575,18 @@ impl<G: Generation> WorkerMonitor<G> {
                     .map_or(0, |(_, width)| *width),
             };
             min_count = min_count.max(learned);
+            // A servicer can zero-fill a cold rank before its first push.
+            // Check the original poll flag: replacing a different rank with a
+            // push invalidates verification of the merge, not of this idle row.
+            let placeholder = load.loads.iter().any(|row| {
+                match file.and_then(|f| f.sample_for_rank(row.dp_rank)) {
+                    Some(sample) => sample.pushed_placeholder,
+                    None => is_grpc && poll_unverified && !row_has_engine_activity(row),
+                }
+            });
+            if placeholder {
+                min_count = min_count.max(load.loads.len().saturating_add(1));
+            }
         }
         if min_count > 0 {
             let floor = i32::try_from(min_count).unwrap_or(i32::MAX);
@@ -1658,7 +1652,8 @@ impl<G: Generation> WorkerMonitor<G> {
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let clear_pushed_width = !stale_version && width.complete;
-        let clear_pushed_placeholder = !stale_version && load.verified_dp_rank_count().is_some();
+        let verified = load.verified_dp_rank_count().is_some();
+        let clear_pushed_placeholder = !stale_version && verified;
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
@@ -1725,7 +1720,24 @@ impl<G: Generation> WorkerMonitor<G> {
         } else if !stale_version && (width.complete || departed) {
             width.declared.max(width.polled).max(retained)
         } else {
-            file.expected_dp_ranks.max(width.polled).max(width.declared)
+            // A same-rank push replaces a reading but preserves the poll's
+            // membership. Otherwise remember distinct ranks across fallback
+            // polls, even when the next answer omits a poll-only rank.
+            let membership_verified = verified && load.loads.len() == listed;
+            let union = if !membership_verified
+                && !width.complete
+                && carries_per_rank_telemetry(
+                    *file.pusher.connection_mode() == ConnectionMode::Grpc,
+                    load,
+                ) {
+                file.union_rank_count(load)
+            } else {
+                0
+            };
+            file.expected_dp_ranks
+                .max(width.polled)
+                .max(width.declared)
+                .max(union)
         };
         let pushed_floor = file.pushed_dp_ranks(retained);
         let report = &mut file.report;
@@ -2013,6 +2025,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 load.sampled_at = Some(received);
                 if ranks {
                     let polled_rows = load.loads.len();
+                    let poll_unverified = load.dp_rank_count_unverified;
                     match file.as_deref_mut() {
                         Some(file) => {
                             merged = self.lay_polled(
@@ -2029,7 +2042,13 @@ impl<G: Generation> WorkerMonitor<G> {
                         None => self.note_polled_width(worker, load),
                     }
                     if !load.loads.is_empty() {
-                        self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                        self.floor_rank_count(
+                            worker,
+                            file.as_deref(),
+                            load,
+                            polled_rows,
+                            poll_unverified,
+                        );
                     }
                 }
             } else {
@@ -2895,23 +2914,6 @@ impl<G: Generation> WorkerMonitor<G> {
         response
     }
 
-    /// Preserve an empty unpinned engine response's positive `dp_rank_count`
-    /// when `for_dp_rank(None)` yields `None`, avoiding false rank retractions.
-    fn scoped_report(
-        report: Option<WorkerLoadResponse>,
-        dp_rank: Option<usize>,
-        empty_count: i32,
-    ) -> WorkerLoadResponse {
-        match report {
-            Some(report) => report,
-            None if dp_rank.is_none() && empty_count > 0 => WorkerLoadResponse {
-                dp_rank_count: empty_count,
-                ..Default::default()
-            },
-            None => WorkerLoadResponse::default(),
-        }
-    }
-
     /// A native answer as one worker's report. An engine's is scoped to the
     /// worker's DP rank, if any: a missing rank is unavailable, not a reason
     /// to substitute the backend-wide Prometheus average. A gateway's fleet
@@ -2922,14 +2924,7 @@ impl<G: Generation> WorkerMonitor<G> {
         dp_rank: Option<usize>,
     ) -> WorkerLoadResponse {
         match path {
-            NativeLoadsPath::Engine => {
-                let empty_count = if load.loads.is_empty() {
-                    load.dp_rank_count
-                } else {
-                    0
-                };
-                Self::scoped_report(load.for_dp_rank(dp_rank), dp_rank, empty_count)
-            }
+            NativeLoadsPath::Engine => load.for_dp_rank(dp_rank).unwrap_or_default(),
             NativeLoadsPath::Gateway => load,
         }
     }
@@ -2945,25 +2940,12 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some((last, ahead)) = members.split_last() else {
             return;
         };
-        let empty_count = if answer.loads.is_empty() {
-            answer.dp_rank_count
-        } else {
-            0
-        };
         for member in ahead {
-            let dp_rank = member.dp_rank();
-            reports.push(Some(Self::scoped_report(
-                Self::copy_for_dp_rank(&answer, dp_rank),
-                dp_rank,
-                empty_count,
-            )));
+            reports.push(Some(
+                Self::copy_for_dp_rank(&answer, member.dp_rank()).unwrap_or_default(),
+            ));
         }
-        let last_rank = last.dp_rank();
-        reports.push(Some(Self::scoped_report(
-            answer.for_dp_rank(last_rank),
-            last_rank,
-            empty_count,
-        )));
+        reports.push(Some(answer.for_dp_rank(last.dp_rank()).unwrap_or_default()));
     }
 
     /// [`WorkerLoadResponse::for_dp_rank`] of a copy, for a member that
@@ -2979,7 +2961,6 @@ impl<G: Generation> WorkerMonitor<G> {
         if !answer.ranks_are_dp_ranks() {
             return None;
         }
-        let rows_untrusted = answer.rows_are_untrusted();
         let rank = i32::try_from(rank).ok()?;
         let mut of_rank = answer.loads.iter().filter(|load| load.dp_rank == rank);
         let mut loads = vec![of_rank.next()?.clone()];
@@ -2989,7 +2970,7 @@ impl<G: Generation> WorkerMonitor<G> {
             timestamp: answer.timestamp.clone(),
             version: answer.version.clone(),
             dp_rank_count: 1,
-            dp_rank_count_unverified: rows_untrusted || !single_unique,
+            dp_rank_count_unverified: answer.dp_rank_count_unverified || !single_unique,
             loads,
             aggregate: None,
             sampled_at: answer.sampled_at,
@@ -5599,6 +5580,29 @@ mod native_loads_tests {
             None,
             "native HTTP JSON response without wire verification must stay unverified"
         );
+
+        let connector = Arc::new(SourceConnector::default());
+        let members = [
+            hosted_worker(&stub.url, &connector, Some((0, 2))),
+            hosted_worker(&stub.url, &connector, Some((1, 2))),
+        ];
+        // Neither a copied nor a moved row gains verification when its sibling is missing.
+        for keep in [None, Some(0), Some(1)] {
+            let mut answer = native.clone();
+            answer
+                .loads
+                .retain(|r| keep.is_none_or(|rank| r.dp_rank == rank));
+            let mut reports = Vec::new();
+            WorkerMonitor::scope_to_members(&mut reports, &members, answer);
+            for (rank, report) in [0, 1].into_iter().zip(reports) {
+                let scoped = report.unwrap();
+                assert_eq!(
+                    scoped.loads.len(),
+                    usize::from(keep.is_none_or(|r| r == rank))
+                );
+                assert_eq!(scoped.verified_dp_rank_count(), None);
+            }
+        }
     }
 
     /// The rank workers of one engine share one call of their source: the
@@ -9070,6 +9074,88 @@ mod native_loads_tests {
             (2, 2, true),
             "rank 1's real poll activity cleared its placeholder so rank 0's Some(2) push publishes 2/2"
         );
+    }
+
+    /// A verified poll establishes membership even if a push updates one reading.
+    #[tokio::test]
+    async fn same_rank_push_preserves_verified_poll_membership() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let w = reg_worker(&reg, "grpc://same-rank.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+        });
+        let asked = Instant::now();
+        let record = |width| crate::common_proto::EngineLoad {
+            dp_rank_count: Some(width),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&w, 3, &record(0), asked - Duration::from_secs(1));
+        mon.flush_pushed();
+        mon.apply_pushed_load(&w, 0, &record(2), asked + Duration::from_millis(1));
+        let mut engine = [(w, Some(dp_poll(2, &[0, 1], 0)))];
+        mon.reconcile_engine(&mut engine, asked);
+        let load = engine[0].1.as_ref().unwrap();
+        assert_eq!(shape(load), (2, 2, true));
+        assert_eq!(load.verified_dp_rank_count(), None);
+    }
+
+    /// Unprofiled fallback polls cannot prove that a previously seen rank left.
+    #[tokio::test]
+    async fn alternating_fallback_polls_retain_the_union_until_a_complete_poll() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let w = reg_worker(&reg, "grpc://alternating.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+        });
+        let at = Instant::now();
+        let placeholder = crate::common_proto::EngineLoad {
+            dp_rank_count: Some(0),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&w, 1, &placeholder, at);
+        mon.flush_pushed();
+        for rank in [0, 1] {
+            let mut poll = dp_poll(1, &[rank], 0);
+            poll.dp_rank_count_unverified = true;
+            poll.loads[0].num_running_reqs = 1;
+            let mut engine = [(Arc::clone(&w), Some(poll))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            assert_eq!(
+                shape(engine[0].1.as_ref().unwrap()),
+                (1, 2, false),
+                "rank {rank}"
+            );
+        }
+        let mut engine = [(w, Some(dp_poll(1, &[1], 1000)))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(2));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (1, 1, true));
+    }
+
+    /// A cold rank may have no push receipt when its first poll arrives.
+    #[tokio::test]
+    async fn unverified_idle_poll_only_rank_keeps_a_mixed_poll_partial() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        for pushed in [true, false] {
+            let w = reg_worker(&reg, &format!("grpc://mixed-{pushed}.invalid:50051"), |b| {
+                b.connection_mode(ConnectionMode::Grpc)
+            });
+            if pushed {
+                let placeholder = crate::common_proto::EngineLoad {
+                    dp_rank_count: Some(0),
+                    ..Default::default()
+                };
+                mon.apply_pushed_load(&w, 0, &placeholder, at);
+                mon.flush_pushed();
+            }
+            let mut poll = dp_poll(2, &[0, 1], 1000);
+            poll.dp_rank_count_unverified = true;
+            poll.loads[0].num_running_reqs = 3;
+            let mut engine = [(Arc::clone(&w), Some(poll))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 3, false));
+            let mut verified = [(w, Some(dp_poll(2, &[0, 1], 1000)))];
+            mon.reconcile_engine(&mut verified, at + Duration::from_secs(2));
+            assert_eq!(shape(verified[0].1.as_ref().unwrap()), (2, 2, true));
+        }
     }
 
     #[tokio::test]
