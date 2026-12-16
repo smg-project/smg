@@ -338,7 +338,7 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let base_tokenizer = match load_from_source(
+    let local_err = match load_from_source(
         source,
         chat_template,
         trust_remote_code,
@@ -346,32 +346,65 @@ async fn load_tokenizer(
     )
     .await
     {
-        Ok(tok) => tok,
+        Ok(tokenizer) => return Ok(with_optional_cache(tokenizer, cache_cfg)),
         Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
             return Err(error.to_string())
         }
-        // A checkpoint the choice refuses is refused in a worker's bundle of
-        // it too: no fallback, and the step does not retry it.
-        Err(error) if error.is::<ChatRendererRefused>() => return Err(error.to_string()),
-        Err(local_err) => {
-            debug!(
-                    "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-                    source, local_err
-                );
-
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                .await
-                .map_err(|worker_err| fallback_failure(&local_err, worker_err))?
-        }
+        Err(error) => error,
     };
+    // One list of the model's workers decides whether a refusal stands and is
+    // the list the fetch tries, so a worker that leaves in between cannot turn
+    // the refusal into a failed fetch of no worker.
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let base_tokenizer = workers_after_local(source, local_err, workers, |workers| {
+        fetch_tokenizer_from_worker(app_context, workers, tokenizer_id, model_id, chat_template)
+    })
+    .await?;
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
-/// The failure of a load that fell back to the workers: a worker's bundle
-/// the `--chat-renderer` choice refuses fails with the refusal alone, as a
-/// local refusal does, so the step does not retry it; any other failure
-/// names both attempts.
+/// After the local load failed with `local_err`, the tokenizer of the first
+/// of `workers` whose bundle installs (`fetch`). A local checkpoint the
+/// `--chat-renderer` choice refuses gives way to the workers' bundles too,
+/// rendered under the same choice: a worker exports the files it holds, so
+/// its bundle may carry what the local directory lacks (a chat template,
+/// under `template`). The refusal stands, typed so the step does not retry
+/// it, when `workers` is empty or every worker's bundle is refused as well
+/// ([`first_installed`]); beside a worker that failed for another reason the
+/// load fails naming both attempts ([`fallback_failure`]), and is retried.
+async fn workers_after_local<W, Fut>(
+    source: &str,
+    local_err: anyhow::Error,
+    workers: Vec<W>,
+    fetch: impl FnOnce(Vec<W>) -> Fut,
+) -> Result<Arc<dyn Tokenizer>, String>
+where
+    Fut: Future<Output = anyhow::Result<Arc<dyn Tokenizer>>>,
+{
+    if workers.is_empty() && local_err.is::<ChatRendererRefused>() {
+        return Err(local_err.to_string());
+    }
+    // A refusal is a configuration mismatch, and a worker's bundle replaces
+    // the source's files whole, so the operator hears of it.
+    if local_err.is::<ChatRendererRefused>() {
+        warn!(
+            "Local tokenizer source '{source}' refused ({local_err}); trying the gRPC workers' tokenizer bundles"
+        );
+    } else {
+        debug!(
+            "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
+            source, local_err
+        );
+    }
+    fetch(workers)
+        .await
+        .map_err(|worker_err| fallback_failure(&local_err, worker_err))
+}
+
+/// The failure of a load that fell back to the workers: workers whose every
+/// bundle the `--chat-renderer` choice refuses fail with the refusal alone,
+/// so the step does not retry it; any other failure names both attempts.
 fn fallback_failure(local_err: &anyhow::Error, worker_err: anyhow::Error) -> String {
     if worker_err.is::<ChatRendererRefused>() {
         return worker_err.to_string();
@@ -560,14 +593,15 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// The tokenizer of the first of `workers` (the model's, from
+/// [`tokenizer_workers`]) whose bundle installs.
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
+    workers: Vec<Arc<dyn Worker>>,
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
-
     if workers.is_empty() {
         return Err(anyhow::anyhow!(
             "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
@@ -779,7 +813,8 @@ fn select_chat_renderer(
 }
 
 /// The operator's `--chat-renderer` refused for a checkpoint: a configuration
-/// error that no other source of the same checkpoint and no retry can mend.
+/// error that no retry can mend, though another source of the checkpoint (a
+/// worker's bundle) may carry what this one lacks.
 #[derive(Debug, thiserror::Error)]
 #[error("--chat-renderer {chat_renderer}: {reason}")]
 struct ChatRendererRefused {
