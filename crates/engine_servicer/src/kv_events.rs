@@ -1443,10 +1443,7 @@ impl KvEventRelay {
         let snapshot_permits = Arc::new(Semaphore::new(
             config.snapshot_streams.clamp(1, Semaphore::MAX_PERMITS),
         ));
-        let snapshot_pacer = Arc::new(SnapshotPacer {
-            rate: config.snapshot_rate,
-            clock: parking_lot::Mutex::new(None),
-        });
+        let snapshot_pacer = Arc::new(SnapshotPacer::new(config.snapshot_rate));
         Arc::new(Self {
             shared: Arc::new(parking_lot::Mutex::new(Shared {
                 ranks,
@@ -2310,37 +2307,91 @@ fn ceil_ms(duration: Duration) -> u64 {
 
 /// A relay's snapshot send clock, shared by its streams: `rate` bytes per
 /// second (0: unpaced), at most [`SNAPSHOT_BURST`] ahead of it.
+///
+/// The clock is not a running counter: it is derived from the slots still
+/// held, as the later of now and the last held slot's end. A slot is held
+/// from its reservation until its end has passed (sent or not) or its
+/// bytes are refunded, whichever comes first. So a new slot never starts
+/// inside one still held, even one whose stream sleeps on it; the clock
+/// never runs past the held slots; and refunds in any order leave nothing
+/// behind: once every held slot is refunded, the next starts now. A slot
+/// refunded with held slots after it leaves a hole that is spent only
+/// until those end.
 struct SnapshotPacer {
     rate: u64,
-    clock: parking_lot::Mutex<Option<Instant>>,
+    slots: parking_lot::Mutex<PacerSlots>,
+}
+
+/// The slots a [`SnapshotPacer`] holds, by reservation number. Each new slot
+/// starts at or after the end of every slot held, so their ends rise with
+/// their numbers and the last one ends last.
+#[derive(Default)]
+struct PacerSlots {
+    next: u64,
+    held: BTreeMap<u64, Instant>,
+}
+
+impl PacerSlots {
+    /// Let go of the slots whose end has passed by `now`.
+    fn expire(&mut self, now: Instant) {
+        while let Some(entry) = self.held.first_entry() {
+            if *entry.get() > now {
+                break;
+            }
+            entry.remove();
+        }
+    }
+
+    /// Where the next slot starts, asked at `now`: an idle clock banks no
+    /// credit.
+    fn clock(&self, now: Instant) -> Instant {
+        self.held
+            .last_key_value()
+            .map_or(now, |(_, end)| (*end).max(now))
+    }
 }
 
 impl SnapshotPacer {
+    fn new(rate: u64) -> Self {
+        Self {
+            rate,
+            slots: parking_lot::Mutex::new(PacerSlots::default()),
+        }
+    }
+
     /// How long `bytes` wait before they go out, asked at `now`.
     #[cfg(test)]
     fn delay_at(&self, bytes: usize, now: Instant) -> Duration {
         self.reserve_at(bytes, now).delay
     }
 
-    /// Time on the clock for `bytes`, asked at `now`: how long they wait,
-    /// and the slot they hold on it, for a [`PacerRefund`].
+    /// A slot on the clock for `bytes`, asked at `now`: how long they wait,
+    /// and the slot, for a [`PacerRefund`].
     fn reserve_at(&self, bytes: usize, now: Instant) -> Reservation {
         if self.rate == 0 {
             return Reservation {
+                id: None,
                 delay: Duration::ZERO,
+                #[cfg(test)]
                 start: now,
+                #[cfg(test)]
                 end: now,
             };
         }
         let span = self.span(bytes);
-        let mut clock = self.clock.lock();
-        // An idle clock banks no credit: the send starts now.
-        let start = clock.map_or(now, |at| at.max(now));
+        let mut slots = self.slots.lock();
+        slots.expire(now);
+        let start = slots.clock(now);
         let end = start + span;
-        *clock = Some(end);
+        slots.next += 1;
+        let id = slots.next;
+        slots.held.insert(id, end);
         Reservation {
+            id: Some(id),
             delay: end.saturating_duration_since(now + SNAPSHOT_BURST),
+            #[cfg(test)]
             start,
+            #[cfg(test)]
             end,
         }
     }
@@ -2350,39 +2401,39 @@ impl SnapshotPacer {
         Duration::from_secs_f64(bytes as f64 / self.rate as f64)
     }
 
-    /// Give `reservation`'s slot back to the clock, its bytes never sent,
-    /// if it is still the last slot on it; else keep the clock as it is.
-    ///
-    /// A stream asleep on its delay keeps its wake time whatever the clock
-    /// does later, so every slot reserved after this one is fixed where it
-    /// was given. Moving the clock back for a slot with others after it
-    /// would place the next bytes on top of theirs; that slot stays spent
-    /// instead, at most one chunk's span on the slow side, not carried
-    /// forward. The last slot holds up nobody: the clock goes back to its
-    /// start (a start already past is the same as now to the next
-    /// reservation), and the slot before it becomes the last, so streams
-    /// that leave from the end of the clock give all of theirs back.
+    /// Let go of `reservation`'s slot: its bytes were never sent.
     fn refund(&self, reservation: &Reservation) {
-        let mut clock = self.clock.lock();
-        if *clock == Some(reservation.end) {
-            *clock = Some(reservation.start);
+        if let Some(id) = reservation.id {
+            self.slots.lock().held.remove(&id);
         }
+    }
+
+    /// Where the next slot would start at `now`.
+    #[cfg(test)]
+    fn clock_at(&self, now: Instant) -> Instant {
+        let mut slots = self.slots.lock();
+        slots.expire(now);
+        slots.clock(now)
     }
 }
 
 /// Bytes' slot on a [`SnapshotPacer`]'s clock.
 struct Reservation {
+    /// The slot's number; `None` unpaced.
+    id: Option<u64>,
     /// How long the bytes wait before they go out.
     delay: Duration,
     /// Where their send time at the rate starts on the clock.
+    #[cfg(test)]
     start: Instant,
     /// Where it ends.
+    #[cfg(test)]
     end: Instant,
 }
 
 /// A paced chunk's bytes, refunded to the pacer unless [`Self::sent`]: a
-/// stream dropped while its chunk waits, when no chunk was paced after it,
-/// leaves no debt to the others (see [`SnapshotPacer::refund`]).
+/// stream dropped while its chunk waits leaves no debt to the others (see
+/// [`SnapshotPacer`]).
 struct PacerRefund<'a> {
     pacer: &'a SnapshotPacer,
     reservation: Reservation,
@@ -2811,8 +2862,8 @@ impl Subscriber {
                             let delay = reservation.delay;
                             if !delay.is_zero() {
                                 // A stream dropped while it waits gives its
-                                // bytes' slot back to the pacer when no slot
-                                // follows it, and counts none of it as paced.
+                                // bytes' slot back to the pacer, and counts
+                                // none of it as paced.
                                 let refund = PacerRefund::new(&self.snapshot_pacer, reservation);
                                 let paced = tokio::time::sleep(delay);
                                 let waited = match permit.as_ref() {

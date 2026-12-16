@@ -3868,10 +3868,7 @@ async fn a_snapshot_is_paced_at_the_relays_rate() {
 #[test]
 fn the_pacer_spaces_bytes_past_one_burst_at_its_rate() {
     const RATE: u64 = 1 << 20;
-    let pacer = SnapshotPacer {
-        rate: RATE,
-        clock: parking_lot::Mutex::new(None),
-    };
+    let pacer = SnapshotPacer::new(RATE);
     let now = Instant::now();
     let burst_bytes = (RATE as f64 * SNAPSHOT_BURST.as_secs_f64()) as usize;
     assert_eq!(
@@ -3897,19 +3894,15 @@ fn the_pacer_spaces_bytes_past_one_burst_at_its_rate() {
     assert!(close(again, Duration::from_millis(1_500)), "{again:?}");
 }
 
-/// A refund gives a slot back only from the end of the clock: a slot
-/// with others after it, or one long past with a slot reserved on the
-/// clock since it went idle, gives nothing; the last slot gives back all
-/// of it, and the one before it becomes the last.
+/// A refunded slot is free at once when no held slot follows it; with held
+/// slots after it, it is spent only until they end. A slot whose end has
+/// passed holds up nobody, refunded or not.
 #[test]
-fn a_refund_gives_back_only_the_last_slot_on_the_clock() {
+fn a_refund_frees_its_slot_once_the_held_slots_after_it_end() {
     const RATE: u64 = 1 << 20;
     let close = |got: Duration, want: Duration| got.abs_diff(want) < Duration::from_millis(1);
     let start = Instant::now();
-    let pacer = SnapshotPacer {
-        rate: RATE,
-        clock: parking_lot::Mutex::new(None),
-    };
+    let pacer = SnapshotPacer::new(RATE);
     let first = pacer.reserve_at(RATE as usize, start);
     // The clock goes idle; another stream reserves a second's bytes on it.
     let later = start + Duration::from_secs(3);
@@ -3920,39 +3913,28 @@ fn a_refund_gives_back_only_the_last_slot_on_the_clock() {
         close(behind, Duration::from_secs(2) - SNAPSHOT_BURST),
         "a refund long past took the second stream's time: the next waits {behind:?}"
     );
-    let pacer = SnapshotPacer {
-        rate: RATE,
-        clock: parking_lot::Mutex::new(None),
-    };
+    let pacer = SnapshotPacer::new(RATE);
     let first = pacer.reserve_at(RATE as usize, start);
     let queued = pacer.reserve_at(RATE as usize, start);
-    // Not the last: nothing goes back.
     pacer.refund(&first);
     let quarter = start + Duration::from_millis(250);
-    let third = pacer.reserve_at(RATE as usize, quarter);
-    assert!(
-        close(third.delay, Duration::from_millis(2_750) - SNAPSHOT_BURST),
-        "{:?}",
-        third.delay
+    assert_eq!(
+        pacer.clock_at(quarter),
+        queued.end,
+        "the queued slot is still held"
     );
-    // From the end: the third, then the queued one, give all of theirs back.
-    pacer.refund(&third);
     pacer.refund(&queued);
-    let next = pacer.reserve_at(RATE as usize, quarter);
-    assert_eq!(next.start, queued.start, "the queued slot is free again");
+    assert_eq!(pacer.clock_at(quarter), quarter, "nothing is held");
 }
 
-/// Two chunks cancelled out of order give back no time a live reservation
-/// holds: A and B are one-second chunks reserved at 0, A is cancelled at
-/// 250 ms, C is reserved at 1.5 s, B is cancelled, then D is reserved. C and
-/// D (and C and the slot B held when C was reserved) do not overlap.
+/// Two chunks cancelled out of order give back no time a held slot has: A
+/// and B are one-second chunks reserved at 0, A is cancelled at 250 ms, C
+/// is reserved at 1.5 s, B is cancelled, then D is reserved. C does not
+/// start inside B, held when C was reserved, and D does not start inside C.
 #[test]
 fn refunds_out_of_order_never_give_back_a_live_reservations_time() {
     const RATE: u64 = 1 << 20;
-    let pacer = SnapshotPacer {
-        rate: RATE,
-        clock: parking_lot::Mutex::new(None),
-    };
+    let pacer = SnapshotPacer::new(RATE);
     let zero = Instant::now();
     let at = |ms: u64| zero + Duration::from_millis(ms);
     let a = pacer.reserve_at(RATE as usize, at(0));
@@ -3973,16 +3955,46 @@ fn refunds_out_of_order_never_give_back_a_live_reservations_time() {
     );
 }
 
+/// Streams that reserve and leave before sending, in reservation order or
+/// the other way round, leave no delay behind however often they do: with
+/// every slot refunded, the next starts now.
+#[test]
+fn cancelling_streams_in_any_order_leaves_no_delay_behind() {
+    const RATE: u64 = 1 << 20;
+    for in_order in [true, false] {
+        let pacer = SnapshotPacer::new(RATE);
+        let mut now = Instant::now();
+        for _ in 0..1_000 {
+            let a = pacer.reserve_at(RATE as usize, now);
+            let b = pacer.reserve_at(RATE as usize, now);
+            if in_order {
+                pacer.refund(&a);
+                pacer.refund(&b);
+            } else {
+                pacer.refund(&b);
+                pacer.refund(&a);
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!(
+            pacer.clock_at(now),
+            now,
+            "cancelled streams left the clock {:?} ahead (in order: {in_order})",
+            pacer.clock_at(now) - now
+        );
+        assert_eq!(pacer.delay_at(1, now), Duration::ZERO);
+    }
+}
+
 /// Reservations, sends and refunds in a pseudo-random order at
-/// nondecreasing instants: a new slot never starts before now, nor before
-/// the end of any slot that was not refunded.
+/// nondecreasing instants, checked against a model of the slots held (not
+/// refunded, end not yet passed): the clock is the later of now and the
+/// last held end, never more; so a new slot never starts inside a held
+/// one, and with nothing held the next slot starts now.
 #[test]
 fn no_refund_order_lets_a_slot_overlap_a_kept_one() {
     const RATE: u64 = 1 << 20;
-    let pacer = SnapshotPacer {
-        rate: RATE,
-        clock: parking_lot::Mutex::new(None),
-    };
+    let pacer = SnapshotPacer::new(RATE);
     let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
     let mut next = move |below: u64| {
         seed = seed
@@ -3991,44 +4003,51 @@ fn no_refund_order_lets_a_slot_overlap_a_kept_one() {
         (seed >> 33) % below
     };
     let mut now = Instant::now();
-    // Slots kept (sent, or refused a refund) and slots still waiting.
-    let mut kept: Vec<Reservation> = Vec::new();
+    // Slots sent and slots still waiting, until their end passes.
+    let mut sent: Vec<Reservation> = Vec::new();
     let mut waiting: Vec<Reservation> = Vec::new();
-    for _ in 0..5_000 {
+    let mut emptied = 0;
+    for _ in 0..20_000 {
         now += Duration::from_millis(next(300));
-        match next(3) {
-            0 => {
+        sent.retain(|slot| slot.end > now);
+        let held_end = sent
+            .iter()
+            .chain(&waiting)
+            .map(|slot| slot.end)
+            .filter(|end| *end > now)
+            .max();
+        let clock = pacer.clock_at(now);
+        assert_eq!(clock, held_end.map_or(now, |end| end.max(now)));
+        if held_end.is_none() {
+            emptied += 1;
+        }
+        match next(4) {
+            0 | 1 => {
                 let bytes = 1 + next(2 * RATE) as usize;
                 let slot = pacer.reserve_at(bytes, now);
-                assert!(slot.start >= now);
-                for other in kept.iter().chain(&waiting) {
+                assert_eq!(slot.start, clock, "a new slot starts at the clock");
+                for other in sent.iter().chain(&waiting) {
                     assert!(
-                        slot.start >= other.end,
-                        "a new slot starts {:?} inside a kept one",
+                        slot.start >= other.end || other.end <= now,
+                        "a new slot starts {:?} inside a held one",
                         other.end - slot.start
                     );
                 }
                 waiting.push(slot);
             }
-            1 if !waiting.is_empty() => {
+            2 if !waiting.is_empty() => {
                 let index = next(waiting.len() as u64) as usize;
-                kept.push(waiting.swap_remove(index));
+                sent.push(waiting.swap_remove(index));
             }
             _ if !waiting.is_empty() => {
                 let index = next(waiting.len() as u64) as usize;
                 let slot = waiting.swap_remove(index);
-                let last = *pacer.clock.lock() == Some(slot.end);
                 pacer.refund(&slot);
-                if !last {
-                    // Refused: its slot stays spent.
-                    kept.push(slot);
-                }
             }
             _ => {}
         }
-        // Slots that ended before now can hold up nobody any more.
-        kept.retain(|slot| slot.end > now);
     }
+    assert!(emptied > 0, "the run never held nothing");
 }
 
 /// Time the pacer sat idle banks no credit past one burst: after a quiet spell the next bytes wait their rate.
@@ -4039,10 +4058,8 @@ fn an_idle_pacer_banks_no_credit_past_one_burst() {
     let quiet_since = now
         .checked_sub(Duration::from_secs(10))
         .expect("a clock ten seconds old");
-    let pacer = SnapshotPacer {
-        rate: RATE,
-        clock: parking_lot::Mutex::new(Some(quiet_since)),
-    };
+    let pacer = SnapshotPacer::new(RATE);
+    let _ = pacer.reserve_at(RATE as usize, quiet_since);
     let delay = pacer.delay_at(2 * RATE as usize, now);
     assert!(
         delay.abs_diff(Duration::from_secs(2) - SNAPSHOT_BURST) < Duration::from_millis(1),
