@@ -35,9 +35,9 @@ use crate::{
 /// into the request's model id before the response side reads it, so the
 /// served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
-/// a profile's reading of a version from the model name (DeepSeek V4 against
-/// V4.1) goes through the same record ([`served_under`]), so a request under
-/// an opaque alias of a versioned model is read as that model.
+/// a profile's reading of a version from the model name (Kimi K3, the Z.ai
+/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
+/// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
     /// profile, recorded so a request under the alias finds it in one step,
@@ -491,13 +491,13 @@ impl ProviderProfile {
     }
 
     /// Shape a chat request for an upstream server that renders the prompt
-    /// itself, the way the HTTP routers forward it: a field the gateway's own
-    /// renderer and the vendor's API read differently goes out as the vendor
-    /// reads it. DeepSeek V4.1's `medium` effort is the one such field (the
-    /// checkpoint template's level for the gateway's renderer, the vendor's
-    /// alias of `high` for an upstream; the table lives with the profile);
-    /// every other profile forwards the request [`Self::normalize_chat`]
-    /// produced as it is.
+    /// itself, the way the HTTP routers forward it: a field the vendor's API
+    /// reads through an alias goes out as the level it reads. DeepSeek's effort
+    /// names `minimal`, `medium`, `xhigh` and `ultra` are such fields (sent as
+    /// `low`, `high`, `high` and `max`, the levels every upstream knows; the
+    /// table lives with the profile), held to that reading here whatever path
+    /// the body took; every other profile forwards the request
+    /// [`Self::normalize_chat`] produced as it is.
     pub fn normalize_chat_for_upstream(self, req: &mut ChatCompletionRequest) {
         match self {
             ProviderProfile::DeepSeek => deepseek::alias_effort_for_upstream(req),
