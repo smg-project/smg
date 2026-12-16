@@ -2350,6 +2350,89 @@ mod tests {
         dir
     }
 
+    /// A Kimi-K3 checkpoint that carries a chat template renders with its
+    /// XTML encoder, with the encoder's answers (its native effort words),
+    /// not through the template.
+    #[test]
+    fn a_kimi_k3_checkpoint_with_a_chat_template_renders_with_its_encoder() {
+        let templated = write_minimal_tiktoken_dir(
+            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
+            Some(r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        assert_ne!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "[user]Hi",
+            "the XTML encoder renders the prompt"
+        );
+        assert!(!tokenizer.native_reasoning_effort_values().is_empty());
+    }
+
+    /// A Kimi-K2.5 checkpoint that carries a chat template keeps its tool
+    /// wrapping, which renders through the template.
+    #[test]
+    fn a_kimi_k25_checkpoint_with_a_chat_template_renders_through_it() {
+        let templated = write_minimal_tiktoken_dir(
+            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
+            Some(r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#),
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
+        assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        assert_eq!(
+            tokenizer
+                .apply_chat_template(&messages, ChatTemplateParams::default())
+                .unwrap(),
+            "[user]Hi"
+        );
+    }
+
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's `chat_template.json` beside it as its default (see
+    /// `ChatTemplateState::from_checkpoint`), a Kimi-K2.5 checkpoint's and
+    /// one of any other architecture alike: a request without tools renders
+    /// through the processor's template and one with tools through
+    /// `tool_use`.
+    #[test]
+    fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+        let k25 = r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#;
+        let tool_use_only = r#"{"chat_template": [{"name": "tool_use", "template": "tool_use:{{ tools | length }}"}]}"#;
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        let tools =
+            [serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+        let with_tools = || ChatTemplateParams {
+            tools: Some(tools.as_slice()),
+            ..ChatTemplateParams::default()
+        };
+
+        for model_config in [Some(k25), None] {
+            let dir = write_minimal_tiktoken_dir(tool_use_only, model_config);
+            std::fs::write(
+                dir.path().join("chat_template.json"),
+                r#"{"chat_template": "processor:{{ messages[0]['content'] }}"}"#,
+            )
+            .unwrap();
+            let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, ChatTemplateParams::default())
+                    .unwrap(),
+                "processor:Hi",
+                "{model_config:?}"
+            );
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, with_tools())
+                    .unwrap(),
+                "tool_use:1",
+                "{model_config:?}"
+            );
+        }
+    }
+
     /// The tiktoken loader reads a configuration's named templates the same
     /// way: `default` for a plain request, `tool_use` for one that declares
     /// tools; a template file stands alone for both.

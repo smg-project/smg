@@ -2479,7 +2479,8 @@ mod avx2 {
     }
 
     /// [`h_split_fours`] over windows of `G` groups of four taps; `0` loops
-    /// over `split.pairs / 2` groups ([`split_two_rows`]). Outputs `0..near`
+    /// over each output's own `n.div_ceil(4)` groups ([`split_two_rows`]),
+    /// skipping the zero groups an edge window is padded with. Outputs `0..near`
     /// read both rows by [`SplitTaps`]' `fours` under one bounds test per four
     /// outputs; `near..fours`, and every four when `G == 0`, test each window
     /// by itself.
@@ -2570,14 +2571,19 @@ mod avx2 {
         {
             let mut rows = [_mm256_setzero_si256(); 4];
             for k in 0..4 {
-                let at = bounds[k].0 * C;
-                let (wa, wb) = (&row_a[at..at + reach], &row_b[at..at + reach]);
-                let t = &taps_four[k * stride..(k + 1) * stride];
-                rows[k] = if G == 0 {
-                    split_two_rows::<C>(wa, wb, t, shuffles, half, shift)
+                let (x0, n) = bounds[k];
+                let at = x0 * C;
+                if G == 0 {
+                    let g = n.div_ceil(4);
+                    let span = if g == 0 { 0 } else { 4 * C * (g - 1) + 16 };
+                    let (wa, wb) = (&row_a[at..at + span], &row_b[at..at + span]);
+                    let t = &taps_four[k * stride..k * stride + 4 * g];
+                    rows[k] = split_two_rows::<C>(wa, wb, t, shuffles, half, shift);
                 } else {
-                    split_two_rows_of::<C, G>(wa, wb, t, shuffles, half, shift)
-                };
+                    let (wa, wb) = (&row_a[at..at + reach], &row_b[at..at + reach]);
+                    let t = &taps_four[k * stride..(k + 1) * stride];
+                    rows[k] = split_two_rows_of::<C, G>(wa, wb, t, shuffles, half, shift);
+                }
             }
             let (bytes_a, bytes_b) = two_rows_of_four::<C>(rows);
             place_a = put_four::<C>(place_a, bytes_a);
@@ -2609,7 +2615,9 @@ mod avx2 {
 
     /// Shifted channel sums of one output across two rows over `G` groups of
     /// four split taps stored interleaved as `[h0, l0, h1, l1]` per group (low
-    /// half `window_a`, high half `window_b`).
+    /// half `window_a`, high half `window_b`). The group body is written out
+    /// here and not shared with [`split_group_madd`], so the fixed kernels of
+    /// one to six groups keep the code they compile to.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn split_two_rows_of<const C: usize, const G: usize>(
@@ -2640,34 +2648,100 @@ mod avx2 {
         recombined(sum_hi, sum_lo, shift)
     }
 
+    /// One group of four split taps accumulated into `sum_hi` and `sum_lo`
+    /// across two rows (`a` low half, `b` high half).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_group_madd(
+        a: &[u8; 16],
+        b: &[u8; 16],
+        taps: &[i32; 4],
+        (first, second): (__m256i, __m256i),
+        sum_hi: &mut __m256i,
+        sum_lo: &mut __m256i,
+    ) {
+        let pixels = _mm256_set_m128i(load16(b), load16(a));
+        let p01 = _mm256_shuffle_epi8(pixels, first);
+        let p23 = _mm256_shuffle_epi8(pixels, second);
+        *sum_hi = _mm256_add_epi32(*sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(taps[0])));
+        *sum_lo = _mm256_add_epi32(*sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(taps[1])));
+        *sum_hi = _mm256_add_epi32(*sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(taps[2])));
+        *sum_lo = _mm256_add_epi32(*sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(taps[3])));
+    }
+
     /// Shifted channel sums of one output across two rows over interleaved
     /// split taps `[h0, l0, h1, l1]` whose group count is read from `taps`
-    /// (low half `window_a`, high half `window_b`).
+    /// (low half `window_a`, high half `window_b`). Each window holds exactly
+    /// the bytes its taps read (`4 * C * (groups - 1) + 16`): a longer window
+    /// would move the three-channel remainder off its groups. Four-channel
+    /// rows walk sixteen-byte chunks directly; three-channel rows walk 48-byte
+    /// chunks (four groups, sixteen pixels) so every sixteen-byte load sits at
+    /// a fixed offset inside its chunk with no per-group length check.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn split_two_rows<const C: usize>(
         window_a: &[u8],
         window_b: &[u8],
         taps: &[i32],
-        (first, second): (__m256i, __m256i),
+        shuffles: (__m256i, __m256i),
         half: __m256i,
         shift: __m128i,
     ) -> __m256i {
+        debug_assert!(
+            {
+                let span = (taps.len() / 4)
+                    .checked_sub(1)
+                    .map_or(0, |groups| 4 * C * groups + 16);
+                window_a.len() == span && window_b.len() == span
+            },
+            "split_two_rows reads windows sized to their taps"
+        );
         let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
-        for (group, &[h0, l0, h1, l1]) in taps.as_chunks::<4>().0.iter().enumerate() {
+        if C == 4 {
+            for ((a, b), t) in window_a
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(window_b.as_chunks::<16>().0)
+                .zip(taps.as_chunks::<4>().0)
+            {
+                split_group_madd(a, b, t, shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            return recombined(sum_hi, sum_lo, shift);
+        }
+        let shuffles_hi = (paired_shifted::<3>(0, 4), paired_shifted::<3>(1, 4));
+        let (a_quads, a_rem) = window_a.as_chunks::<48>();
+        let (b_quads, b_rem) = window_b.as_chunks::<48>();
+        let (t_quads, t_rem) = taps.as_chunks::<16>();
+        for ((a48, b48), t16) in a_quads.iter().zip(b_quads).zip(t_quads) {
+            let tg = t16.as_chunks::<4>().0;
+            if let (Some(a), Some(b)) = (a48.first_chunk::<16>(), b48.first_chunk::<16>()) {
+                split_group_madd(a, b, &tg[0], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[12..].first_chunk::<16>(), b48[12..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[1], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[24..].first_chunk::<16>(), b48[24..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[2], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[32..].first_chunk::<16>(), b48[32..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[3], shuffles_hi, &mut sum_hi, &mut sum_lo);
+            }
+        }
+        for (group, t) in t_rem.as_chunks::<4>().0.iter().enumerate() {
             let (Some(a), Some(b)) = (
-                window_a[group * 4 * C..].first_chunk::<16>(),
-                window_b[group * 4 * C..].first_chunk::<16>(),
+                a_rem[group * 12..].first_chunk::<16>(),
+                b_rem[group * 12..].first_chunk::<16>(),
             ) else {
                 break;
             };
-            let pixels = _mm256_set_m128i(load16(b), load16(a));
-            let p01 = _mm256_shuffle_epi8(pixels, first);
-            let p23 = _mm256_shuffle_epi8(pixels, second);
-            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(h0)));
-            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(l0)));
-            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(h1)));
-            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(l1)));
+            split_group_madd(a, b, t, shuffles, &mut sum_hi, &mut sum_lo);
         }
         recombined(sum_hi, sum_lo, shift)
     }
@@ -2844,10 +2918,17 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     fn paired<const C: usize>(pair: usize) -> __m256i {
+        paired_shifted::<C>(pair, 0)
+    }
+
+    /// [`paired`] starting at byte `offset` of the sixteen-byte load.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn paired_shifted<const C: usize>(pair: usize, offset: usize) -> __m256i {
         let mut b = [-1_i8; 16];
         for channel in 0..C {
-            b[4 * channel] = (2 * pair * C + channel) as i8;
-            b[4 * channel + 2] = ((2 * pair + 1) * C + channel) as i8;
+            b[4 * channel] = (offset + 2 * pair * C + channel) as i8;
+            b[4 * channel + 2] = (offset + (2 * pair + 1) * C + channel) as i8;
         }
         let half = _mm_setr_epi8(
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
@@ -5513,6 +5594,12 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     )
 }
 
+/// Whether [`resize_bicubic_torch_aa_squared`] serves a `w` x `h` RGB image at
+/// `out` x `out`.
+pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
+    cfg!(target_arch = "x86_64") && w != h && w.max(h) != out && out != 0 && w.min(h) != 0
+}
+
 /// [`expand_to_square`] of an RGB image followed by [`resize_bicubic_torch_aa`]
 /// to `out` x `out`, with the square never built. The width pass reads a row
 /// alone, so the padding above and below a wide image is one resampled row of
@@ -5526,11 +5613,11 @@ pub(crate) fn resize_bicubic_torch_aa_squared(
     background: Rgb<u8>,
     out: u32,
 ) -> Option<RgbImage> {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let (side, size) = (w.max(h), out as usize);
-    if !cfg!(target_arch = "x86_64") || w == h || side == size || size == 0 || w.min(h) == 0 {
+    if !squared_resize_serves(rgb.width(), rgb.height(), out) {
         return None;
     }
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (side, size) = (w.max(h), out as usize);
     // Both axes go from `side` to `out`: one kernel serves the two passes.
     let kernel = &FixedKernel::new(
         side,
@@ -8680,9 +8767,9 @@ mod tests {
             }
         }
 
-        // Group counts G = 1..=6, G = 7 (650->101), G = 12 (1150->101),
-        // 4000->336 Lanczos, empty `fours` (>28:1), narrow source (1 pixel
-        // wide), and upscale past row length.
+        // Group counts G = 1..=6, 7, 8, 12, 18, 24 and 40, 4000->336 Lanczos
+        // (18g), empty `fours` (>28:1), narrow source (1 pixel wide), and
+        // upscale past row length.
         let group_cases = [
             (1, 3, 7, 3),
             (37, 3, 61, 3),
@@ -8692,7 +8779,11 @@ mod tests {
             (450, 3, 101, 3),
             (550, 3, 101, 3),
             (650, 3, 101, 3),
+            (750, 3, 103, 3),
             (1150, 3, 101, 3),
+            (1750, 3, 101, 3),
+            (2350, 3, 101, 3),
+            (3950, 3, 101, 3),
             (4000, 3, 336, 3),
             (300, 3, 9, 3),
             (300, 1, 9, 1),
@@ -8812,7 +8903,7 @@ mod tests {
                     check_avx2_rows::<4>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
                 }
             }
-            for g in [1, 2, 3, 4, 5, 6, 7, 12] {
+            for g in [1, 2, 3, 4, 5, 6, 7, 8, 12, 18, 24, 40] {
                 assert!(
                     seen_groups.contains(&g),
                     "group count {g} missing from {seen_groups:?}"
@@ -8917,6 +9008,55 @@ mod tests {
                 );
             } else {
                 assert!(squared.is_none(), "{w}x{h}");
+            }
+        }
+    }
+
+    /// [`squared_resize_serves`] matches [`resize_bicubic_torch_aa_squared`]'s
+    /// `Option` outcome on zero-sized, square, wide, tall, and
+    /// longer-side-equal-to-`out` inputs across both x86-64 and portable
+    /// targets.
+    #[test]
+    fn squared_resize_serves_matches_squared_resize_outcome() {
+        // Pin every clause of `squared_resize_serves` individually so dropping
+        // any single condition fails even when `resize_bicubic_torch_aa_squared`
+        // shares the same predicate.
+        assert!(
+            !squared_resize_serves(4, 4, 8),
+            "square image is not served"
+        );
+        assert!(
+            !squared_resize_serves(8, 4, 8),
+            "wide image whose longer side equals out is not served"
+        );
+        assert!(
+            !squared_resize_serves(4, 8, 8),
+            "tall image whose longer side equals out is not served"
+        );
+        assert!(!squared_resize_serves(0, 4, 8), "zero width is not served");
+        assert!(!squared_resize_serves(4, 0, 8), "zero height is not served");
+        assert!(!squared_resize_serves(4, 8, 0), "zero out is not served");
+        assert_eq!(
+            squared_resize_serves(4, 6, 8),
+            cfg!(target_arch = "x86_64"),
+            "tall non-square positive image is served on x86-64 only"
+        );
+        assert_eq!(
+            squared_resize_serves(6, 4, 8),
+            cfg!(target_arch = "x86_64"),
+            "wide non-square positive image is served on x86-64 only"
+        );
+
+        let background = Rgb([122, 116, 104]);
+        let dims = [0u32, 1, 2, 3, 4, 7, 8];
+        for &w in &dims {
+            for &h in &dims {
+                let rgb = RgbImage::new(w, h);
+                for &out in &dims {
+                    let served = squared_resize_serves(w, h, out);
+                    let actual = resize_bicubic_torch_aa_squared(&rgb, background, out).is_some();
+                    assert_eq!(actual, served, "{w}x{h} -> {out}x{out}");
+                }
             }
         }
     }
