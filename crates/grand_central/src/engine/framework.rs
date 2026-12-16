@@ -4299,7 +4299,7 @@ fn score_side<const TOP: bool>(
 /// `set` is their list's key: with every row kept, the rotation's turn is
 /// taken by that key, with no read of the rows. A picker that narrowed the
 /// rows is asked for its `pick` as ever. Both whole forms take it
-/// ([`turn_whole`], [`score_side`]).
+/// ([`turn_whole`], [`Buffers::score_turned`]).
 #[inline(always)]
 fn turn_by_key<'a>(
     profile: &'a Profile,
