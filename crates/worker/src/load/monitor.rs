@@ -840,11 +840,13 @@ impl PushedFile {
     }
 
     /// Whether a row the current set has not named may be another frontend's:
-    /// the rows outnumber the set's width (any row, when it states none), or
-    /// the row last advertised another. Same width reads as the same
-    /// frontend, as on a reconnect to it.
+    /// the rows outnumber the set's width (any row, when it states none and
+    /// some row on file has stated one), or the row last advertised another.
+    /// Same width reads as the same frontend, as on a reconnect to it; a
+    /// servicer that never states a width gives nothing to tell frontends by.
     fn mixes_sets(&self) -> bool {
-        let outnumbered = self.samples.len() > self.set_width;
+        let outnumbered = self.samples.len() > self.set_width
+            && (self.set_width != 0 || self.advertised_pushed_dp_ranks() != 0);
         self.samples.iter().any(|sample| {
             sample.set != self.set
                 && (outnumbered
@@ -9255,7 +9257,7 @@ mod native_loads_tests {
         // `width` with a stream opening at each `OPEN`, ranks left, whether
         // the report lists every rank)
         #[rustfmt::skip]
-        let cases: [(&[i32], Option<u32>, &[i32], Option<u32>, &[i32], bool); 20] = [
+        let cases: [(&[i32], Option<u32>, &[i32], Option<u32>, &[i32], bool); 22] = [
             (&[2, 3], Some(2), &[OPEN, 0, 1], Some(2), &[0, 1], true),
             (&[2, 3], Some(0), &[0, 1], Some(2), &[0, 1], true),
             (&[2, 3], None, &[0, 1], Some(2), &[0, 1], true),
@@ -9276,6 +9278,8 @@ mod native_loads_tests {
             (&[0], Some(1), &[0, OPEN], None, &[0], true),
             (&[0], Some(1), &[OPEN, 1, OPEN, 0], None, &[0, 1], false),
             (&[0], Some(1), &[OPEN, 1, OPEN, 0, 1], None, &[0, 1], true),
+            (&[0, 1], None, &[OPEN, 1], None, &[0, 1], true),
+            (&[0, 1, 2, 3], None, &[OPEN, 3], None, &[0, 1, 2, 3], true),
         ];
         for (case, (before, old_width, after, width, left, whole)) in cases.into_iter().enumerate()
         {
