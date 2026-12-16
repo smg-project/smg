@@ -1331,17 +1331,18 @@ const PUNCT_OUTSIDE: &[(u32, Out)] = &[
     (0x2060, Out::Control),
 ];
 
-/// The property `UnigramEncoder::unit` states, for every code point of every
-/// static and map-checked candidate range: the library cuts it from a byte of
-/// ASCII on each side and from a character of the ranges on each side, and
-/// none of the newly admitted two-byte ranges is `Extended_Pictographic`.
-/// Under `first_bytes_map`, the library names each cluster of under six bytes
-/// by its first byte: `a c a` reads `<a>`, `c`'s first byte and `<a>`, three
-/// clusters; U+0600 `c c` reads U+0600's first byte and `c`'s; and for
-/// two-byte `c`, `c` ZWJ `c` reads two clusters (`<lead><lead>`, whereas an
-/// `Extended_Pictographic` joins all 7 bytes into one cluster and falls back
-/// to three `<lead><e2><lead>`). `OUTSIDE`, `TWO_BYTE_OUTSIDE`, and
-/// `PUNCT_OUTSIDE` name every code point just outside each range.
+/// The property [`Admitted`] states, for every code point of every static and
+/// map-checked candidate range: the library cuts it from a byte of ASCII on
+/// each side and from a character of the ranges on each side, and none of the
+/// newly admitted two-byte or General Punctuation ranges is
+/// `Extended_Pictographic`. Under `first_bytes_map`, the library names each
+/// cluster of under six bytes by its first byte: `a c a` reads `<a>`, `c`'s
+/// first byte and `<a>`, three clusters; U+0600 `c c` reads U+0600's first
+/// byte and `c`'s; and `\u{a9}\u{200d}{c}` (`©` + ZWJ = 5 bytes `<c2>`) reads
+/// `<c2><lead>` for ordinary code points whereas an `Extended_Pictographic`
+/// joins into a 7- or 8-byte cluster and falls back per character to
+/// `<c2><e2><lead>`. `OUTSIDE`, `TWO_BYTE_OUTSIDE`, and `PUNCT_OUTSIDE` name
+/// every code point just outside each range.
 #[test]
 fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
     let (_, map) = with_map(&first_bytes_map());
@@ -1369,8 +1370,8 @@ fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
                     );
                     if check_gb11 {
                         assert_eq!(
-                            map.normalize_string(&format!("{c}\u{200d}{c}")),
-                            format!("{}{}", name(c), name(c)),
+                            map.normalize_string(&format!("\u{a9}\u{200d}{c}")),
+                            format!("<c2>{}", name(c)),
                             "{c:?} is not Extended_Pictographic"
                         );
                     }
@@ -1414,8 +1415,8 @@ fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
                         assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut");
                         if check_gb11 {
                             assert_eq!(
-                                map.normalize_string(&format!("{c}\u{200d}{c}")),
-                                format!("{}<e2>{}", name(c), name(c)),
+                                map.normalize_string(&format!("\u{a9}\u{200d}{c}")),
+                                format!("<c2><e2>{}", name(c)),
                                 "{c:?} is Extended_Pictographic"
                             );
                         }
@@ -1431,7 +1432,7 @@ fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
         1_389
     );
     assert_eq!(
-        check_range_set(super::PUNCT_CANDIDATES, PUNCT_OUTSIDE, false),
+        check_range_set(super::PUNCT_CANDIDATES, PUNCT_OUTSIDE, true),
         71
     );
 }
@@ -1574,15 +1575,16 @@ fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
     assert_eq!(empty.taken(joined.as_bytes()), 12);
 }
 
-/// The byte-dispatched [`UnigramEncoder::unit`] used by both the scan and
-/// the prefix walk agrees with `ALONE`, `TWO_BYTE_CANDIDATES`, and
-/// `PUNCT_CANDIDATES` on every Unicode scalar value under an empty map, and
-/// `taken` agrees with `unit` on each.
+/// Both the test-only [`UnigramEncoder::unit`] predicate and the production
+/// inline dispatch inside [`UnigramEncoder::mapped`] agree with `ALONE`,
+/// `TWO_BYTE_CANDIDATES`, and `PUNCT_CANDIDATES` on every Unicode scalar value
+/// under an empty map, and `taken` agrees with both on each.
 #[test]
 fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
-    let (empty, _) = with_map(&json!(character_map(&[] as &[(&str, &str)])));
+    let (empty, map) = with_map(&json!(character_map(&[] as &[(&str, &str)])));
     let mut buf = [0u8; 4];
     let mut pair = String::with_capacity(8);
+    let mut out = String::new();
     for code in 0..=0x10_FFFFu32 {
         let Some(c) = char::from_u32(code) else {
             continue;
@@ -1605,14 +1607,22 @@ fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
             pair.clear();
             pair.push('\u{4e2d}');
             pair.push(c);
+            let want_taken = if admitted_non_ascii {
+                3 + c.len_utf8()
+            } else {
+                0
+            };
             assert_eq!(
                 empty.taken(pair.as_bytes()),
-                if admitted_non_ascii {
-                    3 + c.len_utf8()
-                } else {
-                    0
-                },
+                want_taken,
                 "after ideograph: U+{code:04X}"
+            );
+            super::TAKEN_BYTES.with(|count| count.set(0));
+            empty.normalized(&map, &pair, &mut out);
+            assert_eq!(
+                super::TAKEN_BYTES.with(Cell::get),
+                want_taken,
+                "mapped's own dispatch after ideograph: U+{code:04X}"
             );
         }
     }
@@ -2232,4 +2242,78 @@ fn map_rewriting_an_admitted_character_leaves_it_on_the_library_road() {
         got,
         map.normalize_string("   \u{200b}   \u{200d}   \u{a0}   \u{2026}")
     );
+}
+
+/// Corrupts the leaf replacement offset of `key` in a single-entry precompiled
+/// character map to `bad_offset` (past the replacement blob or mid-character).
+fn malformed_character_map(key: &str, replacement: &str, bad_offset: u32) -> Value {
+    let encoded = character_map(&[(key, replacement)]);
+    let mut raw = STANDARD.decode(encoded).expect("valid base64");
+    let unit = |buf: &[u8], pos: usize| -> usize {
+        u32::from_le_bytes(buf[4 + pos * 4..8 + pos * 4].try_into().expect("unit")) as usize
+    };
+    let mut pos = 0usize;
+    let u0 = unit(&raw, pos);
+    pos ^= (u0 >> 10) << ((u0 & (1 << 9)) >> 6);
+    for &c in key.as_bytes() {
+        pos ^= usize::from(c);
+        let u = unit(&raw, pos);
+        pos ^= (u >> 10) << ((u & (1 << 9)) >> 6);
+    }
+    let corrupted = (1u32 << 31) | bad_offset;
+    raw[4 + pos * 4..8 + pos * 4].copy_from_slice(&corrupted.to_le_bytes());
+    json!(STANDARD.encode(raw))
+}
+
+/// A malformed precompiled character map whose candidate replacement offset
+/// points past the replacement blob or inside a multi-byte UTF-8 character
+/// returns `Declined` at construction instead of panicking, so the tokenizer
+/// loads through the fallback path and encodes ASCII input identically to the
+/// library; valid maps agree with `Precompiled::transform` across every probe.
+#[test]
+fn malformed_precompiled_map_declines_and_falls_back_for_ascii() {
+    for (label, offset) in [("past blob", 999u32), ("mid character", 1u32)] {
+        let mut def = definition();
+        def["normalizer"]["precompiled_charsmap"] =
+            malformed_character_map("\u{e9}", "\u{4e2d}", offset);
+        let lib = library(&def);
+        assert!(
+            UnigramEncoder::from_tokenizer(&*lib).is_err(),
+            "{label}: malformed map must return Declined instead of panicking"
+        );
+        let tok = HuggingFaceTokenizer::from_tokenizer(lib.clone());
+        let got = tok.encode("a b", false).expect("fallback encodes ASCII");
+        let want = lib.encode("a b", false).expect("library encodes ASCII");
+        assert_eq!(got.token_ids(), want.get_ids(), "{label}: ASCII ids match");
+    }
+
+    // Checked `Charsmap::transform` agrees with `Precompiled::transform` on
+    // every ASCII byte and every candidate code point for valid maps.
+    for (name, charsmap) in compared_maps() {
+        let (_, map) = with_map(&charsmap);
+        let checked = super::Charsmap::from_precompiled(&map).expect("valid map parses");
+        let mut buf = [0u8; 4];
+        for byte in 0u8..128 {
+            let text: &str = char::from(byte).encode_utf8(&mut buf);
+            assert_eq!(
+                checked.transform(text).expect("valid ASCII"),
+                map.transform(text),
+                "{name}: ASCII {byte}"
+            );
+        }
+        for range in super::TWO_BYTE_CANDIDATES
+            .iter()
+            .chain(super::PUNCT_CANDIDATES.iter())
+        {
+            for code in range.clone() {
+                let c = char::from_u32(code).expect("scalar");
+                let text: &str = c.encode_utf8(&mut buf);
+                assert_eq!(
+                    checked.transform(text).expect("valid candidate"),
+                    map.transform(text),
+                    "{name}: U+{code:04X}"
+                );
+            }
+        }
+    }
 }
