@@ -687,7 +687,7 @@ fn write_image_wire_in_bands(
     if splits_short_rows(params.patch) {
         write_image_wire_in_bands_short_rows(rgb, geometry, params, writer, band, tasks)
     } else {
-        write_image_wire_in_bands_of::<false>(rgb, geometry, params, writer, band, tasks)
+        write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, writer, band, tasks)
     }
 }
 
@@ -711,7 +711,7 @@ fn write_image_wire_in_bands_short_rows(
             rgb, geometry, params, tables, band, tasks,
         );
     }
-    write_image_wire_in_bands_of::<true>(rgb, geometry, params, writer, band, tasks)
+    write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, writer, band, tasks)
 }
 
 #[cfg(test)]
@@ -735,6 +735,48 @@ fn half_table_only(writer: &WireWriter) -> Option<&[[u16; 256]; 3]> {
     }
 }
 
+/// Strip writer parameterizing [`write_image_wire_in_bands_of`] and
+/// [`write_wire_blocks`] so the band split, scratch reserve, shape error, edge
+/// strips, and temporal copies live in one frame while each writer
+/// monomorphizes its own inner strip loop.
+trait RunWriter: Sync {
+    fn element_size(&self) -> usize;
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
+}
+
+impl RunWriter for WireWriter {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        WireWriter::element_size(self)
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        WireWriter::write_run(self, dst, src, channel);
+    }
+}
+
+/// 16-bit table-only strip writer (`float16`, or `bfloat16` without a vector
+/// formula): monomorphizing [`write_image_wire_in_bands_of`] over this type
+/// keeps the table strip loop free of `WireWriter`'s inlined vector `bfloat16`
+/// live set.
+struct HalfTables<'a>(&'a [[u16; 256]; 3]);
+
+impl RunWriter for HalfTables<'_> {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        let table = &self.0[channel];
+        for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+            *d = table[usize::from(v)].to_le_bytes();
+        }
+    }
+}
+
 /// Out-of-line short-row (`splits_short_rows`) band writer specialized for
 /// 16-bit table-only wires (`float16` / non-formula `bfloat16`), keeping the
 /// table strip loop's live set out of the vector `bfloat16` writer's closure.
@@ -749,125 +791,7 @@ fn write_image_wire_in_bands_short_half_table(
 ) -> Result<(), TransformError> {
     #[cfg(test)]
     TOOK_SHORT_HALF_TABLE.set(TOOK_SHORT_HALF_TABLE.get() + 1);
-    let (grid_h, grid_w) = params.patch_grid(geometry);
-    let (block_rows, block_cols) = (grid_h / params.merge, grid_w / params.merge);
-    let blocks = product(&[block_rows, block_cols], "GLM merged block count")?;
-    let block_bytes = product(
-        &[params.merge, params.merge, params.features(), 2],
-        "GLM merged block bytes",
-    )?;
-    if product(&[blocks, block_bytes], "GLM image wire bytes")? != band.len() {
-        return Err(shape(format!(
-            "GLM image wire band holds {} bytes, {blocks} merged blocks of {block_bytes} needed",
-            band.len()
-        )));
-    }
-    let scratch_len = 3 * params.patch * params.patch;
-    let scratch = || {
-        let mut planes = Vec::new();
-        planes.try_reserve_exact(scratch_len).map_err(|error| {
-            TransformError::ReserveRefused(format!("cannot reserve GLM patch planes: {error}"))
-        })?;
-        planes.resize(scratch_len, 0);
-        Ok::<_, TransformError>(planes)
-    };
-    let write_blocks = |first_block: usize, band: &mut [u8], planes: &mut [u8]| {
-        write_wire_blocks_short_half_table(
-            rgb,
-            geometry.content,
-            params,
-            tables,
-            (block_cols, first_block),
-            band,
-            block_bytes,
-            planes,
-        );
-    };
-    if tasks <= 1 {
-        write_blocks(0, band, &mut scratch()?);
-        return Ok(());
-    }
-    let band_blocks = blocks.div_ceil(tasks).max(1);
-    let mut scratches = (0..blocks.div_ceil(band_blocks))
-        .map(|_| scratch())
-        .collect::<Result<Vec<_>, _>>()?;
-    execution::scope(|spawner| {
-        let write_blocks = &write_blocks;
-        let bands = band.chunks_mut(band_blocks * block_bytes);
-        for (index, (band, planes)) in bands.zip(&mut scratches).enumerate() {
-            spawner.spawn(move |_| write_blocks(index * band_blocks, band, planes));
-        }
-    });
-    Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one band of an image's 16-bit table wire: source, size, layout, tables, band, and scratch"
-)]
-fn write_wire_blocks_short_half_table(
-    rgb: &[u8],
-    (content_h, content_w): (usize, usize),
-    params: Params,
-    tables: &[[u16; 256]; 3],
-    (block_cols, first_block): (usize, usize),
-    band: &mut [u8],
-    block_bytes: usize,
-    planes: &mut [u8],
-) {
-    let patch = params.patch;
-    let merged_patch = params.merge * patch;
-    let plane = patch * patch;
-    let plane_bytes = plane * 2;
-    let channel_bytes = params.temporal * plane_bytes;
-    let splitter = RgbSplitter::detect();
-    let planes = &mut planes[..3 * plane];
-    for (index, block) in band.chunks_exact_mut(block_bytes).enumerate() {
-        let block_index = first_block + index;
-        let y0 = block_index / block_cols * merged_patch;
-        let x0 = block_index % block_cols * merged_patch;
-        let sub_patches = block.chunks_exact_mut(3 * channel_bytes);
-        for (sub_patch, cells) in sub_patches.enumerate() {
-            let top = y0 + sub_patch / params.merge * patch;
-            let left = (x0 + sub_patch % params.merge * patch).min(content_w);
-            let run = (content_w - left).min(patch);
-            let rows = content_h.saturating_sub(top).min(patch);
-            let (red, rest) = planes.split_at_mut(plane);
-            let (green, blue) = rest.split_at_mut(plane);
-            if run == patch && rows == patch {
-                let first = top * content_w + left;
-                splitter.split_rows_short(&rgb[first * 3..], content_w, red, green, blue, patch);
-            } else {
-                for plane in [&mut *red, &mut *green, &mut *blue] {
-                    plane.fill(0);
-                }
-                for patch_y in 0..rows {
-                    let row = ((top + patch_y) * content_w + left) * 3;
-                    let at = patch_y * patch;
-                    splitter.split(
-                        &rgb[row..row + run * 3],
-                        &mut red[at..at + run],
-                        &mut green[at..at + run],
-                        &mut blue[at..at + run],
-                    );
-                }
-            }
-            for (channel, (source, words)) in planes
-                .chunks_exact(plane)
-                .zip(cells.chunks_exact_mut(channel_bytes))
-                .enumerate()
-            {
-                let (first, copies) = words.split_at_mut(plane_bytes);
-                let table = &tables[channel];
-                for (d, &v) in first.as_chunks_mut::<2>().0.iter_mut().zip(source) {
-                    *d = table[usize::from(v)].to_le_bytes();
-                }
-                for copy in copies.chunks_exact_mut(plane_bytes) {
-                    copy.copy_from_slice(first);
-                }
-            }
-        }
-    }
+    write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &HalfTables(tables), band, tasks)
 }
 
 /// [`write_image_wire`] in `tasks` bands of whole merged blocks, one task
@@ -875,11 +799,11 @@ fn write_wire_blocks_short_half_table(
 /// the config's patch) is reserved here, fallibly and before any band is
 /// dispatched, so a refused reserve is the crate's refusal rather than an
 /// abort inside a task.
-fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
+fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
     rgb: &[u8],
     geometry: Geometry,
     params: Params,
-    writer: &WireWriter,
+    writer: &W,
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
@@ -912,7 +836,7 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
         Ok::<_, TransformError>(planes)
     };
     let write_blocks = |first_block: usize, band: &mut [u8], planes: &mut [u8]| {
-        write_wire_blocks::<SHORT_ROWS>(
+        write_wire_blocks::<SHORT_ROWS, W>(
             rgb,
             geometry.content,
             params,
@@ -963,11 +887,11 @@ pub(super) fn splits_short_rows(patch: usize) -> bool {
     clippy::too_many_arguments,
     reason = "one band of an image's wire: the bytes, their size, the layout, the writer, the band and its scratch"
 )]
-fn write_wire_blocks<const SHORT_ROWS: bool>(
+fn write_wire_blocks<const SHORT_ROWS: bool, W: RunWriter>(
     rgb: &[u8],
     (content_h, content_w): (usize, usize),
     params: Params,
-    writer: &WireWriter,
+    writer: &W,
     (block_cols, first_block): (usize, usize),
     band: &mut [u8],
     block_bytes: usize,
@@ -1937,7 +1861,7 @@ mod tests {
                 );
             }
             let mut wire = vec![0; len];
-            write_image_wire_in_bands_of::<false>(&rgb, geometry, params, &writer, &mut wire, 1)
+            write_image_wire_in_bands_of::<false, _>(&rgb, geometry, params, &writer, &mut wire, 1)
                 .unwrap();
             assert!(wire == one_task, "{label}: the short split's bytes");
             let blocks = whole / 4;
