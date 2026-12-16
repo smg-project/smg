@@ -92,20 +92,19 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     A piece is the text an id adds to the decode of the ids before it, as a
     streaming detokenizer emits it (``DecodeStream``, and the gateway's own):
     a sentencepiece token's leading space is its own, and a WordPiece
-    continuation joins the word before it. A character split over several
-    ids rides on the id that completes it; the ids before add only the text
-    before the character (``DecodeStream`` holds that text back with it). The
-    pieces of the first ``k`` ids are so what the token wire shows for those
-    ids when the answer is cut there: their decode, an incomplete last
-    character dropped.
+    continuation joins the word before it. The pieces of the first ``k`` ids
+    are so their decode, what the token wire shows when the answer is cut
+    there.
 
     Refused, the text wire and the token wire answering differently, when
     the text has no tokens, when its ids do not decode back to it (a
     normalizer that rewrites it, a character the vocabulary drops), when a
     decode so far is not where the text begins (a decoder that rewrites text
-    a later id joins), or when the text holds U+FFFD (the token wire shows
-    it, once complete, where its decode cannot tell it from a character not
-    yet complete).
+    a later id joins), or when a character of it is split over several ids
+    or it holds U+FFFD: what a cut inside a character shows depends on the
+    decoder (a ByteFallback run decodes as a whole, a ``Strip`` after the
+    byte-level stage sees the cut first), which the decode of the ids before
+    the cut cannot tell.
     """
     tokenizer = _tokenizer(model_dir)
     ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
@@ -115,7 +114,7 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     if "\ufffd" in text:
         raise ValueError(
             f"{text!r}: it holds U+FFFD, which its decode cannot tell from a character "
-            f"not yet complete; {advice}"
+            f"split over several ids; {advice}"
         )
     decoded: str = tokenizer.decode(ids, skip_special_tokens=False)
     if decoded != text:
@@ -127,15 +126,19 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     emitted = 0
     for end in range(1, len(ids) + 1):
         so_far: str = tokenizer.decode(ids[:end], skip_special_tokens=False)
-        # A character not yet complete decodes to U+FFFD, which the text does not hold.
-        complete = so_far.rstrip("\ufffd")
-        if len(complete) < emitted or not text.startswith(complete):
+        # The text holds no U+FFFD: one here is a character not yet complete.
+        if "\ufffd" in so_far:
+            raise ValueError(
+                f"{text!r}: its first {end} ids decode to {so_far!r}, a character split over "
+                f"several ids; {advice}"
+            )
+        if len(so_far) < emitted or not text.startswith(so_far):
             raise ValueError(
                 f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
                 f"where the text does not begin; {advice}"
             )
-        pieces.append(complete[emitted:])
-        emitted = len(complete)
+        pieces.append(so_far[emitted:])
+        emitted = len(so_far)
     return ids, pieces
 
 

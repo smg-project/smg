@@ -81,6 +81,52 @@ def byte_model_dir(tmp_path):
 
 
 @pytest.fixture
+def fallback_model_dir(tmp_path):
+    """A model directory whose ``tokenizer.json`` spells every character as
+    ByteFallback byte tokens (``<0xC3>``), as Llama 2's spells one it lacks:
+    an incomplete run decodes as a whole to U+FFFD, the complete characters
+    before it included."""
+    vocab = {"<unk>": 0, **{f"<0x{byte:02X}>": byte + 1 for byte in range(256)}}
+    model = {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": "<unk>",
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": True,
+        "ignore_merges": False,
+        "vocab": vocab,
+        "merges": [],
+    }
+    decoder = {"type": "Sequence", "decoders": [{"type": "ByteFallback"}, {"type": "Fuse"}]}
+    return _model_dir(tmp_path, model, None, decoder)
+
+
+@pytest.fixture
+def stripped_byte_model_dir(tmp_path):
+    """A model directory whose byte-level ``tokenizer.json`` strips a trailing
+    space after the byte-level stage and holds ``ĠÃ`` (a space and the first
+    byte of ``é``) as one id."""
+    byte_level = {"add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+    model = {
+        "type": "BPE",
+        "dropout": None,
+        "unk_token": None,
+        "continuing_subword_prefix": None,
+        "end_of_word_suffix": None,
+        "fuse_unk": False,
+        "byte_fallback": False,
+        "ignore_merges": False,
+        "vocab": {"Ġ": 0, "Ã": 1, "©": 2, "ĠÃ": 3},
+        "merges": [["Ġ", "Ã"]],
+    }
+    strip = {"type": "Strip", "content": " ", "start": 0, "stop": 1}
+    decoder = {"type": "Sequence", "decoders": [{"type": "ByteLevel", **byte_level}, strip]}
+    return _model_dir(tmp_path, model, {"type": "ByteLevel", **byte_level}, decoder)
+
+
+@pytest.fixture
 def word_model_dir(tmp_path):
     """A model directory whose ``tokenizer.json`` splits on whitespace and has
     no decoder: its ids decode with a space between every two tokens."""
@@ -196,23 +242,35 @@ def test_a_wordpiece_continuation_joins_the_word_before_it(monkeypatch, wordpiec
     assert ids == [1, 2, 3, 4]
 
 
-def test_a_character_split_over_two_ids_rides_on_the_id_that_completes_it(
-    monkeypatch, byte_model_dir
+@pytest.mark.parametrize(
+    ("model", "text", "split_at"),
+    [
+        # Byte-level, é as two ids.
+        ("byte_model_dir", "caf\u00e9", "first 4 ids decode to 'caf\ufffd'"),
+        # ByteFallback: the incomplete run turns the é before it to U+FFFD too.
+        ("fallback_model_dir", "\u00e9\U0001f600", "first 1 ids decode to '\ufffd'"),
+        # A Strip after the byte-level stage: a space and half of é in one id.
+        ("stripped_byte_model_dir", " \u00e9", "first 1 ids decode to ' \ufffd'"),
+    ],
+)
+def test_an_answer_that_splits_a_character_over_ids_is_refused(
+    monkeypatch, request, model, text, split_at
 ):
-    pieces, ids = _posted_pieces(monkeypatch, byte_model_dir, "café")
-    assert pieces == ["c", "a", "f", "", "é"]
-    assert ids == [0, 1, 2, 3, 4]
+    # What a cut inside a character shows depends on the decoder, which the
+    # decode of the ids before the cut cannot tell.
+    model_dir = request.getfixturevalue(model)
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": model_dir})
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
 
+    with pytest.raises(
+        ValueError,
+        match=re.escape(f"{split_at}, a character split over several ids; state this answer"),
+    ):
+        answers.enqueue_with_logprobs(text)
 
-def test_the_pieces_cut_after_any_id_are_what_the_token_wire_shows_cut_there(
-    monkeypatch, byte_model_dir
-):
-    # Cut inside the split é, the token wire drops the incomplete character
-    # at its end; the pieces before the cut hold none of it either.
-    pieces, ids = _posted_pieces(monkeypatch, byte_model_dir, "caf\u00e9caf\u00e9")
-    assert pieces == ["c", "a", "f", "", "é", "c", "a", "f", "", "é"]
-    assert ids == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]
-    assert "".join(pieces[:4]) == "caf"
+    assert answers.enqueued == 0
 
 
 @pytest.mark.parametrize("text", ["caf\u00e9\ufffd", "\ufffda"])
