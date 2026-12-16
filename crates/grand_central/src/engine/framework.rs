@@ -2003,9 +2003,10 @@ impl WholeRows {
     /// place and its count. The word outlives the decisions it was said
     /// for: it stands until the next borrow of the thread's buffers, which
     /// takes it back before it hands out the scratch
-    /// (`Scratch::no_whole`). So a pass reads only a word its own front
-    /// said on the borrow the pass runs on, behind the write of the rows
-    /// it names, and that front holds those rows shared until its
+    /// (`Scratch::no_whole`, `Scratch::no_whole_sides`). So a pass reads
+    /// only a word its own front said on the borrow the pass runs on,
+    /// behind the write of the rows it names, and that front holds those
+    /// rows shared until its
     /// decisions are answered: a slice at the word's place and of its
     /// count is those very rows, as they were written. The count is
     /// compared first: a word of no rows, which is every word under a
@@ -2159,6 +2160,29 @@ impl Buffers {
     #[inline(always)]
     fn kept_all(&self, rows: usize) -> bool {
         self.kept.len() == rows
+    }
+
+    /// [`turn_whole`] for a pair's side, whose targets stand in the room its
+    /// run lends ([`score_side`]): `set` is the list's key. Out of line, so
+    /// each side's run holds one call of it and no second copy of
+    /// [`score_and`].
+    #[inline(never)]
+    fn score_turned(
+        &mut self,
+        profile: &Profile,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        targets: &mut Targets,
+        set: u64,
+    ) {
+        score_and(
+            profile,
+            facts,
+            candidates,
+            self,
+            targets,
+            turn_by_key(profile, facts, candidates, set),
+        );
     }
 
     /// Whether `row` is kept.
@@ -2927,12 +2951,20 @@ impl Scratch {
         self.found.is_some()
     }
 
-    /// Takes back the word of [`Self::whole`] and of a pair's decode side
-    /// ([`Self::whole_decodes`]) by its count alone: a word of no rows is
-    /// read for no slice ([`WholeRows::of`]).
+    /// Takes back the word of [`Self::whole`] by its count alone: a word
+    /// of no rows is read for no slice ([`WholeRows::of`]).
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn no_whole(&mut self) {
+        self.single.no_whole();
+    }
+
+    /// [`Self::no_whole`] and the word of a pair's decode side
+    /// ([`Self::whole_decodes`]): the borrows that run a pair's sides. A
+    /// single request's borrow states no decode word.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn no_whole_sides(&mut self) {
         self.single.no_whole();
         self.decode.no_whole();
     }
@@ -4246,14 +4278,7 @@ fn score_side<const TOP: bool>(
         .whole_of(candidates)
         .filter(|_| turns && first.is_none() && buf.kept_all(candidates.len()));
     match turned {
-        Some(whole) => score_and(
-            profile,
-            facts,
-            candidates,
-            buf,
-            &mut pick.targets,
-            turn_by_key(profile, facts, candidates, whole.key),
-        ),
+        Some(whole) => buf.score_turned(profile, facts, candidates, &mut pick.targets, whole.key),
         None => pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets),
     }
     // The trace counts every survivor of the filters; its top rows are of

@@ -1783,7 +1783,7 @@ impl<'a> PairLists<'a> {
         // copied out of the thread's cell twice.
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
-                buffers.scratch.no_whole();
+                buffers.scratch.no_whole_sides();
                 decide(&mut buffers, room);
                 // The word that a decision's picks take no turn of a list
                 // is this decision's alone ([`Turnless`]), and goes back

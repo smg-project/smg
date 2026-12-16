@@ -3,13 +3,6 @@
 
 use super::*;
 
-fn stock() -> &'static InProcess {
-    let document = PolicySpec::pair_presets("round_robin", "round_robin");
-    let mut document = document.expect("the pair presets");
-    document.generation = 1;
-    hosted(engine_of(&document))
-}
-
 /// Places 64 requests and answers each one's prefill and decode places.
 fn placed(
     engine: &'static InProcess,
@@ -43,7 +36,7 @@ fn assert_turns(
         admits,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
-    let both = placed(stock(), &request, lists);
+    let both = placed(turns::turning(), &request, lists);
     let (prefills, decodes): (Vec<_>, Vec<_>) = both.iter().copied().unzip();
     assert!(turns(&prefills, prefill_cycle), "prefills: {prefills:?}");
     assert!(turns(&decodes, decode_cycle), "decodes: {decodes:?}");
