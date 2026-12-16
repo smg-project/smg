@@ -63,6 +63,16 @@ pub struct Subscription {
     pub receiver: mpsc::Receiver<SubscriptionEvent>,
 }
 
+/// A stream subscription that also carries the sender peer name for
+/// deliveries over a peer `sync_stream` (the validated connection peer on the
+/// acceptor and the dialed peer on the dialer). `None` means no peer name was
+/// supplied (e.g. local notifications or an unnamed sender); `Some` is shared
+/// `Arc<str>` routing metadata, not a cryptographic authentication result.
+pub struct PeerSubscription {
+    /// Receives `(source_peer, key, value)` triples.
+    pub receiver: mpsc::Receiver<PeerSubscriptionEvent>,
+}
+
 /// Function signature for stream drain callbacks. Called exactly once per
 /// gossip round. Returns accumulated entries to be sent in this round's
 /// batch. Values are `Bytes` so fan-out to N peers is an Arc refcount bump
@@ -95,10 +105,28 @@ impl Drop for DrainHandle {
 /// near-cap multi-chunk value completes.
 type SubscriptionEvent = (String, Option<Vec<Bytes>>);
 
+/// A single subscription event carrying the shared sender peer name when known.
+pub type PeerSubscriptionEvent = (Option<Arc<str>>, String, Option<Vec<Bytes>>);
+
+enum SubscriberTx {
+    Plain(mpsc::Sender<SubscriptionEvent>),
+    WithPeer(mpsc::Sender<PeerSubscriptionEvent>),
+}
+
+impl SubscriberTx {
+    /// Returns true once the corresponding subscription receiver has been dropped.
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Plain(tx) => tx.is_closed(),
+            Self::WithPeer(tx) => tx.is_closed(),
+        }
+    }
+}
+
 /// Tracks all active subscriptions by prefix.
 struct SubscriberRegistry {
     /// prefix -> list of senders. Multiple subscribers can watch the same prefix.
-    subscribers: DashMap<String, Vec<mpsc::Sender<SubscriptionEvent>>>,
+    subscribers: DashMap<String, Vec<SubscriberTx>>,
 }
 
 impl SubscriberRegistry {
@@ -108,27 +136,85 @@ impl SubscriberRegistry {
         }
     }
 
+    /// Prune closed subscription senders and drop any prefix buckets that become empty.
+    fn prune_closed(&self) {
+        self.subscribers.retain(|_, senders| {
+            senders.retain(|tx| !tx.is_closed());
+            !senders.is_empty()
+        });
+    }
+
+    /// Register a plain prefix subscriber after pruning closed registrations.
     fn register(&self, prefix: &str, tx: mpsc::Sender<SubscriptionEvent>) {
+        self.prune_closed();
         self.subscribers
             .entry(prefix.to_string())
             .or_default()
-            .push(tx);
+            .push(SubscriberTx::Plain(tx));
+    }
+
+    /// Register a sender-attributed prefix subscriber after pruning closed registrations.
+    fn register_with_peer(&self, prefix: &str, tx: mpsc::Sender<PeerSubscriptionEvent>) {
+        self.prune_closed();
+        self.subscribers
+            .entry(prefix.to_string())
+            .or_default()
+            .push(SubscriberTx::WithPeer(tx));
     }
 
     /// Notify all subscribers whose prefix matches the given key.
     /// Uses try_send to never block the gossip loop.
     /// `value` is `Some(bytes)` for puts, `None` for deletes.
     fn notify(&self, key: &str, value: Option<Vec<Bytes>>) {
+        self.notify_from(None, key, value);
+    }
+
+    /// Notify all subscribers whose prefix matches `key`, attributing delivery
+    /// to `source_peer` when delivered from a remote peer stream. Shares one
+    /// `Arc<str>` across all matching events and prunes closed senders lazily.
+    fn notify_from(&self, source_peer: Option<&Arc<str>>, key: &str, value: Option<Vec<Bytes>>) {
+        let mut stale_prefixes: Vec<String> = Vec::new();
         for entry in &self.subscribers {
             let prefix = entry.key();
             if key.starts_with(prefix.as_str()) {
                 // try_send: never block. If full, entry is dropped.
                 // For CRDT: watermark not advanced, resent next round.
                 // For Stream: dropped permanently (ephemeral).
+                let mut saw_closed = false;
                 for tx in entry.value() {
-                    let _ = tx.try_send((key.to_string(), value.clone()));
+                    if tx.is_closed() {
+                        saw_closed = true;
+                        continue;
+                    }
+                    let closed = match tx {
+                        SubscriberTx::Plain(tx) => matches!(
+                            tx.try_send((key.to_string(), value.clone())),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ),
+                        SubscriberTx::WithPeer(tx) => matches!(
+                            tx.try_send((
+                                source_peer.map(Arc::clone),
+                                key.to_string(),
+                                value.clone(),
+                            )),
+                            Err(mpsc::error::TrySendError::Closed(_))
+                        ),
+                    };
+                    if closed {
+                        saw_closed = true;
+                    }
+                }
+                if saw_closed {
+                    stale_prefixes.push(prefix.clone());
                 }
             }
+        }
+        for prefix in stale_prefixes {
+            if let Some(mut entry) = self.subscribers.get_mut(&prefix) {
+                entry.retain(|tx| !tx.is_closed());
+            }
+            self.subscribers
+                .remove_if(&prefix, |_, senders| senders.is_empty());
         }
     }
 }
@@ -329,6 +415,17 @@ impl StreamNamespace {
         Subscription { receiver: rx }
     }
 
+    /// Subscribe to messages for keys matching a sub-prefix, including the
+    /// remote sender's peer name when delivered over a peer `sync_stream`.
+    pub fn subscribe_with_sender(&self, sub_prefix: &str) -> PeerSubscription {
+        let full_prefix = format!("{}{}", self.prefix, sub_prefix);
+        let capacity = subscriber_capacity_for_prefix(&self.prefix);
+        let (tx, rx) = mpsc::channel(capacity);
+        self.subscriber_registry
+            .register_with_peer(&full_prefix, tx);
+        PeerSubscription { receiver: rx }
+    }
+
     /// Register a drain callback. Called exactly once per gossip round by the
     /// centralized collector. Only valid on Broadcast namespaces — drain entries
     /// carry (key, value) without peer_id, so targeted routing is not possible.
@@ -363,6 +460,11 @@ impl StreamNamespace {
     /// Get the prefix for this namespace.
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// Configured byte budget for this namespace's targeted send buffer.
+    pub fn max_buffer_bytes(&self) -> usize {
+        self.max_buffer_bytes
     }
 }
 
@@ -486,12 +588,19 @@ impl MeshKV {
         self.store.gc_tombstones()
     }
 
-    /// Fire subscribers whose prefix matches `key`. Used by the gossip
-    /// receive path when a chunked value completes (or a single-chunk
-    /// entry arrives), so handlers can deliver into adapter-owned
-    /// mpsc channels without reaching into internal registries.
-    pub(crate) fn notify_subscribers(&self, key: &str, value: Option<Vec<Bytes>>) {
-        self.subscriber_registry.notify(key, value);
+    /// Fire subscribers whose prefix matches `key`, attributing delivery to
+    /// `source_peer` when present. Used by the gossip receive path when a
+    /// chunked value completes (or a single-chunk entry arrives), so handlers
+    /// can deliver into adapter-owned mpsc channels without reaching into
+    /// internal registries.
+    pub(crate) fn notify_subscribers_from(
+        &self,
+        source_peer: Option<&Arc<str>>,
+        key: &str,
+        value: Option<Vec<Bytes>>,
+    ) {
+        self.subscriber_registry
+            .notify_from(source_peer, key, value);
     }
 
     /// Derive replica_id from server_name using blake3 hash truncated to u64.

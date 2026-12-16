@@ -1,0 +1,37 @@
+{{- if (.Values.router.gatewayApi).enabled }}
+{{- if eq (include "smg.serviceAccountName" .) "default" }}
+{{- fail "router.gatewayApi.enabled grants Secret read and Lease write: set serviceAccount.create=true or serviceAccount.name to a dedicated ServiceAccount (not \"default\")" }}
+{{- end }}
+{{- $gwNamespace := .Values.router.gatewayApi.gatewayNamespace | default .Release.Namespace }}
+{{- $rbacName := printf "%s.%s-gateway-api" .Release.Namespace (include "smg.fullname" .) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $rbacName }}
+  labels:
+    {{- include "smg.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $rbacName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "smg.serviceAccountName" . | quote }}
+    namespace: {{ .Release.Namespace | quote }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $rbacName }}
+  namespace: {{ $gwNamespace | quote }}
+  labels:
+    {{- include "smg.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $rbacName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "smg.serviceAccountName" . | quote }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end }}

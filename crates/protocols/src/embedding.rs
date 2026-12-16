@@ -3,7 +3,7 @@ use serde_json::Value;
 use validator::Validate;
 
 use super::{
-    common::{invalid, routing_text_of_input, GenerationRequest, UsageInfo},
+    common::{invalid, routing_text_of_input, validate_batch_len, GenerationRequest, UsageInfo},
     validated::Normalizable,
 };
 
@@ -57,11 +57,14 @@ impl Normalizable for EmbeddingRequest {}
 /// rule and the base of the embeddings route's: a string, an array of strings,
 /// an array of token ids (non-negative integers), or an array of token id
 /// arrays. No string and no array is empty; the array's first member sets its
-/// kind, and a member of another kind is refused by its index. The rule reads
-/// shape only: how long a batch may be is the serving engine's to bound. The
-/// codes are the envelope's existing ones: `empty_array` and `empty_input` for
-/// the empty shapes, `integer_below_min_value` for a negative token id,
-/// `invalid_type` for every other.
+/// kind, and a member of another kind is refused by its index. A batch (an
+/// array whose first member is not a token id) holds at most
+/// [`MAX_BATCH_PROMPTS`](crate::common::MAX_BATCH_PROMPTS) members; an array
+/// of token ids is one prompt, not a batch. The codes are the envelope's
+/// existing ones: `empty_array` and `empty_input` for the empty shapes,
+/// `array_above_max_length` for a batch past the bound,
+/// `integer_below_min_value` for a negative token id, `invalid_type` for
+/// every other.
 pub(crate) fn validate_input(input: &Value) -> Result<(), validator::ValidationError> {
     validate_input_shapes(input, false)
 }
@@ -70,7 +73,8 @@ pub(crate) fn validate_input(input: &Value) -> Result<(), validator::ValidationE
 /// serving engine takes, an array of objects (a structured member each: a text,
 /// an image or another medium it embeds), which the gateway forwards without
 /// reading a field of them. The first member sets the kind here too: a member
-/// after an object that is not one is refused by its index.
+/// after an object that is not one is refused by its index, and an array of
+/// objects is a batch under the same bound.
 pub(crate) fn validate_embedding_input(input: &Value) -> Result<(), validator::ValidationError> {
     validate_input_shapes(input, true)
 }
@@ -106,6 +110,9 @@ fn validate_input_shapes(
             "Invalid 'input': empty array. Expected an array with minimum length 1, but got an empty array instead.",
         ));
     };
+    if !first.is_number() {
+        validate_batch_len("input", members.len())?;
+    }
     match first {
         Value::String(_) => {
             for (index, member) in members.iter().enumerate() {
@@ -252,6 +259,42 @@ mod tests {
         serde_json::from_value(value).expect("an embeddings request")
     }
 
+    /// A batch holds at most `MAX_BATCH_PROMPTS` members, as strings, as token
+    /// id arrays or as objects; one array of token ids is no batch, whatever
+    /// its length.
+    #[test]
+    fn a_batch_of_inputs_is_bounded_in_count() {
+        let bound = crate::common::MAX_BATCH_PROMPTS;
+        let object = json!({"text": "a"});
+        for input in [
+            json!(vec!["a"; bound]),
+            json!(vec![vec![1]; bound]),
+            json!(vec![object.clone(); bound]),
+            json!(vec![1; bound + 1]),
+        ] {
+            assert!(request(json!({"model": "m", "input": input}))
+                .validate()
+                .is_ok());
+        }
+        for input in [
+            json!(vec!["a"; bound + 1]),
+            json!(vec![vec![1]; bound + 1]),
+            json!(vec![object; bound + 1]),
+        ] {
+            let errors = request(json!({"model": "m", "input": input}))
+                .validate()
+                .expect_err("a batch past the bound must be refused");
+            assert_eq!(code_at(&errors, "input"), "array_above_max_length");
+            assert!(
+                errors.to_string().contains(
+                    "Expected an array with maximum length 2048, but got an array with length \
+                     2049 instead."
+                ),
+                "{errors}"
+            );
+        }
+    }
+
     /// The code of the first violation the rules file under `field`.
     fn code_at(errors: &validator::ValidationErrors, field: &str) -> String {
         let field_errors = errors.field_errors();
@@ -271,12 +314,12 @@ mod tests {
     }
 
     /// The shapes the public API takes pass, and on this route the serving
-    /// engine's array of objects, a long batch among them, with a `dimensions`
-    /// of one and any encoding format: the door reads shapes, not the options
-    /// the serving engine bounds.
+    /// engine's array of objects, a batch at the count bound among them, with
+    /// a `dimensions` of one and any encoding format: the door reads shapes and
+    /// the count of a batch, not the options the serving engine bounds.
     #[test]
     fn the_shapes_the_public_api_takes_pass() {
-        let many: Vec<Value> = vec![json!("x"); 4096];
+        let many: Vec<Value> = vec![json!("x"); crate::common::MAX_BATCH_PROMPTS];
         for input in [
             json!("hello"),
             json!(["a", "b"]),
@@ -412,14 +455,23 @@ mod tests {
         assert_eq!(code_at(&errors, "dimensions"), "range");
     }
 
-    /// The classify route runs the base `input` rule, without the object kind.
+    /// The classify route runs the base `input` rule, without the object kind:
+    /// its shapes and the count bound of a batch.
     #[test]
     fn the_classify_request_runs_the_base_input_rule() {
+        let bound = crate::common::MAX_BATCH_PROMPTS;
         let classify = |input: Value| -> ClassifyRequest {
             serde_json::from_value(json!({"model": "m", "input": input}))
                 .expect("a classify request")
         };
-        for served in [json!("hello"), json!(["a", "b"]), json!([1, 2, 3])] {
+        for served in [
+            json!("hello"),
+            json!(["a", "b"]),
+            json!([1, 2, 3]),
+            json!(vec!["a"; bound]),
+            json!(vec![vec![1]; bound]),
+            json!(vec![1; bound + 1]),
+        ] {
             assert!(classify(served.clone()).validate().is_ok(), "{served}");
         }
         for (input, code) in [
@@ -428,10 +480,12 @@ mod tests {
             (json!({"a": 1}), "invalid_type"),
             (json!([{"text": "a"}]), "invalid_type"),
             (json!(["a", 1]), "invalid_type"),
+            (json!(vec!["a"; bound + 1]), "array_above_max_length"),
+            (json!(vec![vec![1]; bound + 1]), "array_above_max_length"),
         ] {
             let errors = classify(input.clone())
                 .validate()
-                .expect_err("a shape the public API refuses is refused");
+                .expect_err("an input the public API refuses is refused");
             assert_eq!(code_at(&errors, "input"), code, "{input}");
         }
     }

@@ -24,7 +24,16 @@ use crate::{
     types::TransparencyPolicy,
 };
 
-type PendingTask = JoinHandle<MultiModalResult<TrackedMedia>>;
+/// One slot's own fetch. Dropped before it ends (its request left, or
+/// `finalize` answered early), it stops the fetch; a decode a blocking
+/// thread already took still runs to its end.
+struct PendingTask(JoinHandle<MultiModalResult<TrackedMedia>>);
+
+impl Drop for PendingTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// One media slot of a request: either its own fetch, or the same media a
 /// slot before it already fetches.
@@ -365,6 +374,8 @@ impl AsyncMultiModalTracker {
         self
     }
 
+    /// Enqueue one normalized content part for concurrent fetching, validating
+    /// any per-part video parameters and applying model-specific detail/cap sizing.
     pub fn push_part(&mut self, part: MediaContentPart) -> MultiModalResult<()> {
         match part {
             MediaContentPart::Text { .. } => {}
@@ -432,19 +443,32 @@ impl AsyncMultiModalTracker {
             }
             MediaContentPart::VideoUrl {
                 url,
+                detail,
                 uuid,
                 fps,
                 max_long_side_pixel,
             } => {
                 let source = media_url_source(url, "data:video/");
-                self.enqueue_video(source, uuid, fps, max_long_side_pixel)?;
+                self.enqueue_video(
+                    source,
+                    detail.unwrap_or_default(),
+                    uuid,
+                    fps,
+                    max_long_side_pixel,
+                )?;
             }
             MediaContentPart::VideoData {
                 data,
                 mime_type: _,
                 uuid,
             } => {
-                self.enqueue_video(MediaSource::InlineBytes(data), uuid, None, None)?;
+                self.enqueue_video(
+                    MediaSource::InlineBytes(data),
+                    ImageDetail::Auto,
+                    uuid,
+                    None,
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -458,7 +482,7 @@ impl AsyncMultiModalTracker {
             let mut items: Vec<TrackedMedia> = Vec::with_capacity(slots.len());
             for slot in slots {
                 let media = match slot {
-                    Slot::Fetch(task) => task
+                    Slot::Fetch(mut task) => (&mut task.0)
                         .await
                         .map_err(MultiModalError::from)
                         .and_then(|media| media),
@@ -529,6 +553,8 @@ impl AsyncMultiModalTracker {
         bucket.hashed.first_or_keep(source.digest(), next)
     }
 
+    /// Schedule an image fetch, resolving MiniMax per-item `detail` into a
+    /// long-side cap when no explicit `max_long_side_pixel` is set.
     fn enqueue_image(
         &mut self,
         source: MediaSource,
@@ -537,8 +563,9 @@ impl AsyncMultiModalTracker {
         max_long_side_pixel: Option<u32>,
     ) {
         let sglang = self.minimax_sglang_resize;
-        let minimax_cap = (self.minimax_image_resize || sglang)
-            .then_some(max_long_side_pixel.unwrap_or(minimax_resize::IMAGE_DEFAULT_LONG_SIDE));
+        let minimax_cap = (self.minimax_image_resize || sglang).then_some(
+            max_long_side_pixel.unwrap_or_else(|| minimax_resize::image_detail_long_side(detail)),
+        );
         let config = ImageFetchConfig {
             detail,
             max_long_side_pixel: if minimax_cap.is_some() {
@@ -573,21 +600,31 @@ impl AsyncMultiModalTracker {
         );
     }
 
+    /// Schedule a video fetch, resolving MiniMax per-item `detail` (`low` = 504,
+    /// `auto`/`default` = 672, `high` = 1288) when no explicit
+    /// `max_long_side_pixel` is set and including the aligned size in the
+    /// clip's identity.
     fn enqueue_video(
         &mut self,
         source: MediaSource,
+        detail: ImageDetail,
         uuid: Option<String>,
         fps: Option<f64>,
         max_long_side_pixel: Option<u32>,
     ) -> MultiModalResult<()> {
+        let sglang = self.minimax_sglang_resize;
+        let aligned = self.minimax_image_resize;
+        let effective_cap = max_long_side_pixel.or_else(|| {
+            (aligned || sglang)
+                .then(|| minimax_resize::video_detail_long_side_override(detail))
+                .flatten()
+        });
         let mut cfg = video_fetch_config(
             fps,
-            max_long_side_pixel,
+            effective_cap,
             self.default_video_sample_fps,
             self.video_frame_sampling,
         )?;
-        let sglang = self.minimax_sglang_resize;
-        let aligned = self.minimax_image_resize;
         let key = FetchSettings::video(&cfg, sglang);
         if sglang {
             // Native MiniMax applies Pillow once, after source-resolution decode.
@@ -602,18 +639,20 @@ impl AsyncMultiModalTracker {
                 let mut clip = connector.fetch_video_from(&source, cfg).await?;
                 if sglang {
                     let clip = Arc::make_mut(&mut clip);
-                    clip.max_long_side_pixel = max_long_side_pixel;
+                    clip.max_long_side_pixel = effective_cap;
                     // Decode hashed source bytes and sampling without a resize cap.
                     // Domain-separate Pillow pixels and include the deferred cap.
                     let mut hash = blake3::Hasher::new();
                     hash.update(b"minimax-sglang-video-pillow-day0");
                     hash.update(clip.hash.as_bytes());
-                    hash.update(&max_long_side_pixel.unwrap_or(0).to_le_bytes());
+                    hash.update(&effective_cap.unwrap_or(0).to_le_bytes());
                     clip.hash = hash.finalize().to_hex().to_string();
                 } else if aligned {
                     // The processor sizes this family's frames by the aligned
-                    // rule: the identity carries that size, as an image's does.
-                    minimax_resize::clip(Arc::make_mut(&mut clip), max_long_side_pixel);
+                    // rule: carry the size in its identity; pixel-budget
+                    // admission runs in the processor where config overrides
+                    // (`max_pixels` / `min_pixels`) are known.
+                    minimax_resize::clip(Arc::make_mut(&mut clip), effective_cap);
                 }
                 Ok(TrackedMedia::Video(clip))
             },
@@ -657,7 +696,7 @@ impl AsyncMultiModalTracker {
                 let connector = Arc::clone(&self.media_connector);
                 #[expect(
                     clippy::disallowed_methods,
-                    reason = "spawn handle is stored in self.pending and awaited in finalize(); fire-and-forget is intentional for concurrent media fetching"
+                    reason = "the handle is kept in self.pending as a PendingTask, awaited in finalize() and aborted on drop: no fetch outlives its tracker"
                 )]
                 let handle = match &self.fetch_observer {
                     None => tokio::spawn(fetch(connector, source)),
@@ -693,7 +732,7 @@ impl AsyncMultiModalTracker {
                         })
                     }
                 };
-                Slot::Fetch(handle)
+                Slot::Fetch(PendingTask(handle))
             }
         };
         self.pending.entry(modality).or_default().push(slot);
@@ -1021,15 +1060,15 @@ mod repeat_tests {
                 tracker.pending.insert(
                     Modality::Video,
                     vec![
-                        Slot::Fetch(tokio::spawn(async move {
+                        Slot::Fetch(PendingTask(tokio::spawn(async move {
                             assert!(!panic, "fetch panic");
                             Err(MultiModalError::Validation("first fetch failed".into()))
-                        })),
-                        Slot::Fetch(tokio::spawn(async move {
+                        }))),
+                        Slot::Fetch(PendingTask(tokio::spawn(async move {
                             wait.await.unwrap();
                             finished.send(()).unwrap();
                             Err(MultiModalError::Validation("sibling finished".into()))
-                        })),
+                        }))),
                     ],
                 );
                 let finalize = tracker.finalize();
@@ -1042,17 +1081,26 @@ mod repeat_tests {
                     .await
                     .is_err());
                     release.send(()).unwrap();
-                    finalize.await.unwrap_err()
+                    let error = finalize.await.unwrap_err();
+                    done.await.unwrap();
+                    error
                 } else {
                     let error =
                         tokio::time::timeout(std::time::Duration::from_secs(1), &mut finalize)
                             .await
                             .unwrap()
                             .unwrap_err();
-                    release.send(()).unwrap();
+                    // The early answer stops the sibling: it never finishes.
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_secs(1), done)
+                            .await
+                            .expect("the sibling ran on after the answer")
+                            .is_err(),
+                        "the sibling finished after the answer"
+                    );
+                    drop(release);
                     error
                 };
-                done.await.unwrap();
                 let error = error.to_string();
                 assert!(
                     error.contains(if panic {
@@ -1064,6 +1112,43 @@ mod repeat_tests {
                 );
             }
         }
+    }
+
+    /// A tracker dropped before its fetches end (its request left) stops
+    /// them: the pending fetch's future is dropped, not left to run.
+    #[tokio::test]
+    async fn a_dropped_tracker_stops_its_pending_fetches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(Arc::clone(&dropped));
+        let mut tracker = tracker();
+        tracker.enqueue(
+            Modality::Image,
+            None,
+            image_settings(),
+            MediaSource::Url(Arc::new("https://example.test/a.png".to_string())),
+            move |_, _| async move {
+                let _guard = guard;
+                std::future::pending::<MultiModalResult<TrackedMedia>>().await
+            },
+        );
+        drop(tracker);
+        for _ in 0..100 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the pending fetch ran on after its tracker was dropped"
+        );
     }
 
     /// The plan side classifies a URL part as the fetch will: the scheme as
@@ -1174,6 +1259,7 @@ mod repeat_tests {
                 tracker
                     .push_part(MediaContentPart::VideoUrl {
                         url: format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into(),
+                        detail: None,
                         uuid: None,
                         fps: Some(1.0),
                         max_long_side_pixel: cap,
@@ -1202,6 +1288,82 @@ mod repeat_tests {
                 };
                 assert_eq!((frame.width, frame.height), expected);
             }
+        }
+    }
+
+    /// MiniMax video clips resolve per-item `detail` (`low` = 504, `auto` = default,
+    /// `high` = 1288) on both aligned and SGLang paths, with explicit
+    /// `max_long_side_pixel` taking precedence over `detail`. Runs where ffmpeg
+    /// and ffprobe are installed, skips elsewhere.
+    #[tokio::test]
+    async fn minimax_video_detail_tiers_and_cap_precedence() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if !video_tools_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1600x900:rate=2",
+                "-t",
+                "1",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(path).unwrap();
+        let url: Arc<String> = format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into();
+
+        for (sglang, aligned) in [(true, false), (false, true)] {
+            let mut hashes = Vec::new();
+            for (detail, cap, expected_cap) in [
+                (Some(ImageDetail::Low), None, Some(504)),
+                (Some(ImageDetail::Auto), None, None),
+                (Some(ImageDetail::High), None, Some(1288)),
+                (Some(ImageDetail::Low), Some(1008), Some(1008)),
+            ] {
+                let mut tracker = tracker()
+                    .with_minimax_sglang_resize(sglang)
+                    .with_minimax_image_resize(aligned);
+                tracker
+                    .push_part(MediaContentPart::VideoUrl {
+                        url: Arc::clone(&url),
+                        detail,
+                        uuid: None,
+                        fps: Some(1.0),
+                        max_long_side_pixel: cap,
+                    })
+                    .unwrap();
+                let output = tracker.finalize().await.unwrap();
+                let TrackedMedia::Video(clip) = &output.data[&Modality::Video][0] else {
+                    panic!("video expected");
+                };
+                assert_eq!(
+                    clip.max_long_side_pixel(),
+                    expected_cap,
+                    "sglang={sglang} detail={detail:?} cap={cap:?}"
+                );
+                hashes.push(clip.hash.clone());
+            }
+            let unique: std::collections::HashSet<_> = hashes.iter().collect();
+            assert_eq!(
+                unique.len(),
+                hashes.len(),
+                "sglang={sglang} distinct hashes"
+            );
         }
     }
 

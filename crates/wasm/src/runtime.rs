@@ -310,6 +310,11 @@ impl WasmThreadPool {
                     input,
                     response,
                 } => {
+                    // A caller that stopped waiting reads no answer: its task, input and all, is
+                    // dropped without running, so it holds no worker from the tasks behind it.
+                    if response.is_closed() {
+                        continue;
+                    }
                     let result = Self::execute_component_in_worker(
                         &engine,
                         &linker,

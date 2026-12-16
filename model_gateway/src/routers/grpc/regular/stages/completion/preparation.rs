@@ -1,9 +1,4 @@
-//! Completion preparation stage: resolve prompt(s), tokenize, create stop decoder.
-//!
-//! This is the `/v1/completions` Stage 1 equivalent. It intentionally builds on top of
-//! the native completion pipeline typing introduced in PR #840. It keeps
-//! `CompletionRequest` native in the request context instead of laundering it
-//! through `GenerateRequest`.
+//! `/v1/completions` keeps `CompletionRequest` in context without a `GenerateRequest` conversion.
 
 use std::sync::Arc;
 
@@ -20,7 +15,7 @@ use crate::routers::{
         context::{CompletionItem, PreparationOutput, RequestContext},
         regular::stages::token_ids::{
             decodable_ids, reject_unknown_token_id, reported_embedding_rows,
-            validate_logit_bias_token_ids,
+            validate_logit_bias_token_ids, validate_stop_token_ids,
         },
         utils,
     },
@@ -36,8 +31,8 @@ impl PipelineStage for CompletionPreparationStage {
         let tokenizer =
             utils::resolve_tokenizer(ctx, "CompletionPreparationStage::execute").map_err(|e| *e)?;
 
-        // The embedding table the model's workers report, read only after an id the
-        // tokenizer does not know (the bound of the `logit_bias` keys and of `token_prompt`).
+        // For prompt IDs, `logit_bias` keys and `stop_token_ids`, defer the embedding bound
+        // lookup to `first_unknown_token_id` (unknown ID or no tokenizer vocabulary).
         let worker_registry = &ctx.components.worker_registry;
         let model_id = ctx.input.model_id.as_str();
         let embedding_rows = || reported_embedding_rows(worker_registry, model_id);
@@ -48,6 +43,12 @@ impl PipelineStage for CompletionPreparationStage {
             embedding_rows,
         )
         .map_err(|e| error::bad_request("logit_bias_invalid_key", e))?;
+        validate_stop_token_ids(
+            request.stop_token_ids.as_deref(),
+            tokenizer.as_ref(),
+            embedding_rows,
+        )
+        .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
         // Empty arrays are rejected at the boundary (`validate_completion_prompt`).
         let items = match &request.prompt {
@@ -101,13 +102,14 @@ impl PipelineStage for CompletionPreparationStage {
     }
 }
 
-/// The text prompts encoded (without special tokens: a completion's text is
-/// sent as written), one item per prompt.
+/// Send completion text as written, without adding special tokens. The encoder borrows
+/// the single copy made for each prompt.
 async fn encode_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     prompts: &[String],
 ) -> Result<Vec<CompletionItem>, Response> {
-    let encodings = utils::encode_texts_blocking(tokenizer.clone(), prompts, false)
+    let mut texts = prompts.to_vec();
+    let encodings = utils::encode_texts_blocking(tokenizer.clone(), &mut texts, false)
         .await
         .map_err(|e| {
             error!(
@@ -118,19 +120,17 @@ async fn encode_prompts(
             error::bad_request("tokenization_failed", format!("Tokenization failed: {e}"))
         })?;
 
-    Ok(prompts
-        .iter()
+    Ok(texts
+        .into_iter()
         .zip(encodings)
         .map(|(text, encoding)| CompletionItem {
-            text: text.clone(),
+            text,
             token_ids: encoding.into_token_ids(),
         })
         .collect())
 }
 
-/// The name of a list of prompt token ids in a refusal: `prompt`, or
-/// `prompt[b]` for one list of a batch. It writes itself where a refusal is
-/// formatted, so a call that is not refused builds no text for it.
+/// Format `prompt` or `prompt[b]` only on rejection.
 #[derive(Clone, Copy)]
 enum PromptField {
     Whole,
@@ -146,23 +146,11 @@ impl std::fmt::Display for PromptField {
     }
 }
 
-/// The token prompts of a call, one item per list. A prompt given as token
-/// ids goes to the engine as given, with no encode, once every id is bound to
-/// a row of the model's embedding table ([`reject_unknown_token_id`], the rule
-/// `/generate` applies to `input_ids`: on the headless lanes an id past the
-/// table is an out-of-range index on the engine, not a refused request). Its
-/// text, for `echo` and for the policies that route on text, is the decode of
-/// the ids the tokenizer knows ([`decodable_ids`]) with special tokens kept,
-/// as the engines' own servers echo a token prompt: an id known only to the
-/// engine's table rides the wire and leaves no text, on every decoder (the
-/// byte-level and HF decoders would drop it, the tiktoken decoder would
-/// refuse it). An id inside the tokenizer's range that its encoding never
-/// assigned (a hole of a tiktoken id space) is the decode's to find, and is
-/// refused as the client's error. The lists are checked first, the first
-/// refusal ending the call, then decoded as one pass of the call
-/// ([`utils::decode_ids_blocking`]): in place up to the bound, on the pool
-/// past it, as a call's texts are ([`encode_prompts`]). `field` names the
-/// list at an index in a refusal ([`PromptField`]).
+/// Check lists before decoding and stop at the first rejection. Use the same embedding bound
+/// as `/generate` uses for `input_ids` to prevent out-of-range indexing on headless engines.
+/// Send IDs unchanged. For `echo` and text routing, keep special tokens as the engines do,
+/// but omit engine-only IDs from the text (see [`decodable_ids`]). [`utils::decode_ids_blocking`]
+/// decodes the batch in one pass, using the pool above the same size limit as text prompts.
 async fn token_prompts(
     tokenizer: &Arc<dyn Tokenizer>,
     batches: &[Vec<u32>],
@@ -186,10 +174,8 @@ async fn token_prompts(
     let texts = utils::decode_ids_blocking(tokenizer.clone(), decodable, false)
         .await
         .map_err(|e| {
-            // The range check behind `decodable_ids` is a fast path, not a guarantee: a
-            // tiktoken encoding leaves holes below its reported size (ids with neither a
-            // rank nor a special token), which only the decode finds. Such an id is the
-            // client's to drop, as one past the bound is.
+            // An in-range tiktoken ID may have neither a rank nor a special token. Only
+            // decoding detects these holes. Treat them as client errors.
             warn!(
                 function = "CompletionPreparationStage::execute",
                 error = %e,

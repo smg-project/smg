@@ -134,11 +134,14 @@ pub enum ThinkingToggle {
 }
 
 /// Detect whether the chat template supports a thinking/reasoning toggle
-/// and what its default value is. A `thinking` variable counts where the
-/// template's code reads it (`mentions_thinking_variable`), not where its
-/// prose prints the word. The default is read from the template's text: a
-/// state built from the template takes it only where the template's own
-/// renders do not say (`ChatTemplateState::rendered_thinking_default`).
+/// and what its default value is, from the template's text. A `thinking`
+/// variable counts where the template's code reads it
+/// (`mentions_thinking_variable`), not where its prose prints the word. A
+/// state built from the template settles the key and the default by the
+/// template's own renders where they say
+/// (`ChatTemplateState::rendered_thinking_key`,
+/// `ChatTemplateState::rendered_thinking_default`): this is the answer
+/// where they do not.
 pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
     if template.contains("think_begin_token")
         && template.contains("no_think")
@@ -161,7 +164,13 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
             Some(ThinkingKeyName::ThinkingMode),
         );
     }
+    boolean_thinking_switch(template)
+}
 
+/// The boolean thinking switch the template's text names, and its default:
+/// `enable_thinking` where the template mentions it, else a `thinking`
+/// variable it reads; none where it names neither.
+fn boolean_thinking_switch(template: &str) -> (ThinkingToggle, Option<ThinkingKeyName>) {
     let has_enable_thinking = template.contains("enable_thinking");
     let has_thinking_var = mentions_thinking_variable(template);
 
@@ -879,6 +888,17 @@ impl ThinkDetector {
     }
 }
 
+/// The thinking switch a template's renders show (see
+/// [`ChatTemplateState::rendered_thinking_key`]).
+struct RenderedKey {
+    key: ThinkingKeyName,
+    /// The default the text gives the boolean key, where the renders set a
+    /// tri-state text answer aside.
+    toggle: Option<ThinkingToggle>,
+    enable_thinking_alias: bool,
+    thinking_mode_words: bool,
+}
+
 /// What a template's text says before it is compiled: the answers a
 /// [`ChatTemplateState`] keeps per template.
 #[derive(Default)]
@@ -887,6 +907,10 @@ struct Detected {
     think_in_prefill: bool,
     thinking_toggle: ThinkingToggle,
     thinking_key_name: Option<ThinkingKeyName>,
+    /// The default of the boolean switch the text names, for a template
+    /// whose tri-state text answer its renders set aside
+    /// (`ChatTemplateState::rendered_thinking_key`).
+    boolean_toggle: ThinkingToggle,
     prefill_opens_think_block: bool,
     /// Every name the template reads (see [`ChatTemplateState::reads`]);
     /// `None` where the template did not parse, the names being unknown.
@@ -901,6 +925,10 @@ struct Detected {
 /// statements build.
 fn detect_all(template: &str) -> Detected {
     let (thinking_toggle, thinking_key_name) = detect_thinking_toggle(template);
+    let boolean_toggle = match thinking_key_name {
+        Some(ThinkingKeyName::ThinkingMode) => boolean_thinking_switch(template).0,
+        _ => thinking_toggle,
+    };
     let (
         content_format,
         think_in_prefill,
@@ -913,6 +941,7 @@ fn detect_all(template: &str) -> Detected {
         think_in_prefill,
         thinking_toggle,
         thinking_key_name,
+        boolean_toggle,
         prefill_opens_think_block,
         names_read,
         writes_built_constants,
@@ -1280,9 +1309,19 @@ impl JsonSeparators {
             key: Cow::Borrowed(b": "),
         }
     }
+
+    /// The compact pair `(',', ':')`, for a prompt encoder whose reference
+    /// passes it to `json.dumps`.
+    pub(crate) fn compact() -> Self {
+        Self {
+            item: Cow::Borrowed(b","),
+            key: Cow::Borrowed(b":"),
+        }
+    }
 }
 
-/// Formatter matching Python's `json.dumps` separator and ASCII escaping rules.
+/// Formatter matching Python's `json.dumps` separator, ASCII escaping and
+/// float spelling rules.
 #[derive(Debug, Clone)]
 struct PythonJsonFormatter<'a> {
     current_indent: usize,
@@ -1378,6 +1417,19 @@ impl Formatter for PythonJsonFormatter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// A float as `json.dumps` writes it, by Python's `repr`
+    /// (`write_python_float`): `1e-05` and `1e-06` where serde_json writes
+    /// `0.00001` and `1e-6`. serde_json hands a formatter finite floats alone.
+    fn write_f64<W>(&mut self, writer: &mut W, value: f64) -> io::Result<()>
+    where
+        W: ?Sized + io::Write,
+    {
+        let mut text = String::new();
+        // Writing into a String cannot fail.
+        let _ = write_python_float(&mut text, value);
+        writer.write_all(text.as_bytes())
     }
 
     fn begin_array<W>(&mut self, writer: &mut W) -> io::Result<()>
@@ -3335,10 +3387,11 @@ fn write_python_repr(out: &mut dyn std::fmt::Write, value: &Value) -> std::fmt::
     }
 }
 
-/// `repr(float)`: the shortest digits that read back to the number, written
-/// positionally when the decimal point falls within 1e-4 .. 1e16 and in
-/// exponent form with a sign and at least two exponent digits beyond
-/// (`1e+16`, `1e-05`), `.0` on a whole number, `nan`, `inf` and `-inf`.
+/// `repr(float)`: the shortest digits that read back to the number, a tie
+/// between two of them rounded to the even digit, written positionally when
+/// the decimal point falls within 1e-4 .. 1e16 and in exponent form with a
+/// sign and at least two exponent digits beyond (`1e+16`, `1e-05`), `.0` on
+/// a whole number, `nan`, `inf` and `-inf`.
 fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::Result {
     if number.is_nan() {
         return out.write_str("nan");
@@ -3349,18 +3402,29 @@ fn write_python_float(out: &mut dyn std::fmt::Write, number: f64) -> std::fmt::R
     if number.is_sign_negative() {
         out.write_str("-")?;
     }
-    // Rust's `{:e}` is the shortest round-trip form: `d.ddde[-]x`.
-    let scientific = format!("{:e}", number.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    if number == 0.0 {
+        return out.write_str("0.0");
+    }
+    // serde_json takes the digits as Python does: the shortest that read
+    // back, a tie rounded to the even digit (1658206780088562.25 is
+    // `1658206780088562.2`, where Rust's `{:e}` rounds it up to `.3`). Its
+    // layout is not Python's (`0.00001`, `1e-6`), so the digits and the
+    // decimal point are read off its text.
+    let text = serde_json::to_string(&number.abs()).unwrap_or_default();
+    let (mantissa, power) = text.split_once('e').unwrap_or((&text, "0"));
+    let power: i32 = power.parse().unwrap_or(0);
+    let (integer, _) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let figures: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let significant = figures.trim_start_matches('0');
+    let digits = significant.trim_end_matches('0');
     // The digits before the decimal point (Python's `decpt`).
-    let point = exponent + 1;
+    let point = power + integer.len() as i32 - (figures.len() - significant.len()) as i32;
     if !(-3..=16).contains(&point) {
         out.write_str(&digits[..1])?;
         if digits.len() > 1 {
             write!(out, ".{}", &digits[1..])?;
         }
+        let exponent = point - 1;
         let sign = if exponent < 0 { '-' } else { '+' };
         return write!(out, "e{sign}{:02}", exponent.abs());
     }
@@ -3503,7 +3567,7 @@ fn strftime(
 /// `SOURCE_DATE_EPOCH` (seconds since the Unix epoch, the reproducible-builds
 /// convention), that instant in local time, read once, so a prompt that writes
 /// the date can be reproduced on another day.
-fn render_instant() -> DateTime<FixedOffset> {
+pub(crate) fn render_instant() -> DateTime<FixedOffset> {
     static SOURCE_DATE_EPOCH: OnceLock<Option<DateTime<FixedOffset>>> = OnceLock::new();
     SOURCE_DATE_EPOCH
         .get_or_init(|| {
@@ -3536,6 +3600,18 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// The role of a chat message, found by walking its entries rather than by
+/// the map's lookup, which hashes the key: a message holds a handful of
+/// entries, the role first in the messages a router hands over, and the
+/// rewrite steps below read the role of every message on every render.
+fn message_role(message: &serde_json::Value) -> Option<&str> {
+    let (_, role) = message
+        .as_object()?
+        .iter()
+        .find(|(key, _)| key.as_str() == "role")?;
+    role.as_str()
+}
+
 /// The messages with every `developer` message rewritten as a `system`
 /// message without its `tools` field (the engine's `_convert_developer_to_system`),
 /// then the system messages merged into one at the front when a system
@@ -3545,8 +3621,7 @@ fn detect_root_role_support(template: &str) -> bool {
 pub(crate) fn developer_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_developer =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("developer");
+    let is_developer = |m: &serde_json::Value| message_role(m) == Some("developer");
     if !messages.iter().any(is_developer) {
         return None;
     }
@@ -3579,7 +3654,7 @@ pub(crate) fn developer_messages_as_system(
 pub(crate) fn root_messages_as_system(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
-    let is_root = |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("root");
+    let is_root = |m: &serde_json::Value| message_role(m) == Some("root");
     if !messages.iter().any(is_root) {
         return None;
     }
@@ -3610,8 +3685,7 @@ pub(crate) fn root_messages_as_system(
 /// [`rendered_message_order`] plays this merge over the places of the
 /// messages: the two change together.
 fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
-    let is_system =
-        |m: &serde_json::Value| m.get("role").and_then(|r| r.as_str()) == Some("system");
+    let is_system = |m: &serde_json::Value| message_role(m) == Some("system");
     if !system_behind_first(&messages, is_system) {
         return messages;
     }
@@ -4011,6 +4085,17 @@ impl OwnedMessage {
         }
     }
 
+    /// The value of an entry at its first read, the value
+    /// `Value::from_serialize` makes: a string is built by the call the
+    /// serializer's string step makes, without the thread-local guard and
+    /// the dispatch of the serializer around it.
+    fn convert(json: &JsonValue) -> Value {
+        match json {
+            JsonValue::String(text) => Value::from(text.as_str()),
+            other => Value::from_serialize(other),
+        }
+    }
+
     fn field(&self, key: &str) -> Option<Value> {
         let (index, (_, json)) = self
             .fields
@@ -4019,7 +4104,7 @@ impl OwnedMessage {
             .find(|(_, (name, _))| name.as_str() == key)?;
         Some(
             self.values[index]
-                .get_or_init(|| Value::from_serialize(json))
+                .get_or_init(|| Self::convert(json))
                 .clone(),
         )
     }
@@ -4057,7 +4142,7 @@ impl Object for OwnedMessage {
                     .map(|((name, json), cell)| {
                         (
                             Value::from(name.as_str()),
-                            cell.get_or_init(|| Value::from_serialize(json)).clone(),
+                            cell.get_or_init(|| Self::convert(json)).clone(),
                         )
                     }),
             )
@@ -4293,7 +4378,8 @@ impl RenderedLength {
 }
 
 /// The messages with every string `content` of a non-tool message replaced by
-/// a one-item text part list, or `None` when no message has one.
+/// a one-item text part list and every tool result of text parts alone
+/// joined into one text, or `None` when no message has either.
 pub(crate) fn string_content_as_text_parts(
     messages: &[serde_json::Value],
 ) -> Option<Vec<serde_json::Value>> {
@@ -4305,19 +4391,29 @@ pub(crate) fn string_content_as_text_parts(
     Some(wrapped)
 }
 
-/// Whether the OpenAI-format render wraps `message`'s content: a string, on
-/// any message but a tool result (the engine joins a result's parts back
-/// into one string, so a string it stays).
+/// Whether the OpenAI-format render rewrites `message`'s content: a string on
+/// any message but a tool result, and a tool result of text parts alone (the
+/// engine joins a result's text parts back into one string, so a string it
+/// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    message
-        .get("content")
-        .is_some_and(serde_json::Value::is_string)
-        && message.get("role").and_then(serde_json::Value::as_str) != Some("tool")
+    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
+    match message.get("content") {
+        Some(serde_json::Value::String(_)) => !tool,
+        Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
+        _ => false,
+    }
+}
+
+/// Whether a content part is a text part with its text.
+fn is_text_part(part: &serde_json::Value) -> bool {
+    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
+        && part.get("text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
 /// string `content` of a non-tool message becomes a one-item text part list
-/// where it stands, and no message is copied.
+/// and every tool result of text parts alone one text, its parts joined by a
+/// newline, where it stands; no message is copied.
 pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
     for message in messages.iter_mut() {
         if !needs_text_part_wrap(message) {
@@ -4326,8 +4422,16 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         let Some(content) = message.get_mut("content") else {
             continue;
         };
-        let text = content.take();
-        *content = serde_json::json!([{ "type": "text", "text": text }]);
+        *content = match content.take() {
+            serde_json::Value::Array(parts) => serde_json::Value::String(
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            text => serde_json::json!([{ "type": "text", "text": text }]),
+        };
     }
 }
 
@@ -4545,8 +4649,17 @@ pub struct ChatTemplateState {
     /// renders with the switch absent, or the text matcher's answer where
     /// the renders do not say (see `rendered_thinking_default`).
     thinking_toggle: ThinkingToggle,
-    /// The variable name used for the thinking toggle (if any).
+    /// The variable name used for the thinking toggle (if any): the one whose
+    /// value moves the template's render, or the text matcher's answer where
+    /// the renders do not say (see `rendered_thinking_key`).
     thinking_key_name: Option<ThinkingKeyName>,
+    /// Whether the template, keyed on `thinking`, switches on `enable_thinking`
+    /// where `thinking` is not given (DeepSeek-V4.1's), as its renders show.
+    enable_thinking_alias: bool,
+    /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
+    /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
+    /// its renders show.
+    thinking_mode_words: bool,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
     /// Whether the generation prompt opens a `<think>` block it does not
@@ -4615,6 +4728,7 @@ impl ChatTemplateState {
             think_in_prefill,
             thinking_toggle,
             thinking_key_name,
+            boolean_toggle,
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
@@ -4630,6 +4744,8 @@ impl ChatTemplateState {
             content_format,
             thinking_toggle,
             thinking_key_name,
+            enable_thinking_alias: false,
+            thinking_mode_words: false,
             think_in_prefill,
             prefill_opens_think_block,
             developer_role_supported,
@@ -4642,34 +4758,47 @@ impl ChatTemplateState {
             names_read,
             writes_built_constants,
         };
-        state.settle_by_behaviour();
+        state.settle_by_behaviour(boolean_toggle);
         Ok(state)
     }
 
     /// The templates of a configuration (see [`ConfigChatTemplates`]): the
     /// default one, and the `tool_use` one for requests that declare tools.
     pub fn from_config(templates: ConfigChatTemplates) -> Result<Self> {
-        let mut state = Self::new(templates.default)?;
-        if let Some(template) = templates.tool_use {
-            let tool_use = Self::new(Some(template))?;
-            // A request is prepared (its content shape, its thinking switch)
-            // and its answer read (the prefill's think block) by the default
-            // template's answers before the template is chosen; a pair that
-            // disagrees on them is prepared for the wrong one when tools are
-            // declared, so say so once at load, naming every answer tested.
-            if tool_use.content_format != state.content_format
-                || tool_use.thinking_toggle != state.thinking_toggle
+        let state = Self::new(templates.default)?;
+        let tool_use = templates
+            .tool_use
+            .map(|template| Self::new(Some(template)))
+            .transpose()?;
+        Ok(Self::with_tool_use(state, tool_use))
+    }
+
+    /// `state`, the default template, paired with a configuration's
+    /// `tool_use` one (see [`Self::from_config`]).
+    fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
+        if let Some(tool_use) = tool_use {
+            // A request is prepared (its thinking switch) and its answer read
+            // (the prefill's think block) by the default template's answers
+            // before the template is chosen; a pair that disagrees on them is
+            // prepared for the wrong one when tools are declared, so say so
+            // once at load, naming every answer tested. The content shape
+            // follows the template chosen (`content_format_for_tools`).
+            if tool_use.thinking_toggle != state.thinking_toggle
                 || tool_use.thinking_key_name != state.thinking_key_name
+                || tool_use.enable_thinking_alias != state.enable_thinking_alias
+                || tool_use.thinking_mode_words != state.thinking_mode_words
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
             {
                 tracing::warn!(
-                    default_content_format = ?state.content_format,
-                    tool_use_content_format = ?tool_use.content_format,
                     default_thinking_toggle = ?state.thinking_toggle,
                     tool_use_thinking_toggle = ?tool_use.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                    default_enable_thinking_alias = state.enable_thinking_alias,
+                    tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                    default_thinking_mode_words = state.thinking_mode_words,
+                    tool_use_thinking_mode_words = tool_use.thinking_mode_words,
                     default_think_in_prefill = state.think_in_prefill,
                     tool_use_think_in_prefill = tool_use.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -4680,7 +4809,7 @@ impl ChatTemplateState {
             }
             state.tool_use = Some(Box::new(tool_use));
         }
-        Ok(state)
+        state
     }
 
     /// The templates of a checkpoint: the configuration's (see
@@ -4690,24 +4819,78 @@ impl ChatTemplateState {
     /// declares no tools through the processor's template when the checkpoint
     /// has one, and one that declares tools through the tokenizer's, so the
     /// processor's is kept for the tool-less requests where it differs from
-    /// the default template; one equal to it, or one without a default
-    /// template to differ from (the loaders take the legacy file as the one
-    /// template of such a configuration), changes nothing.
+    /// the default template; one equal to it changes nothing.
     ///
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
-    /// toggle and its key, the prefill's think block) and on how a history
-    /// tool call's arguments are written: those answers are read from the
-    /// default template before the request's template is chosen, so a
-    /// processor template that disagrees would render a prompt the parser is
-    /// not set up for. Such a template, like one that does not compile, is
-    /// not used, every request renders through the tokenizer's templates as
-    /// before, and the load says why. The content format may differ: it
-    /// follows the selected template ([`Self::content_format_for_tools`]).
+    /// toggle, its key, whether `enable_thinking` is that key's alias and a
+    /// `thinking_mode` word decides ahead of it, the prefill's think block)
+    /// and on how a history tool call's arguments are
+    /// written: those answers are read from the default template before the
+    /// request's template is chosen, so a processor template that disagrees
+    /// would render a prompt the parser is not set up for. Such a template,
+    /// like one that does not compile, is not used, every request renders
+    /// through the tokenizer's templates as before, and the load says why.
+    /// The content format may differ: it follows the selected template
+    /// ([`Self::content_format_for_tools`]).
+    ///
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's as its default, as a named pair, when the two agree on the
+    /// answers above: a request without tools renders through it, one with
+    /// tools through `tool_use`, and both are prepared by the same answers.
+    /// Without it the engine's tokenizer has no template for a request
+    /// without tools. One that disagrees, like one that does not compile, is
+    /// not used: such a request has no template, as before, and the load
+    /// says why. Beside a configuration without any template the processor's
+    /// is not kept: the loaders that discover a checkpoint's files already
+    /// take the legacy file as its one template.
     pub fn from_checkpoint(
         templates: ConfigChatTemplates,
         processor: Option<String>,
     ) -> Result<Self> {
+        if templates.default.is_none() {
+            if let Some(template) = templates.tool_use {
+                let tool_use = Self::new(Some(template))?;
+                let default = match processor.map(|template| Self::new(Some(template))) {
+                    Some(Ok(processor)) if tool_use.prepares_thinking_as(&processor) => processor,
+                    Some(Ok(processor)) => {
+                        tracing::warn!(
+                            tool_use_thinking_toggle = ?tool_use.thinking_toggle,
+                            processor_thinking_toggle = ?processor.thinking_toggle,
+                            tool_use_thinking_key_name = ?tool_use.thinking_key_name,
+                            processor_thinking_key_name = ?processor.thinking_key_name,
+                            tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                            processor_enable_thinking_alias = processor.enable_thinking_alias,
+                            tool_use_thinking_mode_words = tool_use.thinking_mode_words,
+                            processor_thinking_mode_words = processor.thinking_mode_words,
+                            tool_use_think_in_prefill = tool_use.think_in_prefill,
+                            processor_think_in_prefill = processor.think_in_prefill,
+                            tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
+                            processor_prefill_opens_think_block =
+                                processor.prefill_opens_think_block,
+                            tool_use_raw_tool_call_arguments = tool_use.raw_tool_call_arguments,
+                            processor_raw_tool_call_arguments = processor.raw_tool_call_arguments,
+                            "the checkpoint's processor chat template disagrees with its \
+                             `tool_use` template on how a request's thinking is prepared and \
+                             read or on how a history tool call's arguments are written, and is \
+                             not used; a request without tools has no chat template to render \
+                             through"
+                        );
+                        Self::new(None)?
+                    }
+                    Some(Err(e)) => {
+                        tracing::warn!(
+                            "the checkpoint's processor chat template does not compile and is \
+                             not used; a request without tools has no chat template to render \
+                             through: {e}"
+                        );
+                        Self::new(None)?
+                    }
+                    None => Self::new(None)?,
+                };
+                return Ok(Self::with_tool_use(default, Some(tool_use)));
+            }
+        }
         let processor = processor.filter(|template| {
             templates
                 .default
@@ -4725,6 +4908,10 @@ impl ChatTemplateState {
                     processor_thinking_toggle = ?processor.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     processor_thinking_key_name = ?processor.thinking_key_name,
+                    default_enable_thinking_alias = state.enable_thinking_alias,
+                    processor_enable_thinking_alias = processor.enable_thinking_alias,
+                    default_thinking_mode_words = state.thinking_mode_words,
+                    processor_thinking_mode_words = processor.thinking_mode_words,
                     default_think_in_prefill = state.think_in_prefill,
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
@@ -4751,6 +4938,11 @@ impl ChatTemplateState {
     fn prepares_thinking_as(&self, other: &Self) -> bool {
         other.thinking_toggle == self.thinking_toggle
             && other.thinking_key_name == self.thinking_key_name
+            // The gateway reads `enable_thinking` as the switch's alias, and a
+            // `thinking_mode` word ahead of it, by the default template's
+            // answers.
+            && other.enable_thinking_alias == self.enable_thinking_alias
+            && other.thinking_mode_words == self.thinking_mode_words
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
             // The answer the gateway reads: a named pair's comes from its
@@ -4769,6 +4961,8 @@ impl ChatTemplateState {
             content_format: ChatTemplateContentFormat::default(),
             thinking_toggle: ThinkingToggle::None,
             thinking_key_name: None,
+            enable_thinking_alias: false,
+            thinking_mode_words: false,
             think_in_prefill: false,
             prefill_opens_think_block: false,
             developer_role_supported: true,
@@ -4836,8 +5030,9 @@ impl ChatTemplateState {
         messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
+        let switch = self.kwargs_switch(params.template_kwargs);
         self.template_for(&params)
-            .render_with_continuation(messages, params)
+            .render_with_continuation(messages, params, switch)
     }
 
     /// The template a request renders through (see
@@ -4887,10 +5082,14 @@ impl ChatTemplateState {
         )
     }
 
+    /// Render through this template; `switch` is the thinking switch the
+    /// request's kwargs set as the gateway reads them, under the answers of
+    /// the template the request was prepared by (see [`Self::kwargs_switch`]).
     fn render_with_continuation(
         &self,
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
+        switch: Option<bool>,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -4919,9 +5118,10 @@ impl ChatTemplateState {
         // Render the same way, so that a template whose two branches differ (a
         // separator after every part, a truthiness check on the content)
         // produces the engine's prompt for string content too. A tool result
-        // stays a string: the engine joins its text parts back into one.
+        // stays a string, and one of text parts alone becomes one: the engine
+        // joins a result's text parts back into one, a newline between them.
         // Messages the caller handed over are wrapped where they stand;
-        // borrowed ones are copied first, and only when one has a string.
+        // borrowed ones are copied first, and only when one needs the rewrite.
         if self.content_format == ChatTemplateContentFormat::OpenAI
             && messages.iter().any(needs_text_part_wrap)
         {
@@ -4951,15 +5151,18 @@ impl ChatTemplateState {
             }
         }
 
-        // Apply the resolved thinking preference under the template's own toggle
-        // key (`enable_thinking` vs `thinking`, per detection). Skip entirely
-        // (no clone) when the caller already set that key explicitly — the
-        // explicit value wins.
-        if let (Some(thinking), Some(key)) = (params.thinking, self.thinking_key_name) {
+        // Apply the thinking preference under the template's own toggle key
+        // (`enable_thinking` vs `thinking`, per detection): the switch the
+        // kwargs set as the gateway's parser arming reads them (an alias, a
+        // mode word, or the key of the template the request was prepared by,
+        // where a `tool_use` or processor template renders it), else the
+        // resolved preference. Skip entirely (no clone) when the caller
+        // already set this template's key: the explicit value wins.
+        if let (Some(thinking), Some(key)) = (switch.or(params.thinking), self.thinking_key_name) {
             let kwarg_key = key.as_kwarg();
             if params
                 .template_kwargs
-                .is_none_or(|k| !k.contains_key(kwarg_key))
+                .is_none_or(|kwargs| !kwargs.contains_key(kwarg_key))
             {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
                 kwargs.insert(kwarg_key.to_string(), key.value(thinking));
@@ -5157,6 +5360,8 @@ impl ChatTemplateState {
             content_format: self.content_format,
             thinking_toggle: self.thinking_toggle,
             thinking_key_name: self.thinking_key_name,
+            enable_thinking_alias: self.enable_thinking_alias,
+            thinking_mode_words: self.thinking_mode_words,
             think_in_prefill: self.think_in_prefill,
             prefill_opens_think_block: self.prefill_opens_think_block,
             developer_role_supported: self.developer_role_supported,
@@ -5518,6 +5723,7 @@ impl ChatTemplateState {
             think_in_prefill,
             thinking_toggle,
             thinking_key_name,
+            boolean_toggle,
             prefill_opens_think_block,
             names_read,
             writes_built_constants,
@@ -5540,7 +5746,7 @@ impl ChatTemplateState {
         self.tool_use = None;
         self.processor = None;
         self.marked = false;
-        self.settle_by_behaviour();
+        self.settle_by_behaviour(boolean_toggle);
         Ok(())
     }
 
@@ -5554,6 +5760,46 @@ impl ChatTemplateState {
 
     pub fn thinking_key_name(&self) -> Option<ThinkingKeyName> {
         self.thinking_key_name
+    }
+
+    /// Whether the template takes `enable_thinking` as the alias of the
+    /// `thinking` switch it is keyed on: its render follows `enable_thinking`
+    /// where `thinking` is not given, and `thinking` where both are
+    /// (DeepSeek-V4.1's).
+    pub(crate) fn takes_enable_thinking_alias(&self) -> bool {
+        self.enable_thinking_alias
+    }
+
+    /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
+    /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's).
+    pub(crate) fn takes_thinking_mode_words(&self) -> bool {
+        self.thinking_mode_words
+    }
+
+    /// The thinking switch a request's kwargs set, read as the gateway reads
+    /// it under this template's answers: a `thinking_mode` of `"thinking"`
+    /// or `"chat"` where the template takes those words, else the boolean
+    /// under its key, else `enable_thinking` where that is the key's alias.
+    /// `None` where the kwargs set none, or the key takes words.
+    fn kwargs_switch(&self, kwargs: Option<&HashMap<String, serde_json::Value>>) -> Option<bool> {
+        let kwargs = kwargs?;
+        let boolean = |name: &str| kwargs.get(name).and_then(serde_json::Value::as_bool);
+        let words = self
+            .thinking_mode_words
+            .then(|| match kwargs.get("thinking_mode")?.as_str()? {
+                "thinking" => Some(true),
+                "chat" => Some(false),
+                _ => None,
+            })
+            .flatten();
+        words.or_else(|| match self.thinking_key_name? {
+            ThinkingKeyName::Thinking => boolean("thinking").or_else(|| {
+                self.enable_thinking_alias
+                    .then(|| boolean("enable_thinking"))?
+            }),
+            ThinkingKeyName::EnableThinking => boolean("enable_thinking"),
+            ThinkingKeyName::ReasoningEffort | ThinkingKeyName::ThinkingMode => None,
+        })
     }
 
     /// `reasoning_effort` values that turn thinking on for this template.
@@ -5619,7 +5865,9 @@ impl ChatTemplateState {
         // In a named pair the `tool_use` template is the one with the
         // tool-call branch, and every request that renders a tool call goes
         // through it; the default template (plain chat, as a rule) has no
-        // answer of its own.
+        // answer of its own, and a processor's template is taken as the
+        // default only when it answers as `tool_use` does (see
+        // `Self::from_checkpoint`).
         self.tool_use
             .as_ref()
             .map_or(self.raw_tool_call_arguments, |tool_use| {
@@ -5687,11 +5935,126 @@ impl ChatTemplateState {
         }
     }
 
+    /// Decide the thinking switch's key by the template's behaviour, as
+    /// Jinja scopes it, not by its source: one bare user turn with the
+    /// generation prompt, rendered with each boolean on and off, both given
+    /// against each other, and the words a key may take, at one instant.
+    ///
+    /// - A boolean switches the template where its on and off renders
+    ///   differ. One that alone switches it is the key; where both do, the
+    ///   key is the one whose value a render with both given follows, and
+    ///   `enable_thinking` is the alias of a `thinking` key.
+    /// - A tri-state text answer (`thinking_mode`) stands where
+    ///   `"enabled"` and `"disabled"` render apart, or no boolean switches;
+    ///   otherwise the boolean is the key (DeepSeek-V4.1's templates refuse
+    ///   those words), with the text's default for it (`boolean_toggle`).
+    /// - The template takes the mode words where a `thinking_mode` of
+    ///   `"chat"` renders the key's off prompt with the key on, and
+    ///   `"thinking"` its on prompt with the key off.
+    ///
+    /// `None` where the renders do not say (a bare turn that does not
+    /// render, no value that moves it, both booleans read together): the text
+    /// matcher's answer stands ([`detect_thinking_toggle`]).
+    fn rendered_thinking_key(&self, boolean_toggle: ThinkingToggle) -> Option<RenderedKey> {
+        let text_key = self.thinking_key_name?;
+        if text_key == ThinkingKeyName::ReasoningEffort {
+            return None;
+        }
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        // One instant for every render, as in `rendered_thinking_default`.
+        let now = render_instant();
+        let render = |kwargs: &[(&str, serde_json::Value)]| {
+            let kwargs: HashMap<String, serde_json::Value> = kwargs
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), value.clone()))
+                .collect();
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                now: Some(now),
+                ..Default::default()
+            };
+            self.apply(&messages, params).ok()
+        };
+        let on_off = |name: &str| {
+            let on = render(&[(name, true.into())])?;
+            let off = render(&[(name, false.into())])?;
+            (on != off).then_some((on, off))
+        };
+        let thinking = on_off("thinking");
+        let enable_thinking = on_off("enable_thinking");
+        let tri_state = text_key == ThinkingKeyName::ThinkingMode;
+        if tri_state {
+            let words_switch = match (
+                render(&[("thinking_mode", "enabled".into())]),
+                render(&[("thinking_mode", "disabled".into())]),
+            ) {
+                (Some(enabled), Some(disabled)) => enabled != disabled,
+                _ => false,
+            };
+            if words_switch {
+                return None;
+            }
+        }
+        let alias = enable_thinking.is_some();
+        let (key, (on, off)) = match (thinking, enable_thinking) {
+            (Some(by_thinking), Some(by_enable)) => {
+                let both = |thinking: bool| {
+                    render(&[
+                        ("thinking", thinking.into()),
+                        ("enable_thinking", (!thinking).into()),
+                    ])
+                };
+                let (on_off, off_on) = (both(true), both(false));
+                if on_off.as_ref() == Some(&by_thinking.0)
+                    && off_on.as_ref() == Some(&by_thinking.1)
+                {
+                    (ThinkingKeyName::Thinking, by_thinking)
+                } else if on_off.as_ref() == Some(&by_enable.1)
+                    && off_on.as_ref() == Some(&by_enable.0)
+                {
+                    (ThinkingKeyName::EnableThinking, by_enable)
+                } else {
+                    return None;
+                }
+            }
+            (Some(by_thinking), None) => (ThinkingKeyName::Thinking, by_thinking),
+            (None, Some(by_enable)) => (ThinkingKeyName::EnableThinking, by_enable),
+            (None, None) => return None,
+        };
+        let name = key.as_kwarg();
+        let thinking_mode_words = render(&[("thinking_mode", "chat".into()), (name, true.into())])
+            .is_some_and(|chat| chat == off)
+            && render(&[("thinking_mode", "thinking".into()), (name, false.into())])
+                .is_some_and(|thinking| thinking == on);
+        Some(RenderedKey {
+            key,
+            toggle: tri_state.then_some(match boolean_toggle {
+                ThinkingToggle::None => ThinkingToggle::DefaultOn,
+                toggle => toggle,
+            }),
+            enable_thinking_alias: key == ThinkingKeyName::Thinking && alias,
+            thinking_mode_words,
+        })
+    }
+
     /// The answers read from the template's behaviour once its environment
-    /// is in place: how it writes a history tool call's arguments, and the
-    /// thinking switch's default where its renders say it.
-    fn settle_by_behaviour(&mut self) {
+    /// is in place: how it writes a history tool call's arguments, the
+    /// thinking switch's key and its default where its renders say them
+    /// (`boolean_toggle`: the default of the boolean switch the text names,
+    /// see [`Self::rendered_thinking_key`]).
+    fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
+        self.enable_thinking_alias = false;
+        self.thinking_mode_words = false;
+        if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
+            self.thinking_key_name = Some(rendered.key);
+            if let Some(toggle) = rendered.toggle {
+                self.thinking_toggle = toggle;
+            }
+            self.enable_thinking_alias = rendered.enable_thinking_alias;
+            self.thinking_mode_words = rendered.thinking_mode_words;
+        }
         if let Some(default) = self.rendered_thinking_default() {
             self.thinking_toggle = default;
         }

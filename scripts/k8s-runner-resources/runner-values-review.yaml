@@ -264,8 +264,8 @@ template:
         allowPrivilegeEscalation: false
       resources:
         requests:
-          cpu: 50m
-          memory: 32Mi
+          cpu: 250m
+          memory: 128Mi
         limits:
           cpu: 250m
           memory: 128Mi

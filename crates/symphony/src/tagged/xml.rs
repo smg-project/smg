@@ -270,7 +270,7 @@ enum Mode {
 /// The characters a tag's name is made of: anything but whitespace and the angle brackets, since
 /// the template writes any key (BFCL's hold `ñ`, OData's `$filter`, MongoDB's `$gt`); `/` is
 /// allowed anywhere here and judged when the tag is whole.
-fn is_tag_byte(c: char) -> bool {
+pub(crate) fn is_tag_byte(c: char) -> bool {
     !c.is_whitespace() && !matches!(c, '<' | '>')
 }
 
@@ -481,6 +481,16 @@ impl Assembler {
     /// with no parameter yet is not: the model may have stopped before the first.
     fn whole_but_its_close(&self) -> bool {
         self.written > 0 && self.open.is_empty() && self.closes_whole()
+    }
+
+    /// Whether the arguments object holds every parameter `declared` lists as `required` for the
+    /// call's function ([`Declared::required`]), asked once the call is whole but for its close,
+    /// when nothing below the arguments object is open and its keys are the object's own. A
+    /// function no tool declares, or whose schema lists nothing required, has nothing to miss.
+    fn wrote_required(&self, declared: &Declared) -> bool {
+        self.function
+            .as_deref()
+            .is_none_or(|function| declared.required(function).all(|name| self.holds_key(name)))
     }
 
     /// A streamed string still open when the call ends, at its closing marker or at the stream's
@@ -1299,14 +1309,16 @@ impl Assembler {
         self.report(why, out);
     }
 
-    /// A closing tag that names nothing open, between elements: refused and counted like any
-    /// tag out of its place ([`Self::refuse_between`]), but the one refusal that costs the call
-    /// nothing, since such a tag carries no member the client could lose; the call is as whole
-    /// after it as before. (One that names an open element further out is no such tag: the
-    /// members after it would land in the wrong container, [`Self::close_tag`].)
+    /// A closing tag that names nothing open, between elements: ignored. Its bytes are refused
+    /// as any bytes the syntax has no place for ([`Self::refuse_between`]), under the one
+    /// reason that says the tag carried nothing (`StrayClosingTag`), and it is the one refusal
+    /// that costs the call nothing, since such a tag carries no member the client could lose;
+    /// the call is as whole after it as before. (One that names an open element further out is
+    /// no such tag: the members after it would land in the wrong container,
+    /// [`Self::close_tag`].)
     fn refuse_stray_close(&mut self, bytes: &str, out: &mut Events) {
         let whole = !self.refused;
-        self.refuse_between(bytes, MalformedReason::TagOutOfPlace, out);
+        self.refuse_between(bytes, MalformedReason::StrayClosingTag, out);
         self.refused = !whole;
     }
 
@@ -1374,14 +1386,17 @@ impl crate::engine::CallAssembler for Assembler {
     }
 
     /// The model's own stop is the call's end where the call is whole but for the invoke's
-    /// closing tag (`Assembler::whole_but_its_close`): the model wrote every element it opened
-    /// to its close and then ended its output, so the call is complete as it stands. A stop
-    /// inside an element, after a tag begun or after bytes refused that cost the call still finds
-    /// the call open, and a cut never ends one. A stop sequence of the request's is no such stop:
-    /// a driver hands it over as another finish, which ends the call as a cut does (the stop row
-    /// in `format`).
-    fn ends_with_the_output(&self, cut: bool) -> bool {
-        !cut && self.whole_but_its_close()
+    /// closing tag (`Assembler::whole_but_its_close`) and holds every parameter its function's
+    /// schema lists as `required` (`Assembler::wrote_required`): the model wrote every element it
+    /// opened to its close and then ended its output, so the call is complete as it stands. A
+    /// stop inside an element, after a tag begun or after bytes refused that cost the call still
+    /// finds the call open, and so does a stop before a required parameter: the model may have
+    /// stopped before it, and a stop that takes no more than optional parameters ends a call no
+    /// reader can tell from one that left them out. A cut never ends one. A stop sequence of the
+    /// request's is no such stop: a driver hands it over as another finish, which ends the call
+    /// as a cut does (the stop row in `format`).
+    fn ends_with_the_output(&self, cut: bool, declared: &Declared) -> bool {
+        !cut && self.whole_but_its_close() && self.wrote_required(declared)
     }
 
     fn finish(self: Box<Self>, out: &mut Events) {

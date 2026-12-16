@@ -94,6 +94,21 @@ fn the_default_filter_gives_the_worker_crate_the_configured_level() {
     assert!(!error.would_enable("smg_worker::jobs::queue", &Level::WARN));
 }
 
+/// The engine wire crates' lines take the configured level as well. Their
+/// names start with no entry's name, so with no entry of their own their
+/// handshake lines stayed at the dependencies' WARN at every level.
+#[test]
+fn the_default_filter_gives_the_engine_wire_crates_the_configured_level() {
+    let info = targets(&build_workspace_filter("info"));
+    assert!(info.would_enable("engine_zmq_client::transport", &Level::INFO));
+    assert!(info.would_enable("engine_zmq_adapter::client", &Level::INFO));
+    assert!(!info.would_enable("engine_zmq_client::transport", &Level::DEBUG));
+    let debug = targets(&build_workspace_filter("debug"));
+    assert!(debug.would_enable("engine_zmq_adapter::stops", &Level::DEBUG));
+    let error = targets(&build_workspace_filter("error"));
+    assert!(!error.would_enable("engine_zmq_client::connector", &Level::WARN));
+}
+
 /// The discovery crate's lines take the configured level by the crate's
 /// own entry. They do not rest on the gateway's entry, whose name is a
 /// prefix of the crate's: with that entry out they still show.

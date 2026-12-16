@@ -986,6 +986,28 @@ async fn string_stops_are_matched_by_the_servicer() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+/// A request's string stops are built once: every choice's matcher shares
+/// that build. The stop is one no other case sends, so the count is this
+/// request's alone.
+#[tokio::test]
+async fn four_choices_share_one_build_of_their_string_stops() {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let mut h = harness(model_info(), Some(tokenizer)).await;
+    let stops = vec!["token test".to_string()];
+    let mut request = generate_request("r40", true, stops.clone());
+    request.sampling_params.as_mut().unwrap().n = 4;
+    let _stream = h
+        .client
+        .generate(request)
+        .await
+        .expect("generate")
+        .into_inner();
+    for _ in 0..4 {
+        recv_add(&mut h.engine_in).await;
+    }
+    assert_eq!(crate::stop_match::rule_builds(&stops), 1);
+}
+
 /// The servicer's own matched-stop terminal for a fan-out's second choice
 /// carries that choice's index, as the engine's completes do: the stop string
 /// matches on choice 1 while choice 0 is still open, and choice 0 then ends on
@@ -1620,7 +1642,11 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
         (0, 0)
     );
     assert!((idle.loads[0].token_usage - 0.1).abs() < 1e-9);
-    assert_eq!(idle.loads[0].active_token_usage, Some(0.1));
+    assert_eq!(
+        idle.loads[0].active_token_usage,
+        Some(0.0),
+        "drained rank keeps reported KV usage while zeroing active KV usage"
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -1839,8 +1865,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publisher");
     relay_takes_the_first_two_batches(&mut publisher, &relay).await;
 
@@ -1879,8 +1904,7 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publisher");
     replayed_from_the_publishers_start(&mut publisher, &mut router, &relay).await;
 
@@ -2122,8 +2146,7 @@ async fn every_rank_of_a_data_parallel_publisher_reaches_the_gateway() {
         .server
         .state
         .shared
-        .kv_relay
-        .clone()
+        .kv_relay()
         .expect("a relay for the publishers");
     // Each SUB connect is asynchronous: publish sequence 0 on both ranks
     // until the relay has taken both (repeats are duplicates).
@@ -2890,6 +2913,143 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
     assert_scheduler_idle(&mut rank0_in).await;
     assert_scheduler_idle(&mut rank1_in).await;
     assert_eq!(server.active_requests(), 0);
+
+    // With swapped identities (engine index 0 = handshake rank 1, index 1 =
+    // rank 0), a load tail from engine 0 must certify rank 1 alone — never
+    // rank 0 — on both GetLoads and pushed load records, and tracker estimates
+    // for queued work submitted to rank 1 must land on rank 1 rather than rank 0.
+    let mut queued_r1_req = generate_request("queued-r1", false, Vec::new());
+    queued_r1_req.data_parallel_rank = Some(1);
+    queued_r1_req
+        .sampling_params
+        .as_mut()
+        .expect("sampling_params")
+        .max_new_tokens = Some(100);
+    let mut queued_r1_stream = client
+        .generate(queued_r1_req)
+        .await
+        .expect("generate on rank 1")
+        .into_inner();
+    let _queued_add = recv_add(&mut rank1_in).await;
+    send(
+        &mut rank1_out,
+        &BatchTokenIDOutSlim {
+            engine_index: 0,
+            ..batch("load-r1", vec![], 0, None, Some((1, 3, 20, 100)))
+        },
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let r1_before_tp = loop {
+        let r1 = client
+            .get_loads(ts::GetLoadsRequest {
+                dp_rank: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("rank 1 GetLoads")
+            .into_inner();
+        if r1.dp_rank_count_verified {
+            assert_eq!(r1.loads.len(), 1);
+            assert_eq!(r1.loads[0].dp_rank, 1);
+            assert!((r1.loads[0].token_usage - 0.2).abs() < 1e-9);
+            assert!(
+                r1.loads[0].num_waiting_uncached_tokens > 0,
+                "queued prompt submitted to swapped rank 1 must be estimated on rank 1: {:?}",
+                r1.loads[0]
+            );
+            break r1.loads[0].gen_throughput;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "swapped rank 1 load should verify: {r1:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let r0 = client
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 0 GetLoads")
+        .into_inner();
+    assert!(
+        !r0.dp_rank_count_verified,
+        "unreported rank 0 must not be certified by engine index 0's snapshot"
+    );
+    assert_eq!(
+        r0.loads[0].num_waiting_uncached_tokens, 0,
+        "rank 0 must not inherit rank 1's queued prompt work"
+    );
+    assert!(r0.loads[0].is_placeholder);
+    let r0_before_tp = r0.loads[0].gen_throughput;
+    // Complete `queued-r1` with a large token batch from engine 0 (handshake
+    // rank 1) and verify that only handshake rank 1 receives the throughput
+    // credit while rank 0 does not increase.
+    send(
+        &mut rank1_out,
+        &BatchTokenIDOutSlim {
+            engine_index: 0,
+            ..batch("queued-r1", vec![10; 100], 100, Some("stop"), None)
+        },
+    )
+    .await;
+    let done = complete(queued_r1_stream.message().bounded().await.unwrap().unwrap());
+    assert_eq!(done.finish_reason, "stop");
+    assert!(queued_r1_stream
+        .message()
+        .bounded()
+        .await
+        .unwrap()
+        .is_none());
+    let r1_after = client
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(1),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 1 GetLoads after tokens")
+        .into_inner();
+    let r0_after = client
+        .get_loads(ts::GetLoadsRequest {
+            dp_rank: Some(0),
+            ..Default::default()
+        })
+        .await
+        .expect("rank 0 GetLoads after tokens")
+        .into_inner();
+    assert!(
+        r1_after.loads[0].gen_throughput > r1_before_tp + 10.0,
+        "engine 0 tokens must credit swapped handshake rank 1 (before={r1_before_tp}, after={})",
+        r1_after.loads[0].gen_throughput
+    );
+    assert!(
+        r0_after.loads[0].gen_throughput <= r0_before_tp + 1e-6,
+        "engine 0 tokens must not credit handshake rank 0 (before={r0_before_tp}, after={})",
+        r0_after.loads[0].gen_throughput
+    );
+    let all = client
+        .get_loads(ts::GetLoadsRequest::default())
+        .await
+        .expect("all GetLoads")
+        .into_inner();
+    assert!(!all.dp_rank_count_verified);
+    assert!(all.loads[0].is_placeholder && !all.loads[1].is_placeholder);
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(1))
+            .expect("rank 1 record")
+            .dp_rank_count,
+        Some(2)
+    );
+    assert_eq!(
+        kv_events::LoadSource::load(&source, Some(0))
+            .expect("rank 0 placeholder")
+            .dp_rank_count,
+        Some(0)
+    );
+
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

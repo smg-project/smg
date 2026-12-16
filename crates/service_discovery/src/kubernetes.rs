@@ -441,6 +441,10 @@ fn kv_connector_of(name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Op
     Some(connector.to_string())
 }
 
+/// The most entries a pod's worker-ports annotation may list: a longer list is
+/// refused like a malformed one.
+const MAX_WORKER_PORTS: usize = 256;
+
 /// Parse a comma-separated port list. Preserves order, rejects 0 and junk.
 fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
     let mut ports = Vec::new();
@@ -455,7 +459,8 @@ fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
 }
 
 /// Data ports for the pod's workers: the worker-ports annotation when present
-/// (deduped, order-preserving), else the single configured discovery port.
+/// (deduped, order-preserving, at most MAX_WORKER_PORTS entries), else the
+/// single configured discovery port.
 fn resolve_worker_ports(pod_name: &str, pod: &Pod, config: &ServiceDiscoveryConfig) -> Vec<u16> {
     let Some(raw) = pod
         .metadata
@@ -465,6 +470,13 @@ fn resolve_worker_ports(pod_name: &str, pod: &Pod, config: &ServiceDiscoveryConf
     else {
         return vec![config.port];
     };
+    if raw.split(',').nth(MAX_WORKER_PORTS).is_some() {
+        warn!(
+            "Pod {}: {} annotation lists more than {} ports, falling back to port {}",
+            pod_name, config.worker_ports_annotation, MAX_WORKER_PORTS, config.port
+        );
+        return vec![config.port];
+    }
     match parse_port_list(raw) {
         Some(mut ports) => {
             let mut seen = HashSet::new();
@@ -636,7 +648,7 @@ pub fn start_service_discovery_on(
 /// Wake the reconcile loop when the store changes. The initial list wakes the
 /// store's readiness waiter; later complete re-lists wake this loop too. A
 /// watcher error is logged, and the stream retries with its own backoff.
-async fn drive_watch(
+pub(super) async fn drive_watch(
     mut stream: impl Stream<Item = watcher::Result<watcher::Event<Pod>>> + Unpin,
     notify: &Notify,
 ) {
@@ -754,6 +766,8 @@ fn compute_desired_state(pods: &[Arc<Pod>], config: &ServiceDiscoveryConfig) -> 
                 kv_role: None,
                 kv_engine_id: info.kv_engine_ids.get(index).cloned().flatten(),
                 pairing_protocol: info.pairing_protocol.clone(),
+                transport_tag: None,
+                expected_pool_tls_digest: None,
                 compat_labels: BTreeMap::from([
                     (POD_NAME_LABEL.to_string(), info.name.clone()),
                     (POD_UID_LABEL.to_string(), info.uid.clone()),

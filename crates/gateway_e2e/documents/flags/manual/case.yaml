@@ -1,0 +1,14 @@
+kind: printed
+flags:
+  - --policy
+  - manual
+  - --routing-key-headers
+  - x-team
+  - x-user
+  - --assignment-mode
+  - min_group
+  - --max-idle-secs
+  - "900"
+  - --eviction-interval
+  - "15"
+expected: spec.yaml

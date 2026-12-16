@@ -20,6 +20,9 @@ use crate::{
     worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
+mod new_life;
+mod reference;
+
 const MODEL: &str = "m";
 
 impl KvTables {
@@ -29,14 +32,12 @@ impl KvTables {
         self.table.lock().lanes.len()
     }
 
-    /// Whether the row of `id` holds a lane at `rank`, for the cases.
     pub(in crate::worker_host) fn holds_lane(&self, id: WorkerId, rank: u16) -> bool {
         self.lane(id, Some(rank)).is_some()
     }
 
-    /// The rows holding a prefix of the request's blocks in `model`'s
-    /// index, each with the leading blocks it holds, by id: every holder
-    /// listed, for the cases.
+    /// The rows holding a prefix of the request's blocks in `model`'s index, each with the
+    /// leading blocks it holds, by id: every holder listed.
     pub(crate) fn overlaps(&self, model: &str, hashes: &[u64]) -> Vec<(WorkerId, u32)> {
         let (index, rows) = {
             let table = self.table.lock();
@@ -66,7 +67,6 @@ impl KvTables {
         held
     }
 
-    /// How many models hold an index.
     fn indexes(&self) -> usize {
         self.table.lock().indexes.len()
     }
@@ -81,18 +81,15 @@ impl KvTables {
             .map_or(0, |held| held.index.chain.current_size())
     }
 
-    /// Run `body` with the table's lock held, for the adapter's cases: a
-    /// call that takes the lock waits until `body` ends.
+    /// Run `body` with the table's lock held: a call that takes the lock waits until `body` ends.
     pub(in crate::worker_host) fn locked<T>(&self, body: impl FnOnce() -> T) -> T {
         let _table = self.table.lock();
         body()
     }
 }
 
-/// A store's rows with the KV tables beside them, as a holder of worker
-/// objects keeps the two: what a membership write changes is stated to the
-/// tables in the same step. A case writes its rows and its batches through
-/// this one value, and reads the store's rows through it.
+/// A store's rows with the KV tables beside them, as a holder of worker objects keeps the two:
+/// a membership write is stated to the tables in the same step.
 struct Kept {
     store: MemoryStore,
     tables: KvTables,
@@ -114,9 +111,8 @@ impl Kept {
         }
     }
 
-    /// State `change` to the tables as the holder states it: a row that
-    /// arrived or changed its facts is a member, a row that left is
-    /// forgotten.
+    /// State `change` to the tables as the holder does: a row that arrived or changed is a member,
+    /// a row that left is forgotten.
     fn said(&self, change: MembershipChange) -> MembershipChange {
         let member = |id: WorkerId| {
             if let Some(row) = self.store.row(id) {
@@ -146,7 +142,6 @@ impl Kept {
         Some(self.said(change))
     }
 
-    /// The tables, for a case that reads them whole.
     fn kv(&self) -> &KvTables {
         &self.tables
     }
@@ -207,7 +202,6 @@ impl Kept {
     }
 }
 
-/// The facts of a row whose signals ask for events.
 fn publisher(key: &str, models: &[&str]) -> WorkerFacts {
     WorkerFacts {
         key: key.to_string(),
@@ -227,7 +221,6 @@ fn admitted(store: &Kept, key: &str) -> WorkerId {
     store.upsert(publisher(key, &[MODEL])).id()
 }
 
-/// The facts of the row of `engine` at `rank` of `ranks`.
 fn ranked(engine: &str, rank: u16, ranks: u16) -> WorkerFacts {
     WorkerFacts {
         key: format!("{engine}/{rank}"),
@@ -254,7 +247,6 @@ fn chain(contents: &[u64]) -> Vec<StoredBlock> {
     blocks
 }
 
-/// One event of a batch as the cases write it.
 #[derive(Clone, Debug)]
 enum Event {
     /// Blocks stored in order after `parent`, the engine's hash of the block
@@ -281,7 +273,6 @@ trait Written {
     fn cleared(&mut self);
 }
 
-/// A lent lane's writes over its map, which the body took for the batch.
 struct Writes<'a, 'w> {
     writer: &'a LaneWriter<'w>,
     map: &'a mut ChainBlockMap,
@@ -334,15 +325,11 @@ fn write(blocks: &mut impl Written, events: &[Event]) -> u64 {
     parentless
 }
 
-/// A batch's header as a collector says it: a clear that stands among
-/// `events` is said in the header.
 fn header(facts: BatchFacts, events: &[Event]) -> BatchFacts {
     let clears = facts.clears || events.iter().any(|e| matches!(e, Event::Cleared));
     BatchFacts { clears, ..facts }
 }
 
-/// The cases' way to a row's lane: one batch of the cases' events through
-/// the lent way in.
 trait Drive {
     /// The cursor reads the batch's [`header`]. An admitted batch's body
     /// writes the events over the lane's map, taken for the batch and put
@@ -380,7 +367,6 @@ fn batch(sequence: u64) -> BatchFacts {
     }
 }
 
-/// The rows holding a prefix of `request` in `model`'s index.
 fn held(store: &Kept, model: &str, request: &[u64]) -> BTreeMap<WorkerId, u32> {
     store.kv().overlaps(model, request).into_iter().collect()
 }
@@ -614,8 +600,6 @@ fn a_row_past_the_ceiling_stands_counted_until_its_own_write_finds_a_place() {
     );
 }
 
-/// A lent body's write of `blocks` as a chain from the root: the lane's map
-/// is taken for the write and put back.
 fn write_lent(lane: &mut LaneWriter<'_>, blocks: &[StoredBlock]) {
     let mut map = std::mem::take(lane.map());
     let placed = lane.stored(blocks, None, &mut map);
@@ -623,10 +607,8 @@ fn write_lent(lane: &mut LaneWriter<'_>, blocks: &[StoredBlock]) {
     placed.expect("stored");
 }
 
-/// A lent batch runs through the row's cursor. An admitted batch runs its
-/// body once, inside the lane's turn, and what the body writes is the
-/// row's. A batch the cursor skips or answers with a gap runs no body, and
-/// the next batch goes on from the same cursor and map.
+/// A lent batch runs through the row's cursor: an admitted batch runs its body once, inside the
+/// lane's turn; a batch skipped or answered with a gap runs no body.
 #[test]
 fn a_lent_batch_runs_its_body_where_the_cursor_admits_it() {
     let store = Kept::new();
@@ -671,10 +653,9 @@ fn a_lent_batch_runs_its_body_where_the_cursor_admits_it() {
     assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::from([(a, 2)]));
 }
 
-/// A lent body reads a value that moves each time the store empties the
-/// rank: a resync, a restart its cursor reads, the worker reported gone.
-/// It stands still between them, and the body reads it over a map that is
-/// empty by then.
+/// A lent body reads a value that moves each time the store empties the rank (a resync, a
+/// restart its cursor reads, the worker reported gone) and stands still between them. The body
+/// reads it over a map that is empty by then.
 #[test]
 fn a_lent_body_reads_each_emptying_of_its_rank() {
     let store = Kept::new();
@@ -713,11 +694,10 @@ fn a_lent_body_reads_each_emptying_of_its_rank() {
     assert_ne!(gone, restarted);
 }
 
-/// The holder makes a row's lane again under the row's id: here the row
-/// stops asking for events and asks again. A lane usually sees one resync,
-/// its first snapshot, so two lanes that each counted from nothing would
-/// read alike. The new lane reads another value than the old one did, and
-/// a body that outlives the lane resets its state at the next batch.
+/// The holder makes a row's lane again under its id (the row stops asking for events, then asks
+/// again). A lane usually sees one resync, its first snapshot, so two lanes that each counted from
+/// nothing would read alike. The new lane reads another value than the old one, so a body that
+/// outlives the lane resets at the next batch.
 #[test]
 fn a_lane_made_again_under_one_row_id_reads_another_value() {
     let store = Kept::new();
@@ -747,9 +727,8 @@ fn a_lane_made_again_under_one_row_id_reads_another_value() {
     assert_ne!(read(), old);
 }
 
-/// A lent body writes the row's view in the model's group views. The view
-/// empties with the rank, and its groups stay. It leaves with the row: the
-/// row that comes next finds a view of its own.
+/// A lent body writes the row's view in the model's group views. The view empties with the
+/// rank and its groups stay; it leaves with the row.
 #[test]
 fn a_rows_group_view_empties_with_its_rank_and_leaves_with_the_row() {
     let store = Kept::new();
@@ -785,10 +764,8 @@ fn a_rows_group_view_empties_with_its_rank_and_leaves_with_the_row() {
     assert!(!next.knows(1), "the successor's view is its own");
 }
 
-/// A lent body that unwinds leaves its rank half written. The store has
-/// the lane start over before the unwind goes on, as where the worker was
-/// reported gone: the rank is empty, the cursor reads nothing, and the next
-/// body reads another value over an empty map.
+/// A lent body that unwinds leaves its rank half written. The store has the lane start over
+/// before the unwind goes on, as where the worker was reported gone.
 #[test]
 fn a_lent_body_that_unwinds_starts_its_lane_over() {
     let store = Kept::new();
@@ -882,342 +859,6 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     assert_eq!(held(&store, MODEL, &[7, 8]), BTreeMap::from([(a, 2)]));
     assert_eq!(store.resyncs(ResyncReason::PublisherRestart), 1);
     assert_eq!(store.cursor(a, 0).expect("heard").applied, far - 5);
-}
-
-/// One worker of the reference index, emptied by the lane's own admission
-/// and written by the cases' events.
-struct Reference<'a> {
-    index: &'a mut ReferenceIndexer,
-    worker: u32,
-}
-
-impl Blocks for Reference<'_> {
-    fn cleared(&mut self) {
-        self.index.apply_cleared(self.worker);
-    }
-}
-
-impl Written for Reference<'_> {
-    fn stored(
-        &mut self,
-        blocks: &[StoredBlock],
-        parent: Option<SequenceHash>,
-    ) -> Result<(), ApplyError> {
-        self.index.apply_stored(self.worker, blocks, parent)
-    }
-
-    fn removed(&mut self, hashes: &[SequenceHash]) {
-        self.index.apply_removed(self.worker, hashes);
-    }
-
-    fn cleared(&mut self) {
-        Blocks::cleared(self);
-    }
-}
-
-/// SplitMix64: a stream's only randomness, so a failing seed replays.
-struct Mix(u64);
-
-impl Mix {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
-
-const WORKERS: usize = 5;
-const PROMPTS: usize = 8;
-const LENGTH: usize = 12;
-const STEPS: usize = 1_500;
-
-/// The prompts the engines serve: each starts from nothing or from the
-/// head of an earlier one, so the workers' chains share prefixes and fork.
-fn prompts(mix: &mut Mix) -> Vec<Vec<u64>> {
-    let mut all: Vec<Vec<u64>> = Vec::with_capacity(PROMPTS);
-    for _ in 0..PROMPTS {
-        let mut prompt = if all.is_empty() || mix.below(3) == 0 {
-            Vec::new()
-        } else {
-            let from = &all[mix.below(all.len())];
-            from[..=mix.below(LENGTH - 1)].to_vec()
-        };
-        while prompt.len() < LENGTH {
-            prompt.push(mix.next() | 1);
-        }
-        all.push(prompt);
-    }
-    all
-}
-
-/// One engine's cache: the blocks it holds by name, each with its parent's
-/// name, and its publisher's counter.
-#[derive(Default)]
-struct Engine {
-    held: BTreeMap<SequenceHash, (Option<SequenceHash>, ContentHash, usize)>,
-    sequence: u64,
-}
-
-impl Engine {
-    /// Serve the first `upto` blocks of `prompt`: every block not held is
-    /// stored, each run of them under the block before it.
-    fn serve(&mut self, prompt: &[u64], upto: usize) -> Vec<Event> {
-        let blocks = chain(&prompt[..upto]);
-        let mut events = Vec::new();
-        let mut run: Vec<StoredBlock> = Vec::new();
-        let mut run_parent = None;
-        for (depth, block) in blocks.iter().enumerate() {
-            let parent = depth.checked_sub(1).map(|at| blocks[at].seq_hash);
-            if self.held.contains_key(&block.seq_hash) {
-                if !run.is_empty() {
-                    events.push(Event::Stored {
-                        parent: run_parent,
-                        blocks: std::mem::take(&mut run),
-                    });
-                }
-                continue;
-            }
-            if run.is_empty() {
-                run_parent = parent;
-            }
-            self.held
-                .insert(block.seq_hash, (parent, block.content_hash, depth));
-            run.push(*block);
-        }
-        if !run.is_empty() {
-            events.push(Event::Stored {
-                parent: run_parent,
-                blocks: run,
-            });
-        }
-        events
-    }
-
-    /// Evict up to `count` blocks, wherever they sit in their chains.
-    fn evict(&mut self, mix: &mut Mix, count: usize) -> Vec<Event> {
-        let mut names = Vec::new();
-        for _ in 0..count.min(self.held.len()) {
-            let at = mix.below(self.held.len());
-            if let Some(&name) = self.held.keys().nth(at) {
-                self.held.remove(&name);
-                names.push(name);
-            }
-        }
-        if names.is_empty() {
-            Vec::new()
-        } else {
-            vec![Event::Removed(names)]
-        }
-    }
-
-    /// The cache as a relay retells it: every block under its parent,
-    /// parents first, in two chunks.
-    fn snapshot(&self) -> [Vec<Event>; 2] {
-        let mut blocks: Vec<_> = self.held.iter().collect();
-        blocks.sort_by_key(|(name, (_, _, depth))| (*depth, **name));
-        let half = blocks.len().div_ceil(2);
-        let mut chunks = [Vec::new(), Vec::new()];
-        for (n, (name, (parent, content, _))) in blocks.into_iter().enumerate() {
-            chunks[usize::from(n >= half)].push(Event::Stored {
-                parent: *parent,
-                blocks: vec![StoredBlock {
-                    seq_hash: *name,
-                    content_hash: *content,
-                }],
-            });
-        }
-        chunks
-    }
-}
-
-/// What the wire does with a worker's next batches.
-enum Wire {
-    Live,
-    /// A batch held back: the next reveals the gap and the replay fills it.
-    Held(BatchFacts, Vec<Event>),
-    /// A batch lost for good: the next reveals the gap and is lost with it.
-    Lost,
-    /// The gap was revealed and no replay comes: the next is lost history.
-    Revealed,
-}
-
-/// One batch on the reference index as a lane takes it: through the lane's
-/// own admission, which reads the batch's [`header`], and the events
-/// written where the cursor admits the batch. The stores that came under a
-/// parent the worker does not hold are added to `parentless`.
-fn refer(
-    cursor: &mut RankCursor,
-    blocks: &mut Reference<'_>,
-    facts: BatchFacts,
-    events: &[Event],
-    parentless: &mut u64,
-) -> BatchOutcome {
-    match by_cursor(cursor, blocks, header(facts, events)) {
-        Ok(_) => {
-            *parentless += write(blocks, events);
-            BatchOutcome::Applied
-        }
-        Err(outcome) => outcome,
-    }
-}
-
-/// The tables' index answers every lookup as the reference index does when
-/// both are written by the lane's admission, batch for batch: the stream
-/// evicts in the middle of chains, clears, restarts its publisher, repeats,
-/// holds back and loses batches, and is retold by snapshots.
-#[test]
-fn the_sinks_apply_path_holds_the_index_to_the_reference_over_lossy_streams() {
-    for seed in 1..=8u64 {
-        let mut mix = Mix(seed);
-        let prompts = prompts(&mut mix);
-        let store = Kept::new();
-        let ids: Vec<WorkerId> = (0..WORKERS)
-            .map(|n| admitted(&store, &format!("w{n}")))
-            .collect();
-        let mut reference = ReferenceIndexer::new();
-        let mut cursors = [RankCursor::default(); WORKERS];
-        let mut parentless = 0u64;
-        let mut engines: Vec<Engine> = (0..WORKERS).map(|_| Engine::default()).collect();
-        let mut wires: Vec<Wire> = (0..WORKERS).map(|_| Wire::Live).collect();
-        let mut compared = 0u64;
-        for step in 0..STEPS {
-            let w = mix.below(WORKERS);
-            let mut deliver = |facts: BatchFacts, events: &[Event]| {
-                let outcome = store.drive(ids[w], 0, facts, events);
-                let mut blocks = Reference {
-                    index: &mut reference,
-                    worker: w as u32,
-                };
-                let expected = refer(&mut cursors[w], &mut blocks, facts, events, &mut parentless);
-                assert_eq!(outcome, expected, "seed {seed} step {step}");
-            };
-            let engine = &mut engines[w];
-            let events = match mix.below(12) {
-                0 | 1 => engine.evict(&mut mix, 1 + step % 4),
-                2 if mix.below(6) == 0 => {
-                    engine.held.clear();
-                    vec![Event::Cleared]
-                }
-                _ => {
-                    let prompt = &prompts[mix.below(PROMPTS)];
-                    engine.serve(prompt, 1 + mix.below(LENGTH))
-                }
-            };
-            if events.is_empty() {
-                continue;
-            }
-            engine.sequence += 1;
-            let facts = batch(engine.sequence);
-            match std::mem::replace(&mut wires[w], Wire::Live) {
-                Wire::Held(held_facts, held_events) => {
-                    deliver(facts, &events);
-                    deliver(held_facts, &held_events);
-                    deliver(facts, &events);
-                }
-                Wire::Lost => {
-                    deliver(facts, &events);
-                    wires[w] = Wire::Revealed;
-                }
-                Wire::Revealed => deliver(facts, &events),
-                Wire::Live => match mix.below(40) {
-                    0 => {
-                        deliver(facts, &events);
-                        deliver(facts, &events);
-                    }
-                    1 => wires[w] = Wire::Held(facts, events),
-                    2 => wires[w] = Wire::Lost,
-                    3 => {
-                        // A missed stretch too long to keep the state.
-                        engine.sequence += 2_000;
-                        wires[w] = Wire::Lost;
-                    }
-                    4 => {
-                        // The publisher starts over on a new connection,
-                        // its cache empty.
-                        deliver(facts, &events);
-                        engine.held.clear();
-                        engine.sequence = 0;
-                        store.reconnected(ids[w]);
-                        cursors[w].reconnected();
-                    }
-                    5 => {
-                        // A relay retells the cache: the start is said to
-                        // the row, then each chunk adds.
-                        store.resync(ids[w], None, ResyncReason::Snapshot);
-                        cursors[w].reset();
-                        let mut blocks = Reference {
-                            index: &mut reference,
-                            worker: w as u32,
-                        };
-                        Blocks::cleared(&mut blocks);
-                        let facts = BatchFacts {
-                            snapshot: Some(SnapshotChunk {
-                                unknown_before: false,
-                            }),
-                            ..facts
-                        };
-                        for chunk in &engine.snapshot() {
-                            let outcome = store.drive(ids[w], 0, facts, chunk);
-                            let expected =
-                                refer(&mut cursors[w], &mut blocks, facts, chunk, &mut parentless);
-                            assert_eq!(outcome, expected, "seed {seed} step {step}");
-                        }
-                        // The engine's own cache is the answer the reference
-                        // cannot give: a retelling leaves all of it, alone.
-                        assert_eq!(
-                            store.indexed_blocks(ids[w], 0),
-                            engine.held.len(),
-                            "seed {seed} step {step}: the retold cache"
-                        );
-                    }
-                    _ => deliver(facts, &events),
-                },
-            }
-            for _ in 0..3 {
-                let prompt = &prompts[mix.below(PROMPTS)];
-                let mut request = prompt[..=mix.below(LENGTH)].to_vec();
-                if mix.below(5) == 0 {
-                    // A request that leaves the prompt at its last block.
-                    if let Some(last) = request.last_mut() {
-                        *last ^= 2;
-                    }
-                }
-                let hashes: Vec<ContentHash> = request.iter().map(|&c| ContentHash(c)).collect();
-                let expected: BTreeMap<WorkerId, u32> = reference
-                    .find_matches(&hashes)
-                    .into_iter()
-                    .map(|(worker, blocks)| (ids[worker as usize], blocks))
-                    .collect();
-                assert_eq!(
-                    held(&store, MODEL, &request),
-                    expected,
-                    "seed {seed} step {step}: the request {request:?}"
-                );
-                compared += u64::from(!expected.is_empty());
-            }
-            for (worker, id) in ids.iter().enumerate() {
-                assert_eq!(
-                    store.indexed_blocks(*id, 0),
-                    reference.worker_block_count(worker as u32),
-                    "seed {seed} step {step}: the blocks of worker {worker}"
-                );
-            }
-        }
-        assert!(
-            compared > 500,
-            "seed {seed}: {compared} lookups found a holder"
-        );
-        assert!(
-            parentless > 0,
-            "seed {seed}: no store met a parent the index had lost"
-        );
-    }
 }
 
 /// Rows apply at once, each through its own lane, while a reader looks the
@@ -1332,10 +973,8 @@ fn a_row_moved_to_another_first_model_leaves_nothing_in_the_old_index() {
     assert_eq!(store.kv().held_blocks("second"), 0);
 }
 
-/// A snapshot is an engine's and a lane is a rank's. The collector says the
-/// start to every row of the engine, and the relay's chunks, numbered over
-/// the ranks with the clear in the first alone, only add. Each rank holds
-/// what the snapshot holds for it, and a rank it holds nothing for is empty
+/// A snapshot is an engine's and a lane is a rank's. The relay's chunks, numbered over the ranks
+/// with the clear in the first alone, only add; a rank the snapshot holds nothing for is empty
 /// with its cursor started over.
 #[test]
 fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_holds() {
@@ -1393,9 +1032,8 @@ fn a_snapshot_said_to_every_rank_of_its_engine_leaves_each_what_the_snapshot_hol
     assert_eq!(store.indexed_blocks(ranks[2], 2), 1);
 }
 
-/// A second snapshot with no live batch between: its start is said again,
-/// and nothing of the first is left. A chunk with no start said empties
-/// nothing: it adds to what its rank holds.
+/// A second snapshot with no live batch between says its start again and nothing of the first
+/// is left. A chunk with no start said adds to what its rank holds.
 #[test]
 fn a_second_snapshot_leaves_nothing_of_the_first_and_a_chunk_alone_only_adds() {
     let store = Kept::new();
@@ -1429,11 +1067,9 @@ fn a_second_snapshot_leaves_nothing_of_the_first_and_a_chunk_alone_only_adds() {
     assert_eq!(store.cursor(a, 0).expect("heard").applied, 41);
 }
 
-/// A snapshot its stream did not finish cannot be trusted past what it
-/// showed. The cursor starts over, so the next subscription asks from zero,
-/// and the blocks of its chunks stay until the next snapshot's start. Every
-/// other reason empties the rank, and a rank that is not the row's resets
-/// nothing.
+/// A snapshot its stream did not finish cannot be trusted past what it showed. The cursor starts
+/// over, so the next subscription asks from zero, and the chunks' blocks stay until the next
+/// snapshot's start. Every other reason empties the rank; a rank not the row's resets nothing.
 #[test]
 fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
     let store = Kept::new();
@@ -1474,10 +1110,8 @@ fn an_abandoned_snapshot_keeps_its_blocks_and_starts_its_cursor_over() {
     assert_eq!(store.indexed_blocks(a, 0), 0);
 }
 
-/// What a batch that clears leaves owes nothing to what came before it,
-/// wherever the clear stands among its events: below the cursor such a batch
-/// is a restarted publisher's, applied whole, and the stream goes on from
-/// it.
+/// A batch that clears owes nothing to what came before it, wherever the clear stands among its
+/// events: below the cursor it is a restarted publisher's, applied whole.
 #[test]
 fn a_clear_in_the_middle_of_a_batch_below_the_cursor_is_a_restart() {
     let store = Kept::new();
@@ -1550,8 +1184,6 @@ fn a_forgotten_block_size_is_gone_and_a_new_one_stands() {
     assert_eq!(tables.block_size(model), Some(16));
 }
 
-/// A row whose signals ask for events, at `rank`: the tables index its
-/// blocks.
 fn publishing(store: &Kept, key: &str, rank: u16) -> WorkerId {
     let facts = WorkerFacts {
         dp_rank: rank,
@@ -1560,9 +1192,8 @@ fn publishing(store: &Kept, key: &str, rank: u16) -> WorkerId {
     store.upsert(facts).id()
 }
 
-/// What the batch of `sequence` writes in these cases, as the body its
-/// row's lane is lent to: one block of its own at a chain's start, so the
-/// blocks a rank holds count the batches applied since its last clear.
+/// What the batch of `sequence` writes: one block of its own at a chain's start, so the blocks a
+/// rank holds count the batches applied since its last clear.
 fn one_block(sequence: u64) -> impl FnMut(&mut LaneWriter<'_>) {
     move |lane| {
         let block = StoredBlock {
@@ -1794,24 +1425,21 @@ fn a_publisher_restart_and_a_resync_clear_the_rank_and_a_removal_forgets_it() {
     assert_eq!(sink.block_size("m"), Some(32));
 }
 
-/// The cases of a controller's summary of the indexes ([`KvTables::summary`]).
 #[cfg(feature = "controller")]
 mod summary {
     use std::{sync::mpsc, time::Duration};
 
     use super::{super::KvSummary, *};
 
-    /// How long a case waits for a thread that must answer.
     const PATIENCE: Duration = Duration::from_secs(10);
 
     fn named(models: &[&str]) -> Vec<String> {
         models.iter().map(ToString::to_string).collect()
     }
 
-    /// A lane is counted by what its cursor reads. One not heard from is a
-    /// lane and in neither rank count. A heard one is live, or it is
-    /// resyncing: a replay asked, a set a gap left partial, or both. A
-    /// block two rows hold counts twice.
+    /// A lane is counted by what its cursor reads. One not heard from is a lane but in neither rank
+    /// count; a heard one is live or resyncing (a replay asked, a set a gap left partial, or both).
+    /// A block two rows hold counts twice.
     #[test]
     fn the_summary_counts_each_lane_by_its_cursor() {
         let store = Kept::new();
@@ -1867,10 +1495,9 @@ mod summary {
         );
     }
 
-    /// The summary tells the indexes of the models named, and every index
-    /// where none is named. A row of two models writes its first model's
-    /// index alone, a name said twice is one index, and a model no lane
-    /// writes has none.
+    /// The summary tells the indexes of the models named, and every index where none is named. A
+    /// row of two models writes its first model's index alone, a name said twice is one index, and
+    /// a model no lane writes has none.
     #[test]
     fn the_summary_tells_the_indexes_of_the_models_named() {
         let store = Kept::new();
@@ -1894,7 +1521,6 @@ mod summary {
         assert_eq!(told(&["model-c", "model-b"]), (1, 1, 0, 0));
     }
 
-    /// A rank of a data-parallel engine is a row, and so a lane of its own.
     #[test]
     fn a_data_parallel_engines_ranks_are_lanes_of_the_summary() {
         let store = Kept::new();
@@ -1913,7 +1539,6 @@ mod summary {
         );
     }
 
-    /// A row that left between the summary's two steps is counted nowhere.
     #[test]
     fn a_row_that_left_between_the_two_steps_is_counted_nowhere() {
         let store = Kept::new();
@@ -1928,10 +1553,9 @@ mod summary {
         assert_eq!((summary.lanes, summary.live), (1, 1));
     }
 
-    /// A row stated anew between the summary's two steps keeps its id, and
-    /// its lane is made again under its new first model. The summary reads
-    /// that id and finds the new lane. It counts it for its new model
-    /// where that one is asked, or for nobody: never for the old model.
+    /// A row stated anew between the summary's two steps keeps its id, with its lane made again
+    /// under its new first model. The summary counts it for that model where asked, or for nobody:
+    /// never for the old model.
     #[test]
     fn a_row_made_again_under_another_model_between_the_two_steps_is_not_summed() {
         // The summary of `asked` over a row stated `m` then `n`, where the
@@ -1956,10 +1580,9 @@ mod summary {
         assert_eq!(restated(&[]), (1, 1, 1), "for every index");
     }
 
-    /// The summary takes no lane's lock under the table's. While a batch's
-    /// body holds one lane, the summary waits for that lane. A read of a
-    /// model's block size and of another row's cursor answers meanwhile:
-    /// each takes the table's lock.
+    /// The summary takes no lane's lock under the table's: while a batch's body holds one lane, the
+    /// summary waits for it, but a read of a model's block size or another row's cursor answers
+    /// meanwhile: each takes the table's lock.
     #[test]
     fn the_summary_waits_for_a_lane_with_the_tables_lock_free() {
         let store = Kept::new();
@@ -2000,18 +1623,12 @@ mod summary {
         });
     }
 
-    /// The summary's first step, counted ([`KvTables::lanes_of`]): it makes
-    /// its room, then holds the table's lock for one copy. The time told is
-    /// the whole step's, so the hold is no longer than it. The tables hold
-    /// 4,096 lanes and 16,384, under models of 1,024 rows each.
-    ///
-    /// Each shape is read with no model named, with one, and with 128, the
-    /// most a snapshot names. A model's name is 256 bytes, its longest. Each
-    /// runs back to back, and then with a walk over 256 MiB ahead of each
-    /// read, which puts the table out of the caches.
-    ///
-    /// Then the whole summary is timed: behind its first step it finds and
-    /// reads a lane at a time.
+    /// The summary's first step ([`KvTables::lanes_of`]): it makes its room, then holds the
+    /// table's lock for one copy; the time told is the whole step's, so the hold is no longer
+    /// than it. Tables of 4,096 and 16,384 lanes, under models of 1,024 rows each, each read
+    /// with no model named, one, and 128 (a snapshot's most), under names of 256 bytes (the
+    /// longest), back to back and with a 256 MiB walk ahead of each read to put the table out
+    /// of the caches. Then the whole summary is timed.
     #[test]
     #[ignore = "a measurement for the Numbers table, run by name"]
     fn the_first_hold_of_the_tables_lock_by_a_summary_measured() {

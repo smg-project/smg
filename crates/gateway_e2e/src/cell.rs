@@ -1,0 +1,731 @@
+//! A cell as data: the words of `cell.yaml`.
+//!
+//! A cell's folder holds two files. `spec.yaml` is the policy spec the gateway
+//! runs. `cell.yaml` names the mock workers, the traffic script and the
+//! expected answers. This module reads `cell.yaml` and checks it against
+//! itself, so that a misspelt word or a name that nothing defines is refused
+//! before any program starts.
+//!
+//! A step of the script and an entry of the expected answers are each a map
+//! of one key, the kind, to that kind's own words:
+//!
+//! ```yaml
+//! script:
+//!   - send: { as: backlog, to: busy, count: 4, open: true }
+//!   - send: { as: burst, count: 20 }
+//! expect:
+//!   - answers: { of: burst, status: 200 }
+//! ```
+//!
+//! Some words of the format are read and refused by the check, by name: the
+//! harness does not run them.
+
+mod axes;
+mod bound;
+mod expectations;
+mod step;
+mod topology;
+mod worker;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::ErrorKind,
+    iter,
+    path::{Component, Path, PathBuf},
+};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use reqwest::header::HeaderName;
+use serde::Deserialize;
+use serde_json::Value;
+
+pub(crate) use self::worker::is_plain_name;
+pub use self::{
+    axes::{AxisValues, Mode, NotUnder},
+    bound::{Bound, Statuses},
+    expectations::{
+        Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
+    },
+    step::{
+        AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
+        Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
+        UntilCount, Wait,
+    },
+    topology::{Controller, Gateway},
+    worker::{Joins, Provider, Role, Wire, Worker},
+};
+use crate::{
+    files,
+    metrics::COUNTED_AT_DECISION,
+    suite,
+    written::{key_written, Written},
+};
+
+/// The file of a cell's workers, script and expected answers.
+pub const CELL_FILE: &str = "cell.yaml";
+/// The file of a cell's policy spec.
+pub const SPEC_FILE: &str = "spec.yaml";
+/// The placeholder that stands for a request's number in its send, from 0.
+pub const REQUEST_NUMBER: &str = "n";
+/// A gateway flag the harness sets itself for a cell. What it sets is the
+/// harness's alone: the cell's own words, to the gateway or to a worker,
+/// name nothing that sets it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessFlag {
+    /// One attempt a request, for a cell that leaves requests to the
+    /// gateway open: each then reaches one worker, once.
+    OneAttempt,
+    /// The harness's tokenizer, for a cell with a gRPC worker: the bed hands
+    /// it to every worker and to the gateway, which loads it for a worker
+    /// whose model info names no tokenizer.
+    Tokenizer,
+}
+
+impl HarnessFlag {
+    /// The flag's word on the gateway's command line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::OneAttempt => "--retry-max-retries",
+            Self::Tokenizer => "--tokenizer-path",
+        }
+    }
+
+    /// What the flag sets, and for which cells.
+    fn sets(self) -> &'static str {
+        match self {
+            Self::OneAttempt => {
+                "one attempt a request for a cell with open requests to the gateway"
+            }
+            Self::Tokenizer => "the tokenizer for a cell with a gRPC worker",
+        }
+    }
+
+    /// The gateway's other words that set what the flag sets: the gateway
+    /// reads its model path as a tokenizer where no tokenizer path is named.
+    fn gateway_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::OneAttempt => &[],
+            Self::Tokenizer => &["--model-path", "--model"],
+        }
+    }
+
+    /// A worker's words that set what the flag sets.
+    fn worker_words(self) -> &'static [&'static str] {
+        match self {
+            Self::OneAttempt => &[],
+            Self::Tokenizer => &["--tokenizer"],
+        }
+    }
+}
+
+/// The first of `words` that `args` names, alone or as `word=value`.
+fn first_named<'a>(args: &[String], words: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    words.into_iter().find(|word| {
+        args.iter().any(|own| {
+            own.strip_prefix(word)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    })
+}
+
+/// One cell, as its file states it.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cell {
+    /// What the cell shows, in one sentence.
+    pub shows: String,
+    /// The gateway's own settings.
+    #[serde(default)]
+    pub gateway: Gateway,
+    /// The controller the gateways ask for each decision.
+    #[serde(default, deserialize_with = "key_written")]
+    pub controller: Written<Controller>,
+    /// The gateways' names.
+    #[serde(default, deserialize_with = "key_written")]
+    pub gateways: Written<Vec<String>>,
+    /// The cases the cell is not run in.
+    #[serde(default, deserialize_with = "key_written")]
+    pub not_under: Written<Vec<NotUnder>>,
+    /// The mock workers the gateway is started with, in order.
+    pub workers: Vec<Worker>,
+    /// The traffic, step by step.
+    pub script: Vec<Step>,
+    /// The expected answers.
+    pub expect: Vec<Entry>,
+}
+
+/// The gateway of a cell that names none.
+const DEFAULT_GATEWAY: &str = "gateway";
+
+/// The program of the worker named `name`, its log's name in the run folder.
+pub(crate) fn worker_program(name: &str) -> String {
+    format!("worker-{name}")
+}
+
+/// The first step a gateway under a controller cannot run, with its word: the
+/// controller, not the gateway, reads the workers' load and holds requests.
+fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)> {
+    script.iter().enumerate().find_map(|(index, step)| {
+        let word = match step {
+            Step::Send(send) if send.held => "a held `send`",
+            Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
+                "`until.report_read`"
+            }
+            _ => return None,
+        };
+        Some((index, word))
+    })
+}
+
+/// The refusal of a word of the format that the harness does not run.
+fn not_supported_yet(word: &str) -> anyhow::Error {
+    anyhow!("{word} is not supported yet")
+}
+
+/// The first word of `words` that is written.
+fn first_written<const N: usize>(words: [(bool, &'static str); N]) -> Option<&'static str> {
+    words
+        .into_iter()
+        .find_map(|(written, word)| written.then_some(word))
+}
+
+fn kind<T, K>(written: Written<T>, wrap: fn(T) -> K) -> Written<K> {
+    written.map(|value| value.map(wrap))
+}
+
+/// A null kind still counts. Name an unsupported one only when it is the sole choice.
+fn only_one<T, const N: usize, const M: usize>(
+    supported: [Written<T>; N],
+    unsupported: [(&str, Written<T>); M],
+    refusal: &str,
+) -> Result<T, String> {
+    let supported = supported
+        .into_iter()
+        .flatten()
+        .map(|value| value.ok_or_else(|| refusal.to_string()));
+    let unsupported = unsupported.into_iter().filter_map(|(word, written)| {
+        written.map(|value| value.ok_or_else(|| format!("`{word}` is not supported yet")))
+    });
+    let mut written = supported.chain(unsupported);
+    match (written.next(), written.next()) {
+        (Some(kind), None) => kind,
+        _ => Err(refusal.to_string()),
+    }
+}
+
+/// A cell read from its folder. Every file of a cell is read whole at
+/// load, and a run takes loaded cells alone, so no run folder is touched
+/// before every cell's files are in memory: whatever path leads from a
+/// cell's file into a run folder, a run removes nothing the cell still reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loaded {
+    /// The cell's name: its folder's path under the cells folder.
+    pub name: String,
+    /// The folder.
+    pub dir: PathBuf,
+    /// The cell file's words.
+    pub cell: Cell,
+    /// The policy spec's text, which the gateway runs.
+    pub spec_text: Vec<u8>,
+}
+
+impl Loaded {
+    /// The cell's policy spec.
+    pub fn spec(&self) -> PathBuf {
+        self.dir.join(SPEC_FILE)
+    }
+}
+
+/// Reads the cell of `dir`, a folder under `root` or `root` itself, and
+/// checks it.
+pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
+    let name = name_of(root, dir)?;
+    let file = dir.join(CELL_FILE);
+    let text = String::from_utf8(files::read_document(&file)?)
+        .with_context(|| format!("reading {}", file.display()))?;
+    let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
+    let spec_text = files::read_document(&dir.join(SPEC_FILE))
+        .with_context(|| format!("the {SPEC_FILE} of the cell {name}"))?;
+    Ok(Loaded {
+        name,
+        dir: dir.to_path_buf(),
+        cell,
+        spec_text,
+    })
+}
+
+/// A cell's name: its folder's path under the cells folder, or the folder's
+/// own name where the cells folder is itself the cell. The name is a path
+/// of plain names, never empty: a run folder joined with it is a folder
+/// under that run folder.
+fn name_of(root: &Path, dir: &Path) -> Result<String> {
+    let under = dir
+        .strip_prefix(root)
+        .with_context(|| format!("{} is not under {}", dir.display(), root.display()))?;
+    let name = if under.as_os_str().is_empty() {
+        let whole = dir
+            .canonicalize()
+            .with_context(|| format!("reading {}", dir.display()))?;
+        let own = whole.file_name().map(PathBuf::from);
+        own.with_context(|| format!("the cell folder {} has no name", dir.display()))?
+    } else {
+        under.to_path_buf()
+    };
+    ensure!(
+        plain(&name),
+        "the cell's name `{}` is not a path of plain names",
+        name.display()
+    );
+    let text = name.to_str().map(str::to_string);
+    text.with_context(|| format!("the cell's name `{}` is not UTF-8", name.display()))
+}
+
+/// Whether `name` is a path of plain names, and not empty: joined to a
+/// folder, it names a folder under that folder.
+pub(crate) fn plain(name: &Path) -> bool {
+    let mut parts = name.components().peekable();
+    parts.peek().is_some() && parts.all(|part| matches!(part, Component::Normal(_)))
+}
+
+/// Reads a cell file's text and checks it.
+pub fn parse(text: &str) -> Result<Cell> {
+    let cell: Cell = serde_yaml::from_str(text)?;
+    cell.check()?;
+    Ok(cell)
+}
+
+/// Every cell folder under `root`, in name order: a folder that holds a cell
+/// file, at any depth. A cell folder holds no cell folder. A cell file that
+/// stands but cannot be read as a file, as a link that leads to nothing,
+/// fails the search with its path: a run would leave its cell out. So does
+/// a link that leads to nothing, whatever it was meant to lead to: it may
+/// stand for a cell folder. So does a folder that is one of the folders
+/// above it, which a link can make: the search would find the same cells
+/// again and again.
+pub fn find(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    // Each folder to read, with the folders on its path from `root`, by what
+    // each is on the file system.
+    let mut open = vec![(root.to_path_buf(), Vec::new())];
+    while let Some((dir, mut above)) = open.pop() {
+        let own = suite::identity(&dir)?;
+        let own = own.with_context(|| format!("the folder {} does not stand", dir.display()))?;
+        ensure!(
+            !above.contains(&own),
+            "the folder {} is a folder above it: a link on its path leads back",
+            dir.display()
+        );
+        above.push(own);
+        if is_cell(&dir)? {
+            found.push(dir);
+            continue;
+        }
+        let entries = fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.with_context(|| format!("reading {}", dir.display()))?;
+            if is_folder(&entry)? {
+                open.push((entry.path(), above.clone()));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Whether an entry of a folder is a folder, or a link that leads to one.
+/// A link whose end cannot be read is an error that names the link.
+fn is_folder(entry: &fs::DirEntry) -> Result<bool> {
+    let path = entry.path();
+    let reading = || format!("reading {}", path.display());
+    let kind = entry.file_type().with_context(reading)?;
+    if !kind.is_symlink() {
+        return Ok(kind.is_dir());
+    }
+    Ok(fs::metadata(&path).with_context(reading)?.is_dir())
+}
+
+/// Whether `dir` holds a cell file. Nothing at its path is no cell file. A
+/// file is one, and anything else that stands there is an error that names
+/// the path.
+fn is_cell(dir: &Path) -> Result<bool> {
+    let file = dir.join(CELL_FILE);
+    match fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
+    }
+    let is = fs::metadata(&file).with_context(|| format!("reading {}", file.display()))?;
+    ensure!(is.is_file(), "the cell file {} is no file", file.display());
+    Ok(true)
+}
+
+/// The names a text's placeholders hold: each `${name}` of it, in order.
+pub fn placeholders(text: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        names.push(name);
+        rest = behind;
+    }
+    names
+}
+
+impl Cell {
+    /// Whether the cell leaves requests to the gateway open. The wait for
+    /// such requests adds up the workers' counts, and a request that the
+    /// gateway tried again at a second worker would be counted twice: so
+    /// the harness holds the gateway of such a cell to one attempt.
+    pub fn opens_to_gateway(&self) -> bool {
+        self.script
+            .iter()
+            .any(|step| matches!(step, Step::Send(send) if send.open && send.to.is_none()))
+    }
+
+    /// The gateway flags the harness sets for this cell, in the order it
+    /// sets them.
+    pub fn harness_flags(&self) -> impl Iterator<Item = HarnessFlag> {
+        let tokenizes = self.workers.iter().any(Worker::speaks_grpc);
+        [
+            (self.opens_to_gateway(), HarnessFlag::OneAttempt),
+            (tokenizes, HarnessFlag::Tokenizer),
+        ]
+        .into_iter()
+        .filter_map(|(sets, flag)| sets.then_some(flag))
+    }
+
+    /// Whether the cell writes `controller`.
+    pub fn states_controller(&self) -> bool {
+        self.controller.is_some()
+    }
+
+    /// The replica that leads at the start: the first the cell names.
+    pub(crate) fn leader(&self) -> Option<&str> {
+        let controller = self.controller.as_ref()?.as_ref()?;
+        controller.replicas.first().map(String::as_str)
+    }
+
+    /// The gateways' names, the default one first.
+    pub(crate) fn gateway_names(&self) -> Vec<String> {
+        let stated = self.gateways.clone().flatten();
+        stated.unwrap_or_else(|| vec![DEFAULT_GATEWAY.to_string()])
+    }
+
+    /// The name of each program of the cell, its log's in the run folder:
+    /// plain, and no other program's.
+    pub(crate) fn programs(&self) -> Result<Vec<String>> {
+        let gateways = self.gateway_names();
+        ensure!(!gateways.is_empty(), "`gateways` names no gateway");
+        let workers = self
+            .workers
+            .iter()
+            .map(|worker| worker_program(&worker.name));
+        let programs: Vec<String> = (self.leader().map(str::to_string).into_iter())
+            .chain(gateways)
+            .chain(workers)
+            .collect();
+        let mut named = BTreeSet::new();
+        for name in &programs {
+            ensure!(
+                is_plain_name(name),
+                "the program name `{name}` is not small letters, digits and dashes"
+            );
+            let new = named.insert(name);
+            ensure!(new, "two programs of the cell are named `{name}`");
+        }
+        Ok(programs)
+    }
+
+    /// The cell held against itself: every name it uses is one it defines.
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
+        let controller = self.controller.clone().flatten();
+        let replicas = controller.as_ref().map_or(0, |c| c.replicas.len());
+        ensure!(
+            self.controller != Some(None),
+            "`controller` is null: name its replica, or leave the key out"
+        );
+        ensure!(
+            self.gateways != Some(None),
+            "`gateways` is null: name the gateways, or leave the key out"
+        );
+        let unsupported = first_written([
+            (replicas > 1, "`controller.replicas` beyond one"),
+            (
+                controller.as_ref().is_some_and(|c| c.copies.is_some()),
+                "`controller.copies`",
+            ),
+            (
+                controller.as_ref().is_some_and(|c| c.dial.is_some()),
+                "`controller.dial`",
+            ),
+            (self.not_under.is_some(), "`not_under`"),
+        ]);
+        if let Some(word) = unsupported {
+            return Err(not_supported_yet(word));
+        }
+        ensure!(
+            controller.is_none() || replicas == 1,
+            "`controller.replicas` names no replica"
+        );
+        let under_controller =
+            (controller.as_ref()).and_then(|_| unsupported_under_controller(&self.script));
+        if let Some((index, word)) = under_controller {
+            let at = format!("step {} of the script", index + 1);
+            return Err(not_supported_yet(&format!("{word} under `controller`"))).context(at);
+        }
+        for flag in self.harness_flags() {
+            let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
+            if let Some(word) = first_named(&self.gateway.args, words) {
+                bail!(
+                    "`gateway.args` names `{word}`: the harness sets {}",
+                    flag.sets()
+                );
+            }
+        }
+        ensure!(!self.workers.is_empty(), "`workers` names no worker");
+        let mut workers = BTreeSet::new();
+        for worker in &self.workers {
+            worker.check(&mut workers, self.harness_flags())?;
+        }
+        self.programs()?;
+        let gateways = self.gateway_names();
+        if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
+            return Err(not_supported_yet(word));
+        }
+        let known = |worker: &str| -> Result<()> {
+            ensure!(workers.contains(worker), "no worker is named `{worker}`");
+            Ok(())
+        };
+        // A placeholder names a worker, or a request's number where the text
+        // is a request's own.
+        let filled = |text: &str, of_a_request: bool| -> Result<()> {
+            for name in placeholders(text) {
+                if !(of_a_request && name == REQUEST_NUMBER) {
+                    known(name).with_context(|| format!("the placeholder `${{{name}}}`"))?;
+                }
+            }
+            Ok(())
+        };
+        // The sends whose answers are read, and the ones that stay open.
+        let mut read = BTreeSet::new();
+        let mut open = BTreeSet::new();
+        let mut at_once = BTreeSet::new();
+        // The first held send: its requests may reach a worker at any step
+        // after it.
+        let mut held_at = None;
+        for (index, step) in self.script.iter().enumerate() {
+            let at = || format!("step {} of the script", index + 1);
+            match step {
+                Step::Send(send) => {
+                    if let Some(via) = send.via.clone().flatten() {
+                        let named = gateways.contains(&via);
+                        ensure!(named, "{}: no gateway is named `{via}`", at());
+                    }
+                    send.check(&known, &filled).with_context(at)?;
+                    let name = send.name.as_str();
+                    let counts = send.to.is_some() || (send.open && !send.held);
+                    if let Some(held) = held_at.filter(|_| counts) {
+                        bail!(
+                            "{}: the send `{name}` counts arrivals at a worker, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                    if send.held && held_at.is_none() {
+                        held_at = Some(index + 1);
+                    }
+                    ensure!(
+                        !read.contains(name) && !open.contains(name),
+                        "{}: two sends are named `{name}`",
+                        at()
+                    );
+                    if send.open {
+                        open.insert(name);
+                    } else {
+                        read.insert(name);
+                    }
+                    if send.at_once.together() {
+                        at_once.insert(name);
+                    }
+                    // Nothing else waits for held requests: without such a
+                    // step they could still be on their way.
+                    let next = self.script.get(index + 1);
+                    let waited = matches!(next, Some(Step::Until(until))
+                        if matches!(until.condition, Condition::Metric(_)));
+                    ensure!(
+                        !send.held || waited,
+                        "{}: the send `{name}` is held, and the next step is no `until` of a \
+                         metric that waits for its requests",
+                        at()
+                    );
+                }
+                Step::Until(until) => match &until.condition {
+                    Condition::ReportRead(ReportRead::Worker(reads)) => {
+                        reads.check(&known).with_context(at)?;
+                    }
+                    Condition::ReportRead(ReportRead::Every) => {
+                        return Err(not_supported_yet("`report_read: every`")).with_context(at);
+                    }
+                    Condition::Metric(metric) => {
+                        if let Some(word) = metric.unsupported() {
+                            return Err(not_supported_yet(word)).with_context(at);
+                        }
+                        metric.check(&filled).with_context(at)?;
+                    }
+                    unbuilt => {
+                        let word = format!("`{}`", unbuilt.word());
+                        return Err(not_supported_yet(&word)).with_context(at);
+                    }
+                },
+                Step::StateLoad(state) => state.check(&known).with_context(at)?,
+                Step::Wait(_) => {}
+                unbuilt => {
+                    let word = format!("`{}`", unbuilt.word());
+                    return Err(not_supported_yet(&word)).with_context(at);
+                }
+            }
+        }
+        ensure!(!self.expect.is_empty(), "`expect` expects nothing");
+        // The read sends that no entry reads. An open request is read by
+        // the script itself: it stands open, or the cell fails.
+        let mut unread = read.clone();
+        for (index, entry) in self.expect.iter().enumerate() {
+            let at = || format!("entry {} of the expected answers", index + 1);
+            if let Some(word) = entry.unsupported() {
+                return Err(not_supported_yet(word)).with_context(at);
+            }
+            match &entry.expectation {
+                Expectation::Answers(answers) => {
+                    let of = answers.of.as_str();
+                    ensure!(
+                        !open.contains(of),
+                        "{}: the send `{of}` stays open, and no answer of it is read",
+                        at()
+                    );
+                    ensure!(read.contains(of), "{}: no send is named `{of}`", at());
+                    ensure!(
+                        !(answers.in_turn && at_once.contains(of)),
+                        "{}: the send `{of}` goes at once, so its answers are in no order \
+                         for `in_turn`",
+                        at()
+                    );
+                    // An entry of one status leaves the send's other answers
+                    // unread: another entry names every status.
+                    if answers.only.is_none() {
+                        unread.remove(of);
+                    }
+                    if let Some(only) = answers.only {
+                        let named = match &answers.status {
+                            Statuses::Every(status) => *status == only,
+                            Statuses::Counted(counts) => counts.keys().all(|key| *key == only),
+                        };
+                        ensure!(
+                            named,
+                            "{}: the entry reads the answers of status {only} alone, and its \
+                             `status` names another",
+                            at()
+                        );
+                    }
+                    for (worker, count) in &answers.worker {
+                        known(worker).with_context(at)?;
+                        ensure!(
+                            !count.holds_of_all(),
+                            "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
+                    }
+                    ensure!(
+                        !answers.took_ms.is_some_and(|bound| bound.holds_of_all()),
+                        "{}: `took_ms` holds of every time",
+                        at()
+                    );
+                    for (name, rule) in &answers.headers {
+                        ensure!(
+                            HeaderName::from_bytes(name.as_bytes()).is_ok(),
+                            "{}: `{name}` is no name a header can carry",
+                            at()
+                        );
+                        let HeaderRule::Loose(loose) = rule else {
+                            continue;
+                        };
+                        // An absent header has no number to bound.
+                        ensure!(
+                            loose.present != Some(false)
+                                || (loose.min.is_none() && loose.max.is_none()),
+                            "{}: the header `{name}` is to be absent and bound by a number",
+                            at()
+                        );
+                        // A rule of no word would hold of every answer.
+                        ensure!(
+                            loose.present.is_some() || loose.min.is_some() || loose.max.is_some(),
+                            "{}: the rule of the header `{name}` has none of `present`, `min` and `max`",
+                            at()
+                        );
+                        ensure!(
+                            [loose.min, loose.max]
+                                .iter()
+                                .flatten()
+                                .all(|value| !value.is_nan()),
+                            "{}: the header `{name}` is bound by a value that is no number",
+                            at()
+                        );
+                    }
+                }
+                Expectation::Received(received) => {
+                    let counts = &received.counts;
+                    ensure!(!counts.is_empty(), "{}: it names no worker", at());
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: a worker's count is read at the script's end, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                    for (worker, count) in counts {
+                        known(worker).with_context(at)?;
+                        ensure!(
+                            !count.holds_of_all(),
+                            "{}: the count of `{worker}` holds of every number",
+                            at()
+                        );
+                    }
+                }
+                Expectation::Metric(metric) => {
+                    metric.check(&filled).with_context(at)?;
+                    let name = metric.name.as_str();
+                    if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
+                        bail!(
+                            "{}: `{name}` can move when a held request of step {held} is placed, \
+                             after the script's end: read it in an `until`",
+                            at()
+                        );
+                    }
+                }
+                Expectation::Peak(_) => return Err(not_supported_yet("`peak`")).with_context(at),
+            }
+        }
+        // A send that no entry reads would pass whatever its answers are.
+        if let Some(name) = unread.first() {
+            bail!("no entry of the expected answers reads the send `{name}`");
+        }
+        Ok(())
+    }
+}
+
+/// Calls `read` with every text of a JSON value, at any depth.
+pub fn each_text(value: &Value, read: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+    match value {
+        Value::String(text) => read(text),
+        Value::Array(items) => items.iter().try_for_each(|item| each_text(item, read)),
+        Value::Object(fields) => fields.values().try_for_each(|item| each_text(item, read)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/cell/tests.rs"]
+mod tests;

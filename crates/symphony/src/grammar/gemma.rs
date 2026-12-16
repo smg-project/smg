@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     repeated,
-    schema::{joined, joined_nodes, keyword, shape, Definitions},
+    schema::{joined, joined_nodes, keyword, shape, Definitions, Required, NODES},
     CallMarkers, Count, Grammar, Tag,
 };
 use crate::gemma::Spelling;
@@ -42,11 +42,6 @@ const KEY: &str = r"[^:,{}\[\]<]+";
 /// otherwise nest as deep as the value budget, which overflows a two-megabyte stack in a debug
 /// build; no recorded tool nests further.
 const DEPTH: usize = 8;
-/// How many nodes an object's members may take, the objects below it included, so the whole tag
-/// stays within it: the full spelling copies each pair into the starts before it ([`joined`]), and
-/// an object of objects would multiply by that at every level without the bound. Twenty-nine
-/// optional strings still take the full spelling; thirty take any pairs.
-const NODES: usize = 4_096;
 /// The JSON schema types, once each: the branches a `type` list can have.
 const TYPES: [&str; 7] = [
     "string", "integer", "number", "boolean", "null", "object", "array",
@@ -127,6 +122,7 @@ impl Ends<'_> {
             .and_then(Value::as_array)
             .map(|names| names.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
+        let required = Required::from(required);
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
         let pairs: Vec<(Grammar, bool)> = sorted
@@ -136,7 +132,7 @@ impl Ends<'_> {
                     Grammar::ConstString(format!("{key}:")),
                     self.value(property, definitions, walk),
                 ]);
-                (pair, required.contains(&key.as_str()))
+                (pair, required.holds(key))
             })
             .collect();
         let weights: Vec<(usize, bool)> = pairs
@@ -931,5 +927,33 @@ mod tests {
             payload["format"]["elements"][2]["type"],
             "tags_with_separator"
         );
+    }
+
+    #[test]
+    fn a_repeated_required_name_is_compared_once_a_property() {
+        let tools = |required: Vec<&str>| {
+            [tool(
+                "f",
+                value!({"type": "object", "properties": {
+                    "a": {"type": "integer"}, "b": {"type": "integer"}, "c": {"type": "integer"},
+                }, "required": required}),
+            )]
+        };
+        let grammar = |tools: &[Tool]| {
+            formats::function_gemma()
+                .grammar(tools, true, false)
+                .expect("a grammar")
+                .payload()
+        };
+        let comparisons =
+            || super::super::schema::REQUIRED_COMPARED.with(|compared| compared.replace(0));
+
+        comparisons();
+        let repeated = grammar(&tools(vec!["a"; 64]));
+        let compared = comparisons();
+        let once = grammar(&tools(vec!["a"]));
+        assert!(compared >= 3, "every property is looked up");
+        assert_eq!(compared, comparisons(), "one comparison a property");
+        assert_eq!(repeated, once);
     }
 }

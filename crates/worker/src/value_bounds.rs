@@ -77,6 +77,53 @@ pub(crate) fn bound_ranks(
     left
 }
 
+/// Reads the rows of a polled answer: the first row alone, and from a
+/// second row on into a list that grows as one read row by row grows. A
+/// report of one rank, which a worker keeps until its next poll, holds room
+/// for that one row; a report of more rows holds the room it held before.
+#[cfg(feature = "runtime")]
+pub(crate) fn rows<'de, D>(source: D) -> Result<Vec<SchedulerLoadSnapshot>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Rows;
+
+    impl<'de> Visitor<'de> for Rows {
+        type Value = Vec<SchedulerLoadSnapshot>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            // A match in place of `?`, as the plain read of a list has it:
+            // `?` moves each row once more on its way out.
+            let first = match seq.next_element() {
+                Ok(Some(row)) => row,
+                Ok(None) => return Ok(Vec::new()),
+                Err(error) => return Err(error),
+            };
+            let second = match seq.next_element() {
+                Ok(Some(row)) => row,
+                Ok(None) => return Ok(vec![first]),
+                Err(error) => return Err(error),
+            };
+            let mut rows = Vec::new();
+            rows.push(first);
+            rows.push(second);
+            loop {
+                match seq.next_element() {
+                    Ok(Some(row)) => rows.push(row),
+                    Ok(None) => return Ok(rows),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    source.deserialize_seq(Rows)
+}
+
 /// Whether an entry among a list's first [`MAX_VALUES`] stands beside the
 /// entries kept ahead of it: its name is not empty, its name and its unit
 /// are within their bounds, its value is finite, and no kept entry states

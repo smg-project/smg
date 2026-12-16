@@ -896,8 +896,17 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
                         | MalformedReason::OpenAtASiblingsTag
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
+                // A word of a reading that costs the call nothing (a closing tag that names
+                // nothing open, ignored): the call stays whole, and its end checks its arguments
+                // as for a call no word was said about. No quote with nothing behind it follows.
+                let costs_nothing =
+                    matches!(why, MalformedReason::StrayClosingTag) && text.text.is_empty();
                 for index in &started {
-                    if !ended.contains(index) && !malformed_inside.contains(index) && !stops_word {
+                    if !ended.contains(index)
+                        && !malformed_inside.contains(index)
+                        && !stops_word
+                        && !costs_nothing
+                    {
                         malformed_inside.push(*index);
                     }
                     if !ended.contains(index)

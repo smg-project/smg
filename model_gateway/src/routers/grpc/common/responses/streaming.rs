@@ -36,10 +36,11 @@ use crate::{
     routers::{
         common::{
             openai_bridge::{self, descriptor, ResponseFormat},
+            placement::IssuedHeader,
             sse::{SseEncodeError, SseEncoder, SseReceiver, SseSender},
         },
         error,
-        grpc::{context::LoadGuards, regular::symphony},
+        grpc::context::LoadGuards,
     },
 };
 
@@ -370,7 +371,7 @@ pub(crate) struct ResponseStreamEventEmitter {
     next_output_index: usize,
     current_message_output_index: Option<usize>,
     current_item_id: Option<String>,
-    original_request: Option<ResponsesRequest>,
+    original_request: Option<Arc<ResponsesRequest>>,
     // Local tool declarations after inline declarations and history are resolved.
     effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
@@ -505,8 +506,9 @@ impl ResponseStreamEventEmitter {
         }
     }
 
-    /// Set the original request for including all fields in response.completed
-    pub fn set_original_request(&mut self, request: ResponsesRequest) {
+    /// Set the original request for including all fields in response.completed.
+    /// The emitter holds the caller's shared request for the stream, not a copy.
+    pub fn set_original_request(&mut self, request: Arc<ResponsesRequest>) {
         self.background = request.background.unwrap_or(false);
         self.original_request = Some(request);
     }
@@ -1261,7 +1263,7 @@ impl ResponseStreamEventEmitter {
             .created_at(self.created_at as i64)
             .status(status)
             .output(output)
-            .maybe_copy_from_request(self.original_request.as_ref())
+            .maybe_copy_from_request(self.original_request.as_deref())
             .maybe_usage(responses_usage);
         if let Some(details) = incomplete_details {
             builder = builder.incomplete_details(details);
@@ -1363,13 +1365,15 @@ impl ResponseStreamEventEmitter {
             "id": reasoning.item_id,
             "type": "reasoning",
             "summary": [],
-            "content": [{ "type": "reasoning_text", "text": reasoning.text }],
+            "content": [{ "type": "reasoning_text", "text": "" }],
             "status": self.message_status()
         });
         if self.include_encrypted_reasoning() {
             item["encrypted_content"] =
                 json!(super::utils::encode_reasoning_content(&reasoning.text));
         }
+        // The text is moved in, last: `json!` would serialize a copy of it.
+        item["content"][0]["text"] = serde_json::Value::String(reasoning.text);
         let mut sent = Ok(());
         for event in [&text_done, &part_done] {
             if sent.is_ok() {
@@ -1458,13 +1462,16 @@ impl ResponseStreamEventEmitter {
             };
         }
         if std::mem::take(&mut self.has_emitted_output_item_added) {
-            let item = json!({
+            let mut item = json!({
                 "id": item_id,
                 "type": "message",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": std::mem::take(&mut self.accumulated_text)}],
+                "content": [{"type": "output_text", "text": ""}],
                 "status": self.message_status(),
             });
+            // The text is moved in: `json!` would serialize a copy of it.
+            item["content"][0]["text"] =
+                serde_json::Value::String(std::mem::take(&mut self.accumulated_text));
             let item_sent = self
                 .send_output_item_done(output_index, item, RETAIN_OUTPUT_ITEM, tx)
                 .await;
@@ -1974,16 +1981,10 @@ impl ResponseStreamEventEmitter {
     }
 }
 
-/// The `x-smg-parser` value of the chat answer a Responses stream relays,
-/// which the stream's own answer carries; `None` where no parser read it.
-pub(crate) type StreamParser = Option<HeaderValue>;
-
-/// One-shot signal used by streaming `/v1/responses` handlers to avoid
-/// returning HTTP 200 until the first backend request has actually started.
-/// A start brings the [`StreamParser`] of the chat answer that opened the
-/// stream, so the Responses answer built at the barrier names its reader.
-pub(crate) type StreamStartupSender = oneshot::Sender<Result<StreamParser, Response>>;
-pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<StreamParser, Response>>;
+/// A Responses stream waits for its first backend request to start before
+/// returning HTTP 200. The start carries the header for any issued session ID.
+pub(crate) type StreamStartupSender = oneshot::Sender<Result<Option<IssuedHeader>, Response>>;
+pub(crate) type StreamStartupReceiver = oneshot::Receiver<Result<Option<IssuedHeader>, Response>>;
 
 pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupReceiver) {
     oneshot::channel()
@@ -1992,7 +1993,7 @@ pub(crate) fn stream_startup_channel() -> (StreamStartupSender, StreamStartupRec
 #[must_use]
 pub(crate) fn signal_stream_startup(
     startup: &mut Option<StreamStartupSender>,
-    result: Result<StreamParser, Response>,
+    result: Result<Option<IssuedHeader>, Response>,
 ) -> bool {
     let Some(startup) = startup.take() else {
         return true;
@@ -2006,7 +2007,7 @@ pub(crate) async fn await_stream_startup(
     rx: SseReceiver,
 ) -> Response {
     match startup.await {
-        Ok(Ok(parser)) => naming_parser(build_sse_response(rx), parser),
+        Ok(Ok(issued)) => with_issued_session(build_sse_response(rx), issued),
         Ok(Err(response)) => response,
         Err(_) => error::internal_error(
             "responses_stream_startup_failed",
@@ -2015,12 +2016,13 @@ pub(crate) async fn await_stream_startup(
     }
 }
 
-/// `response` naming the parser that read the chat answer it relays, as the
-/// chat route names it in `x-smg-parser`: a client reading a Responses turn
-/// tells the two readers apart as it does on chat. Unchanged where none did.
-pub(crate) fn naming_parser(mut response: Response, parser: StreamParser) -> Response {
-    if let Some(parser) = parser {
-        response.headers_mut().insert(symphony::HEADER, parser);
+/// Return an issued session ID under the header its placement policy selected.
+pub(crate) fn with_issued_session(
+    mut response: Response,
+    issued: Option<IssuedHeader>,
+) -> Response {
+    if let Some(IssuedHeader(name, value)) = issued {
+        response.headers_mut().insert(name, value);
     }
     response
 }

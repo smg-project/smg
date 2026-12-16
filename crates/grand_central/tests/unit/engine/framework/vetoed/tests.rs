@@ -1,12 +1,15 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock, Weak,
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
 };
 
 use crate::{
     document::spec::{
-        AppliedSpec, Assignment, Needs, OverloadSpec, PolicySpec, PrefixAffinityParams, Recovery,
-        RulePlaced,
+        AppliedSpec, Assignment, Needs, OverloadSpec, PickSpec, PolicySpec, PrefixAffinityParams,
+        Recovery, RulePlaced,
     },
     engine::{
         decision::{Decision, LiftedVeto, ShedReason, Survivors, Targets},
@@ -31,16 +34,44 @@ use crate::{
         lifecycle::Lifecycle,
         pickers::Best,
         registry::StageRegistry,
+        scorers::LeastRequests,
     },
     tracking::lease::{Lease, Side},
 };
 
+mod from_flags;
 mod keyed_sessions;
 mod liveness;
 mod overload;
 mod pair;
 mod pair_lift;
 mod pair_shadows;
+mod sampled;
+mod weighed_fallback;
+
+thread_local! {
+    pub(super) static PAIR_ROW_READS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PARTNER_ROWS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn capacity_spec(binding: &str) -> PolicySpec {
+    serde_yaml::from_str(&format!(
+        r#"apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  bare: {{ filter: [healthy, has-capacity], pick: round-robin }}
+  other: {{ filter: [healthy, not-overloaded], pick: round-robin }}
+  refuse:
+    filter: [healthy, {{has-capacity: {{refuse_when_all_overloaded: true}}}}]
+    pick: round-robin
+  steer:
+    filter: [healthy, {{has-capacity: {{refuse_when_all_overloaded: false}}}}]
+    pick: round-robin
+bindings:
+  - {{ match: {{model: "*"}}, {binding} }}"#
+    ))
+    .expect("a binding with capacity filters")
+}
 
 /// A ready worker over its thresholds, holding `in_flight` requests.
 fn over(position: u32, in_flight: u32) -> Candidate {
@@ -74,11 +105,35 @@ fn engine_of(preset: &str, shed: bool) -> Engine {
     spec.validate().expect("the preset builds")
 }
 
-/// The round robin preset with its one profile's hard filters replaced.
+/// The round robin preset scored by the requests in flight and picked by
+/// `best`: a pool over on every worker goes to the fewest of them.
+fn by_load(shed: bool) -> Engine {
+    let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
+    for profile in spec.profiles.values_mut() {
+        profile.score = vec!["least-requests".into()];
+        profile.pick = PickSpec::Name("best".into());
+    }
+    if shed {
+        spec.bindings
+            .first_mut()
+            .expect("the preset's binding")
+            .overload = Some(OverloadSpec {
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        });
+    }
+    spec.validate().expect("the document builds")
+}
+
+/// The round robin preset with its one profile's hard filters replaced,
+/// scored by the requests in flight and picked by `best`, so a pool over
+/// on every worker goes to the fewest of them.
 fn engine_filtering(filters: &[&str], shed: bool) -> Engine {
     let mut spec = PolicySpec::preset("round_robin").expect("the preset's form");
     for profile in spec.profiles.values_mut() {
         profile.filter = filters.iter().map(|&name| name.into()).collect();
+        profile.score = vec!["least-requests".into()];
+        profile.pick = PickSpec::Name("best".into());
     }
     if shed {
         spec.bindings
@@ -175,7 +230,6 @@ fn pairs_side_shed(
         vec![prefill_side, decode_side],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -300,13 +354,14 @@ fn pair_engine_shadowed(
     let side = |name: &str, filters, holds: Option<Holds>| Profile {
         name: name.into(),
         filters,
-        scorers: holds
-            .map(|holds| WeightedScorer {
-                scorer: Box::new(holds),
-                weight: 1.0,
-            })
-            .into_iter()
-            .collect(),
+        // With no stand-in, the fewest requests in flight.
+        scorers: vec![WeightedScorer {
+            scorer: holds.map_or_else(
+                || Box::new(LeastRequests) as Box<dyn Scorer>,
+                |holds| Box::new(holds),
+            ),
+            weight: 1.0,
+        }],
         picker: Box::new(Best),
     };
     let mut engine = Engine::new(
@@ -318,7 +373,6 @@ fn pair_engine_shadowed(
         ],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::PdPair,
             profile: 0,
             decode_profile: Some(1),
@@ -411,7 +465,6 @@ fn counted_among(
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -478,11 +531,7 @@ fn ring_under_a_ttl(ttl_s: u32) -> Engine {
 fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> Engine {
     let mut spec = PolicySpec::preset("consistent_hashing").expect("the preset's form");
     let manual = PolicySpec::preset("manual").expect("the preset's form");
-    let mut rule = manual
-        .bindings
-        .first()
-        .and_then(|binding| binding.sessions.clone())
-        .expect("the manual preset's rule");
+    let mut rule = manual.rule(0).cloned().expect("the manual preset's rule");
     rule.assignment = assignment;
     if let Some(cap) = cap {
         rule.inflight_cap = cap;
@@ -491,11 +540,9 @@ fn ring_under(assignment: Assignment, cap: Option<u16>, ttl_s: Option<u32>) -> E
         rule.ttl_s = ttl_s;
     }
     spec.view.headers = manual.view.headers.clone();
-    let binding = spec.bindings.first_mut().expect("the preset's binding");
-    // The rule names the key's header, so the ring's own sources go: a
-    // binding names them once.
-    binding.routing_key = None;
-    binding.sessions = Some(rule);
+    // The rule names the key's header, so the view leaves out the ring's block.
+    spec.view.routing_key = None;
+    spec.set_rule(0, Some(rule));
     spec.validate().expect("the document builds")
 }
 
@@ -591,7 +638,6 @@ fn ring_behind(last: Box<dyn Filter>, rule: Option<SessionRule>) -> Engine {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,
@@ -809,7 +855,6 @@ fn plain_ring_with_a_gap(rule: SessionRule) -> (Arc<Engine>, Arc<Gap>) {
         }],
         vec![Binding {
             model: "*".into(),
-            phases: vec![],
             plan: Plan::Single,
             profile: 0,
             decode_profile: None,

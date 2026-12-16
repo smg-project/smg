@@ -410,6 +410,42 @@ fn a_parts_list_a_template_prints_comes_out_as_the_engine_writes_it() {
     );
 }
 
+/// A template of the openai content format gets a tool result of text parts
+/// alone as one text, its parts joined by a newline, as the engine hands it;
+/// a tool result with a part of another kind keeps its parts.
+#[test]
+fn a_tool_result_of_text_parts_reaches_a_parts_template_as_one_text() {
+    let template = "{%- for m in messages %}<|{{ m.role }}|>\
+                    {%- if m.content is string %}{{ m.content }}\
+                    {%- else %}{%- for part in m.content %}[{{ part.type }}]\
+                    {%- if part.type == 'text' %}{{ part.text }}{%- endif %}{%- endfor %}\
+                    {%- endif %}{%- endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    let render = |content: JsonValue| {
+        state
+            .apply(
+                &[serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": content})],
+                ChatTemplateParams::default(),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "Sunny, "},
+            {"type": "text", "text": "21 C"}
+        ])),
+        "<|tool|>Sunny, \n21 C"
+    );
+    assert_eq!(
+        render(serde_json::json!([
+            {"type": "text", "text": "chart"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        ])),
+        "<|tool|>[text]chart[image_url]"
+    );
+}
+
 /// A configuration that ships its templates as a named list is read as
 /// transformers reads it: `default` renders a plain request, `tool_use`
 /// one that declares tools; a string stays the one template; a replacement
@@ -737,9 +773,10 @@ fn a_prepared_set_keeps_its_key_sorted_form_once() {
 /// A checkpoint's processor template renders the requests that declare no
 /// tools and the configuration's templates the ones that do, as the
 /// engine's server resolves them; the content format answers for the
-/// template selected. One equal to the default template, or one without
-/// a default template to differ from, is not kept; a replacement template
-/// drops it.
+/// template selected. One equal to the default template, or one beside a
+/// configuration without any template, is not kept; one beside a
+/// configuration that names only a `tool_use` template is its default; a
+/// replacement template drops it.
 #[test]
 fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
     let default = "default:{{ messages[0]['content'] }}";
@@ -793,15 +830,148 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
         "default:Hi"
     );
 
-    let without_default = ChatTemplateState::from_checkpoint(
+    // Beside a configuration that names only a `tool_use` template, the
+    // processor's is the default: a request without tools renders through
+    // it, one with tools through `tool_use`. One that does not compile
+    // leaves the configuration's template as it is: none for a request
+    // without tools. Beside a configuration without any template it is not
+    // kept.
+    let processor_plain = "processor:{{ messages[0]['content'] }}";
+    let tool_use_only = || ConfigChatTemplates {
+        default: None,
+        tool_use: Some("tool_use:{{ tools | length }}".to_string()),
+    };
+    let without_default =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some(processor_plain.to_string()))
+            .unwrap();
+    assert!(format!("{without_default:?}").contains("has_processor: false"));
+    assert_eq!(
+        without_default
+            .apply(&messages, ChatTemplateParams::default())
+            .unwrap(),
+        "processor:Hi"
+    );
+    assert_eq!(
+        without_default.apply(&messages, with_tools()).unwrap(),
+        "tool_use:1"
+    );
+    let without_any = ChatTemplateState::from_checkpoint(
         ConfigChatTemplates::default(),
         Some(processor.to_string()),
     )
     .unwrap();
-    assert!(format!("{without_default:?}").contains("has_processor: false"));
-    assert!(without_default
+    assert!(format!("{without_any:?}").contains("has_processor: false"));
+    assert!(without_any
         .apply(&messages, ChatTemplateParams::default())
         .is_err());
+    let broken_without_default =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some("{{".to_string())).unwrap();
+    assert!(broken_without_default
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+    assert_eq!(
+        broken_without_default
+            .apply(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
+    );
+    assert!(ChatTemplateState::from_checkpoint(tool_use_only(), None)
+        .unwrap()
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+
+    // Taken as the default, the processor's template prepares every
+    // request, so it is taken only when it agrees with `tool_use` on how a
+    // request's thinking is prepared and read (here: a toggle `tool_use`
+    // has none of) and on how a history tool call's arguments are written
+    // (here: `tool_use` concatenates them, the processor's quotes them
+    // again); one that disagrees is not used either.
+    let thinking_processor =
+        "processor:{% if enable_thinking %}<think>{% endif %}{{ messages[0]['content'] }}";
+    let disagreeing_on_thinking =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some(thinking_processor.to_string()))
+            .unwrap();
+    assert!(disagreeing_on_thinking
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+    assert_eq!(
+        disagreeing_on_thinking
+            .apply(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
+    );
+    let arguments_concatenated = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                                  {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+    let concatenating_tool_use = || ConfigChatTemplates {
+        default: None,
+        tool_use: Some(arguments_concatenated.to_string()),
+    };
+    let quoting = ChatTemplateState::from_checkpoint(
+        concatenating_tool_use(),
+        Some(
+            "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+             {{ c.function.arguments | tojson }}{% endfor %}{% endfor %}"
+                .to_string(),
+        ),
+    )
+    .unwrap();
+    assert!(quoting.raw_tool_call_arguments());
+    assert!(quoting
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+    let concatenating_too = ChatTemplateState::from_checkpoint(
+        concatenating_tool_use(),
+        Some(format!("processor:{arguments_concatenated}")),
+    )
+    .unwrap();
+    assert!(concatenating_too.raw_tool_call_arguments());
+    assert!(concatenating_too
+        .apply(&messages, ChatTemplateParams::default())
+        .is_ok());
+
+    // One that agrees prepares requests of both shapes by its answers,
+    // where the configuration alone answered none (no toggle): a request
+    // with tools is prepared for the switch both templates read. The
+    // content format still follows the template selected.
+    let switching_processor = format!("{{% if enable_thinking %}}<think>{{% endif %}}{processor}");
+    let switching_tool_use = ConfigChatTemplates {
+        default: None,
+        tool_use: Some(
+            "{% if enable_thinking %}<think>{% endif %}tool_use:\
+             {% if tools %}{{ tools | length }}{% endif %}"
+                .to_string(),
+        ),
+    };
+    let switching_alone = ChatTemplateState::from_checkpoint(
+        ConfigChatTemplates {
+            default: None,
+            tool_use: switching_tool_use.tool_use.clone(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(switching_alone.thinking_toggle(), ThinkingToggle::None);
+    let switching =
+        ChatTemplateState::from_checkpoint(switching_tool_use, Some(switching_processor.clone()))
+            .unwrap();
+    let processor_alone = ChatTemplateState::new(Some(switching_processor)).unwrap();
+    assert_ne!(processor_alone.thinking_toggle(), ThinkingToggle::None);
+    assert_eq!(
+        switching.thinking_toggle(),
+        processor_alone.thinking_toggle()
+    );
+    assert_eq!(
+        switching.thinking_key_name(),
+        processor_alone.thinking_key_name()
+    );
+    assert_eq!(
+        switching.content_format_for_tools(false),
+        ChatTemplateContentFormat::OpenAI
+    );
+    assert_eq!(
+        switching.content_format_for_tools(true),
+        ChatTemplateContentFormat::String
+    );
 
     // A processor template that disagrees with the default one on how a
     // request's thinking is prepared (here: a toggle the default has
@@ -1079,6 +1249,51 @@ fn dict_builds_a_map_from_pairs_as_python_does() {
     assert!(error.contains("2 is required"), "{error}");
 }
 
+/// `tojson` spells a float of a message as Python's `json.dumps` does:
+/// an exponent with a sign and two digits at least from 1e16 up and under
+/// 1e-4, positional between.
+#[test]
+fn tojson_spells_a_float_as_python_does() {
+    let messages = [serde_json::json!({
+        "role": "user",
+        "spec": {"maximum": 1e16, "minimum": 1e-5, "step": 1.5e-7, "unit": 0.25},
+    })];
+    let processor =
+        ChatTemplateProcessor::new("{{ messages[0].spec | tojson }}".to_string()).unwrap();
+    let rendered = processor
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(
+        rendered,
+        r#"{"maximum": 1e+16, "minimum": 1e-05, "step": 1.5e-07, "unit": 0.25}"#
+    );
+}
+
+/// A float that lies halfway between the two shortest spellings that read
+/// back to it takes the even last digit, in `tojson` and in a printed list
+/// alike: the strings `python3 -c 'print(repr([...]))'` writes.
+#[test]
+fn a_float_halfway_between_two_spellings_takes_the_even_digit() {
+    let messages = [serde_json::json!({
+        "role": "user",
+        // Exactly 1658206780088562.25, 1658206780088562.75,
+        // -1052730259603333.25 and 233115890514796.125.
+        "spec": [1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12],
+    })];
+    let processor = ChatTemplateProcessor::new(
+        "{{ messages[0].spec | tojson }}|{{ messages[0].spec }}".to_string(),
+    )
+    .unwrap();
+    let rendered = processor
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(
+        rendered,
+        "[1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12]|\
+         [1658206780088562.2, 1658206780088562.8, -1052730259603333.2, 233115890514796.12]"
+    );
+}
+
 /// `tojson` writes the template value straight into its text; the text is
 /// Python's `json.dumps` of the value under each option, and the same as
 /// a `serde_json::Value` built from the template value would serialize
@@ -1262,6 +1477,24 @@ fn test_chat_template_state_set() {
     let mut state = ChatTemplateState::new(None).unwrap();
     state.set("{{ messages }}".to_string()).unwrap();
     assert_eq!(state.content_format(), ChatTemplateContentFormat::String);
+}
+
+/// The root and developer steps find a message's role wherever it stands
+/// among the message's entries, not only first.
+#[test]
+fn a_role_after_the_content_still_renders_as_the_system_message() {
+    let template = "{% for m in messages %}{% if m.role == 'system' %}<sys>{{ m.content }}</sys>\
+                    {% elif m.role == 'user' %}<usr>{{ m.content }}</usr>{% endif %}{% endfor %}";
+    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+    let messages = vec![
+        serde_json::json!({"content": "Rules.", "role": "root"}),
+        serde_json::json!({"content": "Be terse.", "role": "developer"}),
+        serde_json::json!({"content": "hi", "role": "user"}),
+    ];
+    let rendered = state
+        .apply(&messages, ChatTemplateParams::default())
+        .unwrap();
+    assert_eq!(rendered, "<sys>Rules.\n\nBe terse.</sys><usr>hi</usr>");
 }
 
 #[test]
@@ -2757,6 +2990,391 @@ fn the_text_matcher_answers_where_the_renders_do_not_say() {
     assert!(state.apply(&bare, params()).is_err(), "the bare turn");
 }
 
+/// DeepSeek-V4.1's templates (1017, 1214) branch on a `thinking_mode` whose
+/// words are `"thinking"` and `"chat"`, and take the `thinking` and
+/// `enable_thinking` booleans too. They are read through the boolean, so a
+/// switched-off request renders chat mode instead of a refused `"disabled"`:
+/// keyed on `thinking`, the one they check first, on by default, with
+/// `enable_thinking` read as its alias and a `thinking_mode` of `"thinking"`
+/// or `"chat"` ahead of both, so the gateway reads each kwarg as the
+/// template does. The text alone reads the tri-state switch; the template's
+/// renders set it aside. The excerpt is the switch of
+/// DeepSeek-V4.1-Flash-1214's template.
+#[test]
+fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
+    let excerpt = r#"{%- if thinking_mode is not defined -%}
+    {%- if thinking is defined and thinking is not none -%}
+        {%- set thinking_mode = "thinking" if thinking else "chat" -%}
+    {%- elif enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if thinking_mode not in ["chat", "thinking"] -%}
+    {{- raise_exception("Invalid thinking_mode `" ~ thinking_mode ~ "`, should be \"chat\" or \"thinking\"") -}}
+{%- endif -%}
+{{- thinking_mode -}}"#;
+    assert_eq!(
+        detect_thinking_toggle(excerpt),
+        (
+            ThinkingToggle::DefaultOff,
+            Some(ThinkingKeyName::ThinkingMode)
+        )
+    );
+    let state = ChatTemplateState::new(Some(excerpt.to_string())).unwrap();
+    assert_eq!(state.thinking_toggle(), ThinkingToggle::DefaultOn);
+    assert_eq!(state.thinking_key_name(), Some(ThinkingKeyName::Thinking));
+    assert!(state.takes_enable_thinking_alias());
+    assert!(state.takes_thinking_mode_words());
+    for key in ["thinking", "enable_thinking"] {
+        let kwargs = HashMap::from([(key.to_string(), serde_json::json!(false))]);
+        let out = state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .expect("the template renders the switch");
+        assert_eq!(out, "chat", "{key}");
+    }
+    for (thinking, rendered) in [(true, "thinking"), (false, "chat")] {
+        let out = state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    thinking: Some(thinking),
+                    ..Default::default()
+                },
+            )
+            .expect("the template renders the switch");
+        assert_eq!(out, rendered, "{thinking}");
+        // A boolean `enable_thinking` the caller set is not overruled by the
+        // resolved preference: no `thinking` is handed against it.
+        let kwargs = HashMap::from([("enable_thinking".to_string(), serde_json::json!(thinking))]);
+        let out = state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    template_kwargs: Some(&kwargs),
+                    thinking: Some(!thinking),
+                    ..Default::default()
+                },
+            )
+            .expect("the template renders the switch");
+        assert_eq!(out, rendered, "enable_thinking {thinking}");
+    }
+}
+
+/// The thinking key, its alias and the mode words are the ones the
+/// template's renders follow, as Jinja scopes the names, whatever its text
+/// says:
+/// - an initializer that reads `thinking` before the loop or `with` block
+///   binds the name: keyed on `thinking`, `enable_thinking` its alias;
+/// - an `enable_thinking` bound from `thinking`, in a `with` block or by an
+///   unconditional `set`: keyed on `thinking`, no alias;
+/// - a `thinking` read that moves nothing beside an `enable_thinking`
+///   switch: keyed on `enable_thinking`;
+/// - a `thinking_mode` switch whose other assignment filters the words
+///   `chat` and `thinking`: the tri-state switch stays.
+#[test]
+fn the_thinking_key_is_the_one_the_templates_renders_follow() {
+    let open_on =
+        |test: &str| format!("{{%- if {test} -%}}<think>{{%- else -%}}</think>{{%- endif -%}}");
+    let state = |template: &str| ChatTemplateState::new(Some(template.to_string())).unwrap();
+    let render = |state: &ChatTemplateState, kwargs: serde_json::Value, thinking: Option<bool>| {
+        let kwargs: HashMap<String, serde_json::Value> = serde_json::from_value(kwargs).unwrap();
+        state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    template_kwargs: Some(&kwargs),
+                    thinking,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    let looped = format!(
+        "{{%- for thinking in [thinking | default(enable_thinking | default(true))] -%}}{}{{%- endfor -%}}",
+        open_on("thinking")
+    );
+    let with_block = format!(
+        "{{%- with thinking = thinking | default(enable_thinking | default(true)) -%}}{}{{%- endwith -%}}",
+        open_on("thinking")
+    );
+    for template in [&looped, &with_block] {
+        let state = state(template);
+        assert_eq!(
+            state.thinking_key_name(),
+            Some(ThinkingKeyName::Thinking),
+            "{template}"
+        );
+        assert!(state.takes_enable_thinking_alias(), "{template}");
+        assert_eq!(
+            render(&state, serde_json::json!({"thinking": false}), None),
+            "</think>"
+        );
+    }
+
+    let bound_with = "{%- set thinking = thinking | default(true) -%}\
+        {%- with enable_thinking = thinking -%}{{ enable_thinking }}{%- endwith -%}";
+    let bound_set = format!(
+        "{{%- set thinking = thinking | default(true) -%}}{{%- set enable_thinking = thinking -%}}{}",
+        open_on("enable_thinking")
+    );
+    for template in [bound_with, &bound_set] {
+        let state = state(template);
+        assert_eq!(
+            state.thinking_key_name(),
+            Some(ThinkingKeyName::Thinking),
+            "{template}"
+        );
+        assert!(!state.takes_enable_thinking_alias(), "{template}");
+        // A request switched off, with an `enable_thinking` the template
+        // overwrites, renders off.
+        let out = render(
+            &state,
+            serde_json::json!({"enable_thinking": false}),
+            Some(false),
+        );
+        assert!(out == "False" || out == "</think>", "{template}: {out}");
+    }
+
+    let first_read_moves_nothing = format!(
+        "{{%- if thinking is defined -%}}tag{{%- endif -%}}{}",
+        open_on("enable_thinking")
+    );
+    let state_ = state(&first_read_moves_nothing);
+    assert_eq!(
+        state_.thinking_key_name(),
+        Some(ThinkingKeyName::EnableThinking)
+    );
+    assert_eq!(
+        render(&state_, serde_json::json!({}), Some(true)),
+        "<think>"
+    );
+
+    let filtered_words =
+        "{%- if thinking_mode is defined and thinking_mode == 'enabled' -%}<think>{%- endif -%}\
+        {%- if thinking -%}x{%- endif -%}\
+        {%- set thinking_mode = 'adaptive' | replace('chat', 'thinking') -%}";
+    let state_ = state(filtered_words);
+    assert_eq!(
+        state_.thinking_key_name(),
+        Some(ThinkingKeyName::ThinkingMode)
+    );
+    assert!(!state_.takes_thinking_mode_words());
+    assert_eq!(
+        render(&state_, serde_json::json!({}), Some(true)),
+        "<think>"
+    );
+
+    // Neither MiniMax M3's tri-state switch nor a plain boolean takes the
+    // DeepSeek-V4.1 mode words.
+    let m3 = state(include_str!(
+        "../../../tests/fixtures/minimax_m3/chat_template.jinja"
+    ));
+    assert_eq!(m3.thinking_key_name(), Some(ThinkingKeyName::ThinkingMode));
+    assert!(!m3.takes_thinking_mode_words());
+    let plain = state(&open_on("enable_thinking"));
+    assert_eq!(
+        plain.thinking_key_name(),
+        Some(ThinkingKeyName::EnableThinking)
+    );
+    assert!(!plain.takes_thinking_mode_words() && !plain.takes_enable_thinking_alias());
+}
+
+/// A named `tool_use` template renders a request's thinking switch as the
+/// gateway reads it, by the default template's answers: with a default
+/// template keyed on `thinking` alone, a tool request's `enable_thinking`
+/// is not read, so the resolved preference reaches a `tool_use` template
+/// that would read it; with a default template that takes the alias, the
+/// alias's value reaches a `tool_use` template that would not.
+#[test]
+fn a_tool_use_template_renders_the_switch_the_default_templates_answers_read() {
+    let thinking_only =
+        "{%- if thinking is defined and not thinking -%}chat{%- else -%}thinking{%- endif -%}";
+    let with_alias = "{%- if thinking is defined and thinking is not none -%}\
+        {{- 'thinking' if thinking else 'chat' -}}\
+        {%- elif enable_thinking is defined and enable_thinking is not none -%}\
+        {{- 'thinking' if enable_thinking else 'chat' -}}\
+        {%- else -%}thinking{%- endif -%}";
+    let tools = [serde_json::json!({"type": "function", "function": {"name": "f"}})];
+    let render = |default: &str, tool_use: &str, alias: bool, thinking: Option<bool>| {
+        let state = ChatTemplateState::from_config(ConfigChatTemplates {
+            default: Some(default.to_string()),
+            tool_use: Some(format!("tool_use:{tool_use}")),
+        })
+        .unwrap();
+        let kwargs = HashMap::from([("enable_thinking".to_string(), serde_json::json!(alias))]);
+        state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    template_kwargs: Some(&kwargs),
+                    thinking,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    // `reasoning_effort: "none"` resolved off, `enable_thinking: true` given.
+    assert_eq!(
+        render(thinking_only, with_alias, true, Some(false)),
+        "tool_use:chat"
+    );
+    // `enable_thinking: false` given, no request-level switch.
+    assert_eq!(
+        render(with_alias, thinking_only, false, None),
+        "tool_use:chat"
+    );
+}
+
+/// A processor template keyed on `thinking` alone disagrees with a default
+/// template that takes `enable_thinking` as that key's alias: the gateway
+/// reads a request's `enable_thinking` by the default template's answer, so
+/// a tool-less request rendered through such a processor template would
+/// think where the parser was told it does not. It is not used, nor one
+/// that takes a `thinking_mode` word the default template does not.
+#[test]
+fn a_processor_template_without_the_enable_thinking_alias_is_not_used() {
+    let default = r#"{%- if thinking is defined and thinking is not none -%}{%- set mode = "thinking" if thinking else "chat" -%}{%- elif enable_thinking is defined and enable_thinking is not none -%}{%- set mode = "thinking" if enable_thinking else "chat" -%}{%- else -%}{%- set mode = "thinking" -%}{%- endif -%}default:{{ mode }}"#;
+    let without_alias = r"{%- if thinking is defined and thinking is not none and not thinking -%}processor:chat{%- else -%}processor:thinking{%- endif -%}";
+    let with_alias = format!("processor:{default}");
+    let templates = || ConfigChatTemplates {
+        default: Some(default.to_string()),
+        tool_use: None,
+    };
+    let kwargs = HashMap::from([("enable_thinking".to_string(), serde_json::json!(false))]);
+    let switched_off = || ChatTemplateParams {
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+
+    let state =
+        ChatTemplateState::from_checkpoint(templates(), Some(without_alias.to_string())).unwrap();
+    assert!(state.takes_enable_thinking_alias());
+    assert!(format!("{state:?}").contains("has_processor: false"));
+    assert_eq!(state.apply(&[], switched_off()).unwrap(), "default:chat");
+
+    let state = ChatTemplateState::from_checkpoint(templates(), Some(with_alias)).unwrap();
+    assert!(format!("{state:?}").contains("has_processor: true"));
+    assert_eq!(
+        state.apply(&[], switched_off()).unwrap(),
+        "processor:default:chat"
+    );
+
+    // Nor is one that takes a `thinking_mode` word ahead of its switch beside
+    // a default template that does not: the gateway would not read the word.
+    let with_words =
+        "{%- if thinking_mode is defined and thinking_mode in ['chat', 'thinking'] -%}\
+        processor:{{ thinking_mode }}{%- else -%}{{ without_alias }}{%- endif -%}";
+    let with_words = with_words.replace("{{ without_alias }}", without_alias);
+    let state = ChatTemplateState::new(Some(with_words.clone())).unwrap();
+    assert!(state.takes_thinking_mode_words(), "{with_words}");
+    let state = ChatTemplateState::from_checkpoint(
+        ConfigChatTemplates {
+            default: Some(without_alias.replace("processor:", "default:")),
+            tool_use: None,
+        },
+        Some(with_words),
+    )
+    .unwrap();
+    assert!(format!("{state:?}").contains("has_processor: false"));
+}
+
+/// A template that only binds the name `thinking` and switches on
+/// `enable_thinking` is keyed on `enable_thinking`: a `set` target, a
+/// macro's parameter and the parameter read inside the macro, a keyword
+/// argument's name and a loop variable are not reads of the `thinking`
+/// variable a render is handed, wherever they stand. Keyed on `thinking`,
+/// the gateway would hand `thinking: false` to a template that overwrites
+/// it from `enable_thinking` and opens the think block.
+#[test]
+fn a_template_that_binds_thinking_from_enable_thinking_is_keyed_on_enable_thinking() {
+    let tail = r"{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%}";
+    let set = format!("{{%- set thinking = enable_thinking | default(true) -%}}\n{tail}");
+    let opens = r"{%- macro opens(thinking) -%}{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endmacro -%}
+{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{{ opens(enable_thinking | default(true)) }}{%- endif -%}";
+    let by_keyword = opens.replace(
+        "opens(enable_thinking | default(true))",
+        "opens(thinking=enable_thinking | default(true))",
+    );
+    let looped = r"{%- for m in messages -%}{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}{%- for thinking in [enable_thinking | default(true)] -%}{%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}{%- endfor -%}{%- endif -%}";
+    for template in [set.as_str(), opens, &by_keyword, looped] {
+        assert_eq!(
+            detect_thinking_toggle(template),
+            (
+                ThinkingToggle::DefaultOn,
+                Some(ThinkingKeyName::EnableThinking)
+            ),
+            "{template}"
+        );
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert!(!state.takes_enable_thinking_alias(), "{template}");
+        let messages = [serde_json::json!({"role": "user", "content": "q"})];
+        let out = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out, "q</think>", "{template}");
+    }
+}
+
+/// A tri-state `thinking_mode` switch stays one when the words `"chat"`
+/// and `"thinking"` stand only in a comment or in the text it prints:
+/// MiniMax M3's template with such a comment ahead of it keeps its switch.
+/// Only a `thinking_mode` the code sets or tests with both words, in a
+/// template that reads a thinking boolean, is read through the boolean.
+#[test]
+fn chat_and_thinking_words_outside_the_modes_code_keep_the_tristate_switch() {
+    let m3 = include_str!("../../../tests/fixtures/minimax_m3/chat_template.jinja");
+    let tristate = (
+        ThinkingToggle::DefaultOff,
+        Some(ThinkingKeyName::ThinkingMode),
+    );
+    assert_eq!(detect_thinking_toggle(m3), tristate);
+    for preface in [
+        "{# \"chat\" and \"thinking\" #}",
+        "{# thinking_mode not in [\"chat\", \"thinking\"] #}",
+        "Modes: \"chat\" and \"thinking\".",
+    ] {
+        let template = format!("{preface}{m3}");
+        assert_eq!(detect_thinking_toggle(&template), tristate, "{preface}");
+        let state = ChatTemplateState::new(Some(template)).unwrap();
+        assert_eq!(
+            state.thinking_key_name(),
+            Some(ThinkingKeyName::ThinkingMode),
+            "{preface}"
+        );
+        assert_eq!(
+            state.thinking_toggle(),
+            ThinkingToggle::DefaultOff,
+            "{preface}"
+        );
+    }
+
+    // The words in the mode's own code, but no thinking boolean read: the
+    // tri-state switch still.
+    let without_boolean = r#"{%- if thinking_mode == "thinking" -%}<think>{%- elif thinking_mode == "chat" -%}</think>{%- endif -%}"#;
+    assert_eq!(detect_thinking_toggle(without_boolean), tristate);
+}
+
 #[test]
 fn thinking_mode_detects_tristate_and_injects_strings() {
     // MiniMax M3-style tri-state toggle.
@@ -2907,6 +3525,45 @@ fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
     .unwrap();
     assert_eq!(owned, converted);
     assert_eq!(converted.0, "ny");
+}
+
+/// An entry of a message that owns its JSON converts at its first read, by a
+/// key or by a walk of the pairs, to the value the serializer makes of it,
+/// whatever its kind: the same value, kind, safe flag and text.
+#[test]
+fn an_entry_of_a_message_that_owns_its_json_converts_as_the_serializer_does() {
+    let message = serde_json::json!({
+        "short": "Be brief.",
+        "empty": "",
+        "long": "lorem ipsum ".repeat(40),
+        "wide": "\u{4f60}\u{597d} \u{1f600}",
+        "negative": -3,
+        "positive": 7,
+        "float": 1.5,
+        "flag": true,
+        "none": null,
+        "list": ["a", 1],
+        "map": {"key": "value"},
+    });
+    let fields = message.as_object().unwrap();
+    let read = OwnedMessage::value(message.clone());
+    let walked: Vec<(Value, Value)> = OwnedMessage::value(message.clone())
+        .as_object()
+        .unwrap()
+        .try_iter_pairs()
+        .unwrap()
+        .collect();
+    assert_eq!(walked.len(), fields.len());
+    for ((key, json), (walked_key, walked_value)) in fields.iter().zip(walked) {
+        assert_eq!(walked_key.as_str(), Some(key.as_str()));
+        let expected = Value::from_serialize(json);
+        for value in [read.get_attr(key).unwrap(), walked_value] {
+            assert_eq!(value, expected, "{key}");
+            assert_eq!(value.kind(), expected.kind(), "{key}");
+            assert_eq!(value.is_safe(), expected.is_safe(), "{key}");
+            assert_eq!(value.to_string(), expected.to_string(), "{key}");
+        }
+    }
 }
 
 /// Messages handed over render the prompt of the borrowed slice whichever

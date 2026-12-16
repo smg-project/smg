@@ -1,8 +1,9 @@
-//! The containers the manifest names beyond the common seven (PNM, farbfeld,
-//! QOI, Radiance HDR, DDS, OpenEXR): a small file of each, built here, goes
-//! through the size read and the decode. Each holds a red pixel first and a
-//! blue pixel last: two pixels in one row, but for the DDS file, whose one
-//! compressed block is four by four.
+//! The containers the manifest names beyond the common seven (PNM, QOI,
+//! DDS): a small file of each, built here, goes through the size read and
+//! the decode. Each holds a red pixel first and a blue pixel last: two
+//! pixels in one row, but for the DDS file, whose one compressed block is
+//! four by four. Three containers the reference image loader does not read
+//! (farbfeld, Radiance HDR, OpenEXR) are refused by their signature.
 
 use super::super::*;
 
@@ -61,27 +62,20 @@ fn dds() -> Vec<u8> {
     file
 }
 
-/// The one file here that the `image` crate's own writer builds: the layout
-/// of an OpenEXR file does not fit in a few lines.
-fn open_exr() -> Vec<u8> {
-    let pixels =
-        image::Rgb32FImage::from_raw(2, 1, vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0]).expect("two pixels");
-    let mut file = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgb32F(pixels)
-        .write_to(&mut file, image::ImageFormat::OpenExr)
-        .expect("an OpenEXR file");
-    file.into_inner()
+/// An OpenEXR file as far as its signature and version: the reader guesses
+/// the format from these bytes alone.
+fn open_exr_signature() -> Vec<u8> {
+    let mut file = vec![0x76, 0x2F, 0x31, 0x01, 0x02, 0x00, 0x00, 0x00];
+    file.extend_from_slice(&[0; 24]);
+    file
 }
 
 #[test]
 fn each_named_container_decodes() {
     let files = [
         ("pnm", pnm(), (2, 1)),
-        ("farbfeld", farbfeld(), (2, 1)),
         ("qoi", qoi(), (2, 1)),
-        ("hdr", radiance_hdr(), (2, 1)),
         ("dds", dds(), (4, 4)),
-        ("exr", open_exr(), (2, 1)),
     ];
     for (name, file, (width, height)) in files {
         let (size, _) = encoded_image_size(&file, None).expect(name);
@@ -95,6 +89,31 @@ fn each_named_container_decodes() {
             image.get_pixel(width - 1, height - 1).0,
             [0, 0, 255],
             "{name}"
+        );
+    }
+}
+
+/// The decoders of farbfeld, Radiance HDR and OpenEXR are left out of the
+/// build: a file of each is refused by the size read and by the decode with
+/// the typed error of a format the build does not hold.
+#[test]
+fn a_container_the_reference_loader_does_not_read_is_refused() {
+    let files = [
+        ("farbfeld", farbfeld()),
+        ("hdr", radiance_hdr()),
+        ("exr", open_exr_signature()),
+    ];
+    for (name, file) in files {
+        assert!(encoded_image_size(&file, None).is_err(), "{name}");
+        let refused = decode_image_bytes(&file, None, TransparencyPolicy::KeepAlpha);
+        assert!(
+            matches!(
+                refused,
+                Err(MediaConnectorError::Image(image::ImageError::Unsupported(
+                    _
+                )))
+            ),
+            "{name}: {refused:?}"
         );
     }
 }

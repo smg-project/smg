@@ -451,7 +451,9 @@ What the syntax says, and what the assembler does with it:
   same rule (their sections): no assembler of this module closes a call its syntax refused bytes
   in, with one reading of their own: a bare closing tag between members carries no member the
   client could lose, so there it is refused and counted but costs the call nothing, where this
-  assembler reads it as any tag out of its place.
+  assembler reads it as any tag out of its place. The keyed and Qwen tagged assemblers count it
+  as a tag out of its place all the same (`TagOutOfPlace`); the XML assembler alone counts it
+  under a reason of its own (`StrayClosingTag`, which says the tag carried nothing).
 - **Every byte of the call lands in exactly one event.**
 
 ## The XML assembler (`tagged::xml`)
@@ -576,10 +578,18 @@ What the syntax says, and what the assembler does with it:
   where a parameter was written, every element the model opened is closed, no tag is begun and
   nothing was refused that costs the call (a stray closing tag costs nothing) is the call's
   end: the call ends `CallEnd::Closed`, as at its closing tag, which carries nothing of the
-  arguments (`Assembler::whole_but_its_close`). The object closes as at any ending and the one
-  `Malformed { OpenAtTheStop }` event of no bytes still says the closing tag was missing. A stop
-  inside an element (a string, a held value, a container), or right after the invoke tag before
-  any parameter, still finds the call open, `Stop`, and a cut is a cut. A stop sequence of the
+  arguments (`Assembler::whole_but_its_close`), where the arguments also hold every parameter
+  the function's schema lists as `required` (`Assembler::wrote_required`). The object closes as
+  at any ending and the one `Malformed { OpenAtTheStop }` event of no bytes still says the
+  closing tag was missing. A stop inside an element (a string, a held value, a container),
+  right after the invoke tag before any parameter, or before a required parameter (a name the
+  `required` list holds that the arguments object does not, a key inside a value counting for
+  none) still finds the call open, `Stop`, and a cut is a cut. So a stop can take only optional
+  parameters from a call it closes, which no reader can tell from a model that left them out. A
+  schema with no `required` list or an empty one, and a function no tool declares, have nothing
+  to miss; a request that forces the function reads the same. The list is read from the
+  request's tools where the stop is decided (`Declared::required`), never per byte. The
+  invoke's own closing tag ends a call whatever it holds. A stop sequence of the
   request's is no stop here: a driver hands it over as another finish, which ends the call as
   a cut does (the stop row in `format`). The decision falls at the stop, so nothing streamed
   before it changes.
@@ -637,17 +647,9 @@ hex digits before the quote that ends its string (`"\u1"`), which `serde_json` r
 blindly and then asks for more bytes rather than refuse, and which the judge refuses from the
 escape's backslash, whatever follows the quote; no continuation makes such a text JSON.
 
-Ported from `safe_val` and `coerce_value` in `crates/tool_parser/src/parsers/qwen_xml.rs` and from
-`coerce_by_schema_type` and `param_types_for_function` in that crate's `helpers.rs`. Three things
-differ. The first two are how the templates write values and what bellwether's references record:
-
-- A string keeps its text exactly. The old functions trimmed it, and unquoted a value declared
-  `string` that happened to be a JSON string literal, so a search for `"exact phrase"` lost its
-  quotes and a file's contents lost their final newline.
-- JSON keeps the model's bytes. The old functions parsed the value and wrote it again compactly,
-  so `{"a": 1}` reached the client as `{"a":1}`.
-- The old functions had a rule each for `number`, `boolean`, `array` and `object`. Each gave
-  exactly what inference gives, so they are not carried over.
+Strings keep their text exactly, including quotes inside a string and a final newline.
+JSON arguments preserve the bytes the model wrote. Other scalar and collection
+types use the reader's schema-guided inference.
 
 ## The pythonic assembler (`pythonic`)
 
@@ -709,8 +711,9 @@ What the syntax says, and what the assembler does with it:
   `sunny! Enjoy`), so that a tool named and not called keeps its own reason. Such a character
   ends the row before it and leaves as text itself (a `,` or a bracket as the list's wrapping),
   and the whitespace after it is dropped: a sentence it parts is one stretch of text a row, not
-  one stretch. The four pythonic tables share the rule: the list between markers (`olmo3`,
-  `lfm2.5`, `lfm2.5_quoted`) and the turn's bare list once a call opened it (`llama4`).
+  one stretch. The five pythonic tables share the rule: the list between markers (`olmo3`,
+  `lfm2.5`, `lfm2.5_quoted`, `lfm2.5_single_quoted`) and the turn's bare list once a call opened
+  it (`llama4`).
 - **A list bare in the turn** (`Assembler::bare`, which the engine picks for a table no row of
   which enters the arguments state, as it picks the bare JSON list): a `[` is held with the name
   after it until a `(` says it opens a list, or anything else gives it back as content. At the

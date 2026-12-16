@@ -17,9 +17,11 @@ const LARGE: usize = 1024;
 thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
     static LARGE_CALLS: Cell<u64> = const { Cell::new(0) };
+    static BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
-/// Counts the allocation calls of the calling thread; a growth in place counts as a call.
+/// Counts the allocation calls of the calling thread and the bytes they ask for; a growth in
+/// place counts as a call of its whole new size.
 struct Counting;
 
 // SAFETY: every call is handed to the system allocator unchanged; the counters are plain
@@ -27,6 +29,7 @@ struct Counting;
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         CALLS.with(|calls| calls.set(calls.get() + 1));
+        BYTES.with(|bytes| bytes.set(bytes.get() + layout.size() as u64));
         if layout.size() >= LARGE {
             LARGE_CALLS.with(|calls| calls.set(calls.get() + 1));
         }
@@ -41,6 +44,7 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         CALLS.with(|calls| calls.set(calls.get() + 1));
+        BYTES.with(|bytes| bytes.set(bytes.get() + new_size as u64));
         if new_size >= LARGE {
             LARGE_CALLS.with(|calls| calls.set(calls.get() + 1));
         }
@@ -166,5 +170,19 @@ fn a_leaf_grown_block_by_block_moves_with_no_copy_on_the_heap() {
     assert!(
         calls < 2 * EVENTS as u64 && large < 16,
         "{EVENTS} appends of one block asked the heap {calls} times, {large} of them for {LARGE} bytes or more"
+    );
+}
+
+/// A new index lays out the chunk of its root and the block of the run directory that holds it,
+/// not a slot for each of the 65,536 chunks it may make (40 bytes a slot, 2.5 MiB an index).
+#[test]
+fn a_new_index_lays_out_no_slot_for_every_chunk_it_may_make() {
+    let before = BYTES.get();
+    let index = ChainIndex::new();
+    let made = BYTES.get() - before;
+    drop(index);
+    assert!(
+        made < 2 << 20,
+        "a new index asked the heap for {made} bytes"
     );
 }

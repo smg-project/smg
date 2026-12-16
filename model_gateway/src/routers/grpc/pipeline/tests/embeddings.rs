@@ -222,7 +222,7 @@ impl Bed {
             RuntimeType::Vllm,
             &[],
         );
-        let deps = PipelineDeps::pair(
+        let deps = PipelineDeps::new(
             worker_registry.clone(),
             policies,
             None,
@@ -666,38 +666,49 @@ async fn a_mixed_batch_is_one_breaker_sample_and_it_is_the_worker_failure() {
 /// Grand Central the request's one sample: a good answer as the worker's
 /// 200, and a batch the worker failed one input of by that failure's
 /// status, whatever its place in the batch. A batch of inputs is one
-/// placement, and the engine hears one end.
+/// placement, and the engine hears one end. A good end states its
+/// answers' prompt tokens summed, the count of the usage in the body here,
+/// and no output, for a classification as for an embedding. A failed end
+/// states none.
 #[tokio::test]
 async fn the_engine_hears_an_embedding_by_its_one_sample() {
     use crate::routers::common::placement::tests::hearing_engine_on;
+    const GOOD: &str = "completed Ok 200 in 3 out 0";
 
-    for (stub, input, end) in [
-        (
-            EmbedStub::default(),
-            json!([[1, 2], [3]]),
-            "completed Ok 200",
-        ),
+    let two = || json!([[1, 2], [3]]);
+    for (stub, endpoint, input, end) in [
+        (EmbedStub::default(), Endpoint::Embeddings, two(), GOOD),
+        (EmbedStub::default(), Endpoint::Classify, two(), GOOD),
         (
             EmbedStub {
                 reject_ids: Some(vec![1]),
                 fail_ids: Some(vec![3]),
                 ..EmbedStub::default()
             },
+            Endpoint::Embeddings,
             json!([[1], [3], [5]]),
             "completed ServerError 503",
         ),
     ] {
         let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
         let heard = hearing_engine_on(&policies);
-        let bed = Bed::placed_by(Endpoint::Embeddings, stub, policies).await;
+        let bed = Bed::placed_by(endpoint, stub, policies).await;
 
-        let (status, body) = bed.embed(json!({"model": MODEL, "input": input})).await;
+        let request = json!({"model": MODEL, "input": input});
+        let (status, body) = if endpoint == Endpoint::Classify {
+            bed.classify(request).await
+        } else {
+            bed.embed(request).await
+        };
 
-        assert_eq!(status.is_success(), end == "completed Ok 200", "{body}");
+        assert_eq!(status.is_success(), end == GOOD, "{body}");
+        if end == GOOD {
+            assert_eq!(body["usage"]["prompt_tokens"], json!(3), "{body}");
+        }
         assert_eq!(
             *heard.lock().expect("the stage heard"),
             ["issued", "dispatched Single", end],
-            "{input}"
+            "{endpoint:?} {input}"
         );
     }
 }

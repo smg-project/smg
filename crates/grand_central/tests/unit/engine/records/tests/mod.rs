@@ -28,12 +28,25 @@ mod carrying;
 mod claims;
 mod conversion;
 mod counted;
+mod draw_reads;
 mod draws;
+mod kinds;
 mod retries;
 mod standing_rows;
+mod taken_up;
 mod turns;
 
 const MODEL: &str = "model-a";
+
+/// What the crate's cases read of a thread's kept rows.
+#[cfg(feature = "in-process")]
+impl KeptRows {
+    /// The rows as the last write left them: a case reads what a decision
+    /// wrote.
+    pub(crate) fn rows(&self) -> &[Candidate] {
+        &self.rows
+    }
+}
 
 fn url(at: usize) -> String {
     format!("http://worker-{at}:8000")
@@ -261,16 +274,11 @@ fn the_manual_preset_rests_its_rows_under_a_rule_that_assigns_at_random() {
     ];
     for assignment in counting {
         let mut document = manual();
-        for binding in &mut document.bindings {
-            let rule = binding.sessions.as_mut().expect("the preset's rule");
-            rule.assignment = assignment;
-        }
+        document.rule_mut(0).expect("the preset's rule").assignment = assignment;
         assert_eq!(read(document), 1, "{assignment:?}: the count is read");
     }
     let mut document = manual();
-    for binding in &mut document.bindings {
-        binding.sessions = None;
-    }
+    document.set_rule(0, None);
     assert_eq!(read(document), 1, "no rule: the count is read");
 }
 
@@ -332,10 +340,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     for profile in keyed.profiles.values_mut() {
         profile.pick = PickSpec::from("round-robin");
     }
-    for binding in &mut keyed.bindings {
-        let rule = binding.sessions.as_mut().expect("the preset's rule");
-        rule.assignment = Assignment::MinLoad;
-    }
+    keyed.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinLoad;
     for spec in [applied("least_load"), applied_of(keyed)] {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
@@ -428,10 +433,11 @@ fn the_hash_ring_with_no_load_bound_rests_its_rows() {
     });
     assert_eq!(read(bounded), 1, "a bound reads the count");
     let beside = staged("consistent_hashing", &|profile| {
-        profile.score.push("least-requests".into());
+        profile.score = vec![ring(None, None), "least-requests".into()];
     });
     assert_eq!(read(beside), 1, "a second scorer reads the count");
     let by_count = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, None)];
         profile.pick = "count-first".into();
     });
     assert_eq!(read(by_count), 1, "count-first: it reads the count");
@@ -540,14 +546,10 @@ fn a_session_count_is_read_only_for_a_document_that_reads_it() {
     // A sessions rule that places a new key on the worker with the fewest
     // sessions reads the count of keys on each worker.
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rules = 0;
-    for binding in &mut document.bindings {
-        if let Some(rule) = &mut binding.sessions {
-            rule.assignment = Assignment::MinGroup;
-            rules += 1;
-        }
-    }
-    assert!(rules > 0, "the manual preset states a sessions rule");
+    let rule = document
+        .rule_mut(0)
+        .expect("the manual preset states a sessions rule");
+    rule.assignment = Assignment::MinGroup;
     let grouped = applied_of(document);
     assert!(grouped.engine().needs().active_sessions);
     let pool = PoolRecords::new(&workers, &grouped, &clock);
@@ -769,6 +771,67 @@ fn each_record_states_its_engines_place_among_the_lists_engines() {
     let (written, _) = pool.write(&ranked, &live, &mut rows);
     assert_eq!(places(written), stated);
     assert_eq!(pool.conversions(), 1);
+}
+
+/// A rank of the data-parallel engine at `engine`, registered at its own
+/// address `at`.
+fn rank_of(engine: &str, rank: usize, at: usize) -> Arc<dyn Worker> {
+    Arc::new(
+        <BasicWorkerBuilder>::from_spec(WorkerSpec {
+            dp_base_url: Some(format!("grpc://{engine}:9000")),
+            dp_rank: Some(rank),
+            dp_size: Some(4),
+            ..WorkerSpec::new(format!("grpc://{engine}:9000@{at}"))
+        })
+        .health_config(no_health_check())
+        .build(),
+    )
+}
+
+/// Each record's engine place, then the positions engine after engine and
+/// each engine's end, as a list of `workers` builds them.
+fn engines_listed(workers: &[Arc<dyn Worker>]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let pool = PoolRecords::new(workers, &applied("least_load"), &DecisionClock::new());
+    let places = pool.fixed().iter().map(|row| row.engine).collect();
+    (places, pool.engine_rows.to_vec(), pool.engine_ends.to_vec())
+}
+
+#[test]
+fn engines_stand_in_the_order_of_their_first_rows_and_ranks_in_rank_order() {
+    assert_eq!(engines_listed(&fleet(3)), (vec![0, 1, 2], vec![], vec![]));
+
+    let interleaved = [
+        rank_of("b", 1, 0),
+        rank_of("a", 2, 1),
+        rank_of("b", 0, 2),
+        rank_of("a", 0, 3),
+        rank_of("a", 1, 4),
+    ];
+    let listed = (vec![0, 1, 0, 1, 1], vec![2, 0, 3, 4, 1], vec![2, 5]);
+    assert_eq!(engines_listed(&interleaved), listed);
+
+    // Ranks stated twice keep their listing order.
+    let repeated = [
+        rank_of("a", 1, 0),
+        rank_of("a", 0, 1),
+        rank_of("a", 1, 2),
+        rank_of("a", 0, 3),
+    ];
+    let listed = (vec![0; 4], vec![1, 3, 0, 2], vec![4]);
+    assert_eq!(engines_listed(&repeated), listed);
+
+    let mixed = [
+        ready_worker(&url(0), MODEL),
+        rank_of("a", 1, 1),
+        ready_worker(&url(2), MODEL),
+        rank_of("a", 0, 3),
+        rank_of("b", 0, 4),
+        ready_worker(&url(5), MODEL),
+        rank_of("b", 1, 6),
+    ];
+    let places = vec![0, 1, 2, 1, 3, 4, 3];
+    let listed = (places, vec![0, 3, 1, 2, 4, 6, 5], vec![1, 3, 4, 6, 7]);
+    assert_eq!(engines_listed(&mixed), listed);
 }
 
 #[test]
@@ -1101,4 +1164,57 @@ fn two_ranks_are_each_aged_from_their_own_sample() {
         ages_at(second_at + Duration::from_millis(5), reports),
         [Some(25), Some(5)]
     );
+}
+
+/// A list's records answer a demand that every worker of the list meets
+/// by the list's own entry, with no walk of its rows
+/// ([`PoolRecords::all_meet`]). Of three workers two state a window, the
+/// narrower of 4,096 tokens: an input of that size is met by every one,
+/// as the walk answers too, and a token more is not. The workers state
+/// two runtimes, so the entry answers for no runtime, and the walk judges
+/// each row: it keeps the two that state the number. A list that states
+/// nothing meets a demand for no fact, and none for a runtime.
+#[test]
+fn a_lists_records_answer_a_demand_every_worker_meets_with_no_walk() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let mut stated = [(7, 8_192), (7, 4_096), (8, 0)].into_iter();
+    let pool = PoolRecords::with_fixed_facts(&fleet(3), &spec, &clock, |_| {
+        let (runtime, window) = stated.next().expect("three workers");
+        FixedFacts {
+            demands: DemandFacts {
+                runtime,
+                window,
+                ..DemandFacts::default()
+            },
+            ..FixedFacts::default()
+        }
+    });
+    let none = Demands::default();
+    let mut kept = Vec::new();
+    let fits = Demands {
+        input_window: 4_096,
+        ..none
+    };
+    assert!(pool.all_meet(fits), "the narrowest window stated");
+    assert_eq!(pool.meeting(fits, None, &mut kept), None);
+
+    let over = Demands {
+        input_window: 4_097,
+        ..none
+    };
+    assert!(!pool.all_meet(over));
+    let unmet = pool.meeting(over, None, &mut kept);
+    assert_eq!((unmet, &kept[..]), (Some(UnmetDemand::Window), &[0, 2][..]));
+
+    let stays = Demands { runtime: 7, ..none };
+    assert!(!pool.all_meet(stays), "two runtimes: the entry states none");
+    let unmet = pool.meeting(stays, None, &mut kept);
+    assert_eq!(
+        (unmet, &kept[..]),
+        (Some(UnmetDemand::Runtime), &[0, 1][..])
+    );
+
+    let plain = PoolRecords::new(&fleet(2), &spec, &clock);
+    assert!(plain.all_meet(fits) && !plain.all_meet(stays));
 }

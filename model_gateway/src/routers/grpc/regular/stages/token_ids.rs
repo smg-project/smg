@@ -1,7 +1,7 @@
 //! The vocabulary bound of the token ids a request names: an id that can reach no row of the
 //! engine's embedding table is refused at the gateway, on `/generate`'s `input_ids`, on
-//! `/v1/completions`' prompt of ids and on a `logit_bias` map's keys alike, before any worker
-//! is spoken to.
+//! `/v1/completions`' prompt of ids, on a `logit_bias` map's keys and on `stop_token_ids`
+//! alike, before any worker is spoken to.
 
 use std::collections::HashMap;
 
@@ -136,6 +136,24 @@ pub(crate) fn validate_logit_bias_token_ids(
         None => Ok(()),
         Some(UnknownTokenId { id, bound, .. }) => Err(format!(
             "Invalid key in 'logit_bias': '{id}' is not a token of this model: {bound}"
+        )),
+    }
+}
+
+/// Refuses a `stop_token_ids` entry that is no token of the model, judged as a pretokenized
+/// prompt's ids are ([`first_unknown_token_id`]).
+pub(crate) fn validate_stop_token_ids(
+    stop_token_ids: Option<&[u32]>,
+    tokenizer: &dyn Tokenizer,
+    embedding_rows: impl FnOnce() -> Option<usize>,
+) -> Result<(), String> {
+    let Some(ids) = stop_token_ids.filter(|ids| !ids.is_empty()) else {
+        return Ok(());
+    };
+    match first_unknown_token_id(tokenizer, ids, embedding_rows) {
+        None => Ok(()),
+        Some(UnknownTokenId { id, bound, .. }) => Err(format!(
+            "Invalid id in 'stop_token_ids': '{id}' is not a token of this model: {bound}"
         )),
     }
 }

@@ -464,7 +464,7 @@ impl<'a> CompletionStream<'a> {
             choice.reasoning_tokens = chunk.reasoning_tokens();
             // The tracker keys by the engine's own choice index, as its
             // chunks and Completes do; `index` is the client's.
-            self.total_completion.record_local_stop(chunk.index());
+            self.total_completion.record_local_stop(chunk.index(), None);
 
             if let Some(sfx) = self.spec.suffix.as_deref() {
                 StreamingProcessor::write_completion_chunk(
@@ -706,8 +706,10 @@ impl<'a> CompletionStream<'a> {
     /// finished. An engine the gateway's own stop outlived is aborted now:
     /// dropping the stream un-marked is the abort path a client disconnect
     /// takes, so the slot goes back to the engine's batch within a step
-    /// instead of running to `max_tokens` for nobody. An engine that ended
-    /// on its own is marked completed, so that its drop sends no abort.
+    /// instead of running to `max_tokens` for nobody. Its end states this
+    /// reader's three counts ([`ProtoStream::abort_past_stop`]). An engine
+    /// that ended on its own is marked completed, so that its drop sends no
+    /// abort.
     pub(super) fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -720,7 +722,10 @@ impl<'a> CompletionStream<'a> {
             endpoint: metrics_labels::ENDPOINT_COMPLETIONS,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| {
+            let completion = self.total_completion.total();
+            (self.total_prompt, completion, self.total_cached)
+        });
     }
 
     /// The unit's totals for the coordinator. The closed choices are the

@@ -35,7 +35,6 @@ fn naming_engine(generation: u64) -> Engine {
     ]
     .map(|(model, plan, decode_profile)| Binding {
         model: model.into(),
-        phases: vec![],
         plan,
         profile: 1,
         decode_profile,
@@ -58,6 +57,7 @@ fn record(generation: u64, binding: Option<u32>, profile: u16) -> DecisionRecord
             emptied_by: "view",
             retry_after_secs: 1,
             wait_allowed: false,
+            amount: None,
             side: None,
             trace: Trace {
                 profile,

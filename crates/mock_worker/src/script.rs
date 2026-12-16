@@ -48,6 +48,7 @@
 use std::{
     cell::Cell,
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
+    hash::Hash,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -206,35 +207,90 @@ pub struct TopAlternatives {
     pub values: Vec<f32>,
 }
 
-/// Up to `k` alternatives for `sampled`: itself first at `logprob`, then the
-/// pool's other distinct entries in order from its first occurrence on
-/// (wrapping), each half a nat less likely than the one before. Keyed by
-/// value, not by position: a repeated entry reads the same alternatives
-/// wherever it stands, which keeps a streamed chunk's reading the whole
-/// answer's.
-fn top_k<T: Clone + PartialEq>(
-    pool: &[T],
-    sampled: &T,
-    logprob: f32,
+/// The top alternatives of the entries of one pool, `k` at most for each:
+/// the sampled entry first at its logprob, then the pool's other distinct
+/// entries in order from its first occurrence on (wrapping), each half a nat
+/// less likely than the one before. Keyed by value, not by position: a
+/// repeated entry reads the same alternatives wherever it stands, which keeps
+/// a streamed chunk's reading the whole answer's. A table walks the pool
+/// for each position on its own until those walks have looked at more
+/// entries than the pool holds; then it finds the first places in one pass
+/// and walks each distinct entry's alternatives once. A reader of a few
+/// positions so looks at what it did, and a reader of a whole answer, at
+/// once or a frame at a time, does not walk it once per position.
+pub(crate) struct TopTable<T> {
     k: usize,
-) -> (Vec<T>, Vec<f32>) {
-    let mut picked = vec![sampled.clone()];
-    let start = pool
-        .iter()
-        .position(|entry| entry == sampled)
-        .map_or(0, |at| at + 1);
-    for other in pool.iter().cycle().skip(start).take(pool.len()) {
-        if picked.len() == k {
-            break;
-        }
-        if !picked.contains(other) {
-            picked.push(other.clone());
+    /// The entries the walks on their own have looked at.
+    looked: usize,
+    first: Option<HashMap<T, usize>>,
+    picked: HashMap<T, Vec<T>>,
+}
+
+impl<T: Clone + Eq + Hash> TopTable<T> {
+    pub(crate) fn new(k: usize) -> Self {
+        Self {
+            k,
+            looked: 0,
+            first: None,
+            picked: HashMap::new(),
         }
     }
-    let values = (0..picked.len())
-        .map(|rank| logprob - 0.5 * rank as f32)
-        .collect();
-    (picked, values)
+
+    /// The alternatives of `sampled` with their logprobs; `pool` is the one
+    /// every call of this table reads.
+    fn top(&mut self, pool: &[T], sampled: &T, logprob: f32) -> (Vec<T>, Vec<f32>) {
+        // One alternative is the sampled entry itself, wherever it stands.
+        if self.k == 1 {
+            return (vec![sampled.clone()], vec![logprob]);
+        }
+        if self.first.is_none() && self.looked > pool.len() {
+            let mut first = HashMap::new();
+            for (at, entry) in pool.iter().enumerate() {
+                if !first.contains_key(entry) {
+                    first.insert(entry.clone(), at);
+                }
+            }
+            self.first = Some(first);
+        }
+        let picked = match &self.first {
+            None => {
+                let at = pool.iter().position(|entry| entry == sampled);
+                let (picked, walked) = self.walk(pool, sampled, at.map_or(0, |at| at + 1));
+                self.looked += at.map_or(pool.len(), |at| at + 1) + walked;
+                picked
+            }
+            Some(first) => match self.picked.get(sampled) {
+                Some(picked) => picked.clone(),
+                None => {
+                    let start = first.get(sampled).map_or(0, |at| at + 1);
+                    let (picked, _) = self.walk(pool, sampled, start);
+                    self.picked.insert(sampled.clone(), picked.clone());
+                    picked
+                }
+            },
+        };
+        let values = (0..picked.len())
+            .map(|rank| logprob - 0.5 * rank as f32)
+            .collect();
+        (picked, values)
+    }
+
+    /// Up to `k` alternatives for `sampled` from `start` on, with the count
+    /// of entries the walk looked at.
+    fn walk(&self, pool: &[T], sampled: &T, start: usize) -> (Vec<T>, usize) {
+        let mut picked = vec![sampled.clone()];
+        let mut looked = 0;
+        for other in pool.iter().cycle().skip(start).take(pool.len()) {
+            if picked.len() == self.k {
+                break;
+            }
+            looked += 1;
+            if !picked.contains(other) {
+                picked.push(other.clone());
+            }
+        }
+        (picked, looked)
+    }
 }
 
 /// An answer with what it is filed under, when it is: the prompt's key, or
@@ -800,13 +856,24 @@ impl Answer {
     /// fewer distinct tokens than `k` reports fewer. Empty when `k` is 0 or
     /// the logprobs do not align with the tokens.
     pub fn top_logprobs(&self, ids: &[u32], logprobs: &[f32], k: usize) -> Vec<TopAlternatives> {
-        if k == 0 || ids.len() != logprobs.len() {
+        self.top_logprobs_in(&mut TopTable::new(k), ids, logprobs)
+    }
+
+    /// [`Self::top_logprobs`] through `table`, which the frames of one
+    /// answer share (its `k` is the one the request asks).
+    pub(crate) fn top_logprobs_in(
+        &self,
+        table: &mut TopTable<u32>,
+        ids: &[u32],
+        logprobs: &[f32],
+    ) -> Vec<TopAlternatives> {
+        if table.k == 0 || ids.len() != logprobs.len() {
             return Vec::new();
         }
         ids.iter()
             .zip(logprobs)
             .map(|(sampled, &logprob)| {
-                let (ids, values) = top_k(&self.output_ids, sampled, logprob, k);
+                let (ids, values) = table.top(&self.output_ids, sampled, logprob);
                 TopAlternatives { ids, values }
             })
             .collect()
@@ -821,7 +888,18 @@ impl Answer {
         logprobs: &[f32],
         k: usize,
     ) -> Vec<Vec<(String, f32)>> {
-        if k == 0 || pieces.len() != logprobs.len() {
+        self.top_pieces_in(&mut TopTable::new(k), pieces, logprobs)
+    }
+
+    /// [`Self::top_pieces`] through `table`, which the frames of one answer
+    /// share (its `k` is the one the request asks).
+    pub(crate) fn top_pieces_in(
+        &self,
+        table: &mut TopTable<String>,
+        pieces: &[String],
+        logprobs: &[f32],
+    ) -> Vec<Vec<(String, f32)>> {
+        if table.k == 0 || pieces.len() != logprobs.len() {
             return Vec::new();
         }
         let pool = self.output_text.as_deref().unwrap_or(&[]);
@@ -829,7 +907,7 @@ impl Answer {
             .iter()
             .zip(logprobs)
             .map(|(sampled, &logprob)| {
-                let (pieces, values) = top_k(pool, sampled, logprob, k);
+                let (pieces, values) = table.top(pool, sampled, logprob);
                 pieces.into_iter().zip(values).collect()
             })
             .collect()
@@ -1094,11 +1172,13 @@ pub(crate) struct Asked {
     pub(crate) stream: bool,
     pub(crate) logprobs: Option<i64>,
     pub(crate) score_ids: Vec<u32>,
+    /// The `traceparent` of the call's metadata, where it carried one.
+    pub(crate) traceparent: Option<String>,
 }
 
 impl Asked {
     fn to_json(&self) -> Value {
-        json!({
+        let mut asked = json!({
             "request_id": self.request_id,
             "prompt_ids": self.prompt_ids,
             "n": self.choices,
@@ -1106,7 +1186,12 @@ impl Asked {
             "stream": self.stream,
             "logprobs": self.logprobs,
             "score_ids": self.score_ids,
-        })
+        });
+        // A call without a trace context leaves the entry out.
+        if let Some(traceparent) = &self.traceparent {
+            asked["traceparent"] = json!(traceparent);
+        }
+        asked
     }
 }
 
@@ -1552,6 +1637,11 @@ pub fn register(worker: &str) {
     store().start(worker);
 }
 
+/// Whether a name addresses a registered worker or the whole fleet.
+pub(crate) fn knows(worker: &str) -> bool {
+    store().knows(worker)
+}
+
 /// The workers that started in this process, by name, sorted: every listener
 /// on every wire, canned or realistic. The admin fleet list walks them and
 /// joins the engines a realistic worker spawned.
@@ -1909,18 +1999,19 @@ pub fn clear(worker: &str) -> Option<Value> {
 
 /// What the newest calls of the gRPC worker `worker` that took a scripted
 /// answer asked, the oldest first, eight at most: the request id
-/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the
-/// request names them (`n`: 0 where it names none, and one answer serves
-/// it), the token limit (`max_new_tokens`), the stream flag (`stream`), the
-/// top logprobs (`logprobs`) and the ids to score (`score_ids`), both as
-/// the request names them, whatever the worker serves of them: a wire's -1
-/// for every alternative reads -1, and ids are kept on a wire whose answer
-/// has no scores row. A call is kept as it takes its answers, beside its
-/// hits: the calls stand in the order of their takes, and one whose answer
-/// then cannot be encoded for the wire is kept all the same. A call that
-/// found no scripted answer is not kept. A clear leaves the kept calls; a
-/// start of the worker drops them. [`ALL`] reads none: a call is kept under
-/// its worker. `None` for a name no worker of the process has.
+/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the request
+/// names them (`n`: 0 where it names none, and one answer serves it), the
+/// token limit (`max_new_tokens`), the stream flag (`stream`), the top
+/// logprobs (`logprobs`) and the ids to score (`score_ids`), both as the
+/// request names them, whatever the worker serves of them: a wire's -1 for
+/// every alternative reads -1, and ids are kept on a wire whose answer has
+/// no scores row; the trace context its metadata names (`traceparent`), left
+/// out where it names none. A call is kept as it takes its answers, beside
+/// its hits: the calls stand in the order of their takes, and one whose
+/// answer then cannot be encoded for the wire is kept all the same. A call
+/// that found no scripted answer is not kept. A clear leaves the kept calls;
+/// a start of the worker drops them. [`ALL`] reads none: a call is kept
+/// under its worker. `None` for a name no worker of the process has.
 pub fn asked(worker: &str) -> Option<Vec<Value>> {
     let store = store();
     let kept = store.knows(worker).then(|| store.asked(worker));
@@ -2684,6 +2775,101 @@ mod tests {
         assert!(answer.top_pieces(&pieces, &[-0.5], 2).is_empty());
         assert!(answer.top_pieces(&pieces[..1], &[-0.5, -1.0], 2).is_empty());
         assert!(answer.top_pieces(&pieces, &[-0.5, -1.0], 0).is_empty());
+    }
+
+    thread_local! {
+        static COMPARES: Cell<u64> = const { Cell::new(0) };
+        static HASHES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// An entry that counts how often it is compared and hashed.
+    #[derive(Clone, Debug)]
+    struct Counted(u32);
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            COMPARES.with(|compares| compares.set(compares.get() + 1));
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for Counted {}
+
+    impl Hash for Counted {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            HASHES.with(|hashes| hashes.set(hashes.get() + 1));
+            self.0.hash(state);
+        }
+    }
+
+    /// A table asked for one position walks the pool on its own, as a reader
+    /// of a few positions did: the first of 8,000 distinct entries takes a
+    /// handful of compares and no hash.
+    #[test]
+    fn a_table_asked_for_one_position_hashes_nothing() {
+        let pool = (0..8_000).map(Counted).collect::<Vec<_>>();
+        COMPARES.with(|compares| compares.set(0));
+        HASHES.with(|hashes| hashes.set(0));
+        TopTable::new(5).top(&pool, &pool[0], -0.5);
+        assert!(COMPARES.with(Cell::get) < 20);
+        assert_eq!(HASHES.with(Cell::get), 0);
+    }
+
+    /// Reading the alternatives of every position of an answer through one
+    /// table compares entries in step with the answer's length: eight times
+    /// the answer is not sixty-four times the compares, whether its entries
+    /// are all distinct or one entry fills it.
+    #[test]
+    fn alternatives_of_a_whole_answer_grow_with_its_length() {
+        fn compares(pool: &[Counted]) -> u64 {
+            let mut table = TopTable::new(5);
+            COMPARES.with(|compares| compares.set(0));
+            for sampled in pool {
+                table.top(pool, sampled, -0.5);
+            }
+            COMPARES.with(Cell::get)
+        }
+        let distinct = |len: u32| (0..len).map(Counted).collect::<Vec<_>>();
+        let one_entry = |len: u32| (0..len).map(|_| Counted(7)).collect::<Vec<_>>();
+        for (shape, short, long) in [
+            (
+                "all distinct",
+                compares(&distinct(1_000)),
+                compares(&distinct(8_000)),
+            ),
+            (
+                "one entry",
+                compares(&one_entry(1_000)),
+                compares(&one_entry(8_000)),
+            ),
+        ] {
+            assert!(
+                long < 16 * short,
+                "{shape}: {short} compares at 1,000 entries, {long} at 8,000"
+            );
+        }
+    }
+
+    /// A table walks the pool from an entry's first place on, wrapping, the
+    /// entry itself first, up to `k`, and reads the same at every ask; an
+    /// entry the pool does not hold walks it from its start, and a pool of
+    /// fewer distinct entries than `k` gives what it holds.
+    #[test]
+    fn a_table_walks_the_pool_from_an_entrys_first_place() {
+        let pool = [3, 1, 3, 2, 1, 4];
+        let mut three = TopTable::new(3);
+        for (sampled, picked) in [
+            (3, [3, 1, 2]),
+            (1, [1, 3, 2]),
+            (2, [2, 1, 4]),
+            (4, [4, 3, 1]),
+            (9, [9, 3, 1]),
+            (3, [3, 1, 2]),
+        ] {
+            assert_eq!(three.top(&pool, &sampled, -1.0).0, picked, "{sampled}");
+        }
+        assert_eq!(three.top(&pool, &2, -1.0).1, [-1.0, -1.5, -2.0]);
+        assert_eq!(TopTable::new(6).top(&pool, &2, -1.0).0, [2, 1, 4, 3]);
     }
 
     /// The made-up logprobs of a sampled answer are eight values, repeating:

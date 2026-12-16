@@ -1,0 +1,35 @@
+shows: A shadow's decisions are counted under its own binding alone, add no selection, and send no request to any worker.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: shadowed, count: 6, headers: { x-pin: shadowed } }
+  - send: { as: bare, count: 4 }
+
+expect:
+  - answers: { of: shadowed, status: 200, worker: { a: 3, b: 3 }, in_turn: true }
+  - answers: { of: bare, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 5, b: 5 }
+  # Ten live picks and nothing else: the twin's six are no selections.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live }
+      is: 10
+  - metric:
+      name: smg_worker_selection_total
+      is: 10
+  # One shadow decision for each shadowed request, none for a bare one.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0" }
+      is: 6
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      is: 6
+  # The twin's one worker meets the live turn every second request.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 3

@@ -69,7 +69,10 @@ class TestParseMediaRefs:
         with pytest.raises(ValueError, match="no items"):
             media_refs.parse_media_refs(vllm_engine_pb2.MediaRefs())
 
-    @pytest.mark.parametrize(("hint", "value"), [("max_long_side_pixel", 504), ("fps", 2.0)])
+    @pytest.mark.parametrize(
+        ("hint", "value"),
+        [("max_long_side_pixel", 504), ("fps", 2.0), ("detail", "low")],
+    )
     def test_rejects_a_reference_that_carries_a_per_item_hint(self, hint, value):
         ref = vllm_engine_pb2.MediaRef(modality=common_pb2.VIDEO, url="https://a/clip.mp4")
         if hint not in ref.DESCRIPTOR.fields_by_name:

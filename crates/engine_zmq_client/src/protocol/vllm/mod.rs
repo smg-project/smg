@@ -31,7 +31,8 @@ use crate::{
         handshake::EngineCoreReadyResponse,
         vllm::{
             output::{
-                decode_engine_core_outputs, DpControlMessage, EngineCoreOutput, EngineCoreOutputs,
+                decode_engine_core_outputs, DpControlMessage, EngineCoreFinishReason,
+                EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -71,16 +72,35 @@ impl EngineOutput for EngineCoreOutput {
     fn finished(&self) -> bool {
         EngineCoreOutput::finished(self)
     }
+
+    fn completed_normally(&self) -> bool {
+        match self.finish_reason {
+            Some(
+                EngineCoreFinishReason::Stop
+                | EngineCoreFinishReason::Length
+                | EngineCoreFinishReason::Repetition,
+            ) => true,
+            Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error) | None => false,
+        }
+    }
+
+    fn generated_tokens(&self) -> bool {
+        !self.new_token_ids.is_empty()
+    }
+
+    fn retains_kv_on_finish(&self) -> bool {
+        self.kv_transfer_params.is_some()
+    }
 }
 
 /// How the engine of a connection reads the prompt token ids of an
 /// add-request, told by the release its ready response reports
 /// ([`EngineCoreReadyResponse::vllm_version`]). The add-request of 0.31 to
-/// 0.34 was read against the engine's source, where nothing else this client
+/// 0.35 was read against the engine's source, where nothing else this client
 /// writes differs but a filled adapter request (see [`lora::LoraRequest`]);
 /// an older release, and a version that names none, keep the list every
-/// engine has been sent so far. A release above 0.34 is sent the array of
-/// 0.34, and warned about as its engine connects.
+/// engine has been sent so far. A release above 0.35 is sent the array of
+/// 0.34 and 0.35, and warned about as its engine connects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VllmLayout {
     /// A list of integers: every release before 0.34.
@@ -93,7 +113,7 @@ pub enum VllmLayout {
 
 impl VllmLayout {
     /// The newest release whose add-request this client was read against.
-    const NEWEST_READ: (u32, u32) = (0, 34);
+    const NEWEST_READ: (u32, u32) = (0, 35);
 
     /// The release `version` names by its first two parts between dots, each
     /// a number (`0.34.0rc1` names 0.34). `None` for a version that names no
@@ -121,6 +141,18 @@ impl VllmLayout {
 /// transport and decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
 
+/// Read the connector's transfer direction without copying the sampling parameters.
+fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
+    request
+        .sampling_params
+        .as_ref()
+        .and_then(|params| params.extra_args.as_ref())
+        .and_then(|args| args.get("kv_transfer_params"))
+        .and_then(|params| params.get(key))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 impl EngineProtocol for VllmProtocol {
     type Request = EngineCoreRequest;
     type Output = EngineCoreOutput;
@@ -147,12 +179,24 @@ impl EngineProtocol for VllmProtocol {
         true
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.request_id)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.request_id
     }
 
     fn data_parallel_rank(request: &Self::Request) -> Option<u32> {
         request.data_parallel_rank
+    }
+
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        transfer_flag(request, "do_remote_decode")
+    }
+
+    fn retains_kv_on_abort(request: &Self::Request) -> bool {
+        !request.abort_immediately && transfer_flag(request, "do_remote_prefill")
     }
 
     fn validate(request: &Self::Request) -> Result<()> {
@@ -492,8 +536,8 @@ mod tests {
         assert!(frames.is_empty());
     }
 
-    /// A release above the newest this client was read against is not
-    /// refused: its engine connects and is sent the bytes of 0.34.
+    /// A release above 0.34 is not refused: its engine connects and is sent
+    /// the bytes of 0.34.
     #[test]
     fn a_release_above_0_34_connects_and_is_sent_the_array_of_0_34() {
         let request = EngineCoreRequest {

@@ -2,6 +2,47 @@ use openai_protocol::worker::RuntimeType;
 
 use super::*;
 
+#[test]
+fn configured_engine_counts_must_be_positive_in_every_role() {
+    for field in [
+        "engine_count",
+        "prefill_engine_count",
+        "decode_engine_count",
+        "encode_engine_count",
+    ] {
+        let mut fields = serde_json::to_value(RouterConfig::default()).unwrap();
+        fields[field] = 0.into();
+        let config: RouterConfig = serde_json::from_value(fields).unwrap();
+        assert!(
+            config.validate().unwrap_err().to_string().contains(field),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn legacy_engine_counts_keep_their_transport_scope_when_a_config_is_saved() {
+    let mut fields = serde_json::to_value(RouterConfig::default()).unwrap();
+    fields["zmq_engine_count"] = 4.into();
+    fields["decode_zmq_engine_count"] = 16.into();
+    let config: RouterConfig = serde_json::from_value(fields).unwrap();
+    assert_eq!(
+        (config.zmq_engine_count, config.decode_zmq_engine_count),
+        (Some(4), Some(16))
+    );
+    assert!(config.engine_count.is_none());
+    let saved = serde_json::to_value(&config).unwrap();
+    assert_eq!(saved["zmq_engine_count"], 4);
+    assert_eq!(saved["decode_zmq_engine_count"], 16);
+    assert!(saved.get("engine_count").is_none());
+    let conflicting = RouterConfig {
+        engine_count: Some(8),
+        ..config
+    };
+    let err = conflicting.validate().unwrap_err().to_string();
+    assert!(err.contains("zmq_engine_count"), "{err}");
+}
+
 /// The prepared encoder speaks gRPC; ZMQ (`ipc://`/`tcp://`) and `https://` URLs are refused.
 #[test]
 fn prepared_encoder_requires_a_grpc_capable_url() {
@@ -540,13 +581,13 @@ fn a_valid_or_absent_priority_scheduler_config_is_accepted() {
     let dir = tempfile::tempdir().unwrap();
     let valid = dir.path().join("scheduler.yaml");
     let tenant_policies = "tenant_policies:\n  \"header:a\":\n    max_class: bulk\n";
-    std::fs::write(
-        &valid,
-        format!("{}{tenant_policies}", class_yaml("interactive", 5)),
-    )
-    .unwrap();
-    assert!(ConfigValidator::validate(&scheduler_config(valid.to_str())).is_ok());
-    // Enabled without a file: the built-in class defaults.
+    let yaml = format!("{}{tenant_policies}", class_yaml("interactive", 5));
+    std::fs::write(&valid, yaml).expect("write scheduler settings");
+    let mut config = scheduler_config(valid.to_str());
+    let (_, reason) = refused_scheduler_config(&config);
+    assert!(reason.contains("header:a"), "{reason}");
+    config.tenant_resolution.trust_tenant_header = true;
+    assert!(ConfigValidator::validate(&config).is_ok());
     assert!(ConfigValidator::validate(&scheduler_config(None)).is_ok());
     // Not enabled: the path is not read, as for the tenant rate limiter.
     let missing = dir.path().join("missing.yaml");
@@ -628,7 +669,7 @@ fn runtime_worker_threads_above_the_ceiling_are_rejected_on_every_host_alike() {
 fn the_minimum_tokens_scheduler_warns_without_a_refusal() {
     let warning = dp_minimum_tokens_scheduler_scope_warning(true).expect("a warning");
     assert!(
-        warning.contains("chooses nothing for an engine that reports its data-parallel size")
+        warning.contains("chooses nothing for an engine registered as separate rank workers")
             && warning.contains("HTTP prefill-decode router"),
         "{warning}"
     );
@@ -2829,6 +2870,10 @@ fn test_validate_grpc_with_model_path() {
 
     let result = ConfigValidator::validate(&config);
     assert!(result.is_ok());
+    // The gateway's own key guards its routes; no gRPC worker is handed it.
+    config.api_key = Some("gateway-key".to_string());
+    ConfigValidator::validate(&config).expect("a gRPC gateway with a key starts");
+    assert_eq!(config.worker_key_for("grpc://worker:50051"), None);
 }
 
 /// A gRPC worker over TLS is refused at start-up, by name and with the
@@ -2851,7 +2896,6 @@ fn test_validate_grpcs_worker_url_is_refused() {
         text.contains("grpcs:// workers are not supported"),
         "{text}"
     );
-    assert!(text.contains("use grpc://"), "{text}");
 }
 
 #[test]
@@ -3653,4 +3697,28 @@ fn cors_allowed_origins_are_exact_origins_or_a_lone_wildcard_on_every_path() {
         matches!(built, Err(ConfigError::InvalidValue { ref field, .. }) if field == "cors_allowed_origins"),
         "{built:?}"
     );
+}
+
+#[test]
+fn parser_flags_accept_native_tables_and_refuse_unknown_names_at_config_validation() {
+    let config = RouterConfig::default();
+    for (tool, reasoning, accepted) in [
+        (Some("qwen3_tagged"), Some("qwen3"), true),
+        (None, Some("hf"), true),
+        (Some("hf"), Some("qwen3"), false),
+        (Some("qwen_xml"), None, false),
+        (None, Some("passthrough"), false),
+    ] {
+        let config = RouterConfig {
+            tool_call_parser: tool.map(str::to_string),
+            reasoning_parser: reasoning.map(str::to_string),
+            ..config.clone()
+        };
+        let result = config.validate();
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "{tool:?} {reasoning:?}: {result:?}"
+        );
+    }
 }

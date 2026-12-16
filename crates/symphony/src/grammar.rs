@@ -41,6 +41,7 @@ mod schema;
 mod shaped;
 mod spelling;
 mod tagged;
+mod thought;
 mod xml;
 mod xtml;
 
@@ -1660,19 +1661,6 @@ impl Format {
             elements.push(body);
         }
         Grammar::Sequence(elements)
-    }
-
-    /// The thought's opener and its close, where a row leads from the turn's own state, where the
-    /// output starts, into the thought: the model may open the thought itself.
-    fn thought_from_the_turn_start(&self) -> Option<(&str, &str)> {
-        let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let opens_from_start = self
-            .transitions()
-            .any(|(source, _, target)| source == 0 && target == reasoning);
-        let (open, closes) = opens_from_start
-            .then(|| self.thought_markers(reasoning))
-            .flatten()?;
-        Some((open, *closes.first()?))
     }
 
     /// The thought's close where the template leaves the thought to the model, which the table
@@ -5069,10 +5057,10 @@ mod tests {
             // What the template writes after the thought's close, and the reading that text
             // alone gives: closed where the prompt ends with the close and the text.
             let after = format.around(|layout| layout.thought.as_ref()).1;
-            // The close of gpt-oss ends every message of the conversation, so the close and the
-            // text after it at a prompt's end say nothing of the thought: the table reads no
-            // prompt closed (`docs/tables.md`).
-            let ends_every_message = name == "gpt_oss";
+            // The close of gpt-oss and of Beam ends every message of the conversation, so the
+            // close and the text after it at a prompt's end say nothing of the thought: the table
+            // reads no prompt closed (`docs/tables.md`).
+            let ends_every_message = matches!(name, "gpt_oss" | "beam");
             let by_the_layout = |prompt: &str| {
                 let close = thought.and_then(|thought| thought.close.as_deref());
                 !ends_every_message
@@ -5440,7 +5428,14 @@ mod tests {
         }
         assert_eq!(
             reached,
-            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+            [
+                "kimi_k3",
+                "inkling",
+                "inkling2",
+                "muse_spark",
+                "gpt_oss",
+                "beam"
+            ]
         );
     }
 
@@ -5512,7 +5507,14 @@ mod tests {
         }
         assert_eq!(
             regions,
-            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+            [
+                "kimi_k3",
+                "inkling",
+                "inkling2",
+                "muse_spark",
+                "gpt_oss",
+                "beam"
+            ]
         );
         // An answer that ends at the model's stop with nothing after it: the schema alone.
         assert_eq!(alone, ["muse_spark"]);
@@ -5580,7 +5582,14 @@ mod tests {
         assert!(thoughts > 0 && neither > 0, "{thoughts} {neither}");
         assert_eq!(
             answers,
-            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+            [
+                "kimi_k3",
+                "inkling",
+                "inkling2",
+                "muse_spark",
+                "gpt_oss",
+                "beam"
+            ]
         );
     }
 

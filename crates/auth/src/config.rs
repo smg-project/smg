@@ -70,7 +70,9 @@ pub struct JwtConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
 
-    /// Claim name containing the role (default: "role" or "roles")
+    /// Claim name containing the role (default: "roles"). Where the token
+    /// leaves it out, the "role", "roles", "groups" and "group" claims are
+    /// read only behind a role mapping, and only the names it holds count.
     #[serde(default = "default_role_claim")]
     pub role_claim: String,
 

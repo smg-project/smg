@@ -38,7 +38,7 @@ fn open_stream<'a>(
         processor,
         dispatch,
         Arc::new(CharacterTokenizer::default()),
-        (None, None, false, false, false),
+        false,
         spec,
         tx,
         None,
@@ -50,7 +50,7 @@ fn open_stream<'a>(
 
 #[tokio::test]
 async fn a_chat_stream_holds_no_frame_block_until_its_first_choice_opens() {
-    let (processor, dispatch, spec) = (processor(false), dispatch(), spec_with_usage());
+    let (processor, dispatch, spec) = (processor(), dispatch(), spec_with_usage());
     let (tx, _rx) = sse_channel();
     let mut stream = open_stream(&processor, &dispatch, &spec, &tx, None);
     assert_eq!(
@@ -66,7 +66,7 @@ async fn a_chat_stream_holds_no_frame_block_until_its_first_choice_opens() {
 
 #[tokio::test]
 async fn an_echoed_prompt_leaves_in_its_own_frame_and_the_block_is_laid_behind_it() {
-    let (processor, dispatch, spec) = (processor(false), dispatch(), spec_with_usage());
+    let (processor, dispatch, spec) = (processor(), dispatch(), spec_with_usage());
     let (tx, mut rx) = sse_channel();
     let mut stream = open_stream(
         &processor,
@@ -95,7 +95,7 @@ async fn an_echoed_prompt_leaves_in_its_own_frame_and_the_block_is_laid_behind_i
 
 #[tokio::test]
 async fn the_usage_chunk_of_a_stream_no_choice_opened_finds_the_frame_block() {
-    let (processor, dispatch, spec) = (processor(false), dispatch(), spec_with_usage());
+    let (processor, dispatch, spec) = (processor(), dispatch(), spec_with_usage());
     let (tx, _rx) = sse_channel();
     let mut stream = open_stream(&processor, &dispatch, &spec, &tx, None);
 
@@ -131,7 +131,7 @@ fn open_messages_stream<'a>(
 
 #[tokio::test]
 async fn a_messages_stream_keeps_one_block_of_the_first_size_while_its_engine_paces() {
-    let (processor, dispatch, spec) = (processor(false), dispatch(), messages_spec(false));
+    let (processor, dispatch, spec) = (processor(), dispatch(), messages_spec(false));
     let (tx, mut rx) = sse_channel();
     let mut stream = open_messages_stream(&processor, &dispatch, &spec, &tx);
     assert_eq!(
@@ -163,7 +163,7 @@ async fn a_messages_stream_keeps_one_block_of_the_first_size_while_its_engine_pa
 
 #[tokio::test]
 async fn a_burst_on_a_messages_stream_takes_its_frames_room_in_one_step() {
-    let (processor, dispatch, spec) = (processor(false), dispatch(), messages_spec(false));
+    let (processor, dispatch, spec) = (processor(), dispatch(), messages_spec(false));
     let (tx, _rx) = sse_channel();
     let mut stream = open_messages_stream(&processor, &dispatch, &spec, &tx);
 
@@ -194,7 +194,7 @@ async fn the_messages_loop_takes_a_bursts_room_while_it_reads_its_engine() {
     let mut messages: Vec<_> = (0..40).map(|_| chunk(0, "a")).collect();
     messages.push(complete(0, "stop"));
     let (mut engine, server) = staged_stream(vec![(None, messages)], "0").await;
-    let (processor, dispatch, spec) = (processor(false), dispatch(), messages_spec(false));
+    let (processor, dispatch, spec) = (processor(), dispatch(), messages_spec(false));
     let (tx, mut rx) = sse_channel();
     let mut stream = open_messages_stream(&processor, &dispatch, &spec, &tx);
 

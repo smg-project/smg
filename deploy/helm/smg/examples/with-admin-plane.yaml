@@ -1,6 +1,8 @@
 # Router with the admin listener on its own port and Service, and control-plane
-# API keys from a Secret the chart manages (one id:name:role:key entry per line).
-# Usage: helm install smg deploy/helm/smg -f deploy/helm/smg/examples/with-admin-plane.yaml
+# API keys from an existing Secret (one id:name:role:key entry per line).
+# Usage: kubectl create secret generic smg-auth --from-literal=api-key=<key>
+#        kubectl create secret generic smg-control-plane-keys --from-file=control-plane-api-keys=<file>
+#        helm install smg deploy/helm/smg -f deploy/helm/smg/examples/with-admin-plane.yaml
 router:
   workerUrls:
     - http://worker-1:8000
@@ -14,8 +16,6 @@ auth:
   # The serving routes' shared key, from an existing Secret.
   existingSecret: smg-auth
   controlPlane:
-    # Replace the keys before installing; prefer existingSecret for keys
-    # managed outside the chart's values.
-    apiKeys: |
-      ops:Operations:admin:replace-this-admin-key
-      ro:Read only:user:replace-this-user-key
+    # The control-plane keys, from an existing Secret under the key
+    # control-plane-api-keys (auth.controlPlane.secretKey).
+    existingSecret: smg-control-plane-keys
