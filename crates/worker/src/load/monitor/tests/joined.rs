@@ -374,7 +374,7 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
         (true, &partial, now, polled.clone()),
         (true, &short, before, answered.clone()),
         (true, &short, now, answered.clone()),
-        (true, &empty, before, rank_one.clone()),
+        (true, &empty, before, None),
         (true, &empty, now, rank_one.clone()),
         (true, &full, before, Some(vec![(1, 0)])),
         (true, &full, now, Some(vec![(1, 0)])),
@@ -521,8 +521,19 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
             } else {
                 assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
                 let snapshot = monitor.load_snapshot();
-                let report = snapshot.get(worker.url()).expect("a report on file");
-                let queued: i32 = report.current_ranks().map(|r| r.num_waiting_reqs).sum();
+                let report = snapshot.get(worker.url());
+                let listed = !answer.loads.is_empty();
+                assert_eq!(
+                    report.is_some(),
+                    listed,
+                    "{case}: a poll of no rank withdraws"
+                );
+                let queued: i32 = report.map_or(0, |report| {
+                    report
+                        .current_ranks()
+                        .map(|rank| rank.num_waiting_reqs)
+                        .sum()
+                });
                 assert!(*vetoed || queued < 8, "{case}: the omitted push counts");
             }
         }
