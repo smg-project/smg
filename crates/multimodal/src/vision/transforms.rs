@@ -9348,6 +9348,176 @@ mod tests {
         );
     }
 
+    /// Pins the AVX2+FMA stride-2 cubic fast path across every modulo-16 tail
+    /// width (`out_w` 24..=40, 335..=337, 511..=513, 1025), every dispatch
+    /// boundary (where non-stride-2 / tiny / non-whole-height / transposed
+    /// inputs must fall back untouched), forced no-AVX2 parity, zero-sided
+    /// shapes, and dirty-pool reuse.
+    #[test]
+    fn torch_cubic_stride2_avx2_pins_dispatch_tails_and_degenerate_inputs() {
+        let make_tensor = |channels: usize, h: usize, w: usize, seed: u32| {
+            let values: Vec<f32> = lcg_bytes(channels * h * w, seed)
+                .into_iter()
+                .enumerate()
+                .map(|(i, byte)| match byte {
+                    0..=5 => -0.0,
+                    6..=11 => 0.0,
+                    12..=15 => f32::from_bits(1 + (i as u32 & 7)),
+                    byte => f32::from(byte) / 37.0 - 3.5,
+                })
+                .collect();
+            Array3::from_shape_vec((channels, h, w), values).unwrap()
+        };
+
+        // 1. Stride-2 kept shapes covering every `out_w % 16` remainder, multi-run
+        //    widths (> CUBIC_COLUMNS = 512), and height strides 1..=5.
+        let mut stride2_cases: Vec<(usize, usize, usize, usize)> = (24..=40)
+            .map(|out_w| {
+                let out_h = CUBIC_KEPT_MIN_VALUES.div_ceil(out_w);
+                (2 * out_w, 2 * out_h, out_w, out_h)
+            })
+            .collect();
+        stride2_cases.extend([
+            (670, 670, 335, 335),
+            (672, 672, 336, 336),
+            (674, 674, 337, 337),
+            (1022, 18, 511, 9),
+            (1024, 16, 512, 8),
+            (1026, 16, 513, 8),
+            (2050, 8, 1025, 4),
+            (672, 336, 336, 336),
+            (672, 1008, 336, 336),
+            (672, 1344, 336, 336),
+            (672, 1680, 336, 336),
+        ]);
+        for (idx, (w, h, out_w, out_h)) in stride2_cases.into_iter().enumerate() {
+            let tensor = make_tensor(3, h, w, 100 + idx as u32);
+            let expected = cubic_value_by_value(&tensor, out_h, out_w);
+            #[cfg(target_arch = "x86_64")]
+            let _ = cubic_avx2::take_took();
+            let actual = resize_bicubic_torch_f32(&tensor, out_h, out_w);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let expect_avx2 = std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma");
+                assert_eq!(
+                    cubic_avx2::take_took(),
+                    expect_avx2,
+                    "{w}x{h} -> {out_w}x{out_h}: expected avx2_fma={expect_avx2}"
+                );
+                let fallback =
+                    cubic_avx2::with_hidden(|| resize_bicubic_torch_f32(&tensor, out_h, out_w));
+                assert!(!cubic_avx2::take_took(), "hidden road must not take avx2");
+                assert_eq!(
+                    actual
+                        .iter()
+                        .zip(fallback.iter())
+                        .position(|(a, b)| a.to_bits() != b.to_bits()),
+                    None,
+                    "{w}x{h} -> {out_w}x{out_h}: avx2 differs from fallback"
+                );
+            }
+            assert_eq!(
+                actual
+                    .iter()
+                    .zip(expected.iter())
+                    .position(|(a, b)| a.to_bits() != b.to_bits()),
+                None,
+                "{w}x{h} -> {out_w}x{out_h}: differs from value-by-value"
+            );
+        }
+
+        // 2. Dispatch boundaries that must stay on the base path (not AVX2 stride-2).
+        for (w, h, out_w, out_h) in [
+            (46, 360, 23, 180),    // out_w < CUBIC_KEPT_MIN_COLUMNS (24)
+            (130, 126, 65, 63),    // 65 * 63 = 4095 < CUBIC_KEPT_MIN_VALUES (4096)
+            (671, 672, 336, 336),  // w != 2 * out_w
+            (673, 672, 336, 336),  // w != 2 * out_w
+            (336, 336, 336, 336),  // stride 1
+            (1008, 672, 336, 336), // stride 3
+            (1344, 672, 336, 336), // stride 4
+            (672, 500, 336, 336),  // non-whole height ratio
+        ] {
+            let tensor = make_tensor(3, h, w, (w + h) as u32);
+            #[cfg(target_arch = "x86_64")]
+            let _ = cubic_avx2::take_took();
+            let actual = resize_bicubic_torch_f32(&tensor, out_h, out_w);
+            #[cfg(target_arch = "x86_64")]
+            assert!(
+                !cubic_avx2::take_took(),
+                "{w}x{h} -> {out_w}x{out_h} must stay on base path"
+            );
+            let expected = cubic_value_by_value(&tensor, out_h, out_w);
+            assert_eq!(
+                actual
+                    .iter()
+                    .zip(expected.iter())
+                    .position(|(a, b)| a.to_bits() != b.to_bits()),
+                None,
+                "{w}x{h} -> {out_w}x{out_h}"
+            );
+        }
+
+        // Non-standard (transposed) tensor layout falls back untouched.
+        let mut owned_nc = make_tensor(3, 672, 672, 777);
+        owned_nc.swap_axes(1, 2);
+        assert!(owned_nc.as_slice().is_none());
+        #[cfg(target_arch = "x86_64")]
+        let _ = cubic_avx2::take_took();
+        let nc_out = resize_bicubic_torch_f32(&owned_nc, 336, 336);
+        #[cfg(target_arch = "x86_64")]
+        assert!(!cubic_avx2::take_took());
+        let nc_contig = owned_nc.as_standard_layout().into_owned();
+        let nc_exp = resize_bicubic_torch_f32(&nc_contig, 336, 336);
+        assert_eq!(
+            nc_out
+                .iter()
+                .zip(nc_exp.iter())
+                .position(|(a, b)| a.to_bits() != b.to_bits()),
+            None
+        );
+
+        // 3. Degenerate zero-sided inputs and dirty-pool reuse.
+        for (c, h, w, out_h, out_w) in [
+            (3, 0, 672, 336, 336),
+            (3, 672, 0, 336, 336),
+            (3, 0, 0, 336, 336),
+            (3, 672, 672, 0, 336),
+            (3, 672, 672, 336, 0),
+            (0, 672, 672, 336, 336),
+        ] {
+            let zero = Array3::<f32>::zeros((c, h, w));
+            let out = resize_bicubic_torch_f32(&zero, out_h, out_w);
+            assert_eq!(out.dim(), (c, out_h, out_w));
+            assert!(out.iter().all(|&v| v.to_bits() == 0));
+        }
+
+        // Dirty scratch-pool reuse: plant a `0xA5A5_A5A5`-filled `f32` buffer
+        // of the exact output length (3 * 336 * 336 floats), verify pointer
+        // reuse, and verify every output float matches bit-for-bit.
+        let src = make_tensor(3, 672, 672, 999);
+        let expected = cubic_value_by_value(&src, 336, 336);
+        let out_floats = 3 * 336 * 336;
+        let mut dirty = scratch::take_f32(out_floats);
+        dirty.fill(f32::from_bits(0xA5A5_A5A5));
+        let planted_ptr = dirty.as_ptr();
+        scratch::give_f32(dirty);
+        let actual = resize_bicubic_torch_f32(&src, 336, 336);
+        assert_eq!(
+            actual.as_ptr(),
+            planted_ptr,
+            "must reuse planted dirty scratch"
+        );
+        assert_eq!(
+            actual
+                .iter()
+                .zip(expected.iter())
+                .position(|(a, b)| a.to_bits() != b.to_bits()),
+            None,
+            "dirty scratch reuse left stale values"
+        );
+    }
+
     #[test]
     fn catmull_rom_rgb_matches_image_resize() {
         for (width, height, out_w, out_h) in [
