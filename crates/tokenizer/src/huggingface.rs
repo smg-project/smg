@@ -3974,8 +3974,8 @@ impl HuggingFaceTokenizer {
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         match self.renderer {
-            // The template compiled marked: whether it continued the final
-            // message comes with the render.
+            // The template compiled marked, and the V4.1 encoder: whether it
+            // continued the final message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => {
                 self.apply_jinja(Cow::Borrowed(messages), params)
             }
@@ -3988,9 +3988,7 @@ impl HuggingFaceTokenizer {
             Renderer::DeepseekV4 => {
                 apply_deepseek_v4(messages, &params).map(|marked| (marked, false))
             }
-            Renderer::DeepseekV41(table) => {
-                apply_deepseek_v41(messages, &params, table).map(|marked| (marked, false))
-            }
+            Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table),
         }
     }
 
@@ -4004,17 +4002,15 @@ impl HuggingFaceTokenizer {
     ) -> Result<ChatTemplateOutput> {
         // The native encoders read neither flag, as the engines' own encoders
         // do, and the flags report what the renderer wrote: a continuation by
-        // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`wo_eos`; V4 closes it with EOS); the header read from
-        // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing), and from the final message's role
-        // for V3.2, which writes the header inside every user, developer and
-        // tool-result render, before any trailing system text.
+        // the V4.1 encoder alone, on the trailing assistant message of the
+        // conversation it renders (after DeepSeek's API's normalization),
+        // when the request asks (`wo_eos`; V4 closes it with EOS); the header
+        // read from the marked render for V4 and V4.1 (their encoders' final
+        // transition, after their own preprocessing), and from the final
+        // message's role for V3.2, which writes the header inside every user,
+        // developer and tool-result render, before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-        let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
-            && continues_final_assistant_message(messages, &params);
-        let (mut marked, continued_by_template) = self.render_marked(messages, params)?;
-        let continued_final_message = continued_by_encoder || continued_by_template;
+        let (mut marked, continued_final_message) = self.render_marked(messages, params)?;
         let generation_prompt = match self.renderer {
             Renderer::DeepseekV32 => !final_message_is_assistant(messages),
             Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
@@ -5010,7 +5006,10 @@ fn continues_final_assistant_message(
 /// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
 /// trailing assistant message when `continue_final_message` asks -> encode,
 /// the encoder rendering the request's tools on the first system message (the
-/// engine's rule).
+/// engine's rule). Returns the marked prompt and whether it continues the
+/// final message: the `wo_eos` stamp, read on the conversation the encoder
+/// renders, so a message the normalization drops after the assistant one
+/// leaves the report true to the text.
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -5056,7 +5055,7 @@ fn apply_deepseek_v41(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     // The request reaches the encoder as DeepSeek's API hands it there: a
     // `developer` message is a system message, and a JSON `response_format`
     // rides on the first system message (one put ahead of the conversation
@@ -5149,6 +5148,7 @@ fn apply_deepseek_v41(
         thinking_mode,
         &encode_params,
     )
+    .map(|marked| (marked, continues_final_assistant_message))
     .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }
 
