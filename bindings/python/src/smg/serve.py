@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 from smg.launch_router import launch_router
 from smg.router_args import RouterArgs, _policy_name
@@ -164,6 +165,14 @@ class WorkerLauncher(ABC):
             return _zmq_ipc_url(port)
         return f"http://{_bracket_if_ipv6(host)}:{port}"
 
+    def command_ports(self, args: argparse.Namespace, port: int) -> tuple[int, ...]:
+        """Every TCP port the command of a worker on *port* names: *port*, or in
+        ZMQ mode, where *port* names the ipc path, the handshake port derived
+        from it."""
+        if getattr(args, "connection_mode", "grpc") == "zmq":
+            return (_zmq_handshake_port(_zmq_ipc_url(port)),)
+        return (port,)
+
     def _get_tp_size(self, args: argparse.Namespace) -> int:
         """Return tensor-parallel size for GPU assignment. Default 1."""
         return 1
@@ -286,6 +295,11 @@ class SglangWorkerLauncher(WorkerLauncher):
 
         cmd.extend(self._filter_backend_args(backend_args, ["--model-path", "--host", "--port"]))
         return cmd
+
+    def command_ports(self, args: argparse.Namespace, port: int) -> tuple[int, ...]:
+        if getattr(args, "connection_mode", "grpc") == "zmq":
+            return (port, _zmq_handshake_port(_zmq_ipc_url(port)))
+        return (port,)
 
     def _build_zmq_command(
         self, args: argparse.Namespace, backend_args: list[str], port: int
@@ -482,6 +496,28 @@ class TokenspeedWorkerLauncher(WorkerLauncher):
             )
         return self._build_zmq_command(args, backend_args, port)
 
+    def command_ports(self, args: argparse.Namespace, port: int) -> tuple[int, ...]:
+        return (port, self._dist_port(port), _zmq_handshake_port(_zmq_ipc_url(port)))
+
+    @staticmethod
+    def _dist_port(port: int) -> int:
+        """The torch.distributed store port, ``--dist-init-addr``, for a worker on *port*."""
+        # Mirrors TokenSpeed's own dp==1 derivation (ZMQ_TCP_PORT_DELTA);
+        # reflected below the u16 ceiling instead of wrapping into low ports.
+        dist_port = port + 233 if port + 233 <= 65535 else port - 233
+        # Hop over the SMG handshake band: a dist port inside it can land on
+        # a worker's rpc listener (this worker's included — the band is a hash
+        # of the ipc path). The +233 branch enters the band only from below,
+        # so one span-wide hop exits it for good; the -233 branch starts far
+        # above the band.
+        if (
+            _ZMQ_HANDSHAKE_PORT_BASE
+            <= dist_port
+            < _ZMQ_HANDSHAKE_PORT_BASE + _ZMQ_HANDSHAKE_PORT_SPAN
+        ):
+            dist_port += _ZMQ_HANDSHAKE_PORT_SPAN
+        return dist_port
+
     def _build_zmq_command(
         self, args: argparse.Namespace, backend_args: list[str], port: int
     ) -> list[str]:
@@ -507,20 +543,7 @@ class TokenspeedWorkerLauncher(WorkerLauncher):
           the same derivation it would use keeps one port layout for both.
         """
         rpc_port = _zmq_handshake_port(_zmq_ipc_url(port))
-        # Mirrors TokenSpeed's own dp==1 derivation (ZMQ_TCP_PORT_DELTA);
-        # reflected below the u16 ceiling instead of wrapping into low ports.
-        dist_port = port + 233 if port + 233 <= 65535 else port - 233
-        # Hop over the SMG handshake band: a dist port inside it can land on
-        # a worker's rpc listener (this worker's included — the band is a hash
-        # of the ipc path). The +233 branch enters the band only from below,
-        # so one span-wide hop exits it for good; the -233 branch starts far
-        # above the band.
-        if (
-            _ZMQ_HANDSHAKE_PORT_BASE
-            <= dist_port
-            < _ZMQ_HANDSHAKE_PORT_BASE + _ZMQ_HANDSHAKE_PORT_SPAN
-        ):
-            dist_port += _ZMQ_HANDSHAKE_PORT_SPAN
+        dist_port = self._dist_port(port)
         cmd = [
             sys.executable,
             "-m",
@@ -739,20 +762,23 @@ def _gateway_listener_ports(args: argparse.Namespace) -> frozenset[int]:
 
 
 def _find_available_ports(
-    base_port: int, count: int, reserved: frozenset[int] = frozenset(), zmq: bool = False
+    base_port: int,
+    count: int,
+    reserved: frozenset[int] = frozenset(),
+    command_ports: Callable[[int], tuple[int, ...]] = lambda port: (port,),
 ) -> list[int]:
     """Find *count* available ports starting near *base_port*.
 
-    No worker takes a TCP port in *reserved*: its own port, or in ZMQ mode,
-    where the port names its ipc path, the handshake port derived from it.
+    A candidate is taken only when every TCP port a worker's command names
+    for it (*command_ports*) is free and outside *reserved*.
     Uses socket bind test (no sglang dependency).  Ports are spaced with a
     small random offset to reduce collisions across concurrent launches.
     """
     ports: list[int] = []
     candidate = base_port
     while len(ports) < count:
-        tcp_port = _zmq_handshake_port(_zmq_ipc_url(candidate)) if zmq else candidate
-        if tcp_port not in reserved and _is_port_available(candidate):
+        tcp_ports = command_ports(candidate)
+        if reserved.isdisjoint(tcp_ports) and all(map(_is_port_available, tcp_ports)):
             ports.append(candidate)
             candidate += random.randint(1, 5)
         else:
@@ -1256,14 +1282,13 @@ class ServeOrchestrator:
 
     def _launch_workers(self) -> None:
         # The gateway binds its listeners after the workers start: a probe finds them free.
-        zmq = getattr(self.args, "connection_mode", "grpc") == "zmq"
         ports = _find_available_ports(
             self.args.worker_base_port,
             self.args.data_parallel_size,
             reserved=_gateway_listener_ports(self.args),
-            zmq=zmq,
+            command_ports=lambda port: self.launcher.command_ports(self.args, port),
         )
-        if zmq:
+        if getattr(self.args, "connection_mode", "grpc") == "zmq":
             _reject_handshake_port_collisions(ports)
         host = self.args.worker_host
         for dp_rank, port in enumerate(ports):

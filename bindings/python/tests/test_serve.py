@@ -42,10 +42,20 @@ from smg.serve import (
 
 
 @pytest.fixture(autouse=True)
-def _no_key_environment(monkeypatch):
-    # Key variables from the developer's shell would change what parses and
-    # how the gateway's key resolves.
-    for name in ("SMG_API_KEY", "SMG_API_KEY_FILE", "VLLM_API_KEY"):
+def _no_secret_environment(monkeypatch):
+    # Key and store URL variables from the developer's shell would change what
+    # parses and how the gateway's secrets resolve.
+    for name in (
+        "SMG_API_KEY",
+        "SMG_API_KEY_FILE",
+        "VLLM_API_KEY",
+        "SMG_POSTGRES_DB_URL",
+        "SMG_POSTGRES_DB_URL_FILE",
+        "POSTGRES_DB_URL",
+        "SMG_REDIS_URL",
+        "SMG_REDIS_URL_FILE",
+        "REDIS_URL",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -2299,52 +2309,97 @@ class TestServeOrchestrator:
         assert orch.workers[0][1] == 50051
 
     @pytest.mark.parametrize(
-        ("connection_mode", "listeners", "worker_base_port", "data_parallel_size", "worker_ports"),
+        ("backend", "mode", "listeners", "busy", "base_port", "workers", "worker_ports"),
         [
-            ("http", {"port": 8080}, 8080, 1, [8081]),
-            ("http", {"port": 8080}, 8079, 2, [8079, 8081]),
-            ("http", {"port": 8080}, 31000, 2, [31000, 31001]),
-            ("http", {"port": 28999, "router_prometheus_port": 29000}, 28999, 1, [29001]),
-            ("http", {"port": 8080, "router_admin_port": 31000}, 31000, 1, [31001]),
-            ("http", {"port": 8080, "router_health_check_port": 31000}, 31000, 1, [31001]),
+            ("vllm", "http", {"port": 8080}, (), 8080, 1, [8081]),
+            ("vllm", "http", {"port": 8080}, (), 8079, 2, [8079, 8081]),
+            ("vllm", "http", {"port": 8080}, (), 31000, 2, [31000, 31001]),
             (
+                "vllm",
                 "http",
-                {"port": 8080, "router_enable_mesh": True, "router_mesh_port": 31000},
+                {"port": 28999, "router_prometheus_port": 29000},
+                (),
+                28999,
+                1,
+                [29001],
+            ),
+            ("vllm", "http", {"router_admin_port": 31000}, (), 31000, 1, [31001]),
+            ("vllm", "http", {"router_health_check_port": 31000}, (), 31000, 1, [31001]),
+            (
+                "vllm",
+                "http",
+                {"router_enable_mesh": True, "router_mesh_port": 31000},
+                (),
                 31000,
                 1,
                 [31001],
             ),
-            ("http", {"port": 8080, "router_mesh_port": 31000}, 31000, 1, [31000]),
-            # A ZMQ worker's port names its ipc path; it takes the handshake port derived from it.
-            ("zmq", {"port": 26477}, 26477, 1, [26477]),
-            ("zmq", {"port": _zmq_handshake_port(_zmq_ipc_url(26477))}, 26477, 1, [26478]),
+            ("vllm", "http", {"router_mesh_port": 31000}, (), 31000, 1, [31000]),
+            ("vllm", "http", {}, (31000,), 31000, 1, [31001]),
+            # ZMQ, socket directory pinned: handshakes 26477 -> 28993, 31000 -> 25567.
+            ("vllm", "zmq", {"port": 26477}, (), 26477, 1, [26477]),
+            ("vllm", "zmq", {"port": 28993}, (), 26477, 1, [26478]),
+            ("vllm", "zmq", {}, (25567,), 31000, 1, [31001]),
+            ("sglang", "zmq", {"port": 31000}, (), 31000, 1, [31001]),
+            ("sglang", "zmq", {}, (25567,), 31000, 1, [31001]),
+            # TokenSpeed's store port for 31000 is 31233.
+            ("tokenspeed", "zmq", {"router_prometheus_port": 31233}, (), 31000, 1, [31001]),
+            ("tokenspeed", "zmq", {}, (31233,), 31000, 1, [31001]),
+            ("tokenspeed", "zmq", {}, (25567,), 31000, 1, [31001]),
         ],
     )
-    def test_launch_workers_leaves_the_gateway_listeners_free(
-        self,
-        connection_mode,
-        listeners,
-        worker_base_port,
-        data_parallel_size,
-        worker_ports,
-        monkeypatch,
+    def test_launch_workers_takes_no_port_a_listener_or_another_process_holds(
+        self, backend, mode, listeners, busy, base_port, workers, worker_ports, monkeypatch
     ):
-        """The gateway binds its listeners after the workers start, so no worker takes one."""
+        """No TCP port a worker's command names is a gateway listener or already in use."""
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr("smg.serve._ZMQ_SOCKET_DIR", "/tmp/smg-zmq-test")
         args = _make_args(
-            connection_mode=connection_mode,
-            worker_base_port=worker_base_port,
-            data_parallel_size=data_parallel_size,
+            backend=backend,
+            connection_mode=mode,
+            worker_base_port=base_port,
+            data_parallel_size=workers,
             **listeners,
         )
-        orch = ServeOrchestrator("vllm", args, [])
+        orch = ServeOrchestrator(backend, args, [])
         with (
-            patch("smg.serve._is_port_available", return_value=True),
+            patch("smg.serve._is_port_available", side_effect=lambda port: port not in busy),
             patch("smg.serve.random.randint", return_value=1),
             patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
         ):
             orch._launch_workers()
         assert [port for _, port in orch.workers] == worker_ports
+
+    @pytest.mark.parametrize(
+        ("backend", "mode"),
+        [
+            ("sglang", "http"),
+            ("sglang", "grpc"),
+            ("sglang", "zmq"),
+            ("vllm", "http"),
+            ("vllm", "grpc"),
+            ("vllm", "zmq"),
+            ("tokenspeed", "zmq"),
+            ("trtllm", "grpc"),
+        ],
+    )
+    def test_command_ports_are_the_tcp_ports_the_command_names(self, backend, mode):
+        """The port check covers exactly the ports a worker's command line hands it."""
+        args = _make_args(backend=backend, connection_mode=mode)
+        launcher = BACKEND_LAUNCHERS[backend]()
+        cmd = launcher.build_command(args, [], "127.0.0.1", 31000)
+        port_flags = {
+            "--port",
+            "--data-parallel-rpc-port",
+            "--dist-init-addr",
+            "--zmq-handshake-address",
+        }
+        named = {
+            int(value.rsplit(":", 1)[-1])
+            for flag, value in zip(cmd, cmd[1:])
+            if flag in port_flags
+        }
+        assert set(launcher.command_ports(args, 31000)) == named
 
     def test_launch_workers_passes_gpu_env(self):
         """_launch_workers passes CUDA_VISIBLE_DEVICES via gpu_env for each dp_rank."""
