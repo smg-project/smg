@@ -61,6 +61,26 @@ struct InventoryRead {
     read: OnceCell<ModelsRead>,
 }
 
+impl InventoryRead {
+    /// Whether any worker in `self.workers` that listed `model_id` in `read` is still present in
+    /// `current` (sorted by handle) and still supports `model_id`.
+    fn confirms(&self, model_id: &str, read: &ModelsRead, current: &[Arc<dyn Worker>]) -> bool {
+        read.reporters.get(model_id).is_some_and(|positions| {
+            positions
+                .iter()
+                .filter_map(|&at| self.workers.get(at))
+                .any(|reporter| {
+                    current
+                        .binary_search_by_key(&worker_key(reporter), worker_key)
+                        .is_ok_and(|idx| {
+                            Arc::ptr_eq(&current[idx], reporter)
+                                && current[idx].supports_model(model_id)
+                        })
+                })
+        })
+    }
+}
+
 /// What a read of one worker's model list found.
 struct WorkerModelsRead {
     /// The ids read, also those of a worker that keeps no card, as it serves any model.
@@ -75,6 +95,24 @@ struct ModelsRead {
     reporters: FxHashMap<String, Vec<usize>>,
     /// Whether each worker gave all of its cards.
     complete: bool,
+}
+
+impl ModelsRead {
+    /// Aggregate per-worker reads, in `InventoryRead::workers` order, into a reporter index.
+    fn of(reads: Vec<WorkerModelsRead>) -> Self {
+        let mut reporters = FxHashMap::<String, Vec<usize>>::default();
+        let mut complete = true;
+        for (at, worker_read) in reads.into_iter().enumerate() {
+            for id in worker_read.found {
+                reporters.entry(id).or_default().push(at);
+            }
+            complete &= worker_read.complete;
+        }
+        Self {
+            reporters,
+            complete,
+        }
+    }
 }
 
 fn worker_key(worker: &Arc<dyn Worker>) -> *const () {
@@ -122,20 +160,6 @@ impl<'a> WorkerSelector<'a> {
             workers.sort_unstable_by_key(worker_key);
             workers
         };
-        let confirmed_by_current =
-            |read: &ModelsRead, read_workers: &[Arc<dyn Worker>], current: &[Arc<dyn Worker>]| {
-                read.reporters.get(model_id).is_some_and(|positions| {
-                    positions.iter().any(|&at| {
-                        let reporter = &read_workers[at];
-                        current
-                            .binary_search_by_key(&worker_key(reporter), worker_key)
-                            .is_ok_and(|idx| {
-                                Arc::ptr_eq(&current[idx], reporter)
-                                    && current[idx].supports_model(model_id)
-                            })
-                    })
-                })
-            };
         // A lazy refresh sets model cards without changing the model index,
         // so a card counts on the healthy workers selection takes for the model.
         let has_model = || {
@@ -170,13 +194,19 @@ impl<'a> WorkerSelector<'a> {
                 let refresh = inventory.current(workers);
                 let read = refresh
                     .read
-                    .get_or_init(|| self.refresh_external_models(&refresh.workers, None, deadline))
+                    .get_or_init(|| async {
+                        ModelsRead::of(
+                            self.refresh_external_models(&refresh.workers, None, deadline)
+                                .await,
+                        )
+                    })
                     .await;
                 workers = workers_now();
-                if has_model() || confirmed_by_current(read, &refresh.workers, &workers) {
+                // A listing counts while its reporter is still a healthy member supporting the
+                // model; a miss requires the whole worker set to have stayed stable across the read.
+                if has_model() || refresh.confirms(model_id, read, &workers) {
                     return Ok(());
                 }
-                // A miss requires the whole worker set to have stayed stable across the read.
                 if same_workers(&refresh.workers, &workers) {
                     return if read.complete {
                         Err(error::model_not_found(model_id))
@@ -243,7 +273,7 @@ impl<'a> WorkerSelector<'a> {
         let external_workers = self.external_model_workers(req.router.as_ref());
         let deadline = Instant::now() + MODEL_REFRESH_TIMEOUT;
         let _ = self
-            .refresh_workers(&external_workers, req.headers, deadline)
+            .refresh_external_models(&external_workers, req.headers, deadline)
             .await;
 
         self.find_best_worker(req).ok_or_else(|| {
@@ -335,7 +365,7 @@ impl<'a> WorkerSelector<'a> {
     /// Each worker uses its own configured key when the caller sends none.
     /// Each read ends by `deadline`, so a slow worker holds no request past
     /// it, and keeps what it read by then.
-    async fn refresh_workers(
+    async fn refresh_external_models(
         &self,
         external_workers: &[Arc<dyn Worker>],
         headers: Option<&HeaderMap>,
@@ -352,31 +382,6 @@ impl<'a> WorkerSelector<'a> {
             refresh_worker_models(self.registry, worker, headers, sleep_until(deadline))
         }))
         .await
-    }
-
-    /// Aggregate per-worker reads into a reporter index for prewarm.
-    async fn refresh_external_models(
-        &self,
-        external_workers: &[Arc<dyn Worker>],
-        headers: Option<&HeaderMap>,
-        deadline: Instant,
-    ) -> ModelsRead {
-        let mut read = ModelsRead {
-            reporters: FxHashMap::default(),
-            complete: true,
-        };
-        for (at, worker_read) in self
-            .refresh_workers(external_workers, headers, deadline)
-            .await
-            .into_iter()
-            .enumerate()
-        {
-            for id in worker_read.found {
-                read.reporters.entry(id).or_default().push(at);
-            }
-            read.complete &= worker_read.complete;
-        }
-        read
     }
 }
 
@@ -1201,6 +1206,55 @@ mod tests {
         );
         assert_eq!(a_calls.load(Ordering::Relaxed), 2);
         server.abort();
+    }
+
+    /// A listing confirms a model only for a reporter at its read position that remains in the
+    /// current worker set and still supports the model.
+    #[test]
+    fn a_listing_counts_only_for_a_current_supporting_reporter() {
+        let other: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://other.invalid")
+                .runtime_type(RuntimeType::External)
+                .models(vec![ModelCard::new("other")])
+                .health_config(no_health_check())
+                .build(),
+        );
+        for (holds, present, counts) in [
+            (vec![], true, true),
+            (vec![ModelCard::new("a")], true, true),
+            (vec![ModelCard::new("b")], true, false),
+            (vec![], false, false),
+        ] {
+            let reporter: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("https://reporter.invalid")
+                    .runtime_type(RuntimeType::External)
+                    .models(holds.clone())
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            // Put the reporter at position 1 (after an unrelated carded worker) so position
+            // mapping and `InventoryRead::workers` vs `current` are both exercised.
+            let refresh = InventoryRead {
+                workers: vec![Arc::clone(&other), Arc::clone(&reporter)],
+                read: OnceCell::new(),
+            };
+            let read = ModelsRead::of(vec![
+                WorkerModelsRead {
+                    found: FxHashSet::default(),
+                    complete: true,
+                },
+                WorkerModelsRead {
+                    found: ["a".to_owned()].into_iter().collect(),
+                    complete: false,
+                },
+            ]);
+            let current = if present { vec![reporter] } else { vec![] };
+            assert_eq!(
+                refresh.confirms("a", &read, &current),
+                counts,
+                "holds {holds:?}, present: {present}"
+            );
+        }
     }
 
     /// What one pick reads of the workers does not grow with the fleet.
