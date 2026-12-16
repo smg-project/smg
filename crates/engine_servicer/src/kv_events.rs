@@ -1015,8 +1015,8 @@ pub struct RelayCounts {
     pub publisher_restarts: u64,
     /// Subscribers that fell behind the live channel and were refilled.
     pub subscribers_lagged: u64,
-    /// Batches read live that repeat a sequence already relayed (a replay
-    /// got it first), dropped.
+    /// Batches read live under a sequence already relayed (a replay got it
+    /// first, or the publisher repeated it), dropped.
     pub live_duplicates: u64,
 }
 
