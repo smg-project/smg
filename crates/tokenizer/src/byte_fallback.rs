@@ -260,8 +260,7 @@ impl PieceTable {
                         if end <= max_end && len <= max_len {
                             let plain = !is_special_byte
                                 && len > 0
-                                && !bytes.ends_with(&[0xEF, 0xBF, 0xBD])
-                                && !(strips_leading_space && len == 1 && bytes[0] == b' ');
+                                && !bytes.ends_with(&[0xEF, 0xBF, 0xBD]);
                             let flag = match (special, plain) {
                                 (false, true) => TEXT_PLAIN,
                                 (false, false) => TEXT_ODD,
