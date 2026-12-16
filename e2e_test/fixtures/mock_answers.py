@@ -59,12 +59,15 @@ def clear_class_workers() -> None:
     _CLASS_WORKERS.clear()
 
 
-# The tokenizers that encoded an answer, by model directory.
-_TOKENIZERS: dict[str, Tokenizer] = {}
+# The tokenizers that encoded an answer, by model directory, each ready to
+# encode and decode (``_tokenizer``).
+_TOKENIZERS: dict[str, Any] = {}
 
 
-def _tokenizer(model_dir: str) -> Tokenizer:
-    """The model's ``tokenizer.json``, loaded once per directory."""
+def _tokenizer(model_dir: str) -> Any:
+    """The model's ``tokenizer.json``, loaded once per directory, ready to
+    encode and decode: tokenizers 1.0 does both on the tokenizer
+    ``Tokenizer.compile()`` builds, earlier releases on the loaded one."""
     tokenizer = _TOKENIZERS.get(model_dir)
     if tokenizer is None:
         path = os.path.join(model_dir, "tokenizer.json")
@@ -74,6 +77,9 @@ def _tokenizer(model_dir: str) -> Tokenizer:
                 "files from ROUTER_LOCAL_MODEL_PATH/<model id>"
             )
         tokenizer = Tokenizer.from_file(path)
+        compile_tokenizer = getattr(tokenizer, "compile", None)
+        if compile_tokenizer is not None:
+            tokenizer = compile_tokenizer()
         _TOKENIZERS[model_dir] = tokenizer
     return tokenizer
 
@@ -84,23 +90,44 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     one piece of the text per id, so a text wire carries one logprob per piece.
 
     A piece runs from where its token starts in ``text`` to where the next one
-    starts (decoding an id on its own loses a sentencepiece token's leading
-    space), so the pieces concatenate back to ``text`` for every tokenizer whose
-    offsets run forward; a character split over two ids leaves the second
-    piece empty. Refused when the text has no tokens or the offsets do not
-    partition it.
+    starts, so the pieces concatenate back to ``text``, and a space no token
+    holds rides on the token before it. Each token is found in ``text`` by its
+    own decoded text, in order: tokenizers 1.0 reports no offsets. A character
+    split over several ids is found once they complete it and rides on the
+    last of them, the others' pieces empty, as an engine's streaming
+    detokenizer emits it. Refused when the text has no tokens, or a token's
+    text is not next in it (a normalizer that rewrites the text).
     """
-    encoding = _tokenizer(model_dir).encode(text, add_special_tokens=False)
-    if not encoding.ids:
+    tokenizer = _tokenizer(model_dir)
+    ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
+    if not ids:
         raise ValueError(f"{text!r}: no tokens to state a logprob for")
-    bounds = [0] + [start for start, _ in encoding.offsets[1:]] + [len(text)]
-    pieces = [text[start:end] for start, end in zip(bounds, bounds[1:])]
-    if "".join(pieces) != text:
+    starts: list[int] = []
+    cursor = 0
+    run: list[int] = []
+    for token_id in ids:
+        run.append(token_id)
+        token_text: str = tokenizer.decode(run, skip_special_tokens=False)
+        # Part of a character: the ids after it complete it.
+        if "\ufffd" in token_text and "\ufffd" not in text:
+            continue
+        start = text.find(token_text, cursor)
+        if start < 0 or (start > cursor and not text[cursor:start].isspace()):
+            raise ValueError(
+                f"{text!r}: the token text {token_text!r} is not next in it after offset "
+                f"{cursor}; state this answer as pieces "
+                "(enqueue([...], output_ids=[...], logprobs=[...]))"
+            )
+        starts += [start] * len(run)
+        cursor = start + len(token_text)
+        run = []
+    if run:
         raise ValueError(
-            f"{text!r}: the tokenizer's offsets {encoding.offsets} do not partition the text; "
-            "state this answer as pieces (enqueue([...], output_ids=[...], logprobs=[...]))"
+            f"{text!r}: its last ids end inside a character; state this answer as pieces "
+            "(enqueue([...], output_ids=[...], logprobs=[...]))"
         )
-    return encoding.ids, pieces
+    bounds = [0, *starts[1:], len(text)]
+    return ids, [text[start:end] for start, end in zip(bounds, bounds[1:])]
 
 
 HARMONY_FINAL_OPEN = "<|channel|>final<|message|>"

@@ -1,6 +1,7 @@
 """CPU-only checks for the answers a test states with a logprob per token."""
 
 import importlib
+import json
 import re
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from fixtures.mock_answers import (
 from infra.constants import WorkerType
 from infra.no_startup_profile import no_startup_profile  # noqa: F401
 from infra.worker import Worker
-from tokenizers import Tokenizer, decoders, pre_tokenizers
+from tokenizers import Tokenizer, pre_tokenizers
 from tokenizers.models import WordLevel
 
 # The module, not the fixture function fixtures.__init__ exports under the same name.
@@ -27,24 +28,53 @@ def _save_model(path, tokenizer):
     return str(path)
 
 
+def _byte_level_bpe(path, vocab, *, whole_words):
+    """A model directory whose ``tokenizer.json`` is a byte-level BPE over
+    ``vocab`` with no merges, written as the file the models ship: tokenizers
+    1.0 builds no byte-level pre-tokenizer in Python and loads one only beside
+    a BPE model. ``whole_words`` looks a pre-tokenized word up whole (Llama 3's
+    ``ignore_merges``); without it each byte is its own token."""
+    byte_level = {"add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+    tokenizer = {
+        "version": "1.0",
+        "truncation": None,
+        "padding": None,
+        "added_tokens": [],
+        "normalizer": None,
+        "pre_tokenizer": {"type": "ByteLevel", **byte_level},
+        "post_processor": None,
+        "decoder": {"type": "ByteLevel", **byte_level},
+        "model": {
+            "type": "BPE",
+            "dropout": None,
+            "unk_token": None,
+            "continuing_subword_prefix": None,
+            "end_of_word_suffix": None,
+            "fuse_unk": False,
+            "byte_fallback": False,
+            "ignore_merges": whole_words,
+            "vocab": vocab,
+            "merges": [],
+        },
+    }
+    (path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    return str(path)
+
+
 @pytest.fixture
 def model_dir(tmp_path):
     """A model directory whose byte-level ``tokenizer.json`` knows a few words:
     the shape of the models' tokenizers, every id decoding to its own piece."""
-    vocab = {
-        "[UNK]": 0,
-        "the": 1,
-        "Ġcapital": 2,
-        "Ġof": 3,
-        "Ġfrance": 4,
-        "Ġis": 5,
-        "Ġparis": 6,
-        ".": 7,
-    }
-    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer.decoder = decoders.ByteLevel()
-    return _save_model(tmp_path, tokenizer)
+    vocab = {"the": 1, "Ġcapital": 2, "Ġof": 3, "Ġfrance": 4, "Ġis": 5, "Ġparis": 6, ".": 7}
+    return _byte_level_bpe(tmp_path, vocab, whole_words=True)
+
+
+@pytest.fixture
+def byte_model_dir(tmp_path):
+    """A model directory whose byte-level ``tokenizer.json`` holds single bytes
+    alone, so ``é`` (``Ã`` ``©`` byte-level) is two ids."""
+    vocab = {"c": 0, "a": 1, "f": 2, "Ã": 3, "©": 4}
+    return _byte_level_bpe(tmp_path, vocab, whole_words=False)
 
 
 @pytest.fixture
@@ -108,20 +138,47 @@ def test_the_pieces_carry_the_text_between_the_tokens(monkeypatch, word_model_di
     assert "".join(posted[0]["output_text"]) == "the capital of france is paris."
 
 
-def test_an_answer_whose_token_offsets_do_not_partition_the_text_is_refused(monkeypatch):
-    class Backwards:
-        """A tokenizer whose third token starts before its second."""
+def test_a_character_split_over_two_ids_rides_on_the_id_that_completes_it(
+    monkeypatch, byte_model_dir
+):
+    posted = []
 
-        def encode(self, text, add_special_tokens):
-            return SimpleNamespace(ids=[1, 2, 3], offsets=[(0, 3), (5, 6), (3, 5)])
+    def post(url, json, timeout):
+        posted.append(json)
+        return httpx.Response(200, request=httpx.Request("POST", url))
 
-    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
-    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
-    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: Backwards())
+    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(
+        answers_module, "get_model_spec", lambda model_id: {"model": byte_model_dir}
+    )
     worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
     answers = MockAnswers(workers=[worker])
 
-    with pytest.raises(ValueError, match="do not partition the text; state this answer as pieces"):
+    answers.enqueue_with_logprobs("café")
+
+    assert posted[0]["output_text"] == ["c", "a", "f", "", "é"]
+    assert posted[0]["output_ids"] == [0, 1, 2, 3, 4]
+
+
+def test_an_answer_whose_token_text_is_not_next_in_it_is_refused(monkeypatch):
+    class Lowercasing:
+        """A tokenizer that lowercases the text before it splits it."""
+
+        def encode(self, text, add_special_tokens):
+            return SimpleNamespace(ids=[1, 2])
+
+        def decode(self, ids, skip_special_tokens):
+            return "".join({1: "paris", 2: "."}[token_id] for token_id in ids)
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
+    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: Lowercasing())
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(
+        ValueError, match="'paris' is not next in it after offset 0; state this answer as pieces"
+    ):
         answers.enqueue_with_logprobs("Paris.")
 
     assert answers.enqueued == 0
