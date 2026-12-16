@@ -101,7 +101,13 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
             rank.dp_rank = id;
         }
         assert_eq!(report_samples(&report, at, &mut samples), step == 0);
-        let expected = order.map(|id| ReportSample::Rank { id, at: None });
+        let expected = order.map(|id| ReportSample::Rank {
+            id,
+            at: None,
+            used: (0, None),
+            total: (0, None),
+            kept: 0,
+        });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
         assert!(!report_samples(&report, at, &mut samples));
@@ -550,4 +556,30 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
         made(&report(vec![rank(0)]), &columns, received),
         [value("kv_tokens_used", "tokens", 0.0, 50)]
     );
+}
+
+#[test]
+fn corrected_token_counts_change_the_signal_without_redating_pressure() {
+    let at = Instant::now();
+    let mut report = ranked_load(at, &[(0, Some(at))]);
+    let mut samples = Vec::new();
+    let row = &mut report.loads[0];
+    row.num_used_tokens = 100;
+    row.max_total_num_tokens = 1000;
+    row.kept = LoadTelemetry::USED_TOKENS | LoadTelemetry::TOTAL_TOKENS;
+    row.kept_used_tokens_age_ms = Some(100);
+    assert!(report_samples(&report, at, &mut samples));
+    for (used, total, age) in [(900, 1000, 100), (900, 1000, 40), (900, 2000, 40)] {
+        let row = &mut report.loads[0];
+        row.num_used_tokens = used;
+        row.max_total_num_tokens = total;
+        row.kept_used_tokens_age_ms = Some(age);
+        assert!(report_samples(&report, at, &mut samples));
+        assert!(!report_samples(&report, at, &mut samples));
+    }
+    report.loads[0].kept_total_tokens_age_ms = Some(80);
+    assert!(report_samples(&report, at, &mut samples));
+    report.loads[0].kept.remove(LoadTelemetry::TOTAL_TOKENS);
+    assert!(report_samples(&report, at, &mut samples));
+    assert_eq!(report.loads[0].sampled_at, Some(at));
 }
