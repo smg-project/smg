@@ -9,8 +9,10 @@ import argparse
 import importlib
 import os
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import types
 from unittest.mock import MagicMock, patch
 
@@ -32,8 +34,8 @@ from smg.serve import (
     _grpc_health_check,
     _http_health_check,
     _import_backend_args,
+    _is_ipc_socket_free,
     _is_port_available,
-    _reject_handshake_port_collisions,
     _zmq_handshake_port,
     _zmq_ipc_url,
     add_serve_args,
@@ -643,6 +645,31 @@ class TestParseServeArgs:
             os.close(read_end)
         assert (router_args.api_key, router_args.api_key_file) == ("a", None)
 
+    @pytest.mark.parametrize(("key_at_start", "accepted"), [("a", True), ("b", True), ("c", False)])
+    def test_vllm_http_gateway_keeps_a_regular_key_file_for_reload(
+        self, key_at_start, accepted, tmp_path
+    ):
+        """A regular key file stays the gateway's, read again at start for a key the workers accept."""
+        key_file = tmp_path / "key"
+        key_file.write_text("a\n", encoding="utf-8")
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        argv += ["--api-key", "a", "b", "--router-api-key-file", str(key_file)]
+        argv += ["--data-parallel-size", "1"]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+        ):
+            _, args, _ = parse_serve_args(argv)
+        key_file.write_text(f"{key_at_start}\n", encoding="utf-8")
+        orch = ServeOrchestrator("vllm", args, [])
+        orch.workers = [(MagicMock(), 31000)]
+        if accepted:
+            router_args = orch._build_router_args()
+            assert (router_args.api_key, router_args.api_key_file) == (None, str(key_file))
+        else:
+            with pytest.raises(ValueError, match="no longer holds a key the workers accept"):
+                orch._build_router_args()
+
     def test_sglang_http_ignores_vllm_api_key(self, monkeypatch):
         """VLLM_API_KEY is vLLM's; an SGLang worker does not read it."""
         monkeypatch.setenv("VLLM_API_KEY", "w")
@@ -1249,24 +1276,6 @@ class TestZmqHandshakePort:
         for port in range(30000, 30050):
             hp = _zmq_handshake_port(_zmq_ipc_url(port))
             assert 20000 <= hp <= 29999
-
-    def test_reject_collisions_passes_for_distinct_ports(self):
-        # A normal contiguous port range must not raise.
-        _reject_handshake_port_collisions([30000, 30001, 30002])
-
-    def test_reject_collisions_raises_and_names_urls(self):
-        # Two ports whose ipc paths derive the same handshake port must be
-        # rejected before launch, naming both colliding URLs.
-        base = 30000
-        collider = next(
-            p
-            for p in range(base + 1, base + 20000)
-            if _zmq_handshake_port(_zmq_ipc_url(p)) == _zmq_handshake_port(_zmq_ipc_url(base))
-        )
-        with pytest.raises(ValueError) as exc:
-            _reject_handshake_port_collisions([base, collider])
-        assert _zmq_ipc_url(base) in str(exc.value)
-        assert _zmq_ipc_url(collider) in str(exc.value)
 
 
 class TestSglangWorkerLauncher:
@@ -1935,6 +1944,47 @@ class TestFindAvailablePorts:
             with pytest.raises(RuntimeError, match="Could not find"):
                 _find_available_ports(65530, 10)
 
+    @pytest.mark.parametrize(
+        ("base_port", "count", "command_ports", "busy_sockets", "step", "expected"),
+        [
+            # A port the command of an earlier worker names.
+            (31000, 2, lambda port: (port // 2,), (), 1, [31000, 31002]),
+            # A port named twice by one command.
+            (31000, 1, lambda port: (port, 31000), (), 1, [31001]),
+            # An ipc socket a live listener holds.
+            (31000, 1, lambda port: (port,), ("/s/31000",), 1, [31001]),
+            # The search ends with the last port found, even next to the ceiling.
+            (65535, 1, lambda port: (port,), (), 5, [65535]),
+        ],
+    )
+    def test_a_candidate_is_taken_only_when_its_ports_and_sockets_are_its_own(
+        self, base_port, count, command_ports, busy_sockets, step, expected
+    ):
+        with (
+            patch("smg.serve._is_port_available", return_value=True),
+            patch("smg.serve._is_ipc_socket_free", side_effect=lambda p: p not in busy_sockets),
+            patch("smg.serve.random.randint", return_value=step),
+        ):
+            ports = _find_available_ports(
+                base_port,
+                count,
+                command_ports=command_ports,
+                ipc_sockets=lambda port: (f"/s/{port}",),
+            )
+        assert ports == expected
+
+    def test_ipc_socket_is_free_unless_a_listener_holds_it(self):
+        # A short directory: a socket path has a length limit (104 bytes on macOS).
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            path = os.path.join(directory, "s")
+            assert _is_ipc_socket_free(path)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            listener.bind(path)
+            listener.listen()
+            assert not _is_ipc_socket_free(path)
+            listener.close()
+            assert _is_ipc_socket_free(path)
+
 
 class TestIsPortAvailable:
     """Test _is_port_available socket check."""
@@ -2353,6 +2403,7 @@ class TestServeOrchestrator:
     ):
         """No TCP port a worker's command names is a gateway listener or already in use."""
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        monkeypatch.delenv("VLLM_MAX_STOP_TOKEN_IDS", raising=False)
         monkeypatch.setattr("smg.serve._ZMQ_SOCKET_DIR", "/tmp/smg-zmq-test")
         args = _make_args(
             backend=backend,
@@ -2369,6 +2420,33 @@ class TestServeOrchestrator:
         ):
             orch._launch_workers()
         assert [port for _, port in orch.workers] == worker_ports
+
+    @pytest.mark.parametrize(
+        ("backend", "worker_args"),
+        [
+            # The store port of TokenSpeed's worker on 31000 is 31233; its handshake is 25567.
+            ("tokenspeed", ["--kv-events-config", '{"endpoint":"tcp://*:31233"}']),
+            ("tokenspeed", ["--some-port=31233"]),
+            ("sglang", ["--disaggregation-bootstrap-port", "25567"]),
+            ("sglang", ["--dist-init-addr", "127.0.0.1:31000"]),
+        ],
+    )
+    def test_launch_workers_takes_no_port_the_workers_own_options_name(
+        self, backend, worker_args, monkeypatch
+    ):
+        """A port the worker listens on by its user's options is not one the launcher derives."""
+        monkeypatch.setattr("smg.serve._ZMQ_SOCKET_DIR", "/tmp/smg-zmq-test")
+        args = _make_args(
+            backend=backend, connection_mode="zmq", worker_base_port=31000, data_parallel_size=1
+        )
+        orch = ServeOrchestrator(backend, args, worker_args)
+        with (
+            patch("smg.serve._is_port_available", return_value=True),
+            patch("smg.serve._is_ipc_socket_free", return_value=True),
+            patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
+        ):
+            orch._launch_workers()
+        assert [port for _, port in orch.workers] == [31001]
 
     @pytest.mark.parametrize(
         ("backend", "mode"),
@@ -2395,9 +2473,7 @@ class TestServeOrchestrator:
             "--zmq-handshake-address",
         }
         named = {
-            int(value.rsplit(":", 1)[-1])
-            for flag, value in zip(cmd, cmd[1:])
-            if flag in port_flags
+            int(value.rsplit(":", 1)[-1]) for flag, value in zip(cmd, cmd[1:]) if flag in port_flags
         }
         assert set(launcher.command_ports(args, 31000)) == named
 

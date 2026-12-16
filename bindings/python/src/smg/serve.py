@@ -13,8 +13,10 @@ import importlib
 import logging
 import os
 import random
+import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -108,27 +110,6 @@ def _zmq_handshake_port(ipc_url: str) -> int:
     return _ZMQ_HANDSHAKE_PORT_BASE + (h % _ZMQ_HANDSHAKE_PORT_SPAN)
 
 
-def _reject_handshake_port_collisions(ports: list[int]) -> None:
-    """Fail before launch if two workers derive the same ZMQ handshake port.
-
-    The handshake port is an FNV-1a hash of the ipc:// path folded into a
-    10000-wide band, so distinct workers can collide. Two engines dialing the
-    same tcp port would cross their handshakes, so reject it up front with a
-    message naming the colliding URLs instead of failing opaquely at bind time.
-    """
-    seen: dict[int, str] = {}
-    for port in ports:
-        ipc_url = _zmq_ipc_url(port)
-        handshake_port = _zmq_handshake_port(ipc_url)
-        if handshake_port in seen:
-            raise ValueError(
-                f"ZMQ handshake port collision on {handshake_port}: "
-                f"{seen[handshake_port]} and {ipc_url} derive the same port. "
-                "Adjust --worker-base-port so the worker ipc paths differ."
-            )
-        seen[handshake_port] = ipc_url
-
-
 # ---------------------------------------------------------------------------
 # WorkerLauncher ABC + backend implementations
 # ---------------------------------------------------------------------------
@@ -172,6 +153,15 @@ class WorkerLauncher(ABC):
         if getattr(args, "connection_mode", "grpc") == "zmq":
             return (_zmq_handshake_port(_zmq_ipc_url(port)),)
         return (port,)
+
+    def command_ipc_sockets(self, args: argparse.Namespace, port: int) -> tuple[str, ...]:
+        """The ipc socket files the gateway binds for a worker on *port*: in ZMQ
+        mode its data-plane input and output (``zmq_socket_addresses`` in
+        crates/engine_zmq_adapter/src/sockets.rs), else none."""
+        if getattr(args, "connection_mode", "grpc") != "zmq":
+            return ()
+        path = _zmq_ipc_url(port)[len("ipc://") :]
+        return (f"{path}-in.sock", f"{path}-out.sock")
 
     def _get_tp_size(self, args: argparse.Namespace) -> int:
         """Return tensor-parallel size for GPU assignment. Default 1."""
@@ -761,31 +751,79 @@ def _gateway_listener_ports(args: argparse.Namespace) -> frozenset[int]:
     return frozenset(ports - {None})
 
 
+# A port in a worker option's address value: "host:N", "tcp://*:N", also
+# inside a JSON value. A colon followed by a number that is no port only
+# costs the allocator a candidate.
+_ADDRESS_PORT = re.compile(r":(\d{1,5})(?![\w.:])")
+
+
+def _worker_option_ports(backend_args: list[str]) -> frozenset[int]:
+    """The ports the user's worker options name: the value of a ``--*-port``
+    flag and the port of an address. They cover the worker's own listeners
+    (a disaggregation bootstrap server, a KV event publisher)."""
+    values = [
+        value for flag, value in zip(backend_args, backend_args[1:]) if flag.endswith("-port")
+    ]
+    for arg in backend_args:
+        flag, has_value, value = arg.partition("=")
+        if has_value and flag.endswith("-port"):
+            values.append(value)
+        values.extend(_ADDRESS_PORT.findall(arg))
+    return frozenset(int(value) for value in values if value.isdigit() and 0 < int(value) <= 65535)
+
+
 def _find_available_ports(
     base_port: int,
     count: int,
     reserved: frozenset[int] = frozenset(),
     command_ports: Callable[[int], tuple[int, ...]] = lambda port: (port,),
+    ipc_sockets: Callable[[int], tuple[str, ...]] = lambda port: (),
 ) -> list[int]:
     """Find *count* available ports starting near *base_port*.
 
-    A candidate is taken only when every TCP port a worker's command names
-    for it (*command_ports*) is free and outside *reserved*.
+    A candidate is taken only when the TCP ports a worker's command names for
+    it (*command_ports*) are distinct, free, outside *reserved* and outside
+    those of the candidates taken before it, and no listener holds its ipc
+    sockets (*ipc_sockets*).
     Uses socket bind test (no sglang dependency).  Ports are spaced with a
     small random offset to reduce collisions across concurrent launches.
     """
     ports: list[int] = []
+    taken = set(reserved)
     candidate = base_port
     while len(ports) < count:
+        if candidate > 65535:
+            raise RuntimeError(f"Could not find {count} available ports starting from {base_port}")
         tcp_ports = command_ports(candidate)
-        if reserved.isdisjoint(tcp_ports) and all(map(_is_port_available, tcp_ports)):
+        if (
+            len(set(tcp_ports)) == len(tcp_ports)
+            and taken.isdisjoint(tcp_ports)
+            and all(map(_is_port_available, tcp_ports))
+            and all(map(_is_ipc_socket_free, ipc_sockets(candidate)))
+        ):
             ports.append(candidate)
+            taken.update(tcp_ports)
             candidate += random.randint(1, 5)
         else:
             candidate += 1
-        if candidate > 65535:
-            raise RuntimeError(f"Could not find {count} available ports starting from {base_port}")
     return ports
+
+
+def _is_ipc_socket_free(path: str) -> bool:
+    """Return True if no listener holds the ipc socket file *path*: it is
+    absent, or refuses a connection as a dead gateway's leftover does. Any
+    other outcome leaves it to its holder, as the gateway's own sweep does."""
+    if not os.path.lexists(path):
+        return True
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(1.0)
+        try:
+            s.connect(path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            return True
+        except OSError:
+            return False
+    return False
 
 
 def _is_port_available(port: int) -> bool:
@@ -893,6 +931,20 @@ def _add_vllm_frontend_args(parser: argparse.ArgumentParser) -> None:
         )
 
 
+def _http_worker_keys(args: argparse.Namespace) -> list[str]:
+    """The keys HTTP workers require: ``--api-key`` (empty entries dropped)
+    else ``VLLM_API_KEY``, by the worker's own rule: vLLM takes the
+    ``--api-key`` list when one is given, even one with no usable entry, and
+    reads ``VLLM_API_KEY`` only when none is; other backends read no such
+    variable."""
+    worker_keys = getattr(args, "api_key", None)
+    if isinstance(worker_keys, str):
+        worker_keys = [worker_keys]
+    if not worker_keys and args.backend == "vllm":
+        worker_keys = [os.environ.get("VLLM_API_KEY")]
+    return [key for key in worker_keys or [] if key]
+
+
 def _check_http_worker_keys(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
@@ -908,22 +960,11 @@ def _check_http_worker_keys(
     the worker's ``/v1/models`` at registration gets 401 too, and the model
     registers as unknown (``crates/worker/src/workflow/metadata.rs``).
 
-    The worker's keys come from ``--api-key`` (empty entries dropped) else
-    ``VLLM_API_KEY``, by the worker's own rule: vLLM takes the ``--api-key``
-    list when one is given, even one with no usable entry, and reads
-    ``VLLM_API_KEY`` only when none is; other backends read no such variable.
-    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves.
-    With keyed workers, a key file is read here, once, and the gateway starts
-    with the value checked: a second read could see another key, or none from
-    a pipe. The gateway then does not reload the file; the workers are sent
-    its starting key in any case.
+    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves; a key
+    file is read here, and once more just before the gateway starts
+    (``_gateway_key_for_keyed_workers``).
     """
-    worker_keys = getattr(args, "api_key", None)
-    if isinstance(worker_keys, str):
-        worker_keys = [worker_keys]
-    if not worker_keys and args.backend == "vllm":
-        worker_keys = [os.environ.get("VLLM_API_KEY")]
-    worker_keys = [key for key in worker_keys or [] if key]
+    worker_keys = _http_worker_keys(args)
     if not worker_keys:
         return None
     file_key = None
@@ -941,6 +982,33 @@ def _check_http_worker_keys(
             " sends its key to the workers"
         )
     return file_key
+
+
+def _gateway_key_for_keyed_workers(
+    key_file: str, checked_key: str, worker_keys: list[str]
+) -> tuple[str | None, str | None]:
+    """The gateway's key and key file for keyed HTTP workers, given the key
+    file serve read for the check.
+
+    The gateway sends the key it starts with to the workers, and keeps sending
+    it after a reload, so that key must be one they accept. A regular file is
+    read again here and handed over by path: the gateway reads it at once and
+    reloads the key it accepts from clients. A file that cannot be read twice,
+    such as a pipe, is handed over as the value checked, and is not reloaded.
+    """
+    if not stat.S_ISREG(os.stat(key_file).st_mode):
+        logger.warning(
+            "%s is not a regular file: the gateway starts with the key read from it"
+            " and does not reload it",
+            key_file,
+        )
+        return checked_key, None
+    if RouterArgs.read_api_key_file(key_file, use_router_prefix=True) not in worker_keys:
+        raise ValueError(
+            f"{key_file} no longer holds a key the workers accept (--api-key or VLLM_API_KEY);"
+            " the gateway sends its key to the workers"
+        )
+    return None, key_file
 
 
 def _add_trtllm_stub_args(parser: argparse.ArgumentParser) -> None:
@@ -1281,15 +1349,15 @@ class ServeOrchestrator:
     # -- internal -----------------------------------------------------------
 
     def _launch_workers(self) -> None:
-        # The gateway binds its listeners after the workers start: a probe finds them free.
+        # The gateway and the worker bind their listeners after the workers
+        # start: a probe finds them free.
         ports = _find_available_ports(
             self.args.worker_base_port,
             self.args.data_parallel_size,
-            reserved=_gateway_listener_ports(self.args),
+            reserved=_gateway_listener_ports(self.args) | _worker_option_ports(self.backend_args),
             command_ports=lambda port: self.launcher.command_ports(self.args, port),
+            ipc_sockets=lambda port: self.launcher.command_ipc_sockets(self.args, port),
         )
-        if getattr(self.args, "connection_mode", "grpc") == "zmq":
-            _reject_handshake_port_collisions(ports)
         host = self.args.worker_host
         for dp_rank, port in enumerate(ports):
             env = self.launcher.gpu_env(self.args, dp_rank)
@@ -1332,7 +1400,9 @@ class ServeOrchestrator:
         router_args.port = self.args.port
         router_args.worker_urls = worker_urls
         if (file_key := getattr(self.args, "router_api_key_from_file", None)) is not None:
-            router_args.api_key, router_args.api_key_file = file_key, None
+            router_args.api_key, router_args.api_key_file = _gateway_key_for_keyed_workers(
+                router_args.api_key_file, file_key, _http_worker_keys(self.args)
+            )
         # The ZMQ handshake is shared across engine runtimes, so the router
         # cannot probe the wire protocol; forward the serve backend so the Rust
         # side stamps the startup workers' runtime. (RouterArgs.backend
