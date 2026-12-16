@@ -4694,6 +4694,7 @@ pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dyna
 fn resize_bilinear_pil_luma_into(grey: &image::GrayImage, out_w: u32, out_h: u32, out: &mut [u8]) {
     let (in_w, in_h) = (grey.width(), grey.height());
     let levels = &grey.as_raw()[..in_w as usize * in_h as usize];
+    debug_assert_eq!(out.len(), out_w as usize * out_h as usize * 3);
     if (in_w, in_h) == (out_w, out_h) {
         spread_grey(levels, out);
         return;
@@ -4725,8 +4726,9 @@ fn resize_bilinear_pil_luma_into(grey: &image::GrayImage, out_w: u32, out_h: u32
 /// [`resize_bilinear_pil`]'s bytes written into `out` (`out_w * out_h * 3`
 /// bytes, every one of them written) in place of a buffer of their own, for
 /// a caller that lays the image inside a larger buffer; the passes' band
-/// buffers are taken from the crate's pool. An 8-bit greyscale image resizes
-/// on its single channel and spreads the resized levels into `out`.
+/// buffers are taken from the crate's pool. An 8-bit greyscale image skips
+/// `to_rgb8()`: it resamples its one channel when it shrinks and spreads its
+/// levels to RGB otherwise (`resize_bilinear_pil_luma_into`).
 pub(crate) fn resize_bilinear_pil_pooled_into(
     image: &DynamicImage,
     out_w: u32,

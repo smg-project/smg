@@ -455,8 +455,9 @@ impl Phi3VisionProcessor {
         slot_len: usize,
         values: &mut Vec<f32>,
     ) -> ((usize, usize), usize) {
-        // 1. Keep RGB8 and L8 borrowed (L8 resizes in one channel and spreads
-        //    to RGB on the resized canvas); convert any other layout to RGB8.
+        // 1. Keep RGB8 and L8 borrowed (L8 skips `to_rgb8()`: it spreads at
+        //    identity, spreads then resizes three channels on upscale, and
+        //    resamples one channel on downscale); convert any other layout.
         let image = match image {
             DynamicImage::ImageRgb8(_) | DynamicImage::ImageLuma8(_) => Cow::Borrowed(image),
             other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
