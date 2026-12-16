@@ -380,7 +380,8 @@ impl ProviderProfile {
     ///
     /// The name ranks above the checkpoint, and so do the configured
     /// aliases: a served model id whose own name selects a vendor contract
-    /// or OpenAI's profile keeps it, as does one a vendor-named alias gave a contract
+    /// keeps it (an OpenAI-looking name over a self-hosted checkpoint is
+    /// compatibility naming, as for aliases, and takes the checkpoint's), as does one a vendor-named alias gave a contract
     /// ([`Self::register_model_aliases`]), and an alias's own name is never
     /// recorded. Among holders, the first to arrive decides, as among
     /// aliases: a later holder whose checkpoint carries another contract is
@@ -395,7 +396,7 @@ impl ProviderProfile {
         contract: Option<ProviderProfile>,
     ) -> bool {
         let own = Self::from_model_segments(model);
-        if own.is_vendor_contract() || own == ProviderProfile::OpenAi {
+        if own.is_vendor_contract() {
             return false;
         }
         let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
@@ -1091,14 +1092,30 @@ mod tests {
             ProviderProfile::for_model("kimi-k3-name-over-a-deepseek-checkpoint"),
             ProviderProfile::Kimi
         );
-        // So does one an OpenAI model name selects.
-        assert!(!ProviderProfile::register_checkpoint_contract(
-            "gpt-4o",
+        // An OpenAI-looking name over a self-hosted DeepSeek checkpoint is
+        // compatibility naming, as it is for an alias: the checkpoint's
+        // contract applies.
+        const OPENAI_LOOKING: &str = "gpt-4o-compat-name-over-a-deepseek-checkpoint";
+        assert_eq!(
+            ProviderProfile::for_model(OPENAI_LOOKING),
+            ProviderProfile::OpenAi
+        );
+        assert!(ProviderProfile::register_checkpoint_contract(
+            OPENAI_LOOKING,
             HOLDER,
             Some(ProviderProfile::DeepSeek)
         ));
         assert_eq!(
-            ProviderProfile::for_model("gpt-4o"),
+            ProviderProfile::for_model(OPENAI_LOOKING),
+            ProviderProfile::DeepSeek
+        );
+        assert!(ProviderProfile::register_checkpoint_contract(
+            OPENAI_LOOKING,
+            HOLDER,
+            None
+        ));
+        assert_eq!(
+            ProviderProfile::for_model(OPENAI_LOOKING),
             ProviderProfile::OpenAi
         );
 
