@@ -485,7 +485,7 @@ async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
     let merged = MergedPoll {
         pushed: 1,
         copied_pressure: 0,
-        dropped_from_verdict: true,
+        rejudge: true,
         ..Default::default()
     };
     let sink = monitor.classic.as_ref().unwrap();

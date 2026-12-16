@@ -106,7 +106,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         version: Option<(u64, u64)>,
     ) -> Option<bool> {
         let pushed = merged.pushed + merged.copied_pressure;
-        if pushed == report.loads.len() && !merged.dropped_from_verdict {
+        if pushed == report.loads.len() && !merged.rejudge {
             return None;
         }
         let reading = match file {
