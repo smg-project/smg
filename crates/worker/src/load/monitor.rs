@@ -1846,15 +1846,27 @@ impl<G: Generation> WorkerMonitor<G> {
         let slot = report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
-        let keep_live = retired
+        // A delayed cold report proves stream liveness, but cannot
+        // overwrite a newer measurement or vote to clear its veto.
+        let old_placeholder = record.dp_rank_count() == Some(0)
             && slot.is_ok_and(|i| {
                 let sample = &file.samples[i];
-                sample.counts_for_verdict(version)
-                    && !report.loads[i].is_placeholder
-                    && sample
-                        .pushed_sample_at
-                        .is_none_or(|at| !file.width.retired(dp_rank, at))
+                sample.belongs_to(version)
+                    && report.loads[i]
+                        .sampled_at
+                        .max(sample.last_pushed_at)
+                        .is_some_and(|latest| sampled_at < latest)
             });
+        let keep_live = old_placeholder
+            || retired
+                && slot.is_ok_and(|i| {
+                    let sample = &file.samples[i];
+                    sample.counts_for_verdict(version)
+                        && !report.loads[i].is_placeholder
+                        && sample
+                            .pushed_sample_at
+                            .is_none_or(|at| !file.width.retired(dp_rank, at))
+                });
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
             Ok(at) if keep_live => at,
@@ -1932,7 +1944,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            if retired {
+            if retired || old_placeholder {
                 classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
                 let reading = if worker.metadata().overload.is_enabled() {
