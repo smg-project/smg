@@ -8033,22 +8033,26 @@ fn torch_cubic_passes_fma(
 /// Every other stride, layout, and non-AVX2/FMA host falls back untouched to
 /// [`torch_cubic_passes_fma`] / [`torch_cubic_passes`].
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    all(target_feature = "avx2", target_feature = "fma"),
+    expect(
+        dead_code,
+        reason = "a build with AVX2 and FMA on for all of its code calls no kernel"
+    )
+)]
 mod cubic_avx2 {
-    use std::{
-        arch::x86_64::{
-            __m256, _mm256_castpd_ps, _mm256_castps_pd, _mm256_fmadd_ps, _mm256_mul_ps,
-            _mm256_permute4x64_pd, _mm256_set1_ps, _mm256_shuffle_ps,
-        },
-        ops::Range,
+    use std::arch::x86_64::{
+        __m256, _mm256_castpd_ps, _mm256_castps_pd, _mm256_fmadd_ps, _mm256_mul_ps,
+        _mm256_permute4x64_pd, _mm256_set1_ps, _mm256_shuffle_ps,
     };
 
     use multiversion::multiversion;
     use ndarray::Array3;
 
     use super::{
-        cubic_column_runs, cubic_whole_stride, debug_assert_strided_span, scratch, torch_cubic_dot,
-        torch_cubic_dots_at_two, torch_cubic_path, CubicColumns, CubicPath, StridedTaps,
-        CUBIC_COLUMNS, CUBIC_KEPT_MIN_COLUMNS, CUBIC_KEPT_MIN_VALUES,
+        cubic_whole_stride, debug_assert_strided_span, torch_cubic_dots_at_two,
+        torch_cubic_kept_passes, torch_cubic_path, CubicPath, StridedTaps, CUBIC_KEPT_MIN_COLUMNS,
+        CUBIC_KEPT_MIN_VALUES,
     };
 
     #[cfg(test)]
@@ -8089,7 +8093,7 @@ mod cubic_avx2 {
     }
 
     #[inline(always)]
-    fn load8_32(s: &[f32; 32], off: usize) -> __m256 {
+    fn load8_64(s: &[f32; 64], off: usize) -> __m256 {
         bytemuck::must_cast([
             s[off],
             s[off + 1],
@@ -8138,17 +8142,22 @@ mod cubic_avx2 {
 
     #[target_feature(enable = "avx2,fma")]
     #[inline]
-    fn dot_16_stride2(a: &[f32; 32], b: &[f32; 32], w: [__m256; 4]) -> [f32; 16] {
+    fn dot_16_stride2(pair: &[[f32; 32]; 2], w: [__m256; 4]) -> [f32; 16] {
+        let flat: &[f32; 64] = bytemuck::must_cast_ref(pair);
         let r0 = dot_8_vecs(
-            load8_32(a, 0),
-            load8_32(a, 8),
-            load8_32(a, 2),
-            load8_32(a, 10),
+            load8_64(flat, 0),
+            load8_64(flat, 8),
+            load8_64(flat, 2),
+            load8_64(flat, 10),
             w,
         );
-        let u3: __m256 =
-            bytemuck::must_cast([a[26], a[27], a[28], a[29], a[30], a[31], b[0], b[1]]);
-        let r1 = dot_8_vecs(load8_32(a, 16), load8_32(a, 24), load8_32(a, 18), u3, w);
+        let r1 = dot_8_vecs(
+            load8_64(flat, 16),
+            load8_64(flat, 24),
+            load8_64(flat, 18),
+            load8_64(flat, 26),
+            w,
+        );
         bytemuck::must_cast([r0, r1])
     }
 
@@ -8174,8 +8183,8 @@ mod cubic_avx2 {
         let s32 = span.as_chunks::<32>().0;
         let fast_iters = chunks16.len().min(s32.len().saturating_sub(1));
         for (pair, out16) in s32.windows(2).zip(&mut chunks16[..fast_iters]) {
-            if let [a, b] = pair {
-                *out16 = dot_16_stride2(a, b, w);
+            if let Some(pair) = pair.first_chunk::<2>() {
+                *out16 = dot_16_stride2(pair, w);
             }
         }
         for (idx, out16) in chunks16[fast_iters..].iter_mut().enumerate() {
@@ -8208,128 +8217,45 @@ mod cubic_avx2 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    fn width_dots(
-        row: &[f32],
-        x_axis: &[([usize; 4], [f32; 4])],
-        run: &CubicColumns,
-        dots: &mut [f32],
-    ) {
-        let (columns, fast) = (&run.columns, &run.fast);
-        let by_entry = |entries: Range<usize>, out: &mut [f32]| {
-            for ((taps, weights), dot) in x_axis[entries].iter().zip(out) {
-                *dot = torch_cubic_dot(taps.map(|x| row[x]), *weights);
-            }
-        };
-        let (head, rest) = dots.split_at_mut(fast.start - columns.start);
-        let (middle, tail) = rest.split_at_mut(fast.len());
-        by_entry(columns.start..fast.start, head);
-        if !middle.is_empty() {
-            dots_at_two(&row[run.span.clone()], run.weights, middle);
-        }
-        by_entry(fast.end..columns.end, tail);
-    }
-
-    /// Four-tap vertical cubic dot across one column run: 16 floats per step
-    /// (2× unrolled 8-wide YMM) in the exact rounding order of [`torch_cubic_dot`].
-    #[target_feature(enable = "avx2,fma")]
-    #[inline]
-    fn vert_four(out: &mut [f32], [a, b, c, d]: [&[f32]; 4], weights: [f32; 4]) {
-        let w0 = _mm256_set1_ps(weights[0]);
-        let w1 = _mm256_set1_ps(weights[1]);
-        let w2 = _mm256_set1_ps(weights[2]);
-        let w3 = _mm256_set1_ps(weights[3]);
-        let (out16, out_rem16) = out.as_chunks_mut::<16>();
-        let (a16, a_rem16) = a.as_chunks::<16>();
-        let (b16, b_rem16) = b.as_chunks::<16>();
-        let (c16, c_rem16) = c.as_chunks::<16>();
-        let (d16, d_rem16) = d.as_chunks::<16>();
-        for ((((dst, a), b), c), d) in out16.iter_mut().zip(a16).zip(b16).zip(c16).zip(d16) {
-            let [a0, a1]: [[f32; 8]; 2] = bytemuck::must_cast(*a);
-            let [b0, b1]: [[f32; 8]; 2] = bytemuck::must_cast(*b);
-            let [c0, c1]: [[f32; 8]; 2] = bytemuck::must_cast(*c);
-            let [d0, d1]: [[f32; 8]; 2] = bytemuck::must_cast(*d);
-            let s0 = _mm256_mul_ps(bytemuck::must_cast(b0), w1);
-            let s1 = _mm256_mul_ps(bytemuck::must_cast(b1), w1);
-            let s0 = _mm256_fmadd_ps(bytemuck::must_cast(a0), w0, s0);
-            let s1 = _mm256_fmadd_ps(bytemuck::must_cast(a1), w0, s1);
-            let s0 = _mm256_fmadd_ps(bytemuck::must_cast(c0), w2, s0);
-            let s1 = _mm256_fmadd_ps(bytemuck::must_cast(c1), w2, s1);
-            let s0 = _mm256_fmadd_ps(bytemuck::must_cast(d0), w3, s0);
-            let s1 = _mm256_fmadd_ps(bytemuck::must_cast(d1), w3, s1);
-            let r0: [f32; 8] = bytemuck::must_cast(s0);
-            let r1: [f32; 8] = bytemuck::must_cast(s1);
-            *dst = bytemuck::must_cast([r0, r1]);
-        }
-        let (out8, out_tail) = out_rem16.as_chunks_mut::<8>();
-        let (a8, a_tail) = a_rem16.as_chunks::<8>();
-        let (b8, b_tail) = b_rem16.as_chunks::<8>();
-        let (c8, c_tail) = c_rem16.as_chunks::<8>();
-        let (d8, d_tail) = d_rem16.as_chunks::<8>();
-        for ((((dst, a), b), c), d) in out8.iter_mut().zip(a8).zip(b8).zip(c8).zip(d8) {
-            let s = _mm256_mul_ps(bytemuck::must_cast(*b), w1);
-            let s = _mm256_fmadd_ps(bytemuck::must_cast(*a), w0, s);
-            let s = _mm256_fmadd_ps(bytemuck::must_cast(*c), w2, s);
-            let s = _mm256_fmadd_ps(bytemuck::must_cast(*d), w3, s);
-            *dst = bytemuck::must_cast(s);
-        }
-        for ((((dst, &a), &b), &c), &d) in out_tail
-            .iter_mut()
-            .zip(a_tail)
-            .zip(b_tail)
-            .zip(c_tail)
-            .zip(d_tail)
-        {
-            *dst = torch_cubic_dot([a, b, c, d], weights);
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
     #[inline(never)]
     fn kept_stride2_body(
         source: &[f32],
-        (channels, h, w): (usize, usize, usize),
+        dim: (usize, usize, usize),
         x_axis: &[([usize; 4], [f32; 4])],
         y_axis: &[([usize; 4], [f32; 4])],
         strided: Option<&StridedTaps>,
     ) -> Array3<f32> {
-        let (out_h, out_w) = (y_axis.len(), x_axis.len());
-        debug_assert!(h > 0 && w > 0 && out_h > 0 && out_w > 0);
-        let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
-        let mut dots = [[0.0_f32; CUBIC_COLUMNS]; 4];
-        for (plane, source) in out
-            .chunks_exact_mut(out_h * out_w)
-            .zip(source.chunks_exact(h * w))
-        {
-            for columns in cubic_column_runs(out_w) {
-                let run = CubicColumns::of(columns.clone(), strided);
-                let col_len = columns.len();
-                let mut held = [usize::MAX; 4];
-                for ((rows, row_weights), out_row) in
-                    y_axis.iter().zip(plane.chunks_exact_mut(out_w))
-                {
-                    for &y in rows {
-                        let slot = y % 4;
-                        if held[slot] != y {
-                            width_dots(
-                                &source[y * w..][..w],
-                                x_axis,
-                                &run,
-                                &mut dots[slot][..col_len],
-                            );
-                            held[slot] = y;
-                        }
-                    }
-                    let [a, b, c, d] = rows.map(|y| &dots[y % 4][..col_len]);
-                    vert_four(&mut out_row[columns.clone()], [a, b, c, d], *row_weights);
-                }
-            }
-        }
-        #[expect(
-            clippy::expect_used,
-            reason = "out has exactly channels*out_h*out_w elements by construction"
-        )]
-        Array3::from_shape_vec((channels, out_h, out_w), out).expect("shape matches the buffer")
+        torch_cubic_kept_passes(
+            source,
+            dim,
+            x_axis,
+            y_axis,
+            strided,
+            |span, weights, dots| dots_at_two(span, weights, dots),
+        )
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    fn kept_stride2(
+        tensor: &Array3<f32>,
+        x_axis: &[([usize; 4], [f32; 4])],
+        y_axis: &[([usize; 4], [f32; 4])],
+    ) -> Option<Array3<f32>> {
+        torch_cubic_runs!(x_axis, y_axis => x_run, y_run);
+        let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
+        let (Some(source), CubicPath::Kept { stride: 2 }) = (tensor.as_slice(), path) else {
+            return None;
+        };
+        #[cfg(test)]
+        TOOK_AVX2.set(true);
+        Some(kept_stride2_body(
+            source,
+            tensor.dim(),
+            x_axis,
+            y_axis,
+            x_run.as_ref(),
+        ))
     }
 
     #[multiversion(targets("x86_64+avx2+fma"))]
@@ -8344,40 +8270,17 @@ mod cubic_avx2 {
         }
         #[cfg(all(target_feature = "avx2", target_feature = "fma"))]
         {
-            torch_cubic_runs!(x_axis, y_axis => x_run, y_run);
-            let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
-            let (Some(source), CubicPath::Kept { stride: 2 }) = (tensor.as_slice(), path) else {
-                return None;
-            };
-            #[cfg(test)]
-            TOOK_AVX2.set(true);
-            Some(kept_stride2_body(
-                source,
-                tensor.dim(),
-                x_axis,
-                y_axis,
-                x_run.as_ref(),
-            ))
+            // A build with AVX2 and FMA on for all of its code runs the
+            // unannotated default clone (`kernel_or_plain!` in `rgb_runs`
+            // explains why), so the base path compiled with those features
+            // takes the resize.
+            let _ = (tensor, x_axis, y_axis);
+            None
         }
         #[cfg(not(all(target_feature = "avx2", target_feature = "fma")))]
         {
             multiversion::target::match_target! {
-                "x86_64+avx2+fma" => {
-                    torch_cubic_runs!(x_axis, y_axis => x_run, y_run);
-                    let path = torch_cubic_path(x_axis, y_axis, x_run.as_ref(), y_run.as_ref());
-                    let (Some(source), CubicPath::Kept { stride: 2 }) = (tensor.as_slice(), path) else {
-                        return None;
-                    };
-                    #[cfg(test)]
-                    TOOK_AVX2.set(true);
-                    Some(kept_stride2_body(
-                        source,
-                        tensor.dim(),
-                        x_axis,
-                        y_axis,
-                        x_run.as_ref(),
-                    ))
-                }
+                "x86_64+avx2+fma" => kept_stride2(tensor, x_axis, y_axis),
                 _ => {
                     let _ = (tensor, x_axis, y_axis);
                     None
