@@ -4795,6 +4795,7 @@ impl ChatTemplateState {
                 || tool_use.thinking_mode_words != state.thinking_mode_words
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
+                || tool_use.thinking_mode_off != state.thinking_mode_off
             {
                 tracing::warn!(
                     default_thinking_toggle = ?state.thinking_toggle,
@@ -4809,6 +4810,8 @@ impl ChatTemplateState {
                     tool_use_think_in_prefill = tool_use.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
                     tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
+                    default_thinking_mode_off = ?state.thinking_mode_off,
+                    tool_use_thinking_mode_off = ?tool_use.thinking_mode_off,
                     "the named chat templates disagree on how a request is prepared; \
                      requests are prepared by the default template's answers"
                 );
@@ -4874,6 +4877,8 @@ impl ChatTemplateState {
                             tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
                             processor_prefill_opens_think_block =
                                 processor.prefill_opens_think_block,
+                            tool_use_thinking_mode_off = ?tool_use.thinking_mode_off,
+                            processor_thinking_mode_off = ?processor.thinking_mode_off,
                             tool_use_raw_tool_call_arguments = tool_use.raw_tool_call_arguments,
                             processor_raw_tool_call_arguments = processor.raw_tool_call_arguments,
                             "the checkpoint's processor chat template disagrees with its \
@@ -4922,6 +4927,8 @@ impl ChatTemplateState {
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
                     processor_prefill_opens_think_block = processor.prefill_opens_think_block,
+                    default_thinking_mode_off = ?state.thinking_mode_off,
+                    processor_thinking_mode_off = ?processor.thinking_mode_off,
                     default_raw_tool_call_arguments = state.raw_tool_call_arguments(),
                     processor_raw_tool_call_arguments = processor.raw_tool_call_arguments(),
                     "the checkpoint's processor chat template disagrees with the tokenizer's on \
@@ -4951,6 +4958,8 @@ impl ChatTemplateState {
             && other.thinking_mode_words == self.thinking_mode_words
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
+            // The engine is told the default template's off word.
+            && other.thinking_mode_off == self.thinking_mode_off
             // The answer the gateway reads: a named pair's comes from its
             // `tool_use` template (see [`Self::raw_tool_call_arguments`]).
             && other.raw_tool_call_arguments == self.raw_tool_call_arguments()
@@ -6133,13 +6142,27 @@ impl ChatTemplateState {
         if closes("disabled") {
             return None;
         }
-        words.into_iter().find(|word| closes(word))
+        // The gateway writes `enabled` for thinking on, so the off word is another.
+        words
+            .into_iter()
+            .find(|word| word != "enabled" && closes(word))
     }
 }
 
 /// The words a template compares `thinking_mode` with: the quoted text of
-/// each `thinking_mode == '…'` (or `"…"`), in the order they stand.
+/// each `thinking_mode == '…'` (or `"…"`), in the order they stand. A Jinja
+/// comment (`{# … #}`) compares nothing.
 fn compared_thinking_mode_words(template: &str) -> Vec<String> {
+    let mut code = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{#") {
+        code.push_str(&rest[..open]);
+        rest = rest[open..]
+            .find("#}")
+            .map_or("", |close| &rest[open + close + 2..]);
+    }
+    code.push_str(rest);
+    let template = code.as_str();
     template
         .match_indices("thinking_mode")
         .filter_map(|(at, name)| {
