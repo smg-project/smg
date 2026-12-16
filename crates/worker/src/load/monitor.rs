@@ -567,6 +567,9 @@ enum Confirmation {
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
+    /// A poll started before this push cannot supersede its liveness
+    /// verdict, even when the push's load row has since been replaced.
+    last_push_receipt: Option<Instant>,
     /// A failure already complete at this push cannot retire it.
     next_completion: u64,
     /// Minimum expected rank count, verified poll width, and monotonic barrier.
@@ -758,7 +761,7 @@ impl WidthAnchor {
         let full_listing = w.verified.is_some() && ranks == w.mask;
         let reset_width = w.complete || departed;
         if w.complete {
-            self.omitted_mask |= self.confirmed_mask & !w.mask;
+            self.omitted_mask |= (self.confirmed_mask | self.polled_mask) & !w.mask;
         }
         if !w.pinned {
             self.coverage.observe(w, ranks, reset_width, full_listing);
@@ -1068,6 +1071,7 @@ impl PushedFile {
             },
             width,
             pusher: Arc::clone(pusher),
+            last_push_receipt: None,
             next_completion: 0,
             samples: Vec::new(),
             series_held: false,
@@ -2064,6 +2068,7 @@ impl<G: Generation> WorkerMonitor<G> {
         report.timestamp.clear();
         file.refresh_verification();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
+        file.last_push_receipt = file.last_push_receipt.max(Some(received_at));
         let report = &file.report;
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
@@ -2462,8 +2467,9 @@ impl<G: Generation> WorkerMonitor<G> {
         // Decide all retirement cutoffs before splicing. Otherwise a
         // pre-change push can replace the poll's only live voter and
         // then be retired when the width evidence is applied.
-        let dropped_legacy_floor = confirming
-            && width.complete
+        // A racing omission may prevent membership confirmation even
+        // though the poll still clears a listed row's wider push floor.
+        let dropped_legacy_floor = clear_floor
             && !width.pinned
             && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
                 width.mask & rank_bit(row.dp_rank) != 0
@@ -2474,10 +2480,8 @@ impl<G: Generation> WorkerMonitor<G> {
                         .explicit_width
                         .is_some_and(|(n, at)| at >= asked && n >= s.width.pushed_floor())
             });
-        let remapped = confirming
-            && (replaces_member
-                || (omitted != 0 && anchor.conflict.is_some())
-                || dropped_legacy_floor);
+        let remapped = dropped_legacy_floor
+            || (confirming && (replaces_member || (omitted != 0 && anchor.conflict.is_some())));
         let added = if confirming {
             anchor.additions(width.mask)
         } else {
@@ -2990,7 +2994,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 continue;
             };
             // Replaying a push is no new evidence of engine progress.
-            if merged.pushed < load.loads.len() {
+            // A polled row from another rank does not override a newer
+            // worker-wide stall report received during the RPC.
+            if merged.pushed < load.loads.len()
+                && file
+                    .as_deref()
+                    .and_then(|f| f.last_push_receipt)
+                    .is_none_or(|at| at < asked)
+            {
                 let state = worker.runtime_state();
                 let waiting = load.total_waiting_reqs();
                 liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);

@@ -1066,27 +1066,46 @@ async fn rank_width_a_pre_shrink_legacy_reading_cannot_raise_capacity() {
 
 #[tokio::test]
 async fn rank_width_a_rejoining_legacy_rank_needs_a_new_reading() {
-    for legacy in [true, false] {
+    for (legacy, expanded) in [(true, false), (false, false), (false, true)] {
         let (monitor, w) = rank_monitor("grpc://rejoining-legacy:9000");
         let t = Instant::now();
         let at = |s| t + Duration::from_secs(s);
         let mut narrow = poll_with_slots(&[(0, 1000)], 1, 4);
         narrow.dp_rank_count_unverified = legacy;
-        polled_at(&monitor, &w, t, narrow.clone());
+        if expanded {
+            let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+            listing.dp_rank_count_unverified = true;
+            polled_at(&monitor, &w, t, listing);
+        } else {
+            polled_at(&monitor, &w, t, narrow.clone());
+        }
         narrow.dp_rank_count_unverified = false;
         let mut live = pushed(1);
         live.snapshot.max_running_requests = 4;
         let mut old = pushed(1);
-        old.age = Duration::from_secs(3);
+        old.age = if expanded {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(3)
+        };
         old.snapshot.max_running_requests = 16;
         let received = at(1) + Duration::from_millis(50);
         monitor.apply_pushed_load(&w, 0, &live, received);
         monitor.apply_pushed_load(&w, 1, &old, received);
         polled_between(&monitor, &w, (at(1), received), narrow);
-        assert_eq!(
-            monitor.poll_mode_for(&w, at(2), Duration::from_secs(10)),
-            PollMode::Fallback
-        );
+        let mode = monitor.poll_mode_for(&w, at(2), Duration::from_secs(10));
+        if expanded {
+            // The previous listing lets the merge retire the pre-shrink
+            // reading immediately, without a second poll.
+            let report = published_report(&monitor, w.url());
+            assert!(report.lists_every_rank());
+            assert_eq!(report.loads.len(), 1);
+            assert_eq!(report.loads[0].dp_rank, 0);
+            assert_eq!(w.max_running_requests(), Some(4));
+            assert_eq!(mode, PollMode::Suppressed);
+        } else {
+            assert_eq!(mode, PollMode::Fallback);
+        }
         polled_at(
             &monitor,
             &w,
@@ -1094,7 +1113,11 @@ async fn rank_width_a_rejoining_legacy_rank_needs_a_new_reading() {
             poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
         );
         assert_eq!(w.max_running_requests(), Some(8));
-        old.age = Duration::from_secs(4);
+        old.age = if expanded {
+            Duration::from_millis(2200)
+        } else {
+            Duration::from_secs(4)
+        };
         monitor.apply_pushed_load(&w, 1, &old, at(3));
         monitor.flush_pushed();
         assert_eq!(w.max_running_requests(), Some(8));
@@ -1183,4 +1206,70 @@ async fn rank_width_a_verified_shrink_dates_the_last_unverified_expansion() {
     monitor.flush_pushed();
     assert_eq!(w.max_running_requests(), Some(4));
     assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_a_legacy_omission_dates_a_confirmed_members_return() {
+    let (monitor, w) = rank_monitor("grpc://confirmed-rejoin:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let ranks = &[(0, 1000), (1, 1000)];
+    polled_at(&monitor, &w, t, poll_with_slots(ranks, 2, 16));
+    let mut narrow = poll_with_slots(&[(0, 1000)], 1, 4);
+    narrow.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(2), narrow);
+    polled_at(&monitor, &w, at(4), poll_with_slots(ranks, 2, 4));
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &row, at(5));
+    row.snapshot.max_running_requests = 16;
+    row.age = Duration::from_secs(4);
+    monitor.apply_pushed_load(&w, 1, &row, at(5));
+    monitor.flush_pushed();
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_an_expanding_poll_keeps_the_new_members_own_reading() {
+    let (monitor, w) = rank_monitor("grpc://racing-join:9000");
+    let t = Instant::now();
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let asked = t + Duration::from_secs(1);
+    let received = asked + Duration::from_millis(10);
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 1, &live, received);
+    polled_between(
+        &monitor,
+        &w,
+        (asked, received),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 1, &live, received + Duration::from_secs(1));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_mixed_poll_preserves_a_newer_engine_stall() {
+    let (monitor, w) = rank_monitor("grpc://mixed-veto:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(1));
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2), Duration::from_secs(10)),
+        PollMode::Fallback
+    );
+    let mut stalled = pushed(1);
+    stalled.engine_silence = Some(Duration::from_secs(5));
+    stalled.reports_every_step = true;
+    monitor.apply_pushed_load(&w, 0, &stalled, at(3));
+    assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+    let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    polled_between(&monitor, &w, (at(2), at(4)), full.clone());
+    assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+    polled_at(&monitor, &w, at(5), full);
+    assert_eq!(w.stall_reason(), None);
 }

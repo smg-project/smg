@@ -1058,7 +1058,7 @@ async fn rank_width_an_old_idle_measurement_cannot_replace_a_busy_poll() {
 
 #[tokio::test]
 async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
-    for conflict in [false, true] {
+    for (conflict, legacy) in [(false, false), (true, false), (false, true)] {
         let (registry, monitor) = build_monitor();
         let w: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://busy-swap:9000")
@@ -1075,8 +1075,14 @@ async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
         registry.register(Arc::clone(&w)).unwrap();
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
-        monitor.apply_pushed_load(&w, if conflict { 1 } else { 0 }, &rank_push(2, 4), t);
-        monitor.flush_pushed();
+        if legacy {
+            let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+            listing.dp_rank_count_unverified = true;
+            polled_at(&monitor, &w, t, listing);
+        } else {
+            monitor.apply_pushed_load(&w, if conflict { 1 } else { 0 }, &rank_push(2, 4), t);
+            monitor.flush_pushed();
+        }
         if conflict {
             polled_at(&monitor, &w, at(1000), poll_response(&[(0, 0)], 1, false));
         }
@@ -1114,4 +1120,40 @@ async fn rank_width_retired_receipt_cannot_move_verdict_time_backward() {
     busy.age = Duration::ZERO;
     monitor.apply_pushed_load(&w, 0, &busy, at(700));
     assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_an_omission_cannot_restore_a_retired_push_floor() {
+    let (monitor, w) = rank_monitor("grpc://omitted-floor:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(3, 4), t);
+    let mut old = pushed(1);
+    old.snapshot.max_running_requests = 16;
+    old.age = Duration::from_millis(500);
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &old, at(1030));
+    monitor.apply_pushed_load(&w, 1, &live, at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_with_slots(&[(0, 1000)], 1, 4),
+    );
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    // Newer than the previous push, but still before the shrink.
+    old.age = Duration::from_millis(1200);
+    monitor.apply_pushed_load(&w, 0, &old, at(2030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(2000), at(2040)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(
+        published_report(&monitor, w.url()).loads[0].max_running_requests,
+        4
+    );
 }
