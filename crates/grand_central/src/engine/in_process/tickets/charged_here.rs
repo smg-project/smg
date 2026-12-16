@@ -10,7 +10,7 @@ pub(super) struct Paid {
     /// The number of the spec whose limits charged the request ([`Ticket::under`]).
     pub(super) under: u64,
     pub(super) cached: u32,
-    held_blocks: u16,
+    pub(super) held_blocks: u16,
     gateway: GatewayId,
     /// The admission a waiting ticket stood in; `None` for a granted one, which stands under any.
     admission: Option<Arc<str>>,
@@ -33,18 +33,16 @@ impl Paid {
 
 /// The charges of the tickets the takes of the lead dropped, by number: those requests were
 /// charged on counters that outlive a take, so asked again they are charged no second time. An
-/// entry goes when its request is answered again, or at a take once the sweep would have ended
-/// its ticket ([`DISPATCH_TTL`]).
+/// entry goes when its gateway asks again, or when the sweep would have ended its ticket
+/// ([`DISPATCH_TTL`]).
 #[derive(Debug, Default)]
 pub(super) struct ChargedHere(FxHashMap<u64, Paid>);
 
 impl ChargedHere {
-    /// Drops the entries past their ticket's end, then adds the charge of each ticket on file
-    /// that the close did not end.
+    /// Adds the charge of each ticket on file that the close did not end, then drops the
+    /// entries past their ticket's end.
     #[cfg(any(test, feature = "controller"))]
     pub(super) fn keep(&mut self, tickets: &FxHashMap<u64, Ticket>, now: Instant) {
-        self.0
-            .retain(|_, paid| now.saturating_duration_since(paid.since) < DISPATCH_TTL);
         let paid = |(&id, ticket): (&u64, &Ticket)| {
             let admission = match ticket.stands {
                 Stands::Waiting => Some(Arc::clone(&ticket.admission)),
@@ -64,6 +62,32 @@ impl ChargedHere {
             Some((id, paid))
         };
         self.0.extend(tickets.iter().filter_map(paid));
+        self.expire(now);
+    }
+
+    /// Drops the entries whose ticket the sweep would have ended.
+    pub(super) fn expire(&mut self, now: Instant) {
+        self.0
+            .retain(|_, paid| now.saturating_duration_since(paid.since) < DISPATCH_TTL);
+    }
+
+    /// The gateway gave request `id` up: its charge is no one's to claim.
+    #[cfg(feature = "controller")]
+    pub(super) fn release(&mut self, id: u64, gateway: GatewayId) {
+        if self.0.get(&id).is_some_and(|paid| paid.gateway == gateway) {
+            self.0.remove(&id);
+        }
+    }
+
+    /// `gateway` holds nothing: the charges of its requests go.
+    #[cfg(any(test, feature = "controller"))]
+    pub(super) fn release_all(&mut self, gateway: GatewayId) {
+        self.0.retain(|_, paid| paid.gateway != gateway);
+    }
+
+    /// Whether `id` is an entry's number: no new ticket is filed under it.
+    pub(super) fn holds(&self, id: u64) -> bool {
+        self.0.contains_key(&id)
     }
 
     /// The number of the spec that charged request `id`, if its dropped ticket was `gateway`'s
@@ -88,13 +112,14 @@ impl ChargedHere {
         (paid.gateway == gateway && *paid.model == *model).then_some(paid.held_blocks)
     }
 
-    /// The charge of the request `asked` states, as [`Self::under`], leaving the record: the
-    /// request's answer carries it.
+    /// The charge of the request `asked` states, as [`Self::under`]. Its gateway's ask answers
+    /// the entry: it leaves whatever the ask states, and the answer carries the charge.
     pub(super) fn take(&mut self, id: u64, asked: &Asked<'_>) -> Option<Paid> {
-        if self.0.is_empty() {
+        if self.0.get(&id)?.gateway != asked.gateway {
             return None;
         }
-        self.under(id, asked.gateway, asked.admission, asked.model, asked.pools)?;
-        self.0.remove(&id)
+        let paid = self.0.remove(&id)?;
+        paid.is_of(asked.gateway, asked.admission, asked.model, asked.pools)
+            .then_some(paid)
     }
 }

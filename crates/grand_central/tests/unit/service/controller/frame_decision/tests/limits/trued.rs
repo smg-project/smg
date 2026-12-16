@@ -348,6 +348,45 @@ fn a_tickets_turn_settles_under_the_spec_that_issued_its_ticket() {
     assert_eq!([at_filing, at_end], [1, 0], "the word that takes alone");
 }
 
+/// Decides `frame` under the term the store stands at, as a gateway's ask after a take of the
+/// lead does.
+fn decided_now(bed: &Bed, frame: proto::DecideRequest) -> Decision {
+    let (store, objects) = bed;
+    let request = Checked::new(frame).expect("a frame the record holds");
+    let now = Instant::now();
+    let mut call = taken_at(&request, GATEWAY, (now, now), None);
+    call.term = store.term();
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let decided =
+        store.deciding(|world| decide(store, world, objects, &call, &mut frames, &loads, &own));
+    let (decision, _) = decided.expect("the engine decides");
+    let _unfiled = take_unfiled();
+    decision
+}
+
+/// A request is charged when it queues. Its ticket goes at the next take of the lead, and asked
+/// again with its number it stays held, charged no second time.
+#[test]
+fn a_held_request_asked_again_after_a_take_of_the_lead_is_charged_no_second_time() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    let _fitted = [1, 2].map(|id| leased(&bed, held_frame(id, 0, None), GATEWAY));
+    let waits = filed(&bed, held_frame(3, 40, None), GATEWAY).0;
+    let Decision::Queue(queue) = &waits else {
+        panic!("the load limit is full: {waits:?}");
+    };
+    about(spent_of(store, 0), 40.0);
+
+    assert!(taken(store, 3), "the log follows no term yet");
+    let again = decided_now(&bed, held_frame(3, 40, Some(queue.ticket)));
+    assert!(
+        matches!(&again, Decision::Queue(held) if held.ticket == queue.ticket),
+        "held under its number, not shed by its own charge: {again:?}"
+    );
+    about(spent_of(store, 0), 40.0);
+}
+
 #[test]
 fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]);

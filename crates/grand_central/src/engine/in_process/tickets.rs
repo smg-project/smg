@@ -2021,22 +2021,18 @@ impl File {
         self.tickets.iter().filter_map(theirs).collect()
     }
 
-    /// Removes each ticket of `gone` as given up ([`TicketEnd::Client`]), counted unless
-    /// `uncounted`: a booked turn is released, and each order a ticket left is woken.
+    /// Removes each ticket of `gone` as given up ([`TicketEnd::Client`]): a booked turn is
+    /// released, and each order a ticket left is woken.
     #[cfg(any(test, feature = "controller"))]
     fn leave_as_given_up<'a, R: Rooms>(
         &mut self,
         gone: Vec<u64>,
-        uncounted: bool,
         rooms: &'a R,
         now: Instant,
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         for id in gone {
-            if let Some((mut ticket, emptied)) = self.leave(id) {
-                if uncounted {
-                    ticket.counts = Counts::Nothing;
-                }
+            if let Some((ticket, emptied)) = self.leave(id) {
                 if let Some(seek) =
                     self.left(&ticket, emptied, (TicketEnd::Client, now), rooms, now)
                 {
@@ -2053,6 +2049,32 @@ impl File {
         // Drop candidates already turned or removed later in the same locked pass.
         deferred.retain(|DeferredSeek(id, _, _)| self.still_waiting(*id));
         deferred
+    }
+
+    /// Removes every ticket as given up and counts no end. The waiting ones are marked closed
+    /// first, so the orders empty in one pass ([`Self::keep_waiting`]) by each ticket's record,
+    /// and no order is woken for a turn no ticket is left to take.
+    #[cfg(any(test, feature = "controller"))]
+    fn leave_all<R: Rooms>(&mut self, rooms: &R, now: Instant) {
+        for ticket in self.tickets.values_mut() {
+            if ticket.stands == Stands::Waiting {
+                ticket.stands = Stands::Closed;
+            }
+        }
+        for held in self.held.values_mut() {
+            held.waiting = 0;
+        }
+        self.keep_waiting();
+        for (id, mut ticket) in std::mem::take(&mut self.tickets) {
+            if let (Some(place), Some(turned)) =
+                (ticket.place(id), self.turned.get(&ticket.gateway))
+            {
+                turned.left(place);
+            }
+            ticket.counts = Counts::Nothing;
+            self.left(&ticket, true, (TicketEnd::Client, now), rooms, now);
+            self.spare_waiters.keep(ticket.waiter);
+        }
     }
 
     /// A model's tickets share a plan. Its head supplies the pools for the
@@ -2349,7 +2371,8 @@ impl Tickets {
         // not hold.
         let older = |id: &u64| of_an_older_term(*id, asked.minted_under);
         let kept = asked.ticket.filter(older);
-        let kept = kept.filter(|id| !file.tickets.contains_key(id));
+        let kept =
+            kept.filter(|id| !file.tickets.contains_key(id) && !file.charged_here.holds(*id));
         let mut deferred_left = None;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
@@ -2510,9 +2533,10 @@ impl Tickets {
                 (admission, model)
             });
             // A request an earlier lead held keeps the charge it paid there.
-            let (under, charged_cached) = paid
-                .filter(|_| kept.is_some())
-                .map_or_else(|| (rooms.number(), 0), |paid| (paid.under, paid.cached));
+            let (under, charged_cached, held_blocks) = paid.filter(|_| kept.is_some()).map_or_else(
+                || (rooms.number(), 0, asked.held_blocks),
+                |paid| (paid.under, paid.cached, paid.held_blocks),
+            );
             let held = file.held.entry(Arc::clone(&admission)).or_default();
             held.waiting += 1;
             held.orders
@@ -2545,7 +2569,7 @@ impl Tickets {
                     under,
                     counts: Counts::End,
                     seek: Seek::Idle,
-                    held_blocks: asked.held_blocks,
+                    held_blocks,
                     charged_cached,
                     waiter,
                 },
@@ -3252,6 +3276,7 @@ impl Tickets {
                     deferred
                 })
             } else {
+                file.charged_here.release(id, by);
                 None
             }
         };
@@ -3290,7 +3315,8 @@ impl Tickets {
                 return false;
             }
             let gone = file.held_by(gateway);
-            let deferred = file.leave_as_given_up(gone, false, rooms, now);
+            file.charged_here.release_all(gateway);
+            let deferred = file.leave_as_given_up(gone, rooms, now);
             // The list goes last: a leaving ticket can give the next turn to another of the
             // gateway's tickets, which stays listed until it leaves too.
             file.turned.remove(&gateway);
@@ -3326,7 +3352,8 @@ impl Tickets {
             if replaced() {
                 return true;
             }
-            file.leave_as_given_up(gone, false, rooms, now)
+            file.charged_here.release_all(gateway);
+            file.leave_as_given_up(gone, rooms, now)
         };
         self.seek_all(deferred, now);
         true
@@ -3339,20 +3366,14 @@ impl Tickets {
     /// [`Self::let_go`].
     #[cfg(any(test, feature = "controller"))]
     pub(crate) fn lead_taken(&self, rooms: &impl Rooms, led: u64, now: Instant) -> bool {
-        let deferred = {
-            let mut locked = self.file.lock();
-            let file = &mut *locked;
-            if rooms.number() < file.under {
-                return false;
-            }
-            file.led = file.led.max(led);
-            file.charged_here.keep(&file.tickets, now);
-            let gone = file.tickets.keys().copied().collect();
-            let deferred = file.leave_as_given_up(gone, true, rooms, now);
-            file.keep_waiting();
-            deferred
-        };
-        self.seek_all(deferred, now);
+        let mut locked = self.file.lock();
+        let file = &mut *locked;
+        if rooms.number() < file.under {
+            return false;
+        }
+        file.led = file.led.max(led);
+        file.charged_here.keep(&file.tickets, now);
+        file.leave_all(rooms, now);
         true
     }
 
@@ -3522,6 +3543,7 @@ impl Tickets {
     pub(crate) fn sweep(&self, rooms: &impl Rooms, now: Instant) {
         let deferred = {
             let mut file = self.file.lock();
+            file.charged_here.expire(now);
             if file.tickets.is_empty() || rooms.number() < file.under {
                 return;
             }

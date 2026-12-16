@@ -271,3 +271,92 @@ fn a_take_of_the_lead_counts_no_end_of_the_tickets_it_drops() {
 
     assert!(ended(spec.pool()).is_empty());
 }
+
+/// A dropped ticket's charge ends when the sweep would have ended its ticket, whether the sweep
+/// runs after the take or the take comes that late.
+#[test]
+fn a_charge_of_a_dropped_ticket_ends_when_the_sweep_would_have_ended_its_ticket() {
+    let ended = |now: Instant| now + TERMS.queue_timeout + DISPATCH_TTL;
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert!(tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+    tickets.sweep(&spec, ended(now));
+    assert!(!tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), ended(now)));
+    assert!(!tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+}
+
+/// Another gateway stating a dropped ticket's number is a new arrival under a number of its own:
+/// the number and the charge stay the first gateway's.
+#[test]
+fn a_gateway_stating_the_number_of_a_dropped_ticket_of_another_is_given_a_new_number() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), now));
+
+    let stated = Asked {
+        ticket: Some(id),
+        ..under(3, SOUTH, 2)
+    };
+    assert_ne!(held(tickets.admit(&stated, spec.pool(), &spec, now)), id);
+    assert!(tickets.own_for(id, NORTH, ADMISSION, MODEL, 1));
+}
+
+/// A request asked again keeps the count of held blocks its dropped ticket kept, though the ask
+/// takes no estimate.
+#[test]
+fn a_ticket_of_an_earlier_lead_asked_again_keeps_its_count_of_held_blocks() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let first = Asked {
+        held_blocks: 5,
+        ..under(1, NORTH, 1)
+    };
+    let id = held(tickets.admit(&first, spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), now));
+
+    let again = Asked {
+        ticket: Some(id),
+        ..under(3, NORTH, 1)
+    };
+    assert_eq!(held(tickets.admit(&again, spec.pool(), &spec, now)), id);
+    assert_eq!(tickets.held_blocks(id, NORTH, MODEL), Some(5));
+}
+
+/// A take wakes no order: with every ticket going, no turn is looked for.
+#[test]
+fn a_take_of_the_lead_looks_for_no_turn() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    for seed in 1..=3 {
+        held(tickets.admit(&under(1, NORTH, seed), spec.pool(), &spec, now));
+    }
+    spec.pool().free.set(1);
+    spec.pool().looks.set(0);
+
+    assert!(tickets.lead_taken(&spec, led(3), now));
+    assert_eq!(spec.pool().looks.get(), 0);
+}
+
+/// What a request paid is no one's once its gateway gives the request up or lets go: a later ask
+/// of that number is a new arrival, charged as one. Another gateway's release leaves it.
+#[cfg(feature = "controller")]
+#[test]
+fn a_charge_of_a_dropped_ticket_goes_when_its_gateway_gives_it_up_or_lets_go() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let given_up = held(tickets.admit(&under(1, NORTH, 1), spec.pool(), &spec, now));
+    let kept = held(tickets.admit(&under(1, NORTH, 2), spec.pool(), &spec, now));
+    let theirs = held(tickets.admit(&under(1, SOUTH, 3), spec.pool(), &spec, now));
+    assert!(tickets.lead_taken(&spec, led(3), now));
+
+    assert!(tickets.give_up_of(SOUTH, given_up, &spec, now));
+    assert!(tickets.own_for(given_up, NORTH, ADMISSION, MODEL, 1));
+    assert!(tickets.give_up_of(NORTH, given_up, &spec, now));
+    assert!(!tickets.own_for(given_up, NORTH, ADMISSION, MODEL, 1));
+
+    assert!(tickets.let_go(NORTH, &spec, now));
+    assert!(!tickets.own_for(kept, NORTH, ADMISSION, MODEL, 1));
+    assert!(tickets.own_for(theirs, SOUTH, ADMISSION, MODEL, 1));
+}
