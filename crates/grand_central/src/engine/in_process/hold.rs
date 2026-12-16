@@ -1018,14 +1018,18 @@ fn filed<'m>(
     match own.tickets.admit(&asked, room, own.document, now) {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
-        tickets::Admitted::Arrived { booked, returned } => {
+        tickets::Admitted::Arrived {
+            booked,
+            returned,
+            starved,
+        } => {
             // Under entries that may put a placed request out, an arrival that passes here with its
             // part booked, having not fit at the step, is offered to the list as one that fits at the
             // step is ([`offered`]).
             if booked.is_some() && room.hold().entries.puts_out() {
                 offered(
                     room,
-                    asker.ticket.is_none() || returned,
+                    asker.ticket.is_none() || (returned && !starved),
                     (part, booked_on),
                     facts,
                 );
@@ -1111,9 +1115,9 @@ fn filed<'m>(
 /// Offers to the list, under its own seed, an arrival that passed at the file with its part booked
 /// under entries that may put a placed request out (`can_preempt`), having not fit at the step, as
 /// [`under_right`] offers one that fits there. It offers only one that states no ticket, or whose
-/// ticket a take of the lead dropped here (`unlisted`), and whose part weighs on a load limit
-/// ([`LoadLimits::prices_sends`]); a part that weighs on none is no booking ([`passed`]). Cold:
-/// only the arrived arm of [`filed`] calls it.
+/// ticket a take of the lead dropped here with no starved turn (`unlisted`), and whose part weighs
+/// on a load limit ([`LoadLimits::prices_sends`]); a part that weighs on none is no booking
+/// ([`passed`]). Cold: only the arrived arm of [`filed`] calls it.
 #[cold]
 #[inline(never)]
 fn offered(

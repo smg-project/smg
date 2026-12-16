@@ -476,6 +476,7 @@ fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     assert_eq!(spec.pool().booked.get(), 1);
@@ -542,6 +543,7 @@ fn a_new_arrival_passes_no_ticket_ahead_of_it() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     assert!(spec.pool().waits.get(), "tickets still wait");
@@ -652,6 +654,7 @@ fn a_waiting_ticket_stated_under_another_model_is_given_up() {
     let passes = Admitted::Arrived {
         booked: Some((PART, 1)),
         returned: false,
+        starved: false,
     };
     assert_eq!(fits, passes, "no ticket stands ahead in its order");
 }
@@ -673,6 +676,7 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     let refused = tickets.admit(&unheld(2), spec.pool(), &spec, now);
@@ -848,6 +852,7 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     let turned = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
@@ -878,6 +883,7 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     assert_eq!(tickets.close(&spec, now), None);
@@ -902,6 +908,7 @@ fn a_pool_with_no_worker_gives_every_ticket_its_turn() {
         Admitted::Arrived {
             booked: None,
             returned: false,
+            starved: false,
         }
     );
 }
@@ -926,6 +933,7 @@ fn one_models_tickets_stop_no_other_models() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     wake(&tickets, ADMISSION, other, room, now);
@@ -987,6 +995,7 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     let turned = held(tickets.admit(&asked(-10, 1), before.pool(), &before, now));

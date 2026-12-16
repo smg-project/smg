@@ -120,6 +120,7 @@ fn an_older_terms_ticket_passes_no_ticket_ahead_of_its_number() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         },
         "ahead of every ticket that waits"
     );

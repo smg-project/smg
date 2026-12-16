@@ -163,6 +163,7 @@ fn a_starved_ticket_goes_ahead_of_an_arrival_of_a_higher_band() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     assert_eq!(stands(&tickets, low), None, "not starved yet");
@@ -195,6 +196,7 @@ fn an_arrival_passes_with_the_room_a_starved_turn_left() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         },
         "room is left, and nobody waits"
     );
@@ -546,6 +548,7 @@ fn an_arrival_lent_a_later_document_tries_no_starved_ticket() {
         Admitted::Arrived {
             booked: Some((PART, 1)),
             returned: false,
+            starved: false,
         }
     );
     assert_eq!(stands(&tickets, low), None, "the file heard no apply yet");
