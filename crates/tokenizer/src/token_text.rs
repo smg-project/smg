@@ -2360,6 +2360,44 @@ pub(crate) mod tests {
         assert!(big_out.bytes().all(|b| b == b'x'));
     }
 
+    /// When only an entry's `first` span spills to `overflow` while its `later`
+    /// span still fits the inline bounds (WordPiece prefix `##`, token `###` at
+    /// offset zero with `max_end = 1`: `first` is `###` at `0..3` and `later`
+    /// is `#` at `0..1`), `pack_later` must still force `later` onto an
+    /// `*_OVERFLOW` flag so `step_texts` never reads the `first` overflow
+    /// sentinel as an inline span.
+    #[test]
+    fn first_only_overflow_keeps_later_off_the_fast_path() {
+        let mut vocab = Vocab::default();
+        vocab.insert("###".to_owned(), 0);
+        vocab.insert("[UNK]".to_owned(), 1);
+        vocab.insert("hello".to_owned(), 2);
+        let model = WordPiece::builder()
+            .vocab(vocab)
+            .unk_token("[UNK]".to_owned())
+            .continuing_subword_prefix("##".to_owned())
+            .build()
+            .expect("wordpiece");
+        let mut hf = HfTokenizer::new(model);
+        hf.with_decoder(Some(WordPieceDecoder::new("##".to_owned(), true)));
+
+        // At offset 0, id 0 has `first = "###"` (0..3 > max_end=1) and
+        // `later = "#"` (0..1 <= max_end=1, len=1 <= MAX_LATER_LEN).
+        let table = TokenTextTable::build_with_limits(&hf, 1, MAX_LATER_LEN).expect("table");
+        assert_eq!(table.first[0].0, u32::MAX, "id 0 first span must spill");
+        assert_eq!(
+            table.later[0].flag(),
+            TEXT_OVERFLOW,
+            "id 0 later must spill whenever first spilled"
+        );
+        assert!(
+            table.step_texts(0, false).is_none(),
+            "step_texts must decline an entry whose first span spilled"
+        );
+        assert_eq!(table.render(&[0], false), "###");
+        assert_eq!(table.render(&[2, 0], false), "hello#");
+    }
+
     /// Default [`IncrementalDecoder::seed`] resets the decoder when stepping an
     /// id returns an error, so an immediate `finish_into` emits nothing and
     /// subsequent steps behave as a fresh stream.
