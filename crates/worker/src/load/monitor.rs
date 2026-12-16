@@ -2489,12 +2489,31 @@ impl<G: Generation> WorkerMonitor<G> {
                         && sample.pushed_sample_at.is_none_or(|at| at < received))
                         || sample.pushed_sample_at.is_some_and(|at| {
                             anchor.retired(*rank, at)
-                                || ((at < asked || sample.rejected) && dated & rank_bit(*rank) != 0)
+                                || ((at < pressure_cutoff || sample.rejected)
+                                    && dated & rank_bit(*rank) != 0)
                         })
                 });
             if !sample.keeps_rank(version, newer && !obsolete) {
                 if let Some(i) = slot {
                     let polled_row = &mut load.loads[i];
+                    // A surviving engine can state a current limit while a
+                    // swap is in flight. Its pressure still has to postdate
+                    // the reply before it may replace the poll's reading.
+                    if newer
+                        && obsolete
+                        && !sample.rejected
+                        && sample.belongs_to(version)
+                        && !row.is_placeholder
+                        && !polled_row.is_placeholder
+                        && row.max_running_requests > 0
+                        && sample.pushed_sample_at.is_some_and(|at| {
+                            at >= asked
+                                && at < pressure_cutoff
+                                && sample.advertised == Some((poll_target, at))
+                        })
+                    {
+                        polled_row.max_running_requests = row.max_running_requests;
+                    }
                     // A zero-age push during the RPC can postdate the
                     // poll snapshot despite its transport margin. Keep
                     // request counts together and use the polled limits.
@@ -2592,6 +2611,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 sample.width = RowWidth::Unknown(retained);
             }
             if let Some(i) = slot {
+                // Splicing a live row must not let an older placeholder
+                // erase a measurement that the poll also confirmed.
+                if !stale && sample.belongs_to(version) && !load.loads[i].is_placeholder {
+                    sample.poll_receipt = sample.poll_receipt.max(Some(received));
+                }
                 load.loads[i].clone_from(row);
             } else {
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
