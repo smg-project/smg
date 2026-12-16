@@ -9,7 +9,9 @@
 use std::path::Path;
 
 use crate::{
-    chat_template::{ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState},
+    chat_template::{
+        render_instant, ChatTemplateContentFormat, ChatTemplateParams, ChatTemplateState,
+    },
     encoders::glm53,
     traits::{MediaHandling, SpecialTokens},
 };
@@ -82,15 +84,32 @@ impl Checkpoint {
 /// They render without tools, with an empty tools list and with one tool:
 /// a declared list selects the template a request with tools renders
 /// through, and only a nonempty one reaches a template's branch for them.
+/// A tool message answers an assistant's call by its id, as in a request.
 fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &SpecialTokens) -> bool {
     let one_tool = [serde_json::json!({"type": "function", "function": {
         "name": "probe", "description": "A probe.",
-        "parameters": {"type": "object", "properties": {}}
+        "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}}
     }})];
+    // A tool message answers the assistant's call, whose arguments reach the
+    // template as the gateway hands them over (as text, or parsed).
+    let arguments = serde_json::json!({"probe": "probe"});
+    let arguments = if template.raw_tool_call_arguments() {
+        serde_json::Value::String(arguments.to_string())
+    } else {
+        arguments
+    };
+    let call = serde_json::json!({"role": "assistant", "content": "", "tool_calls": [{
+        "id": "call_0", "type": "function",
+        "function": {"name": "probe", "arguments": arguments},
+    }]});
+    // One instant for every render: a template that writes the time
+    // (`strftime_now`) must not tell two renders apart by the clock alone.
+    let now = render_instant();
     for tools in [None, Some(&[][..]), Some(&one_tool[..])] {
         let params = || ChatTemplateParams {
             tools,
             special_tokens: Some(special_tokens),
+            now: Some(now),
             ..Default::default()
         };
         for modality in ["image", "video", "audio"] {
@@ -99,13 +118,22 @@ fn renders_media_reminders(template: &ChatTemplateState, special_tokens: &Specia
                  have multi-modal input ability. Try different methods.</reminder>after"
             );
             for role in ["user", "tool"] {
-                let media = [serde_json::json!({"role": role, "content": [
+                let conversation = |content: serde_json::Value| match role {
+                    "tool" => vec![
+                        call.clone(),
+                        serde_json::json!({
+                            "role": "tool", "tool_call_id": "call_0", "content": content
+                        }),
+                    ],
+                    _ => vec![serde_json::json!({"role": role, "content": content})],
+                };
+                let media = conversation(serde_json::json!([
                     {"type": "text", "text": "before"}, {"type": modality},
                     {"type": "text", "text": "after"}
-                ]})];
-                let text = [serde_json::json!({"role": role, "content": [
+                ]));
+                let text = conversation(serde_json::json!([
                     {"type": "text", "text": visible_text}
-                ]})];
+                ]));
                 let actual = template.apply(&media, params());
                 let expected = template.apply(&text, params());
                 if !matches!((actual, expected), (Ok(actual), Ok(expected))
@@ -274,8 +302,9 @@ mod tests {
 
     /// The probes render as a request does: a request with tools declares a
     /// nonempty list, which a template's branch for declared tools reads
-    /// where an empty one is falsy, and every render has the tokenizer's
-    /// special tokens.
+    /// where an empty one is falsy; a tool message answers the assistant's
+    /// call by its id; and every render has the tokenizer's special tokens
+    /// and one instant for both renders compared.
     #[test]
     fn media_probes_render_with_tools_and_special_tokens_as_a_request_does() {
         use MediaHandling::{Preprocess, TemplateText};
@@ -319,6 +348,21 @@ mod tests {
         assert_eq!(
             Checkpoint::Text.media_handling(&template(needs_bos, "true"), &none),
             Preprocess
+        );
+        // A tools branch that checks each tool message answers a call.
+        let checks_calls = "{% if tools %}{% for m in messages %}\
+                            {% if m['role'] == 'tool' and m['tool_call_id'] is not defined %}\
+                            {{ raise_exception('a tool message without tool_call_id') }}\
+                            {% endif %}{% endfor %}{% endif %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(checks_calls, "true"), &none),
+            TemplateText
+        );
+        // A tools branch that writes the time.
+        let writes_time = "{% if tools %}{{ strftime_now('%s.%f') }}{% endif %}";
+        assert_eq!(
+            Checkpoint::Text.media_handling(&template(writes_time, "true"), &none),
+            TemplateText
         );
     }
 

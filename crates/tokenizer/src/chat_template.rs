@@ -3567,7 +3567,7 @@ fn strftime(
 /// `SOURCE_DATE_EPOCH` (seconds since the Unix epoch, the reproducible-builds
 /// convention), that instant in local time, read once, so a prompt that writes
 /// the date can be reproduced on another day.
-fn render_instant() -> DateTime<FixedOffset> {
+pub(crate) fn render_instant() -> DateTime<FixedOffset> {
     static SOURCE_DATE_EPOCH: OnceLock<Option<DateTime<FixedOffset>>> = OnceLock::new();
     SOURCE_DATE_EPOCH
         .get_or_init(|| {
