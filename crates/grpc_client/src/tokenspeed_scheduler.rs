@@ -483,7 +483,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             num_total_reqs: load.num_total_reqs,
             num_used_tokens: load.num_used_tokens,
             max_total_num_tokens: load.max_total_num_tokens,
-            token_usage: load.token_usage,
+            token_usage: Some(load.token_usage),
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load.num_resident_tokens,
             gen_throughput: load.gen_throughput,

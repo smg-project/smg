@@ -1204,7 +1204,7 @@ fn the_stages_costs_are_the_formulas_over_drawn_fleets() {
                 } else {
                     mean
                 };
-                ll.wait_of(report, ll.owed_work(report, work), drain)
+                ll.wait_of(report, ll.owed_work(report, work, false), drain)
             })
         };
         let reported: Vec<Option<f32>> = pool.iter().map(cost).collect();
@@ -1397,5 +1397,129 @@ fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
     assert!(
         scores[1] > scores[0],
         "light single worker must beat busy single worker despite lower gen_throughput: {scores:?}"
+    );
+}
+
+/// Decode `LeastLoad` floors running work at `active_kv_tokens`, scales drain
+/// rate by `dp_ranks / attn_dp_width` (and `pinned_attn_dp_width` when
+/// unreported), falls back uniformly beside ratio-only peers across `score`
+/// and `score_front`, and isolates `active_kv_invalid` rows.
+#[test]
+fn decode_prices_active_kv_scales_dp_drain_and_isolates_invalid_or_ratio_only_rows() {
+    let ll = LeastLoad::new(0.15, 1_024, 2_000.0);
+    let facts = RequestFacts::default();
+    let decode_row = |running, active_kv, permille, dp_ranks, attn_dp_width| LoadRow {
+        running,
+        active_kv_tokens: active_kv,
+        active_kv_tokens_counted: true,
+        kv_usage_permille: permille,
+        active_kv_permille: permille,
+        dp_ranks,
+        attn_dp_width,
+        ..LoadRow::default()
+    };
+    let decode_cand = |id: u32, in_flight: u32, row: Option<LoadRow>, pinned_adp: u16| {
+        let mut c = candidate(id, in_flight);
+        c.role = Role::Decode;
+        c.pinned_attn_dp_width = pinned_adp;
+        c.load = row;
+        c.load_sampled_at_micros = 1_000;
+        c
+    };
+
+    // 1 long-context request (90k active KV) loses to 10 short requests (10 * 1024 > 5k KV).
+    let long_kv = decode_cand(0, 1, Some(decode_row(1, 90_000, 450, 1, 1)), 1);
+    let short_many = decode_cand(1, 10, Some(decode_row(10, 5_000, 25, 1, 1)), 1);
+    let mut scores = [0.0f32; 2];
+    ll.score(&facts, &[long_kv, short_many], &kept(2), &mut scores);
+    assert!(
+        scores[1] > scores[0],
+        "short_many must beat long_kv: {scores:?}"
+    );
+
+    // Ratio-only decode peer triggers uniform `running * p̄` fallback in `score` and `score_front`.
+    let mut ratio_row = decode_row(20, 0, 500, 1, 1);
+    ratio_row.active_kv_tokens_counted = false;
+    let mixed = [long_kv, short_many, decode_cand(2, 20, Some(ratio_row), 1)];
+    let mut mixed_scores = [0.0f32; 3];
+    ll.score(&facts, &mixed, &kept(3), &mut mixed_scores);
+    assert!(mixed_scores[0] > mixed_scores[1], "{mixed_scores:?}");
+    let mut front_scores = [0.0f32; 2];
+    let (_, front_word) = ll.score_front(&facts, &mixed, &kept(3), &[0, 1], &mut front_scores);
+    assert_eq!(front_word, ScoreFront::Unsaid);
+    assert!(front_scores[0] > front_scores[1], "{front_scores:?}");
+
+    // `active_kv_invalid` (NaN pressure) answers `ScoreFront::Whole` without disabling peers.
+    let invalid = decode_cand(
+        2,
+        1,
+        Some(LoadRow {
+            running: 1,
+            active_kv_invalid: true,
+            ..LoadRow::default()
+        }),
+        1,
+    );
+    let nan_pool = [long_kv, short_many, invalid];
+    let mut nan_scores = [0.0f32; 3];
+    ll.score(&facts, &nan_pool, &kept(3), &mut nan_scores);
+    assert!(nan_scores[1] > nan_scores[0], "{nan_scores:?}");
+    assert_eq!(
+        ll.score_front(&facts, &nan_pool, &kept(3), &[1, 2], &mut [0.0; 2])
+            .1,
+        ScoreFront::Whole
+    );
+
+    // DP=2 (4k tok/s), rank-pinned reported (500 tok/s), and missing pinned (`pinned_attn_dp_width=4`).
+    let dp_pool = [
+        decode_cand(0, 2, Some(decode_row(2, 40_000, 0, 2, 1)), 1),
+        decode_cand(1, 1, Some(decode_row(1, 5_000, 0, 1, 4)), 4),
+        decode_cand(2, 1, None, 4),
+    ];
+    let mut dp_scores = [0.0f32; 3];
+    ll.score(&facts, &dp_pool, &kept(3), &mut dp_scores);
+    assert_eq!((dp_scores[0], dp_scores[1], dp_scores[2]), (1.0, 1.0, 0.0));
+
+    // Idle rank with 70% retained prefix cache (`active_kv_permille = 0`) scores 0.0s wait and wins.
+    let mut idle_row = decode_row(0, 0, 0, 1, 1);
+    idle_row.kv_usage_permille = 700;
+    assert_eq!(
+        ll.wait_of(
+            &idle_row,
+            ll.owed_work(&idle_row, 0.0, true),
+            ll.decode_drain_rate(&idle_row)
+        ),
+        0.0
+    );
+    let mut idle_scores = [0.0f32; 2];
+    ll.score(
+        &facts,
+        &[
+            decode_cand(0, 0, Some(idle_row), 1),
+            decode_cand(1, 1, Some(decode_row(1, 10_000, 100, 1, 1)), 1),
+        ],
+        &kept(2),
+        &mut idle_scores,
+    );
+    assert_eq!((idle_scores[0], idle_scores[1]), (1.0, 0.0));
+
+    // Mixed-rank `[0.9, absent]` (2 ranks, active KV uncounted) measures 900 permille,
+    // not 450, so single-rank 600 permille wins under the shared pressure barrier.
+    let mut mixed_built = decode_row(2, 0, 900, 2, 1);
+    mixed_built.active_kv_tokens_counted = false;
+    let single_60 = decode_row(1, 60_000, 600, 1, 1);
+    let mut mixed_pressure_scores = [0.0f32; 2];
+    ll.score(
+        &facts,
+        &[
+            decode_cand(0, 2, Some(mixed_built), 1),
+            decode_cand(1, 1, Some(single_60), 1),
+        ],
+        &kept(2),
+        &mut mixed_pressure_scores,
+    );
+    assert!(
+        mixed_pressure_scores[0] < mixed_pressure_scores[1],
+        "single-rank 0.6 must beat [0.9, absent]: {mixed_pressure_scores:?}"
     );
 }

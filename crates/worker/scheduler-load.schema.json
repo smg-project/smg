@@ -56,9 +56,11 @@
     },
     "token_usage": {
       "description": "Token usage ratio (0.0–1.0).",
-      "type": "number",
-      "format": "double",
-      "default": 0.0
+      "type": [
+        "number",
+        "null"
+      ],
+      "format": "double"
     },
     "active_token_usage": {
       "description": "Non-evictable KV occupancy, excluding retained, reclaimable prefix cache.\nOlder backends omit this; pressure then uses their legacy token usage.",

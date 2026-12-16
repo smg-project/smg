@@ -116,7 +116,7 @@ impl PushedRecord {
 
     /// The record with `usage` as its KV usage.
     pub(super) fn token_usage(mut self, usage: f64) -> Self {
-        self.snapshot.token_usage = usage;
+        self.snapshot.token_usage = Some(usage);
         self.snapshot.utilization = usage;
         self
     }
@@ -370,7 +370,7 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
         ),
         (0, 7, 2, 3_000, 9, 64)
     );
-    assert!((rank0.token_usage - 0.4).abs() < f64::EPSILON);
+    assert_eq!(rank0.token_usage, Some(0.4));
     assert!((rank0.gen_throughput - 900.0).abs() < f64::EPSILON);
     let sampled_at = report.sampled_at.expect("sampled_at");
     assert_eq!(

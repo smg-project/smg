@@ -89,7 +89,7 @@ fn wire(report: Report) -> WorkerLoadResponse {
             num_running_reqs: count(report.running),
             num_waiting_reqs: count(report.queued),
             num_waiting_uncached_tokens: count(report.waiting_tokens),
-            token_usage: f64::from(report.kv_usage_permille) / 1000.0,
+            token_usage: Some(f64::from(report.kv_usage_permille) / 1000.0),
             gen_throughput: f64::from(report.throughput),
             num_resident_tokens: report.resident_tokens.map(i64::from),
             ..SchedulerLoadSnapshot::default()

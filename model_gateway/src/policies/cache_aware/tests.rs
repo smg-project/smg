@@ -326,7 +326,7 @@ fn waiting_load(waiting_uncached: i32) -> WorkerLoadResponse {
 fn kv_load(token_usage: f64) -> WorkerLoadResponse {
     WorkerLoadResponse {
         loads: vec![SchedulerLoadSnapshot {
-            token_usage,
+            token_usage: Some(token_usage),
             ..Default::default()
         }],
         ..Default::default()
@@ -346,7 +346,7 @@ fn expected_wait_load(
         loads: vec![SchedulerLoadSnapshot {
             num_running_reqs: 1,
             num_waiting_uncached_tokens: queued_tokens,
-            token_usage,
+            token_usage: Some(token_usage),
             gen_throughput,
             ..Default::default()
         }],

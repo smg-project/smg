@@ -107,7 +107,7 @@ fn answer(ranks: u16, figures: &[Option<Figures>]) -> WorkerLoadResponse {
                 dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
                 num_waiting_reqs: i32::try_from(figures.waiting)
                     .expect("a recorded count fits the report's field"),
-                token_usage: figures.usage,
+                token_usage: Some(figures.usage),
                 active_token_usage: figures.active,
                 ..SchedulerLoadSnapshot::default()
             })

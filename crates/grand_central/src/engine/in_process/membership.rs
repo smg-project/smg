@@ -36,7 +36,7 @@ use std::{
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
-    identity::basic::Worker,
+    identity::{basic::Worker, metadata::DecodeLoadOptions},
     registry::{
         event::WorkerEvent, worker_model_ids, Generation, WorkerId as ObjectId, WorkerRegistry,
     },
@@ -211,6 +211,8 @@ pub(super) struct Joined {
     /// How many ranks the worker object stands for ([`stated_ranks`]): a report of several
     /// rows is told its named values where it lists that many.
     pub(super) ranks: usize,
+    /// Per-worker decode load-row conversion options.
+    pub(super) load_options: DecodeLoadOptions,
     /// The samples of the last report the stages were told for this
     /// record ([`report_samples`](crate::load::load_report::report_samples)):
     /// none until its first.
@@ -219,12 +221,14 @@ pub(super) struct Joined {
 
 impl Joined {
     fn of(worker: &dyn Worker) -> Self {
-        let spec = &worker.metadata().spec;
+        let metadata = worker.metadata();
+        let spec = &metadata.spec;
         Self {
             address: worker.url().into(),
             role: stated_role(spec),
             dp_rank: stated_rank(spec),
             ranks: stated_ranks(spec),
+            load_options: metadata.decode_load_options(),
             told: RefCell::default(),
         }
     }

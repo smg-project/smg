@@ -97,7 +97,7 @@ pub(super) fn vllm(text: &str) -> Option<SchedulerLoadSnapshot> {
     Some(SchedulerLoadSnapshot {
         num_running_reqs: m.sum("vllm:num_requests_running") as i32,
         num_waiting_reqs: m.sum("vllm:num_requests_waiting") as i32,
-        token_usage: m.mean(kv_usage),
+        token_usage: Some(m.mean(kv_usage)),
         cache_hit_rate: m.mean("vllm:gpu_prefix_cache_hit_rate"),
         ..Default::default()
     })
@@ -115,7 +115,7 @@ pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
     Some(SchedulerLoadSnapshot {
         num_running_reqs: m.sum(&format!("{prefix}num_running_reqs")) as i32,
         num_waiting_reqs: m.sum(&format!("{prefix}num_queue_reqs")) as i32,
-        token_usage: m.mean(&format!("{prefix}token_usage")),
+        token_usage: Some(m.mean(&format!("{prefix}token_usage"))),
         gen_throughput: m.mean(&format!("{prefix}gen_throughput")),
         cache_hit_rate: m.mean(&format!("{prefix}cache_hit_rate")),
         utilization: m.mean(&format!("{prefix}utilization")),
@@ -214,13 +214,13 @@ sglang:utilization{model="llama"} 0.9
         // `kv_cache_usage_perc`; the reader accepts either name.
         let v1 = "vllm:kv_cache_usage_perc{model_name=\"llama\"} 0.6\n";
         let snap = vllm(v1).expect("the v1 gauge name is accepted");
-        assert_eq!(snap.token_usage, 0.6);
+        assert_eq!(snap.token_usage, Some(0.6));
     }
 
     #[test]
     fn the_token_usage_table_maps_the_gauges_onto_the_snapshot() {
         let snap = sglang(TOKEN_USAGE_GAUGES).expect("the KV-usage gauge is present");
-        assert_eq!(snap.token_usage, 0.42);
+        assert_eq!(snap.token_usage, Some(0.42));
         assert_eq!(snap.num_running_reqs, 2);
         assert_eq!(snap.num_waiting_reqs, 4);
         assert_eq!(snap.utilization, 0.9);
@@ -233,7 +233,7 @@ sglang:utilization{model="llama"} 0.9
                     sglang_num_running_reqs{model=\"llama\"} 7\n\
                     sglang_num_queue_reqs{model=\"llama\"} 1\n";
         let snap = sglang(v054).expect("the underscore prefix is accepted");
-        assert_eq!(snap.token_usage, 0.5);
+        assert_eq!(snap.token_usage, Some(0.5));
         assert_eq!(snap.num_running_reqs, 7);
         assert_eq!(snap.num_waiting_reqs, 1);
     }

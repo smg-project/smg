@@ -93,6 +93,7 @@ impl From<&sglang_proto::SchedulerLoad> for common::EngineLoad {
         Self {
             values: load.values.clone(),
             prefill_throughput: load.prefill_throughput,
+            active_token_usage: load.active_token_usage,
             cache_hit_rate: Some(load.cache_hit_rate),
             num_used_tokens: Some(load.num_used_tokens),
             max_total_num_tokens: Some(load.max_total_num_tokens),
@@ -428,6 +429,7 @@ mod tests {
             num_used_tokens: 12_000,
             max_total_num_tokens: 64_000,
             token_usage: 0.1875,
+            active_token_usage: Some(0.125),
             gen_throughput: 1_500.5,
             cache_hit_rate: 0.42,
             utilization: 0.1875,
@@ -490,6 +492,19 @@ mod tests {
             format!("{polled:?}"),
             format!("{:?}", pushed(&record, rank.dp_rank))
         );
+
+        for active in [Some(0.0), Some(0.25), None] {
+            let mut rank = sglang_rank();
+            rank.active_token_usage = active;
+            let mut record = common::EngineLoad::from(&rank);
+            assert_eq!(SchedulerLoadSnapshot::from(rank).active_token_usage, active);
+            assert_eq!(record.active_token_usage, active);
+            core_only(&mut record);
+            assert_eq!(
+                SchedulerLoadSnapshot::from(&record).active_token_usage,
+                active
+            );
+        }
     }
 
     #[test]

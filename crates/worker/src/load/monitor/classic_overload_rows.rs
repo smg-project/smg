@@ -177,7 +177,7 @@ fn answer(ranks: usize, figures: &[Option<Figures>]) -> WorkerLoadResponse {
             figures.map(|figures| SchedulerLoadSnapshot {
                 dp_rank: i32::try_from(at).expect("a rank fits the report's field"),
                 num_waiting_reqs: count(figures.waiting),
-                token_usage: figures.usage,
+                token_usage: Some(figures.usage),
                 active_token_usage: figures.active,
                 ..SchedulerLoadSnapshot::default()
             })

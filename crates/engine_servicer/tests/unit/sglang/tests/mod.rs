@@ -4785,13 +4785,14 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     )
     .await;
     chunk(stream.message().bounded().await.unwrap().unwrap());
-    let busy = h.client.get_loads(own).await.unwrap().into_inner();
+    let busy = h.client.get_loads(own.clone()).await.unwrap().into_inner();
     assert_eq!(
         (
             busy.loads[0].num_running_reqs,
-            busy.loads[0].num_waiting_reqs
+            busy.loads[0].num_waiting_reqs,
+            busy.loads[0].active_token_usage,
         ),
-        (1, 2),
+        (1, 2, None),
         "the tail reached the report: {busy:?}"
     );
     let state = &h.server.state;
@@ -4802,6 +4803,36 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     );
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(1)).is_none());
+
+    // The poll and push must preserve the engine's active reading even
+    // when the last stream ends with prefix blocks still resident. Older
+    // connectors omit it and newer ones explicitly report zero.
+    send(
+        &mut h.engine_out,
+        &batch("rl", vec![11], 2, Some("length"), Some((1, 0, 700, 1000))),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    let drained = h.client.get_loads(own).await.unwrap().into_inner();
+    let rank = state.shared.engine().unwrap().rank_load(0).unwrap();
+    assert_eq!(
+        (
+            drained.loads[0].num_running_reqs,
+            drained.loads[0].num_waiting_reqs,
+            drained.loads[0].active_token_usage,
+        ),
+        (
+            rank.num_running_reqs,
+            rank.num_waiting_reqs,
+            rank.active_token_usage
+        ),
+    );
+    assert!((drained.loads[0].token_usage - 0.7).abs() < 1e-9);
+    assert_eq!(
+        state.rank_load(Some(0)),
+        Some(record_of(&drained.loads[0])),
+        "after the rank drains idle with retained prefix cache"
+    );
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 

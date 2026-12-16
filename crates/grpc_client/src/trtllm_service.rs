@@ -728,7 +728,7 @@ mod tests {
                 rank0.cache_hit_rate,
                 rank0.utilization
             ),
-            (0.1, 800.0, 0.5, 0.1)
+            (Some(0.1), 800.0, 0.5, 0.1)
         );
         assert_eq!(
             (rank0.num_waiting_uncached_tokens, rank0.prefill_throughput),

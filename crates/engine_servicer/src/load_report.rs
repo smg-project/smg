@@ -26,14 +26,15 @@ pub(crate) struct RankFigures {
 
 impl RankFigures {
     pub(crate) fn of(load: &SchedulerLoadSnapshot, kv_capacity_tokens: i32) -> Self {
-        let used_tokens = (load.token_usage * f64::from(kv_capacity_tokens)).round();
+        let usage = load.token_usage.unwrap_or_default();
+        let used_tokens = (usage * f64::from(kv_capacity_tokens)).round();
         Self {
             dp_rank: load.dp_rank,
             running: load.num_running_reqs,
             waiting: load.num_waiting_reqs,
             total: load.num_running_reqs.saturating_add(load.num_waiting_reqs),
             used_tokens: used_tokens.clamp(0.0, f64::from(i32::MAX)) as i32,
-            usage: load.token_usage,
+            usage,
         }
     }
 }

@@ -1664,7 +1664,7 @@ impl Metrics {
         });
         core.running.set(load.num_running_reqs as f64);
         core.waiting.set(load.num_waiting_reqs as f64);
-        core.token_usage.set(load.token_usage);
+        core.token_usage.set(load.token_usage.unwrap_or_default());
         core.gen_throughput.set(load.gen_throughput);
         core.cache_hit_rate.set(load.cache_hit_rate);
         // The capacity behind the usage ratio, when the engine reports

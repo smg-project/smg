@@ -10,12 +10,14 @@ use crate::{
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
+    labels::{ATTN_DP_SIZE_LABEL, ENABLE_DP_ATTENTION_LABEL},
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
         ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
-        ProviderType, TagVocabulary, WorkerSpec, WorkerUpdateRequest,
+        ProviderType, RuntimeType, TagVocabulary, WorkerLoadResponse, WorkerSpec,
+        WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -91,6 +93,10 @@ pub struct WorkerMetadata {
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// Shared SGLang attention-DP group width (`attn_dp_size` /
+    /// `enable_dp_attention`), resolved once at construction so decode
+    /// `least_load` never hashes `spec.labels` on the request hot path.
+    pub attention_dp_width: Option<u32>,
 }
 
 /// A worker's constrained-decoding labels as the routers read them, parsed
@@ -310,6 +316,34 @@ impl WorkerMetadata {
         self.spec.dp_size
     }
 
+    /// Resolves [`Self::attention_dp_width`] once from `spec` at construction.
+    ///
+    /// TokenSpeed groups always share their scheduler window across
+    /// attention-DP ranks, so unlabeled (or malformed-label) TokenSpeed workers
+    /// default to the shared-width fallback (`Some(0)` -> verified rank count)
+    /// unless labels validly declare `attn_dp_size=1` or `enable_dp_attention=false`.
+    pub fn resolve_attention_dp_width(spec: &WorkerSpec) -> Option<u32> {
+        let shared = spec.runtime_type == RuntimeType::TokenSpeed;
+        let width = attention_dp_width_from_labels(&spec.labels, shared)?;
+        Some(if width == 0 {
+            spec.dp_size
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 1)
+                .unwrap_or(0)
+        } else {
+            width
+        })
+    }
+
+    /// Decode load-scoring options derived from this worker's spec and labels.
+    pub fn decode_load_options(&self) -> DecodeLoadOptions {
+        DecodeLoadOptions {
+            disable_active_kv: self.spec.runtime_type == RuntimeType::TokenSpeed,
+            rank_pinned: self.is_dp_aware(),
+            attention_dp_width: self.attention_dp_width,
+        }
+    }
+
     /// Number of ZMQ engines this worker's handshake awaits. A grouped ZMQ
     /// worker carries `dp_size = Some(N)` with no `dp_rank` — one worker, one
     /// socket set, N engines dialing in (the connector balances across them
@@ -420,6 +454,71 @@ impl WorkerMetadata {
     /// Check if this worker is in wildcard mode (accepts any model).
     pub fn is_wildcard(&self) -> bool {
         self.spec.models.is_wildcard()
+    }
+}
+
+/// A width of zero defers to the rank count. TokenSpeed shares its window
+/// by default, including when server-info discovery failed.
+pub(crate) fn attention_dp_width_from_labels(
+    labels: &HashMap<String, String>,
+    shared_by_default: bool,
+) -> Option<u32> {
+    let width = labels
+        .get(ATTN_DP_SIZE_LABEL)
+        .and_then(|value| value.parse::<u32>().ok());
+    let enabled = labels
+        .get(ENABLE_DP_ATTENTION_LABEL)
+        .and_then(|value| value.parse::<bool>().ok());
+    if let Some(width) = width.filter(|&n| n > 1) {
+        Some(width)
+    } else if enabled.unwrap_or_else(|| shared_by_default && width != Some(1)) {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// Per-worker decode load interpretation options shared by classic and Grand
+/// Central `least_load`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeLoadOptions {
+    /// Disable active-KV token counting for runtimes whose telemetry cannot
+    /// yet supply fresh per-rank active occupancy (TokenSpeed).
+    pub disable_active_kv: bool,
+    /// Whether the worker is pinned to one DP rank (`dp_rank.is_some()`).
+    pub rank_pinned: bool,
+    /// Shared attention-DP group width: `None` for plain DP, `Some(0)` for
+    /// legacy `enable_dp_attention=true` without `dp_size`, or `Some(k)` for
+    /// `attn_dp_size = k`.
+    pub attention_dp_width: Option<u32>,
+}
+
+impl DecodeLoadOptions {
+    /// Divisor (`>= 1`) applied to a decode worker's `dp_ranks`-scaled drain
+    /// rate so attention-DP schedulers divide one replica's rate across the
+    /// group without scaling an unpinned worker below `1x` on an unverified
+    /// or missing report.
+    pub fn attention_dp_divisor(self, verified_schedulers: Option<u32>) -> u32 {
+        let ranks = verified_schedulers.unwrap_or(1).max(1);
+        match self.attention_dp_width {
+            None => 1,
+            Some(width) if self.rank_pinned => width.max(1),
+            Some(0) => ranks,
+            Some(width) => width.min(ranks),
+        }
+    }
+
+    /// Summarizes a decode load report into `(active_kv_tokens,
+    /// verified_dp_ranks, attn_dp_divisor)`.
+    pub fn summarize(self, load: &WorkerLoadResponse) -> (Option<u64>, Option<u32>, u32) {
+        let verified_dp_ranks = load.verified_dp_rank_count();
+        let active_kv_tokens = if verified_dp_ranks.is_some() && !self.disable_active_kv {
+            load.sum_active_kv_tokens()
+        } else {
+            None
+        };
+        let attn_dp_divisor = self.attention_dp_divisor(verified_dp_ranks);
+        (active_kv_tokens, verified_dp_ranks, attn_dp_divisor)
     }
 }
 

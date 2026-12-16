@@ -517,6 +517,7 @@ fn push_during(replica: &Replica, waiting: i32, during: impl Fn()) {
         fn fields(&self) -> SchedulerLoadSnapshot {
             SchedulerLoadSnapshot {
                 num_waiting_reqs: self.waiting,
+                token_usage: Some(0.0),
                 ..Default::default()
             }
         }

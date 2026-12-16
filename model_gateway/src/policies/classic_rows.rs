@@ -102,7 +102,7 @@ fn snapshot(report: Report) -> WorkerLoadResponse {
             num_resident_tokens: report.resident_tokens.map(i64::from),
             num_waiting_uncached_tokens: report.waiting_tokens as i32,
             gen_throughput: f64::from(report.throughput),
-            token_usage: f64::from(report.kv_usage_permille) / 1000.0,
+            token_usage: Some(f64::from(report.kv_usage_permille) / 1000.0),
             ..Default::default()
         }],
         ..Default::default()

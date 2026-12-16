@@ -9148,7 +9148,7 @@ mod native_loads_tests {
         let scraped = scrape::single_rank(SchedulerLoadSnapshot {
             dp_rank: 0,
             num_running_reqs: 1,
-            token_usage: 0.25,
+            token_usage: Some(0.25),
             ..Default::default()
         });
         let mut m_eng = vec![(http, Some(scraped))];

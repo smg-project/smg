@@ -174,7 +174,7 @@ mod tests {
         WorkerLoadResponse {
             loads: vec![SchedulerLoadSnapshot {
                 num_waiting_reqs: waiting,
-                token_usage,
+                token_usage: Some(token_usage),
                 ..Default::default()
             }],
             ..Default::default()
@@ -273,11 +273,11 @@ mod tests {
         let load = WorkerLoadResponse {
             loads: vec![
                 SchedulerLoadSnapshot {
-                    token_usage: 1.0,
+                    token_usage: Some(1.0),
                     ..Default::default()
                 },
                 SchedulerLoadSnapshot {
-                    token_usage: 0.5,
+                    token_usage: Some(0.5),
                     ..Default::default()
                 },
             ],

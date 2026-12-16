@@ -59,7 +59,7 @@ pub(super) async fn log_engine_stats(state: Arc<State>) {
         let kv_usage = loads
             .loads
             .iter()
-            .map(|load| load.token_usage)
+            .filter_map(|load| load.token_usage)
             .fold(0.0_f64, f64::max);
         let idle = prompt_delta == 0 && generation_delta == 0 && running == 0 && waiting == 0;
         if idle && idle_logged {

@@ -468,7 +468,7 @@ pub fn one_rank_load(
             dp_rank: 0,
             num_running_reqs: 1,
             num_waiting_uncached_tokens,
-            token_usage,
+            token_usage: Some(token_usage),
             gen_throughput,
             ..Default::default()
         }],
@@ -950,7 +950,7 @@ mod tests {
                 let snapshot = state.snapshot();
                 assert!(snapshot.report_or_kept(worker.url()).is_none());
                 let (report, time) = snapshot.report_for(&worker).expect("same worker");
-                assert_eq!((report.loads[0].token_usage, time), (usage, at));
+                assert_eq!((report.loads[0].token_usage, time), (Some(usage), at));
                 assert!(snapshot.report_for(&replacement).is_none());
             }
             let _ = state.publish(vec![(Arc::clone(&worker), Empty)]);
@@ -967,7 +967,10 @@ mod tests {
             && load.total_waiting_reqs() == 0
             && load.total_waiting_uncached_tokens() == 0
             && load.total_resident_tokens() == Some(0)
-            && load.loads.iter().all(|rank| rank.token_usage == 0.0)
+            && load
+                .loads
+                .iter()
+                .all(|rank| rank.token_usage.unwrap_or_default() == 0.0)
     }
 
     #[test]

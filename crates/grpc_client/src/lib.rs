@@ -636,7 +636,7 @@ macro_rules! impl_rank_load_conversions {
                     num_total_reqs: load.num_total_reqs,
                     num_used_tokens: load.num_used_tokens,
                     max_total_num_tokens: load.max_total_num_tokens,
-                    token_usage: load.token_usage,
+                    token_usage: Some(load.token_usage),
                     $($(active_token_usage: load.$active,)?)?
                     gen_throughput: load.gen_throughput,
                     prefill_throughput: load.prefill_throughput,

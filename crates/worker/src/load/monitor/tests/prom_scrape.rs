@@ -11,7 +11,7 @@ fn metric_derived_snapshot_has_no_absolute_token_data() {
     // carrying absolute token counts: it stays out of the DP cache,
     // even at high KV usage.
     let resp = WorkerMonitor::single_rank(SchedulerLoadSnapshot {
-        token_usage: 0.75,
+        token_usage: Some(0.75),
         num_running_reqs: 3,
         ..Default::default()
     });

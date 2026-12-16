@@ -48,7 +48,10 @@ use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smg_worker::{
-    identity::basic::{BasicWorker, Worker},
+    identity::{
+        basic::{BasicWorker, Worker},
+        metadata::DecodeLoadOptions,
+    },
     load::state::LoadSnapshot,
     runtime::{published_word, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
@@ -73,7 +76,10 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{
+        load_report::sampled_row_with_options, signal_values, ReportSignals, SignalCells,
+        SignalColumn,
+    },
     policies::round_robin::RoundRobin,
 };
 
@@ -713,7 +719,13 @@ fn report_into(
     let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
         return false;
     };
-    let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
+    let (load, sampled_at_micros) = stated_report(
+        report,
+        sampled_at,
+        row.role,
+        worker.metadata().decode_load_options(),
+        clock,
+    );
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;
     true
@@ -750,9 +762,11 @@ pub(super) fn stated_report(
     report: &WorkerLoadResponse,
     sampled_at: Instant,
     role: Role,
+    options: DecodeLoadOptions,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    let (row, oldest) =
+        sampled_row_with_options(report, role, options, sampled_at, SignalSource::Poll);
     (row, clock.micros(oldest))
 }
 
@@ -1085,6 +1099,13 @@ impl PoolRecords {
                     // The low 32 bits of the registration key's
                     // fingerprint.
                     key: address.0 as u32,
+                    pinned_attn_dp_width: u16::try_from(
+                        worker
+                            .metadata()
+                            .decode_load_options()
+                            .attention_dp_divisor(None),
+                    )
+                    .unwrap_or(u16::MAX),
                     ..Candidate::default()
                 }
             })

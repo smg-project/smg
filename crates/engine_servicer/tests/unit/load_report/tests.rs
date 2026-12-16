@@ -5,7 +5,7 @@ fn load(dp_rank: i32, running: i32, waiting: i32, usage: f64) -> SchedulerLoadSn
         dp_rank,
         num_running_reqs: running,
         num_waiting_reqs: waiting,
-        token_usage: usage,
+        token_usage: Some(usage),
         ..Default::default()
     }
 }

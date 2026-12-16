@@ -12,7 +12,7 @@ fn dp4() -> WorkerLoadResponse {
                 num_running_reqs: rank + 1,
                 num_used_tokens: (rank + 1) * 125,
                 max_total_num_tokens: 1000,
-                token_usage: f64::from(rank + 1) / 8.0,
+                token_usage: Some(f64::from(rank + 1) / 8.0),
                 ..Default::default()
             })
             .collect(),

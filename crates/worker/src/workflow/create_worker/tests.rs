@@ -5,7 +5,7 @@ use wfaas::WorkflowInstanceId;
 use super::*;
 use crate::{
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
-    identity::basic::BasicWorker,
+    identity::{basic::BasicWorker, metadata::WorkerMetadata},
     jobs::WorkerJobAsker,
     settings::RetryConfig,
     test_support::{labels_of, BasicWorkerBuilder, ScriptedConnector, WorkerRegistry},
@@ -1435,6 +1435,96 @@ fn a_per_rank_window_and_an_unexpanded_worker_keep_their_labels() {
     ]);
     assert_eq!(discovered(&attention, None), attention);
     assert_eq!(discovered(&attention, Some((0, 1))), attention);
+
+    // `attn_dp_size` without `max_num_seqs` leaves rank labels and hand-set
+    // windows intact and agrees with `WorkerMetadata::resolve_attention_dp_width`.
+    let no_window = labels_of(&[("attn_dp_size", "4")]);
+    assert_eq!(discovered(&no_window, Some((2, 4))), no_window);
+    assert_eq!(
+        report_for_rank(&no_window, Some((2, 4)), &no_window),
+        no_window
+    );
+    let by_hand = labels_of(&[("max_num_seqs", "64")]);
+    let merged = merge_labels(&no_window, &by_hand);
+    assert_eq!(labels_for_rank(&merged, Some((2, 4)), &by_hand), merged);
+}
+
+/// The scheduler window and the throughput calculation use the same group width.
+#[test]
+fn decode_and_running_window_agree_on_attention_dp_width() {
+    for (pair, dp_size, expected_window, expected_meta) in [
+        (("attn_dp_size", "4"), Some(8), Some(4), Some(4)),
+        (("enable_dp_attention", "true"), Some(4), Some(4), Some(4)),
+        (("enable_dp_attention", "true"), None, Some(4), Some(0)),
+        (("enable_dp_attention", "True"), Some(4), None, None),
+    ] {
+        let labels = labels_of(&[pair]);
+        let mut spec = WorkerSpec::new("http://w:8000");
+        spec.dp_size = dp_size;
+        spec.labels = labels.clone();
+        assert_eq!(attention_dp_width(&labels, 4), expected_window);
+        assert_eq!(
+            WorkerMetadata::resolve_attention_dp_width(&spec),
+            expected_meta
+        );
+    }
+}
+
+/// TokenSpeed shares the window unless discovery explicitly opts out.
+#[test]
+fn tokenspeed_defaults_to_one_shared_scheduler_group() {
+    use crate::worker::RuntimeType::{Sglang, TokenSpeed};
+    for (runtime, dp_size, labels, expected) in [
+        (TokenSpeed, None, &[][..], Some(0)),
+        (TokenSpeed, Some(4), &[][..], Some(4)),
+        (
+            TokenSpeed,
+            None,
+            &[("attn_dp_size", "invalid")][..],
+            Some(0),
+        ),
+        (
+            TokenSpeed,
+            None,
+            &[("enable_dp_attention", "invalid")][..],
+            Some(0),
+        ),
+        (TokenSpeed, None, &[("attn_dp_size", "1")][..], None),
+        (
+            TokenSpeed,
+            None,
+            &[("enable_dp_attention", "false")][..],
+            None,
+        ),
+        (Sglang, None, &[][..], None),
+    ] {
+        let mut spec = WorkerSpec::new("grpc://ts:8000");
+        spec.runtime_type = runtime;
+        spec.dp_size = dp_size;
+        spec.labels = labels_of(labels);
+        assert_eq!(WorkerMetadata::resolve_attention_dp_width(&spec), expected);
+    }
+}
+
+/// A grouped worker keeps at least one full replica when a report is incomplete.
+#[test]
+fn a_pinned_rank_keeps_its_divisor_between_reports() {
+    use crate::identity::metadata::DecodeLoadOptions;
+    for (rank_pinned, width, schedulers, expected) in [
+        (false, None, Some(4), 1),
+        (false, Some(4), Some(4), 4),
+        (false, Some(4), Some(2), 2),
+        (false, Some(0), Some(4), 4),
+        (false, Some(4), None, 1),
+        (true, Some(4), None, 4),
+    ] {
+        let opts = DecodeLoadOptions {
+            rank_pinned,
+            attention_dp_width: width,
+            ..Default::default()
+        };
+        assert_eq!(opts.attention_dp_divisor(schedulers), expected);
+    }
 }
 
 /// A configured or discovered `constrained_decoding` label must name a

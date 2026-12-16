@@ -2753,7 +2753,10 @@ impl RankLoadSource {
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
         }
-        if matches!(self.wire, SchedulerWire::TokenSpeed | SchedulerWire::Vllm) {
+        if matches!(
+            self.wire,
+            SchedulerWire::TokenSpeed | SchedulerWire::Vllm | SchedulerWire::Sglang
+        ) {
             record.active_token_usage = fields.active_token_usage.flatten();
         }
         record.engine_reports_steps = Some(self.step_reports);

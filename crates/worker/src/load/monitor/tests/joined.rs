@@ -355,7 +355,7 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
     short.dp_rank_count = 3;
     let empty = WorkerLoadResponse::default();
     let mut full = answer_of(1, 0);
-    full.loads[0].token_usage = 1.0;
+    full.loads[0].token_usage = Some(1.0);
     full.dp_rank_count = 2;
     let polled = Some(vec![(0, 0), (1, 7)]);
     let answered = Some(vec![(1, 0), (2, 7)]);
@@ -451,7 +451,7 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
         answer
     };
     let mut full = answer_of(1, 0);
-    full.loads[0].token_usage = 1.0;
+    full.loads[0].token_usage = Some(1.0);
     let mut alone = answer_of(1, 0);
     alone.loads[0].max_total_num_tokens = 100;
     let saturated = || pushed(0).token_usage(1.0);

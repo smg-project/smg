@@ -2453,7 +2453,7 @@ mod tests {
         let loads = client.get_loads();
         assert_eq!(loads.loads.len(), 1);
         assert_eq!(loads.loads[0].num_running_reqs, 0);
-        assert_eq!(loads.loads[0].token_usage, 0.05);
+        assert_eq!(loads.loads[0].token_usage, Some(0.05));
         engine_task.await.unwrap();
     }
 

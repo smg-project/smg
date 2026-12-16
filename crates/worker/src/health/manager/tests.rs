@@ -3378,7 +3378,7 @@ fn load_report(ranks: &[(i32, i32, i32, f64)]) -> WorkerLoadResponse {
                 dp_rank,
                 num_running_reqs,
                 num_waiting_reqs,
-                token_usage,
+                token_usage: Some(token_usage),
                 ..Default::default()
             },
         )

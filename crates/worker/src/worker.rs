@@ -1849,7 +1849,8 @@ pub struct SchedulerLoadSnapshot {
     pub num_used_tokens: i32,
     pub max_total_num_tokens: i32,
     /// Token usage ratio (0.0–1.0).
-    pub token_usage: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_usage: Option<f64>,
     /// Non-evictable KV occupancy, excluding retained, reclaimable prefix cache.
     /// Older backends omit this; pressure then uses their legacy token usage.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2026,8 +2027,8 @@ impl SchedulerLoadSnapshot {
 
     /// Non-evictable KV tokens currently allocated on this rank for active
     /// requests, or `None` when the rank reports no positive KV capacity
-    /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
-    /// non-finite (`NaN` or `±inf`).
+    /// (such as a ratio-only Prometheus scrape), neither ratio was reported,
+    /// or the selected ratio is non-finite (`NaN` or `±inf`).
     ///
     /// Derived from `active_token_usage` when present, otherwise `token_usage`,
     /// multiplied by `max_total_num_tokens`. Both ratios are core fields that
@@ -2038,7 +2039,7 @@ impl SchedulerLoadSnapshot {
         if self.max_total_num_tokens <= 0 {
             return None;
         }
-        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
+        let ratio = self.active_token_usage.or(self.token_usage)?;
         if !ratio.is_finite() {
             return None;
         }
@@ -2156,6 +2157,12 @@ pub struct EngineAggregateMetricsSnapshot {
     pub avg_utilization: f64,
 }
 
+/// Average the measurements that arrived. An empty report carries no pressure.
+fn mean_usage(values: impl Iterator<Item = f64>) -> f64 {
+    let (sum, count) = values.fold((0.0, 0usize), |(sum, n), x| (sum + x, n + 1));
+    sum / count.max(1) as f64
+}
+
 impl EngineAggregateMetricsSnapshot {
     /// Roll per-rank snapshots up into one summary. Counts sum, ratios
     /// average, rounded the way the engine servicers round so a gateway
@@ -2182,7 +2189,10 @@ impl EngineAggregateMetricsSnapshot {
             total_running_reqs,
             total_waiting_reqs,
             total_reqs: total_running_reqs.saturating_add(total_waiting_reqs),
-            avg_token_usage: avg(|l| l.token_usage, 4),
+            avg_token_usage: (mean_usage(loads.iter().filter_map(|rank| rank.token_usage))
+                * 10_000.0)
+                .round()
+                / 10_000.0,
             avg_throughput: avg(|l| l.gen_throughput, 2),
             avg_utilization: avg(|l| l.utilization, 4),
         })
@@ -2239,24 +2249,18 @@ impl WorkerLoadResponse {
         Some(self)
     }
 
-    /// Average token usage ratio across DP ranks. Returns 0.0 if empty.
+    /// Mean usage of the ranks reporting a ratio. A missing ratio is not a measured zero.
     pub fn effective_token_usage(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
-        self.loads.iter().map(|l| l.token_usage).sum::<f64>() / self.loads.len() as f64
+        mean_usage(self.loads.iter().filter_map(|rank| rank.token_usage))
     }
 
-    /// Average non-evictable KV pressure, with the legacy fallback per rank.
+    /// Mean pressure, falling back to resident usage per rank on older engines.
     pub fn effective_kv_pressure(&self) -> f64 {
-        if self.loads.is_empty() {
-            return 0.0;
-        }
-        self.loads
-            .iter()
-            .map(|load| load.active_token_usage.unwrap_or(load.token_usage))
-            .sum::<f64>()
-            / self.loads.len() as f64
+        mean_usage(
+            self.loads
+                .iter()
+                .filter_map(|rank| rank.active_token_usage.or(rank.token_usage)),
+        )
     }
 
     /// Total used tokens summed across all DP ranks.
@@ -2899,11 +2903,12 @@ mod load_snapshot_tests {
     /// report's publish copies each of its entries, so a field the entry
     /// gains is a cost of each, on the path with Grand Central and on the
     /// one without: the pin is exact. The entry's own sample instant is two
-    /// words of it.
+    /// words of it. Distinguishing an omitted usage ratio from an explicit
+    /// zero costs one additional word per rank, with no heap allocation.
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 352);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 360);
     }
 
     /// A count the entry keeps from an older record is offered where the
@@ -3022,7 +3027,7 @@ mod aggregate_rollup_tests {
         SchedulerLoadSnapshot {
             num_running_reqs,
             num_waiting_reqs,
-            token_usage,
+            token_usage: Some(token_usage),
             gen_throughput,
             utilization,
             ..Default::default()
@@ -3389,10 +3394,38 @@ mod active_kv_and_rank_coverage_tests {
             dp_rank,
             max_total_num_tokens: capacity,
             num_used_tokens: used,
-            token_usage,
+            token_usage: Some(token_usage),
             active_token_usage,
             ..Default::default()
         }
+    }
+
+    /// A counts-only rank stays unmeasured through a gateway JSON round trip.
+    #[test]
+    fn missing_usage_neither_counts_as_zero_nor_dilutes_measured_pressure() {
+        let mut report: WorkerLoadResponse = serde_json::from_str(
+            r#"{"dp_rank_count":2,"loads":[
+            {"dp_rank":0,"max_total_num_tokens":1000,"token_usage":0.9},
+            {"dp_rank":1,"max_total_num_tokens":1000,"num_used_tokens":900}
+        ]}"#,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(json["loads"][1].get("token_usage").is_none());
+        report = serde_json::from_value(json).unwrap();
+        assert_eq!(report.total_active_kv_tokens(), None);
+        assert_eq!(report.effective_kv_pressure(), 0.9);
+        assert_eq!(report.effective_token_usage(), 0.9);
+        assert_eq!(
+            super::EngineAggregateMetricsSnapshot::from_ranks(&report.loads)
+                .unwrap()
+                .avg_token_usage,
+            0.9
+        );
+        report.loads[1].active_token_usage = Some(0.0);
+        assert_eq!(report.total_active_kv_tokens(), Some(900));
+        assert_eq!(report.effective_kv_pressure(), 0.45);
+        assert_eq!(report.effective_token_usage(), 0.9);
     }
 
     #[test]

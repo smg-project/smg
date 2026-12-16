@@ -28,7 +28,7 @@ fn record_engine_load_sets_core_gauges_per_dp_rank() {
             dp_rank: 2,
             num_running_reqs: 7,
             num_waiting_reqs: 3,
-            token_usage: 0.5,
+            token_usage: Some(0.5),
             gen_throughput: 42.0,
             cache_hit_rate: 0.25,
             ..Default::default()
@@ -61,7 +61,7 @@ fn record_engine_load_sets_the_kv_capacity_when_the_engine_reports_it() {
         dp_rank_count: 1,
         loads: vec![SchedulerLoadSnapshot {
             dp_rank: 2,
-            token_usage: 0.5,
+            token_usage: Some(0.5),
             max_total_num_tokens: 262_144,
             ..Default::default()
         }],
@@ -167,7 +167,7 @@ fn the_engine_load_set_renders_the_same_through_kept_handles() {
                 dp_rank: 0,
                 num_running_reqs: running,
                 num_waiting_reqs: 1,
-                token_usage: 0.5,
+                token_usage: Some(0.5),
                 gen_throughput: 42.0,
                 cache_hit_rate: hit_rate,
                 max_total_num_tokens: 262_144,
