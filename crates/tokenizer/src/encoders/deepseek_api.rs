@@ -181,9 +181,13 @@ pub(crate) fn attach_tools(messages: &mut Vec<Value>, tools: &[Value]) {
 /// empty one dropped, joined by a blank line into one system message (this
 /// encoder joins system messages with nothing); user turns that end up
 /// adjacent merge, joined by a blank line (an empty one adding nothing, and
-/// no line after an empty one), where both hold text; a conversation the
-/// moves leave on the assistant's turn ends on an empty system message
-/// ([`reopen_after_the_assistant`]).
+/// no line after an empty one), where both hold text. A system message that
+/// stood between two assistant turns leaves an empty one in its place, so
+/// the later turn keeps the assistant header the API writes before it (this
+/// encoder writes it after a system message an assistant turn follows); a
+/// conversation the moves leave on the assistant's turn ends on an empty
+/// system message ([`reopen_after_the_assistant`]); one of empty system
+/// messages alone keeps them ([`only_empty_systems`]).
 fn normalize_v4(messages: &[Value]) -> Option<Vec<Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -205,16 +209,24 @@ fn normalize_v4(messages: &[Value]) -> Option<Vec<Value>> {
     if !changes {
         return None;
     }
+    if only_empty_systems(messages) {
+        return developers_as_systems(messages);
+    }
     let mut system_text: Vec<&str> = Vec::new();
     let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut between_assistant_turns = false;
     for message in messages {
         let role = ApiRole::of(message);
         if role.is_system() {
+            between_assistant_turns |= ends_on_assistant(&rest);
             let text = text(message);
             if !text.is_empty() {
                 system_text.push(text);
             }
             continue;
+        }
+        if std::mem::take(&mut between_assistant_turns) && role == ApiRole::Assistant {
+            rest.push(empty_system());
         }
         if role != ApiRole::User || !merge_user_turn(rest.last_mut(), message) {
             rest.push(message.clone());
@@ -231,9 +243,11 @@ fn normalize_v4(messages: &[Value]) -> Option<Vec<Value>> {
 
 /// A V4.1 conversation the API accepts as DeepSeek's API hands it to the
 /// encoder, or `None` where that changes nothing: a `developer` message is a
-/// system message, and an empty system message is dropped where it stands;
-/// a conversation the drop leaves on the assistant's turn ends on an empty
-/// system message ([`reopen_after_the_assistant`]).
+/// system message, and an empty system message is dropped where it stands,
+/// save one between two assistant turns, which stays so that the later turn
+/// keeps its header; a conversation the drop leaves on the assistant's turn
+/// ends on an empty system message ([`reopen_after_the_assistant`]); one of
+/// empty system messages alone keeps them ([`only_empty_systems`]).
 fn normalize_v41(messages: &[Value]) -> Option<Vec<Value>> {
     let changes = messages.iter().any(|message| match ApiRole::of(message) {
         ApiRole::Developer => true,
@@ -243,15 +257,35 @@ fn normalize_v41(messages: &[Value]) -> Option<Vec<Value>> {
     if !changes {
         return None;
     }
+    if only_empty_systems(messages) {
+        return developers_as_systems(messages);
+    }
     let mut normalized: Vec<Value> = Vec::with_capacity(messages.len());
+    let mut between_assistant_turns = false;
     for message in messages {
         let role = ApiRole::of(message);
-        if !(role.is_system() && text(message).is_empty()) {
-            normalized.push(as_system(message, role));
+        if role.is_system() && text(message).is_empty() {
+            between_assistant_turns |= ends_on_assistant(&normalized);
+            continue;
         }
+        if std::mem::take(&mut between_assistant_turns) && role == ApiRole::Assistant {
+            normalized.push(empty_system());
+        }
+        normalized.push(as_system(message, role));
     }
     reopen_after_the_assistant(messages, &mut normalized);
     Some(normalized)
+}
+
+/// Whether every message is an empty system or developer message. DeepSeek's
+/// API drops them all and opens the assistant's turn after the empty
+/// conversation; the encoders open it after a trailing system message (V4.1
+/// after one that is not the conversation's first), so they stay, a
+/// `developer` one as a system message.
+fn only_empty_systems(messages: &[Value]) -> bool {
+    messages
+        .iter()
+        .all(|message| ApiRole::of(message).is_system() && text(message).is_empty())
 }
 
 /// Where the request ends on a system message after the assistant's turn and
@@ -313,6 +347,20 @@ fn as_system(message: &Value, role: ApiRole) -> Value {
         }
     }
     message
+}
+
+/// `messages` with each `developer` message written as a system message, or
+/// `None` where none is one.
+fn developers_as_systems(messages: &[Value]) -> Option<Vec<Value>> {
+    messages
+        .iter()
+        .any(|message| ApiRole::of(message) == ApiRole::Developer)
+        .then(|| {
+            messages
+                .iter()
+                .map(|message| as_system(message, ApiRole::of(message)))
+                .collect()
+        })
 }
 
 fn empty_system() -> Value {
@@ -645,6 +693,94 @@ mod tests {
             ]
         );
         assert_eq!(v41_conversation(&reopened, &none).0, reopened);
+    }
+
+    /// A system message between two assistant turns leaves the later one its
+    /// header, as deepseek-recipe renders the conversation (both thinking
+    /// modes): under V4 the move leaves an empty system message in its
+    /// place, which the encoder renders as that header, and under V4.1 an
+    /// empty one stays rather than leave the two turns adjacent, which the
+    /// encoder renders with no header between them. Before, V4's move left
+    /// the turns adjacent and the later one lost its header.
+    #[test]
+    fn a_system_message_between_two_assistant_turns_leaves_the_later_one_its_header() {
+        let none = params(None, None);
+        let between = [
+            user("Q"),
+            assistant("A"),
+            system("S"),
+            assistant("B"),
+            user("Q2"),
+        ];
+        assert_eq!(
+            v4(&between, &none),
+            [
+                system("S"),
+                user("Q"),
+                assistant("A"),
+                system(""),
+                assistant("B"),
+                user("Q2")
+            ]
+        );
+        // deepseek-recipe's renders, from the leading system text on.
+        for (mode, recipe) in [
+            (
+                ThinkingMode::Thinking,
+                "S<｜User｜>Q<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜Assistant｜></think>\
+                 B<｜end▁of▁sentence｜><｜User｜>Q2<｜Assistant｜><think>",
+            ),
+            (
+                ThinkingMode::Chat,
+                "S<｜User｜>Q<｜Assistant｜></think>A<｜end▁of▁sentence｜><｜Assistant｜></think>\
+                 B<｜end▁of▁sentence｜><｜User｜>Q2<｜Assistant｜></think>",
+            ),
+        ] {
+            let render = v4_render(&between, mode);
+            assert_eq!(
+                render,
+                format!("<｜begin▁of▁sentence｜>{recipe}"),
+                "{mode:?}"
+            );
+        }
+        let empty_between = [
+            user("Q"),
+            assistant("A"),
+            system(""),
+            assistant("B"),
+            user("Q2"),
+        ];
+        assert_eq!(v4(&empty_between, &none), empty_between);
+        assert_eq!(v41_conversation(&empty_between, &none).0, empty_between);
+    }
+
+    /// A conversation of empty system messages alone keeps them, as
+    /// DeepSeek's API, which drops them, still opens the assistant's turn
+    /// after the empty conversation: deepseek-recipe renders the generation
+    /// header alone (after V4's effort prefix), as V4 renders a trailing
+    /// empty system message. Before, the drop emptied the conversation and
+    /// the prompt was the BOS token alone.
+    #[test]
+    fn a_conversation_of_empty_system_messages_keeps_them() {
+        let none = params(None, None);
+        for (messages, kept) in [
+            (vec![system("")], vec![system("")]),
+            (vec![system(""), system("")], vec![system(""), system("")]),
+            (vec![developer("")], vec![system("")]),
+        ] {
+            assert_eq!(v4(&messages, &none), kept);
+            assert_eq!(v41_conversation(&messages, &none).0, kept);
+            for (mode, header) in [
+                (ThinkingMode::Thinking, "<｜Assistant｜><think>"),
+                (ThinkingMode::Chat, "<｜Assistant｜></think>"),
+            ] {
+                assert_eq!(
+                    v4_render(&messages, mode),
+                    format!("<｜begin▁of▁sentence｜>{header}"),
+                    "{messages:?}"
+                );
+            }
+        }
     }
 
     /// A conversation DeepSeek's API does not accept reaches the encoder as
