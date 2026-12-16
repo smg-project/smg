@@ -11118,12 +11118,13 @@ mod tests {
         }
 
         // 2. Direct WidthPass::Avx2 vs WidthPass::Portable on 0-row, 1-row,
-        //    2-row, 3-row, and synthetic zero-tap outputs inside the first safe
-        //    packed 4-output group (`fours >= 4`, `0..4`) of a G=7 long band.
-        //    No real `FixedKernel` (`in_w >= 1`) produces a zero-count output
-        //    inside a packed group (`support >= 1.0` ensures `count >= 1` for
-        //    every output, and `in_w == 0` yields `safe == 0, fours == 0`), so
-        //    this exercises the defensive `g == 0` guard via a synthetic kernel.
+        //    2-row, 3-row, and synthetic zero-tap outputs both inside the first
+        //    safe packed 4-output group (`0..4`, outputs `0..=2`) and in the
+        //    tail (`safe..101`, output `100`, reaching `h_whole_outputs_long`)
+        //    of a G=7 long band. No real `FixedKernel` (`in_w >= 1`) produces a
+        //    zero-count output (`support >= 1.0` ensures `count >= 1` for every
+        //    output, and `in_w == 0` yields `safe == 0, fours == 0`), so this
+        //    exercises the defensive `g == 0` guards via a synthetic kernel.
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             let mut k_zero_tap = FixedKernel::new(
@@ -11137,6 +11138,8 @@ mod tests {
                 k_zero_tap.bounds[empty] = (0, 0);
                 tap_rows[empty].clear();
             }
+            k_zero_tap.bounds[100] = (650, 0);
+            tap_rows[100].clear();
             k_zero_tap.taps = KernelTaps::from(tap_rows);
             let s3 = SplitTaps::of_width::<3>(&k_zero_tap);
             assert!(s3.whole && s3.pairs / 2 > SPLIT_FOURS_MAX_GROUPS);
@@ -11147,9 +11150,9 @@ mod tests {
                 .iter()
                 .position(|&(x0, _)| x0 * 3 + reach > 650 * 3)
                 .unwrap_or(101);
-            assert!(
-                safe >= 4,
-                "empty outputs 0..=2 must lie inside the first packed four (safe={safe})"
+            assert_eq!(
+                safe, 98,
+                "empty outputs 0..=2 must be packed and output 100 must land in the tail (safe={safe})"
             );
             for rows in [0_usize, 1, 2, 3] {
                 let src: Vec<u8> = (0..rows * 650 * 3)
@@ -11175,6 +11178,11 @@ mod tests {
                         &got[r * 101 * 3..r * 101 * 3 + 9],
                         &[0_u8; 9],
                         "packed empty outputs 0..=2 must be zero-filled (rows={rows}, r={r})"
+                    );
+                    assert_eq!(
+                        &got[r * 101 * 3 + 100 * 3..r * 101 * 3 + 101 * 3],
+                        &[0_u8; 3],
+                        "tail empty output 100 must be zero-filled (rows={rows}, r={r})"
                     );
                 }
             }
@@ -12936,11 +12944,12 @@ mod tests {
         assert!(SplitTaps::of_width::<3>(&pillow).wide.is_empty());
     }
 
-    /// Every four outputs of a width pass over whole taps (or split taps over
-    /// three or four channels) stand with the first byte they read and the
-    /// distance of the other three windows from it; a pass whose windows lie
-    /// further apart than a byte counts holds none, so its kernel tests every
-    /// window by itself.
+    /// Every four outputs of a width pass that reads `fours` (whole taps over
+    /// one channel of up to four sixteens, or whole or split taps over three or
+    /// four channels of up to [`SPLIT_FOURS_MAX_GROUPS`] groups) stand with the
+    /// first byte they read and the distance of the other three windows from
+    /// it; a pass whose windows lie further apart than a byte counts holds
+    /// none, so its kernel tests every window by itself.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn pil_fours_start_within_a_byte_of_their_first() {
@@ -12969,8 +12978,11 @@ mod tests {
             assert_eq!(four.base as usize + usize::from(four.steps[2]), bounds[3].0);
         }
         // Forty source pixels an output: the fourth window begins 360 bytes
-        // behind the first.
-        let far = SplitTaps::of_width::<3>(&torch(2440, 61));
+        // behind the first (exceeding `NEAR_STEPS`), so `four_starts` itself
+        // returns empty; `of_width` also skips `fours` because `G = 20 > 6`.
+        let far_kernel = torch(2440, 61);
+        assert!(four_starts::<3>(&far_kernel.bounds).is_empty());
+        let far = SplitTaps::of_width::<3>(&far_kernel);
         assert!(far.whole && !far.wide.is_empty());
         assert!(far.fours.is_empty());
         // The last distance a byte holds, the first it does not, and a
