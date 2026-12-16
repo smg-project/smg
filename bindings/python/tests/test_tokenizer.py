@@ -1008,6 +1008,61 @@ def test_the_first_live_tokenizer_under_a_model_id_decides_its_contract(tmp_path
     assert second.provider_profile == "generic"
 
 
+def test_a_restore_records_a_contract_only_behind_the_live_tokenizer(tmp_path: Path) -> None:
+    # A restore loads the pickled source before it compares the fingerprint,
+    # and the load records the checkpoint's contract for the model id: a
+    # restore refused because the files changed (a Llama config now) must
+    # leave the live tokenizer's contract alone, and one that succeeds must
+    # hold the contract itself once the live tokenizer is gone. Both
+    # branches: the local files, and the Hub download where the pickled path
+    # is missing (a stand-in that loads a copy, as in the snapshot test).
+    # Ids unique to this test: the record is the process's.
+    llama = {"architectures": ["LlamaForCausalLM"]}
+
+    def renders_the_contract(tokenizer: Tokenizer) -> None:
+        assert tokenizer.provider_profile == "deepseek"
+        assert tokenizer.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
+
+    def downloading(copy: Path) -> type[Tokenizer]:
+        class Downloaded(Tokenizer):
+            def __init__(self, source: str, **kwargs: Any) -> None:
+                super().__init__(copy, **kwargs)
+
+        return Downloaded
+
+    # The local files.
+    path = write_checkpoint(tmp_path / "local", chat_template=None, config=V4_1_CONFIG)
+    live = Tokenizer(path, model="opaque-name-of-a-v4.1-checkpoint-pickled")
+    restore, arguments = live.__reduce__()
+    (path / "config.json").write_text(json.dumps(llama))
+    with pytest.raises(RuntimeError, match="changed since this tokenizer was pickled"):
+        restore(*arguments)
+    gc.collect()
+    renders_the_contract(live)
+    (path / "config.json").write_text(json.dumps(V4_1_CONFIG))
+    restored = restore(*arguments)
+    del live
+    gc.collect()
+    renders_the_contract(restored)
+
+    # The Hub download.
+    snapshot = tmp_path / "models--test-org--opaque-v4.1-pickled" / "snapshots" / "0a1b"
+    live = Tokenizer(write_checkpoint(snapshot, chat_template=None, config=V4_1_CONFIG))
+    assert live.model == "test-org/opaque-v4.1-pickled"
+    restore, arguments = live.__reduce__()
+    snapshot.rename(tmp_path / "gone")
+    moved = write_checkpoint(tmp_path / "moved", chat_template=None, config=llama)
+    with pytest.raises(RuntimeError, match="downloaded from the Hub .* whose files differ"):
+        restore(downloading(moved), *arguments[1:])
+    gc.collect()
+    renders_the_contract(live)
+    copy = write_checkpoint(tmp_path / "copy", chat_template=None, config=V4_1_CONFIG)
+    restored = restore(downloading(copy), *arguments[1:])
+    del live
+    gc.collect()
+    renders_the_contract(restored)
+
+
 # --- processes and threads -----------------------------------------------------
 
 
