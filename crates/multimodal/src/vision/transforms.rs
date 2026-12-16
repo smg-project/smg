@@ -11033,6 +11033,13 @@ mod tests {
                     s.spawn(move || {
                         let idx = t % cases.len();
                         let (iw, ih, ow) = cases[idx];
+                        #[cfg_attr(
+                            not(target_arch = "x86_64"),
+                            expect(
+                                unused_variables,
+                                reason = "only the x86-64 arm reads the kernel"
+                            )
+                        )]
                         let (ref k, ref raw, ref exp) = expected[idx];
                         #[cfg(target_arch = "x86_64")]
                         if std::arch::is_x86_feature_detected!("avx2") {
