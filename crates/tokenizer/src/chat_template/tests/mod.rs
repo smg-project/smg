@@ -2810,10 +2810,8 @@ fn the_probe_renders_share_one_instant() {
 }
 
 /// Where the renders do not say, the text matcher's answer stands: a bare
-/// turn that does not render, and an absent render that equals neither the
-/// on nor the off render. A switch that moves nothing on a bare turn keeps
-/// its key, which takes a request's preference for the history it shapes,
-/// but no default: the generation prompt does not follow it.
+/// turn that does not render, a switch that moves nothing on a bare turn,
+/// and an absent render that equals neither the on nor the off render.
 #[test]
 fn the_text_matcher_answers_where_the_renders_do_not_say() {
     // The template refuses a conversation with no system message.
@@ -2847,17 +2845,7 @@ fn the_text_matcher_answers_where_the_renders_do_not_say() {
             "{template}"
         );
         let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-        assert_eq!(
-            state.thinking_key_name(),
-            Some(ThinkingKeyName::EnableThinking),
-            "{template}"
-        );
-        let toggle = if template == history_only {
-            ThinkingToggle::None
-        } else {
-            matched.0
-        };
-        assert_eq!(state.thinking_toggle(), toggle, "{template}");
+        assert_eq!(state.thinking_toggle(), matched.0, "{template}");
     }
     let bare = [serde_json::json!({"role": "user", "content": "probe"})];
     let params = || ChatTemplateParams {
@@ -3031,7 +3019,6 @@ fn the_thinking_key_is_the_one_the_templates_renders_follow() {
         state_.thinking_key_name(),
         Some(ThinkingKeyName::EnableThinking)
     );
-    assert!(!state_.takes_thinking_alias());
     assert_eq!(
         render(&state_, serde_json::json!({}), Some(true)),
         "<think>"
@@ -3064,129 +3051,7 @@ fn the_thinking_key_is_the_one_the_templates_renders_follow() {
         plain.thinking_key_name(),
         Some(ThinkingKeyName::EnableThinking)
     );
-    assert!(
-        !plain.takes_thinking_mode_words()
-            && !plain.takes_enable_thinking_alias()
-            && !plain.takes_thinking_alias()
-    );
-}
-
-/// A template that switches on both booleans and follows `enable_thinking`
-/// where both are given (`enable_thinking | default(thinking)`) is keyed on
-/// `enable_thinking`, and `thinking` is its alias: a request that sends
-/// `thinking: false` alone renders the off prompt, and the gateway reads the
-/// switch off, as it reads `enable_thinking` beside a `thinking` key.
-#[test]
-fn thinking_is_the_alias_of_an_enable_thinking_key_that_wins_over_it() {
-    let template = "{%- set thinking = thinking | default(true) -%}\
-        {%- if enable_thinking | default(thinking) -%}<think>{%- endif -%}";
-    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-    assert_eq!(
-        state.thinking_key_name(),
-        Some(ThinkingKeyName::EnableThinking)
-    );
-    assert_eq!(state.thinking_toggle(), ThinkingToggle::DefaultOn);
-    let kwargs = |pairs: &[(&str, bool)]| -> HashMap<String, serde_json::Value> {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_string(), (*value).into()))
-            .collect()
-    };
-    assert_eq!(
-        state.kwargs_switch(Some(&kwargs(&[("thinking", false)]))),
-        Some((false, SwitchFrom::Alias)),
-        "`thinking: false` alone renders the off prompt, so it switches thinking off"
-    );
-    assert_eq!(
-        state.kwargs_switch(Some(&kwargs(&[("thinking", true)]))),
-        Some((true, SwitchFrom::Alias))
-    );
-    // The key wins where both are given, as the template's render does.
-    assert_eq!(
-        state.kwargs_switch(Some(&kwargs(&[
-            ("thinking", true),
-            ("enable_thinking", false)
-        ]))),
-        Some((false, SwitchFrom::Key))
-    );
-    assert!(state.takes_thinking_alias() && !state.takes_enable_thinking_alias());
-}
-
-/// The template renders a request as sent only where the alias's boolean set
-/// the switch the gateway reads. Where it did not (a null alias, an alias that
-/// is no boolean, a mode word the gateway reads ahead of the alias), the key
-/// is set to the switch, so the template renders what the gateway read.
-#[test]
-fn the_key_is_set_unless_the_alias_set_the_switch() {
-    let state = |template: &str| ChatTemplateState::new(Some(template.to_string())).unwrap();
-    let render = |state: &ChatTemplateState, kwargs: serde_json::Value, thinking: Option<bool>| {
-        let kwargs: HashMap<String, serde_json::Value> = serde_json::from_value(kwargs).unwrap();
-        state
-            .apply(
-                &[],
-                ChatTemplateParams {
-                    template_kwargs: Some(&kwargs),
-                    thinking,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-    };
-    let alias = state(
-        "{%- set thinking = thinking | default(true) -%}\
-         {%- if enable_thinking | default(thinking) -%}<think>{%- endif -%}",
-    );
-    assert!(alias.takes_thinking_alias());
-    // A null `thinking` sets no switch: the typed toggle's on reaches the template.
-    assert_eq!(
-        render(&alias, serde_json::json!({"thinking": null}), Some(true)),
-        "<think>"
-    );
-    // A `thinking` of `"false"` is no boolean: the resolved off reaches the template.
-    assert_eq!(
-        render(
-            &alias,
-            serde_json::json!({"thinking": "false"}),
-            Some(false)
-        ),
-        ""
-    );
-
-    let words = state(
-        "{%- if enable_thinking is defined -%}\
-         {%- if thinking_mode is defined -%}{%- set mode = thinking_mode == 'thinking' -%}\
-         {%- else -%}{%- set mode = enable_thinking -%}{%- endif -%}\
-         {%- elif thinking is defined -%}{%- set mode = thinking -%}\
-         {%- else -%}{%- set mode = true -%}{%- endif -%}\
-         {%- if mode -%}<think>{%- endif -%}",
-    );
-    assert_eq!(
-        words.thinking_key_name(),
-        Some(ThinkingKeyName::EnableThinking)
-    );
-    assert!(words.takes_thinking_alias() && words.takes_thinking_mode_words());
-    // The mode word outranks the alias: `chat` switches off, and the template
-    // reads it once the key is set.
-    assert_eq!(
-        render(
-            &words,
-            serde_json::json!({"thinking": true, "thinking_mode": "chat"}),
-            None
-        ),
-        ""
-    );
-}
-
-/// A second boolean is no alias where a value of it renders the key's
-/// opposite prompt: off would switch thinking off on the key's on prompt.
-#[test]
-fn a_boolean_whose_off_renders_the_key_s_on_prompt_is_no_alias() {
-    let template = "{%- if thinking is defined -%}\
-        {%- if thinking -%}<think>{%- else -%}</think>{%- endif -%}\
-        {%- else -%}{%- if enable_thinking -%}detailed{%- endif -%}<think>{%- endif -%}";
-    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-    assert_eq!(state.thinking_key_name(), Some(ThinkingKeyName::Thinking));
-    assert!(!state.takes_enable_thinking_alias() && !state.takes_thinking_alias());
+    assert!(!plain.takes_thinking_mode_words() && !plain.takes_enable_thinking_alias());
 }
 
 /// A named `tool_use` template renders a request's thinking switch as the
@@ -3290,67 +3155,6 @@ fn a_processor_template_without_the_enable_thinking_alias_is_not_used() {
     assert!(format!("{state:?}").contains("has_processor: false"));
 }
 
-/// The mirror of the case above: beside a default template that takes
-/// `thinking` as the alias of its `enable_thinking` key, a processor template
-/// keyed on `enable_thinking` alone would think on a tool-less request whose
-/// `thinking: false` the parser reads as off. It is not used.
-#[test]
-fn a_processor_template_without_the_thinking_alias_is_not_used() {
-    let default = "{%- set thinking = thinking | default(true) -%}default:\
-        {%- if enable_thinking | default(thinking) -%}<think>{%- endif -%}";
-    let without_alias = "processor:{%- if enable_thinking | default(true) -%}<think>{%- endif -%}";
-    let templates = ConfigChatTemplates {
-        default: Some(default.to_string()),
-        tool_use: None,
-    };
-    let state =
-        ChatTemplateState::from_checkpoint(templates, Some(without_alias.to_string())).unwrap();
-    assert!(state.takes_thinking_alias());
-    assert!(format!("{state:?}").contains("has_processor: false"));
-    let kwargs = HashMap::from([("thinking".to_string(), serde_json::json!(false))]);
-    let switched_off = ChatTemplateParams {
-        template_kwargs: Some(&kwargs),
-        ..Default::default()
-    };
-    assert_eq!(state.apply(&[], switched_off).unwrap(), "default:");
-}
-
-/// A second boolean that switches the template and loses to the key where
-/// both are given, but renders prompts of its own, is the key's alias all the
-/// same: the gateway reads a request that sends it alone as the switch, and
-/// the template renders that request as sent, not with the key set (which
-/// would render the key's prompt, and hand the template a pair of booleans its
-/// renders were not read with).
-#[test]
-fn an_alias_with_prompts_of_its_own_is_read_as_the_switch_and_rendered_as_sent() {
-    let template = "{%- if enable_thinking is defined -%}\
-        {%- if enable_thinking -%}<think>{%- else -%}<think></think>{%- endif -%}\
-        {%- elif thinking -%}<think>{%- endif -%}";
-    let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-    assert_eq!(
-        state.thinking_key_name(),
-        Some(ThinkingKeyName::EnableThinking)
-    );
-    assert!(state.takes_thinking_alias() && !state.takes_enable_thinking_alias());
-    // The key's renders do not say the default (a bare turn renders neither
-    // of its prompts); the alias's off render is the absent one.
-    assert_eq!(state.thinking_toggle(), ThinkingToggle::DefaultOff);
-    let kwargs = HashMap::from([("thinking".to_string(), serde_json::json!(false))]);
-    assert_eq!(
-        state.kwargs_switch(Some(&kwargs)),
-        Some((false, SwitchFrom::Alias))
-    );
-    let params = ChatTemplateParams {
-        template_kwargs: Some(&kwargs),
-        ..Default::default()
-    };
-    assert_eq!(
-        state.apply(&[], params).unwrap(),
-        "",
-        "the template's own render of `thinking: false`, not the key's `<think></think>`"
-    );
-}
-
 /// A template that only binds the name `thinking` and switches on
 /// `enable_thinking` is keyed on `enable_thinking`: a `set` target, a
 /// macro's parameter and the parameter read inside the macro, a keyword
@@ -3382,11 +3186,7 @@ fn a_template_that_binds_thinking_from_enable_thinking_is_keyed_on_enable_thinki
             "{template}"
         );
         let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
-        // The `thinking` a render is handed is overwritten, so it is no alias.
-        assert!(
-            !state.takes_enable_thinking_alias() && !state.takes_thinking_alias(),
-            "{template}"
-        );
+        assert!(!state.takes_enable_thinking_alias(), "{template}");
         let messages = [serde_json::json!({"role": "user", "content": "q"})];
         let out = state
             .apply(

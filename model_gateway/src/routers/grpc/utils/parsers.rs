@@ -341,9 +341,7 @@ pub fn should_mark_reasoning_started(
 ///
 /// Only checks the key that the template actually uses (e.g. `enable_thinking`
 /// for Qwen3, `thinking` for Kimi-K2.5), plus vLLM's `enable_thinking` alias
-/// for renderers that declare it (`RendererCapabilities::enable_thinking_alias`)
-/// and the `thinking` alias of an `enable_thinking` key whose template follows
-/// it where the key is not given (`RendererCapabilities::thinking_alias`).
+/// for renderers that declare it (`RendererCapabilities::enable_thinking_alias`).
 /// This prevents mismatches where the user passes a key name the template
 /// ignores. A renderer that takes a `thinking_mode` of `"thinking"` or
 /// `"chat"` ahead of its boolean key (`RendererCapabilities::thinking_mode_words`,
@@ -372,21 +370,8 @@ pub(crate) fn extract_thinking_from_kwargs(
         }
     }
     match key {
-        // A template that follows `thinking` where `enable_thinking` is not
-        // given (`enable_thinking | default(thinking)`) is read from it too;
-        // `enable_thinking` wins when both are present, as the template does.
         Some(ThinkingKeyName::EnableThinking) => {
-            let kwargs = kwargs?;
-            kwargs
-                .get("enable_thinking")
-                .and_then(Value::as_bool)
-                .or_else(|| {
-                    tokenizer
-                        .renderer_capabilities()
-                        .thinking_alias
-                        .then(|| kwargs.get("thinking").and_then(Value::as_bool))
-                        .flatten()
-                })
+            kwargs?.get("enable_thinking").and_then(Value::as_bool)
         }
         // Renderers that honour vLLM's `enable_thinking` alias (DeepSeek-V3.2,
         // V4 and V4.1) read it too; `thinking` wins when both are present, the
