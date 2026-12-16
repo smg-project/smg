@@ -152,7 +152,8 @@ struct Counted {
     /// The id the wait's worker stands under.
     id: WorkerId,
     number: u64,
-    /// Whether the wait ended as it put its worker back ([`Self::ends`]).
+    /// Whether the wait ended under its worker's lock ([`Self::ends`]): it
+    /// put its worker back, or found it the wait's no more.
     ended: AtomicBool,
 }
 
@@ -174,8 +175,8 @@ impl Counted {
     }
 
     /// Whether the wait for `worker` is over. One that is over is counted
-    /// no more. One that put its worker back is over with that step
-    /// ([`Self::ends`]).
+    /// no more. One that put its worker back, or found it the wait's no
+    /// more, is over with that step ([`Self::ends`]).
     ///
     /// The worker is looked at under its lock, and a wait that is over is
     /// counted no more in the same step. That lock is the one a worker is
