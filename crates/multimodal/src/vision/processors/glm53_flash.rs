@@ -2702,6 +2702,111 @@ mod tests {
             .is_err());
     }
 
+    /// Pins the out-of-line short-row 16-bit table writer (`float16` on patch
+    /// sides `8..16`) for exact parity against two-pass `preprocess` into dirty
+    /// (`0xA5`) pooled buffers, partial-edge strips, temporal counts `1..=3`,
+    /// zero-sided refusals, and verifies `bfloat16` (with formula), `float32`,
+    /// and patch-16 stay off the table-only path.
+    #[test]
+    fn short_rows_half_table_wire_matches_float_path_across_dirty_buffers_and_edges() {
+        static DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let make_rgb = |w: u32, h: u32, seed: u32| {
+            let mut s = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+            let mut raw = vec![0u8; (w * h * 3) as usize];
+            for b in &mut raw {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (s >> 24) as u8;
+            }
+            DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw).unwrap())
+        };
+
+        for (resize, patch, temporal, w, h) in [
+            (true, 14usize, 2usize, 1u32, 1u32),
+            (true, 14, 2, 1, 45),
+            (true, 14, 2, 45, 1),
+            (true, 14, 2, 29, 27),
+            (false, 14, 1, 56, 56),
+            (false, 14, 2, 28, 28),
+            (false, 14, 3, 56, 56),
+            (false, 14, 2, 560, 560),
+            (false, 16, 2, 64, 64),
+        ] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":{resize},"patch_size":{patch},"merge_size":2,"temporal_patch_size":{temporal},"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+            let img = make_rgb(w, h, (patch * 97 + temporal * 13 + w as usize) as u32);
+            let ref_out = proc.preprocess(&[&img]).unwrap();
+
+            for dtype in [
+                EncoderDtype::Float16,
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float32,
+                EncoderDtype::Uint8,
+            ] {
+                TOOK_SHORT_HALF_TABLE.set(0);
+                let actual = buffer_pool::with_pool(&DIRTY_POOL, || {
+                    let mut dirty = vec![0xA5_u8; 512 * 1024];
+                    dirty.clear();
+                    buffer_pool::recycle(dirty);
+                    proc.preprocess_wire(&[&img], dtype)
+                });
+                let took = TOOK_SHORT_HALF_TABLE.get();
+                match dtype {
+                    EncoderDtype::Float16 => {
+                        assert_eq!(
+                            took,
+                            usize::from(splits_short_rows(patch)),
+                            "patch={patch} {w}x{h} f16 took={took}"
+                        );
+                    }
+                    EncoderDtype::Float32 | EncoderDtype::Uint8 => {
+                        assert_eq!(
+                            took, 0,
+                            "patch={patch} {w}x{h} {dtype} must not take f16 table"
+                        );
+                    }
+                    EncoderDtype::BFloat16 => {
+                        let has_formula =
+                            WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16)
+                                .is_some_and(|w| half_table_only(&w).is_none());
+                        if has_formula || !splits_short_rows(patch) {
+                            assert_eq!(took, 0, "patch={patch} {w}x{h} bf16 formula took={took}");
+                        }
+                    }
+                }
+                if let Some(res) = actual {
+                    let wire_bytes = res.unwrap().encoder_input.into_bytes_as(dtype).unwrap();
+                    let ref_bytes = ref_out.encoder_input.clone().into_bytes_as(dtype).unwrap();
+                    assert_eq!(
+                        wire_bytes, ref_bytes,
+                        "patch={patch} t={temporal} {w}x{h} {dtype}"
+                    );
+                }
+            }
+        }
+
+        // Zero-sided inputs refuse identically on preprocess_wire and preprocess.
+        let proc = Glm53FlashProcessor::new();
+        for (w, h) in [(0u32, 0u32), (0, 56), (56, 0)] {
+            let zero = DynamicImage::ImageRgb8(RgbImage::new(w, h));
+            let ref_err = proc.preprocess(&[&zero]).unwrap_err().to_string();
+            for dtype in [
+                EncoderDtype::Float16,
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float32,
+            ] {
+                let wire_err = proc
+                    .preprocess_wire(&[&zero], dtype)
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(wire_err, ref_err, "{w}x{h} {dtype}");
+            }
+        }
+    }
+
     #[test]
     fn an_image_is_counted_and_sized_over_its_whole_temporal_patch() {
         // The token count and the element count of an image read the canvas
