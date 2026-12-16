@@ -3939,6 +3939,11 @@ mod tests {
                         .preprocess_wire(batch, dtype)
                         .expect("float wire dtype is written in one pass")
                         .unwrap_err();
+                    assert_eq!(
+                        std::mem::discriminant(&actual),
+                        std::mem::discriminant(&expected),
+                        "{case} {dtype}: error variant {actual:?} vs {expected:?}"
+                    );
                     assert_eq!(actual.to_string(), expected.to_string(), "{case} {dtype}");
                 }
                 assert!(
@@ -4349,6 +4354,11 @@ mod tests {
                     .preprocess_wire(&[&first, &second], dtype)
                     .unwrap()
                     .unwrap_err();
+                assert_eq!(
+                    std::mem::discriminant(&actual),
+                    std::mem::discriminant(&expected),
+                    "{dtype}: error variant {actual:?} vs {expected:?}"
+                );
                 assert_eq!(actual.to_string(), expected.to_string(), "{dtype}");
             }
         }
@@ -4373,11 +4383,11 @@ mod tests {
             buffer_pool::recycle(primed_2m);
             buffer_pool::recycle(primed_4m);
             assert_eq!(MISMATCH_POOL.held(), primed_cap);
-            let check_refused_untouched =
-                |proc: &LlavaProcessor, batch: &[&DynamicImage], case: &str| {
-                    let expected = proc
-                        .preprocess(batch)
-                        .expect_err("float path refuses mismatched or over-limit batch");
+            let check_refused_matches_expected =
+                |proc: &LlavaProcessor,
+                 batch: &[&DynamicImage],
+                 expected: &TransformError,
+                 case: &str| {
                     for dtype in [
                         EncoderDtype::BFloat16,
                         EncoderDtype::Float16,
@@ -4387,6 +4397,11 @@ mod tests {
                             .preprocess_wire(batch, dtype)
                             .expect("float wire dtype is handled")
                             .expect_err("wire path refuses batch");
+                        assert_eq!(
+                            std::mem::discriminant(&actual),
+                            std::mem::discriminant(expected),
+                            "{case} ({dtype}): error variant {actual:?} vs {expected:?}"
+                        );
                         assert_eq!(actual.to_string(), expected.to_string(), "{case} ({dtype})");
                         assert_eq!(
                             MISMATCH_POOL.held(),
@@ -4394,6 +4409,13 @@ mod tests {
                             "{case} ({dtype}) took nothing from the pool"
                         );
                     }
+                };
+            let check_refused_untouched =
+                |proc: &LlavaProcessor, batch: &[&DynamicImage], case: &str| {
+                    let expected = proc
+                        .preprocess(batch)
+                        .expect_err("float path refuses mismatched or over-limit batch");
+                    check_refused_matches_expected(proc, batch, &expected, case);
                 };
             check_refused_untouched(
                 &passthrough,
@@ -4426,13 +4448,27 @@ mod tests {
             );
 
             let pad_no_resize = LlavaProcessor::new_with_pad().with_preprocessor_config(&cfg);
+            // Straddle the 512 MiB limit (6688 under, 6700 over) without
+            // asking `preprocess` to materialize a 640 MiB 6688x6688 tensor;
+            // keep float-path parity on a smaller 1x1000 strip.
             let under_limit_strip = DynamicImage::ImageRgb8(RgbImage::new(1, 6688));
+            let expected_6688 = TransformError::InvalidShape {
+                expected: "[3, 336, 336]".to_string(),
+                actual: vec![3, 6688, 6688],
+            };
+            check_refused_matches_expected(
+                &pad_no_resize,
+                &[&small_b, &under_limit_strip],
+                &expected_6688,
+                "pad mismatched 1x6688 strip under limit returns InvalidShape",
+            );
+            let small_strip = DynamicImage::ImageRgb8(RgbImage::new(1, 1000));
             let over_a = DynamicImage::ImageRgb8(RgbImage::new(1, 6700));
             let over_b = DynamicImage::ImageRgb8(RgbImage::new(1, 6800));
             for (batch, case) in [
                 (
-                    vec![&small_b, &under_limit_strip],
-                    "pad mismatched strip under limit returns InvalidShape",
+                    vec![&small_b, &small_strip],
+                    "pad mismatched 1x1000 strip matches float InvalidShape",
                 ),
                 (
                     vec![&over_a, &smaller],
@@ -4501,7 +4537,7 @@ mod tests {
                 assert_eq!(
                     MATCH_REFUSAL_POOL.held(),
                     remaining,
-                    "{dtype}: wire reserved on matching sizes is freed on trailing refusal"
+                    "{dtype}: wire taken on matching sizes is not recycled on trailing refusal"
                 );
             }
         });
@@ -4512,7 +4548,7 @@ mod tests {
             Err(TransformError::ReserveRefused(_))
         ));
 
-        // Decoder limit refusal matches the float path's error message.
+        // Decoder limit refusal matches the float path's error variant and message.
         let mut huge_target = LlavaProcessor::new();
         huge_target.image_size = 50_000;
         let tiny = lcg_rgb_image(16, 16, 84);
@@ -4526,6 +4562,11 @@ mod tests {
                 .preprocess_wire(&[&tiny], dtype)
                 .unwrap()
                 .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&wire_err),
+                std::mem::discriminant(&float_err),
+                "{dtype}: error variant {wire_err:?} vs {float_err:?}"
+            );
             assert_eq!(wire_err.to_string(), float_err.to_string(), "{dtype}");
         }
     }

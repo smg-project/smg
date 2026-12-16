@@ -2866,15 +2866,23 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
     );
 
     let pad_no_resize = LlavaProcessor::new_with_pad().with_preprocessor_config(&config);
+    // Straddle the 512 MiB limit (6688 under, 6700 over) without building a
+    // 640 MiB float tensor for the expected error; keep float-path parity on a
+    // smaller 1x1000 strip.
     let strip_under = DynamicImage::ImageRgb8(RgbImage::new(1, 6688));
+    let strip_small = DynamicImage::ImageRgb8(RgbImage::new(1, 1000));
     let strip_over = DynamicImage::ImageRgb8(RgbImage::new(1, 6700));
-    let pad_under_err = pad_no_resize
-        .preprocess(&[&small, &strip_under])
-        .expect_err("pad mismatched strip returns InvalidShape");
+    let pad_under_err = TransformError::InvalidShape {
+        expected: "[3, 336, 336]".to_string(),
+        actual: vec![3, 6688, 6688],
+    };
+    let pad_small_err = pad_no_resize
+        .preprocess(&[&small, &strip_small])
+        .expect_err("pad mismatched 1x1000 strip returns InvalidShape");
     let pad_over_err = pad_no_resize
         .preprocess(&[&small, &strip_over])
         .expect_err("pad over-limit strip returns ShapeError");
-    assert!(matches!(pad_under_err, TransformError::InvalidShape { .. }));
+    assert!(matches!(pad_small_err, TransformError::InvalidShape { .. }));
     assert!(matches!(pad_over_err, TransformError::ShapeError(_)));
 
     let cases = [
@@ -2891,6 +2899,13 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
             [&small, &strip_under],
             &pad_under_err,
             Some(strip_under.as_bytes().len()),
+        ),
+        (
+            "pad no-resize [336x336, 1x1000]",
+            &pad_no_resize,
+            [&small, &strip_small],
+            &pad_small_err,
+            Some(strip_small.as_bytes().len()),
         ),
         (
             "pad no-resize [336x336, 1x6700]",
@@ -2929,6 +2944,11 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
                     .expect("the wire call's thread")
             });
             assert_eq!(
+                std::mem::discriminant(&wire_err),
+                std::mem::discriminant(expected),
+                "{label} ({dtype}): error variant {wire_err:?} vs {expected:?}"
+            );
+            assert_eq!(
                 wire_err.to_string(),
                 expected.to_string(),
                 "{label} ({dtype})"
@@ -2948,6 +2968,105 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
                     count.bytes
                 );
             }
+        }
+    }
+}
+
+/// When a trailing LLaVA 1.5 image has the same emitted size as the first image but fails
+/// the decoder limit inside the write loop, the reserved wire buffer is freed rather than
+/// leaked or returned to the pool: on a cold pool, `HELD_BYTES` rises by at least the wire
+/// buffer during the call and returns to its baseline afterward on both the formula road
+/// (square `bfloat16`) and the table road (`float16`, `float32`, and rectangular
+/// `bfloat16`).
+#[test]
+fn a_trailing_llava_refusal_frees_its_reserved_wire() {
+    use std::collections::HashMap;
+
+    use common::counting_alloc::HELD_BYTES;
+    use llm_multimodal::vision::processors::LlavaProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let square = LlavaProcessor::new();
+    let rect_cfg = PreProcessorConfig {
+        crop_size: Some(HashMap::from([
+            ("height".to_string(), 320),
+            ("width".to_string(), 336),
+        ])),
+        ..Default::default()
+    };
+    let rect = LlavaProcessor::new().with_preprocessor_config(&rect_cfg);
+    let first = DynamicImage::ImageRgb8(RgbImage::new(336, 336));
+    let thin = DynamicImage::ImageRgb8(RgbImage::new(1, 1_586));
+
+    let roads = [
+        (
+            "default square (formula bf16 + table f16/f32)",
+            &square,
+            336usize * 336,
+        ),
+        (
+            "rectangular crop (table bf16/f16/f32)",
+            &rect,
+            320usize * 336,
+        ),
+    ];
+
+    for (road, proc, pixels) in roads {
+        let expected = proc
+            .preprocess(&[&first, &thin])
+            .expect_err("float path refuses 1x1586 resize");
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let wire_bytes = 2 * 3 * pixels * dtype.element_size();
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (wire_err, baseline, after, peak) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let [baseline, _] = HELD_BYTES.get();
+                        HELD_BYTES.set([baseline, baseline]);
+                        let err = proc
+                            .preprocess_wire(&[&first, &thin], dtype)
+                            .expect("a float dtype is written in one pass")
+                            .expect_err("trailing 1x1586 image is refused");
+                        let [after, peak] = HELD_BYTES.get();
+                        (err, baseline, after, peak)
+                    })
+                    .join()
+                    .expect("the wire call's thread")
+            });
+            assert_eq!(
+                std::mem::discriminant(&wire_err),
+                std::mem::discriminant(&expected),
+                "{road} ({dtype}): error variant {wire_err:?} vs {expected:?}"
+            );
+            assert_eq!(
+                wire_err.to_string(),
+                expected.to_string(),
+                "{road} ({dtype})"
+            );
+            assert!(
+                peak - baseline >= wire_bytes,
+                "{road} ({dtype}): expected wire allocation >= {wire_bytes}, peak delta was {}",
+                peak - baseline
+            );
+            assert_eq!(
+                after, baseline,
+                "{road} ({dtype}): reserved wire must be freed on trailing refusal (leaked {} bytes)",
+                after.saturating_sub(baseline)
+            );
+            assert_eq!(
+                buffer_pool::trim_if_quiet(),
+                0,
+                "{road} ({dtype}): refused wire must not be returned to the pool"
+            );
         }
     }
 }
