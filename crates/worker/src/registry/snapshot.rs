@@ -1,6 +1,6 @@
 //! Static routing pools and adapter counts for one membership generation.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
@@ -12,6 +12,12 @@ use crate::{
 
 type Workers = Arc<[Arc<dyn Worker>]>;
 
+/// A worker's runtime and transport.
+type Wire = (RuntimeType, ConnectionMode);
+
+/// A pool's workers by base URL: each engine's ranks.
+type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
+
 /// Whether `worker` shows a model `pick` takes: one of its cards, or its
 /// primary model, under which a request that names no model is placed even
 /// where its cards leave that model out.
@@ -20,7 +26,7 @@ pub(super) fn any_model_shown(worker: &dyn Worker, pick: &mut dyn FnMut(&str) ->
 }
 
 /// Transport and role determine one pool. External providers also belong to `External`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RoutingPool {
     HttpRegular,
     GrpcPipelineRegular,
@@ -126,32 +132,59 @@ impl InferencePoolCounts {
 }
 
 /// The registry builds the lists and their counts together, before any request can read them.
-#[derive(Debug)]
 pub struct RoutingSnapshot {
     members: Workers,
     pools: [Workers; RoutingPool::COUNT],
+    on_wire: FxHashMap<(RoutingPool, Wire), Workers>,
+    ranks: [RanksByUrl; RoutingPool::COUNT],
+    empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
 }
 
+/// The indexes are left out: they repeat the members, and the base URLs keyed
+/// raw would show what a worker's own `Debug` redacts.
+impl fmt::Debug for RoutingSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoutingSnapshot")
+            .field("members", &self.members)
+            .field("pools", &self.pools)
+            .field("sglang_grpc", &self.sglang_grpc)
+            .field("scoped", &self.scoped)
+            .field("several_models", &self.several_models)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Generation for RoutingSnapshot {
     fn of(members: Workers) -> Self {
         let mut pools: [Vec<_>; RoutingPool::COUNT] = Default::default();
+        let mut parts = FxHashMap::<(RoutingPool, Wire), Vec<_>>::default();
+        let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
-            let adapter = spec.runtime_type == RuntimeType::Sglang
-                && *worker.connection_mode() == ConnectionMode::Grpc;
-            if let Some(pool) = pool {
+            let wire = Self::wire_of(worker.as_ref());
+            let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
+            let external = spec.runtime_type == RuntimeType::External;
+            for pool in pool
+                .into_iter()
+                .chain(external.then_some(RoutingPool::External))
+            {
                 pools[pool.index()].push(worker);
+                parts.entry((pool, wire)).or_default().push(worker);
+                ranks[pool.index()]
+                    .entry(worker.base_url())
+                    .or_default()
+                    .push(worker);
+            }
+            if let Some(pool) = pool {
                 sglang_grpc[pool.index()] += usize::from(adapter);
             }
-            if spec.runtime_type == RuntimeType::External {
-                pools[RoutingPool::External.index()].push(worker);
-            } else if is_inference_pool_spec(spec) {
+            if !external && is_inference_pool_spec(spec) {
                 if let Some(label) = spec.labels.get(INFERENCE_POOL_LABEL) {
                     scoped
                         .entry(label)
@@ -165,15 +198,26 @@ impl Generation for RoutingSnapshot {
             .filter_map(|(label, counts)| Some((InferencePoolKey::parse(label).ok()?, counts)))
             .collect();
         // A reader may keep state on a pool list until it drops, so none outlives its generation.
-        let mut empty: Option<Workers> = None;
-        let pools = pools.map(|pool| {
-            if pool.len() == members.len() {
-                Arc::clone(&members)
-            } else if pool.is_empty() {
-                Arc::clone(empty.get_or_insert_with(|| Arc::from([])))
+        let empty: Workers = Arc::from([]);
+        let part_of = |part: Vec<&Arc<dyn Worker>>, whole: &Workers| {
+            if part.len() == whole.len() {
+                Arc::clone(whole)
+            } else if part.is_empty() {
+                Arc::clone(&empty)
             } else {
-                pool.into_iter().cloned().collect()
+                part.into_iter().cloned().collect()
             }
+        };
+        let pools = pools.map(|pool| part_of(pool, &members));
+        let on_wire = parts
+            .into_iter()
+            .map(|((pool, wire), part)| ((pool, wire), part_of(part, &pools[pool.index()])))
+            .collect();
+        let ranks = ranks.map(|engines| {
+            engines
+                .into_iter()
+                .map(|(url, ranks)| (url.into(), ranks.into_iter().cloned().collect()))
+                .collect()
         });
         let mut first = None;
         let several_models = members.iter().any(|worker| {
@@ -184,6 +228,9 @@ impl Generation for RoutingSnapshot {
         Self {
             members,
             pools,
+            on_wire,
+            ranks,
+            empty,
             sglang_grpc,
             scoped,
             several_models,
@@ -198,6 +245,36 @@ impl Generation for RoutingSnapshot {
 impl RoutingSnapshot {
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
+    }
+
+    /// The part of `pool` on `runtime` over `connection`, in the pool's
+    /// order: the pool's own list where all of it is on that wire.
+    pub fn pool_on(
+        &self,
+        pool: RoutingPool,
+        runtime: RuntimeType,
+        connection: ConnectionMode,
+    ) -> &Workers {
+        self.on_wire
+            .get(&(pool, (runtime, connection)))
+            .unwrap_or(&self.empty)
+    }
+
+    /// The wire [`Self::pool_on`] files `worker` under: its runtime and
+    /// its transport.
+    pub fn wire_of(worker: &dyn Worker) -> (RuntimeType, ConnectionMode) {
+        (
+            worker.metadata().spec.runtime_type,
+            *worker.connection_mode(),
+        )
+    }
+
+    /// The workers of `pool` at `base_url`, each rank of a data-parallel
+    /// engine, in the pool's order.
+    pub fn ranks_at(&self, pool: RoutingPool, base_url: &str) -> &[Arc<dyn Worker>] {
+        self.ranks[pool.index()]
+            .get(base_url)
+            .map_or(&[][..], |ranks| &**ranks)
     }
 
     pub fn sglang_grpc_count(&self, pool: RoutingPool) -> usize {
@@ -327,6 +404,62 @@ mod tests {
         for (pool, list) in pools {
             assert_eq!(list.strong_count(), 0, "{pool:?}");
         }
+    }
+
+    #[test]
+    fn a_generation_indexes_its_ranks_by_base_url_and_its_pools_by_wire() {
+        let worker = |url: &str, runtime, connection, rank| -> Arc<dyn Worker> {
+            let builder = BasicWorkerBuilder::new(url)
+                .runtime_type(runtime)
+                .connection_mode(connection);
+            Arc::new(match rank {
+                Some(rank) => builder.dp_config(rank, 2).build(),
+                None => builder.build(),
+            })
+        };
+        let (grpc, http) = (ConnectionMode::Grpc, ConnectionMode::Http);
+        let members: Workers = Arc::from([
+            worker("http://a:1", RuntimeType::Sglang, grpc, Some(0)),
+            worker("http://a:1", RuntimeType::Sglang, grpc, Some(1)),
+            worker("http://b:1", RuntimeType::Vllm, grpc, None),
+            worker("http://c:1", RuntimeType::Sglang, http, None),
+        ]);
+        let snapshot = RoutingSnapshot::of(Arc::clone(&members));
+        let urls = |workers: &[Arc<dyn Worker>]| -> Vec<String> {
+            workers
+                .iter()
+                .map(|worker| worker.url().to_owned())
+                .collect()
+        };
+
+        let regular = RoutingPool::GrpcPipelineRegular;
+        let at = |pool, url| urls(snapshot.ranks_at(pool, url));
+        assert_eq!(at(regular, "http://a:1"), urls(&members[..2]));
+        assert!(at(RoutingPool::HttpRegular, "http://a:1").is_empty());
+        assert!(at(regular, "http://gone:1").is_empty());
+        let sglang = snapshot.pool_on(regular, RuntimeType::Sglang, grpc);
+        assert_eq!(urls(sglang), urls(&members[..2]));
+        let vllm = snapshot.pool_on(regular, RuntimeType::Vllm, grpc);
+        assert_eq!(urls(vllm), urls(&members[2..3]));
+        assert!(snapshot
+            .pool_on(regular, RuntimeType::Sglang, http)
+            .is_empty());
+        let whole = snapshot.pool(RoutingPool::HttpRegular);
+        let on_wire = snapshot.pool_on(RoutingPool::HttpRegular, RuntimeType::Sglang, http);
+        assert!(
+            Arc::ptr_eq(on_wire, whole),
+            "a pool on one wire is its own part"
+        );
+
+        let rebuilt = RoutingSnapshot::of(Arc::from([Arc::clone(&members[2])]));
+        assert!(rebuilt.ranks_at(regular, "http://a:1").is_empty());
+        assert!(rebuilt
+            .pool_on(regular, RuntimeType::Sglang, grpc)
+            .is_empty());
+        assert_eq!(
+            urls(rebuilt.ranks_at(regular, "http://b:1")),
+            urls(&members[2..3])
+        );
     }
 
     #[test]

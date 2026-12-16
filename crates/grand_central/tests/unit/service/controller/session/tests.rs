@@ -77,9 +77,11 @@ use crate::{
 
 mod counts;
 mod floors;
+mod gateway_failures;
 mod generations;
 mod named;
 mod pages;
+mod stopped_gateways;
 mod turns;
 mod vetoes;
 
@@ -189,6 +191,7 @@ impl Bed {
             holder: holder.to_owned(),
             term,
             looked: true,
+            takeovers: [0; 2],
         });
     }
 

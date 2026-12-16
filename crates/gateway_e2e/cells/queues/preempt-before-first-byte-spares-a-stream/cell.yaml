@@ -1,0 +1,69 @@
+shows: A placed stream that has sent its first byte is not put out under before_first_byte, and the higher request waits its turn.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # A stream of the default band: it runs 6 seconds, and its first token
+  # leaves after the first pass. Put out, it would end cut, and an open
+  # request that ends so fails the cell.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Six passes: the first token has left.
+  - wait: { ms: 1500 }
+  # The interactive class is band 100, in the top queue: it waits for `ahead`.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Sent 1.5 seconds into the 6 of `ahead`, so it waits out the rest.
+  - answers:
+      of: high
+      status: 200
+      worker: { a: 1 }
+      took_ms: { min: 3000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "100", end: turn }
+      is: 1
+  - metric:
+      name: smg_policy_admission_preempted_total
+      labels: { admission: gate }
+      is: 0
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: policy_needs_text }
+      is: 3

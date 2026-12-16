@@ -1,9 +1,8 @@
-//! The classic routing-key override rows: a pool of workers, what a router
-//! holds on them (the requests, the routing keys, the requests of one key),
-//! and a list of requests, keyed or not, under a policy and one of the
-//! sticky map's four assignments. The gateway places a keyed request of a
-//! policy that reads no key itself by its sticky map, and puts a key with
-//! two requests on its worker to the policy or the map's mode again.
+//! The sticky override applies to keyed requests whose policy doesn't handle stickiness.
+//! The gateway follows a routable pin until its worker has two requests in flight for that key.
+//! For a new key or a capped pin it asks the policy (`delegate`) or uses the map's assignment
+//! mode. A capped pin moves only to a different worker below the cap for that key.
+//! As in the recording, only explicit steps change worker counts and availability in replay.
 
 use std::collections::BTreeMap;
 
@@ -22,44 +21,35 @@ use smg_grand_central::{
 
 use crate::{Outcome, Recorded, Replayed};
 
-/// The rule these rows record, as a sheet's head names it.
 pub const POLICY: &str = "sticky_override";
 
-/// The header a document names for the key. A row's request states its key
-/// as a fact, so the replay reads no header.
+/// The spec names this header. `Bed` takes keys directly from the row.
 const HEADER: &str = "x-smg-routing-key";
 
-/// One worker of a row: the requests the host holds on it and the routing
-/// keys that have a request in flight on it.
+/// `keys` counts distinct routing keys with requests in flight on this worker.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct WorkerState {
     in_flight: u32,
     keys: u16,
 }
 
+/// `Loads` sets each worker's total in flight. `Held` sets the counts used for one key's cap
+/// on each worker. Counts persist until a step updates the same total or key.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its routing key, if it carries one, and its model.
     Pick { key: Option<String>, model: String },
-    /// A worker stops being routable.
     Down(usize),
-    /// The worker is routable again.
     Up(usize),
-    /// The requests the host holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// The requests of one routing key in flight on each worker, from here
-    /// on: the count a rule's cap reads.
     Held { key: String, on: Vec<u16> },
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// The policy under the override: the preset of the same name here.
     policy: String,
-    /// The assignment, in the spelling the gateway's configuration and this
-    /// crate's document share.
+    /// The gateway configuration and the spec share these assignment names.
     assignment: Assignment,
     workers: Vec<WorkerState>,
     steps: Vec<Step>,
@@ -67,16 +57,11 @@ pub struct Row {
 }
 
 impl Row {
-    /// The document a gateway's routing settings give for the row
-    /// ([`RoutingSettings::policy_document`]): the row's policy with every
-    /// setting at its flag's default, under the sticky override with the
-    /// row's assignment. Or the settings' refusal, in its own words.
+    /// Use the gateway's default idle time and sweep interval with the row's assignment.
     fn spec(&self) -> Result<PolicySpec, String> {
         self.spec_at(14_400, 60)
     }
 
-    /// [`Self::spec`] with the override's idle time and the seconds
-    /// between two of its sweeps.
     fn spec_at(
         &self,
         max_idle_secs: u64,
@@ -85,22 +70,14 @@ impl Row {
         self.document(true, max_idle_secs, eviction_interval_secs)
     }
 
-    /// The document the same settings give with the override off: the
-    /// row's policy alone.
+    /// Where sheets lack coverage, compare `delegate` picks with the policy alone.
     fn alone(&self) -> Result<PolicySpec, String> {
         self.document(false, 14_400, 60)
     }
 
-    /// A round robin row's picks, turned to the start its sheet recorded.
-    /// A rotation starts where its policy first sights its list: at the
-    /// list's first worker in a registry made for the row, and here at a
-    /// row the engine's own claim draws. No engine repeats a start, so
-    /// such a row is held to the gateway's turns from the row's own first
-    /// pick: every pick moves by the rows between the two first picks. A
-    /// key's pin moves with them, since its first request took a turn.
-    /// Such a row moves no count and no worker's state, so its workers
-    /// stand alike and the turn changes nothing else. A row of any other
-    /// policy is answered as it ran.
+    /// Round robin starts at worker zero in the recorder's fresh registry. The engine
+    /// claims its own start. Rotate pins too, since each new key here takes a turn.
+    /// This comparison requires interchangeable workers with no changes to counts or availability.
     fn turned_to(&self, picked: Vec<usize>, recorded: &[usize]) -> Vec<usize> {
         if self.policy != "round_robin" {
             return picked;
@@ -122,8 +99,7 @@ impl Row {
             .collect()
     }
 
-    /// The settings' document for the row's policy, with every setting of
-    /// the policy at its flag's default.
+    /// Use the gateway's flag defaults for the policy and preserve any refusal from the settings.
     fn document(
         &self,
         overridden: bool,
@@ -189,15 +165,12 @@ impl Row {
     }
 }
 
-/// The engine of the row over the row's pool in its starting state, with
-/// the host's side of a dispatch: the lease carries the session and what
-/// the decision did with its key.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
-    /// The routing keys each worker held at the row's start.
+    /// Initial active key counts per worker, separate from `held`.
     keys: Vec<u16>,
-    /// The requests of each key the row's steps hold on each worker.
+    /// In-flight requests per worker for each key tracked by name.
     held: BTreeMap<String, Vec<u16>>,
     scratch: Scratch,
     /// The host's clock, microseconds: each request has its own instant.
@@ -205,13 +178,10 @@ struct Bed {
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// row's form.
     fn new(row: &Row) -> Result<Self, String> {
         Self::under(row, &row.spec()?)
     }
 
-    /// The bed of `row` under `spec`.
     fn under(row: &Row, spec: &PolicySpec) -> Result<Self, String> {
         let engine = spec.validate().map_err(|err| err.to_string())?;
         let pool = row
@@ -238,11 +208,8 @@ impl Bed {
         })
     }
 
-    /// One request decided and dispatched, as a host commits it: the pins
-    /// move by the lease's session and verdict. Each row of the pool states
-    /// what the host counts for this request: the requests of its own key on
-    /// the worker, and the keys the worker holds. The counts move by the
-    /// row's own steps, as they did under the recorder.
+    /// Report every dispatch. The lease must carry the session and the decision's verdict
+    /// so the engine updates the right pins.
     fn pick(&mut self, key: Option<&str>, model: &str, seed: u64) -> usize {
         self.clock += 1_000;
         let own = key.and_then(|key| self.held.get(key));
@@ -277,7 +244,6 @@ impl Bed {
         target.position as usize
     }
 
-    /// One step of the row; a request answers the worker it was placed on.
     fn step(&mut self, step: &Step, seed: u64) -> Option<usize> {
         match step {
             Step::Pick { key, model } => return Some(self.pick(key.as_deref(), model, seed)),
@@ -298,9 +264,7 @@ impl Bed {
     }
 }
 
-/// The row run once from a fresh engine: the worker each request went to,
-/// or the validator's words. `draw` separates the seeds of a drawn row's
-/// runs; a sequence row is run `0`.
+/// `draw` offsets the seeds for each run. Sequences use zero.
 fn run(row: &Row, draw: u64) -> Result<Vec<usize>, String> {
     let mut bed = Bed::new(row)?;
     Ok(row
@@ -311,8 +275,6 @@ fn run(row: &Row, draw: u64) -> Result<Vec<usize>, String> {
         .collect())
 }
 
-/// This crate's outcome for the row, in the shape of the recorded one, or
-/// its refusal of the row's form.
 fn replay(row: &Row) -> Replayed {
     match &row.outcome {
         Outcome::Sequence(recorded) => match run(row, 0) {
@@ -320,9 +282,7 @@ fn replay(row: &Row) -> Replayed {
             Err(why) => Replayed::Refused(why),
         },
         Outcome::Counts { draws, .. } => {
-            // Each draw runs the row from a fresh engine, as the recorder
-            // ran it from a fresh registry: a key pinned in one draw would
-            // decide the next. The row's last request is the one counted.
+            // Match the recorder's fresh registry per draw so a pin can't decide the next draw.
             let mut counts = vec![0u32; row.workers.len()];
             for draw in 1..=u64::from(*draws) {
                 match run(row, draw) {
@@ -356,12 +316,7 @@ impl Recorded for Row {
     }
 }
 
-/// A key used again after its idle time and before the next sweep keeps
-/// its worker, and past that sweep it is placed anew. The gateway's sticky
-/// map forgets an idle key at its periodic sweep alone, and a use of the
-/// key ahead of that sweep renews it
-/// (`model_gateway/src/policies/manual.rs:395` and `:234`).
-/// No sheet records a time, so this case states the rule.
+/// Sheets omit time. The gateway expires idle pins only at a sweep. Reuse before then renews them.
 #[test]
 fn a_key_used_after_its_idle_time_and_before_the_sweep_keeps_its_worker() {
     let row = Row {
@@ -391,31 +346,11 @@ fn a_key_used_after_its_idle_time_and_before_the_sweep_keeps_its_worker() {
     bed.clock += 61_000_000;
     let again = bed.pick(Some("k1"), "m", 2);
     assert_eq!((first, again), (0, 0), "the key kept its worker");
-    // Past the next sweep the key is forgotten and placed anew.
     bed.clock += 3_600_000_000;
     assert_eq!(bed.pick(Some("k1"), "m", 3), 1, "the sweep forgot the key");
 }
 
-/// `passthrough` under the override, which no sheet of the gateway records.
-/// It is held to the gateway's rule
-/// (`model_gateway/src/policies/registry.rs`, `select_sticky`) by a twin bed
-/// that runs the policy alone, asked a request with no key wherever the
-/// gateway asks its policy:
-///
-/// - A key's first request goes where the policy sends it, and is pinned
-///   there (`:769-780`).
-/// - The key's next request follows the pin, and the policy is not asked
-///   (`:733-739`, reached from `:661-662` ahead of the policy's call at
-///   `:664`). So a request with no key takes the policy's next answer, the
-///   same on both beds, and that answer is another worker by then.
-/// - With two requests of the key on its worker the policy is asked again
-///   (`:740-748`), and the key's next request goes to its pick, a worker
-///   under that count (`:758-760`).
-///
-/// The case runs over a list of three workers and over one of sixteen. From
-/// sixteen workers on the engine draws first for a request with no key and
-/// runs the whole pass for a key with no pin, and the gateway asks one
-/// policy for both: the two must send a request to one worker.
+/// From 16 workers on, `passthrough` must agree across the keyless draw and a new key's full pass.
 #[test]
 fn a_key_goes_where_its_policy_sends_it_and_then_follows_its_pin() {
     for workers in [3, 16] {
@@ -436,14 +371,12 @@ fn a_key_goes_where_its_policy_sends_it_and_then_follows_its_pin() {
         let mut keyed = Bed::new(&row).expect("the settings' document under the override");
         let alone = row.alone().expect("the policy's own document");
         let mut alone = Bed::under(&row, &alone).expect("an engine");
-        // `passthrough` sends every request to the first worker that takes
-        // one: with that worker down, the key lands on the next.
+        // `passthrough` takes the first eligible worker. Start with worker 0 down to pin another.
         for bed in [&mut keyed, &mut alone] {
             bed.pool[0].health.healthy = false;
         }
         let pin = keyed.pick(Some("k1"), "m", 1);
         assert_eq!(pin, alone.pick(None, "m", 1), "{workers}: a new key");
-        // Worker 0 is back: the policy alone goes there, and the pin stays.
         for bed in [&mut keyed, &mut alone] {
             bed.pool[0].health.healthy = true;
         }
@@ -451,7 +384,6 @@ fn a_key_goes_where_its_policy_sends_it_and_then_follows_its_pin() {
         let next = keyed.pick(None, "m", 3);
         assert_eq!(next, alone.pick(None, "m", 3), "{workers}: no key");
         assert_ne!(next, pin, "{workers}: the policy alone goes elsewhere");
-        // Two requests of the key are on its worker.
         let mut on = vec![0; workers];
         on[pin] = 2;
         keyed.held.insert("k1".into(), on);
@@ -467,23 +399,8 @@ fn a_key_goes_where_its_policy_sends_it_and_then_follows_its_pin() {
     }
 }
 
-/// `bucket` under the override, for a single request.
-/// The gateway's policy holds a bucket of sizes for the prefill workers of
-/// a pair alone (`model_gateway/src/policies/registry.rs:1716-1727`), and
-/// draws a healthy worker among single ones
-/// (`model_gateway/src/policies/bucket.rs:186-191`). This crate's stage
-/// places a prefill decision alone and draws for every other. So a single
-/// request's worker is a draw on both sides, and a twin bed that runs the
-/// policy alone draws the same worker for the same seed:
-///
-/// - A key's first request goes where the draw sends it.
-/// - The key's next requests follow that pin, under seeds whose draw is
-///   another worker.
-/// - With two requests of the key on its worker the draw is asked again,
-///   and the pin moves where it lands on another worker.
-///
-/// No sheet records `bucket` under the override, so this case states the
-/// rule.
+/// The gateway buckets only paired prefill. The engine draws outside prefill, so both
+/// policies draw a healthy worker for a single request.
 #[test]
 fn bucket_draws_for_a_key_and_then_follows_its_pin() {
     let row = Row {
@@ -508,14 +425,12 @@ fn bucket_draws_for_a_key_and_then_follows_its_pin() {
         let pin = keyed.pick(Some("k1"), "m", seed);
         assert_eq!(pin, alone.pick(None, "m", seed), "seed {seed}: a new key");
         pins.push(pin);
-        // The pin is followed whatever the seed draws.
         let mut elsewhere = false;
         for next in 100..116_u64 {
             assert_eq!(keyed.pick(Some("k1"), "m", next), pin, "seed {seed}: a pin");
             elsewhere |= alone.pick(None, "m", next) != pin;
         }
         assert!(elsewhere, "seed {seed}: the draw alone goes elsewhere");
-        // Two requests of the key are on its worker: the draw is asked.
         let mut on = vec![0; 3];
         on[pin] = 2;
         keyed.held.insert("k1".into(), on);
@@ -543,12 +458,7 @@ fn bucket_draws_for_a_key_and_then_follows_its_pin() {
     assert!(pins.len() > 1, "the draw spreads new keys: {pins:?}");
 }
 
-/// Rows copied from the recorded sheet: a pin under the cap and under two
-/// models, a key seen first under three assignments, each pin order after a
-/// failover, and at the cap a pin that follows, a pick on the pinned worker
-/// again, a pick on a worker at the cap, every worker at the cap and the
-/// policy's draw. Then a request with no key beside a pinned key under
-/// `delegate`, over round robin, random, a pick of two and cache-aware.
+/// Rows copied from the gateway's recorded sheet.
 pub const INLINE: &str = r#"{
   "recorded_from": "c75b44dee16c6b1d7c1f070be1494e96923ec12b",
   "policy": "sticky_override",
@@ -794,24 +704,14 @@ pub const INLINE: &str = r#"{
   ]
 }"#;
 
-/// The policies that count what they sent a worker, under the override,
-/// through the engine over a gateway's worker objects. There a request's
-/// guard says its dispatch, and no stage hears the dispatch of a request
-/// the override's rule placed: the rule keeps it from the profile. The
-/// beds above run the engine's rows, where a host says every dispatch
-/// whole.
+/// Guards report dispatches on gateway worker objects. Policy stages hear no dispatch
+/// for a request placed by the override rule. [`Bed`] reports every dispatch directly.
 mod sends;
 
-/// The rows that hold a request with no key, played through the one call
-/// a gateway asks for a request, over worker objects
-/// ([`InProcess::place`](smg_grand_central::engine::InProcess::place)).
-/// The call reads a request's key off the header the document names, as a
-/// gateway's does, so the engine says itself whether the request states
-/// one. Under a policy that one pick decides, a request with no key is
-/// then answered by that pick ahead of its making. Each request must go
-/// where the gateway sent it. A request with no key comes back with no
-/// key derived, and under such a policy with no event owed: the policy's
-/// own pick, as with the override off.
+/// Replay rows containing keyless requests through
+/// [`InProcess::place`](smg_grand_central::engine::InProcess::place) with the configured header.
+/// A keyless request must return without a key. A one-pick policy can answer it before
+/// building the request and owes no events, just as with the override off.
 #[cfg(feature = "in-process")]
 pub mod through_the_one_call {
     use std::sync::Arc;
@@ -827,17 +727,13 @@ pub mod through_the_one_call {
     use super::{Row, Step, WorkerState, HEADER};
     use crate::{same_outcome, Outcome};
 
-    /// The model every such row asks for.
     const MODEL: &str = "m";
 
-    /// A sheet's rows, read past its head.
     #[derive(Deserialize)]
     struct Sheet {
         rows: Vec<Row>,
     }
 
-    /// The row's workers as a gateway holds them: worker objects, each
-    /// with the requests and the routing keys the row states on it.
     fn fleet(workers: &[WorkerState]) -> Arc<[Arc<dyn Worker>]> {
         let object = |(i, state): (usize, &WorkerState)| {
             let worker = ready_worker(&format!("http://worker-{i}:8000"), MODEL);
@@ -850,8 +746,6 @@ pub mod through_the_one_call {
         workers.iter().enumerate().map(object).collect()
     }
 
-    /// A step that moves a count or a worker's state, as the recorder
-    /// moved it on the gateway's worker objects. A request moves none.
     fn moved(list: &[Arc<dyn Worker>], step: &Step) {
         match step {
             Step::Pick { .. } => {}
@@ -880,21 +774,14 @@ pub mod through_the_one_call {
         }
     }
 
-    /// A row's engine over its fleet, as a gateway holds both.
     struct Host {
         engine: &'static InProcess,
         list: Arc<[Arc<dyn Worker>]>,
-        /// Whether one pick of the row's policy decides a request.
         one_pick: bool,
     }
 
     impl Host {
-        /// One request through the one call, with `key` under the
-        /// document's header: the worker it went to. Its dispatch and its
-        /// end are said at once where the placement owes them, so no
-        /// request stands in flight but by the row's own steps. A request
-        /// with no key that comes back with a key, or under a policy one
-        /// pick decides with an event owed, is no pick of the policy's.
+        /// Finish any events immediately so only the row's steps leave requests in flight.
         fn placed(&self, members: LentList<'_>, key: Option<&str>) -> Result<usize, String> {
             let keyed = key.map(|key| [(HEADER, key)]);
             let headers: &dyn HeaderRead = keyed.as_ref().map_or(&(), |keyed| keyed);
@@ -928,17 +815,13 @@ pub mod through_the_one_call {
     }
 
     impl Row {
-        /// Whether a request of the row carries no key.
         fn asks_with_no_key(&self) -> bool {
             let keyless = |step: &Step| matches!(step, Step::Pick { key: None, .. });
             self.steps.iter().any(keyless)
         }
 
-        /// The row through the one call, from a fresh engine over a fresh
-        /// fleet: its outcome in the recorded shape. A drawn row's last
-        /// request is asked of that one engine for every draw, behind the
-        /// steps ahead of it: it carries no key, so each ask is the
-        /// policy's own draw, whatever a key ahead of it pinned.
+        /// The final request of a counts row here is keyless. Each repeat is the policy's own
+        /// draw on the same engine, regardless of earlier pins.
         fn through(&self) -> Result<Outcome, String> {
             let spec = AppliedSpec::validate(&self.spec()?).map_err(|err| err.to_string())?;
             let host = Host {
@@ -947,7 +830,6 @@ pub mod through_the_one_call {
                 list: fleet(&self.workers),
                 one_pick: matches!(&*self.policy, "round_robin" | "random" | "passthrough"),
             };
-            // The list as its host lends it: with the cell it keeps beside it.
             let cell = ListCell::default();
             let members = LentList::of(&host.list, &cell);
             let mut picks = Vec::new();
@@ -979,9 +861,7 @@ pub mod through_the_one_call {
         }
     }
 
-    /// The rows of a sheet that hold a request with no key, each played
-    /// through the one call: how many they are, and each one whose answer
-    /// is not the recorded one.
+    /// Returns the number of rows containing a keyless request and their replay failures.
     pub fn replay(text: &str) -> (usize, Vec<String>) {
         let sheet: Sheet = serde_json::from_str(text).expect("a sheet of these rows");
         let keyless = |row: &&Row| row.asks_with_no_key();
