@@ -1,0 +1,17 @@
+# Round-robin over the workers under the overload thresholds, with a
+# sessions rule over it. Where every worker is over, the request is shed.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky
+    overload: { shed_when_all_vetoed: true }

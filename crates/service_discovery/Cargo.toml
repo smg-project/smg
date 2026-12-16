@@ -1,6 +1,6 @@
 [package]
 name = "smg-service-discovery"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Worker discovery for SMG: the Kubernetes, file, Slurm and Consul providers and their reconciler, behind a host trait"
 license = "Apache-2.0"

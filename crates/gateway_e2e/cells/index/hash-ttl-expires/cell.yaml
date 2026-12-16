@@ -1,0 +1,36 @@
+shows: A hash placement idle past its one-second TTL names no holder, so its prefix is placed afresh on the less loaded worker.
+
+workers:
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+
+script:
+  # `a` is busy before the prefix is placed, so no step waits between
+  # `first` and `before`.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: first
+      count: 1
+      headers: { x-pin: a, x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Within the TTL the holder is named.
+  - send:
+      as: before
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Two seconds idle: past the TTL of one second.
+  - wait: { ms: 2500 }
+  - send:
+      as: after
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # Least load alone would send it to `b`.
+  - answers: { of: before, status: 200, worker: { a: 1 } }
+  - answers: { of: after, status: 200, worker: { b: 1 } }

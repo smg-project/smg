@@ -1,0 +1,52 @@
+shows: A streamed request that finds every worker overloaded is refused before its first event with 503 and the code of a buffered shed, and is streamed once a worker is under.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - send:
+      as: chat-streamed
+      count: 3
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  - send:
+      as: completions-streamed
+      count: 2
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4, stream: true }
+  # `b` under again: the same streamed request is placed on it.
+  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send:
+      as: served
+      count: 2
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  # The shed comes before any event, so the answer is a plain JSON refusal
+  # with the load poll interval, 100 ms under the harness, in whole seconds.
+  - answers:
+      of: chat-streamed
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: "1", content-type: "application/json" }
+  - answers:
+      of: completions-streamed
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: "1", content-type: "application/json" }
+  - answers:
+      of: served
+      status: 200
+      worker: { b: 2 }
+      headers: { content-type: "text/event-stream" }
+  - received: { a: 0, b: 2 }
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 5

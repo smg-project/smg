@@ -1,0 +1,18 @@
+shows: Under least-cost with the term sent.tokens, after a prompt of 4,000 tokens to one worker the next requests go to the other.
+
+workers:
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+
+script:
+  - send: { as: large, prompt_tokens: 4000, headers: { x-pin: a } }
+  # Each short prompt adds a few tokens to `b`, far under the 4,000 on `a`.
+  - send: { as: next, count: 3 }
+
+expect:
+  - answers: { of: large, status: 200, worker: { a: 1 } }
+  # The count of requests sent would tie the two after the first, and
+  # send one of the last two to `a`.
+  - answers: { of: next, status: 200, worker: { b: 3 } }
+  - received: { a: 1, b: 3 }
