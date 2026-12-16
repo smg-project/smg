@@ -10,7 +10,7 @@ use smg_worker::{
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
     workflow::{
         kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
-        validate_constrained_decoding_label, DP_WIDTH_LABELS,
+        validate_constrained_decoding_label,
     },
 };
 use tracing::{debug, info, warn};
@@ -539,14 +539,8 @@ fn fresh_in_rank_space(
 ) -> HashMap<String, String> {
     let current = &worker.metadata().spec.labels;
     let before = &worker.metadata().discovered_labels;
-    let mut width_source = fresh.clone();
-    for key in DP_WIDTH_LABELS {
-        if let Some(value) = current.get(key) {
-            if before.get(key) != Some(value) {
-                width_source.insert(key.to_string(), value.clone());
-            }
-        }
-    }
+    // Resolve the two width labels exactly as the rebuilt worker will.
+    let width_source = refreshed_labels(current, before, fresh);
     report_for_rank(fresh, worker.dp_rank().zip(worker.dp_size()), &width_source)
 }
 

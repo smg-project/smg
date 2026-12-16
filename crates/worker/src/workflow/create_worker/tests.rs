@@ -1470,6 +1470,27 @@ fn decode_and_running_window_agree_on_attention_dp_width() {
     }
 }
 
+/// Both gRPC flag discovery and a ZMQ width must yield to the operator.
+#[test]
+fn tokenspeed_opt_out_overrides_the_other_discovered_label() {
+    for (engine, operator) in [
+        (("enable_dp_attention", "true"), ("attn_dp_size", "1")),
+        (("attn_dp_size", "4"), ("enable_dp_attention", "false")),
+    ] {
+        let hand = labels_of(&[operator]);
+        let reported = labels_of(&[engine, ("max_num_seqs", "128")]);
+        let merged = merge_labels(&reported, &hand);
+        let mut spec = WorkerSpec::new("grpc://ts:8000");
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        spec.dp_size = Some(4);
+        spec.dp_rank = Some(1);
+        spec.labels = labels_for_rank(&merged, Some((1, 4)), &hand);
+        assert_eq!(spec.labels["max_num_seqs"], "128");
+        assert_eq!(WorkerMetadata::resolve_attention_dp_width(&spec), None);
+        assert!(!spec.labels.contains_key(engine.0));
+    }
+}
+
 /// TokenSpeed shares the window unless discovery explicitly opts out.
 #[test]
 fn tokenspeed_defaults_to_one_shared_scheduler_group() {

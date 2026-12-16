@@ -961,6 +961,18 @@ async fn create_worker_refuses_labels_and_fields_the_routers_cannot_read() {
             "max_running_requests",
         ),
         (
+            json!({"url": url, "labels": {"attn_dp_size": "0"}}),
+            "attn_dp_size",
+        ),
+        (
+            json!({"url": url, "labels": {"attn_dp_size": "4294967296"}}),
+            "attn_dp_size",
+        ),
+        (
+            json!({"url": url, "labels": {"enable_dp_attention": "yes"}}),
+            "enable_dp_attention",
+        ),
+        (
             json!({"url": url, "labels": {"dp_size": "zero"}}),
             "dp_size",
         ),
@@ -1048,6 +1060,9 @@ async fn update_worker_refuses_a_cost_or_labels_the_routers_cannot_read() {
         json!({"cost": 0}),
         json!({"cost": -2.0}),
         json!({"labels": {"supports_vision": "yes"}}),
+        json!({"labels": {"attn_dp_size": "invalid"}}),
+        json!({"labels": {"attn_dp_size": "0"}}),
+        json!({"labels": {"enable_dp_attention": "TRUE"}}),
         json!({"labels": {"max_running_requests": "many"}}),
     ] {
         let update: WorkerUpdateRequest =

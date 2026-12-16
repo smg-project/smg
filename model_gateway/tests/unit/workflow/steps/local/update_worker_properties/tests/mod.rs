@@ -203,6 +203,27 @@ fn grpc_decode_worker(
     )
 }
 
+/// A refresh must use the operator's width for both the recorded window
+/// and the rank's drain rate when discovery uses the other spelling.
+#[test]
+fn refreshing_a_rank_preserves_the_operator_attention_dp_opt_out() {
+    for (engine, operator) in [
+        (("enable_dp_attention", "true"), ("attn_dp_size", "1")),
+        (("attn_dp_size", "4"), ("enable_dp_attention", "false")),
+    ] {
+        let old = labels_of(&[("max_num_seqs", "64")]);
+        let current = merge_labels(&old, &labels_of(&[operator]));
+        let worker = grpc_decode_worker(Some((1, 4)), current.clone(), old.clone());
+        let fresh = labels_of(&[engine, ("max_num_seqs", "128")]);
+        let ranked = fresh_in_rank_space(&worker, &fresh);
+        assert_eq!(ranked["max_num_seqs"], "128");
+        let merged = refreshed_labels(&current, &old, &ranked);
+        assert_eq!(merged[operator.0], operator.1);
+        assert!(!merged.contains_key(engine.0));
+        assert_eq!(merged["max_num_seqs"], "128");
+    }
+}
+
 /// A DP flag only the operator set still sizes the engine's share on a
 /// refresh: the fresh window is mapped with the width the worker's labels
 /// use, so the rank follows the engine's new window and the record keeps

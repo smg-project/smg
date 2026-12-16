@@ -2290,20 +2290,19 @@ impl WorkerLoadResponse {
         {
             return None;
         }
-        let sorted_unique = self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank);
-        if !sorted_unique {
-            if self.loads.len() <= 16 {
-                let has_dup = self.loads.iter().enumerate().any(|(i, load)| {
-                    self.loads[..i]
-                        .iter()
-                        .any(|earlier| earlier.dp_rank == load.dp_rank)
-                });
-                if has_dup {
-                    return None;
-                }
-            } else {
-                let mut seen = HashSet::with_capacity(self.loads.len());
-                if !self.loads.iter().all(|load| seen.insert(load.dp_rank)) {
+        if !self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank) {
+            // The monitor retains ranks 0..64 in arrival order. Even a
+            // reversed 64-rank report needs no allocation under the tally
+            // lock. Raw reports may also carry sparse, larger rank IDs.
+            let mut seen = 0u64;
+            let mut higher = HashSet::new();
+            for row in &self.loads {
+                if let Some(bit) = 1u64.checked_shl(row.dp_rank as u32) {
+                    if seen & bit != 0 {
+                        return None;
+                    }
+                    seen |= bit;
+                } else if !higher.insert(row.dp_rank) {
                     return None;
                 }
             }
@@ -3446,6 +3445,26 @@ mod active_kv_and_rank_coverage_tests {
         ] {
             assert_eq!(snap.active_kv_tokens(), expected, "{snap:?}");
         }
+    }
+
+    /// Rank order does not affect coverage, including across the bit mask boundary.
+    #[test]
+    fn reversed_rank_ids_must_still_be_unique() {
+        let mut report = WorkerLoadResponse {
+            dp_rank_count: 64,
+            loads: (0..64)
+                .rev()
+                .map(|id| rank(id, 100, 20, 0.2, None))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(report.total_active_kv_tokens(), Some(1_280));
+        report.loads[63].dp_rank = 63;
+        assert_eq!(report.verified_dp_rank_count(), None);
+        report.loads[63].dp_rank = 127;
+        assert_eq!(report.verified_dp_rank_count(), Some(64));
+        report.loads[0].dp_rank = 127;
+        assert_eq!(report.verified_dp_rank_count(), None);
     }
 
     #[test]

@@ -46,6 +46,7 @@ use crate::{
         error::{WorkerError, WorkerResult},
         metadata::WorkerKeyCheck,
     },
+    labels::{ATTN_DP_SIZE_LABEL, ENABLE_DP_ATTENTION_LABEL},
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -141,6 +142,17 @@ pub fn merge_labels(
                 }
             }
         }
+    }
+    // Discovery can spell the shared group as a width or a flag. An
+    // operator's opt-out must win across spellings. A true flag still
+    // permits a discovered width smaller than the whole replica set.
+    if by_hand.contains_key(ATTN_DP_SIZE_LABEL) {
+        labels.remove(ENABLE_DP_ATTENTION_LABEL);
+    } else if by_hand
+        .get(ENABLE_DP_ATTENTION_LABEL)
+        .is_some_and(|flag| flag == "false")
+    {
+        labels.remove(ATTN_DP_SIZE_LABEL);
     }
     for (key, value) in by_hand {
         labels.insert(key.clone(), value.clone());
