@@ -800,10 +800,12 @@ struct Withheld {
     /// `Default::default` zeroes all eight tail bytes (`0x20..0x27`) in one
     /// store.
     _pad: [u8; 3],
-    /// `fed` count recorded when `seed` left bytes withheld (`0` when none or
-    /// when `fed` exceeded `u32::MAX`). Kept in `Withheld`'s tail padding so
-    /// [`ByteLevelIncremental`] stays 64 bytes with unchanged step offsets and
-    /// `new` zeroes `ends_replaced` and `seed_fed` together.
+    /// `fed` count recorded when `seed` left bytes withheld (`0` when none).
+    /// While `fed` still equals it, `finish_into` resets and releases nothing;
+    /// rejected steps put `fed` back on the cold error road so only an
+    /// accepted `step` / `step_into` ends suppression. Kept in `Withheld`'s
+    /// tail padding so [`ByteLevelIncremental`] stays 64 bytes with unchanged
+    /// step offsets and `new` zeroes `ends_replaced` and `seed_fed` together.
     seed_fed: u32,
 }
 
@@ -868,7 +870,9 @@ pub(crate) struct ByteLevelIncremental {
     fast_limit: u8,
     skip_special_tokens: bool,
     unknown: UnknownId,
-    /// Tokens fed so far, to place the once-per-stream report.
+    /// Accepted tokens fed so far: places the once-per-stream invalid-UTF-8
+    /// report and distinguishes a post-seed step from an immediate `finish_into`
+    /// (`self.fed == self.pending.seed_fed as usize`).
     fed: usize,
     /// Whether this stream's invalid bytes were reported already.
     reported: bool,
@@ -954,10 +958,13 @@ pub(crate) fn cut_start(bytes: &[u8]) -> usize {
 }
 
 impl ByteLevelIncremental {
-    /// Formats the error for an absent id under [`UnknownId::Reject`].
+    /// Undoes the speculative `fed` increment on the cold reject road and
+    /// formats the error for an absent id under [`UnknownId::Reject`], keeping
+    /// immediate-finish suppression intact when no token was accepted.
     #[cold]
     #[inline(never)]
-    fn reject_unknown<T>(token_id: TokenIdType) -> Result<T> {
+    fn reject_unknown<T>(&mut self, token_id: TokenIdType) -> Result<T> {
+        self.fed -= 1;
         Err(anyhow!("unknown token id {token_id}"))
     }
 
@@ -1103,7 +1110,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let Some(&entry) = self.table.entries.get(token_id as usize) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(String::new()),
-                UnknownId::Reject => Self::reject_unknown(token_id),
+                UnknownId::Reject => self.reject_unknown(token_id),
             };
         };
         let flag = entry.flag();
@@ -1117,7 +1124,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
             if flag == ABSENT {
                 return match self.unknown {
                     UnknownId::Drop => Ok(String::new()),
-                    UnknownId::Reject => Self::reject_unknown(token_id),
+                    UnknownId::Reject => self.reject_unknown(token_id),
                 };
             }
         }
@@ -1129,7 +1136,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let Some(&entry) = self.table.entries.get(token_id as usize) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(false),
-                UnknownId::Reject => Self::reject_unknown(token_id),
+                UnknownId::Reject => self.reject_unknown(token_id),
             };
         };
         let flag = entry.flag();
@@ -1151,7 +1158,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
             if flag == ABSENT {
                 return match self.unknown {
                     UnknownId::Drop => Ok(false),
-                    UnknownId::Reject => Self::reject_unknown(token_id),
+                    UnknownId::Reject => self.reject_unknown(token_id),
                 };
             }
         }
@@ -1585,13 +1592,16 @@ pub(crate) mod tests {
         dec: &mut ByteLevelIncremental,
         token_id: TokenIdType,
     ) -> Result<Option<String>> {
-        dec.fed += 1;
         let Some((piece, special)) = dec.table.entry(token_id) else {
             return match dec.unknown {
-                UnknownId::Drop => Ok(None),
+                UnknownId::Drop => {
+                    dec.fed += 1;
+                    Ok(None)
+                }
                 UnknownId::Reject => Err(anyhow!("unknown token id {token_id}")),
             };
         };
+        dec.fed += 1;
         if dec.skip_special_tokens && special {
             return Ok(None);
         }
