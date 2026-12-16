@@ -10,8 +10,9 @@ use llm_tokenizer::{
     chat_template::ChatTemplateLoadError,
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
-    traits::Tokenizer,
+    traits::{CheckpointFamily, Tokenizer},
 };
+use openai_protocol::profile::ProviderProfile;
 use serde::{Deserialize, Serialize};
 use smg_grpc_client::{tokenizer_bundle, tokenizer_bundle::StreamBundle};
 use smg_worker::{
@@ -385,7 +386,7 @@ async fn load_from_source(
 }
 
 /// Look up vocabulary size by the outcome ID, which can differ from the requested ID
-/// on a duplicate.
+/// on a duplicate, and give the name the contract of the checkpoint it now holds.
 fn note_load_outcome(
     app_context: &AppContext,
     config: &TokenizerConfigRequest,
@@ -393,10 +394,11 @@ fn note_load_outcome(
 ) -> WorkflowResult<Option<usize>> {
     let name = &config.name;
 
-    let vocab_size = app_context
-        .tokenizer_registry
-        .get_by_id(outcome.id())
-        .map(|e| e.tokenizer.vocab_size());
+    let entry = app_context.tokenizer_registry.get_by_id(outcome.id());
+    let vocab_size = entry.as_ref().map(|e| e.tokenizer.vocab_size());
+    if let Some(entry) = &entry {
+        register_checkpoint_contract(name, entry.tokenizer.as_ref());
+    }
 
     match outcome {
         LoadOutcome::Loaded { id } => {
@@ -421,6 +423,34 @@ fn note_load_outcome(
     }
 
     Ok(vocab_size)
+}
+
+/// Give the model registered under `name` the provider contract its
+/// checkpoint carries, whatever the name: a DeepSeek V4 or V4.1 checkpoint
+/// takes DeepSeek's, read from its architecture rather than from the
+/// renderer that renders its prompts. Any other checkpoint, DeepSeek V3.2
+/// and older among them, carries none: the DeepSeek contract was calibrated
+/// on V4 and V4.1. A name that selects a vendor contract of its own, and one
+/// a configured alias gave a contract, keep theirs
+/// ([`ProviderProfile::register_checkpoint_contract`]).
+fn register_checkpoint_contract(name: &str, tokenizer: &dyn Tokenizer) {
+    let family = tokenizer.checkpoint_family();
+    let profile = if matches!(
+        family,
+        Some(CheckpointFamily::DeepseekV4 | CheckpointFamily::DeepseekV41)
+    ) {
+        ProviderProfile::DeepSeek
+    } else {
+        ProviderProfile::Generic
+    };
+    if ProviderProfile::register_checkpoint_contract(name, profile) {
+        info!(
+            model = %name,
+            ?family,
+            ?profile,
+            "the checkpoint's architecture gives the model its provider contract"
+        );
+    }
 }
 
 fn with_optional_cache(

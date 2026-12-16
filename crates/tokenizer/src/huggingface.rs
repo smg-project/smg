@@ -58,9 +58,9 @@ use crate::{
     python_chat::PythonChatRenderer,
     token_text::TokenTextTable,
     traits::{
-        append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
-        Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        append_step_text, AppendedStep, ChatTemplateOutput, CheckpointFamily, DecodeStep, Decoder,
+        EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
+        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::UnigramEncoder,
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -108,6 +108,9 @@ pub struct HuggingFaceTokenizer {
     eos_token_ids: Vec<TokenIdType>,
     /// Which renderer applies chat templates for this model.
     renderer: Renderer,
+    /// The family `config.json` declares, read at load and kept whatever
+    /// renderer renders the prompts (see `checkpoint_family_of`).
+    checkpoint_family: Option<CheckpointFamily>,
     /// Checkpoint identity and media policy resolved when binding the template.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
@@ -1605,6 +1608,7 @@ impl HuggingFaceTokenizer {
             .parent()
             .map(|dir| detect_renderer_from_config(dir, chat_template_str.is_some()))
             .unwrap_or(Renderer::Jinja);
+        let checkpoint_family = tokenizer_path.parent().and_then(detect_checkpoint_family);
 
         if matches!(renderer, Renderer::Inkling2) {
             let added = tokenizer.get_added_tokens_decoder();
@@ -1810,6 +1814,7 @@ impl HuggingFaceTokenizer {
             eos_token_ids,
             profile: renderer.profile(),
             renderer,
+            checkpoint_family,
             has_byte_fallback,
             byte_fallback_values,
             end_reads_through_stages,
@@ -2525,6 +2530,7 @@ impl HuggingFaceTokenizer {
             response_template: None,
             eos_token_ids: Vec::new(), // No directory path in from_tokenizer
             renderer: Renderer::Jinja,
+            checkpoint_family: None,
             glm: None,
             media_handling: Default::default(),
             deepseek_v31: None,
@@ -4172,6 +4178,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.response_template.as_ref()
     }
 
+    fn checkpoint_family(&self) -> Option<CheckpointFamily> {
+        self.checkpoint_family
+    }
+
     fn eos_token_ids(&self) -> &[TokenIdType] {
         &self.eos_token_ids
     }
@@ -4431,12 +4441,13 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
         debug!(?path, "selected Inkling2 typed renderer");
         return Renderer::Inkling2;
     }
-    if arch_strs.contains(&"DeepseekV41ForCausalLM") || model_type == Some("deepseek_v41") {
+    let family = checkpoint_family_of(&arch_strs, model_type);
+    if family == Some(CheckpointFamily::DeepseekV41) {
         let table = detect_dsv41_effort_table(dir);
         debug!(?path, ?table, "selected DeepseekV41 chat-template renderer");
         return Renderer::DeepseekV41(table);
     }
-    if arch_strs.contains(&"DeepseekV4ForCausalLM") {
+    if family == Some(CheckpointFamily::DeepseekV4) {
         if has_chat_template {
             debug!(
                 ?path,
@@ -4448,6 +4459,40 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
         return Renderer::DeepseekV4;
     }
     Renderer::Jinja
+}
+
+/// The family a checkpoint's `config.json` names, by the architectures and
+/// model type that select the DeepSeek V4 and V4.1 renderers in
+/// [`detect_renderer_from_config`]; V4.1 is checked first, as it is there.
+fn checkpoint_family_of(
+    architectures: &[&str],
+    model_type: Option<&str>,
+) -> Option<CheckpointFamily> {
+    if architectures.contains(&"DeepseekV41ForCausalLM") || model_type == Some("deepseek_v41") {
+        Some(CheckpointFamily::DeepseekV41)
+    } else if architectures.contains(&"DeepseekV4ForCausalLM") {
+        Some(CheckpointFamily::DeepseekV4)
+    } else {
+        None
+    }
+}
+
+/// The family the sibling `config.json` declares ([`checkpoint_family_of`]),
+/// whatever renderer the checkpoint gets: a V4 checkpoint with a chat
+/// template of its own renders through the template and is still V4. A
+/// missing or malformed file names none.
+fn detect_checkpoint_family(dir: &Path) -> Option<CheckpointFamily> {
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
+    let architectures: Vec<&str> = config
+        .get("architectures")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    checkpoint_family_of(
+        &architectures,
+        config.get("model_type").and_then(|v| v.as_str()),
+    )
 }
 
 /// Pick the effort table of a V4.1 checkpoint from its shipped

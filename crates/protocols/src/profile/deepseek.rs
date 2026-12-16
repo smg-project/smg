@@ -2,7 +2,10 @@
 //! smg-project/deepseek-provider-verifier against deepseek-flash and deepseek-v4-pro.
 //! See <https://api-docs.deepseek.com/api/create-chat-completion/>.
 //!
-//! Older V3/R1 models and opaque aliases retain the baseline. This profile
+//! Older V3/R1 models retain the baseline, and so does an opaque name unless
+//! the checkpoint served under it is a V4 or V4.1 one (the gateway records
+//! that when it registers the model's tokenizer,
+//! `ProviderProfile::register_checkpoint_contract`). This profile
 //! does not claim the vendor's context window, sampling behavior or JSON
 //! constraints for a self-hosted worker, nor enforce documented history and
 //! identifier restrictions the official API did not enforce in calibration,

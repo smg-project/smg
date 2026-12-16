@@ -552,6 +552,125 @@ async fn two_names_over_one_tokenizer_directory_hold_one_tokenizer() {
     assert_eq!(app_context.tokenizer_registry.len(), 2);
 }
 
+/// A tokenizer directory beside the checkpoint configuration `config`.
+fn checkpoint_dir(config: &serde_json::Value) -> tempfile::TempDir {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+    dir
+}
+
+/// The prompt `tokenizer` renders for a chat request to `model` with the
+/// request's `thinking` and `reasoning_effort` fields, after the request is
+/// normalized under the profile its model selects.
+fn normalized_prompt(model: &str, fields: serde_json::Value, tokenizer: &dyn Tokenizer) -> String {
+    use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};
+
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "q"}],
+    });
+    body.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    let mut request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    Normalizable::normalize(&mut request);
+    process_chat_messages(&request, tokenizer, None)
+        .unwrap()
+        .text
+}
+
+/// A DeepSeek V4 or V4.1 checkpoint registered under an opaque name reads
+/// the DeepSeek contract, as it does under a DeepSeek name: thinking off
+/// beside a thinking effort renders the non-thinking prompt, and thinking on
+/// beside `none` the thinking one. A name nothing registered reads the
+/// default profile, which renders each the other way.
+#[tokio::test]
+async fn a_deepseek_v4_checkpoint_under_an_opaque_name_reads_the_deepseek_contract() {
+    let app_context = app_context(WorkerRegistry::new());
+    // Names unique to this test: the profile table is process-wide.
+    for (config, opaque, vendor) in [
+        (
+            serde_json::json!({"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}),
+            "opaque-name-of-a-registered-v41-checkpoint",
+            "deepseek-v4.1-flash",
+        ),
+        (
+            serde_json::json!({"architectures": ["DeepseekV4ForCausalLM"]}),
+            "opaque-name-of-a-registered-v4-checkpoint",
+            "deepseek-v4-pro",
+        ),
+    ] {
+        let dir = checkpoint_dir(&config);
+        assert_eq!(ProviderProfile::for_model(opaque), ProviderProfile::Generic);
+        let entry = registered(&app_context, request(opaque, dir.path())).await;
+        assert_eq!(
+            ProviderProfile::for_model(opaque),
+            ProviderProfile::DeepSeek,
+            "{opaque}"
+        );
+
+        let tokenizer = entry.tokenizer.as_ref();
+        for (fields, tail, default_tail) in [
+            (
+                serde_json::json!({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+                "</think>",
+                "<think>",
+            ),
+            (
+                serde_json::json!({"thinking": {"type": "enabled"}, "reasoning_effort": "none"}),
+                "<think>",
+                "</think>",
+            ),
+        ] {
+            let prompt = normalized_prompt(opaque, fields.clone(), tokenizer);
+            assert!(prompt.ends_with(tail), "{opaque} {fields}: {prompt}");
+            assert_eq!(
+                prompt,
+                normalized_prompt(vendor, fields.clone(), tokenizer),
+                "{opaque} {fields}: the prompt of the DeepSeek name"
+            );
+            let unregistered =
+                normalized_prompt("opaque-name-registered-nowhere", fields.clone(), tokenizer);
+            assert!(
+                unregistered.ends_with(default_tail),
+                "{opaque} {fields}: {unregistered}"
+            );
+        }
+    }
+}
+
+/// Any other checkpoint registered under an opaque name keeps the default
+/// profile: DeepSeek V3.2 (the contract was calibrated on V4 and V4.1),
+/// another architecture, and a tokenizer without a configuration.
+#[tokio::test]
+async fn another_checkpoint_under_an_opaque_name_keeps_the_default_profile() {
+    let app_context = app_context(WorkerRegistry::new());
+    // Names unique to this test: the profile table is process-wide.
+    for (name, dir) in [
+        (
+            "opaque-name-of-a-registered-v32-checkpoint",
+            checkpoint_dir(&serde_json::json!({"architectures": ["DeepseekV32ForCausalLM"]})),
+        ),
+        (
+            "opaque-name-of-a-registered-llama-checkpoint",
+            checkpoint_dir(&serde_json::json!({"architectures": ["LlamaForCausalLM"]})),
+        ),
+        (
+            "opaque-name-of-a-registered-checkpoint-without-a-config",
+            test_support::tokenizer_dir(),
+        ),
+    ] {
+        registered(&app_context, request(name, dir.path())).await;
+        assert_eq!(
+            ProviderProfile::for_model(name),
+            ProviderProfile::Generic,
+            "{name}"
+        );
+    }
+}
+
 /// A count of the factory's log lines written on this thread from here
 /// on, with the subscriber that keeps the count running: a test runs on one
 /// runtime thread, and a load that parsed on it would write them there.

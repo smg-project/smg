@@ -2,7 +2,7 @@ mod built;
 mod segment;
 mod structural;
 
-use std::{collections::HashMap, fs};
+use std::{collections::HashMap, fs, sync::Arc};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -12,8 +12,8 @@ use crate::{
     chat_template::ChatTemplateParams,
     encode_path::EncodePath,
     encoders::deepseek_v32::ThinkingMode,
-    traits::{Decoder as _, Encoder as _, Tokenizer as _},
-    HuggingFaceTokenizer,
+    traits::{CheckpointFamily, Decoder as _, Encoder as _, Tokenizer as _},
+    CacheConfig, CachedTokenizer, HuggingFaceTokenizer,
 };
 
 const MIN_TOKENIZER_JSON: &str = r#"{
@@ -927,6 +927,75 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
             )
             .unwrap(),
         "<user>Hi"
+    );
+}
+
+/// The checkpoint's family is read from `config.json` whatever renders its
+/// prompts: a V4 checkpoint that renders through a template of its own is
+/// still V4, and a cache in front of the tokenizer answers as it does. V3.2,
+/// V3, another architecture and a directory without a configuration name
+/// none.
+#[test]
+fn the_checkpoint_family_follows_the_architecture_whatever_the_renderer() {
+    let loaded = |config: Option<serde_json::Value>, template: Option<&str>| {
+        let temp = TempDir::new().unwrap();
+        let tokenizer_path = temp.path().join("tokenizer.json");
+        fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+        if let Some(config) = config {
+            fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
+        }
+        if let Some(template) = template {
+            fs::write(temp.path().join("chat_template.jinja"), template).unwrap();
+        }
+        HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap()
+    };
+    let family = |config: Option<serde_json::Value>| loaded(config, None).checkpoint_family();
+
+    assert_eq!(
+        family(Some(json!({"architectures": ["DeepseekV4ForCausalLM"]}))),
+        Some(CheckpointFamily::DeepseekV4)
+    );
+    assert_eq!(
+        family(Some(json!({"architectures": ["DeepseekV41ForCausalLM"]}))),
+        Some(CheckpointFamily::DeepseekV41)
+    );
+    assert_eq!(
+        family(Some(
+            json!({"architectures": ["LlamaForCausalLM"], "model_type": "deepseek_v41"})
+        )),
+        Some(CheckpointFamily::DeepseekV41)
+    );
+    for config in [
+        Some(json!({"architectures": ["DeepseekV32ForCausalLM"]})),
+        Some(json!({"architectures": ["DeepseekV3ForCausalLM"]})),
+        Some(json!({"architectures": ["LlamaForCausalLM"]})),
+        None,
+    ] {
+        assert_eq!(family(config.clone()), None, "{config:?}");
+    }
+
+    let templated = loaded(
+        Some(json!({"architectures": ["DeepseekV4ForCausalLM"]})),
+        Some("{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}"),
+    );
+    assert_eq!(
+        templated
+            .apply_chat_template(
+                &[json!({"role": "user", "content": "Hi"})],
+                ChatTemplateParams::default()
+            )
+            .unwrap(),
+        "<user>Hi",
+        "the checkpoint renders through its own template"
+    );
+    assert_eq!(
+        templated.checkpoint_family(),
+        Some(CheckpointFamily::DeepseekV4)
+    );
+    let cached = CachedTokenizer::new(Arc::new(templated), CacheConfig::default());
+    assert_eq!(
+        cached.checkpoint_family(),
+        Some(CheckpointFamily::DeepseekV4)
     );
 }
 

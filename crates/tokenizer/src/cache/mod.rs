@@ -40,7 +40,7 @@ use crate::{
     native::NativeEncoder,
     python_chat::PythonChatRenderer,
     traits::{
-        AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
+        AppendedStep, ChatTemplateOutput, CheckpointFamily, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
     },
 };
@@ -555,6 +555,10 @@ impl Tokenizer for CachedTokenizer {
 
     fn response_template(&self) -> Option<&serde_json::Value> {
         self.inner.response_template()
+    }
+
+    fn checkpoint_family(&self) -> Option<CheckpointFamily> {
+        self.inner.checkpoint_family()
     }
 
     fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {

@@ -61,10 +61,18 @@ enum Registered {
         profile: ProviderProfile,
         vendor_names: Vec<Arc<str>>,
     },
+    /// A served model whose own name selects no vendor contract and no
+    /// configured alias gives it one, and whose checkpoint carries one: the
+    /// profile ([`ProviderProfile::register_checkpoint_contract`]). No
+    /// vendor name stands behind it, so a version read from the name reads
+    /// the served name itself.
+    Checkpoint { profile: ProviderProfile },
 }
 
-/// The registered names, recorded once at startup from the configured model
-/// aliases ([`ProviderProfile::register_model_aliases`]).
+/// The registered names, recorded at startup from the configured model
+/// aliases ([`ProviderProfile::register_model_aliases`]) and as served
+/// models' tokenizers are registered
+/// ([`ProviderProfile::register_checkpoint_contract`]).
 fn registry() -> &'static RwLock<HashMap<String, Registered>> {
     static REGISTRY: OnceLock<RwLock<HashMap<String, Registered>>> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
@@ -85,9 +93,12 @@ fn served_under(model: &str, names: impl Fn(&str) -> bool) -> bool {
     let agree = |vendor_names: &[Arc<str>]| vendor_names.iter().all(|name| names(name));
     match registry.get(model) {
         None
-        | Some(Registered::Alias {
-            own_contract: true, ..
-        }) => names(model),
+        | Some(
+            Registered::Alias {
+                own_contract: true, ..
+            }
+            | Registered::Checkpoint { .. },
+        ) => names(model),
         Some(Registered::Alias { served, .. }) => match registry.get(served.as_ref()) {
             Some(Registered::Contract { vendor_names, .. }) => agree(vendor_names),
             _ => names(served),
@@ -151,8 +162,9 @@ impl ProviderProfile {
     /// Select the profile for a model id.
     ///
     /// A registered alias or served model id takes the profile recorded for
-    /// it at startup ([`Self::register_model_aliases`]): an alias resolves to
-    /// its served model's profile, so the profile is the same before and
+    /// it at startup ([`Self::register_model_aliases`]) or from its
+    /// checkpoint ([`Self::register_checkpoint_contract`]): an alias resolves
+    /// to its served model's profile, so the profile is the same before and
     /// after the alias is resolved into the served name. Otherwise the name
     /// decides, the way the tool and reasoning parser factories match: any
     /// `/`-separated segment that starts with a vendor marker selects the
@@ -165,16 +177,17 @@ impl ProviderProfile {
     /// outright (that role needs a MiniMax model id or alias). DeepSeek is
     /// narrower: only the calibrated V4 / V4.1 model segments and the
     /// `deepseek-flash` alias select its profile; older versions and
-    /// unrecognized suffixes keep the default.
+    /// unrecognized suffixes keep the default, unless the checkpoint served
+    /// under the name is a V4 or V4.1 one.
     pub fn for_model(model: &str) -> Self {
         let registered = registry()
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(model)
             .map(|registered| match registered {
-                Registered::Alias { profile, .. } | Registered::Contract { profile, .. } => {
-                    *profile
-                }
+                Registered::Alias { profile, .. }
+                | Registered::Contract { profile, .. }
+                | Registered::Checkpoint { profile } => *profile,
             });
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
@@ -315,7 +328,8 @@ impl ProviderProfile {
                 // An alias of an alias names no served model: it binds
                 // nothing.
                 Some(Registered::Alias { .. }) => {}
-                None => {
+                // A configured alias ranks above the checkpoint.
+                Some(Registered::Checkpoint { .. }) | None => {
                     map.insert(
                         (*canonical).to_string(),
                         Registered::Contract {
@@ -329,9 +343,11 @@ impl ProviderProfile {
         // ... then every alias resolves to its served model's profile.
         for (alias, canonical) in &aliases {
             let profile = match map.get(*canonical) {
-                Some(Registered::Alias { profile, .. } | Registered::Contract { profile, .. }) => {
-                    *profile
-                }
+                Some(
+                    Registered::Alias { profile, .. }
+                    | Registered::Contract { profile, .. }
+                    | Registered::Checkpoint { profile },
+                ) => *profile,
                 None => Self::from_model_segments(canonical),
             };
             // The alias's own name carries the contract only when it names
@@ -346,6 +362,56 @@ impl ProviderProfile {
                 },
             );
         }
+    }
+
+    /// Record the contract the checkpoint served under `model` carries,
+    /// whatever the name: the gateway reads the checkpoint's family from its
+    /// `config.json` when it registers the model's tokenizer and passes the
+    /// profile of that family's contract (DeepSeek's for a V4 or V4.1
+    /// checkpoint), or a profile that is no vendor contract for any other
+    /// checkpoint. Returns whether `model` now takes `profile` from its
+    /// checkpoint.
+    ///
+    /// The name ranks above the checkpoint, and so do the configured
+    /// aliases: a served model id whose own name selects a vendor contract
+    /// keeps it, as does one a vendor-named alias gave a contract
+    /// ([`Self::register_model_aliases`]), and an alias's own name is never
+    /// recorded. Each registration decides for the name anew, so a name
+    /// whose checkpoint changes (its workers replaced by another model's)
+    /// follows the new one: a checkpoint without a contract clears the
+    /// earlier record. The aliases of the served model resolve to its new
+    /// profile, as they do to a contract an alias gives it.
+    pub fn register_checkpoint_contract(model: &str, profile: ProviderProfile) -> bool {
+        if Self::from_model_segments(model).is_vendor_contract() {
+            return false;
+        }
+        let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
+        if matches!(
+            map.get(model),
+            Some(Registered::Alias { .. } | Registered::Contract { .. })
+        ) {
+            return false;
+        }
+        let recorded = profile.is_vendor_contract();
+        let resolved = if recorded {
+            map.insert(model.to_string(), Registered::Checkpoint { profile });
+            profile
+        } else if map.remove(model).is_some() {
+            Self::from_model_segments(model)
+        } else {
+            return false;
+        };
+        for registered in map.values_mut() {
+            if let Registered::Alias {
+                served, profile, ..
+            } = registered
+            {
+                if served.as_ref() == model {
+                    *profile = resolved;
+                }
+            }
+        }
+        recorded
     }
 
     /// Whether this is a vendor's contract (Kimi, MiniMax, z.ai, DeepSeek)
@@ -901,6 +967,122 @@ mod tests {
             == "MiniMax-M3-served-under-a-kimi-name"));
         // A name the table does not know is read as itself.
         assert!(served_under("unregistered-model", |name| name == "unregistered-model"));
+    }
+
+    #[test]
+    fn a_checkpoint_gives_an_opaque_served_name_its_contract() {
+        // Names unique to this test: the table is process-wide.
+        const SERVED: &str = "opaque-name-of-a-v4-checkpoint";
+        const ALIAS: &str = "opaque-alias-of-a-v4-checkpoint";
+        ProviderProfile::register_model_aliases([(ALIAS, SERVED)]);
+        for model in [SERVED, ALIAS] {
+            assert_eq!(ProviderProfile::for_model(model), ProviderProfile::Generic);
+        }
+
+        assert!(ProviderProfile::register_checkpoint_contract(
+            SERVED,
+            ProviderProfile::DeepSeek
+        ));
+        // The served name and its opaque alias both read the contract, so a
+        // request keeps it before and after the alias is resolved.
+        for model in [SERVED, ALIAS] {
+            assert_eq!(
+                ProviderProfile::for_model(model),
+                ProviderProfile::DeepSeek,
+                "{model}"
+            );
+        }
+        // No vendor name stands behind the record: the served name is read
+        // as itself.
+        assert!(served_under(SERVED, |name| name == SERVED));
+        assert!(served_under(ALIAS, |name| name == SERVED));
+
+        // Registering the same checkpoint again changes nothing.
+        assert!(ProviderProfile::register_checkpoint_contract(
+            SERVED,
+            ProviderProfile::DeepSeek
+        ));
+        assert_eq!(
+            ProviderProfile::for_model(SERVED),
+            ProviderProfile::DeepSeek
+        );
+
+        // Another checkpoint served under the name later clears the record,
+        // and the alias follows it back.
+        assert!(!ProviderProfile::register_checkpoint_contract(
+            SERVED,
+            ProviderProfile::Generic
+        ));
+        for model in [SERVED, ALIAS] {
+            assert_eq!(
+                ProviderProfile::for_model(model),
+                ProviderProfile::Generic,
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_or_a_configured_alias_ranks_above_the_checkpoint() {
+        // Names unique to this test: the table is process-wide.
+        // A served name that selects a vendor contract of its own keeps it.
+        assert!(!ProviderProfile::register_checkpoint_contract(
+            "kimi-k3-name-over-a-deepseek-checkpoint",
+            ProviderProfile::DeepSeek
+        ));
+        assert_eq!(
+            ProviderProfile::for_model("kimi-k3-name-over-a-deepseek-checkpoint"),
+            ProviderProfile::Kimi
+        );
+
+        // A contract a vendor-named alias gave the served model stays, and an
+        // alias's own name is never recorded.
+        ProviderProfile::register_model_aliases([
+            (
+                "MiniMax-M3-name-over-a-checkpoint",
+                "opaque-served-model-with-an-alias-contract",
+            ),
+            (
+                "opaque-alias-over-a-checkpoint",
+                "opaque-served-model-with-an-alias-contract",
+            ),
+        ]);
+        for model in [
+            "opaque-served-model-with-an-alias-contract",
+            "opaque-alias-over-a-checkpoint",
+        ] {
+            assert!(
+                !ProviderProfile::register_checkpoint_contract(model, ProviderProfile::DeepSeek),
+                "{model}"
+            );
+            assert_eq!(
+                ProviderProfile::for_model(model),
+                ProviderProfile::Minimax,
+                "{model}"
+            );
+            // Nor does a checkpoint without a contract clear it.
+            ProviderProfile::register_checkpoint_contract(model, ProviderProfile::Generic);
+            assert_eq!(
+                ProviderProfile::for_model(model),
+                ProviderProfile::Minimax,
+                "{model}"
+            );
+        }
+
+        // A vendor-named alias configured after the checkpoint was recorded
+        // outranks it too.
+        assert!(ProviderProfile::register_checkpoint_contract(
+            "opaque-served-model-aliased-later",
+            ProviderProfile::DeepSeek
+        ));
+        ProviderProfile::register_model_aliases([(
+            "kimi-k3-name-configured-later",
+            "opaque-served-model-aliased-later",
+        )]);
+        assert_eq!(
+            ProviderProfile::for_model("opaque-served-model-aliased-later"),
+            ProviderProfile::Kimi
+        );
     }
 
     #[test]

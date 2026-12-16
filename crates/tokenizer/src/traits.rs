@@ -61,6 +61,21 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// The model family a checkpoint declares in its `config.json`, for the
+/// families a caller reads beyond the renderer in use: a checkpoint of a
+/// family with a native renderer can render through a chat template instead
+/// (its own, or one the operator sets) and is still that family. More
+/// families may be named later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CheckpointFamily {
+    /// DeepSeek V4: the `DeepseekV4ForCausalLM` architecture.
+    DeepseekV4,
+    /// DeepSeek V4.1: the `DeepseekV41ForCausalLM` architecture, or the
+    /// `deepseek_v41` model type.
+    DeepseekV41,
+}
+
 /// One message of a chat request, as a renderer reads it to write the tool
 /// results of a turn in the order of their calls: what
 /// [`Tokenizer::rendered_tool_result_order`] is asked with, one a message, in
@@ -901,6 +916,13 @@ pub trait Tokenizer: Encoder + Decoder {
     /// The value is kept verbatim. Parser selection decides whether it
     /// describes a supported output format.
     fn response_template(&self) -> Option<&serde_json::Value> {
+        None
+    }
+
+    /// The family the checkpoint declares in its `config.json`, whatever
+    /// renderer renders its prompts. `None` for a tokenizer loaded without
+    /// that file and for a family [`CheckpointFamily`] does not name.
+    fn checkpoint_family(&self) -> Option<CheckpointFamily> {
         None
     }
 
