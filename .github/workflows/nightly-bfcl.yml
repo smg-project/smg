@@ -154,7 +154,7 @@ jobs:
           # scripts/ci_install_vllm.sh.
           amd_image = "vllm/vllm-openai-rocm:v0.31.0@sha256:749f6f3f944f12af49966ac523c1f8573e4b229594b541954bd5f879b4496b1f"
           # Newer vLLM ROCm images, for the AMD legs whose models need ROCm fixes newer
-          # than the pin. The AMD legs cannot take a per-commit wheel (vllm_commit) —
+          # than v0.31.0. The AMD legs cannot take a per-commit wheel (vllm_commit) —
           # those are CUDA builds. 0.35.0 (ROCm 10.1) is the release the Blackwell
           # DeepSeek-V4.1 legs install; the nightly is main at
           # vllm-project/vllm@3f1bcfd8 (2026-10-15).

@@ -109,7 +109,7 @@ a GitHub Actions matrix — one leg per model, `fail-fast: false`, each on its o
   admission and process-owned teardown are qualified: the container-local BFCL
   lock does not provide cross-CI exclusion.
 
-  The AMD legs whose models need ROCm fixes newer than the pin run in a newer
+  The AMD legs whose models need ROCm fixes newer than v0.31.0 run in a newer
   pinned vLLM ROCm image instead (a nightly on the channel the model's vLLM recipe
   names, or vLLM 0.35.0 for DeepSeek-V4.1-Flash-1214), with the flags and engine
   environment (`vllm_env`) of the configuration that recipe marks verified on MI300X:
@@ -152,8 +152,9 @@ sets `vllm_commit` + `vllm_version` in its matrix entry; the job then swaps in t
 per-commit main wheel from `wheels.vllm.ai/<commit>` for **both** arms (the A/B stays
 engine-identical). `deepseek-v4.1` takes vLLM 0.35.0's wheel, the first release whose
 encoder matches the 1214 checkpoint's, and `glm-5.3-flash` a main wheel; drop a leg's
-keys once the CI pin carries what it needs and the leg has run on the pin (the pin
-is now 0.35.0, so `deepseek-v4.1`'s keys can go after its next clean run). The AMD legs
+keys once the CI pin carries what it needs. While a leg has keys it runs their
+wheel, not the pin, unless its `vllm_version` is the pin, as `deepseek-v4.1`'s 0.35.0
+now is: its keys can go after its next clean run. The AMD legs
 cannot take these wheels (they are CUDA builds); an AMD leg sets its own `image` instead.
 
 ## Gotchas discovered while bringing this up (read before debugging)
