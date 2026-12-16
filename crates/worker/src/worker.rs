@@ -1831,8 +1831,11 @@ pub struct SchedulerLoadSnapshot {
     /// `regular`, `prefill`, `decode`, or `encode`. Set alongside `worker`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_type: Option<String>,
-    /// The servicer filled this row before the rank reported its first snapshot.
-    /// A legacy response without a marker keeps its original row count.
+    /// The rank has yet to report a snapshot. A polled row can carry an
+    /// explicit `is_placeholder` marker, and a push uses `dp_rank_count: Some(0)`.
+    /// In older TokenSpeed replies, a zero-filled row without active usage
+    /// beside a row with active usage also counts as a placeholder. Other
+    /// legacy rows count as reported, including a measured zero.
     #[serde(skip)]
     #[schemars(skip)]
     pub is_placeholder: bool,

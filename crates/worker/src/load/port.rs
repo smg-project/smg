@@ -23,19 +23,18 @@ use std::{
 
 use crate::{identity::basic::Worker, worker::WorkerLoadResponse};
 
-/// Where a worker's load comes from at a tick. An engine that reports its
-/// load on its KV-event stream is not asked for it again: in gRPC mode the
-/// `GetLoads` poll is the fallback, for servicers that predate the pushed
-/// record, for a stream that is down and for heartbeats that stopped.
+/// How the monitor obtains a worker's load at each tick. In gRPC mode,
+/// GetLoads also confirms rank membership when a frontend changes ranks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PollMode {
-    /// No pushed record on file: the poll is the only source.
+    /// No pushed record is on file, so the poll is the only source.
     Poll,
-    /// Pushed records on file, but some pushing rank's newest is older than
-    /// the tick interval: the poll takes over until the records resume.
+    /// Poll when a pushing rank has gone a tick without reporting, or when
+    /// pushes cover the advertised width but conflict with earlier rank IDs.
+    /// In the latter case, keep polling until membership is reconciled.
     Fallback,
-    /// Every pushing rank delivered a record within the tick interval: the
-    /// stream is the source, no RPC.
+    /// Every pushing rank reported within the interval and no membership
+    /// check is needed. The monitor skips the RPC.
     Suppressed,
 }
 
