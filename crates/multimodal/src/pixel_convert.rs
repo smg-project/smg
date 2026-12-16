@@ -713,8 +713,9 @@ impl StepsWriter {
         }
     }
 
-    /// Whether [`Self::write_patches`] handles this writer (`bfloat16` on
-    /// x86-64 AVX2 with a reproducing stepped formula).
+    /// The direct stepped `bfloat16` patch writer where this writer carries a
+    /// reproducing x86-64 AVX2 `bfloat16` formula, or `None` for `float16`,
+    /// `float32`, non-x86, and hosts without AVX2.
     #[inline]
     #[cfg_attr(
         not(target_arch = "x86_64"),
@@ -723,36 +724,46 @@ impl StepsWriter {
             reason = "only the x86-64 formula arm reads the writer"
         )
     )]
-    pub(crate) fn supports_patches(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        if let Self::Formula(formula) = self {
-            return !formula.single;
-        }
-        false
-    }
-
-    /// [`WireWriter::write_patches`] with the stepped `bfloat16` formula:
-    /// gathers interleaved RGB pixels directly into `[grid, 3, patch, patch]`
-    /// planes on x86-64 AVX2 without an intermediate split buffer, returning
-    /// `false` (leaving `dst` untouched) for `float16`, `float32`, non-x86,
-    /// and hosts without AVX2.
-    pub(crate) fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
-        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
-        debug_assert_eq!(
-            Some(dst.len()),
-            layout
-                .cells()
-                .and_then(|cells| cells.checked_mul(self.element_size()))
-        );
+    pub(crate) fn patch_writer(&self) -> Option<StepsPatchWriter<'_>> {
         #[cfg(target_arch = "x86_64")]
         if let Self::Formula(formula) = self {
             if !formula.single {
-                formula.write_patches(dst, rgb, layout);
-                return true;
+                return Some(StepsPatchWriter { formula });
             }
         }
-        let _ = (dst, rgb, layout);
-        false
+        None
+    }
+}
+
+/// An infallible stepped `bfloat16` patch writer returned by
+/// [`StepsWriter::patch_writer`] when a reproducing x86-64 AVX2 formula holds.
+#[derive(Clone, Copy)]
+pub(crate) struct StepsPatchWriter<'a> {
+    #[cfg(target_arch = "x86_64")]
+    formula: &'a StepsFormula,
+    #[cfg(not(target_arch = "x86_64"))]
+    _never: std::convert::Infallible,
+    #[cfg(not(target_arch = "x86_64"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl StepsPatchWriter<'_> {
+    /// Gathers interleaved RGB pixels directly into `[grid, 3, patch, patch]`
+    /// `bfloat16` planes without an intermediate split buffer, filling margins
+    /// beyond `layout.image` with each channel's zero-byte word.
+    pub(crate) fn write_patches(self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout.cells().and_then(|cells| cells.checked_mul(2))
+        );
+        #[cfg(target_arch = "x86_64")]
+        self.formula.write_patches(dst, rgb, layout);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (dst, rgb, layout);
+            match self._never {}
+        }
     }
 }
 
@@ -2121,18 +2132,6 @@ mod avx2 {
         );
     }
 
-    /// Sixteen interleaved RGB pixels directly into three 32-byte stepped
-    /// `bfloat16` channel runs via 256-bit `GATHER_EO` and `vpblendw`, with no
-    /// closures so every intrinsic stays inside the `#[target_feature(enable = "avx2")]`
-    /// caller without out-of-line calls or `vzeroupper`.
-    macro_rules! steps_bits_op {
-        ($v:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
-            let product = _mm256_add_epi32(_mm256_castps_si256(_mm256_mul_ps($v, $f)), $bias);
-            let product = _mm256_castsi256_ps(_mm256_and_si256(product, $word));
-            _mm256_add_epi32(_mm256_castps_si256(_mm256_sub_ps(product, $m)), $bias)
-        }};
-    }
-
     macro_rules! steps_eo_ch {
         ($ch:expr, $ab:expr, $bc:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
             let even = _mm256_cvtepi32_ps(_mm256_or_si256(
@@ -2143,12 +2142,17 @@ mod avx2 {
                 _mm256_shuffle_epi8($ab, bytemuck::must_cast(GATHER_EO[$ch][1][0])),
                 _mm256_shuffle_epi8($bc, bytemuck::must_cast(GATHER_EO[$ch][1][1])),
             ));
-            let even = _mm256_srli_epi32::<16>(steps_bits_op!(even, $f, $m, $bias, $word));
-            let odd = steps_bits_op!(odd, $f, $m, $bias, $word);
+            let even = _mm256_srli_epi32::<16>(steps_bits(even, $f, $m, $bias, $word));
+            let odd = steps_bits(odd, $f, $m, $bias, $word);
             bytemuck::must_cast::<__m256i, [u8; 32]>(_mm256_blend_epi16::<0b1010_1010>(even, odd))
         }};
     }
 
+    /// Sixteen interleaved RGB pixels directly into three 32-byte stepped
+    /// `bfloat16` channel runs via 256-bit `GATHER_EO`, [`steps_bits`], and
+    /// `vpblendw`, with no closures so every intrinsic stays inside the
+    /// `#[target_feature(enable = "avx2")]` caller without out-of-line calls
+    /// or `vzeroupper`.
     macro_rules! steps_patch_words_eo {
         ($pixels:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
             let thirds: [__m128i; 3] = bytemuck::must_cast($pixels);
@@ -2198,16 +2202,6 @@ mod avx2 {
             if red_tail.is_empty() {
                 return;
             }
-            if red_tail.len() < 16 {
-                let px = rest.as_chunks::<3>().0;
-                for (ch, dst_tail) in [red_tail, green_tail, blue_tail].into_iter().enumerate() {
-                    let (f, m) = (factor[ch], mean[ch]);
-                    for (out, p) in dst_tail.as_chunks_mut::<2>().0.iter_mut().zip(px) {
-                        *out = ((steps_bits_scalar(p[ch], f, m) >> 16) as u16).to_le_bytes();
-                    }
-                }
-                return;
-            }
             let window = match rest.first_chunk::<48>() {
                 Some(window) => *window,
                 None => load_head::<48>(rest),
@@ -2219,7 +2213,7 @@ mod avx2 {
         });
     }
 
-    fn write_bf16_steps_patches_scalar(
+    pub(super) fn write_bf16_steps_patches_scalar(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
@@ -3781,6 +3775,9 @@ mod tests {
             let tables: [[u16; 256]; 3] =
                 table_f32.map(|ch| ch.map(|v| (v.to_bits() >> 16) as u16));
             let writer = StepsWriter::new(&steps, EncoderDtype::BFloat16).unwrap();
+            let patch_writer = writer
+                .patch_writer()
+                .expect("reproducing bfloat16 steps writer offers patch_writer");
 
             // Every byte 0..=255 in every channel (single 16x16 full patch).
             let mut ramp_rgb = vec![0u8; 16 * 16 * 3];
@@ -3795,7 +3792,7 @@ mod tests {
                 patch: 16,
             };
             let mut ramp_out = vec![0xA5u8; ramp_layout.cells().unwrap() * 2];
-            assert!(writer.write_patches(&mut ramp_out, &ramp_rgb, &ramp_layout));
+            patch_writer.write_patches(&mut ramp_out, &ramp_rgb, &ramp_layout);
             assert_eq!(
                 ramp_out,
                 expected_patches_from_tables(&ramp_layout, &ramp_rgb, &tables),
@@ -3869,33 +3866,23 @@ mod tests {
                     .collect();
                 let bytes = layout.cells().unwrap() * 2;
                 let mut dst = vec![0x5Au8; bytes];
-                assert!(writer.write_patches(&mut dst, &rgb, &layout));
+                patch_writer.write_patches(&mut dst, &rgb, &layout);
                 let expected = expected_patches_from_tables(&layout, &rgb, &tables);
                 assert_eq!(dst, expected, "{name}: {layout:?}");
             }
         }
 
-        // Float16, Float32, and non-reproducible steps return false without writing.
-        let layout = PatchGrid {
-            image: (16, 16),
-            grid: (1, 1),
-            patch: 16,
-        };
-        let rgb = vec![42u8; 16 * 16 * 3];
+        // Float16, Float32, and non-reproducible steps offer no patch_writer.
         for dtype in [EncoderDtype::Float16, EncoderDtype::Float32] {
             let writer = StepsWriter::new(&half_steps(), dtype).unwrap();
-            let mut dst = vec![0xCCu8; layout.cells().unwrap() * writer.element_size()];
-            assert!(!writer.write_patches(&mut dst, &rgb, &layout));
-            assert!(dst.iter().all(|&b| b == 0xCC));
+            assert!(writer.patch_writer().is_none());
         }
         let uneven = Bf16Steps {
             std: [0.3; 3],
             ..half_steps()
         };
         let uneven_writer = StepsWriter::new(&uneven, EncoderDtype::BFloat16).unwrap();
-        let mut dst = vec![0xDDu8; layout.cells().unwrap() * 2];
-        assert!(!uneven_writer.write_patches(&mut dst, &rgb, &layout));
-        assert!(dst.iter().all(|&b| b == 0xDD));
+        assert!(uneven_writer.patch_writer().is_none());
         assert!(StepsWriter::new(&half_steps(), EncoderDtype::Uint8).is_none());
     }
 }

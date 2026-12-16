@@ -40,7 +40,7 @@ use ndarray::Array4;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{Bf16Steps, PatchGrid, StepsWriter},
+    pixel_convert::{Bf16Steps, PatchGrid, StepsPatchWriter, StepsWriter},
     vision::{
         execution,
         preprocessor_config::PreProcessorConfig,
@@ -427,7 +427,7 @@ impl Llama4VisionProcessor {
         &self,
         image: &DynamicImage,
         plan: &Plan,
-        writer: &StepsWriter,
+        writer: StepsPatchWriter<'_>,
         block_bytes: usize,
         wire: &mut [u8],
     ) {
@@ -442,8 +442,7 @@ impl Llama4VisionProcessor {
             grid: (plan.grid.1, plan.grid.0),
             patch: tile,
         };
-        let wrote = writer.write_patches(main_dst, &resized, &main_layout);
-        debug_assert!(wrote, "supports_patches checked ahead of call");
+        writer.write_patches(main_dst, &resized, &main_layout);
         if let Cow::Owned(resized) = resized {
             buffer_pool::recycle(resized);
         }
@@ -453,8 +452,7 @@ impl Llama4VisionProcessor {
                 grid: (1, 1),
                 patch: tile,
             };
-            let wrote = writer.write_patches(global_dst, &view, &global_layout);
-            debug_assert!(wrote, "supports_patches checked ahead of call");
+            writer.write_patches(global_dst, &view, &global_layout);
             buffer_pool::recycle(view);
         }
     }
@@ -686,13 +684,13 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             Err(error) => return Some(Err(error)),
         };
         let mut written = 0;
-        if writer.supports_patches() {
+        if let Some(patch_writer) = writer.patch_writer() {
             for (image, plan) in images.iter().zip(&plans) {
                 let image_bytes = plan.tiles() * 3 * block_bytes;
                 self.write_image_patches(
                     image,
                     plan,
-                    &writer,
+                    patch_writer,
                     block_bytes,
                     &mut wire[written..written + image_bytes],
                 );
