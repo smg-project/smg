@@ -14,17 +14,17 @@ script:
   - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
-  # `a` holds most of its cache, but little of it active; `b` the
-  # reverse.
+  # `a` holds most of its cache, but little of it active; `b` holds
+  # less, most of it active.
   - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 3, token_usage: 0.9, active_token_usage: 0.1 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.1, active_token_usage: 0.5 } }
-  # The load limit's workers less its use, 2 - 4/128, holds once the engine
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, token_usage: 0.6, active_token_usage: 0.5 } }
+  # The load limit's workers less its use, 2 - 5/128, holds once the engine
   # has read both reports.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.96875
+        is: 1.9609375
   - send: { as: probe, count: 6 }
 
 expect:

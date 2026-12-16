@@ -1,4 +1,4 @@
-shows: Under least-load with a KV-pressure weight of 0.5, a worker at 0.75 KV usage loses every request to one with a slightly longer queue.
+shows: Under least-load with a KV-pressure weight of 0.5, a worker at 0.75 KV usage loses every request to one whose queue is twice as long.
 
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating

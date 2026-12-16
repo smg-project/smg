@@ -10,6 +10,7 @@ apiVersion: smg.policy/v1
 view:
   headers: [x-pin, x-setup]
   labels: [max_model_len=65536]
+  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]

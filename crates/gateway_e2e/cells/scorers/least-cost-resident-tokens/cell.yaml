@@ -17,14 +17,14 @@ script:
   # Both report resident tokens: `a` far fewer, and the worse in every
   # other field.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 4, token_usage: 0.9, num_resident_tokens: 1000 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.1, num_resident_tokens: 50000 } }
-  # The load limit's workers less its use, 2 - 5/128, holds once the engine
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, token_usage: 0.1, num_resident_tokens: 50000 } }
+  # The load limit's workers less its use, 2 - 6/128, holds once the engine
   # has read both reports.
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
         labels: { admission: setup }
-        is: 1.9609375
+        is: 1.953125
   - send: { as: probe, count: 6 }
 
 expect:
