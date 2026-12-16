@@ -1,0 +1,7 @@
+# The healthy filter refuses a worker whose breaker is open, so round-robin
+# takes the workers left in turn.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    filter: [healthy]
+    pick: round-robin
