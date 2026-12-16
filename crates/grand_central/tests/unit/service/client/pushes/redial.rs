@@ -1,12 +1,8 @@
-//! A gateway whose link is dialed again: the controller behind each new
-//! session pushes its spec behind the welcome, the same one or another.
+//! A gateway whose link is dialed again: each new session pushes a spec behind its welcome.
 
 use super::*;
 
-/// Behind a redial the controller pushes the document the engine runs: it
-/// is taken, applied no more, and the hello states the number taken last.
-/// A controller that returns holding another document under that number
-/// puts it in force.
+/// Identical and renumbered repeats across redials ack without reapplying, and a new spec applies.
 #[tokio::test]
 async fn a_session_dialed_again_costs_no_generation_and_another_spec_goes_in_force() {
     let engine = InProcess::new(validated(LEAST_LOAD, 1));
@@ -24,9 +20,16 @@ async fn a_session_dialed_again_costs_no_generation_and_another_spec_goes_in_for
 
     peer.end_session().await;
     assert_eq!(next_hello(&mut peer).await.generation, 5);
+    push(&peer, 5, RANDOM.as_bytes(), "yaml");
+    assert_eq!(answered(&mut peer, &mut reading).await, taken(5));
+    assert_eq!(runs(&engine), in_force, "the redial spent no generation");
+    assert_eq!(puts.load(Relaxed), 1);
+
+    peer.end_session().await;
+    assert_eq!(next_hello(&mut peer).await.generation, 5);
     push(&peer, 6, RANDOM.as_bytes(), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(6));
-    assert_eq!(runs(&engine), in_force, "the redial spent no generation");
+    assert_eq!(runs(&engine), in_force, "a new number spent no generation");
     assert_eq!(puts.load(Relaxed), 1);
 
     peer.end_session().await;
