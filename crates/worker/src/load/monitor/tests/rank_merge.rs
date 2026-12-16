@@ -809,3 +809,22 @@ async fn rank_width_removing_a_queued_placeholder_allows_a_clear() {
     versioned_poll(&monitor, &w, asked, poll_response(&[(1, 1000)], 1, false));
     assert!(!w.is_overloaded());
 }
+
+#[tokio::test]
+async fn rank_width_a_superseded_placeholder_cannot_clear_a_live_veto() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let busy = pushed(1).with_requests(1, 8).dp_rank_count(1);
+    monitor.apply_pushed_load(&w, 0, &busy, t);
+    let mut cold = PushedRecord::default().dp_rank_count(0);
+    for offset in [10, 20] {
+        cold.age = Duration::from_millis(90 + offset);
+        monitor.apply_pushed_load(&w, 0, &cold, t + Duration::from_millis(offset));
+        assert!(w.is_overloaded());
+    }
+    monitor.flush_pushed();
+    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+    cold.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 0, &cold, t + Duration::from_secs(1));
+    assert!(!w.is_overloaded());
+}
