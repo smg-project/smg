@@ -3033,8 +3033,8 @@ fn the_thinking_check_holds_each_prompt_to_the_gateway_s_thinking_switch() {
 
 /// Requests that render one prompt read the gateway's thinking switch alike, the key's own
 /// request setting the reading; a switch that reads no request is on only for a prompt that
-/// leaves `<think>` open. A disagreement fails the run unless listed, and a listed entry that covers no
-/// disagreement or no request asked fails it too.
+/// leaves `<think>` open. A disagreement fails the run unless listed. A listed entry that covers
+/// no disagreement fails it too, and so does one of a loaded model that covers no request.
 #[test]
 fn a_thinking_disagreement_fails_the_run_unless_listed_and_a_stale_entry_fails_it() {
     let model = "org/m";
