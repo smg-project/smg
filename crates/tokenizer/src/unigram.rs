@@ -67,7 +67,7 @@ thread_local! {
     /// thread, used by tests to bound load-time trie work on hostile cyclic
     /// maps without depending on wall-clock timing.
     static CHARS_TRIE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Replacement bytes inspected by [`Charsmap::leaves_unchanged`] (and
+    /// Replacement bytes read through [`Charsmap::norm_byte`] (and scanned by
     /// [`Charsmap::transform`]) on the current thread, used by tests to bound
     /// load-time equality checks on hostile shared long replacements without
     /// depending on wall-clock timing.
@@ -449,17 +449,24 @@ impl Charsmap {
         if want.contains(&0) {
             return Ok(false);
         }
-        let rest = &self.norm.as_bytes()[index..];
-        #[cfg(test)]
-        {
-            let inspected = rest
-                .iter()
-                .zip(want)
-                .position(|(a, b)| a != b)
-                .map_or_else(|| rest.len().min(want.len() + 1), |mismatch| mismatch + 1);
-            CHARS_NORM_BYTES.with(|bytes| bytes.set(bytes.get() + inspected));
+        // Every byte read goes through the counted `norm_byte`, so the test
+        // count is what this comparison reads: up to the first mismatch, or
+        // `want` and the byte after it.
+        for (offset, &expected) in want.iter().enumerate() {
+            if self.norm_byte(index + offset) != Some(expected) {
+                return Ok(false);
+            }
         }
-        Ok(rest.starts_with(want) && rest.get(want.len()).is_none_or(|&b| b == 0))
+        Ok(self
+            .norm_byte(index + want.len())
+            .is_none_or(|byte| byte == 0))
+    }
+
+    /// Byte `pos` of the replacement blob, or `None` past its end.
+    fn norm_byte(&self, pos: usize) -> Option<u8> {
+        #[cfg(test)]
+        CHARS_NORM_BYTES.with(|bytes| bytes.set(bytes.get() + 1));
+        self.norm.as_bytes().get(pos).copied()
     }
 
     /// Checked equivalent of `Precompiled::transform` for tests that inspect
