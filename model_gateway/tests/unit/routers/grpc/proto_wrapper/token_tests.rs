@@ -19,7 +19,9 @@ use smg_grpc_client::{
     mlx_proto as mlx, sglang_proto as sglang, tokenspeed_proto as tokenspeed,
     trtllm_proto as trtllm, vllm_proto as vllm,
 };
-use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
+use smg_worker::identity::basic::{
+    ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType,
+};
 
 use super::{
     AheadStream, FanoutStream, FirstItem, PrefillCachedTokens, ProtoGenerateComplete,
@@ -642,13 +644,12 @@ async fn a_cached_part_and_an_output_each_take_the_budget_of_their_kind() {
     assert!(asked(&gateway, 4).is_ok(), "one of eight is spent");
 }
 
-/// The times to a first token of the ends a stage heard, in order.
-type FirstTokens = Arc<Mutex<Vec<u32>>>;
+/// The outcomes an engine's stage heard, in order.
+type HeardOutcomes = Arc<Mutex<Vec<Outcome>>>;
 
-/// A scorer that ranks every worker alike and notes the time to a first
-/// token of each end it hears.
+/// A scorer that ranks every worker alike and notes each outcome it hears.
 #[derive(Debug)]
-struct HearsFirstTokens(FirstTokens);
+struct HearsFirstTokens(HeardOutcomes);
 
 impl Scorer for HearsFirstTokens {
     fn name(&self) -> &'static str {
@@ -668,18 +669,13 @@ impl Lifecycle for HearsFirstTokens {
 
     fn on_completed(&self, _: &Lease, outcome: &Outcome) {
         let mut heard = self.0.lock().expect("the stage heard");
-        heard.push(outcome.ttft_micros);
+        heard.push(*outcome);
     }
 }
 
-/// The times to a first token an engine heard of one request whose
-/// stream, as `track` tracks it, reads at most `reads` of `frames`.
-async fn first_tokens_heard(
-    frames: Vec<vllm::GenerateResponse>,
-    track: fn(ProtoStream, Arc<dyn Worker>) -> ProtoStream,
-    reads: usize,
-) -> Vec<u32> {
-    let heard = FirstTokens::default();
+/// One placed request on an engine whose stage records each outcome it hears.
+fn placed_hearing_outcomes() -> (HeardOutcomes, WorkerLoadGuard) {
+    let heard = HeardOutcomes::default();
     let kept = Arc::clone(&heard);
     let mut stages = StageRegistry::builtin();
     stages
@@ -699,7 +695,17 @@ async fn first_tokens_heard(
     let placed = placed_or_limited(&registry, &policies, inputs, Stated::nothing);
     let placed = placed.map_err(|answer| answer.status());
     let guard = placed.expect("the engine places the request").guard(None);
+    (heard, guard)
+}
 
+/// The times to a first token an engine heard of one request whose
+/// stream, as `track` tracks it, reads at most `reads` of `frames`.
+async fn first_tokens_heard(
+    frames: Vec<vllm::GenerateResponse>,
+    track: fn(ProtoStream, Arc<dyn Worker>) -> ProtoStream,
+    reads: usize,
+) -> Vec<u32> {
+    let (heard, guard) = placed_hearing_outcomes();
     let (stream, _server) = scripted_stream(frames, "0").await;
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
     let mut stream = track(stream, worker);
@@ -711,7 +717,7 @@ async fn first_tokens_heard(
     }
     drop((stream, guard));
     let heard = heard.lock().expect("the stage heard");
-    heard.clone()
+    heard.iter().map(|outcome| outcome.ttft_micros).collect()
 }
 
 /// A streamed answer's end carries the time from its dispatch to its
@@ -799,8 +805,7 @@ async fn a_first_token_read_ahead_is_timed_at_its_read_and_not_its_replay() {
     );
 }
 
-/// A fan-out of samples times its first output token at its fastest
-/// sample's read, though its reader meets the slow sample's token first.
+/// A fan-out of samples minimizes only over the tokens its reader took.
 #[tokio::test]
 async fn a_fanned_out_pair_times_its_first_token_at_its_fastest_sample() {
     let slow_then_fast = |stream: ProtoStream, worker| {
@@ -818,11 +823,144 @@ async fn a_fanned_out_pair_times_its_first_token_at_its_fastest_sample() {
         ProtoStream::Fanout(FanoutStream::new(vec![slow, fast]))
             .tracked_decode_side(worker, Some(dispatched))
     };
-    let rest = vec![frame(&completed(0, 7, 1))];
+    let rest = || vec![frame(&completed(0, 7, 1))];
+    assert_eq!(first_tokens_heard(rest(), slow_then_fast, 0).await, [0]);
     assert_eq!(
-        first_tokens_heard(rest, slow_then_fast, usize::MAX).await,
+        first_tokens_heard(rest(), slow_then_fast, 1).await,
+        [900_000]
+    );
+    assert_eq!(
+        first_tokens_heard(rest(), slow_then_fast, usize::MAX).await,
         [2000]
     );
+    for (reads, expected) in [(0, 0), (1, 900_000), (usize::MAX, 2000)] {
+        let (heard, guard) = placed_hearing_outcomes();
+        let (stream, _server) = scripted_stream(rest(), "0").await;
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+        let mut stream = slow_then_fast(stream, worker);
+        assert_eq!(stream.first_response().await, FirstItem::Response);
+        stream.report_through(RequestEnd::of(&guard));
+        for _ in 0..reads {
+            if stream.next().await.is_none() {
+                break;
+            }
+        }
+        drop((stream, guard));
+        let ttfts: Vec<_> = heard
+            .lock()
+            .expect("the stage heard")
+            .iter()
+            .map(|outcome| outcome.ttft_micros)
+            .collect();
+        assert_eq!(ttfts, [expected], "first_response reads={reads}");
+    }
+}
+
+/// A first token pulled ahead by `first_response` is stated only when replayed.
+#[tokio::test]
+async fn a_first_token_held_ahead_of_the_layer_is_stated_only_at_its_replay() {
+    for (reads, expect_timed) in [(usize::MAX, true), (0, false)] {
+        let (heard, guard) = placed_hearing_outcomes();
+        let frames = vec![chunk(0, "ab"), frame(&completed(0, 7, 1))];
+        let (stream, _server) = scripted_stream(frames, "0").await;
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+        let dispatched = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a second of uptime");
+        let mut stream = stream.tracked_decode_side(worker, Some(dispatched));
+        assert_eq!(stream.first_response().await, FirstItem::Response);
+        stream.report_through(RequestEnd::of(&guard));
+        for _ in 0..reads {
+            if stream.next().await.is_none() {
+                break;
+            }
+        }
+        drop((stream, guard));
+        let ttfts: Vec<_> = heard
+            .lock()
+            .expect("the stage heard")
+            .iter()
+            .map(|outcome| outcome.ttft_micros)
+            .collect();
+        if expect_timed {
+            assert!(
+                matches!(ttfts[..], [ttft] if ttft >= 1_000_000),
+                "reads={reads} heard {ttfts:?}"
+            );
+        } else {
+            assert_eq!(ttfts, [0], "reads={reads}");
+        }
+    }
+}
+
+/// A held decode error in a batch does not erase a sibling's held first token when replayed.
+#[tokio::test]
+async fn a_held_decode_error_in_a_batch_does_not_erase_a_siblings_held_first_token() {
+    use smg_grand_central::tracking::TransportClass;
+
+    use crate::routers::grpc::context::ExecutionResult;
+
+    for (error_first, replay_token) in [(false, true), (true, true), (false, false), (true, false)]
+    {
+        let (heard, guard) = placed_hearing_outcomes();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+        let dispatched = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a second of uptime");
+        let (token_stream, _token_server) =
+            scripted_stream(vec![chunk(0, "ab"), frame(&completed(0, 7, 1))], "0").await;
+        let mut token_stream =
+            token_stream.tracked_decode_side(Arc::clone(&worker), Some(dispatched));
+        assert_eq!(token_stream.first_response().await, FirstItem::Response);
+
+        let (err_stream, _err_server) = scripted_stream(Vec::new(), "13").await;
+        let mut err_stream = err_stream.tracked_decode_side(worker, Some(dispatched));
+        assert_eq!(err_stream.first_response().await, FirstItem::Failure);
+
+        let unit = |stream| ExecutionResult::Single {
+            stream,
+            dispatch_start: dispatched,
+        };
+        let results = if error_first {
+            vec![unit(err_stream), unit(token_stream)]
+        } else {
+            vec![unit(token_stream), unit(err_stream)]
+        };
+        let mut batch = ExecutionResult::Batch { results };
+        batch.report_through(RequestEnd::of(&guard));
+        if replay_token {
+            let token_index = usize::from(error_first);
+            let ExecutionResult::Batch { results } = &mut batch else {
+                panic!("a batch");
+            };
+            let ExecutionResult::Single { stream, .. } = &mut results[token_index] else {
+                panic!("a single stream");
+            };
+            assert!(matches!(stream.next().await, Some(Ok(_))));
+        }
+        drop((batch, guard));
+        let outcomes = heard.lock().expect("the stage heard").clone();
+        assert_eq!(
+            outcomes.len(),
+            1,
+            "error_first={error_first} replay={replay_token}"
+        );
+        let outcome = outcomes[0];
+        assert_eq!(
+            (outcome.class, outcome.status),
+            (TransportClass::ServerError, 500),
+            "error_first={error_first} replay={replay_token}"
+        );
+        if replay_token {
+            assert!(
+                outcome.ttft_micros >= 1_000_000,
+                "error_first={error_first}: heard {}",
+                outcome.ttft_micros
+            );
+        } else {
+            assert_eq!(outcome.ttft_micros, 0, "error_first={error_first}");
+        }
+    }
 }
 
 /// A stream tracked as a streaming generation's, booked at its dispatch.
