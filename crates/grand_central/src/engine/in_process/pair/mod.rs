@@ -77,10 +77,10 @@ mod side_shadows;
 
 const HAS_CAPACITY: &str = "has-capacity";
 
-/// A `has-capacity` shed tells the host to wait for prefill room and retry.
-/// On a first decision, filtering may leave no prefill even though capacity alone
-/// blocked one with an open partner. The default may also pick a full prefill
-/// by load under a hard capacity filter.
+/// True for a `has-capacity` shed. Wait for prefill room and decide again.
+/// On a first decision, this can happen when filtering leaves no prefill and
+/// capacity alone blocked one with an open partner, or when the default picks
+/// a full prefill by load under a hard capacity filter.
 #[must_use]
 pub fn prefills_full(decision: &Decision) -> bool {
     matches!(decision, Decision::Shed(shed) if shed.emptied_by == HAS_CAPACITY)
@@ -1488,9 +1488,9 @@ fn decide_records(
     engine.decide_pair_into(facts, pool, pools, prefill_cx, decode_cx, scratch, room);
 }
 
-/// Build both leases before catching stage panics. One catch covers both
-/// notifications, prefill first. A panic counts as a fault and skips the rest
-/// of that notification and any decode notification in the same catch.
+/// Build both leases before notifying stages under one catch, prefill first.
+/// A stage panic increments [`InProcess::unheard`] and skips the rest of that
+/// notification and any pending decode notification in the same catch.
 /// The guard still reports dispatch and end for issued sides. A decision
 /// panic instead costs the request its decision (see [`InProcess::caught`]).
 #[inline(always)]
@@ -1955,9 +1955,8 @@ fn claimed_decode(decision: &Decision) -> WorkerId {
 ///
 /// `late` tells admission whether this is the first ask, supplies any returned
 /// ticket and indicates whether the controller passed the request. See
-/// [`judged_first`] for admission. Only shadow runs ask for `lends`. Count results
-/// by side before issue so an issue panic leaves them counted. Use [`decided_again`]
-/// for a later decode.
+/// [`judged_first`] for admission. Only shadow runs ask for `lends`.
+/// Use [`decided_again`] for a later decode.
 #[expect(
     clippy::too_many_arguments,
     reason = "a pair's decision as its host takes it, its maker's three words, its trace's word, its call's request and its answer's room"
@@ -2342,12 +2341,12 @@ fn decided_settling<'p, 'h>(
     hold::keep_pair_charged(own, booking, later, answer, word);
 }
 
-/// Issue a pair or encode pick in place. Set `owed` for a first pick if the
-/// spec takes lease events (a session table alone requires a request key),
-/// the decode is deferred, or the pick is for encode or carries a token charge.
-/// Check the request key to avoid copying the decision to read both verdicts.
-/// Without `owed`, a first pick takes no ID, notifies no stage of issue and
-/// leaves no lease obligation. No pair means no issue.
+/// Issue the pick in place. Callers count shadows by side first to avoid copying
+/// the outcome. Issue catches stage panics, so either order preserves the counts.
+/// Set `owed` on a first pick for deferred decode, encode, a token charge or a spec
+/// that takes lease events. A session table alone needs a request key. Check the key
+/// to avoid copying the decision to read both verdicts. Without `owed`, a first pick
+/// takes no ID, sends no issue notice and leaves no lease obligation. No pair means no issue.
 ///
 /// A later decode uses the held lease (see [`issue_decode_caught`] and
 /// [`issue_decode_apart`]). Dispatch is due as for a single request.
