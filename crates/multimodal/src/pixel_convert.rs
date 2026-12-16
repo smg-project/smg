@@ -3881,7 +3881,11 @@ mod tests {
                 let expected = expected_patches_from_tables(&layout, &rgb, &tables);
                 let mut dst = vec![0x5Au8; bytes];
                 patch_writer.write_patches(&mut dst, &rgb, &layout);
-                assert_eq!(dst, expected, "{name}: {layout:?}");
+                crate::test_support::assert_same_bytes(
+                    &dst,
+                    &expected,
+                    &format!("{name}: {layout:?}"),
+                );
                 let mut scalar_dst = vec![0xA5u8; bytes];
                 avx2::write_bf16_steps_patches_scalar(
                     &mut scalar_dst,
@@ -3891,7 +3895,11 @@ mod tests {
                     formula.factor,
                     formula.mean,
                 );
-                assert_eq!(scalar_dst, expected, "{name}: scalar {layout:?}");
+                crate::test_support::assert_same_bytes(
+                    &scalar_dst,
+                    &expected,
+                    &format!("{name}: scalar {layout:?}"),
+                );
             }
         }
 
