@@ -88,11 +88,12 @@ impl<G: Generation> ClassicLoadSink<G> {
         version: Option<(u64, u64)>,
     ) {
         let rejudge = version.is_none() && merged.dropped_from_verdict;
-        if merged.pushed == report.loads.len() && !rejudge {
+        let pushed = merged.pushed + merged.copied_pressure;
+        if pushed == report.loads.len() && !rejudge {
             return;
         }
         let reading = match file {
-            Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
+            Some(file) if pushed > 0 => file.for_verdict(report, version),
             _ => Cow::Borrowed(report),
         };
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);

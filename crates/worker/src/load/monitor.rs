@@ -958,6 +958,8 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 #[derive(Default)]
 struct MergedPoll {
     pushed: usize,
+    /// Rows with a polled window but an already judged push's pressure.
+    copied_pressure: usize,
     dropped_from_verdict: bool,
 }
 
@@ -2190,12 +2192,15 @@ impl<G: Generation> WorkerMonitor<G> {
         // A departure dates every survivor. A pure expansion only dates
         // new members. Use the same cutoff as confirm_members before
         // a racing push can displace the poll's admission capacity.
+        let omitted = rank_mask(&file.report) & !width.mask;
         let dated = if !stale
             && !width.pinned
             && polled_verified.is_some()
             && (width.complete || can_remap)
         {
-            if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0 {
+            if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0
+                || (file.width.conflict.is_some() && omitted != 0)
+            {
                 width.mask
             } else {
                 file.width.additions(width.mask)
@@ -2205,6 +2210,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut copied_pressure = 0;
         let mut excluded = false;
         let mut dropped_legacy_floor = false;
         let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
@@ -2227,10 +2233,9 @@ impl<G: Generation> WorkerMonitor<G> {
             if !sample.keeps_rank(version, newer && !pre_join) {
                 if let Some(i) = slot {
                     let polled_row = &mut load.loads[i];
-                    // A new member can report after this reply but before
-                    // batch publication. The transport margin can backdate
-                    // it across the cutoff. Keep the newer queue and KV
-                    // pressure while taking capacity from the poll.
+                    // A zero-age push during the RPC can postdate the
+                    // poll snapshot despite its transport margin. Keep
+                    // request counts together and use the polled limits.
                     if newer
                         && pre_join
                         && !row.is_placeholder
@@ -2238,14 +2243,14 @@ impl<G: Generation> WorkerMonitor<G> {
                         && sample.belongs_to(version)
                         && sample.pushed_sample_at.is_some_and(|at| {
                             at.checked_add(PUSHED_ONE_WAY_MARGIN)
-                                .is_some_and(|end| end > received)
+                                .is_some_and(|end| end > asked)
                         })
                     {
+                        copied_pressure += 1;
+                        polled_row.num_running_reqs = row.num_running_reqs;
                         polled_row.num_waiting_reqs = row.num_waiting_reqs;
                         polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
-                        polled_row.num_total_reqs = polled_row
-                            .num_running_reqs
-                            .saturating_add(row.num_waiting_reqs);
+                        polled_row.num_total_reqs = row.num_total_reqs;
                         polled_row.token_usage = row.token_usage;
                         polled_row.active_token_usage = row.active_token_usage;
                     }
@@ -2261,7 +2266,19 @@ impl<G: Generation> WorkerMonitor<G> {
                     // Even a matching advertisement can corroborate a
                     // later remap before KV profiling completes.
                     if clear_floor {
-                        next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
+                        // Leave matching evidence for bump to reconcile
+                        // if an omitted rank contradicts the listing.
+                        next.advertised = sample
+                            .advertised
+                            .filter(|&(n, t)| t >= asked || (omitted != 0 && n == poll_target));
+                        if let RowWidth::Verified { pushed_floor, .. } = &mut next.width {
+                            if sample
+                                .explicit_width
+                                .is_some_and(|(n, t)| t >= asked && n == poll_target)
+                            {
+                                *pushed_floor = poll_target;
+                            }
+                        }
                     }
                     if let Some((n, _)) = racing {
                         next.explicit_width = racing;
@@ -2371,6 +2388,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         MergedPoll {
             pushed,
+            copied_pressure,
             dropped_from_verdict: excluded || departed,
         }
     }
