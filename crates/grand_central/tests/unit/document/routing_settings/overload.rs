@@ -51,6 +51,15 @@ fn the_default_thresholds_are_two_single_load_limits() {
     assert_eq!(validated(&said.expect("the document")).err(), None);
 }
 
+/// The default limits queue no request, so the engine reads no band and keeps no priority table.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_default_thresholds_keep_no_priority_table() {
+    let said = RoutingSettings::default().policy_document();
+    let applied = validated(&said.expect("the document")).expect("the document validates");
+    assert!(!applied.engine().cuts_bands());
+}
+
 /// A pair's binding takes limits of its prefill and decode roles, and one
 /// of three sides takes the encode role too. A gateway of many routers
 /// binds its single request under an admission of its own, over the single

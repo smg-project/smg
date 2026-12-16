@@ -3113,17 +3113,16 @@ impl PolicySpec {
         // The table of priorities and each tenant's words, for the engine
         // that makes a request's band by them: under a document that
         // states a priority (an entry of `tenants`, `view.priority`) or reads one (a
-        // binding's match, an admission that is on and states a load limit:
-        // its queues take a request by its band). Under any other document
-        // nothing reads a band: the engine holds no table, and a request
-        // pays one test for it. An admission of rate limits alone reads
-        // none.
+        // binding's match, an admission that queues requests: its queues take a
+        // request by its band). Under any other document nothing reads a band:
+        // the engine holds no table, and a request pays one test for it. An
+        // admission of rate or load limits alone reads none.
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
             let states = states || !super::is_default(&self.view.priority);
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
-            let holds = engine.admitted().is_some_and(|on| on.has_load_limits());
+            let holds = engine.admitted().is_some_and(|on| on.queues_requests());
             if states || holds || self.bindings.iter().any(matched) {
                 // The table's header is read from here on: a name that the
                 // host keeps to itself is refused where a document reads

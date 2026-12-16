@@ -2405,6 +2405,11 @@ impl Admitted {
             .is_some_and(|of| of.bands.0 <= of.bands.1)
     }
 
+    /// Whether some admission holds requests in a queue, the one reader of a request's band.
+    pub(crate) fn queues_requests(&self) -> bool {
+        (0..self.admissions.len()).any(|admission| self.schedules(admission))
+    }
+
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         let mut kept = self.kept.lock();
