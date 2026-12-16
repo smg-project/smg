@@ -194,17 +194,16 @@ impl ShortPieceKey {
         }
     }
 
-    /// [`Self::at`] by its sixteen-byte read alone: `None` also for a piece
-    /// with fewer than sixteen bytes of the text from its start on, which
-    /// [`Self::at`] reads on its own. For a probe compiled into a loop, which
-    /// keeps the one read there and asks [`Self::at`] off the loop.
+    /// [`Self::at_folded`] by its sixteen-byte read alone: `None` also for a
+    /// piece with fewer than sixteen bytes of the text from its start on,
+    /// which [`Self::at`] reads on its own. For a probe compiled into a loop,
+    /// which keeps the one read there and asks [`Self::at`] off the loop.
     #[inline(always)]
     pub(super) fn in_window(text: &[u8], start: usize, end: usize) -> Option<Self> {
-        let len = end.checked_sub(start)?;
-        if len == 0 || len > SHORT_PIECE_MAX_BYTES {
-            return None;
-        }
-        let window = text.get(start..)?.first_chunk::<16>()?;
+        #[cfg(test)]
+        super::Walks::count_folded_read();
+        let len = Self::len_between(start, end)?;
+        let window = Self::window(text, start)?;
         Some(Self::of_window(window, len))
     }
 
@@ -571,10 +570,10 @@ impl ShortPieceTable {
         }
     }
 
-    /// [`Self::lookup`] for a probe compiled into a loop, which keeps only
-    /// the answer of an entry with inline ids there: such a hit appends the
-    /// ids. `Err` for every other piece: with the vacancy of a miss, or with
-    /// `None` for an entry whose ids are in the spill, which
+    /// [`Self::lookup_folded`] for a probe compiled into a loop, which keeps
+    /// only the answer of an entry with inline ids there: such a hit appends
+    /// the ids. `Err` for every other piece: with the vacancy of a miss, or
+    /// with `None` for an entry whose ids are in the spill, which
     /// [`Self::lookup`] appends off the loop.
     #[inline(always)]
     pub(super) fn lookup_inline(
@@ -582,7 +581,7 @@ impl ShortPieceTable {
         key: ShortPieceKey,
         out: &mut Vec<u32>,
     ) -> Result<(), Option<Vacancy>> {
-        match self.probe(key) {
+        match self.probe_folded(key) {
             Ok(entry) if entry.append_inline(out) => Ok(()),
             Ok(_) => Err(None),
             Err(vacancy) => Err(Some(vacancy)),
@@ -2278,5 +2277,153 @@ mod tests {
         shrunk.clear(1);
         assert!(shrunk.slots() < stale.slot as usize);
         assert!(!shrunk.keep(stale, &inline_entry));
+    }
+
+    /// `ShortPieceKey::in_window` accepts lengths `1..=15` with at least 16
+    /// bytes remaining (rejecting empty, reversed, wrapped, `>= 16`-byte, and
+    /// tail ranges) and masks bytes past `end`; `ShortPieceTable::lookup_inline`
+    /// returns inline ids for `1..=4`, `Err(None)` for spilled entries, and
+    /// rejects every same-`(slot, tag)` colliding near-key differing in the
+    /// last byte, ASCII case, length alone (with a trailing zero byte), or a
+    /// prefix, forcing `Entry::holds` to decide each refusal.
+    #[test]
+    fn in_window_length_bounds_and_lookup_inline_folded_compare() {
+        let mut buf = [0u8; 64];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = b'a' + (i % 26) as u8;
+        }
+        assert_eq!(ShortPieceKey::in_window(&buf, 5, 5), None);
+        assert_eq!(ShortPieceKey::in_window(&buf, 5, 4), None);
+        assert_eq!(ShortPieceKey::in_window(&buf, usize::MAX, 0), None);
+        assert_eq!(ShortPieceKey::in_window(&buf, usize::MAX - 3, 2), None);
+        for len in 0..=40usize {
+            let got = ShortPieceKey::in_window(&buf, 4, 4 + len);
+            if (1..=SHORT_PIECE_MAX_BYTES).contains(&len) {
+                assert_eq!(
+                    got,
+                    ShortPieceKey::of(&buf[4..4 + len]),
+                    "in_window len={len}"
+                );
+                let mut mutated = buf;
+                mutated[4 + len] ^= 0x5A;
+                assert_eq!(
+                    ShortPieceKey::in_window(&mutated, 4, 4 + len),
+                    got,
+                    "masked past-end byte for len={len}"
+                );
+            } else {
+                assert_eq!(got, None, "in_window out-of-range len={len}");
+            }
+        }
+        assert_eq!(ShortPieceKey::in_window(&buf[..15], 0, 1), None);
+        assert_eq!(
+            ShortPieceKey::in_window(&buf[..16], 0, 1),
+            ShortPieceKey::of(&buf[..1])
+        );
+        assert_eq!(
+            ShortPieceKey::in_window(&buf[..16], 0, SHORT_PIECE_MAX_BYTES),
+            ShortPieceKey::of(&buf[..SHORT_PIECE_MAX_BYTES])
+        );
+        assert_eq!(ShortPieceKey::in_window(&buf[..16], 0, 16), None);
+
+        let mut table = ShortPieceTable::for_entries(64);
+        assert_eq!(table.slots(), 128);
+        let spilled = b"spilled_piece";
+        assert!(table.insert(key(b"one"), &[101], 64));
+        assert!(table.insert(key(b"two2"), &[201, 202], 64));
+        assert!(table.insert(key(b"tri"), &[301, 302, 303], 64));
+        assert!(table.insert(key(b"quad"), &[401, 402, 403, 404], 64));
+        assert!(table.insert(key(spilled), &[501, 502, 503, 504, 505], 64));
+
+        for &(piece, expected) in &[
+            (&b"one"[..], &[101u32][..]),
+            (&b"two2"[..], &[201, 202][..]),
+            (&b"tri"[..], &[301, 302, 303][..]),
+            (&b"quad"[..], &[401, 402, 403, 404][..]),
+        ] {
+            let mut out = Vec::new();
+            assert!(table.lookup_inline(key(piece), &mut out).is_ok());
+            assert_eq!(out, expected);
+        }
+
+        let mut out = Vec::new();
+        assert!(matches!(
+            table.lookup_inline(key(spilled), &mut out),
+            Err(None)
+        ));
+        assert!(out.is_empty());
+
+        // Verified same-(slot, tag) pairs in the 128-slot table so every
+        // lookup_inline miss hits `found == tag` and exercises `Entry::holds`:
+        // 15-byte last byte only, 8-byte last byte only, single ASCII character
+        // case only, length alone (extra byte is 0x00), and 14-byte prefix.
+        type CollidingPair<'a> = (&'a str, &'a [u8], &'a [u8], (usize, u8));
+        let colliding_pairs: &[CollidingPair<'_>] = &[
+            (
+                "15-byte last byte",
+                b"yerspvovijklmnl",
+                b"yerspvovijklmnu",
+                (56, 183),
+            ),
+            ("8-byte last byte", b"q000003!", b"q000003C", (91, 140)),
+            (
+                "single-char ASCII case",
+                b"b!b3Zp{5(~J+Rn1",
+                b"b!b3ZP{5(~J+Rn1",
+                (70, 158),
+            ),
+            (
+                "length alone (trailing NUL)",
+                b"\x1d]\xb6\x8b\xfa\xfc\xd8\xf5",
+                b"\x1d]\xb6\x8b\xfa\xfc\xd8\xf5\x00",
+                (13, 176),
+            ),
+            (
+                "14-byte prefix",
+                b"aivbfzhzszvedh",
+                b"aivbfzhzszvedhz",
+                (94, 241),
+            ),
+        ];
+
+        for (i, &(label, stored, near, expected_home)) in colliding_pairs.iter().enumerate() {
+            let stored_k = key(stored);
+            let near_k = key(near);
+            assert_eq!(
+                table.first_slot(stored_k),
+                expected_home,
+                "{label}: stored home mismatch"
+            );
+            assert_eq!(
+                table.first_slot(near_k),
+                expected_home,
+                "{label}: near-key must share slot and tag"
+            );
+            let stored_id = 1000 + (i as u32) * 2;
+            let near_id = stored_id + 1;
+            assert!(table.insert(stored_k, &[stored_id], 64));
+
+            let mut out = Vec::new();
+            assert!(
+                matches!(table.lookup_inline(near_k, &mut out), Err(Some(_))),
+                "{label}: same-(slot, tag) near-key must miss in lookup_inline"
+            );
+            assert!(out.is_empty());
+
+            let entry = table.entries[expected_home.0];
+            assert!(entry.holds(stored_k), "{label}: entry must hold stored key");
+            assert!(
+                !entry.holds(near_k),
+                "{label}: entry must reject near-key directly"
+            );
+
+            assert!(table.insert(near_k, &[near_id], 64));
+            let mut o_stored = Vec::new();
+            let mut o_near = Vec::new();
+            assert!(table.lookup_inline(stored_k, &mut o_stored).is_ok());
+            assert!(table.lookup_inline(near_k, &mut o_near).is_ok());
+            assert_eq!(o_stored, [stored_id], "{label}: stored ids");
+            assert_eq!(o_near, [near_id], "{label}: near-key ids");
+        }
     }
 }

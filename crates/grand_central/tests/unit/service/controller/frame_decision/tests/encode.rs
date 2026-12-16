@@ -31,7 +31,7 @@ use crate::{
                 encode_plan, encode_plan_in, frame_of, member_of, member_stating, Stated, ENCODED,
                 PUSHING,
             },
-            frame_decision::{decide_encode, issue_pair},
+            frame_decision::{decide_encode, filing::issue_pair},
             wire, Controller,
         },
         proto,
