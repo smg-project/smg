@@ -3383,4 +3383,91 @@ pub(crate) mod tests {
         let mut imm = Sequence::with_tokens_and_options(tok, vec![0, 2], true);
         assert_eq!(imm.finish().expect("immediate finish"), "");
     }
+
+    /// A valid split UTF-8 character validates its settled bytes exactly once
+    /// (skipping `from_utf8_lossy`), while a previously checked prefix, an
+    /// invalid sequence (lone continuation, overlong, surrogate, 40-byte run),
+    /// and a truncated tail at `finish_into` all produce exact replacement text
+    /// and clear `pending` on finish.
+    #[test]
+    fn split_utf8_validates_once_and_invalid_and_finish_paths_hold() {
+        let mut b = ByteLevelTableBuilder::with_capacity(14);
+        b.push(b"a", false); // 0: plain
+        b.push(&[0xC3], false); // 1: 2-byte lead ('é')
+        b.push(&[0xA9], false); // 2: continuation
+        b.push(&[0xE4], false); // 3: 3-byte lead ('中')
+        b.push(&[0xB8], false); // 4: mid
+        b.push(&[0xAD], false); // 5: tail
+        b.push(&[0xF0, 0x9F], false); // 6: 4-byte head ('😀')
+        b.push(&[0x98], false); // 7: mid
+        b.push(&[0x80], false); // 8: tail / lone continuation
+        b.push(&[b' ', 0xC3], false); // 9: valid prefix + lead
+        b.push(&[0xC0, 0xAF], false); // 10: overlong '/'
+        b.push(&[0xED, 0xA0, 0x80], false); // 11: UTF-16 surrogate
+        b.push(&[0xFF], false); // 12: lone invalid byte
+        b.push("\u{FFFD}".as_bytes(), false); // 13: literal U+FFFD
+        let table = b.finish();
+
+        // 1. Valid 2-, 3-, and 4-byte split runs validate the settled bytes once (not twice).
+        for &(ids, want, settled_len) in &[
+            (&[1u32, 2][..], "\u{00E9}", 2u64),
+            (&[3u32, 4, 5][..], "\u{4E2D}", 3),
+            (&[6u32, 7, 8][..], "\u{1F600}", 4),
+        ] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            for &id in &ids[..ids.len() - 1] {
+                assert!(!dec.step_into(id, &mut out).expect("withhold"));
+            }
+            let before = validated_bytes();
+            assert!(dec
+                .step_into(*ids.last().expect("last"), &mut out)
+                .expect("settle"));
+            assert_eq!(out, want);
+            assert_eq!(
+                validated_bytes() - before,
+                settled_len,
+                "settling step must validate {settled_len} bytes once, not twice"
+            );
+            assert!(!dec.finish_into(&mut out).expect("clean finish"));
+        }
+
+        // 2. Checked prefix (`" "` + lead) and invalid runs (lone cont, overlong,
+        //    surrogate, 40-byte run, literal U+FFFD) emit the exact lossy text.
+        let invalid_40: Vec<u32> = std::iter::repeat_n(12, 40).chain([0]).collect();
+        let want_40 = format!("{}a", "\u{FFFD}".repeat(40));
+        for &(ids, want) in &[
+            (&[9u32, 2][..], " \u{00E9}"),
+            (&[8u32, 0][..], "\u{FFFD}a"),
+            (&[10u32, 0][..], "\u{FFFD}\u{FFFD}a"),
+            (&[11u32, 0][..], "\u{FFFD}\u{FFFD}\u{FFFD}a"),
+            (&[13u32, 0][..], "\u{FFFD}a"),
+            (&invalid_40[..], want_40.as_str()),
+        ] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            for &id in &ids[..ids.len() - 1] {
+                assert!(!dec.step_into(id, &mut out).expect("withhold"));
+            }
+            assert!(dec
+                .step_into(*ids.last().expect("last"), &mut out)
+                .expect("settle"));
+            assert_eq!(out, want, "ids={ids:?}");
+            assert!(dec.pending().is_empty());
+        }
+
+        // 3. `finish_into` flushes invalid bytes, drops truncated tail, and clears `pending`.
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        let mut out = String::new();
+        assert!(!dec.step_into(12, &mut out).expect("invalid"));
+        assert!(!dec.step_into(3, &mut out).expect("truncated lead"));
+        assert!(dec.finish_into(&mut out).expect("finish"));
+        assert_eq!(out, "\u{FFFD}");
+        assert!(dec.pending().is_empty());
+        // Calling `finish_into` again or stepping plain text sees clean state.
+        assert!(!dec.finish_into(&mut out).expect("second finish"));
+        assert_eq!(out, "\u{FFFD}");
+        assert!(dec.step_into(0, &mut out).expect("step after finish"));
+        assert_eq!(out, "\u{FFFD}a");
+    }
 }
