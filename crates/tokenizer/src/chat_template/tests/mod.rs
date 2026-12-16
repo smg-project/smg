@@ -773,9 +773,10 @@ fn a_prepared_set_keeps_its_key_sorted_form_once() {
 /// A checkpoint's processor template renders the requests that declare no
 /// tools and the configuration's templates the ones that do, as the
 /// engine's server resolves them; the content format answers for the
-/// template selected. One equal to the default template, or one without
-/// a default template to differ from, is not kept; a replacement template
-/// drops it.
+/// template selected. One equal to the default template, or one beside a
+/// configuration without any template, is not kept; one beside a
+/// configuration that names only a `tool_use` template is its default; a
+/// replacement template drops it.
 #[test]
 fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
     let default = "default:{{ messages[0]['content'] }}";
@@ -829,15 +830,53 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
         "default:Hi"
     );
 
-    let without_default = ChatTemplateState::from_checkpoint(
+    // Beside a configuration that names only a `tool_use` template, the
+    // processor's is the default: a request without tools renders through
+    // it, one with tools through `tool_use`. One that does not compile
+    // leaves the configuration's template as it is: none for a request
+    // without tools. Beside a configuration without any template it is not
+    // kept.
+    let processor_plain = "processor:{{ messages[0]['content'] }}";
+    let tool_use_only = || ConfigChatTemplates {
+        default: None,
+        tool_use: Some("tool_use:{{ tools | length }}".to_string()),
+    };
+    let without_default =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some(processor_plain.to_string()))
+            .unwrap();
+    assert!(format!("{without_default:?}").contains("has_processor: false"));
+    assert!(without_default.renders_without_tools());
+    assert_eq!(
+        without_default
+            .apply(&messages, ChatTemplateParams::default())
+            .unwrap(),
+        "processor:Hi"
+    );
+    assert_eq!(
+        without_default.apply(&messages, with_tools()).unwrap(),
+        "tool_use:1"
+    );
+    let without_any = ChatTemplateState::from_checkpoint(
         ConfigChatTemplates::default(),
         Some(processor.to_string()),
     )
     .unwrap();
-    assert!(format!("{without_default:?}").contains("has_processor: false"));
-    assert!(without_default
+    assert!(format!("{without_any:?}").contains("has_processor: false"));
+    assert!(without_any
         .apply(&messages, ChatTemplateParams::default())
         .is_err());
+    let broken_without_default =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some("{{".to_string())).unwrap();
+    assert!(!broken_without_default.renders_without_tools());
+    assert_eq!(
+        broken_without_default
+            .apply(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
+    );
+    assert!(!ChatTemplateState::from_checkpoint(tool_use_only(), None)
+        .unwrap()
+        .renders_without_tools());
 
     // A processor template that disagrees with the default one on how a
     // request's thinking is prepared (here: a toggle the default has

@@ -4765,8 +4765,13 @@ impl ChatTemplateState {
     /// The templates of a configuration (see [`ConfigChatTemplates`]): the
     /// default one, and the `tool_use` one for requests that declare tools.
     pub fn from_config(templates: ConfigChatTemplates) -> Result<Self> {
-        let mut state = Self::new(templates.default)?;
-        if let Some(template) = templates.tool_use {
+        Self::with_tool_use(Self::new(templates.default)?, templates.tool_use)
+    }
+
+    /// `state`, the default template, paired with a configuration's
+    /// `tool_use` one (see [`Self::from_config`]).
+    fn with_tool_use(mut state: Self, tool_use: Option<String>) -> Result<Self> {
+        if let Some(template) = tool_use {
             let tool_use = Self::new(Some(template))?;
             // A request is prepared (its content shape, its thinking switch)
             // and its answer read (the prefill's think block) by the default
@@ -4812,9 +4817,7 @@ impl ChatTemplateState {
     /// declares no tools through the processor's template when the checkpoint
     /// has one, and one that declares tools through the tokenizer's, so the
     /// processor's is kept for the tool-less requests where it differs from
-    /// the default template; one equal to it, or one without a default
-    /// template to differ from (the loaders take the legacy file as the one
-    /// template of such a configuration), changes nothing.
+    /// the default template; one equal to it changes nothing.
     ///
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
@@ -4828,10 +4831,35 @@ impl ChatTemplateState {
     /// through the tokenizer's templates as before, and the load says why.
     /// The content format may differ: it follows the selected template
     /// ([`Self::content_format_for_tools`]).
+    ///
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's as its default, as a named pair: a request without tools
+    /// renders through it, one with tools through `tool_use`, and both are
+    /// prepared by its answers, as by a named default's. Without it the
+    /// engine's tokenizer has no template for a request without tools. One
+    /// that does not compile is not used, and such a request has no
+    /// template, as before. Beside a configuration without any template the
+    /// processor's is not kept: the loaders that discover a checkpoint's
+    /// files already take the legacy file as its one template.
     pub fn from_checkpoint(
         templates: ConfigChatTemplates,
         processor: Option<String>,
     ) -> Result<Self> {
+        if templates.default.is_none() && templates.tool_use.is_some() {
+            let default = match processor.map(|template| Self::new(Some(template))) {
+                Some(Ok(processor)) => processor,
+                Some(Err(e)) => {
+                    tracing::warn!(
+                        "the checkpoint's processor chat template does not compile and is not \
+                         used; a request without tools has no chat template to render through: \
+                         {e}"
+                    );
+                    Self::new(None)?
+                }
+                None => Self::new(None)?,
+            };
+            return Self::with_tool_use(default, templates.tool_use);
+        }
         let processor = processor.filter(|template| {
             templates
                 .default
@@ -4924,7 +4952,9 @@ impl ChatTemplateState {
 
     /// Whether a request that declares no tools has a Jinja template to
     /// render through: the default one, or the processor's. A configuration
-    /// that names only a `tool_use` template has neither.
+    /// that names only a `tool_use` template has one only when the checkpoint
+    /// ships the processor's, which is then its default (see
+    /// [`Self::from_checkpoint`]).
     pub(crate) fn renders_without_tools(&self) -> bool {
         self.template_for_tools(false).env.is_some()
     }
