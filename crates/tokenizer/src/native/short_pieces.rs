@@ -2182,4 +2182,99 @@ mod tests {
             assert_eq!(ids_of(&table, &word(i)), Some(vec![i as u32]));
         }
     }
+
+    /// `keep` and `keep_empty` agree on every shared refusal (spill entry,
+    /// fill bound, and `PROBE_SLOTS` run) and store identical entries on
+    /// acceptance; `keep` also refuses a stale mask (even past the new end)
+    /// and a taken slot.
+    #[test]
+    fn keep_and_keep_empty_share_every_refusal_and_store() {
+        use crate::native::PROBE_SLOTS;
+        let mut source = ShortPieceTable::for_entries(16);
+        let inline_k = key(b"inline");
+        let spill_k = key(b"spill");
+        assert!(source.insert(inline_k, &[11, 22, 33], 16));
+        assert!(source.insert(spill_k, &[1, 2, 3, 4, 5], 16));
+        let inline_entry = *source.probe(inline_k).ok().expect("inline");
+        let spill_entry = *source.probe(spill_k).ok().expect("spill");
+
+        // 1. Spill entry (`count > INLINE_IDS`): both refuse.
+        let mut t1 = ShortPieceTable::for_entries(16);
+        let mut t2 = ShortPieceTable::for_entries(16);
+        let v1 = t1.probe(spill_k).err().expect("miss");
+        let v2 = t2.probe(spill_k).err().expect("miss");
+        assert!(!t1.keep(v1, &spill_entry));
+        assert!(!t2.keep_empty(v2, &spill_entry));
+        assert_eq!(t1.len(), 0);
+        assert_eq!(t2.len(), 0);
+
+        // 2. Table at fill bound: both refuse.
+        let mut f1 = ShortPieceTable::for_entries(16);
+        let mut f2 = ShortPieceTable::for_entries(16);
+        let fb = f1.fill_bound();
+        for i in 0..fb {
+            let k = key(&word(i));
+            assert!(f1.insert(k, &[i as u32], 16));
+            assert!(f2.insert(k, &[i as u32], 16));
+        }
+        let extra_k = key(b"extra");
+        let mut src2 = ShortPieceTable::for_entries(16);
+        assert!(src2.insert(extra_k, &[42], 16));
+        let extra_entry = *src2.probe(extra_k).ok().expect("extra");
+        let vf1 = f1.probe(extra_k).err().expect("miss");
+        let vf2 = f2.probe(extra_k).err().expect("miss");
+        assert!(!f1.keep(vf1, &extra_entry));
+        assert!(!f2.keep_empty(vf2, &extra_entry));
+        assert_eq!(f1.len(), fb);
+        assert_eq!(f2.len(), fb);
+
+        // 3. `run_fits` refusal (joining a run of `PROBE_SLOTS` taken slots): both refuse.
+        let run_slots = (PROBE_SLOTS * 2).next_power_of_two();
+        let mut r1 = ShortPieceTable::with_slots(run_slots, run_slots);
+        let mut r2 = ShortPieceTable::with_slots(run_slots, run_slots);
+        let rk = key(b"runblock");
+        let vr = r1.probe(rk).err().expect("miss");
+        let home = vr.slot as usize;
+        // Fill `PROBE_SLOTS - 1` slots immediately after `home` and set `len >= PROBE_SLOTS - 1`
+        // so inserting at `home` makes a contiguous run of `PROBE_SLOTS`.
+        for off in 1..PROBE_SLOTS {
+            let s = (home + off) & r1.mask;
+            r1.tags[s] = 0x80;
+            r2.tags[s] = 0x80;
+        }
+        r1.len = PROBE_SLOTS - 1;
+        r2.len = PROBE_SLOTS - 1;
+        let mut src_r = ShortPieceTable::for_entries(16);
+        assert!(src_r.insert(rk, &[77], 16));
+        let run_entry = *src_r.probe(rk).ok().expect("run");
+        assert!(!r1.keep(vr, &run_entry));
+        assert!(!r2.keep_empty(vr, &run_entry));
+        assert_eq!(r1.tags[home], EMPTY_TAG);
+        assert_eq!(r2.tags[home], EMPTY_TAG);
+
+        // 4. Normal store: both accept and write identical state.
+        let mut a1 = ShortPieceTable::for_entries(16);
+        let mut a2 = ShortPieceTable::for_entries(16);
+        let va1 = a1.probe(inline_k).err().expect("miss");
+        let va2 = a2.probe(inline_k).err().expect("miss");
+        assert!(a1.keep(va1, &inline_entry));
+        assert!(a2.keep_empty(va2, &inline_entry));
+        assert_eq!(a1.len(), 1);
+        assert_eq!(a2.len(), 1);
+        assert_eq!(ids_of(&a1, b"inline"), Some(vec![11, 22, 33]));
+        assert_eq!(ids_of(&a2, b"inline"), Some(vec![11, 22, 33]));
+
+        // 5. `keep`-only guards: taken slot and stale mask (including slot past new end).
+        assert!(!a1.keep(va1, &inline_entry));
+        let mut shrunk = ShortPieceTable::with_slots(MIN_SLOTS * 4, MIN_SLOTS * 4);
+        let stale = Vacancy {
+            key: inline_k,
+            tag: va1.tag,
+            slot: (MIN_SLOTS * 4 - 1) as u32,
+            mask: (MIN_SLOTS * 4 - 1) as u32,
+        };
+        shrunk.clear(1);
+        assert!(shrunk.slots() < stale.slot as usize);
+        assert!(!shrunk.keep(stale, &inline_entry));
+    }
 }

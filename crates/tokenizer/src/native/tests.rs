@@ -5138,8 +5138,8 @@ fn a_piece_that_waits_twice_takes_its_ids_at_both_holes() {
 }
 
 /// A piece the seed holds that is met twice while it waits is learned once:
-/// the later hole's answer takes the vacancy, the earlier hole's copy is
-/// refused on the taken slot, and its insert finds the piece stored.
+/// the later hole's answer takes the vacancy, and the earlier hole's copy
+/// reads it directly from that slot with no `keep` and no insert.
 #[test]
 fn a_seeded_piece_that_waits_twice_is_learned_once() {
     let (tokenizer, native) = waiting_fixture();
@@ -5260,25 +5260,17 @@ fn waiting_batch_of_one_answers_seeded_unseeded_and_earlier_cached_piece() {
     cache.last_miss = 0;
     assert!(miss(&native, b"xyq", &mut ids, &mut cache));
     assert_eq!(cache.waiting.len(), 1);
+    let saved_vacancy = cache.waiting[0].vacancy;
     cache.packed.reset_probe_counts();
     native.answer_waiting(&mut ids, &mut cache);
     assert_eq!(ids, [8, id("xy"), id("q")]);
     assert_eq!(cache.packed.probe_count(), 0);
     assert_eq!(cache.packed.probed_inserts, 0);
 
-    // 3. Batch of one carrying a stale vacancy for a piece learned in an
-    //    earlier batch: answered from VacancyState::Hit without seed or packed probe.
-    let share = cache.share;
-    cache.packed.clear(share);
-    cache.answered_clears = cache.clears;
-    let key = ShortPieceKey::of(b"xyq").expect("short key");
-    let mut scratch = Vec::new();
-    let stale_vacancy = cache.packed.lookup(key, &mut scratch).expect("miss");
-    assert!(cache
-        .packed
-        .insert_at(stale_vacancy, &[id("xy"), id("q")], share));
+    // 3. Batch of one reusing the saved vacancy from step 2: answered from
+    //    VacancyState::Hit without seed or packed probe (proves step 2 stored it).
     cache.waiting.push(Waiting {
-        vacancy: stale_vacancy,
+        vacancy: saved_vacancy,
         at: 1,
     });
     let mut ids = vec![9, 0];
@@ -5288,6 +5280,61 @@ fn waiting_batch_of_one_answers_seeded_unseeded_and_earlier_cached_piece() {
     assert_eq!(ids, [9, id("xy"), id("q")]);
     assert_eq!(native.seed.probe_count() - seed_before, 0);
     assert_eq!(cache.packed.probe_count(), 0);
+}
+
+/// A clear while a displaced vacancy waits forces re-probing in
+/// `answer_waiting`, so the entry lands on its key's probe path instead of
+/// at an off-path slot past an empty home slot.
+#[test]
+fn clear_while_waiting_forces_reprobe_of_displaced_vacancy() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    let mask = cache.packed.slots() - 1;
+
+    // Find two distinct non-seeded pieces with the same home slot.
+    let mut by_slot = FxHashMap::<usize, Vec<u8>>::default();
+    let mut pair = None;
+    for i in 0u32..10_000 {
+        let piece = format!("c{i:04x}").into_bytes();
+        let key = ShortPieceKey::of(&piece).expect("short key");
+        let slot = ShortPieceTable::hash_of(key) as usize & mask;
+        if let Some(prev) = by_slot.get(&slot) {
+            if prev != &piece {
+                pair = Some((prev.clone(), piece));
+                break;
+            }
+        } else {
+            by_slot.insert(slot, piece);
+        }
+    }
+    let (a, b) = pair.expect("two pieces sharing a home slot");
+    let share = cache.share;
+    let a_key = ShortPieceKey::of(&a).expect("key a");
+    let b_key = ShortPieceKey::of(&b).expect("key b");
+    assert!(cache.packed.insert(a_key, &[id("a")], share));
+
+    // Queue `b` while `a` occupies their shared home slot: `b`'s vacancy is
+    // displaced past home, then clear the table while `b` is still waiting.
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    cache.clear_short(share);
+    native.answer_waiting(&mut ids, &mut cache);
+
+    let expected: Vec<u32> = b
+        .iter()
+        .map(|&byte| id(std::str::from_utf8(&[byte]).expect("ascii")))
+        .collect();
+    assert_eq!(&ids[1..], expected.as_slice());
+    let mut kept = Vec::new();
+    assert!(
+        cache.packed.ids_into(b_key, &mut kept),
+        "re-probed piece must sit on its home probe path after clear"
+    );
+    assert_eq!(kept, expected);
 }
 
 /// Two distinct waiting pieces whose home slot (and, where found, 7-bit tag)
@@ -5768,6 +5815,43 @@ fn a_thread_that_has_cleared_takes_what_the_threads_have_merged() {
     let mut kept = Vec::new();
     assert!(cache.packed.ids_into(key, &mut kept), "kept by the thread");
     assert_eq!(kept, [5, 6, 7]);
+    assert_eq!(cache.asked, 1);
+    assert_eq!(cache.of_use, 1);
+
+    // Next batch after the clear (`answered_clears == clears`): reaches the
+    // learned table through `VacancyState::Empty` -> seed miss -> `fresh_vacancy`
+    // without re-probing `cache.packed`.
+    let hit_key = ShortPieceKey::of(b"xqz").expect("hit key");
+    let miss_key = ShortPieceKey::of(b"ba").expect("miss key");
+    native.learned_pieces().learn(hit_key, &[8, 9]);
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xqz", &mut ids, &mut cache));
+    assert!(miss(&native, b"ba", &mut ids, &mut cache));
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [7, 8, 9, id("b"), id("a")]);
+    assert_eq!(
+        cache.packed.probe_count(),
+        0,
+        "post-clear learned batch takes Empty -> fresh_vacancy without re-probing packed"
+    );
+    assert_eq!(cache.asked, 3);
+    assert_eq!(cache.of_use, 2);
+    let mut hit_kept = Vec::new();
+    assert!(cache.packed.ids_into(hit_key, &mut hit_kept));
+    assert_eq!(hit_kept, [8, 9]);
+    let part = native
+        .learned_pieces()
+        .read(miss_key)
+        .expect("read lock released before learn");
+    let entry = part
+        .probe(miss_key)
+        .ok()
+        .expect("merged miss told to learned table");
+    let mut told = Vec::new();
+    part.append(entry, &mut told);
+    assert_eq!(told, [id("b"), id("a")]);
 }
 
 /// What a thread that has cleared has to merge it tells the learned table;
