@@ -2186,7 +2186,9 @@ impl WorkerManager {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
-            rank_count += report.loads.len();
+            rank_count += usize::try_from(report.dp_rank_count)
+                .unwrap_or(0)
+                .max(report.loads.len());
             loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
                 worker: Some(worker.redacted_url().to_string()),
                 worker_type: Some(worker_type.clone()),

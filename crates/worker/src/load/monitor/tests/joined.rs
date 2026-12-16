@@ -374,7 +374,7 @@ async fn a_poll_carries_an_omitted_push_only_while_it_is_unpublished_or_newer() 
         (true, &partial, now, polled.clone()),
         (true, &short, before, answered.clone()),
         (true, &short, now, answered.clone()),
-        (true, &empty, before, rank_one.clone()),
+        (true, &empty, before, None),
         (true, &empty, now, rank_one.clone()),
         (true, &full, before, Some(vec![(1, 0)])),
         (true, &full, now, Some(vec![(1, 0)])),
