@@ -1021,7 +1021,7 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
     let marked = format!("x{}", marks::START);
     let v41 = v41_like(&ADDED);
     let v4 = v4_like(&ADDED);
-    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 9] = [
+    let rows: [(&str, &HuggingFaceTokenizer, Vec<Value>); 12] = [
         (
             "a user message inside a run, an unknown id, two runs",
             &v41,
@@ -1073,6 +1073,41 @@ fn the_deepseek_renderers_name_the_order_their_prompts_hold_tool_results_in() {
                 result("c", shot(3)),
                 json!({"role": "system", "content": "go on"}),
                 result("b", shot(5)),
+                result("a", shot(6)),
+            ],
+        ),
+        (
+            "an empty system message splits a run as any system message does",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                json!({"role": "system", "content": ""}),
+                result("a", shot(4)),
+            ],
+        ),
+        (
+            "a system message of one empty text part splits a run",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                json!({"role": "system", "content": [{"type": "text", "text": ""}]}),
+                result("a", shot(4)),
+            ],
+        ),
+        (
+            "empty system messages beside a user turn split a run",
+            &v41,
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", shot(2)),
+                json!({"role": "developer", "content": []}),
+                json!({"role": "user", "content": note(4)}),
+                json!({"role": "system", "content": ""}),
                 result("a", shot(6)),
             ],
         ),

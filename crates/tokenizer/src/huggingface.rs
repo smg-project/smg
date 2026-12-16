@@ -4618,24 +4618,72 @@ fn has_content_blocks(message: &serde_json::Value) -> bool {
 
 /// A V4.1 conversation as DeepSeek's API hands it to the encoder:
 /// a `developer` message is a system message, and an empty system message is
-/// dropped (save where that leaves the assistant's turn final, see
-/// [`reopen_after_the_assistant`]). One role lookup a message.
+/// dropped, save one inside a run of tool results ([`separates_tool_results`])
+/// and where dropping leaves the assistant's turn final
+/// ([`reopen_after_the_assistant`]). One role lookup a message.
 fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
     let ends_on_system = messages
         .last()
         .is_some_and(|message| ApiRole::of(message).is_system());
-    messages.retain_mut(|message| match ApiRole::of(message) {
-        ApiRole::System => !system_message_is_empty(message),
-        ApiRole::Developer => {
-            let keep = !system_message_is_empty(message);
-            if keep {
-                developer_to_system(message);
-            }
-            keep
+    // Which messages stay, read before any goes (an empty one's neighbours
+    // decide), and only where the conversation holds an empty system message.
+    let stays: Option<Vec<bool>> = messages
+        .iter()
+        .any(|message| ApiRole::of(message).is_system() && system_message_is_empty(message))
+        .then(|| {
+            messages
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    !ApiRole::of(message).is_system()
+                        || !system_message_is_empty(message)
+                        || separates_tool_results(messages, index)
+                })
+                .collect()
+        });
+    let Some(stays) = stays else {
+        messages
+            .iter_mut()
+            .filter(|message| ApiRole::of(message) == ApiRole::Developer)
+            .for_each(developer_to_system);
+        return;
+    };
+    let mut stays = stays.into_iter();
+    messages.retain_mut(|message| {
+        let stays = stays.next().unwrap_or(true);
+        if stays && ApiRole::of(message) == ApiRole::Developer {
+            developer_to_system(message);
         }
-        ApiRole::User | ApiRole::Other => true,
+        stays
     });
     reopen_after_the_assistant(ends_on_system, messages);
+}
+
+/// Whether the message at `index` stands inside a run of tool results: a
+/// tool message before it and one after it, with nothing between but user
+/// turns and empty system messages. The encoder writes such a run as one
+/// user turn in the order of the calls (`merge_tool_messages`), so dropping
+/// the message would join two runs into one; it stays, as the gateway's
+/// media plan reads it ([`crate::traits::Tokenizer::rendered_tool_result_order`],
+/// where a system message ends a run), so the images of the results keep
+/// their places in the prompt.
+fn separates_tool_results(messages: &[serde_json::Value], index: usize) -> bool {
+    let joins = |message: &&serde_json::Value| match ApiRole::of(message) {
+        ApiRole::User => true,
+        role => role.is_system() && system_message_is_empty(message),
+    };
+    let is_tool = |message: &serde_json::Value| {
+        message.get("role").and_then(serde_json::Value::as_str) == Some("tool")
+    };
+    messages[..index]
+        .iter()
+        .rev()
+        .find(|message| !joins(message))
+        .is_some_and(is_tool)
+        && messages[index + 1..]
+            .iter()
+            .find(|message| !joins(message))
+            .is_some_and(is_tool)
 }
 
 /// Where the request ends on system messages after the assistant's turn and

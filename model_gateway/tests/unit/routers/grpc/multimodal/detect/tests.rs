@@ -879,6 +879,39 @@ fn a_plan_follows_the_tool_results_the_deepseek_v41_renderer_writes_in_call_orde
             ],
             vec!["B", "C"],
         ),
+        (
+            "an empty system message between the results",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "system", "content": ""}),
+                result("a", image("A")),
+            ],
+            vec!["B", "A"],
+        ),
+        (
+            "a system message of no parts between the results",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "system", "content": []}),
+                result("a", image("A")),
+            ],
+            vec!["B", "A"],
+        ),
+        (
+            "a system message of one empty text part between the results",
+            vec![
+                ask.clone(),
+                calls(&["a", "b"]),
+                result("b", image("B")),
+                serde_json::json!({"role": "system", "content": [{"type": "text", "text": ""}]}),
+                result("a", image("A")),
+            ],
+            vec!["B", "A"],
+        ),
     ];
     for (row, messages, images) in rows {
         for model in ["deepseek-ai/DeepSeek-V4.1-Flash-1214", "agent-7"] {
