@@ -2347,6 +2347,285 @@ mod tests {
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "16-crop HD tensor must match table bit for bit"
         );
-        buffer_pool::recycle_image(canvas);
+    }
+
+    /// Every decoded DynamicImage color type (L8, L16 across all 65,536 u16
+    /// values, LA8, LA16, RGB8, RGBA8, RGB16, RGBA16) at small, square,
+    /// landscape, portrait, and strip sizes produces bit-identical output to
+    /// `DynamicImage::ImageRgb8(image.to_rgb8())` across `preprocess`,
+    /// `preprocess_wire` (bf16, f16, f32), and multi-image batches.
+    #[test]
+    fn every_color_type_and_size_matches_to_rgb8_on_all_entries() {
+        let processor = Phi3VisionProcessor::with_norm(4, CLIP_MEAN, CLIP_STD);
+
+        // Exhaustive check over all 65,536 u16 values of ImageLuma16.
+        let l16_all = DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(256, 256, |x, y| {
+            image::Luma([((y << 8) | x) as u16])
+        }));
+        let l16_ref = DynamicImage::ImageRgb8(l16_all.to_rgb8());
+        assert_eq!(
+            processor.preprocess(&[&l16_all]).unwrap().encoder_input,
+            processor.preprocess(&[&l16_ref]).unwrap().encoder_input,
+            "ImageLuma16 65,536 values preprocess"
+        );
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            assert_eq!(
+                processor
+                    .preprocess_wire(&[&l16_all], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap(),
+                processor
+                    .preprocess_wire(&[&l16_ref], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap(),
+                "ImageLuma16 65,536 values wire {dtype}"
+            );
+        }
+
+        // L8 across 1x1, 16x16, 336x336 (identity), landscape, portrait, and both strips.
+        let sizes = [
+            (1u32, 1u32),
+            (16, 16),
+            (336, 336),
+            (400, 300),
+            (300, 400),
+            (600, 10),
+            (10, 600),
+        ];
+        for (w, h) in sizes {
+            let l8 = DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(w, h, lcg_bytes(w as usize * h as usize, w ^ h))
+                    .unwrap(),
+            );
+            let rgb_ref = DynamicImage::ImageRgb8(l8.to_rgb8());
+            assert_eq!(
+                processor.preprocess(&[&l8]).unwrap().encoder_input,
+                processor.preprocess(&[&rgb_ref]).unwrap().encoder_input,
+                "L8 {w}x{h} preprocess"
+            );
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                assert_eq!(
+                    processor
+                        .preprocess_wire(&[&l8], dtype)
+                        .unwrap()
+                        .unwrap()
+                        .encoder_input
+                        .into_bytes_as(dtype)
+                        .unwrap(),
+                    processor
+                        .preprocess_wire(&[&rgb_ref], dtype)
+                        .unwrap()
+                        .unwrap()
+                        .encoder_input
+                        .into_bytes_as(dtype)
+                        .unwrap(),
+                    "L8 {w}x{h} wire {dtype}"
+                );
+            }
+        }
+
+        // All remaining DynamicImage variants (LA8, LA16, RGB8, RGBA8, RGB16, RGBA16).
+        let (w, h) = (37u32, 53u32);
+        let n = w as usize * h as usize;
+        let variants = [
+            (
+                "LA8",
+                DynamicImage::ImageLumaA8(
+                    image::GrayAlphaImage::from_raw(w, h, lcg_bytes(2 * n, 11)).unwrap(),
+                ),
+            ),
+            (
+                "LA16",
+                DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    image::LumaA([(x * 997 + y * 31) as u16, (x * 571 + y * 193) as u16])
+                })),
+            ),
+            (
+                "RGB8",
+                DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, lcg_bytes(3 * n, 13)).unwrap()),
+            ),
+            (
+                "RGBA8",
+                DynamicImage::ImageRgba8(
+                    image::RgbaImage::from_raw(w, h, lcg_bytes(4 * n, 17)).unwrap(),
+                ),
+            ),
+            (
+                "RGB16",
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([
+                        (x * 733 + y * 17) as u16,
+                        (x * 419 + y * 257) as u16,
+                        (x * 131 + y * 613) as u16,
+                    ])
+                })),
+            ),
+            (
+                "RGBA16",
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    image::Rgba([
+                        (x * 733 + y * 17) as u16,
+                        (x * 419 + y * 257) as u16,
+                        (x * 131 + y * 613) as u16,
+                        (x * 89 + y * 991) as u16,
+                    ])
+                })),
+            ),
+        ];
+        for (name, img) in &variants {
+            let rgb_ref = DynamicImage::ImageRgb8(img.to_rgb8());
+            assert_eq!(
+                processor.preprocess(&[img]).unwrap().encoder_input,
+                processor.preprocess(&[&rgb_ref]).unwrap().encoder_input,
+                "{name} preprocess"
+            );
+            assert_eq!(
+                processor
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap(),
+                processor
+                    .preprocess_wire(&[&rgb_ref], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap(),
+                "{name} wire bf16"
+            );
+        }
+
+        // Mixed multi-image batch (landscape L8, portrait L8, RGB8).
+        let b0 = DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(120, 80, lcg_bytes(120 * 80, 1)).unwrap(),
+        );
+        let b1 = DynamicImage::ImageLuma8(
+            image::GrayImage::from_raw(80, 120, lcg_bytes(80 * 120, 2)).unwrap(),
+        );
+        let b2 = DynamicImage::ImageRgb8(
+            RgbImage::from_raw(100, 100, lcg_bytes(100 * 100 * 3, 3)).unwrap(),
+        );
+        let r0 = DynamicImage::ImageRgb8(b0.to_rgb8());
+        let r1 = DynamicImage::ImageRgb8(b1.to_rgb8());
+        assert_eq!(
+            processor
+                .preprocess(&[&b0, &b1, &b2])
+                .unwrap()
+                .encoder_input,
+            processor
+                .preprocess(&[&r0, &r1, &b2])
+                .unwrap()
+                .encoder_input,
+            "mixed batch preprocess"
+        );
+        assert_eq!(
+            processor
+                .preprocess_wire(&[&b0, &b1, &b2], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap(),
+            processor
+                .preprocess_wire(&[&r0, &r1, &b2], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap(),
+            "mixed batch wire bf16"
+        );
+    }
+
+    /// Direct checks on `transpose_luma` (portrait, overlong container, empty)
+    /// and `resize_bilinear_pil_pooled_into` (identity and downscale on L8),
+    /// plus buffer-pool recycling for both the single-channel resize and the
+    /// portrait transpose.
+    #[test]
+    fn gray_luma_resize_and_transpose_match_to_rgb8_and_recycle_pool() {
+        use crate::buffer_pool::BufferPool;
+
+        // Empty transpose stays total.
+        let empty = image::GrayImage::new(0, 0);
+        assert_eq!(transforms::transpose_luma(&empty).dimensions(), (0, 0));
+
+        // Portrait with overlong container matches fliph().rotate270().
+        let mut raw = lcg_bytes(73 * 139, 41);
+        raw.extend_from_slice(&[0xEE; 9]);
+        let grey = image::GrayImage::from_raw(73, 139, raw).unwrap();
+        let got = transforms::transpose_luma(&grey);
+        let want = DynamicImage::ImageLuma8(grey)
+            .fliph()
+            .rotate270()
+            .into_luma8();
+        assert_eq!(got.dimensions(), want.dimensions());
+        assert_eq!(got.as_raw(), want.as_raw());
+
+        // Identity and downscale through resize_bilinear_pil_pooled_into match RGB8.
+        for ((iw, ih), (ow, oh)) in [((336, 336), (336, 336)), ((800, 600), (672, 504))] {
+            let l8 = DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(iw, ih, lcg_bytes(iw as usize * ih as usize, iw))
+                    .unwrap(),
+            );
+            let rgb = DynamicImage::ImageRgb8(l8.to_rgb8());
+            let mut got = vec![0xA5u8; ow as usize * oh as usize * 3];
+            let mut want = vec![0x5Au8; ow as usize * oh as usize * 3];
+            transforms::resize_bilinear_pil_pooled_into(&l8, ow, oh, &mut got);
+            transforms::resize_bilinear_pil_pooled_into(&rgb, ow, oh, &mut want);
+            assert_eq!(got, want, "{iw}x{ih} -> {ow}x{oh}");
+        }
+
+        // Pool check: single-channel 672x504 resize (338,688 B -> 512 KiB class)
+        // and portrait 600x800 transpose (480,000 B -> 512 KiB class) both return
+        // their buffers to the pool (verified with distinct 1 MiB / 2 MiB sizes).
+        static MINE_RESIZE: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE_RESIZE, || {
+            // 1024x768 -> 1024x768? No, 1200x900 -> 1008x756:
+            // resized output = 762,048 B -> 1 MiB class; band buffer is 1008 * band_h < 256 KiB.
+            let l8 = DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(1200, 900, lcg_bytes(1200 * 900, 5)).unwrap(),
+            );
+            let mut out = vec![0u8; 1008 * 756 * 3];
+            transforms::resize_bilinear_pil_pooled_into(&l8, 1008, 756, &mut out);
+            assert!(
+                MINE_RESIZE.held() >= 1 << 20,
+                "single-channel L8 resize should recycle its 1 MiB pooled buffer (held={})",
+                MINE_RESIZE.held()
+            );
+        });
+
+        static MINE_PORTRAIT: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE_PORTRAIT, || {
+            // 900x1200 portrait: transpose_luma holds 1,080,000 B -> 2 MiB class!
+            // Canvas is 672x672x3 = 1,354,752 B -> also 2 MiB class (total >= 4 MiB).
+            let portrait = DynamicImage::ImageLuma8(
+                image::GrayImage::from_raw(900, 1200, lcg_bytes(900 * 1200, 9)).unwrap(),
+            );
+            let processor = Phi3VisionProcessor::with_norm(4, CLIP_MEAN, CLIP_STD);
+            let mut wire = vec![0u8; (4 + 1) * 3 * 336 * 336 * 2];
+            processor.write_single_image(&portrait, EncoderDtype::BFloat16, None, &mut wire);
+            assert!(
+                MINE_PORTRAIT.held() >= 4 << 20,
+                "portrait L8 transpose (2 MiB) + canvas (2 MiB) should recycle (held={})",
+                MINE_PORTRAIT.held()
+            );
+        });
     }
 }
