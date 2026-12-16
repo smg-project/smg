@@ -12,7 +12,9 @@
 // assistant message follows. The API writes it before every assistant
 // message, whatever comes before it, and ends every prompt with it: after a
 // final assistant message, and with no message at all (deepseek-recipe's V4
-// encoding, `dsv4.rs` L169 and L205-L213 at c925f6e495). Of the 77,141
+// encoding, `dsv4.rs` L169 and L205-L213 at c925f6e495). This encoder writes
+// it there too, except that a task output opens with its task's token, as
+// the script writes it (the gateway's requests name no task). Of the 77,141
 // requests deepseek-v4-pro accepted on a grid of 2,963 message sequences in
 // 30 variants (2026-12-15/16), 36,411 take a header where the script writes
 // none. The 920 whose only difference from the API's prompt is such a header
@@ -402,12 +404,7 @@ fn render_turn_open(
             task_sp_token(task).ok_or_else(|| DsEncodingError::InvalidTask(task.to_string()))?;
         if task == "action" {
             // Action task: append Assistant + thinking token + action sp token.
-            prompt.push_str(ASSISTANT);
-            prompt.push_str(if thinking_mode == ThinkingMode::Thinking {
-                THINKING_START
-            } else {
-                THINKING_END
-            });
+            push_assistant_header(prompt, thinking_mode == ThinkingMode::Thinking);
             prompt.push_str(sp_token);
         } else {
             // Non-action tasks: append task sp token directly after the message.
@@ -430,17 +427,21 @@ fn render_turn_open(
 /// conversation): as DeepSeek's API writes it, not as the checkpoint's
 /// script does (see the module header).
 ///
-/// - Before an assistant message, whatever `turn` is: a user or developer
-///   message (the script's own rule), and a system message or another
-///   assistant message (the API's; the script writes none there).
+/// - Before an assistant message, after a user, developer, system or
+///   assistant message: the script writes it after the first two only, the
+///   API after any message.
 /// - At the end of the conversation (the generation header), after a user,
 ///   developer or system message, and after an assistant message unless the
 ///   caller asks for no generation prompt or the message is continued
 ///   (`wo_eos`). The API ends every prompt with the header except a prefix
 ///   continuation; the script writes none after an assistant message.
-/// - Before a latest reminder, after a user or developer message only; and
-///   never after a reminder, which stands inside the turn whose header came
-///   before it. The API has no such role, so the script's rule stays.
+/// - Around a latest reminder, the script's rule: the header goes before a
+///   reminder after a user or developer message, and never after one, so an
+///   assistant message after a reminder takes no header of its own (the
+///   reminder stands inside the turn whose header came before it). The
+///   gateway's requests carry no such role, so the script's rule stays;
+///   deepseek-recipe's encoding, which takes the role, writes the header
+///   after a reminder.
 fn opens_a_turn(turn: &Turn<'_>, next_role: Option<&str>, add_generation_prompt: bool) -> bool {
     if turn.role == "latest_reminder" {
         return false;
@@ -466,11 +467,13 @@ fn opens_a_turn(turn: &Turn<'_>, next_role: Option<&str>, add_generation_prompt:
 /// The signature mirrors the Python `encode_messages` function;
 /// `context` is omitted because SMG always renders from scratch.
 ///
-/// The prompt always ends as DeepSeek's API ends it: with the generation
-/// header, after a final assistant message too and alone in an empty
-/// conversation, unless the final assistant message is continued (`wo_eos`).
-/// A caller that wants a final assistant message closed with nothing after
-/// it, as the checkpoint's script renders it, renders through the tokenizer's
+/// The prompt ends as DeepSeek's API ends it: with the generation header,
+/// after a final assistant message too and alone in an empty conversation.
+/// A final message that names a task ends with its task's token instead, and
+/// a continued final assistant message (`wo_eos`) with its own text. A caller
+/// that wants a finished conversation as the checkpoint's script ends it, a
+/// final assistant message closed with nothing after it (a training sample,
+/// say), strips the trailing header, or renders through the tokenizer's
 /// `apply_chat_template` with `add_generation_prompt: false`.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
@@ -498,7 +501,7 @@ pub fn encode_messages(
 /// either way, as the engines' encoders write it whatever the request asks.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
-    reason = "the same signature as `encode_messages`"
+    reason = "takes its params by reference, as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
     messages: &[Value],
@@ -906,11 +909,13 @@ mod tests {
     }
 
     /// Every assistant message opens with the assistant header, as DeepSeek's
-    /// API writes it: first in the conversation and right after another
-    /// assistant message too, where the checkpoint's script writes none
-    /// (live on deepseek-v4-pro, 2026-12-15: 9 and 18 tokens with thinking
-    /// off, where the script's prompts count 7 and 16). Before the last user
-    /// message the header closes the thinking at once, in both modes.
+    /// API writes it, except a task output, which opens with its task's token
+    /// (`a_task_token_stands_where_the_assistant_header_would`): first in the
+    /// conversation and right after another assistant message too, where the
+    /// checkpoint's script writes none (live on deepseek-v4-pro, 2026-12-15:
+    /// 9 and 18 tokens with thinking off, where the script's prompts count 7
+    /// and 16). Before the last user message the header closes the thinking
+    /// at once, in both modes.
     #[test]
     fn every_assistant_message_opens_with_the_assistant_header() {
         let first = [assistant("A"), user("q")];
@@ -1087,8 +1092,9 @@ mod tests {
     }
 
     /// A latest reminder stands inside the turn whose header came before it,
-    /// in the script's order (DeepSeek's API has no such role): an assistant
-    /// message after it takes no second header.
+    /// in the script's order, which this encoder keeps since the gateway's
+    /// requests carry no such role: an assistant message after it takes no
+    /// second header.
     #[test]
     fn an_assistant_message_after_a_latest_reminder_takes_no_second_header() {
         let msgs = [

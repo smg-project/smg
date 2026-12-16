@@ -156,11 +156,11 @@ fn chat_params() -> ChatTemplateParams<'static> {
     }
 }
 
-/// The native renderers write the generation header whatever the request
-/// asked, as the engines' own encoders do, and report it: a prompt
-/// rendered under `add_generation_prompt: false` still ends in the header
-/// and the open think block, so the gateway keeps its reasoning parser
-/// armed for it.
+/// After a final user turn the native renderers write the generation
+/// header whatever the request asked, as the engines' own encoders do, and
+/// report it: a prompt rendered under `add_generation_prompt: false` still
+/// ends in the header and the open think block, so the gateway keeps its
+/// reasoning parser armed for it.
 #[test]
 fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked() {
     let messages = [json!({"role": "user", "content": "hi"})];
@@ -226,9 +226,10 @@ fn v41_continues_the_final_message_only_when_asked() {
 
 /// The native path reports a continuation only where the renderer
 /// continued, and the header only where it wrote one: V4 closes a
-/// trailing assistant message with EOS whatever the request asked (no
-/// continuation, no header), and V4.1 continues a trailing assistant
-/// message only, so a trailing user message takes the header.
+/// trailing assistant message with EOS and, under `add_generation_prompt:
+/// false`, writes no header after it (no continuation, no header), and
+/// V4.1 continues a trailing assistant message only, so a trailing user
+/// message takes the header.
 #[test]
 fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     let params = || ChatTemplateParams {

@@ -543,11 +543,12 @@ pub fn chat_reasoning_starts_in_prefill(
 /// rendered: `generation_prompt` and `continued_final_message` are the
 /// rendered prompt's (`ProcessedMessages`), not the request's. A renderer
 /// with an encoder of its own writes the generation header whatever the
-/// request asked, as the engines' own encoders do, and its prompt arms as
-/// before; a prompt rendered without the header (`add_generation_prompt:
-/// false`, honoured by the renderer, and no continued message) opens no
-/// `<think>`: the completion starts in content mode after the closed last
-/// message.
+/// request asked, as the engines' own encoders do (DeepSeek V4's writes it
+/// after a final assistant message only when the request asks for it, as
+/// DeepSeek's API does), and its prompt arms as before; a prompt rendered
+/// without the header (`add_generation_prompt: false`, honoured by the
+/// renderer, and no continued message) opens no `<think>`: the completion
+/// starts in content mode after the closed last message.
 pub fn chat_reasoning_starts_in_rendered_prefill(
     request: &ChatCompletionRequest,
     generation_prompt: bool,
@@ -611,10 +612,11 @@ pub fn messages_reasoning_starts_in_prefill(
 /// and `generation_prompt` and `continued_final_message` are the rendered
 /// prompt's (a trailing assistant message with text and no tool call is
 /// continued where the template can; one left closed gets no generation
-/// header and opens no `<think>`). `output_config.effort` is the
-/// `reasoning_effort` the template renders, as a Chat request's effective
-/// effort is. The tests ask through `messages_reasoning_starts_in_prefill`,
-/// which derives the profile first.
+/// header and opens no `<think>`, except under DeepSeek V4's encoder, which
+/// writes the header after it as DeepSeek's API does). `output_config.effort`
+/// is the `reasoning_effort` the template renders, as a Chat request's
+/// effective effort is. The tests ask through
+/// `messages_reasoning_starts_in_prefill`, which derives the profile first.
 pub fn messages_reasoning_starts_in_prefill_for(
     request: &openai_protocol::messages::CreateMessageRequest,
     provider: ProviderProfile,

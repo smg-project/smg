@@ -109,10 +109,12 @@ class RenderedChat(TypedDict):
     text (never re-encode it). ``generation_prompt`` says whether the
     renderer wrote its generation header after the conversation: as
     ``add_generation_prompt`` asks; whatever it asks, for a renderer with an
-    encoder of its own, as the engines' encoders do; and before the final
-    message's text, for a renderer that cannot continue a message itself and
-    appends the text to continue after the header (inside the reasoning block
-    the header opens, if it opens one). ``continued_final_message`` says
+    encoder of its own, as the engines' encoders do, except DeepSeek V4's,
+    which writes it after a final assistant message, as DeepSeek's API does,
+    only when asked; and before the final message's text, for a renderer
+    that cannot continue a message itself and appends the text to continue
+    after the header (inside the reasoning block the header opens, if it
+    opens one). ``continued_final_message`` says
     whether the renderer kept the final message open itself, as
     ``continue_final_message`` asks. ``warnings`` lists the rewrites SMG made
     to the request while rendering it (see :class:`RenderWarning`).

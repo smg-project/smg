@@ -5739,3 +5739,103 @@ fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_gene
         );
     }
 }
+
+/// The gateway continues a DeepSeek V4 message itself: it renders the
+/// messages before the continued one and appends its text. With thinking
+/// on that render keeps main's prompt, no header after a final assistant
+/// message and none alone, where the header would open the thought and put
+/// the text inside it. Both readings of the prompt then start as on main:
+/// the tokenizer's thinking switch in content, and the DeepSeek V4 table
+/// that reads the response inside the thought, as it starts every turn no
+/// opener begins (DeepSeek's API instead writes an empty thought before a
+/// prefix and the text after it). With thinking off the render ends with the
+/// header and the text, DeepSeek's API's prefix render, and both readings
+/// start in content.
+#[test]
+fn a_v4_continuation_renders_as_main_in_thinking_mode_and_as_the_api_with_thinking_off() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
+    let table = symphony::formats::deepseek_v4();
+    let after_an_assistant = json!([
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "assistant", "content": "Sure,"}
+    ]);
+    let alone = json!([{"role": "assistant", "content": "Sure,"}]);
+    // The messages, the thinking toggle, the prompt's end, whether the render
+    // before the continued text ends with the header, and whether the table
+    // starts the reader inside the thought.
+    for (messages, thinking, ending, header, thought) in [
+        (
+            &after_an_assistant,
+            "enabled",
+            "<｜Assistant｜><think></think>a1<｜end▁of▁sentence｜>Sure,",
+            false,
+            true,
+        ),
+        (
+            &after_an_assistant,
+            "disabled",
+            "<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜Assistant｜></think>Sure,",
+            true,
+            false,
+        ),
+        (
+            &alone,
+            "enabled",
+            "<｜begin▁of▁sentence｜>Sure,",
+            false,
+            true,
+        ),
+        (
+            &alone,
+            "disabled",
+            "<｜begin▁of▁sentence｜><｜Assistant｜></think>Sure,",
+            true,
+            false,
+        ),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": messages,
+            "thinking": {"type": thinking},
+            "continue_final_message": true
+        }))
+        .unwrap();
+        let processed = process_chat_messages(&request, tok.as_ref(), None).unwrap();
+        assert!(
+            processed.text.ends_with(ending),
+            "thinking {thinking}: {:?}",
+            processed.text
+        );
+        assert_eq!(processed.generation_prompt, header, "thinking {thinking}");
+        assert!(!processed.continued_final_message);
+        assert!(
+            !chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                processed.generation_prompt,
+                processed.continued_final_message,
+                tok.as_ref(),
+            ),
+            "the tokenizer's thinking switch starts in content, thinking {thinking}"
+        );
+        assert_eq!(
+            table.reasoning_open(&processed.text),
+            thought,
+            "where the DeepSeek V4 table starts the reader, thinking {thinking}"
+        );
+    }
+}
