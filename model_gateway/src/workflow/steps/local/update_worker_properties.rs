@@ -1,6 +1,9 @@
 //! Step to update worker properties.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use openai_protocol::worker::{GrammarStart, WorkerModels, WorkerSpec, WorkerStatus};
@@ -8,6 +11,7 @@ use smg_service_discovery::DISCOVERY_PROVIDER_LABEL;
 use smg_worker::{
     connection::http_client::STALE_POOL_TLS_POLICY,
     identity::basic::{merge_labels, BasicWorker, RuntimeType, Worker},
+    registry::WorkerOrigin,
     workflow::{
         kv_transfer_value, model_card_for_labels, report_for_rank, unnamed_grammar_start_warning,
         validate_constrained_decoding_label, DP_WIDTH_LABELS,
@@ -75,7 +79,7 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
         );
 
         let mut updated_workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers_to_update.len());
-        let mut plain_text_warned = false;
+        let mut plain_text_warned = HashSet::new();
 
         // The labels each worker ends up with: the request's merged into its
         // own. The admin check held the cap against the labels the worker had
@@ -348,7 +352,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             // is dropped, and the next transition into service refreshes
             // again; an update fails, rather than overwrite the newer
             // registration with a rebuild of the one it found.
-            let worker_id = match snapshot.as_ref().and_then(|entries| entries.get(index)) {
+            let entry = snapshot.as_ref().and_then(|entries| entries.get(index));
+            // Read before the claim below makes the worker this node's: an import's warning is
+            // owed by its event's reader, which may yet find the claim and skip it.
+            let claims_an_import = entry.is_some_and(|(id, _)| {
+                app_context.worker_registry.origin_of(id) == Some(WorkerOrigin::Mesh)
+            });
+            let worker_id = match entry {
                 Some((id, expected))
                     if app_context.worker_registry.replace_claiming_local(
                         id,
@@ -382,14 +392,13 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdateWorkerPropertiesStep {
             if let Some(warning) = lost_start {
                 warn!("{warning}");
             }
-            // Said of the first rank taken, before a later rank can fail the update.
-            if !plain_text_warned {
-                plain_text_warned = warn_if_read_as_plain_text(
-                    &app_context,
-                    Some(worker.as_ref()),
-                    new_worker.as_ref(),
-                );
-            }
+            // Said of each rank taken, before a later rank can fail the update.
+            warn_if_read_as_plain_text(
+                &app_context,
+                (!claims_an_import).then_some(worker.as_ref()),
+                new_worker.as_ref(),
+                &mut plain_text_warned,
+            );
 
             // Same-URL replace preserves the existing shared runtime. If the
             // update disables health checks, force the lifecycle to Ready so

@@ -2,7 +2,7 @@
 //! events for a worker with no workflow here: one imported from a mesh peer,
 //! or one a controller's worker list told (`--grand-central-address`).
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use smg_worker::{
     identity::basic::Worker,
@@ -48,9 +48,15 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
             let imported = |worker_id: &WorkerId| registered_by_no_workflow(&context, worker_id);
             match event {
                 None => {
+                    let mut warned = HashSet::new();
                     for (worker_id, worker) in context.worker_registry.get_all_with_ids() {
                         if imported(&worker_id) {
-                            warn_if_read_as_plain_text(&context, None, worker.as_ref());
+                            warn_if_read_as_plain_text(
+                                &context,
+                                None,
+                                worker.as_ref(),
+                                &mut warned,
+                            );
                         }
                         if manages_tokenizers {
                             load_tokenizer_of_import(&context, &worker_id, &worker).await;
@@ -65,7 +71,12 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                 }
                 Some(WorkerEvent::Registered { worker_id, worker }) => {
                     if imported(&worker_id) {
-                        warn_if_read_as_plain_text(&context, None, worker.as_ref());
+                        warn_if_read_as_plain_text(
+                            &context,
+                            None,
+                            worker.as_ref(),
+                            &mut HashSet::new(),
+                        );
                     }
                     if manages_tokenizers {
                         load_tokenizer_of_import(&context, &worker_id, &worker).await;
@@ -77,7 +88,12 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
                     new,
                 }) => {
                     if imported(&worker_id) {
-                        warn_if_read_as_plain_text(&context, Some(old.as_ref()), new.as_ref());
+                        warn_if_read_as_plain_text(
+                            &context,
+                            Some(old.as_ref()),
+                            new.as_ref(),
+                            &mut HashSet::new(),
+                        );
                     }
                     if manages_tokenizers {
                         load_tokenizer_of_import(&context, &worker_id, &new).await;
