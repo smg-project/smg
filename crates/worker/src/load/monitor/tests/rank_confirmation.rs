@@ -423,7 +423,7 @@ async fn rank_width_reconfirmed_membership_dates_the_new_set() {
 }
 
 /// A numeric bound inherited from a poll is not a pushed advertisement.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_verified_legacy_rows_do_not_force_fallback() {
     let (monitor, w) = rank_monitor("grpc://legacy-fallback:9000");
     let t = Instant::now();
@@ -445,7 +445,7 @@ async fn rank_width_verified_legacy_rows_do_not_force_fallback() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_legacy_growth_requests_a_confirming_poll() {
     let (monitor, w) = rank_monitor("grpc://legacy-growth:9000");
     let t = Instant::now();
@@ -471,7 +471,7 @@ async fn rank_width_legacy_growth_requests_a_confirming_poll() {
     assert_eq!(mode(5), PollMode::Suppressed);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_fallback_accounts_for_poll_only_ranks() {
     for shrink in [false, true] {
         let (monitor, w) = rank_monitor("grpc://poll-only-conflict:9000");
@@ -523,7 +523,7 @@ async fn rank_width_fallback_accounts_for_poll_only_ranks() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_unanimous_growth_can_clear_the_poll_margin() {
     for delay in [PUSHED_ONE_WAY_MARGIN / 2, PUSHED_ONE_WAY_MARGIN * 3 / 2] {
         let (monitor, w) = rank_monitor("grpc://growth-margin:9000");
@@ -561,7 +561,7 @@ async fn rank_width_unanimous_growth_can_clear_the_poll_margin() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_repeated_sample_cannot_defer_fallback_forever() {
     for stalled in [true, false] {
         let (monitor, w) = rank_monitor("grpc://stuck-sample:9000");
@@ -597,7 +597,7 @@ async fn rank_width_repeated_sample_cannot_defer_fallback_forever() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_superseded_batch_requests_confirmation() {
     let (monitor, w) = rank_monitor("grpc://coalesced-old:9000");
     let t = Instant::now();
@@ -617,7 +617,7 @@ async fn rank_width_superseded_batch_requests_confirmation() {
     assert_eq!(w.max_running_requests(), Some(4));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_pending_confirmation_outlives_a_changed_advertisement() {
     let (monitor, w) = rank_monitor("grpc://changed-width:9000");
     let t = Instant::now();
@@ -650,7 +650,7 @@ async fn rank_width_pending_confirmation_outlives_a_changed_advertisement() {
 }
 
 /// A different rank can be the oldest each tick even when both fall behind.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_alternating_lagging_ranks_cannot_extend_the_wait() {
     let (monitor, w) = rank_monitor("grpc://alternating-lag:9000");
     let t = Instant::now();
@@ -676,7 +676,7 @@ async fn rank_width_alternating_lagging_ranks_cannot_extend_the_wait() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_advancing_samples_share_the_wait_across_groups() {
     for (lag, jitter, vary_age) in [
         (0, false, false),
@@ -734,7 +734,7 @@ async fn rank_width_advancing_samples_share_the_wait_across_groups() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_confirmation_placeholder_cannot_revive_a_retired_rank() {
     let (monitor, w) = rank_monitor("grpc://confirmation-placeholder:9000");
     let t = Instant::now();
@@ -763,7 +763,7 @@ async fn rank_width_confirmation_placeholder_cannot_revive_a_retired_rank() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_rejected_merge_remembers_a_stalled_sample() {
     let (monitor, w) = rank_monitor("grpc://stalled-merge:9000");
     let t = Instant::now();
@@ -797,7 +797,7 @@ async fn rank_width_rejected_merge_remembers_a_stalled_sample() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_replacing_a_retired_push_still_confirms_partial_polls() {
     let (monitor, w) = rank_monitor("grpc://discarded-race:9000");
     let t = Instant::now();
@@ -832,7 +832,7 @@ async fn rank_width_replacing_a_retired_push_still_confirms_partial_polls() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_omitted_rejected_receipt_requires_a_complete_poll() {
     let (monitor, w) = rank_monitor("grpc://omitted-replay:9000");
     let t = Instant::now();
@@ -862,7 +862,7 @@ async fn rank_width_omitted_rejected_receipt_requires_a_complete_poll() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_after_a_stall_advancing_samples_can_wait_again() {
     let (monitor, w) = rank_monitor("grpc://resume-after-stall:9000");
     let t = Instant::now();
@@ -891,7 +891,7 @@ async fn rank_width_after_a_stall_advancing_samples_can_wait_again() {
     assert_eq!(w.max_running_requests(), Some(4));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_rejected_mixed_listing_requires_confirmation() {
     let (monitor, w) = rank_monitor("grpc://mixed-rejected:9000");
     let t = Instant::now();
@@ -929,7 +929,7 @@ async fn rank_width_rejected_mixed_listing_requires_confirmation() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_steady_lag_can_change_which_rank_limits_confirmation() {
     let (monitor, w) = rank_monitor("grpc://alternating-oldest:9000");
     let t = Instant::now();
@@ -952,7 +952,7 @@ async fn rank_width_steady_lag_can_change_which_rank_limits_confirmation() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_partial_poll_preserves_pending_lag_history() {
     let (monitor, w) = rank_monitor("grpc://pending-lag:9000");
     let t = Instant::now();
@@ -983,7 +983,7 @@ async fn rank_width_a_partial_poll_preserves_pending_lag_history() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_staggered_receipts_can_switch_the_slowest_rank() {
     let (monitor, w) = rank_monitor("grpc://staggered-ranks:9000");
     let t = Instant::now();
@@ -1007,7 +1007,7 @@ async fn rank_width_staggered_receipts_can_switch_the_slowest_rank() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_an_unprofiled_conflict_keeps_the_confirming_push() {
     let (monitor, w) = rank_monitor("grpc://unprofiled-conflict:9000");
     let t = Instant::now();
@@ -1034,7 +1034,7 @@ async fn rank_width_an_unprofiled_conflict_keeps_the_confirming_push() {
     assert_eq!(w.max_running_requests(), Some(4));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_arrival_jitter_cannot_keep_resetting_the_cutoff() {
     let full = poll_response(&[(0, 0), (1, 0)], 2, true);
     for (fallback, ages) in [
@@ -1350,7 +1350,7 @@ async fn rank_width_corroborates_a_legacy_push_during_a_shrink() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_omitted_push_prevents_a_premature_remap() {
     let (monitor, w) = rank_monitor("grpc://omission-keeps-push:9000");
     let t = Instant::now();
@@ -1383,7 +1383,7 @@ async fn rank_width_omitted_push_prevents_a_premature_remap() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_complete_legacy_listing_ends_required_fallback() {
     let (monitor, w) = rank_monitor("grpc://legacy-recovery:9000");
     let t = Instant::now();
@@ -1433,7 +1433,7 @@ async fn rank_width_a_complete_legacy_listing_ends_required_fallback() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_unverified_follow_up_allows_staggered_windows_to_accumulate() {
     let (monitor, w) = rank_monitor("grpc://staggered-windows:9000");
     let t = Instant::now();
@@ -1504,7 +1504,7 @@ async fn rank_width_mixed_rows_keep_independent_poll_corroboration() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_delayed_group_cannot_rewind_the_progress_clock() {
     let (monitor, w) = rank_monitor("grpc://group-clock:9000");
     let t = Instant::now();
@@ -1525,7 +1525,7 @@ async fn rank_width_a_delayed_group_cannot_rewind_the_progress_clock() {
     assert_eq!(mode(1400), PollMode::Fallback);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_replayed_sample_cannot_defer_after_a_poll() {
     let (monitor, w) = rank_monitor("grpc://polled-replay:9000");
     let t = Instant::now();
@@ -1548,7 +1548,7 @@ async fn rank_width_a_replayed_sample_cannot_defer_after_a_poll() {
     assert_eq!(mode(3000), PollMode::Fallback);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_partial_replacements_allow_delayed_pushes_to_catch_up() {
     let (monitor, w) = rank_monitor("grpc://partial-progress:9000");
     let t = Instant::now();
@@ -1586,7 +1586,7 @@ async fn rank_width_partial_replacements_allow_delayed_pushes_to_catch_up() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_spliced_follow_up_cannot_end_required_fallback() {
     let (monitor, w) = rank_monitor("grpc://spliced-follow-up:9000");
     let t = Instant::now();
@@ -1623,7 +1623,7 @@ async fn rank_width_a_spliced_follow_up_cannot_end_required_fallback() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_spliced_first_poll_still_needs_confirmation() {
     let (monitor, w) = rank_monitor("grpc://first-partial:9000");
     let t = Instant::now();
@@ -1653,7 +1653,7 @@ async fn rank_width_a_spliced_first_poll_still_needs_confirmation() {
     assert_eq!(mode(300), PollMode::Suppressed);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_mixed_rows_on_file_cannot_complete_a_partial_reply() {
     let (monitor, w) = rank_monitor("grpc://mixed-follow-up:9000");
     let t = Instant::now();
@@ -1689,7 +1689,7 @@ async fn rank_width_mixed_rows_on_file_cannot_complete_a_partial_reply() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_complete_reply_ends_fallback_after_lag_stalls() {
     let (monitor, w) = rank_monitor("grpc://staggered-after-lag:9000");
     let t = Instant::now();
@@ -1733,7 +1733,7 @@ async fn rank_width_a_complete_reply_ends_fallback_after_lag_stalls() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
     let (monitor, w) = rank_monitor("grpc://queued-window:9000");
     let t = Instant::now();
@@ -1788,7 +1788,7 @@ async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_fallback_spends_accumulated_progress_credit() {
     for disagree in [false, true] {
         let (monitor, w) = rank_monitor("grpc://silent-receipts:9000");
@@ -1824,7 +1824,7 @@ async fn rank_width_fallback_spends_accumulated_progress_credit() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_dropping_one_floor_keeps_other_ranks_progress() {
     // Both a known member and the joining rank can lag behind the poll.
     for lagging in [1, 2] {
@@ -1865,7 +1865,7 @@ async fn rank_width_dropping_one_floor_keeps_other_ranks_progress() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_advancing_samples_catch_up_after_a_missed_beat() {
     let (monitor, w) = rank_monitor("grpc://missed-beat:9000");
     let t = Instant::now();
@@ -1888,13 +1888,13 @@ async fn rank_width_advancing_samples_catch_up_after_a_missed_beat() {
     assert_eq!(w.max_running_requests(), Some(8));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_an_out_of_order_batch_cannot_turn_a_replay_into_progress() {
     let (monitor, w) = rank_monitor("grpc://repeated-batch:9000");
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     for rank in [0, 1] {
-        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
     }
     monitor.flush_pushed();
     polled_at(&monitor, &w, at(3000), poll_with_slots(&[(0, 1000)], 1, 4));
@@ -1906,8 +1906,42 @@ async fn rank_width_an_out_of_order_batch_cannot_turn_a_replay_into_progress() {
     };
     push(3100, 2000);
     push(3200, 1000);
+    // Even a replay older than the accepted row cannot erase the
+    // newer delayed observation.
+    push(3300, 0);
     let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
     assert_eq!(mode(4000), PollMode::Suppressed);
     push(4100, 2000);
     assert_eq!(mode(5000), PollMode::Fallback);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_legacy_pushes_cannot_confirm_an_older_anchor() {
+    let (monitor, w) = rank_monitor("grpc://legacy-followup:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1040)),
+        poll_response(&[(0, 1000)], 2, false),
+    );
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(mode(1200), PollMode::Fallback);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(1300));
+    }
+    monitor.flush_pushed();
+    assert_eq!(mode(1400), PollMode::Suppressed);
 }

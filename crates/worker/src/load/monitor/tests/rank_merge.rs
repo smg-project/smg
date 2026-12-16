@@ -1402,3 +1402,49 @@ async fn rank_width_an_old_generation_cannot_end_a_pending_confirmation() {
     versioned_poll(&monitor, &w, at(1300), full);
     assert_eq!(mode(1400), PollMode::Suppressed);
 }
+
+#[tokio::test]
+async fn rank_width_a_repeat_during_a_swap_cannot_clear_the_poll() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://repeated-swap:9000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    let mut idle = rank_push(2, 4).with_requests(1, 0);
+    monitor.apply_pushed_load(&w, 0, &idle, at(1030));
+    idle.age = Duration::from_millis(10);
+    monitor.apply_pushed_load(&w, 0, &idle, at(1035));
+    let mut poll = poll_with_slots(&[(0, 1000), (2, 1000)], 2, 4);
+    poll.loads[0].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (at(1000), at(1060)), poll);
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_retained_push_keeps_the_replys_placeholder_cutoff() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://retained-clock:9000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    let mut busy = rank_push(2, 4).with_requests(1, 8);
+    monitor.apply_pushed_load(&w, 1, &busy, at(1030));
+    busy.age = Duration::from_millis(10);
+    monitor.apply_pushed_load(&w, 1, &busy, at(1035));
+    let mut poll = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    poll.loads[1].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (at(1000), at(1060)), poll);
+    let mut cold = PushedRecord::default().dp_rank_count(0);
+    cold.age = Duration::from_millis(20);
+    monitor.apply_pushed_load(&w, 1, &cold, at(1070));
+    assert!(w.is_overloaded());
+    monitor.apply_pushed_load(&w, 1, &cold, at(1110));
+    assert!(!w.is_overloaded());
+}
