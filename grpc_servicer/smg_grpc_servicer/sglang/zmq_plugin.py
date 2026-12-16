@@ -52,6 +52,7 @@ from smg_grpc_servicer.sglang.zmq_msgpack import (
     MsgpackRecvSocket,
     MsgpackSendSocket,
     connect_scheduler,
+    control_call_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -195,14 +196,19 @@ def pull_raw_reqs(original, receiver, *args, **kwargs):
 
 
 def split_work_and_control_reqs(original, receiver, recv_reqs, *args, **kwargs):
-    """AROUND ``_split_work_and_control_reqs``: keep DP-rank-targeted aborts in ``work_reqs``.
+    """AROUND ``_split_work_and_control_reqs``: keep DP-rank-targeted requests in ``work_reqs``.
 
-    SMG routes ZMQ ``ABORT`` and ``EncoderDispatchErrorReq`` directly to the owning DP rank.
-    Without moving them out of ``control_reqs``, SGLang's DP-attention broadcast would overwrite
-    ``DP > 0`` control lists from global rank 0 and silently drop those aborts.
+    SMG routes ZMQ ``ABORT``, ``EncoderDispatchErrorReq``, and per-rank ``CONTROL`` calls
+    (``smg-control-<call_id>``: ``FlushCacheReqInput``, ``ProfileReq``) directly to each owning
+    DP rank. Without moving them out of ``control_reqs``, SGLang's DP-attention broadcast would
+    overwrite ``DP > 0`` control lists from global rank 0, dropping aborts and replacing each
+    ``DP > 0`` control request's ``call_id`` with rank 0's so ``control_on_every_rank`` hangs.
     """
     work_reqs, control_reqs = original(receiver, recv_reqs, *args, **kwargs)
-    if not isinstance(receiver.recv_from_tokenizer, MsgpackRecvSocket) or not control_reqs:
+    if not control_reqs:
+        return work_reqs, control_reqs
+    recv = receiver.recv_from_tokenizer
+    if not isinstance(recv, MsgpackRecvSocket) and not (recv is None and active()):
         return work_reqs, control_reqs
 
     from sglang.srt.managers import io_struct
@@ -215,10 +221,12 @@ def split_work_and_control_reqs(original, receiver, recv_reqs, *args, **kwargs):
         )
         if cls is not None
     )
-    if not dp_scoped:
-        return work_reqs, control_reqs
 
-    dp_ids = {id(req) for req in control_reqs if isinstance(req, dp_scoped)}
+    dp_ids = {
+        id(req)
+        for req in control_reqs
+        if isinstance(req, dp_scoped) or control_call_id(getattr(req, "rid", None)) is not None
+    }
     if not dp_ids:
         return work_reqs, control_reqs
     work_ids = {id(req) for req in work_reqs}

@@ -557,3 +557,36 @@ def test_split_work_and_control_reqs_preserves_dp_scoped_aborts_on_normal_pd(mon
     )
     assert work_reqs == [work_item]
     assert control_reqs == [abort_dp1, flush_ctrl, dispatch_err]
+
+
+@pytest.mark.parametrize(
+    ("socket", "active", "local"),
+    [("msgpack", False, True), ("native", True, False), (None, False, False), (None, True, True)],
+)
+def test_only_smg_receivers_keep_per_rank_control_call_ids(monkeypatch, socket, active, local):
+    """PP ranks without an input socket inherit the launcher's handshake setting."""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.managers", SimpleNamespace(io_struct=SimpleNamespace())
+    )
+    if active:
+        monkeypatch.setenv(zmq_plugin.HANDSHAKE_ENV, "tcp://127.0.0.1:24321")
+    if socket == "msgpack":
+        socket = object.__new__(MsgpackRecvSocket)
+    receiver = SimpleNamespace(recv_from_tokenizer=socket)
+    work = SimpleNamespace(rid="dp1-req")
+    flush = SimpleNamespace(rid="smg-control-0")
+    profile = SimpleNamespace(rid="smg-control-3")
+    native = SimpleNamespace(rid=None)
+    malformed = SimpleNamespace(rid="smg-control-not-an-int")
+    received = [flush, work, native, profile, malformed]
+    controls = [flush, native, profile, malformed]
+
+    def original(_receiver, _received):
+        return [work], controls
+
+    result = zmq_plugin.split_work_and_control_reqs(original, receiver, received)
+    assert result == (
+        ([flush, work, profile], [native, malformed]) if local else ([work], controls)
+    )
