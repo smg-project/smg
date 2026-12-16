@@ -916,7 +916,6 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 #[derive(Default)]
 struct MergedPoll {
     pushed: usize,
-    polled_placeholders: usize,
     replaced_push: bool,
     dropped_from_verdict: bool,
 }
@@ -1274,18 +1273,15 @@ impl PushedFile {
             .samples
             .iter()
             .all(|sample| sample.counts_for_verdict(version))
-            && !report.loads.iter().any(|row| row.is_placeholder)
         {
             return Cow::Borrowed(report);
         }
         let current = |row: &&SchedulerLoadSnapshot| {
-            !row.is_placeholder
-                && self
-                    .report
-                    .loads
-                    .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
-                    .ok()
-                    .is_none_or(|i| self.samples[i].counts_for_verdict(version))
+            self.report
+                .loads
+                .binary_search_by_key(&row.dp_rank, |r| r.dp_rank)
+                .ok()
+                .is_none_or(|i| self.samples[i].counts_for_verdict(version))
         };
         Cow::Owned(WorkerLoadResponse {
             loads: report.loads.iter().filter(current).cloned().collect(),
@@ -1916,7 +1912,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            if retired || report.loads[at].is_placeholder {
+            if retired {
                 classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
                 let reading = if worker.metadata().overload.is_enabled() {
@@ -2248,7 +2244,6 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let listed = load.loads.len();
         let mut pushed = 0;
-        let mut polled_placeholders = load.loads.iter().filter(|r| r.is_placeholder).count();
         let mut replaced_push = false;
         let mut excluded = false;
         // A versioned writer must not count the same pushes twice. Keep
@@ -2349,7 +2344,6 @@ impl<G: Generation> WorkerMonitor<G> {
                     RowWidth::Unverified(_) => false,
                 };
             if let Some(i) = slot {
-                polled_placeholders -= usize::from(load.loads[i].is_placeholder);
                 load.loads[i].clone_from(row);
             } else {
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
@@ -2410,7 +2404,7 @@ impl<G: Generation> WorkerMonitor<G> {
             excluded || retired_voter || departed
         } else {
             (retired_voter || departed)
-                && pushed + polled_placeholders == load.loads.len()
+                && pushed == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
                     before != thresholds.is_overloaded(&file.for_verdict(load, version))
                 })
@@ -2431,7 +2425,6 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         MergedPoll {
             pushed,
-            polled_placeholders,
             replaced_push,
             dropped_from_verdict: rejudge,
         }

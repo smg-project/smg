@@ -7942,3 +7942,35 @@ async fn rank_width_a_racing_placeholder_cannot_hide_a_busy_poll_row() {
     assert!(w.is_overloaded());
     assert_eq!(merged.total_waiting_reqs(), 8);
 }
+
+#[tokio::test]
+async fn rank_width_idle_schedulers_can_lift_a_pre_restart_veto() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let hot = pushed(1).with_requests(1, 8).dp_rank_count(2);
+    monitor.apply_pushed_load(&w, 0, &hot, t);
+    assert!(w.is_overloaded());
+    let mut cold = PushedRecord::default().dp_rank_count(0);
+    cold.snapshot.num_waiting_uncached_tokens = 10;
+    monitor.apply_pushed_load(&w, 0, &cold, t + Duration::from_secs(1));
+    assert!(w.is_overloaded());
+    cold.snapshot.num_waiting_uncached_tokens = 0;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &cold, t + Duration::from_secs(2));
+    }
+    monitor.flush_pushed();
+    assert!(!w.is_overloaded());
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_idle_schedulers_share_kv_pressure() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://cold-dp:9000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let cold = PushedRecord::default().dp_rank_count(0);
+    monitor.apply_pushed_load(&w, 1, &cold, t);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).token_usage(0.85).dp_rank_count(2), t);
+    assert!(!w.is_overloaded());
+}

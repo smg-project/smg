@@ -454,14 +454,31 @@ async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
     ));
     let worker = overload_worker("http://no-voters:9000");
     registry.register(Arc::clone(&worker)).unwrap();
-    let cold = PushedRecord::default().dp_rank_count(0);
-    monitor.apply_pushed_load(&worker, 0, &cold, Instant::now());
+    let now = Instant::now();
+    let mut cold = PushedRecord::default().dp_rank_count(0);
+    cold.snapshot.num_waiting_uncached_tokens = 42;
+    monitor.apply_pushed_load(&worker, 0, &cold, now);
     assert_eq!(writer.0.load(Ordering::Relaxed), 0);
     let mut poll = answer_of(0, 0);
     poll.loads[0].is_placeholder = true;
-    versioned_poll(&monitor, &worker, Instant::now(), poll);
+    poll.loads[0].num_waiting_uncached_tokens = 42;
+    versioned_poll(
+        &monitor,
+        &worker,
+        now + Duration::from_secs(1),
+        poll.clone(),
+    );
     assert_eq!(writer.0.load(Ordering::Relaxed), 0);
-    monitor.apply_pushed_load(&worker, 0, &pushed(1), Instant::now());
+
+    // A restarted scheduler can remain idle until its veto lifts. An
+    // idle push and a subsequent poll are two independent readings.
+    cold.snapshot.num_waiting_uncached_tokens = 0;
+    monitor.apply_pushed_load(&worker, 0, &cold, now + Duration::from_secs(2));
+    assert_eq!(writer.0.load(Ordering::Relaxed), 1);
+    poll.loads[0].num_waiting_uncached_tokens = 0;
+    versioned_poll(&monitor, &worker, now + Duration::from_secs(3), poll);
+    assert_eq!(writer.0.load(Ordering::Relaxed), 2);
+    monitor.apply_pushed_load(&worker, 0, &pushed(1), now + Duration::from_secs(4));
     let mut reports = monitor.pushed_reports.lock();
     let file = reports.get_mut(worker.url()).unwrap();
     file.samples[0].verdict_excluded = true;
@@ -475,6 +492,12 @@ async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
     sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
     assert_eq!(writer.0.load(Ordering::Relaxed), writes);
     file.samples[0].verdict_excluded = false;
+    // Rejudging the same placeholder after another rank left cannot
+    // manufacture the second idle reading needed to lift a veto.
+    file.report.loads[0].is_placeholder = true;
+    sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
+    assert_eq!(writer.0.load(Ordering::Relaxed), writes);
+    file.report.loads[0].is_placeholder = false;
     sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
     assert_eq!(writer.0.load(Ordering::Relaxed), writes + 1);
 }

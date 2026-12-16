@@ -85,23 +85,20 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) {
-        if merged.pushed + merged.polled_placeholders == report.loads.len()
-            && !merged.dropped_from_verdict
-        {
+        if merged.pushed == report.loads.len() && !merged.dropped_from_verdict {
             return;
         }
         let reading = match file {
             Some(file) if merged.pushed > 0 => file.for_verdict(report, version),
-            _ if report.loads.iter().any(|r| r.is_placeholder) => {
-                let mut reading = report.clone();
-                reading.loads.retain(|r| !r.is_placeholder);
-                Cow::Owned(reading)
-            }
             _ => Cow::Borrowed(report),
         };
         // A versioned writer counts clear readings. No surviving row
-        // means the poll supplied no reading, even after a remap.
-        if version.is_some() && reading.loads.is_empty() {
+        // or a replay of idle placeholders supplies no new reading.
+        if version.is_some()
+            && (reading.loads.is_empty()
+                || (merged.pushed == report.loads.len()
+                    && reading.loads.iter().all(|row| row.is_placeholder)))
+        {
             return;
         }
         self.apply_overload_verdict(worker, Some(&reading), "poll", version);
@@ -121,6 +118,19 @@ impl<G: Generation> ClassicLoadSink<G> {
             return;
         }
         let verdict = load.is_some_and(|load| overload.is_overloaded(load));
+        // Before the first batch, a connected scheduler is idle unless
+        // the servicer has already queued work for it. Idle ranks count
+        // toward mean KV pressure and let a restarted worker recover.
+        if !verdict
+            && load.is_some_and(|report| {
+                report
+                    .loads
+                    .iter()
+                    .any(|row| row.is_placeholder && row.num_waiting_uncached_tokens > 0)
+            })
+        {
+            return;
+        }
         let changed = match self.load_consumer.overload_writer() {
             Some(writer) => version.is_some_and(|v| writer.write(worker, verdict, v)),
             None => self.worker_registry.set_worker_overloaded(worker, verdict),
