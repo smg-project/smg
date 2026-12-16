@@ -1827,7 +1827,7 @@ struct Run {
     /// Plain `place` can still use one pick with `round_robin`, `random` or `passthrough`.
     labels: usize,
     /// Single requests only. A label on an unused binding leaves timed requests free of that
-    /// label constraint. The host's own entry builds the request even with a labelled binding.
+    /// label constraint. `decide_at` builds the request if its binding requires the label.
     labels_at: Option<usize>,
     /// See `admitted::Limit` for admission and tenant budgets, including missing tenants.
     limit: Option<admitted::Limit>,
@@ -1871,9 +1871,9 @@ struct Run {
     publish_ms: u64,
     /// See `pair::Refused` for which refusals count as completed turns.
     refused: pair::Refused,
-    /// With refusal tracking and one caller, `--flips 1` closes and reopens the first
-    /// prefill before each decision (see `pair`).
+    /// Track refusals with `--live-gates 1` and no `--refused limit`. Required for `--flips`.
     refused_set: bool,
+    /// One caller making individual decisions only. Flip the first prefill bit twice before each.
     flips: bool,
     /// `enforced-queue` defaults to one request. Keep room below the caller count,
     /// or exactly one for a lone caller.
