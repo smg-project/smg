@@ -14,7 +14,7 @@ use openai_protocol::{
     messages::ListModelsQuery, models::ListModelsResponse, worker::ProviderType,
 };
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
@@ -63,9 +63,30 @@ struct InventoryRead {
 
 /// What a read of workers' model lists found.
 struct ModelsRead {
-    /// The ids read, also those of a worker that keeps no card, as it serves any model.
-    found: FxHashSet<String>,
+    /// The workers that listed each id, also those that keep no card, as they serve any model.
+    listed_by: FxHashMap<String, Vec<Arc<dyn Worker>>>,
     /// Whether each worker gave all of its cards.
+    complete: bool,
+}
+
+impl ModelsRead {
+    /// Whether one of `workers`, sorted by handle, listed `model_id`.
+    fn listed_on(&self, model_id: &str, workers: &[Arc<dyn Worker>]) -> bool {
+        self.listed_by.get(model_id).is_some_and(|listers| {
+            listers.iter().any(|lister| {
+                workers
+                    .binary_search_by_key(&handle(lister), handle)
+                    .is_ok()
+            })
+        })
+    }
+}
+
+/// What a read of one worker's model list found.
+struct WorkerModelsRead {
+    /// The ids read.
+    found: FxHashSet<String>,
+    /// Whether the worker gave all of its cards.
     complete: bool,
 }
 
@@ -86,8 +107,12 @@ impl OpenAiInventoryRefresh {
     }
 }
 
-/// The callers sort by handle, so a rebuild or a replacement at the same
-/// URL cannot make a result ambiguous about which workers it covers.
+/// The key the callers sort workers by, so a rebuild or a replacement at the
+/// same URL cannot make a result ambiguous about which workers it covers.
+fn handle(worker: &Arc<dyn Worker>) -> *const () {
+    Arc::as_ptr(worker).cast()
+}
+
 fn same_workers(left: &[Arc<dyn Worker>], right: &[Arc<dyn Worker>]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| Arc::ptr_eq(a, b))
 }
@@ -107,7 +132,7 @@ impl<'a> WorkerSelector<'a> {
         let router = smg_external_router::known::OPENAI;
         let workers_now = || {
             let mut workers = self.external_model_workers(Some(&router));
-            workers.sort_unstable_by_key(|worker| Arc::as_ptr(worker).cast::<()>());
+            workers.sort_unstable_by_key(handle);
             workers
         };
         // A lazy refresh sets model cards without changing the model index,
@@ -147,18 +172,17 @@ impl<'a> WorkerSelector<'a> {
                     .get_or_init(|| self.refresh_external_models(&refresh.workers, None, deadline))
                     .await;
                 workers = workers_now();
-                if has_model() {
+                // A listing counts while its worker is still a healthy member; a miss counts
+                // only while every worker read is.
+                if has_model() || read.listed_on(model_id, &workers) {
                     return Ok(());
                 }
-                // The ids read count only while every worker read is still a healthy member.
                 if same_workers(&refresh.workers, &workers) {
-                    return if read.found.contains(model_id) {
-                        Ok(())
-                    } else if read.complete {
-                        Err(error::model_not_found(model_id))
+                    return Err(if read.complete {
+                        error::model_not_found(model_id)
                     } else {
-                        Err(unavailable())
-                    };
+                        unavailable()
+                    });
                 }
             }
             Err(unavailable())
@@ -317,7 +341,7 @@ impl<'a> WorkerSelector<'a> {
         deadline: Instant,
     ) -> ModelsRead {
         let mut read = ModelsRead {
-            found: FxHashSet::default(),
+            listed_by: FxHashMap::default(),
             complete: true,
         };
         if external_workers.is_empty() {
@@ -332,8 +356,13 @@ impl<'a> WorkerSelector<'a> {
             refresh_worker_models(self.registry, worker, headers, sleep_until(deadline))
         }))
         .await;
-        for worker_read in reads {
-            read.found.extend(worker_read.found);
+        for (worker, worker_read) in external_workers.iter().zip(reads) {
+            for id in worker_read.found {
+                read.listed_by
+                    .entry(id)
+                    .or_default()
+                    .push(Arc::clone(worker));
+            }
             read.complete &= worker_read.complete;
         }
         read
@@ -352,10 +381,10 @@ async fn refresh_worker_models(
     worker: &Arc<dyn Worker>,
     headers: Option<&HeaderMap>,
     until: impl Future<Output = ()>,
-) -> ModelsRead {
+) -> WorkerModelsRead {
     let mut until = std::pin::pin!(until);
     let Ok(client) = try_http_client(worker.as_ref()) else {
-        return ModelsRead {
+        return WorkerModelsRead {
             found: FxHashSet::default(),
             complete: false,
         };
@@ -426,7 +455,7 @@ async fn refresh_worker_models(
             }
         }
     };
-    let read = ModelsRead {
+    let read = WorkerModelsRead {
         found,
         complete: read_every_page && parsed_every_card,
     };
@@ -988,6 +1017,40 @@ mod tests {
             found.map_err(|response| response.status()),
             Err(StatusCode::NOT_FOUND)
         );
+    }
+
+    /// Prewarm takes a model a worker serving any model listed, while a worker joins during
+    /// each read.
+    #[tokio::test]
+    async fn prewarm_takes_a_model_its_lister_still_serves_whatever_workers_join() {
+        let (url, _, second_asked) = two_page_provider(SecondPage::FailsWhenReleased).await;
+        let registry = WorkerRegistry::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(worker);
+
+        let selector = WorkerSelector::new(&registry);
+        let inventory = OpenAiInventoryRefresh::default();
+        let (found, ()) = tokio::join!(
+            selector.discover_openai_model("claude-a", &inventory),
+            async {
+                for joined in ["joined-1", "joined-2"] {
+                    second_asked.wait().await;
+                    // Its model list is not served, so its read fails at once.
+                    registry.register_or_replace(provider_worker(
+                        &format!("{url}/{joined}"),
+                        "openai",
+                        "gpt-other",
+                    ));
+                    second_asked.wait().await;
+                }
+            }
+        );
+        assert!(found.is_ok());
     }
 
     /// What one pick reads of the workers does not grow with the fleet.

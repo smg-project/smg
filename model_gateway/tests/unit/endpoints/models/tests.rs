@@ -970,7 +970,8 @@ async fn a_name_a_batch_registers_a_model_under_answers_it_throughout() {
 }
 
 /// Every card the list shows is the card its id retrieves: after a refresh renames a self-hosted
-/// model, and where replicas register different cards of one id.
+/// model, where replicas register different cards of one id, and while a batch replaces the
+/// worker an alias was published from with one of another context length.
 #[tokio::test]
 async fn every_listed_card_is_the_card_its_id_retrieves() {
     let renamed = WorkerRegistry::new();
@@ -995,21 +996,57 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
         );
     }
 
+    let handed_on = registry_with(vec![ModelCard::new("m")
+        .with_alias("x")
+        .with_context_length(32_768)]);
+    let hand_on = |registry: &WorkerRegistry| {
+        register_worker(
+            registry,
+            "http://second.invalid:8000",
+            vec![ModelCard::new("m")
+                .with_alias("x")
+                .with_context_length(4_096)],
+        );
+        assert!(registry
+            .remove_by_url("http://internal.invalid:8000")
+            .is_some());
+    };
+
     // The Messages shape shows each card's context length, which the replicas' cards differ by.
     let page = Default::default();
     let mut messages = HeaderMap::new();
     messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    for (case, registry, wanted) in [
-        ("renamed", renamed, &["llama"][..]),
-        ("replicas", replicas, &["m", "x"][..]),
+    let answers = |registry: &WorkerRegistry, wanted: &[&str]| {
+        let listed = registry_models_response(registry, ModelShape::Anthropic, &page, rid())
+            .now_or_never()
+            .expect("a list without waiting");
+        let found: Vec<_> = wanted
+            .iter()
+            .map(|id| {
+                retrieve_model_with(registry, &messages, id, rid())
+                    .now_or_never()
+                    .expect("an answer without waiting")
+            })
+            .collect();
+        (listed, found)
+    };
+    for (case, registry, wanted, during) in [
+        ("renamed", renamed, &["llama"][..], None),
+        ("replicas", replicas, &["m", "x"][..], None),
+        ("handed on", handed_on, &["m", "x"][..], Some(hand_on)),
     ] {
-        let listed = registry_models_response(&registry, ModelShape::Anthropic, &page, rid()).await;
+        let (listed, found) = match during {
+            Some(change) => registry.batch_membership(2, || {
+                change(&registry);
+                answers(&registry, wanted)
+            }),
+            None => answers(&registry, wanted),
+        };
         let listed = json_of(listed).await;
         assert_eq!(listed_ids(&listed), wanted, "{case}");
-        for entry in listed["data"].as_array().expect("a list") {
+        for (entry, found) in listed["data"].as_array().expect("a list").iter().zip(found) {
             let id = entry["id"].as_str().expect("an id");
-            let mut found =
-                json_of(retrieve_model_with(&registry, &messages, id, rid()).await).await;
+            let mut found = json_of(found).await;
             // The alias retrieves its model's card under the model's id.
             if id == "x" {
                 assert_eq!(found["id"], "m", "{case}");
@@ -1027,7 +1064,9 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
 async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() {
     let registry = registry_with(vec![
         ModelCard::new("x").with_context_length(4_096),
-        ModelCard::new("b").with_context_length(32_768),
+        ModelCard::new("b")
+            .with_alias("x")
+            .with_context_length(32_768),
     ]);
     let captured = registry.global_generation();
     registry.register_or_replace(Arc::new(
@@ -1073,9 +1112,12 @@ async fn an_alias_retrieves_the_card_its_model_retrieves() {
         "models": [{"id": "m", "aliases": ["x"]}],
     })));
 
-    let headers = HeaderMap::new();
+    // The Messages shape shows the context length, which the replicas' cards differ by.
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     let model = json_of(retrieve_model_with(&registry, &headers, "m", rid()).await).await;
     let alias = json_of(retrieve_model_with(&registry, &headers, "x", rid()).await).await;
+    assert!(model["max_input_tokens"].is_u64(), "{model}");
     assert_eq!(alias, model);
 }
 
