@@ -2317,6 +2317,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let prior_verdict = (version.is_some() && !stale && thresholds.is_enabled()).then(|| {
             classic_sink::overload_vote(thresholds, &file.for_verdict(&file.report, version))
         });
+        let mut dropped_legacy_floor = false;
         let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -2382,6 +2383,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     .explicit_width
                     .filter(|&(_, at)| at >= asked)
                     .map_or(0, |(n, _)| n);
+                // Even before the first complete listing, dropping a
+                // wider floor cannot make an old legacy reading current.
+                dropped_legacy_floor |= sample.pushed_sample_at.is_some_and(|at| at < asked)
+                    && sample.width.pushed_floor() > poll_target.max(retained);
                 sample.width = RowWidth::Unknown(retained);
             }
             if let Some(i) = slot {
@@ -2396,6 +2401,9 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         self.unqueue(file);
         file.queued = false;
+        if dropped_legacy_floor {
+            file.width.retire_before(asked);
+        }
         let same_members = load.loads.len() == listed;
         let ranks = if same_members {
             width.mask
