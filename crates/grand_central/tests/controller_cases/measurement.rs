@@ -1,7 +1,12 @@
 //! The resident memory of a serving controller as workers fill its store:
 //! measurements, run by name.
 
-use std::{cell::Cell, io::Write, time::Duration};
+use std::{
+    cell::Cell,
+    io::Write,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use smg_grand_central::{
     engine::Role,
@@ -14,6 +19,10 @@ use crate::{config, net::vm_rss_kib};
 
 /// `VmRSS` is the whole process's: one measurement at a time.
 static MEASURING: Mutex<()> = Mutex::const_new(());
+
+/// Whether a case measured earlier in this process: memory it freed can stay
+/// resident, so an absolute row read after it is not the controller's.
+static MEASURED: AtomicBool = AtomicBool::new(false);
 
 /// The registration of worker `i`: the row both measurements here count.
 /// Unprobed, as a probe of its made-up address would put a failing lookup
@@ -38,11 +47,16 @@ fn stated_worker(i: u32) -> WorkerFacts {
 
 /// The Numbers table's resident rows: the controller serving idle, then with
 /// a thousand workers in its store. A measurement, run by name with
-/// `--ignored`; it prints and asserts only that the feed landed.
+/// `--ignored`; it prints and asserts only that the feed landed. It refuses
+/// to run after another measurement in the same process.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
     let _alone = MEASURING.lock().await;
+    assert!(
+        !MEASURED.swap(true, Ordering::Relaxed),
+        "another measurement ran first in this process: run this one by name with --exact"
+    );
     let controller = Controller::bind(config()).await.expect("bind");
     let (store, holder) = (controller.store(), controller.workers());
     let mut readiness = controller.readiness();
@@ -84,10 +98,13 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
 async fn bytes_a_worker_adds_between_five_and_ten_thousand_workers() {
     const FULL_STEPS: [u32; 4] = [5_500, 7_000, 8_500, 10_000];
     const FAST_STEPS: [u32; 4] = [4_500, 5_000, 5_500, 6_000];
-    const { assert!(FAST_STEPS[0] > 4_096) };
+    // Past the ring: `WATCHED_EVENTS`, src/service/controller/replication/mod.rs.
+    const { assert!(FAST_STEPS[0] > 4_096 && FULL_STEPS[0] > 4_096) };
     const LIMIT: Duration = Duration::from_secs(300);
     const MOST_KIB: u64 = 4 * 1024 * 1024;
     let _alone = MEASURING.lock().await;
+    // An offset from an earlier case leaves the slopes alone.
+    MEASURED.store(true, Ordering::Relaxed);
     let fast = std::env::var("SMG_GC_MEASURE_FAST").is_ok_and(|fast| fast == "1");
     let (steps, mode) = if fast {
         (FAST_STEPS, " mode=fast")
