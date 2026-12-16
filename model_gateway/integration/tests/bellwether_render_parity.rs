@@ -1513,14 +1513,13 @@ fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str, lines: &mut Str
     }
 }
 
-/// What a client sends this model, each as one user turn: no switch; the model's own switch on
-/// and off (its template's boolean key, or MiniMax's documented `thinking_mode` words for a
-/// MiniMax model keyed on `thinking_mode`); `enable_thinking`
-/// on and off where the renderer takes it as its key's alias (DeepSeek-V3.2's, V4's, V4.1's,
-/// Kimi K3's); DeepSeek-V4.1's `thinking_mode` words where the renderer takes them; the gateway's
-/// typed `thinking.type`
-/// where the model has a switch; and the renderer's own first `reasoning_effort` words where it
-/// declares them (Hy4's, DeepSeek-V4's, Kimi K3's).
+/// What a client sends this model, each as one user turn: no switch; the model's own switch on and
+/// off (its template's boolean key, or MiniMax's documented `thinking_mode` words for a MiniMax
+/// model keyed on `thinking_mode`); `enable_thinking` on and off where the renderer takes it as its
+/// key's alias (DeepSeek-V3.2's, V4's, V4.1's, Kimi K3's); DeepSeek-V4.1's `thinking_mode` words
+/// where the renderer takes them; the gateway's typed `thinking.type` where the model has a switch;
+/// and the renderer's own first `reasoning_effort` words where it declares them (Hy4's,
+/// DeepSeek-V4's, Kimi K3's).
 fn thinking_requests(tok: &dyn Tokenizer, model: &str) -> Vec<(String, Value)> {
     let kwarg = |name: &str, value: Value| {
         let mut kwargs = serde_json::Map::new();
