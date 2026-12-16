@@ -2479,7 +2479,8 @@ mod avx2 {
     }
 
     /// [`h_split_fours`] over windows of `G` groups of four taps; `0` loops
-    /// over `split.pairs / 2` groups ([`split_two_rows`]). Outputs `0..near`
+    /// over each output's own `n.div_ceil(4)` groups ([`split_two_rows`]),
+    /// skipping the zero groups an edge window is padded with. Outputs `0..near`
     /// read both rows by [`SplitTaps`]' `fours` under one bounds test per four
     /// outputs; `near..fours`, and every four when `G == 0`, test each window
     /// by itself.
@@ -2614,7 +2615,9 @@ mod avx2 {
 
     /// Shifted channel sums of one output across two rows over `G` groups of
     /// four split taps stored interleaved as `[h0, l0, h1, l1]` per group (low
-    /// half `window_a`, high half `window_b`).
+    /// half `window_a`, high half `window_b`). The group body is written out
+    /// here and not shared with [`split_group_madd`], so the fixed kernels of
+    /// one to six groups keep the code they compile to.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn split_two_rows_of<const C: usize, const G: usize>(
@@ -2668,10 +2671,12 @@ mod avx2 {
 
     /// Shifted channel sums of one output across two rows over interleaved
     /// split taps `[h0, l0, h1, l1]` whose group count is read from `taps`
-    /// (low half `window_a`, high half `window_b`). Four-channel rows walk
-    /// sixteen-byte chunks directly; three-channel rows walk 48-byte chunks
-    /// (four groups, sixteen pixels) so every sixteen-byte load sits at a
-    /// fixed offset inside its chunk with no per-group length check.
+    /// (low half `window_a`, high half `window_b`). Each window holds exactly
+    /// the bytes its taps read (`4 * C * (groups - 1) + 16`): a longer window
+    /// would move the three-channel remainder off its groups. Four-channel
+    /// rows walk sixteen-byte chunks directly; three-channel rows walk 48-byte
+    /// chunks (four groups, sixteen pixels) so every sixteen-byte load sits at
+    /// a fixed offset inside its chunk with no per-group length check.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn split_two_rows<const C: usize>(
@@ -2682,6 +2687,15 @@ mod avx2 {
         half: __m256i,
         shift: __m128i,
     ) -> __m256i {
+        debug_assert!(
+            {
+                let span = (taps.len() / 4)
+                    .checked_sub(1)
+                    .map_or(0, |groups| 4 * C * groups + 16);
+                window_a.len() == span && window_b.len() == span
+            },
+            "split_two_rows reads windows sized to their taps"
+        );
         let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
         if C == 4 {
             for ((a, b), t) in window_a
