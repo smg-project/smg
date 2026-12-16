@@ -36,7 +36,7 @@
 use serde_json::Value;
 
 use crate::{
-    chat::{ChatCompletionRequest, ThinkingType},
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
     common::invalid,
 };
 
@@ -96,6 +96,7 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
     }
+    drop_empty_system_messages(req);
 }
 
 /// The vendor's reading of the effort for a request the gateway forwards to
@@ -198,4 +199,101 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
         })
         .or_else(|| req.thinking_toggle())
         .unwrap_or_else(|| req.effective_reasoning_effort() != Some("none"))
+}
+
+/// Drops the system messages whose content is empty from a DeepSeek V4.1
+/// request, as DeepSeek's API does (deepseek-recipe's request conversion drops
+/// them): `[system "", user "hi"]` counts 5 prompt tokens, as `[user "hi"]`
+/// does, and `[user "a", system "", user "b"]` 7, the two user messages joined
+/// (measured 2026-12-15 on deepseek-flash).
+///
+/// The API drops them on V4 too (the same counts on deepseek-v4-pro), but a
+/// V4 request keeps them here for now. V4's encoder here writes the assistant
+/// header after a system message that ends the conversation or that an
+/// assistant follows, but not after a final assistant message, nor before an
+/// assistant message that opens the conversation or follows another, where
+/// the API writes it; an empty system message in those places gives the
+/// header the API writes. Dropping it waits for the encoder to write those
+/// headers itself: on V4 it lost the API's prompt on 167 grid requests that
+/// had it (measured 2026-12-16). The version is read from the model name
+/// (`is_v41`).
+///
+/// Empty means no text once the parts are joined by a blank line, as the
+/// vendor's conversion joins them: an empty string, no part, or one empty
+/// text part (each counts 5 beside `user "hi"` on deepseek-flash). Whitespace
+/// is text: one space stays (7 on deepseek-flash), and so do two empty text
+/// parts, which join to a blank line (7). Measured 2026-12-16.
+///
+/// One stays where the API refuses it instead of dropping it: among the
+/// results an assistant's tool calls still wait for, the API answers 400 ("An
+/// assistant message with 'tool_calls' must be followed by tool messages
+/// responding to each 'tool_call_id'", measured 2026-12-16 on
+/// deepseek-flash), and validation refuses the request as before.
+///
+/// A request of empty system messages alone keeps the first: validation
+/// refuses an empty message list, while the API renders such a request with
+/// no message in the prompt, one to four of them alike (measured on both
+/// models in each of 30 request variants), so one empty system message is the
+/// nearest prompt the gateway can render.
+fn drop_empty_system_messages(req: &mut ChatCompletionRequest) {
+    if !req.messages.iter().any(is_empty_system) || !is_v41(&req.model) {
+        return;
+    }
+    let messages = &mut req.messages;
+    if messages.iter().all(is_empty_system) {
+        messages.truncate(1);
+        return;
+    }
+    // The results the last assistant's tool calls still wait for, one message
+    // per call, as the API counts them.
+    let mut awaited = 0;
+    messages.retain(|message| match message {
+        ChatMessage::Assistant { tool_calls, .. } => {
+            awaited = tool_calls.as_ref().map_or(0, Vec::len);
+            true
+        }
+        ChatMessage::Tool { .. } => {
+            awaited = awaited.saturating_sub(1);
+            true
+        }
+        _ if is_empty_system(message) => awaited > 0,
+        _ => {
+            awaited = 0;
+            true
+        }
+    });
+}
+
+/// Whether `model` is served as DeepSeek V4.1, read from its name the way
+/// the other profiles read a version (through the names that carry the
+/// contract, so an opaque alias of a V4.1 model is V4.1): a `/`-separated
+/// segment that is `deepseek-flash`, the name the vendor's API serves
+/// V4.1-Flash-1214 under, or a V4.1 checkpoint name. Conservative: any other
+/// DeepSeek name, V4's among them, and a model served under the names of
+/// both versions read as not V4.1.
+fn is_v41(model: &str) -> bool {
+    super::served_under(model, |name| {
+        name.split('/').any(|segment| {
+            segment.eq_ignore_ascii_case("deepseek-flash")
+                || V41_MODELS
+                    .iter()
+                    .any(|v41| segment.eq_ignore_ascii_case(v41))
+        })
+    })
+}
+
+/// A system message with no text once its parts are joined by a blank line:
+/// an empty string, no part, or one part whose text is empty.
+fn is_empty_system(message: &ChatMessage) -> bool {
+    let ChatMessage::System { content, .. } = message else {
+        return false;
+    };
+    match content {
+        MessageContent::Text(text) => text.is_empty(),
+        MessageContent::Parts(parts) => match parts.as_slice() {
+            [] => true,
+            [part] => part.text().is_some_and(str::is_empty),
+            _ => false,
+        },
+    }
 }

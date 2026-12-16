@@ -590,3 +590,197 @@ fn deepseek_sampling_and_length_fields_leave_the_profile_as_the_client_wrote_the
         }
     }
 }
+
+/// DeepSeek's API drops a system message whose content is empty:
+/// `[system "", user "hi"]` counts 5 prompt tokens, as `[user "hi"]` does, and
+/// `[user "a", system "", user "b"]` 7, the two user messages joined (measured
+/// 2026-12-15 on deepseek-flash). Empty means no text once the parts are
+/// joined by a blank line: an empty string, no part, or one empty text part
+/// (5 tokens each on deepseek-flash, measured 2026-12-16). A V4.1 request
+/// drops it, under a V4.1 name or an opaque alias of a V4.1 model. Before, the
+/// message stayed and V4.1 rendered an empty system turn (6 and 8 tokens).
+#[test]
+fn deepseek_v41_drops_an_empty_system_message_as_its_api_does() {
+    // A name unique to this test: the alias table is process-wide.
+    const ALIAS: &str = "opaque-alias-of-a-v41-model-with-empty-system-messages";
+    ProviderProfile::register_model_aliases([(ALIAS, "deepseek-ai/DeepSeek-V4.1-Flash")]);
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let system = |content: &Value| json!({"role": "system", "content": content});
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "/models/DEEPSEEK-V4.1-FLASH",
+        ALIAS,
+    ] {
+        for empty in [json!(""), json!([]), json!([{"type": "text", "text": ""}])] {
+            for (sent, kept) in [
+                (vec![system(&empty), user("hi")], vec![user("hi")]),
+                (
+                    vec![user("a"), system(&empty), user("b")],
+                    vec![user("a"), user("b")],
+                ),
+                (
+                    vec![system(&empty), system(&json!("S")), user("hi")],
+                    vec![system(&json!("S")), user("hi")],
+                ),
+                (
+                    vec![
+                        json!({"role": "system", "content": empty, "name": "n"}),
+                        user("hi"),
+                    ],
+                    vec![user("hi")],
+                ),
+            ] {
+                let mut req = request(json!({"model": model, "messages": sent}));
+                assert!(req.validate().is_ok(), "{model} {empty}");
+                let normalized = serde_json::to_value(&req.messages).unwrap();
+                assert_eq!(normalized, json!(kept), "{model} {empty}");
+                req.normalize();
+                assert_eq!(
+                    serde_json::to_value(&req.messages).unwrap(),
+                    normalized,
+                    "normalization must be idempotent: {model} {empty}"
+                );
+            }
+        }
+    }
+}
+
+/// Whitespace is text to DeepSeek's API: a system message of one space stays
+/// (7 prompt tokens beside `user "hi"` on deepseek-flash, where an empty one
+/// counts 5), as do two empty text parts,
+/// which join to a blank line (7 tokens on deepseek-flash; measured
+/// 2026-12-16). An image part stays too: the vendor's conversion renders the
+/// image, or its placeholder text for a model without image input.
+#[test]
+fn deepseek_v41_keeps_a_system_message_of_whitespace_or_of_two_empty_parts() {
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        for content in [
+            json!(" "),
+            json!("\n"),
+            json!([{"type": "text", "text": ""}, {"type": "text", "text": ""}]),
+            json!([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]),
+        ] {
+            let sent = json!([
+                {"role": "system", "content": content},
+                {"role": "user", "content": "hi"},
+            ]);
+            let req = request(json!({"model": model, "messages": sent}));
+            assert_eq!(
+                serde_json::to_value(&req.messages).unwrap(),
+                sent,
+                "{model} keeps {content}"
+            );
+        }
+    }
+}
+
+/// A request of empty system messages alone keeps the first: validation
+/// refuses an empty message list, while DeepSeek's API renders one to four
+/// of them alike, with no message in the prompt (3 prompt tokens with
+/// thinking off on deepseek-flash).
+#[test]
+fn deepseek_v41_keeps_one_empty_system_message_when_the_request_has_nothing_else() {
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        for count in 1..=4 {
+            let sent = vec![json!({"role": "system", "content": ""}); count];
+            let req = request(json!({"model": model, "messages": sent}));
+            assert!(req.validate().is_ok(), "{model} {count}");
+            assert_eq!(
+                serde_json::to_value(&req.messages).unwrap(),
+                json!([{"role": "system", "content": ""}]),
+                "{model} {count}"
+            );
+        }
+    }
+}
+
+/// An empty system message among the results an assistant's tool calls still
+/// wait for stays, and validation refuses the request, as DeepSeek's API
+/// refuses it (400: "An assistant message with 'tool_calls' must be followed
+/// by tool messages responding to each 'tool_call_id'", measured 2026-12-16
+/// on deepseek-flash). After the last result it is dropped like any other.
+#[test]
+fn deepseek_v41_refuses_an_empty_system_message_among_awaited_tool_results_as_its_api_does() {
+    let tools = json!([{"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {}}}}]);
+    let ask = json!({"role": "user", "content": "What time is it?"});
+    let get_time = json!({"name": "get_time", "arguments": "{}"});
+    let call = |id: &str| json!({"id": id, "type": "function", "function": get_time});
+    let calls = |ids: &[&str]| {
+        let calls: Vec<Value> = ids.iter().map(|id| call(id)).collect();
+        json!({"role": "assistant", "content": "", "tool_calls": calls})
+    };
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": "12:00"});
+    let empty = json!({"role": "system", "content": ""});
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        for sent in [
+            json!([ask, calls(&["a"]), empty, result("a")]),
+            json!([ask, calls(&["a", "b"]), result("a"), empty, result("b")]),
+        ] {
+            let req = request(json!({"model": model, "tools": tools, "messages": sent}));
+            assert!(req.validate().is_err(), "{model} refuses {sent}");
+        }
+        let sent = json!([ask, calls(&["a", "b"]), result("a"), result("b"), empty]);
+        let req = request(json!({"model": model, "tools": tools, "messages": sent}));
+        assert!(req.validate().is_ok(), "{model}");
+        let normalized = serde_json::to_value(&req.messages).unwrap();
+        let roles: Vec<&str> = normalized
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["role"].as_str())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool"], "{model}");
+    }
+}
+
+/// A V4 request keeps its empty system messages for now: V4's encoder writes
+/// the assistant header after a system message that ends the conversation or
+/// that an assistant follows, but not after a final assistant message, nor
+/// before an assistant message that opens the conversation or follows
+/// another, where the API writes it. An empty system message in those places
+/// gives the header the API writes, so dropping it lost the API's prompt on
+/// 167 grid requests that had it (measured 2026-12-16). A model served under
+/// the names of both versions keeps them too, as do DeepSeek V3.2 and every
+/// other model.
+#[test]
+fn a_deepseek_v4_request_and_other_models_keep_their_empty_system_messages() {
+    // Names unique to this test: the alias table is process-wide.
+    const SERVED_UNDER_TWO: &str = "served-model-under-both-versions-with-empty-system-messages";
+    ProviderProfile::register_model_aliases([
+        ("both-versions/deepseek-v4-flash", SERVED_UNDER_TWO),
+        ("both-versions/deepseek-v4.1-flash", SERVED_UNDER_TWO),
+    ]);
+    for sent in [
+        json!([
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": []},
+            {"role": "user", "content": "b"},
+            {"role": "system", "content": [{"type": "text", "text": ""}]},
+        ]),
+        json!([
+            {"role": "system", "content": ""},
+            {"role": "system", "content": ""},
+        ]),
+    ] {
+        for model in [
+            "deepseek-v4-pro",
+            "deepseek-v4-flash",
+            "deepseek-ai/DeepSeek-V4-Pro",
+            SERVED_UNDER_TWO,
+            "deepseek-ai/DeepSeek-V3.2",
+            "deepseek-chat",
+            "m",
+        ] {
+            let req = request(json!({"model": model, "messages": sent}));
+            assert_eq!(
+                serde_json::to_value(&req.messages).unwrap(),
+                sent,
+                "{model}"
+            );
+        }
+    }
+}
