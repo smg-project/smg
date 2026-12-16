@@ -4684,16 +4684,61 @@ pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dyna
     )
 }
 
+/// Resamples an 8-bit greyscale image with Pillow's bilinear filter into
+/// `out` (`out_w * out_h * 3` bytes) without calling `to_rgb8()`. At identity
+/// dimensions it spreads directly into `out`; when upscaling (`in_pixels <=
+/// out_pixels`) it spreads the smaller source and resamples directly into
+/// `out`; when downscaling it resamples one channel (pooled) and spreads only
+/// the smaller resized output.
+#[inline(never)]
+fn resize_bilinear_pil_luma_into(grey: &image::GrayImage, out_w: u32, out_h: u32, out: &mut [u8]) {
+    let (in_w, in_h) = (grey.width(), grey.height());
+    let levels = &grey.as_raw()[..in_w as usize * in_h as usize];
+    debug_assert_eq!(out.len(), out_w as usize * out_h as usize * 3);
+    if (in_w, in_h) == (out_w, out_h) {
+        spread_grey(levels, out);
+        return;
+    }
+    if u64::from(in_w) * u64::from(in_h) <= u64::from(out_w) * u64::from(out_h) {
+        let mut rgb = plain_buffer(3 * levels.len());
+        spread_grey(levels, &mut rgb);
+        resize_pil_bytes_into::<3>(
+            &rgb,
+            (in_w, in_h),
+            (out_w, out_h),
+            (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+            Buffers::Pooled,
+            out,
+        );
+        return;
+    }
+    let resized = resize_pil_bytes_in::<1>(
+        levels,
+        (in_w, in_h),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+        Buffers::Pooled,
+    );
+    spread_grey(&resized, out);
+    buffer_pool::recycle(resized);
+}
+
 /// [`resize_bilinear_pil`]'s bytes written into `out` (`out_w * out_h * 3`
 /// bytes, every one of them written) in place of a buffer of their own, for
 /// a caller that lays the image inside a larger buffer; the passes' band
-/// buffers are taken from the crate's pool.
+/// buffers are taken from the crate's pool. An 8-bit greyscale image skips
+/// `to_rgb8()`: it resamples its one channel when it shrinks and spreads its
+/// levels to RGB otherwise (`resize_bilinear_pil_luma_into`).
 pub(crate) fn resize_bilinear_pil_pooled_into(
     image: &DynamicImage,
     out_w: u32,
     out_h: u32,
     out: &mut [u8],
 ) {
+    if let DynamicImage::ImageLuma8(grey) = image {
+        resize_bilinear_pil_luma_into(grey, out_w, out_h, out);
+        return;
+    }
     let (in_w, in_h, rgb) = rgb_bytes(image);
     resize_pil_bytes_into::<3>(
         &rgb,
@@ -5594,6 +5639,12 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     )
 }
 
+/// Whether [`resize_bicubic_torch_aa_squared`] serves a `w` x `h` RGB image at
+/// `out` x `out`.
+pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
+    cfg!(target_arch = "x86_64") && w != h && w.max(h) != out && out != 0 && w.min(h) != 0
+}
+
 /// [`expand_to_square`] of an RGB image followed by [`resize_bicubic_torch_aa`]
 /// to `out` x `out`, with the square never built. The width pass reads a row
 /// alone, so the padding above and below a wide image is one resampled row of
@@ -5607,11 +5658,11 @@ pub(crate) fn resize_bicubic_torch_aa_squared(
     background: Rgb<u8>,
     out: u32,
 ) -> Option<RgbImage> {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let (side, size) = (w.max(h), out as usize);
-    if !cfg!(target_arch = "x86_64") || w == h || side == size || size == 0 || w.min(h) == 0 {
+    if !squared_resize_serves(rgb.width(), rgb.height(), out) {
         return None;
     }
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (side, size) = (w.max(h), out as usize);
     // Both axes go from `side` to `out`: one kernel serves the two passes.
     let kernel = &FixedKernel::new(
         side,
@@ -6535,6 +6586,32 @@ pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
         reason = "data holds exactly height * width * 3 bytes by construction"
     )]
     RgbImage::from_raw(image.height(), image.width(), data).expect("transpose buffer size")
+}
+
+/// [`transpose_rgb`] for an 8-bit greyscale image (one byte per pixel),
+/// writing into a pooled buffer (`buffer_pool::take_kept`) so the caller can
+/// recycle it once resized.
+pub(crate) fn transpose_luma(image: &image::GrayImage) -> image::GrayImage {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let len = width * height;
+    let mut data = buffer_pool::take_kept(len);
+    if len > 0 {
+        let src = &image.as_raw()[..len];
+        for first in (0..width).step_by(TRANSPOSE_BLOCK) {
+            let columns = TRANSPOSE_BLOCK.min(width - first);
+            for (y, row) in src.chunks_exact(width).enumerate() {
+                for (dx, &level) in row[first..first + columns].iter().enumerate() {
+                    data[(first + dx) * height + y] = level;
+                }
+            }
+        }
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "data holds exactly height * width bytes by construction"
+    )]
+    image::GrayImage::from_raw(image.height(), image.width(), data)
+        .expect("luma transpose buffer size")
 }
 
 /// `image` pasted at (`x`, `y`) on a `width` x `height` canvas of
@@ -9002,6 +9079,55 @@ mod tests {
                 );
             } else {
                 assert!(squared.is_none(), "{w}x{h}");
+            }
+        }
+    }
+
+    /// [`squared_resize_serves`] matches [`resize_bicubic_torch_aa_squared`]'s
+    /// `Option` outcome on zero-sized, square, wide, tall, and
+    /// longer-side-equal-to-`out` inputs across both x86-64 and portable
+    /// targets.
+    #[test]
+    fn squared_resize_serves_matches_squared_resize_outcome() {
+        // Pin every clause of `squared_resize_serves` individually so dropping
+        // any single condition fails even when `resize_bicubic_torch_aa_squared`
+        // shares the same predicate.
+        assert!(
+            !squared_resize_serves(4, 4, 8),
+            "square image is not served"
+        );
+        assert!(
+            !squared_resize_serves(8, 4, 8),
+            "wide image whose longer side equals out is not served"
+        );
+        assert!(
+            !squared_resize_serves(4, 8, 8),
+            "tall image whose longer side equals out is not served"
+        );
+        assert!(!squared_resize_serves(0, 4, 8), "zero width is not served");
+        assert!(!squared_resize_serves(4, 0, 8), "zero height is not served");
+        assert!(!squared_resize_serves(4, 8, 0), "zero out is not served");
+        assert_eq!(
+            squared_resize_serves(4, 6, 8),
+            cfg!(target_arch = "x86_64"),
+            "tall non-square positive image is served on x86-64 only"
+        );
+        assert_eq!(
+            squared_resize_serves(6, 4, 8),
+            cfg!(target_arch = "x86_64"),
+            "wide non-square positive image is served on x86-64 only"
+        );
+
+        let background = Rgb([122, 116, 104]);
+        let dims = [0u32, 1, 2, 3, 4, 7, 8];
+        for &w in &dims {
+            for &h in &dims {
+                let rgb = RgbImage::new(w, h);
+                for &out in &dims {
+                    let served = squared_resize_serves(w, h, out);
+                    let actual = resize_bicubic_torch_aa_squared(&rgb, background, out).is_some();
+                    assert_eq!(actual, served, "{w}x{h} -> {out}x{out}");
+                }
             }
         }
     }
