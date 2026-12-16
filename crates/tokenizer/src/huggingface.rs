@@ -4568,16 +4568,26 @@ fn developer_to_system(message: &mut serde_json::Value) {
 }
 
 /// Whether a system message has no text (empty or absent content, or no
-/// parts) and declares no tools and no response format: DeepSeek's API
-/// drops it, as deepseek-recipe's normalization does.
+/// parts, and no content blocks) and declares no tools and no response
+/// format: DeepSeek's API drops it, as deepseek-recipe's normalization does.
 fn system_message_is_empty(message: &serde_json::Value) -> bool {
     message.get("content").is_none_or(|content| match content {
         serde_json::Value::Null => true,
         serde_json::Value::String(text) => text.is_empty(),
         serde_json::Value::Array(parts) => parts.is_empty(),
         _ => false,
-    }) && message.get("tools").is_none()
+    }) && !has_content_blocks(message)
+        && message.get("tools").is_none()
         && message.get("response_format").is_none()
+}
+
+/// Whether a message carries a non-empty `content_blocks` list, text the
+/// V4.1 encoder reads where the message has no content of its own.
+fn has_content_blocks(message: &serde_json::Value) -> bool {
+    message
+        .get("content_blocks")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|blocks| !blocks.is_empty())
 }
 
 /// A V4.1 conversation as DeepSeek's API hands it to the encoder:
@@ -4604,9 +4614,9 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// one message, since this encoder joins system messages with nothing), the
 /// tools they declare kept with them; user turns that end up adjacent
 /// merge, joined by a blank line (an empty one adding nothing, and no line
-/// after an empty one). A message whose content is not text (content parts)
-/// is kept as it is, unmerged, an empty list of parts dropped as an empty
-/// text is.
+/// after an empty one). A message whose content is not text (content parts,
+/// or content blocks) is kept as it is, unmerged, an empty list of parts
+/// dropped as an empty text is.
 fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -4640,15 +4650,23 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                 if let Some(tools) = message.get("tools").and_then(serde_json::Value::as_array) {
                     system_tools.extend(tools.iter().cloned());
                 }
-                match message.get("content") {
-                    None | Some(serde_json::Value::Null) => {}
-                    Some(serde_json::Value::String(text)) => {
+                // The message's text where the join takes it, `None` where it
+                // is kept as it is: content parts, or content blocks (text the
+                // join would lose).
+                let text = match message.get("content") {
+                    _ if has_content_blocks(message) => None,
+                    None | Some(serde_json::Value::Null) => Some(""),
+                    Some(serde_json::Value::String(text)) => Some(text.as_str()),
+                    Some(serde_json::Value::Array(parts)) if parts.is_empty() => Some(""),
+                    Some(_) => None,
+                };
+                match text {
+                    Some(text) => {
                         if !text.is_empty() {
                             system_text.push(text);
                         }
                     }
-                    Some(serde_json::Value::Array(parts)) if parts.is_empty() => {}
-                    Some(_) => {
+                    None => {
                         let mut kept = message.clone();
                         developer_to_system(&mut kept);
                         kept_systems.push(kept);

@@ -895,6 +895,28 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert_eq!(with_empty, without);
     }
 
+    /// A system message whose text is its content blocks (no `content`) is
+    /// not an empty one: V4.1 renders the blocks' text where the message
+    /// stands, as its encoder reads them. Before, it was dropped as empty.
+    #[test]
+    fn v41_keeps_a_system_message_whose_text_is_its_content_blocks() {
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let v41 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = v41
+            .apply_chat_template(
+                &[
+                    json!({"role": "system", "content_blocks": [{"type": "text", "text": "From blocks."}]}),
+                    json!({"role": "user", "content": "hi"}),
+                ],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(out.contains("From blocks.<｜User｜>hi"), "{out}");
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder
