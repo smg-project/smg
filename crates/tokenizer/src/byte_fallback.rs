@@ -23,24 +23,44 @@ use crate::{
 
 /// Flags packed into the low byte of [`Entry::flag_len`].
 ///
-/// Ordered so:
-/// - non-skipped tokens (`TEXT_*`, `BYTE`) sit below `SPECIAL_PLAIN`, giving
-///   `skips` a single compare (`flag < SPECIAL_PLAIN`) on every text and byte
-///   token without testing `skip_special_tokens`,
-/// - special tokens are `flag.wrapping_sub(SPECIAL_PLAIN) < 3`, and
-/// - settled plain packed entries sit adjacent at `TEXT_PLAIN` /
-///   `SPECIAL_PLAIN`.
+/// Ordering invariants pinned at compile time below:
+/// - text and byte flags (`TEXT_*`, `BYTE`) sit below `SPECIAL_PLAIN` and
+///   `ABSENT` is the largest flag, so `skips` is one compare of the flag
+///   against a floor `skip_special_tokens` picks (`SPECIAL_PLAIN` or `ABSENT`),
+/// - the three `SPECIAL_*` flags are the only values in
+///   `SPECIAL_PLAIN..ABSENT` (`render_into_inner`, `plain_text`, and
+///   `is_special` rely on this), and
+/// - overflow entries (`TEXT_OVERFLOW`, `SPECIAL_OVERFLOW`) store their index
+///   into [`PieceTable::overflow`] in `start` and are read cold and out of line.
 ///
-/// Overflow entries (`TEXT_OVERFLOW`, `SPECIAL_OVERFLOW`) store their index
-/// into [`PieceTable::overflow`] in `start` and are read cold and out of line.
+/// Non-special text exceeding inline span limits (`PieceTable::overflow` index in `start`).
 const TEXT_OVERFLOW: u8 = 0;
+/// Inline non-special text that is empty or ends in U+FFFD.
 const TEXT_ODD: u8 = 1;
+/// Non-special `<0xHH>` byte-fallback token (byte value in bits `8..16`).
 const BYTE: u8 = 2;
+/// Inline non-special, non-empty text not ending in U+FFFD.
 const TEXT_PLAIN: u8 = 3;
+/// Inline special, non-empty, non-`<0xHH>` text not ending in U+FFFD.
 const SPECIAL_PLAIN: u8 = 4;
+/// Inline special text that is empty, ends in U+FFFD, or spells `<0xHH>`.
 const SPECIAL_ODD: u8 = 5;
+/// Special text exceeding inline span limits (`PieceTable::overflow` index in `start`).
 const SPECIAL_OVERFLOW: u8 = 6;
+/// Id absent from the vocabulary; must remain the largest flag value.
 const ABSENT: u8 = 7;
+
+const _: () = assert!(
+    TEXT_OVERFLOW < SPECIAL_PLAIN
+        && TEXT_ODD < SPECIAL_PLAIN
+        && BYTE < SPECIAL_PLAIN
+        && TEXT_PLAIN < SPECIAL_PLAIN
+        && SPECIAL_ODD == SPECIAL_PLAIN + 1
+        && SPECIAL_OVERFLOW == SPECIAL_PLAIN + 2
+        && ABSENT == SPECIAL_PLAIN + 3
+        && ABSENT == 7
+        && size_of::<Entry>() == 8
+);
 
 /// Longest single piece byte length [`Entry`] encodes inline (24 bits, 16 MiB - 1).
 const MAX_ENTRY_LEN: usize = 0xFF_FFFF;
@@ -115,8 +135,14 @@ impl Entry {
         (self.flag_len >> 8) as usize
     }
 
+    /// Byte range into [`PieceTable::text`]; valid only for inline text flags
+    /// (`TEXT_ODD`, `TEXT_PLAIN`, `SPECIAL_PLAIN`, `SPECIAL_ODD`).
     #[inline(always)]
-    const fn span(self) -> std::ops::Range<usize> {
+    fn span(self) -> std::ops::Range<usize> {
+        debug_assert!(matches!(
+            self.flag(),
+            TEXT_ODD | TEXT_PLAIN | SPECIAL_PLAIN | SPECIAL_ODD
+        ));
         let start = self.start();
         start..start + self.len()
     }
@@ -139,7 +165,8 @@ pub(crate) struct PieceTable {
     text: String,
     /// Full `(start, end)` spans for entries whose length exceeds 24 bits or
     /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
-    /// ordinary vocabularies.
+    /// ordinary vocabularies. Invariant: `overflow.is_empty()` iff no entry in
+    /// `entries` carries `TEXT_OVERFLOW` or `SPECIAL_OVERFLOW`.
     overflow: Box<[(usize, usize)]>,
     /// The chain ends in `Strip(" ", 1, 0)`: one leading space of the whole
     /// text goes.
@@ -279,6 +306,11 @@ impl PieceTable {
             entries.push(packed);
         }
         text.shrink_to_fit();
+        debug_assert_eq!(
+            overflow.is_empty(),
+            !entries.iter().any(|entry| entry.is_overflow()),
+            "overflow table emptiness must match presence of *_OVERFLOW entries"
+        );
         Some(Arc::new(Self {
             entries,
             text,
@@ -305,7 +337,8 @@ impl PieceTable {
         self.text.get(start..end).unwrap_or_default()
     }
 
-    /// Reads a guaranteed-packed [`Entry`] directly without checking overflow.
+    /// Reads an inline text [`Entry`] (`TEXT_ODD`, `TEXT_PLAIN`,
+    /// `SPECIAL_PLAIN`, `SPECIAL_ODD`) directly without checking overflow.
     #[inline(always)]
     fn packed_text_of(&self, entry: Entry) -> &str {
         &self.text[entry.span()]
