@@ -1667,7 +1667,8 @@ jobs:
     secrets: inherit
 
   # The vLLM row of e2e-1gpu-chat on an AMD Instinct self-hosted runner, in
-  # vLLM's ROCm image of the CI's vLLM pin (scripts/ci_install_vllm.sh). Off
+  # vLLM's ROCm image, held at v0.31.0 while the CUDA lanes run the pin in
+  # scripts/ci_install_vllm.sh. Off
   # until AMD's runner is registered and SMG_RUN_AMD_LEGS is "true"; then it
   # runs on scheduled main runs, release pushes, and dispatches, and SMG_RUN_AMD_ON_PRS = "true" adds
   # the pull requests the vLLM row runs on.
