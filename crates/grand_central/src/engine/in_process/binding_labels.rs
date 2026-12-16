@@ -348,7 +348,9 @@ impl InProcess {
     ) -> R {
         let own = self.under(&document.0);
         let spec = &own.document.spec;
-        let rules = spec.engine().epd_binding_rules(model);
+        let engine = spec.engine();
+        let priority = engine.priority_header_index(spec.view_headers());
+        let rules = engine.epd_binding_rules(model, priority);
         let resolve = |mask: u64, list: LentList<'_>| {
             (mask != 0).then(|| {
                 let records = own.members_of(list).records(spec, &own.clock);

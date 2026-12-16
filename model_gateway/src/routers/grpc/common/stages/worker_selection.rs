@@ -4183,11 +4183,8 @@ impl WorkerSelectionStage {
         // (`encode_rule` below): every clause reads a worker's
         // construction, this generation and `partition` alone. A clause
         // that reads anything else needs a cell of its own, or none.
-        let ruled = |worker: &dyn Worker| {
-            states_runtime(worker)
-                && prepared_decode_is_served(serving, worker)
-                && partition.met_by(worker)
-        };
+        let ruled =
+            |worker: &dyn Worker| encode_candidate(serving, worker) && partition.met_by(worker);
         let mut kept = EncodeKeys::default();
         let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
         // A controller's refusal is read ahead of the placing, which takes
@@ -5052,6 +5049,11 @@ fn placement_answers(failure: &PairFailure) -> bool {
 fn states_runtime(worker: &dyn Worker) -> bool {
     worker.worker_type() != &WorkerType::Decode
         || worker.metadata().spec.runtime_type.is_specified()
+}
+
+/// Eligibility before Grand Central chooses a pair, using the entire registered encoder pool.
+pub(crate) fn encode_candidate(encoders: &[Arc<dyn Worker>], worker: &dyn Worker) -> bool {
+    states_runtime(worker) && prepared_decode_is_served(encoders, worker)
 }
 
 /// The second rule of the encode route that Grand Central is stated for a

@@ -1421,7 +1421,10 @@ async fn epd_readiness_degrades_to_text_only_without_healthy_encode_and_recovers
 
     reg.transition_status(&e1, NotReady);
     epd_txt(&state, &reg, &cfg);
-    let b = json_of(state.readiness_response()).await;
+    let resp = state.readiness_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b = json_of(resp).await;
+    assert!(b["degraded"] == true && b["degraded_mode"] == "text_only");
     assert!(
         b["roles"]["encode"]["ready"] == false
             && b["models"][0]["reason"] == "no_healthy_encode_worker"
@@ -1429,6 +1432,10 @@ async fn epd_readiness_degrades_to_text_only_without_healthy_encode_and_recovers
 
     reg.transition_status(&e1, Ready);
     epd_ok(&state, &reg, &cfg);
+    let resp = state.readiness_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b = json_of(resp).await;
+    assert!(b.get("degraded").is_none() && b.get("degraded_mode").is_none());
     reg.transition_status(&p1, NotReady);
     epd_no(&state, &reg, &cfg);
     let resp = state.readiness_response();
@@ -1544,8 +1551,8 @@ fn sglang_epd_overload_shed_degrades_overloaded_encode_and_fails_overloaded_pd()
     epd_ok(&state, &reg, &cfg);
 }
 
-#[test]
-fn non_sglang_epd_degraded_readiness_requires_wire_compatible_grpc_pair() {
+#[tokio::test]
+async fn non_sglang_epd_degraded_readiness_requires_wire_compatible_grpc_pair() {
     use openai_protocol::worker::RuntimeType::{TokenSpeed, Vllm};
     use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, runtime::StallReason};
     use WorkerStatus::{NotReady, Ready};
@@ -1564,6 +1571,9 @@ fn non_sglang_epd_degraded_readiness_requires_wire_compatible_grpc_pair() {
         reg.transition_status(&e_vllm, s);
         epd_no(&state, &reg, &cfg);
     }
+    let resp = state.readiness_response();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(resp).await["reason"], "no compatible EPD pipeline");
     reg.transition_status(&e_vllm, NotReady);
     let d_vllm = v_r(9563, D, &[]);
     reg.register(d_vllm.clone()).unwrap();
@@ -1674,6 +1684,26 @@ fn non_sglang_epd_degraded_readiness_requires_wire_compatible_grpc_pair() {
     assert!(s1.workers_ready && s1.degraded_mode.is_none());
     let s2 = mm_run(cw(9566, E, mc, Some(mc), None, Ready, &[MM]));
     assert!(!s2.workers_ready && s2.degraded_mode.is_none());
+}
+
+#[test]
+fn grand_central_excludes_unserved_prepared_decodes_before_lifting_overload() {
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode, Encode, Prefill};
+
+    let mut cfg = gc_of(prepared_config());
+    cfg.pd_pairing_mode = PdPairingMode::Off;
+    let state = gc(&epd_rr(), &cfg);
+    let served = pr(9453, Decode, Ready, &[]);
+    served.set_overloaded(true);
+    let reg = rw([
+        pr(9450, Encode, Ready, &[MM]),
+        pr(9451, Prefill, Ready, &[]),
+        cw(9452, Decode, "mooncake", None, Some("other"), Ready, &[]),
+        served,
+    ]);
+    reg.set_overload_shed(false);
+    epd_ok(&state, &reg, &cfg);
 }
 
 /// A first-pass win ends placement even when the gateway cannot dispatch its handoff.
@@ -1875,6 +1905,12 @@ fn epd_degraded_readiness_rules_out_grand_central_binding_excluding_side() {
         {"match":{"model":"*"},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"}}
     ]));
     epd_no(&gc(&req_doc, &router_cfg), &req_reg, &router_cfg);
+    req_doc.bindings.truncate(2);
+    req_doc.bindings[0].matcher = jv(json!({"model":"*","priority":{"max":0}}));
+    req_doc.bindings[1].matcher = jv(json!({"model":"*"}));
+    epd_no(&gc(&req_doc, &router_cfg), &req_reg, &router_cfg);
+    req_doc.tenants.entry("*".into()).or_default().max_priority = Some(100);
+    epd_txt(&gc(&req_doc, &router_cfg), &req_reg, &router_cfg);
     d_unlabelled.set_stall(None);
 
     let d_gold = pr(9583, D, NotReady, gold);

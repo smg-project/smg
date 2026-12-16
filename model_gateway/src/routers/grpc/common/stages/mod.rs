@@ -82,6 +82,6 @@ pub(crate) use request_execution::execute_plan;
 #[cfg(any(test, feature = "test-util"))]
 pub use worker_selection::SelectionBench;
 pub(crate) use worker_selection::{
-    decode_vision, encoder_feeds, registered_pair, MovedDecode, RequestAgain, WorkerSelectionMode,
-    WorkerSelectionStage, SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
+    decode_vision, encode_candidate, encoder_feeds, registered_pair, MovedDecode, RequestAgain,
+    WorkerSelectionMode, WorkerSelectionStage, SELECTION_QUEUE_TIMEOUT_ERROR_CODE,
 };

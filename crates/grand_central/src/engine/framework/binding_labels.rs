@@ -239,7 +239,11 @@ impl Engine {
     /// overload-handling modes (accounting for active canaries and hard overload filters), and
     /// label mask.
     #[cfg(feature = "in-process")]
-    pub(crate) fn epd_binding_rules(&self, model: &str) -> Vec<EpdBindingRule> {
+    pub(crate) fn epd_binding_rules(
+        &self,
+        model: &str,
+        priority: Option<u8>,
+    ) -> Vec<EpdBindingRule> {
         let mut rules = Vec::new();
         let tests_overload = |index: u16| {
             self.profiles.get(usize::from(index)).is_some_and(|p| {
@@ -276,11 +280,11 @@ impl Engine {
                 .decode_profile
                 .unwrap_or(entry.binding.profile);
             let canary = entry.canary.as_ref();
-            if super::Canary::reachable(canary, asks, earlier, false) {
+            if super::Canary::reachable(self, priority, canary, asks, earlier, false) {
                 add_mode(entry.binding.profile, own_decode, own_encode);
             }
-            if let Some(c) =
-                canary.filter(|_| super::Canary::reachable(canary, asks, earlier, true))
+            if let Some(c) = canary
+                .filter(|_| super::Canary::reachable(self, priority, canary, asks, earlier, true))
             {
                 let [cp, cd] = c.sides();
                 add_mode(cp, cd, own_encode.map(|e| c.encode.unwrap_or(e)));

@@ -179,6 +179,8 @@ impl Canary {
     /// A missing optional tenant or header avoids any match that requires it.
     #[cfg(feature = "in-process")]
     pub(super) fn reachable(
+        engine: &Engine,
+        priority: Option<u8>,
         canary: Option<&Self>,
         asks: &RequestMatch,
         earlier: &[&RequestMatch],
@@ -188,38 +190,35 @@ impl Canary {
         let header = asks.header.as_ref();
         let by = canary.map(|c| &c.by);
         let with = |tenant: Option<&Tenant>, headers: &[(u8, Option<&str>)]| {
-            (match by {
-                None => !take,
-                Some(CanaryBy::Share(n)) => {
-                    if take {
-                        *n > 0
-                    } else {
-                        *n < 100
+            engine.any_epd_band(tenant, headers, priority, |band, headers| {
+                (match by {
+                    None => !take,
+                    Some(CanaryBy::Share(n)) => {
+                        if take {
+                            *n > 0
+                        } else {
+                            *n < 100
+                        }
                     }
-                }
-                Some(CanaryBy::Tenants(ts)) => tenant.is_some_and(|t| ts.contains(t)) == take,
-                Some(CanaryBy::Header(h)) => {
-                    headers.iter().any(|&(at, v)| h.accepts(at, v)) == take
-                }
-            }) && asks.remains(earlier, tenant, headers)
+                    Some(CanaryBy::Tenants(ts)) => tenant.is_some_and(|t| ts.contains(t)) == take,
+                    Some(CanaryBy::Header(h)) => {
+                        headers.iter().any(|&(at, v)| h.accepts(at, v)) == take
+                    }
+                }) && asks.remains(earlier, tenant, headers, band)
+            })
         };
         let check = |headers: &[(u8, Option<&str>)]| {
             if let (true, Some(CanaryBy::Tenants(ts)), None) = (take, by, tenant) {
                 return ts.iter().any(|t| with(Some(t), headers));
             }
             with(tenant, headers)
+                || (tenant.is_none() && engine.priority_tenants().any(|t| with(Some(t), headers)))
         };
         if let (true, Some(CanaryBy::Header(h))) = (take, by) {
-            return h.any_value(|at, v| match header {
-                None => check(&[(at, v)]),
-                Some(bound) => bound.any_value(|i, x| {
-                    if at != i {
-                        return check(&[(i, x), (at, v)]);
-                    }
-                    let value = x.or(v);
-                    bound.accepts(i, value) && h.accepts(i, value) && check(&[(i, value)])
-                }),
-            });
+            return match header {
+                None => h.any_value(|at, v| check(&[(at, v)])),
+                Some(bound) => bound.any_pair(h, check),
+            };
         }
         header.map_or_else(|| check(&[]), |h| h.any_value(|at, v| check(&[(at, v)])))
     }

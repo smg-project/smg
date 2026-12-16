@@ -159,12 +159,33 @@ impl HeaderAsked {
         }
     }
 
+    /// A shared header has a single value. Search the longer sorted list
+    /// once per candidate from the shorter list, as in `apart_from`.
+    #[cfg(feature = "in-process")]
+    pub(super) fn any_pair(
+        &self,
+        other: &Self,
+        mut test: impl FnMut(&[(u8, Option<&str>)]) -> bool,
+    ) -> bool {
+        if self.at != other.at {
+            return self.any_value(|i, x| other.any_value(|j, y| test(&[(i, x), (j, y)])));
+        }
+        let (few, many) = if self.values.is_empty()
+            || (!other.values.is_empty() && other.values.len() < self.values.len())
+        {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        few.any_value(|i, x| many.accepts(i, x) && test(&[(i, x)]))
+    }
+
     /// Whether this selector accepts the stated header.
     #[cfg(feature = "in-process")]
     pub(super) fn accepts(&self, at: u8, value: Option<&str>) -> bool {
         self.at == at
             && (self.values.is_empty()
-                || value.is_some_and(|v| self.values.iter().any(|s| &**s == v)))
+                || value.is_some_and(|v| self.values.binary_search_by(|s| (**s).cmp(v)).is_ok()))
     }
 }
 
@@ -257,7 +278,11 @@ impl RequestMatch {
         earlier: &[&Self],
         tenant: Option<&Tenant>,
         headers: &[(u8, Option<&str>)],
+        band: i32,
     ) -> bool {
+        if self.priority.is_some_and(|(a, b)| !(a..=b).contains(&band)) {
+            return false;
+        }
         let covers = |rule: &&Self| {
             rule.tenant.as_ref().is_none_or(|t| Some(t) == tenant)
                 && rule
@@ -266,39 +291,33 @@ impl RequestMatch {
                     .is_none_or(|h| headers.iter().any(|&(at, v)| h.accepts(at, v)))
         };
         let (start, end) = self.prompt_size.unwrap_or((0, u32::MAX));
-        let (low, high) = self.priority.unwrap_or((i32::MIN, i32::MAX));
         let (min, max) = self.uncached.unwrap_or((0, u32::MAX));
         // Between consecutive upper bounds the set of earlier matches can only grow.
         let prior = earlier.iter().copied().filter(covers);
-        let bands = prior.clone().filter_map(|r| r.priority?.1.checked_add(1));
-        std::iter::once(low)
-            .chain(bands.filter(|b| (low..=high).contains(b)))
-            .any(|band| {
-                let same = prior
+        let same = prior
+            .clone()
+            .filter(|r| r.priority.is_none_or(|(a, b)| (a..=b).contains(&band)));
+        let estimates = same.clone().filter_map(|r| r.uncached?.1.checked_add(1));
+        std::iter::once(min)
+            .chain(estimates.filter(|x| (min..=max).contains(x)))
+            .any(|left| {
+                let mut ranges: Vec<_> = same
                     .clone()
-                    .filter(|r| r.priority.is_none_or(|(a, b)| (a..=b).contains(&band)));
-                let estimates = same.clone().filter_map(|r| r.uncached?.1.checked_add(1));
-                std::iter::once(min)
-                    .chain(estimates.filter(|x| (min..=max).contains(x)))
-                    .any(|left| {
-                        let mut ranges: Vec<_> = same
-                            .clone()
-                            .filter(|r| r.uncached.is_none_or(|(a, b)| (a..=b).contains(&left)))
-                            .map(|r| r.prompt_size.unwrap_or((0, u32::MAX)))
-                            .collect();
-                        ranges.sort_unstable();
-                        let mut next = start.max(left);
-                        for (a, b) in ranges {
-                            if a > next {
-                                break;
-                            }
-                            if b >= end {
-                                return false;
-                            }
-                            next = next.max(b + 1);
-                        }
-                        next <= end
-                    })
+                    .filter(|r| r.uncached.is_none_or(|(a, b)| (a..=b).contains(&left)))
+                    .map(|r| r.prompt_size.unwrap_or((0, u32::MAX)))
+                    .collect();
+                ranges.sort_unstable();
+                let mut next = start.max(left);
+                for (a, b) in ranges {
+                    if a > next {
+                        break;
+                    }
+                    if b >= end {
+                        return false;
+                    }
+                    next = next.max(b + 1);
+                }
+                next <= end
             })
     }
 
@@ -1561,6 +1580,66 @@ impl Engine {
     #[inline]
     fn tenant_bands(&self) -> Option<&TenantBands> {
         self.tenant_bands.as_deref()
+    }
+
+    pub(crate) fn priority_header_index<'a>(
+        &self,
+        mut headers: impl Iterator<Item = &'a str>,
+    ) -> Option<u8> {
+        let bands = self.tenant_bands()?;
+        headers
+            .position(|name| name.eq_ignore_ascii_case(&bands.header))?
+            .try_into()
+            .ok()
+    }
+
+    pub(super) fn priority_tenants(&self) -> impl Iterator<Item = &Tenant> {
+        self.tenant_bands()
+            .into_iter()
+            .flat_map(|table| table.named.iter().map(|(tenant, _)| tenant))
+    }
+
+    /// The gateway states zero. Only a listed header or the tenant's own
+    /// priority can supply a band, and both are cut by the same tenant cap.
+    pub(super) fn any_epd_band(
+        &self,
+        tenant: Option<&Tenant>,
+        headers: &[(u8, Option<&str>)],
+        priority: Option<u8>,
+        mut test: impl FnMut(i32, &[(u8, Option<&str>)]) -> bool,
+    ) -> bool {
+        let Some(table) = self.tenant_bands() else {
+            return test(0, headers);
+        };
+        let band = tenant.map_or(table.others, |t| table.band_of(Identity::plain(&t.id)));
+        let required = headers.iter().find(|(i, _)| Some(*i) == priority);
+        if let Some((_, Some(value))) = required {
+            return test(
+                table
+                    .listed(value.as_bytes())
+                    .unwrap_or(band.own)
+                    .min(band.cap),
+                headers,
+            );
+        }
+        let own = band.own.min(band.cap);
+        if test(own, headers) {
+            return true;
+        }
+        // Priority matching trims and ignores case. A spelling outside the
+        // finite exact-value lists still satisfies a presence selector.
+        let mut with_priority;
+        let stated = if let Some(i) = priority.filter(|_| required.is_none()) {
+            with_priority = headers.to_vec();
+            with_priority.push((i, None));
+            &with_priority[..]
+        } else {
+            headers
+        };
+        table.values.iter().any(|(_, n)| {
+            let cut = (*n).min(band.cap);
+            cut != own && test(cut, stated)
+        })
     }
 
     /// The band a request asks and the band it is decided in

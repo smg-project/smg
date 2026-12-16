@@ -145,7 +145,7 @@ use crate::{
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::{
-            common::stages::{decode_vision, encoder_feeds, registered_pair},
+            common::stages::{decode_vision, encode_candidate, encoder_feeds, registered_pair},
             multimodal::{
                 encoder_takes_ref_handoff, mm_settings, models_without_media_processing,
                 worker_accepts_media_refs, worker_language_model_only,
@@ -841,6 +841,10 @@ impl ProbeState {
         } else {
             let reason = if snapshot.workers_ready {
                 "tokenizer not yet registered"
+            } else if snapshot.roles.as_ref().is_some_and(|roles| {
+                roles.encode.is_some() && roles.prefill.ready && roles.decode.ready
+            }) {
+                "no compatible EPD pipeline"
             } else {
                 "insufficient healthy workers"
             };
@@ -1286,7 +1290,9 @@ fn epd_model_status(
             };
             let ignores = check.encode_ignores_overload;
             let attempt = |open: &[&Arc<dyn Worker>], filter: Option<&[&Arc<dyn Worker>]>| {
-                let eligible = |w: &dyn Worker| filter.is_none_or(|pool| feeds(pool, w));
+                let eligible = |w: &dyn Worker| {
+                    filter.map_or_else(|| encode_candidate(grpc_encode, w), |pool| feeds(pool, w))
+                };
                 placement::admitted_pd_pair(
                     &grpc_pairs,
                     check.shed,
@@ -1309,7 +1315,7 @@ fn epd_model_status(
                 return attempt(&pool, Some(&pool)) == Some(true);
             }
             // Grand Central restricts prefills to open encoder classes.
-            // Its first attempt keeps all decodes allowed by labels and vision.
+            // Its first attempt checks prepared decodes against all registered encoders.
             let (mut open, overloaded): (Vec<_>, Vec<_>) = registered
                 .iter()
                 .copied()

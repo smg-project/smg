@@ -1345,3 +1345,117 @@ fn a_models_bindings_are_kept_where_each_asks_a_size_or_a_band_alone() {
     let plain = engine(r#"{"match":{"model":"*"},"profile":"first"}"#, "");
     assert_eq!(plain.takers_of("chat-a", Phase::Single), None);
 }
+
+/// Only the portions of a binding left by previous matches can serve a probe.
+#[cfg(feature = "in-process")]
+#[test]
+fn readiness_requires_a_remaining_priority_band_and_a_feasible_uncached_size() {
+    let bands = |lo, hi| RequestMatch {
+        priority: Some((lo, hi)),
+        ..Default::default()
+    };
+    let all = bands(0, 10);
+    assert!(!(0..=10).any(|b| all.remains(&[&bands(0, 5), &bands(6, 10)], None, &[], b)));
+    assert!((0..=10).any(|b| all.remains(&[&bands(0, 5)], None, &[], b)));
+
+    let short = RequestMatch {
+        prompt_size: Some((0, 100)),
+        ..Default::default()
+    };
+    for (max, reachable) in [(100, false), (99, true)] {
+        let cached = RequestMatch {
+            uncached: Some((0, max)),
+            ..Default::default()
+        };
+        assert_eq!(
+            short.remains(&[&cached], None, &[], 0),
+            reachable,
+            "max {max}"
+        );
+    }
+}
+
+/// An earlier selector can consume the canary while leaving the base reachable.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_tenant_or_header_presence_match_can_take_the_whole_canary() {
+    use super::super::Canary;
+
+    for (selector, earlier) in [
+        (
+            r#""tenants":["acme"]"#,
+            RequestMatch {
+                tenant: Some(Tenant::of("acme")),
+                ..Default::default()
+            },
+        ),
+        (
+            r#""header":{"name":"x-canary","values":["on"]}"#,
+            RequestMatch {
+                header: Some(HeaderAsked::of(0, &[])),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut doc = document(&format!(
+            r#"{{"profile":"second","canary":{{"profile":"third",{selector}}}}}"#
+        ));
+        doc.view.headers.push("x-canary".into());
+        let engine = doc.validate_in(&stating(), &[]).unwrap();
+        let canary = Some(engine.canary_at(0).expect("the catchall has a canary"));
+        let any = RequestMatch::default();
+        assert!(
+            Canary::reachable(&engine, None, canary, &any, &[], true),
+            "{selector}"
+        );
+        for take in [true, false] {
+            assert_eq!(
+                Canary::reachable(&engine, None, canary, &any, &[&earlier], take),
+                !take,
+                "{selector}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn shared_header_selectors_only_visit_common_values() {
+    let list = |start: usize| {
+        HeaderAsked::of(
+            0,
+            &(start..start + 1000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let left = list(0);
+    assert!(!left.any_pair(&list(1000), |_| panic!("disjoint selectors")));
+    for right in [list(999), HeaderAsked::of(0, &[])] {
+        assert!(left.any_pair(&right, |h| h == [(0, Some("999"))]));
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn readiness_respects_named_caps_and_the_header_that_sets_priority() {
+    use super::super::Canary;
+
+    let mut doc = document(
+        r#"{"match":{"model":"*","priority":{"max":0}},"profile":"second"},{"profile":"third"}"#,
+    );
+    doc.tenants.entry("acme".into()).or_default().max_priority = Some(50);
+    doc.view.headers.push(doc.view.priority.header.clone());
+    let engine = doc.validate_in(&stating(), &[]).unwrap();
+    let reaches = |min, value: Option<&str>| {
+        let asks = RequestMatch {
+            priority: Some((min, 50)),
+            header: value.map(|v| HeaderAsked::of(0, &[v.into()])),
+            ..Default::default()
+        };
+        Canary::reachable(&engine, Some(0), None, &asks, &[], false)
+    };
+    assert!(reaches(50, None));
+    assert!(reaches(50, Some("INTERACTIVE")));
+    assert!(!reaches(1, Some("bulk")));
+}
