@@ -70,13 +70,19 @@ static CHAR_BYTES: LazyLock<[Option<u8>; ALPHABET_END]> = LazyLock::new(|| {
 /// span in [`ByteLevelTable::overflow`], routing through `step_withheld`.
 const OVERFLOW_BYTES: u8 = 0;
 const OVERFLOW_TEXT: u8 = 1;
-const BYTES: u8 = 2;
-const TEXT: u8 = 3;
-const SPECIAL_TEXT: u8 = 4;
-const SPECIAL_BYTES: u8 = 5;
-const OVERFLOW_SPECIAL_TEXT: u8 = 6;
-const OVERFLOW_SPECIAL_BYTES: u8 = 7;
-const ABSENT: u8 = 8;
+/// Non-special byte piece whose bytes are a valid UTF-8 prefix shorter than
+/// [`REREAD_PREFIX`] followed by an incomplete trailing character (zero invalid
+/// bytes, always non-empty). When `pending` is empty (`fast_limit != 0`),
+/// appending it is guaranteed to stay pending with `checked == 0` and
+/// `ends_replaced == false`, skipping `from_utf8` on the first withheld token.
+const INCOMPLETE: u8 = 2;
+const BYTES: u8 = 3;
+const TEXT: u8 = 4;
+const SPECIAL_TEXT: u8 = 5;
+const SPECIAL_BYTES: u8 = 6;
+const OVERFLOW_SPECIAL_TEXT: u8 = 7;
+const OVERFLOW_SPECIAL_BYTES: u8 = 8;
+const ABSENT: u8 = 9;
 
 /// Longest single token byte length [`Entry`] encodes inline (24 bits, 16 MiB - 1).
 const MAX_ENTRY_LEN: usize = 0xFF_FFFF;
@@ -92,7 +98,7 @@ const fn active_limit(skip_special_tokens: bool) -> u8 {
 
 /// One id's classification and store span packed into one 64-bit word.
 ///
-/// For packed flags (`BYTES..=SPECIAL_BYTES`), bits `0..8` hold the flag, bits
+/// For packed flags (`INCOMPLETE..=SPECIAL_BYTES`), bits `0..8` hold the flag, bits
 /// `8..32` the byte length (up to 16 MiB - 1), and bits `32..64` the store
 /// start offset (with `start + len <= u32::MAX`). For `OVERFLOW_*` flags, bits
 /// `8..64` hold the index into [`ByteLevelTable::overflow`].
@@ -139,7 +145,7 @@ impl Entry {
     #[cfg(test)]
     #[inline(always)]
     const fn is_overflow(self) -> bool {
-        self.flag().wrapping_sub(BYTES) >= 4 && self.flag() != ABSENT
+        self.flag().wrapping_sub(INCOMPLETE) >= 5 && self.flag() != ABSENT
     }
 
     #[inline(always)]
@@ -293,9 +299,18 @@ impl ByteLevelTableBuilder {
                 },
                 Some(text),
             ),
-            _ => (
+            err => (
                 self.bytes.len(),
-                if special { SPECIAL_BYTES } else { BYTES },
+                if special {
+                    SPECIAL_BYTES
+                } else if matches!(
+                    err,
+                    Err(e) if e.error_len().is_none() && e.valid_up_to() < REREAD_PREFIX
+                ) {
+                    INCOMPLETE
+                } else {
+                    BYTES
+                },
                 if special {
                     OVERFLOW_SPECIAL_BYTES
                 } else {
@@ -496,7 +511,7 @@ impl ByteLevelTable {
                 if skip && entry.is_special() {
                     continue;
                 }
-                if flag.wrapping_sub(BYTES) >= 4 {
+                if flag.wrapping_sub(INCOMPLETE) >= 5 {
                     self.push_overflow(entry, &mut run, &mut text, &mut lossy);
                     continue;
                 }
@@ -541,7 +556,7 @@ impl ByteLevelTable {
     #[inline(never)]
     fn overflow_span(&self, entry: Entry) -> Range<usize> {
         debug_assert!(
-            !entry.is_absent() && entry.flag().wrapping_sub(BYTES) >= 4,
+            !entry.is_absent() && entry.flag().wrapping_sub(INCOMPLETE) >= 5,
             "overflow_span expects an OVERFLOW_* entry"
         );
         let (start, end) = self.overflow[entry.overflow_index()];
@@ -583,7 +598,7 @@ impl ByteLevelTable {
     #[inline]
     fn bytes_at(&self, entry: Entry) -> &[u8] {
         debug_assert!(!entry.is_absent(), "bytes_at expects a present entry");
-        if entry.flag().wrapping_sub(BYTES) >= 4 {
+        if entry.flag().wrapping_sub(INCOMPLETE) >= 5 {
             return self.overflow_bytes(entry);
         }
         let store = if entry.flag().wrapping_sub(TEXT) < 2 {
@@ -1117,9 +1132,17 @@ impl ByteLevelIncremental {
             !entry.is_absent() && !(entry.is_special() && self.skip_special_tokens),
             "step_withheld expects an active token entry"
         );
-        let bytes = if entry.flag() == BYTES {
+        let bytes = if entry.flag() == INCOMPLETE {
+            let bytes = &self.table.bytes[entry.span()];
+            if self.fast_limit != 0 {
+                self.pending.bytes.extend_from_slice(bytes);
+                self.fast_limit = 0;
+                return false;
+            }
+            bytes
+        } else if entry.flag() == BYTES {
             &self.table.bytes[entry.span()]
-        } else if entry.flag().wrapping_sub(BYTES) < 4 {
+        } else if entry.flag().wrapping_sub(INCOMPLETE) < 5 {
             let store = if entry.flag().wrapping_sub(TEXT) < 2 {
                 self.table.text.as_bytes()
             } else {
@@ -1163,9 +1186,17 @@ impl ByteLevelIncremental {
     #[cold]
     #[inline(never)]
     fn seed_entry(&mut self, entry: Entry, token_index: usize) {
-        let bytes = if entry.flag() == BYTES {
+        let bytes = if entry.flag() == INCOMPLETE {
+            let bytes = &self.table.bytes[entry.span()];
+            if self.fast_limit != 0 {
+                self.pending.bytes.extend_from_slice(bytes);
+                self.fast_limit = 0;
+                return;
+            }
+            bytes
+        } else if entry.flag() == BYTES {
             &self.table.bytes[entry.span()]
-        } else if entry.flag().wrapping_sub(BYTES) < 4 {
+        } else if entry.flag().wrapping_sub(INCOMPLETE) < 5 {
             let store = if entry.flag().wrapping_sub(TEXT) < 2 {
                 self.table.text.as_bytes()
             } else {
@@ -2018,7 +2049,7 @@ pub(crate) mod tests {
     /// declining the table or truncating any byte.
     #[test]
     fn packed_entry_round_trips_at_limits_and_spills_past_them() {
-        for flag in [BYTES, TEXT, SPECIAL_TEXT, SPECIAL_BYTES] {
+        for flag in [INCOMPLETE, BYTES, TEXT, SPECIAL_TEXT, SPECIAL_BYTES] {
             let at_max_len = Entry::try_new(flag, 0, MAX_ENTRY_LEN).expect("max length fits");
             assert_eq!(at_max_len.flag(), flag);
             assert_eq!(at_max_len.start(), 0);
@@ -3631,14 +3662,15 @@ pub(crate) mod tests {
             work
         };
 
-        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): matches the
-        //    80-byte linear baseline rather than re-validating completed chars.
+        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): Token 1 (`[0xC3]`)
+        //    is classified `INCOMPLETE` and skips `from_utf8` (saving 1 byte),
+        //    so total work is 79 bytes rather than re-validating completed chars.
         let mut chain_16: Vec<&[u8]> = Vec::with_capacity(17);
         chain_16.push(&[0xC3]);
         chain_16.extend(std::iter::repeat_n(&[0xA9u8, 0xC3][..], 15));
         chain_16.push(&[0xA9]);
         let work_16 = run_tokens(&chain_16, &"\u{00E9}".repeat(16));
-        assert_eq!(work_16, 80);
+        assert_eq!(work_16, 79);
 
         // 2. Chains of 2-, 3-, and 4-byte characters split at every position,
         //    8 to 512 characters long.
