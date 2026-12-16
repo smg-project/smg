@@ -671,3 +671,231 @@ def test_malformed_json_duplicate_targets_and_conflicting_flags_exit_2(mod, benc
     assert mod.main(["--pr", str(tmp_path), "--bin", f"decision={dummy}"]) == 2
     assert mod.main(["--from-json", str(bad_sizes), "--list"]) == 2
     assert mod.parse_targets("decision,decision,bucket") == ["decision", "bucket"]
+
+
+def test_rejects_non_plain_target_names_before_staging(mod, tmp_path):
+    base_bench = _fake_bench(tmp_path / "base_decision", ["engine/decide/a/8"])
+    pr_bench = _fake_bench(tmp_path / "pr_decision", ["engine/decide/a/8"])
+    sentinel = tmp_path / "shared_target"
+    sentinel.write_text("original")
+
+    code = mod.main(
+        [
+            "--base-bin",
+            f"{sentinel}={base_bench}",
+            "--pr-bin",
+            f"{sentinel}={pr_bench}",
+            "--list",
+        ]
+    )
+    assert code == 2
+    assert sentinel.read_text() == "original"
+
+    for bad in ("../escape", "sub/decision", ".", "..", r"sub\decision"):
+        with pytest.raises(ValueError, match="plain filename"):
+            mod.parse_bin_specs([f"{bad}={base_bench}"])
+        with pytest.raises(ValueError, match="plain filename"):
+            mod.parse_targets(bad)
+    with pytest.raises(ValueError, match="plain filename"):
+        mod._stage({str(sentinel): base_bench}, tmp_path / "work", "base")
+    assert sentinel.read_text() == "original"
+
+
+def test_rejects_duplicate_bench_ids_across_targets(mod, tmp_path):
+    base_a = _fake_bench(tmp_path / "base_a", ["engine/decide/dup/8"])
+    base_b = _fake_bench(tmp_path / "base_b", ["engine/decide/dup/8"])
+    pr_a = _fake_bench(tmp_path / "pr_a", ["engine/decide/dup/8"])
+    pr_b = _fake_bench(tmp_path / "pr_b", ["engine/decide/dup/8"])
+    calls: list[tuple[str, str]] = []
+
+    def fake_counter(binary, work, cwd, gates, extra_args, bench_id, cpu, bound):
+        side = "base" if binary.parent.parent.name == "base" else "pr"
+        calls.append((binary.name, bench_id))
+        per_iter = 200 if side == "pr" and binary.name == "a" else 100
+        return {"batches": _batches(per_iter)}
+
+    args = mod.parse_args(
+        [
+            "--base-bin",
+            f"a={base_a}",
+            "--base-bin",
+            f"b={base_b}",
+            "--pr-bin",
+            f"a={pr_a}",
+            "--pr-bin",
+            f"b={pr_b}",
+            "--repeats",
+            "2",
+            "--max-change",
+            "0.01",
+        ]
+    )
+    with pytest.raises(RuntimeError, match="duplicate bench ids"):
+        mod.run(args, counter=fake_counter)
+    assert calls == []
+    assert mod.main(["--bin", f"a={pr_a}", "--bin", f"b={pr_b}", "--list"]) == 2
+
+    with pytest.raises(RuntimeError, match="duplicate bench ids"):
+        mod.count_plan(
+            {"pr": {"a": pr_a, "b": pr_b}},
+            [("a", "engine/decide/dup/8", ("pr",)), ("b", "engine/decide/dup/8", ("pr",))],
+            1,
+            tmp_path / "w",
+            tmp_path,
+            None,
+            10.0,
+            counter=fake_counter,
+        )
+
+
+def test_from_json_honors_explicit_sizes_for_filtering_and_ratio(mod, tmp_path, capsys):
+    recorded = tmp_path / "recorded.json"
+    recorded.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "pr": {
+                        "engine/decide/a/8": [_batches(100), _batches(100)],
+                        "engine/decide/a/64": [_batches(1600), _batches(1600)],
+                        "engine/decide/a/512": [_batches(6400), _batches(6400)],
+                    }
+                },
+            }
+        )
+    )
+    assert mod.main(["--from-json", str(recorded), "--sizes", "8,64", "--max-ratio", "1.0"]) == 1
+    out = capsys.readouterr().out
+    assert "at8=100.0 at64=1600.0 ratio=2.0000" in out
+    assert "at512=" not in out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/a ratio=2.0000 max_ratio=1.0000"
+        in out
+    )
+
+    assert mod.main(["--from-json", str(recorded), "--max-ratio", "1.0"]) == 0
+    assert "ratio=0.5000" in capsys.readouterr().out
+
+    assert mod.main(["--from-json", str(recorded), "--sizes", "16,32"]) == 2
+    assert mod.main(["--from-json", str(recorded), "--sizes", ""]) == 0
+    single_out = capsys.readouterr().out
+    assert (
+        "RESULT metric=instructions_per_decision id=engine/decide/a/64 value=1600.0" in single_out
+    )
+
+    two_sided = tmp_path / "two_sided.json"
+    two_sided.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "base": {
+                        "engine/decide/a/8": [_batches(100), _batches(100)],
+                        "engine/decide/a/64": [_batches(800), _batches(800)],
+                        "engine/decide/a/512": [_batches(6400), _batches(6400)],
+                    },
+                    "pr": {
+                        "engine/decide/a/8": [_batches(100), _batches(100)],
+                        "engine/decide/a/64": [_batches(800), _batches(800)],
+                    },
+                },
+            }
+        )
+    )
+    assert (
+        mod.main(
+            [
+                "--from-json",
+                str(two_sided),
+                "--sizes",
+                "8,64",
+                "--max-ratio",
+                "1.0",
+                "--max-change",
+                "0.01",
+            ]
+        )
+        == 0
+    )
+    two_out = capsys.readouterr().out
+    assert "engine/decide/a/512" not in two_out
+    assert "at8=100.0 at64=800.0 ratio=1.0000" in two_out
+
+
+def test_two_sided_spread_checks_selected_comparison_batch_and_full_length(mod):
+    base = {"engine/decide/a/8": [[150, 200], [150, 200]]}
+    pr = {"engine/decide/a/8": [[150, 200, 400], [150, 240, 401]]}
+
+    rows = mod.build_compare_rows(base, pr)
+    assert rows[0].spread == pytest.approx(0.2)
+    lines = mod.format_report([], (8, 64, 512), rows)
+    assert any("id=engine/decide/a/8" in line and "spread=0.2000" in line for line in lines)
+    assert "UNSTEADY count=1 level=0.0050 ids=engine/decide/a/8" in lines
+
+    # Deeper divergence past the common comparison batch is still retained.
+    pr_deep = {"engine/decide/a/8": [[150, 200, 400], [150, 200, 500]]}
+    assert mod.build_compare_rows(base, pr_deep)[0].spread == pytest.approx(0.25)
+
+
+def test_failed_count_keeps_temp_work_dir_with_log_and_cleans_on_success(mod, tmp_path):
+    bench = _fake_bench(tmp_path / "decision", ["engine/decide/a/8"])
+    seen_logs: list[Path] = []
+    seen_bins: list[Path] = []
+
+    def failing_counter(binary, work, cwd, gates, extra_args, bench_id, cpu, bound):
+        work.mkdir(parents=True, exist_ok=True)
+        log = work / "count.log"
+        log.write_text("valgrind boom\n")
+        seen_logs.append(log)
+        seen_bins.append(binary)
+        raise RuntimeError(f"the count exited with 1; see {log}")
+
+    args = mod.parse_args(["--bin", f"decision={bench}", "--repeats", "1"])
+    kept_root: Path | None = None
+    try:
+        with pytest.raises(RuntimeError, match="logs kept in") as exc_info:
+            mod.run(args, counter=failing_counter)
+        assert len(seen_logs) == 1
+        assert seen_logs[0].is_file()
+        assert seen_logs[0].read_text() == "valgrind boom\n"
+        assert not seen_bins[0].exists()
+        kept_root = seen_bins[0].parents[2]
+        assert str(kept_root) in str(exc_info.value)
+    finally:
+        if kept_root is not None and kept_root.exists():
+            mod.shutil.rmtree(kept_root, ignore_errors=True)
+
+    # A successful run without --work-dir removes its temporary directory.
+    ok_roots: list[Path] = []
+
+    def ok_counter(binary, work, cwd, gates, extra_args, bench_id, cpu, bound):
+        ok_roots.append(binary.parents[2])
+        return {"batches": _batches(1000)}
+
+    assert mod.run(args, counter=ok_counter) == 0
+    assert len(ok_roots) == 1 and not ok_roots[0].exists()
+
+
+def test_report_only_two_sided_missing_pr_id_fails(mod, tmp_path, capsys):
+    dropped = tmp_path / "dropped.json"
+    dropped.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "base": {
+                        "engine/decide/a/64": [_batches(8000), _batches(8000)],
+                        "engine/decide/a/512": [_batches(64000), _batches(64000)],
+                    },
+                    "pr": {"engine/decide/a/64": [_batches(8000), _batches(8000)]},
+                },
+            }
+        )
+    )
+    assert mod.main(["--from-json", str(dropped)]) == 1
+    out = capsys.readouterr().out
+    assert "id=engine/decide/a/512 main=64000.0 change=- pct=-" in out
+    assert "status=missing" in out
+    assert (
+        "FAIL metric=instructions_per_decision id=engine/decide/a/512 reason=missing_on_pr" in out
+    )

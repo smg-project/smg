@@ -4,13 +4,13 @@
 Builds (or accepts prebuilt binaries for) the Grand Central Criterion engine targets, lists
 every decision row at the requested pool sizes, counts each row with `bench_gate.count_once`
 (valgrind's callgrind, no second counter), and prints per-candidate 512/64 scaling ratios
-plus the largest ratio. With a base and a change, also prints per-operation counts.
+plus the largest ratio. With a base and a change, also prints per-operation counts; any base
+row absent from the change always fails (exit 1) so missing data never passes.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import hashlib
 import itertools
 import json
@@ -171,14 +171,17 @@ def _validate_batches(bench_id: str, batches: object) -> list[int]:
     return cleaned
 
 
-def batch_spread(runs: list[list[int]]) -> float | None:
+def batch_spread(runs: list[list[int]], prefix_len: int | None = None) -> float | None:
     """Worst relative spread at the last warm batch where any pair of repeats differs, checked
-    over both the shared prefix and full lengths (matching `bench_gate.Row.reads_level`)."""
+    over any shorter comparison prefix, the shared prefix, and full lengths."""
     if len(runs) < 2:
         return None
     ran = min(len(run) for run in runs)
+    views = [[run[:ran] for run in runs], runs]
+    if prefix_len is not None and prefix_len < ran:
+        views.insert(0, [run[:prefix_len] for run in runs])
     worst = 0.0
-    for among in ([run[:ran] for run in runs], runs):
+    for among in views:
         for one, other in itertools.combinations(among, 2):
             n = differs_at(one, other)
             if n is None:
@@ -201,7 +204,19 @@ def summarize_batches(
         raise ValueError(f"{bench_id}: batch index {idx} out of range for {shortest} batches")
     iterations = 1 << idx
     values = [batches[idx] / iterations for batches in checked]
-    return CountSummary(bench_id, values, statistics.median(values), batch_spread(checked))
+    return CountSummary(
+        bench_id, values, statistics.median(values), batch_spread(checked, prefix_len=idx + 1)
+    )
+
+
+def _check_unique_plan_ids(plan: list[tuple[str, str, tuple[str, ...]]]) -> None:
+    targets_by_id: dict[str, list[str]] = {}
+    for target, bench_id, _ in plan:
+        targets_by_id.setdefault(bench_id, []).append(target)
+    dups = {bench_id: targets for bench_id, targets in targets_by_id.items() if len(targets) > 1}
+    if dups:
+        detail = ", ".join(f"{b} ({'+'.join(dups[b])})" for b in sorted(dups))
+        raise RuntimeError(f"duplicate bench ids in count plan: {detail}")
 
 
 def count_plan(
@@ -215,6 +230,7 @@ def count_plan(
     counter=count_once,
 ) -> dict[str, dict[str, list[list[int]]]]:
     """Count each planned `(target, bench_id, sides)` `repeats` times via `bench_gate.count_once`."""
+    _check_unique_plan_ids(plan)
     raw: dict[str, dict[str, list[list[int]]]] = {side: {} for side in binaries_by_side}
     gates = Gates()
     for idx, (target, bench_id, sides) in enumerate(plan, start=1):
@@ -446,11 +462,24 @@ def check_gates(
     return failures
 
 
+def _validate_target_name(target: str) -> str:
+    if (
+        not target
+        or target in {".", ".."}
+        or "/" in target
+        or "\\" in target
+        or "\x00" in target
+        or Path(target).name != target
+    ):
+        raise ValueError(f"target name must be a plain filename, got {target!r}")
+    return target
+
+
 def parse_targets(text: str) -> list[str]:
     targets = list(dict.fromkeys(part.strip() for part in text.split(",") if part.strip()))
     if not targets:
         raise ValueError("--targets must name at least one bench target")
-    return targets
+    return [_validate_target_name(target) for target in targets]
 
 
 def parse_sizes(text: str) -> tuple[int, ...]:
@@ -472,6 +501,7 @@ def parse_bin_specs(specs: list[str]) -> dict[str, Path]:
         target = target.strip()
         if not sep or not target or not raw_path.strip():
             raise ValueError(f"binary spec must be TARGET=PATH, got {spec!r}")
+        _validate_target_name(target)
         if target in mapping:
             raise ValueError(f"duplicate binary spec for target {target!r}")
         path = Path(raw_path).resolve()
@@ -522,10 +552,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--targets", default=",".join(DEFAULT_TARGETS))
     parser.add_argument("--package", default=DEFAULT_PACKAGE)
-    parser.add_argument("--sizes", default=",".join(str(s) for s in DEFAULT_SIZES))
+    parser.add_argument(
+        "--sizes",
+        default=None,
+        help="comma-separated pool sizes (default: 8,64,512; empty for single-op mode)",
+    )
     parser.add_argument("--filter", help="optional regex narrowing listed bench ids")
     parser.add_argument("--repeats", type=int, default=2)
-    parser.add_argument("--base", help="base checkout directory for main-vs-change counts")
+    parser.add_argument(
+        "--base",
+        help="base checkout directory for main-vs-change counts (base rows missing on PR exit 1)",
+    )
     parser.add_argument("--pr", help="change checkout directory (default: --cwd or current dir)")
     parser.add_argument("--bin", action="append", default=[], metavar="TARGET=PATH")
     parser.add_argument("--base-bin", action="append", default=[], metavar="TARGET=PATH")
@@ -545,8 +582,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _stage(binaries: dict[str, Path], work_root: Path, side: str) -> dict[str, Path]:
     """Copy executables into equal-length `base/` and `head/` directories via `copy_binary`."""
+    bin_dir = work_root / SIDE_DIRS[side] / "bin"
     return {
-        target: copy_binary(path, work_root / SIDE_DIRS[side] / "bin" / target)
+        target: copy_binary(path, bin_dir / _validate_target_name(target))
         for target, path in binaries.items()
     }
 
@@ -614,7 +652,7 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
         except re.error as err:
             raise ValueError(f"--filter {args.filter!r} does not compile: {err}") from err
 
-    sizes = parse_sizes(args.sizes)
+    explicit_sizes = parse_sizes(args.sizes) if args.sizes is not None else None
     if args.from_json:
         if any(
             (
@@ -631,11 +669,22 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             )
         ):
             raise ValueError("--from-json cannot be combined with live-run or --list flags")
-        sizes, raw = load_json_payload(Path(args.from_json), sizes)
+        file_sizes, raw = load_json_payload(Path(args.from_json), DEFAULT_SIZES)
+        sizes = explicit_sizes if explicit_sizes is not None else file_sizes
         if args.max_change is not None and "base" not in raw:
             raise ValueError("--max-change requires a base side in --from-json")
         if args.max_ratio is not None and ratio_pair(sizes) is None:
             raise ValueError("--max-ratio requires at least two pool sizes")
+        if explicit_sizes:
+            wanted = set(explicit_sizes)
+            raw = {
+                side: {
+                    k: v
+                    for k, v in side_counts.items()
+                    if (parsed := split_bench_id(k)) is not None and parsed[1] in wanted
+                }
+                for side, side_counts in raw.items()
+            }
         if extra_re is not None:
             raw = {
                 side: {k: v for k, v in side_counts.items() if extra_re.search(k)}
@@ -644,6 +693,7 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
         if not raw["pr"] and not raw.get("base"):
             raise RuntimeError("no matching bench ids found")
     else:
+        sizes = DEFAULT_SIZES if explicit_sizes is None else explicit_sizes
         if args.max_ratio is not None and ratio_pair(sizes) is None:
             raise ValueError("--max-ratio requires at least two pool sizes")
         if args.max_change is not None and not (args.base or args.base_bin):
@@ -653,41 +703,41 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             raise RuntimeError("--cpu needs taskset on this host")
         if not args.list and counter is count_once and shutil.which("valgrind") is None:
             raise RuntimeError("valgrind is not on this host (required by bench_gate.count_once)")
-        ctx = (
-            contextlib.nullcontext(args.work_dir)
-            if args.work_dir
-            else tempfile.TemporaryDirectory(prefix="bench-scale-")
-        )
-        with ctx as work_dir:
-            work_root = Path(work_dir).resolve()
-            work_root.mkdir(parents=True, exist_ok=True)
-            binaries_by_side: dict[str, dict[str, Path]] = {}
+        created_work_dir = not args.work_dir
+        work_root = Path(
+            args.work_dir if args.work_dir else tempfile.mkdtemp(prefix="bench-scale-")
+        ).resolve()
+        work_root.mkdir(parents=True, exist_ok=True)
+        binaries_by_side: dict[str, dict[str, Path]] = {}
+        keep_work_dir = False
+        try:
+            targets, binaries_by_side = resolve_binaries(args, cwd, work_root)
+            plan: list[tuple[str, str, tuple[str, ...]]] = []
+            for target in targets:
+                listed = {
+                    side: filter_decide_ids(
+                        target, list_bench_ids(bins[target], cwd), sizes, args.filter
+                    )
+                    for side, bins in binaries_by_side.items()
+                }
+                base_ids = listed.get("base", [])
+                pr_ids = listed["pr"]
+                base_set, pr_set = set(base_ids), set(pr_ids)
+                for bench_id in pr_ids:
+                    plan.append(
+                        (target, bench_id, ("base", "pr") if bench_id in base_set else ("pr",))
+                    )
+                for bench_id in base_ids:
+                    if bench_id not in pr_set:
+                        plan.append((target, bench_id, ("base",)))
+            if not plan:
+                raise RuntimeError("no matching bench ids found")
+            _check_unique_plan_ids(plan)
+            if args.list:
+                for target, bench_id, _ in plan:
+                    print(f"{target} {bench_id}", flush=True)
+                return 0
             try:
-                targets, binaries_by_side = resolve_binaries(args, cwd, work_root)
-                plan: list[tuple[str, str, tuple[str, ...]]] = []
-                for target in targets:
-                    listed = {
-                        side: filter_decide_ids(
-                            target, list_bench_ids(bins[target], cwd), sizes, args.filter
-                        )
-                        for side, bins in binaries_by_side.items()
-                    }
-                    base_ids = listed.get("base", [])
-                    pr_ids = listed["pr"]
-                    base_set, pr_set = set(base_ids), set(pr_ids)
-                    for bench_id in pr_ids:
-                        plan.append(
-                            (target, bench_id, ("base", "pr") if bench_id in base_set else ("pr",))
-                        )
-                    for bench_id in base_ids:
-                        if bench_id not in pr_set:
-                            plan.append((target, bench_id, ("base",)))
-                if not plan:
-                    raise RuntimeError("no matching bench ids found")
-                if args.list:
-                    for target, bench_id, _ in plan:
-                        print(f"{target} {bench_id}", flush=True)
-                    return 0
                 raw = count_plan(
                     binaries_by_side,
                     plan,
@@ -698,10 +748,17 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
                     args.timeout,
                     counter,
                 )
-            finally:
-                for bins in binaries_by_side.values():
-                    for copy in bins.values():
-                        copy.unlink(missing_ok=True)
+            except Exception as err:
+                if created_work_dir and any(work_root.rglob("*.log")):
+                    keep_work_dir = True
+                    raise RuntimeError(f"{err} (logs kept in {work_root})") from err
+                raise
+        finally:
+            for bins in binaries_by_side.values():
+                for copy in bins.values():
+                    copy.unlink(missing_ok=True)
+            if created_work_dir and not keep_work_dir:
+                shutil.rmtree(work_root, ignore_errors=True)
         if args.out_json:
             out_path = Path(args.out_json)
             out_path.parent.mkdir(parents=True, exist_ok=True)
