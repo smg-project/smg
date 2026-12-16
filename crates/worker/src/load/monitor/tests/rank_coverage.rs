@@ -1267,3 +1267,89 @@ async fn rank_width_a_mixed_poll_preserves_a_newer_engine_stall() {
     polled_at(&monitor, &w, at(5), full);
     assert_eq!(w.stall_reason(), None);
 }
+
+#[tokio::test]
+async fn rank_width_an_expansion_then_shrink_uses_the_survivors_polled_capacity() {
+    let (monitor, w) = rank_monitor("grpc://shrink-recovery:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    polled_at(&monitor, &w, t, full.clone());
+    let mut expanded = poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4);
+    expanded.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(1000), expanded);
+    assert_eq!(w.max_running_requests(), Some(12));
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &row, at(2010));
+    polled_between(&monitor, &w, (at(2000), at(2030)), full);
+    monitor.apply_pushed_load(&w, 0, &row, at(3000));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_join_keeps_pressure_newer_than_the_poll_reply() {
+    for (waiting, usage) in [(8, 0.2), (0, 0.95)] {
+        let (registry, monitor) = build_monitor();
+        let w = overload_worker("http://join-pressure:8000");
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+        let mut row = pushed(1).with_requests(1, waiting).token_usage(usage);
+        row.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 1, &row, at(1010));
+        assert!(w.is_overloaded());
+        let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+        full.loads[0].token_usage = 0.75;
+        polled_between(&monitor, &w, (at(1000), at(1005)), full.clone());
+        assert!(w.is_overloaded());
+        assert_eq!(w.max_running_requests(), Some(8));
+        polled_at(&monitor, &w, at(2000), full);
+        assert!(!w.is_overloaded());
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_matching_join_advertisement_survives_a_delayed_push() {
+    let (monitor, w) = rank_monitor("grpc://join-advertisement:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let live = rank_push(2, 4);
+    monitor.apply_pushed_load(&w, 1, &live, at(1040));
+    let mut delayed = live.clone();
+    delayed.age = Duration::from_millis(60);
+    monitor.apply_pushed_load(&w, 1, &delayed, at(1060));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1070)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    for rank in [2, 0] {
+        monitor.apply_pushed_load(&w, rank, &live, at(1100));
+    }
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        at(2000),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    assert!(!monitor.has_receipt(w.url(), 2));
+}
+
+#[tokio::test]
+async fn rank_width_a_mixed_poll_reports_waiting_on_a_poll_only_rank() {
+    let (monitor, w) = rank_monitor("grpc://poll-queue:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), at(30));
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    full.loads[1].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (t, at(40)), full);
+    // This is the queue sample used by the liveness wedge check.
+    assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 8);
+}
