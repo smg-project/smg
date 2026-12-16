@@ -132,14 +132,16 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
         assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     }
     assert_eq!(readings.load(Ordering::Relaxed), 1);
-    // Another spelling than the kept one is the caller's to read, and so is
-    // the snapshot every unknown model shares: neither reads nor keeps.
-    assert_eq!(parser(&model, "Qwen"), None);
+    // A spelling no card answers to is read once and kept; the snapshot
+    // every unknown model shares is the caller's to read.
+    for _request in 0..2 {
+        assert_eq!(parser(&model, "Qwen"), Some(Some("qwen3".to_string())));
+    }
     assert_eq!(
         parser(&registry.get_routing_snapshot("nobody"), "nobody"),
         None
     );
-    assert_eq!(readings.load(Ordering::Relaxed), 1);
+    assert_eq!(readings.load(Ordering::Relaxed), 2);
 
     assert!(registry.refresh_models(
         &worker,
@@ -152,7 +154,49 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
     for _request in 0..3 {
         assert_eq!(parser(&model, "qwen"), Some(Some("olmo3".to_string())));
     }
-    assert_eq!(readings.load(Ordering::Relaxed), 2);
+    assert_eq!(readings.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn a_second_spelling_reads_its_labels_without_walking_the_workers() {
+    let registry = WorkerRegistry::new();
+    for at in 0..64 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", 9000 + at))
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new("qwen")
+                .with_alias("q")
+                .with_reasoning_parser("qwen3")])
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+    let walked = AtomicUsize::new(0);
+    let read = |workers: &[Arc<dyn Worker>]| {
+        walked.fetch_add(workers.len(), Ordering::Relaxed);
+        the_reasoning_parser_named(&AtomicUsize::new(0))(workers)
+    };
+    // As the stage asks: the kept answer, or the workers read again.
+    let parser = |snapshot: &ModelWorkerSnapshot, model_id: &str| {
+        let labels = snapshot.labels(model_id, read).cloned();
+        labels.unwrap_or_else(|| read(snapshot)).reasoning_parser
+    };
+    let model = registry.model_routing_snapshot("qwen").unwrap();
+    for spelling in ["qwen", "q"] {
+        assert_eq!(parser(&model, spelling), Some("qwen3".to_string()));
+    }
+    walked.store(0, Ordering::Relaxed);
+
+    assert_eq!(parser(&model, "q"), Some("qwen3".to_string()));
+    assert_eq!(walked.load(Ordering::Relaxed), 0, "workers walked");
+
+    // The kept spellings are a fixed few: one past them is the caller's to
+    // read, so what a client writes cannot grow the snapshot.
+    let others = (KEPT_SPELLINGS - 2..KEPT_SPELLINGS).map(|at| format!("qwen-{at}"));
+    for spelling in others {
+        assert!(model.labels(&spelling, read).is_some());
+    }
+    assert!(model.labels("qwen-past", read).is_none());
+    assert!(model.labels("q", read).is_some());
 }
 
 #[test]

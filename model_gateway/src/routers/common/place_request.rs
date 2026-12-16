@@ -23,10 +23,13 @@ use smg_grand_central::{
         PromptEntry, TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
     },
 };
-use smg_worker::identity::basic::{Worker, WorkerType};
+use smg_worker::{
+    identity::basic::{Worker, WorkerType},
+    registry::{RoutingPool, RoutingSnapshot},
+};
 use tracing::warn;
 
-use super::placement::{was_tried, PipelinePin, PlacementInputs, Stated, WireConstraint};
+use super::placement::{PipelinePin, PlacementInputs, Stated, WireConstraint};
 use crate::{
     config::RouterConfig,
     middleware::{auth::AuthConfig, request_id, scheduler::policy::ServingTenants},
@@ -218,20 +221,26 @@ pub(crate) fn named_profile<'a>(engine: &InProcess, headers: Option<&'a HeaderMa
 
 pub(crate) type TriedIds = Vec<WorkerId>;
 
-/// Replace `ids` with address fingerprints for every rank in `workers` at a tried base URL,
-/// matching classic placement. Engines outside the list contribute nothing. On a first
-/// attempt this reads no workers and allocates nothing.
-pub(crate) fn tried_ids(workers: &[Arc<dyn Worker>], tried: &[String], ids: &mut TriedIds) {
+/// Replace `ids` with address fingerprints for every rank of `pool` at a tried base URL,
+/// matching classic placement. Engines outside the pool contribute nothing. Each tried
+/// URL is looked up in `snapshot`, so a retry reads the ranks of the engines it tried
+/// alone, and a first attempt reads none. `snapshot` is the generation the placement's
+/// lists are of: an engine those lists still hold is found though it left since. An
+/// engine tried twice names its ranks once.
+pub(crate) fn tried_ids(
+    snapshot: &RoutingSnapshot,
+    pool: RoutingPool,
+    tried: &[String],
+    ids: &mut TriedIds,
+) {
     ids.clear();
-    if tried.is_empty() {
-        return;
+    for (at, engine) in tried.iter().enumerate() {
+        if tried[..at].contains(engine) {
+            continue;
+        }
+        let ranks = snapshot.ranks_at(pool, engine).iter();
+        ids.extend(ranks.map(|worker| worker_id(worker.as_ref())));
     }
-    ids.extend(
-        workers
-            .iter()
-            .filter(|worker| was_tried(worker.as_ref(), tried))
-            .map(|worker| worker_id(worker.as_ref())),
-    );
 }
 
 /// Keys for a lent tree or placement map must match classic selection under the same
@@ -360,7 +369,10 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
     use openai_protocol::common::CachePartition;
     use smg_grand_central::engine::{Demands, LentList, ListCell};
-    use smg_worker::identity::basic::{ConnectionMode, RuntimeType};
+    use smg_worker::{
+        identity::basic::{ConnectionMode, RuntimeType},
+        registry::Generation,
+    };
 
     use super::*;
     use crate::{
@@ -397,7 +409,8 @@ mod tests {
         let filter = |candidate: &dyn Worker| candidate.url() == "http://b:1";
         let engines = ["http://a:1".to_owned()];
         let mut ids = TriedIds::new();
-        tried_ids(&fleet, &engines, &mut ids);
+        let snapshot = RoutingSnapshot::of(Arc::clone(&fleet));
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &engines, &mut ids);
         let inputs = PlacementInputs {
             text: Some("a prompt"),
             tokens: Some(&tokens),
@@ -786,21 +799,50 @@ mod tests {
             worker("http://c:1"),
         ];
         let id = |at: usize| worker_id(fleet[at].as_ref());
+        let snapshot = RoutingSnapshot::of(Arc::from(fleet.clone()));
+        let tried_ids = |tried: &[String], ids: &mut TriedIds| {
+            tried_ids(&snapshot, RoutingPool::HttpRegular, tried, ids);
+        };
         let mut ids = TriedIds::new();
 
-        tried_ids(&fleet, &["http://b:1".to_owned()], &mut ids);
+        tried_ids(&["http://b:1".to_owned()], &mut ids);
         assert_eq!(ids, [id(1), id(2)], "both ranks of the tried engine");
         assert_ne!(id(1), id(2));
 
         let two = ["http://c:1".to_owned(), "http://gone:1".to_owned()];
-        tried_ids(&fleet, &two, &mut ids);
+        tried_ids(&two, &mut ids);
         assert_eq!(ids, [id(3)]);
 
         let behind = ["http://gone:1".to_owned(), "http://a:1".to_owned()];
-        tried_ids(&fleet, &behind, &mut ids);
+        tried_ids(&behind, &mut ids);
         assert_eq!(ids, [id(0)], "an engine named behind one that left");
 
-        tried_ids(&fleet, &[], &mut ids);
+        tried_ids(&[], &mut ids);
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn a_retry_finds_its_tried_workers_without_walking_the_list() {
+        let mut members: Vec<_> = (0..64)
+            .map(|at| worker(&format!("http://w{at}:1")))
+            .collect();
+        members.push(ranked("http://b:1", 0));
+        members.push(ranked("http://b:1", 1));
+        let snapshot = RoutingSnapshot::of(Arc::from(members));
+        let ranks = snapshot.ranks_at(RoutingPool::HttpRegular, "http://b:1");
+        let id = |at: usize| worker_id(ranks[at].as_ref());
+        let mut ids = TriedIds::new();
+
+        let tried = ["http://b:1".to_owned()];
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &tried, &mut ids);
+        assert_eq!(ids, [id(0), id(1)], "both ranks of the tried engine");
+        let twice = ["http://b:1".to_owned(), "http://b:1".to_owned()];
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &twice, &mut ids);
+        assert_eq!(ids, [id(0), id(1)], "an engine tried twice, once");
+        tried_ids(&snapshot, RoutingPool::HttpDecode, &tried, &mut ids);
+        assert!(ids.is_empty(), "an engine outside the pool names nobody");
+        let gone = ["http://gone:1".to_owned()];
+        tried_ids(&snapshot, RoutingPool::HttpRegular, &gone, &mut ids);
         assert!(ids.is_empty());
     }
 
