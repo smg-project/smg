@@ -5138,8 +5138,8 @@ fn a_piece_that_waits_twice_takes_its_ids_at_both_holes() {
 }
 
 /// A piece the seed holds that is met twice while it waits is learned once:
-/// the later hole's answer takes the vacancy, the earlier hole's copy is
-/// refused on the taken slot, and its insert finds the piece stored.
+/// the later hole's answer takes the vacancy, and the earlier hole's copy
+/// reads it directly from that slot with no `keep` and no insert.
 #[test]
 fn a_seeded_piece_that_waits_twice_is_learned_once() {
     let (tokenizer, native) = waiting_fixture();
@@ -5158,6 +5158,331 @@ fn a_seeded_piece_that_waits_twice_is_learned_once() {
     native.answer_waiting(&mut ids, &mut cache);
     assert_eq!(ids, [7, id("xy"), id("q"), id("xy")]);
     assert_eq!(cache.packed.len(), 2);
+}
+
+/// Waiting duplicates (both seeded and merged) read directly from their
+/// vacancy slot without probing `seed` or `cache.packed` a second time, and
+/// non-seeded first misses whose vacancy slot is still empty skip re-probing
+/// `cache.packed` as well.
+#[test]
+fn waiting_duplicates_and_empty_vacancies_skip_reprobing() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+
+    // 1. Seeded duplicate: ["xy", "q", "xy"] -> seed probed twice (not 3x),
+    //    packed probed 0x inside answer_waiting, 0 probing inserts.
+    {
+        let mut cache = native.thread_piece_cache().borrow_mut();
+        let mut ids = vec![7];
+        cache.last_miss = 0;
+        assert!(miss(&native, b"xy", &mut ids, &mut cache));
+        assert!(miss(&native, b"q", &mut ids, &mut cache));
+        assert!(miss(&native, b"xy", &mut ids, &mut cache));
+        let seed_before = native.seed.probe_count();
+        cache.packed.reset_probe_counts();
+        native.answer_waiting(&mut ids, &mut cache);
+        assert_eq!(ids, [7, id("xy"), id("q"), id("xy")]);
+        assert_eq!(cache.packed.len(), 2);
+        assert_eq!(
+            native.seed.probe_count() - seed_before,
+            2,
+            "seeded duplicate must not probe seed a second time"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
+            "seeded batch without collisions must not re-probe packed"
+        );
+        assert_eq!(
+            cache.packed.probed_inserts, 0,
+            "seeded duplicate must not fall through to probing insert"
+        );
+    }
+
+    // 2. Non-seeded duplicate + first miss: ["xyq", "ab", "xyq"] ->
+    //    packed probed 0x inside answer_waiting; seed probed 2x (not 3x).
+    {
+        let mut cache = native.thread_piece_cache().borrow_mut();
+        let share = cache.share;
+        cache.packed.clear(share);
+        cache.answered_clears = cache.clears;
+        let mut ids = vec![7];
+        cache.last_miss = 0;
+        assert!(miss(&native, b"xyq", &mut ids, &mut cache));
+        assert!(miss(&native, b"ab", &mut ids, &mut cache));
+        assert!(miss(&native, b"xyq", &mut ids, &mut cache));
+        let seed_before = native.seed.probe_count();
+        cache.packed.reset_probe_counts();
+        native.answer_waiting(&mut ids, &mut cache);
+        assert_eq!(
+            ids,
+            [7, id("xy"), id("q"), id("a"), id("b"), id("xy"), id("q")]
+        );
+        assert_eq!(cache.packed.len(), 2);
+        assert_eq!(
+            native.seed.probe_count() - seed_before,
+            2,
+            "non-seeded duplicate must not probe seed a second time"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
+            "empty-vacancy non-seeded miss and its duplicate must skip packed.probe"
+        );
+        assert_eq!(cache.packed.probed_inserts, 0);
+    }
+}
+
+/// A batch of one waiting piece answers a seeded piece, an unseeded piece,
+/// and a piece whose slot was already filled by an earlier batch without
+/// running a multi-piece prefetch or re-probing `cache.packed`.
+#[test]
+fn waiting_batch_of_one_answers_seeded_unseeded_and_earlier_cached_piece() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+
+    // 1. Batch of one seeded piece: answered and kept without packed.probe.
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xy", &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [7, id("xy")]);
+    assert_eq!(cache.packed.probe_count(), 0);
+    assert_eq!(cache.packed.probed_inserts, 0);
+
+    // 2. Batch of one unseeded piece: merged and stored without packed.probe.
+    let mut ids = vec![8];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xyq", &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    let saved_vacancy = cache.waiting[0].vacancy;
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [8, id("xy"), id("q")]);
+    assert_eq!(cache.packed.probe_count(), 0);
+    assert_eq!(cache.packed.probed_inserts, 0);
+
+    // 3. Batch of one reusing the saved vacancy from step 2: answered from
+    //    VacancyState::Hit without seed or packed probe (proves step 2 stored it).
+    cache.waiting.push(Waiting {
+        vacancy: saved_vacancy,
+        at: 1,
+    });
+    let mut ids = vec![9, 0];
+    let seed_before = native.seed.probe_count();
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [9, id("xy"), id("q")]);
+    assert_eq!(native.seed.probe_count() - seed_before, 0);
+    assert_eq!(cache.packed.probe_count(), 0);
+}
+
+/// A clear while a displaced vacancy waits forces re-probing in
+/// `answer_waiting`, so the entry lands on its key's probe path instead of
+/// at an off-path slot past an empty home slot.
+#[test]
+fn clear_while_waiting_forces_reprobe_of_displaced_vacancy() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    let mask = cache.packed.slots() - 1;
+
+    // Find two distinct non-seeded pieces with the same home slot.
+    let mut by_slot = FxHashMap::<usize, Vec<u8>>::default();
+    let mut pair = None;
+    for i in 0u32..10_000 {
+        let piece = format!("c{i:04x}").into_bytes();
+        let key = ShortPieceKey::of(&piece).expect("short key");
+        let slot = ShortPieceTable::hash_of(key) as usize & mask;
+        if let Some(prev) = by_slot.get(&slot) {
+            if prev != &piece {
+                pair = Some((prev.clone(), piece));
+                break;
+            }
+        } else {
+            by_slot.insert(slot, piece);
+        }
+    }
+    let (a, b) = pair.expect("two pieces sharing a home slot");
+    let share = cache.share;
+    let a_key = ShortPieceKey::of(&a).expect("key a");
+    let b_key = ShortPieceKey::of(&b).expect("key b");
+    assert!(cache.packed.insert(a_key, &[id("a")], share));
+
+    // Queue `b` while `a` occupies their shared home slot: `b`'s vacancy is
+    // displaced past home, then clear the table while `b` is still waiting.
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    cache.clear_short(share);
+    native.answer_waiting(&mut ids, &mut cache);
+
+    let expected: Vec<u32> = b
+        .iter()
+        .map(|&byte| id(std::str::from_utf8(&[byte]).expect("ascii")))
+        .collect();
+    assert_eq!(&ids[1..], expected.as_slice());
+    let mut kept = Vec::new();
+    assert!(
+        cache.packed.ids_into(b_key, &mut kept),
+        "re-probed piece must sit on its home probe path after clear"
+    );
+    assert_eq!(kept, expected);
+}
+
+/// Two distinct waiting pieces whose home slot (and, where found, 7-bit tag)
+/// collide in `cache.packed` take `VacancyState::Other` on the colliding
+/// entry and re-probe instead of returning the wrong cached entry.
+#[test]
+fn waiting_slot_collision_reprobes_instead_of_returning_wrong_entry() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    let mask = cache.packed.slots() - 1;
+
+    // Find two distinct non-seeded pieces with the exact same home slot AND
+    // the exact same 7-bit tag in the 64-slot table (so even a tag-only check
+    // without key equality would return the wrong entry!).
+    let mut by_slot_tag = FxHashMap::<(usize, u8), Vec<u8>>::default();
+    let mut pair = None;
+    for i in 0u32..50_000 {
+        let piece = format!("p{i:04x}").into_bytes();
+        let key = ShortPieceKey::of(&piece).expect("short key");
+        let h = ShortPieceTable::hash_of(key);
+        let slot = h as usize & mask;
+        let tag = (h >> 57) as u8 | 0x80;
+        if let Some(prev) = by_slot_tag.get(&(slot, tag)) {
+            if prev != &piece {
+                pair = Some((prev.clone(), piece));
+                break;
+            }
+        } else {
+            by_slot_tag.insert((slot, tag), piece);
+        }
+    }
+    let (a, b) = pair.expect("two pieces sharing slot and tag in 64 slots");
+    let mut ids = vec![9];
+    cache.last_miss = 0;
+    assert!(miss(&native, &a, &mut ids, &mut cache));
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    assert!(miss(&native, &a, &mut ids, &mut cache));
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+
+    let mut expected = vec![9];
+    for piece in [&a, &b, &a, &b] {
+        for &byte in piece {
+            let buf = [byte];
+            let s = std::str::from_utf8(&buf).expect("ascii");
+            expected.push(id(s));
+        }
+    }
+    assert_eq!(ids, expected, "colliding waiting pieces must keep own ids");
+    assert_eq!(cache.packed.len(), 2);
+    assert!(
+        cache.packed.probe_count() > 0,
+        "slot collision must fall back to packed.probe"
+    );
+}
+
+/// When `cache.packed` grows mid-batch (changing `mask`), earlier waiting
+/// pieces carry stale vacancies from the smaller table and must fall back
+/// through `VacancyState::Other` to re-probe the grown table accurately.
+#[test]
+fn waiting_batch_across_table_growth_reprobes_after_mask_change() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    assert_eq!(cache.packed.slots(), 64);
+
+    // Fill 47 of 64 slots (one below 64 * 3 / 4 = 48 fill bound), so the first
+    // insert in the batch fits at 64 slots and the second triggers `grow()`.
+    let share = cache.share;
+    for i in 0u32..47 {
+        let p = format!("f{i:03x}").into_bytes();
+        let k = ShortPieceKey::of(&p).expect("key");
+        assert!(cache.packed.insert(k, &[id("a")], share));
+    }
+    assert_eq!(cache.packed.slots(), 64);
+    assert_eq!(cache.packed.len(), 47);
+
+    let batch: [&[u8]; 6] = [b"xy", b"g01", b"g02", b"xy", b"g03", b"g01"];
+    let mut ids = vec![5];
+    cache.last_miss = 0;
+    for p in batch {
+        assert!(miss(&native, p, &mut ids, &mut cache));
+    }
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+
+    assert!(
+        cache.packed.slots() > 64,
+        "batch must have grown cache.packed mid-batch"
+    );
+    assert!(
+        cache.packed.probe_count() > 0,
+        "mask change mid-batch must force packed re-probe"
+    );
+    let mut expected = vec![5];
+    for p in batch {
+        if p == b"xy" {
+            expected.push(id("xy"));
+        } else {
+            for &byte in p {
+                let buf = [byte];
+                let s = std::str::from_utf8(&buf).expect("ascii");
+                expected.push(id(s));
+            }
+        }
+    }
+    assert_eq!(
+        ids, expected,
+        "every piece across mid-batch grow keeps exact ids"
+    );
+}
+
+/// [`run_fits`] must require an empty slot within eight slots on BOTH sides
+/// for its fast path: a run of [`PROBE_SLOTS`] - 1 taken slots on one side
+/// alone (with the opposite neighbor empty) must still be refused.
+#[test]
+fn run_fits_refuses_one_sided_full_run_when_other_side_is_empty() {
+    let slots = 4_096;
+    let mask = slots - 1;
+    let slot = 2_048;
+
+    // Right side has PROBE_SLOTS - 1 taken slots; left neighbor is empty.
+    let mut right_full = vec![0u8; slots];
+    for i in 1..PROBE_SLOTS {
+        right_full[slot + i] = 0x81;
+    }
+    assert!(
+        !run_fits(&right_full, mask, slot, PROBE_SLOTS),
+        "empty left neighbor must not accept a full run on the right"
+    );
+    right_full[slot + PROBE_SLOTS - 1] = 0;
+    assert!(run_fits(&right_full, mask, slot, PROBE_SLOTS));
+
+    // Left side has PROBE_SLOTS - 1 taken slots; right neighbor is empty.
+    let mut left_full = vec![0u8; slots];
+    for i in 1..PROBE_SLOTS {
+        left_full[slot - i] = 0x81;
+    }
+    assert!(
+        !run_fits(&left_full, mask, slot, PROBE_SLOTS),
+        "empty right neighbor must not accept a full run on the left"
+    );
+    left_full[slot - (PROBE_SLOTS - 1)] = 0;
+    assert!(run_fits(&left_full, mask, slot, PROBE_SLOTS));
 }
 
 /// The answers of one group that are not one id wait in the scratch list
@@ -5490,6 +5815,44 @@ fn a_thread_that_has_cleared_takes_what_the_threads_have_merged() {
     let mut kept = Vec::new();
     assert!(cache.packed.ids_into(key, &mut kept), "kept by the thread");
     assert_eq!(kept, [5, 6, 7]);
+    assert_eq!(cache.asked, 1);
+    assert_eq!(cache.of_use, 1);
+
+    // Next batch after the clear (`answered_clears == clears`): reaches the
+    // learned table through `VacancyState::Empty` -> seed miss -> `fresh_vacancy`
+    // without re-probing `cache.packed`.
+    let hit_key = ShortPieceKey::of(b"xqz").expect("hit key");
+    let miss_key = ShortPieceKey::of(b"ba").expect("miss key");
+    native.learned_pieces().learn(hit_key, &[8, 9]);
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xqz", &mut ids, &mut cache));
+    assert!(miss(&native, b"ba", &mut ids, &mut cache));
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [7, 8, 9, id("b"), id("a")]);
+    assert_eq!(
+        cache.packed.probe_count(),
+        0,
+        "post-clear learned batch takes Empty -> fresh_vacancy without re-probing packed"
+    );
+    assert_eq!(cache.packed.probed_inserts, 0);
+    assert_eq!(cache.asked, 3);
+    assert_eq!(cache.of_use, 2);
+    let mut hit_kept = Vec::new();
+    assert!(cache.packed.ids_into(hit_key, &mut hit_kept));
+    assert_eq!(hit_kept, [8, 9]);
+    let part = native
+        .learned_pieces()
+        .read(miss_key)
+        .expect("read lock released before learn");
+    let entry = part
+        .probe(miss_key)
+        .ok()
+        .expect("merged miss told to learned table");
+    let mut told = Vec::new();
+    part.append(entry, &mut told);
+    assert_eq!(told, [id("b"), id("a")]);
 }
 
 /// What a thread that has cleared has to merge it tells the learned table;
@@ -9665,18 +10028,21 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
     }
 }
 
-/// Which walks ask by the folded key read and compare, counted where they
-/// run (`ShortPieceKey::at_folded`, `Entry::holds`): over every shape, on
-/// an all-ASCII text and on one whose units go by blocks, each encoded
+/// Which byte-level walks in [`shapes()`] ask by the folded key read and
+/// compare, counted where they run (`ShortPieceKey::at_folded`,
+/// `ShortPieceKey::in_window`, `Entry::holds`): over every byte-level shape,
+/// on an all-ASCII text and on one whose units go by blocks, each encoded
 /// twice, with the thread's table as it grows and again past
-/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage` and the uncased block walk
-/// read by the folded form and, on a text they have encoded before,
+/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage`, the uncased block walk, and the
+/// chain walk read by the folded form and, on a text they have encoded before,
 /// compare by `Entry::holds`; the uncased walk that asks ahead reads by the
-/// folded form and compares by the masked compare; the cased block walk,
-/// the cased walk that asks ahead, the chain and every walk not tagged do
-/// neither. Every tagged walk is reached.
+/// folded form and compares by the masked compare; the cased block walk, the
+/// cased walk that asks ahead, and every untagged byte-level walk do neither
+/// (SentencePiece units are not in `shapes()`, and their untagged
+/// `tokenize_raw_piece` loop reads by `in_window` and compares by `lookup`).
+/// Every tagged walk is reached.
 #[test]
-fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
+fn which_walks_ask_by_the_folded_forms() {
     let mut state = 0x5C0F_E000_0000_0001u64;
     // Stretches of ASCII, so a unit is cut by blocks; not all ASCII, so
     // the lean scan does not take it.
@@ -9725,7 +10091,6 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
             (Walks::NONE, "a walk not tagged"),
             (Walks::CASED_BLOCKS, "the cased block walk"),
             (Walks::CASED_ASKED_AHEAD, "the cased walk that asks ahead"),
-            (Walks::CHAIN, "the chain"),
         ] {
             assert_eq!(
                 (counted.folded_reads[walk], counted.folded_compares[walk]),
@@ -9754,6 +10119,7 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
     for (walk, name) in [
         (Walks::SINGLE_STAGE, "encode_single_stage"),
         (Walks::UNCASED_BLOCKS, "the uncased block walk"),
+        (Walks::CHAIN, "the chain"),
     ] {
         assert!(
             total.folded_reads[walk] > 0 && again[walk] > 0,

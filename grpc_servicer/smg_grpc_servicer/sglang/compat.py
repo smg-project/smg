@@ -1,6 +1,7 @@
 """Adapt SGLang module moves and scheduler layouts at the engine boundary."""
 
 import importlib
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -244,3 +245,31 @@ def resolved_server_args(server_args: Any) -> Any:
     except ImportError:
         return server_args
     return resolved_view(server_args)
+
+
+def resolve_server_args(server_args: Any) -> None:
+    """Run SGLang's idempotent ``resolve_once()`` when present and not yet finished."""
+    if getattr(server_args, "_resolution_finished", False):
+        return
+    resolve_once = getattr(server_args, "resolve_once", None)
+    if callable(resolve_once):
+        resolve_once()
+
+
+def standin_kv_freed() -> bool:
+    """Only enable the ladder if a stand-in sender accepts an empty final chunk."""
+    try:
+        from sglang.srt.disaggregation.fake.conn import FakeKVSender
+
+        # The predicate needs no live transfer. Bind it once so a signature
+        # mismatch cannot shift last_chunk into the num_pages argument.
+        sender = FakeKVSender.__new__(FakeKVSender)
+        return sender.should_send_kv_chunk(0, True) is True
+    except (ImportError, AttributeError, TypeError) as error:
+        logging.getLogger(__name__).debug("SGLang stand-in KV probe unavailable: %r", error)
+        return False
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "SGLang stand-in KV probe failed, using minimal prefill warm-up", exc_info=True
+        )
+        return False

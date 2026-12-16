@@ -1,16 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use openai_protocol::{
-    model_card::ModelCard,
-    worker::{RuntimeType, WorkerType},
-};
-use smg_grpc_client::{
-    common_proto as common,
-    tokenspeed_scheduler::tokenspeed_proto::{
-        self as ts,
-        token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
-    },
-};
+use openai_protocol::{model_card::ModelCard, worker::WorkerType};
 use smg_worker::test_support::no_health_check;
 use wfaas::WorkflowInstanceId;
 
@@ -19,9 +9,7 @@ use crate::{
     app_context::testing::app_context_for_tests,
     config::RouterConfig,
     observability::logging::test_support::{test_subscriber, TestSubscriber},
-    routers::grpc::{
-        backend_client::BasicWorkerBuilder, multimodal::HubEnv, test_engine::serve_on_loopback,
-    },
+    routers::grpc::{backend_client::BasicWorkerBuilder, multimodal::HubEnv},
 };
 
 #[test]
@@ -494,13 +482,10 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
             ))
             .expect("register worker");
     }
-    let app_context = app_context(workers);
-    let workers = tokenizer_workers(&app_context.worker_registry, "m");
-    let error = fetch_tokenizer_from_worker(&app_context, workers, "t", "m", None)
+    let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
         .await
         .err()
-        .expect("no worker serves a tokenizer")
-        .to_string();
+        .expect("no worker serves a tokenizer");
     assert!(
         error.contains("from 2 ready or pending gRPC worker(s), first failure: "),
         "{error}"
@@ -598,9 +583,7 @@ async fn a_load_from_files_parses_off_the_runtime_thread() {
     factory::create_tokenizer_with_chat_template(source, None).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    load_from_source(source, None, None, ChatRenderer::Auto)
-        .await
-        .unwrap();
+    load_from_source(source, None, None).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -622,506 +605,11 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
-/// `--chat-renderer` reaches the tokenizer a load returns: a DeepSeek V4.1
-/// checkpoint that ships a chat template renders with its encoder under
-/// `auto` and through the template under `template`; `encoder` refuses a
-/// checkpoint the tokenizer has no encoder for. Each tokenizer is dropped
-/// before the next load, so no load is handed a shared one.
-#[tokio::test]
-async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
-    let dir = test_support::tokenizer_dir();
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        dir.path().join("chat_template.jinja"),
-        "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
-    )
-    .unwrap();
-    let source = dir.path().to_str().unwrap();
-    let render = |tokenizer: &Arc<dyn Tokenizer>| {
-        tokenizer
-            .apply_chat_template(
-                &[serde_json::json!({"role": "user", "content": "q"})],
-                llm_tokenizer::chat_template::ChatTemplateParams {
-                    add_generation_prompt: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-    };
-    {
-        let tokenizer = load_from_source(source, None, None, ChatRenderer::Auto)
-            .await
-            .unwrap();
-        assert!(render(&tokenizer).contains("Reasoning Effort: 75"));
-    }
-    {
-        let tokenizer = load_from_source(source, None, None, ChatRenderer::Template)
-            .await
-            .unwrap();
-        assert_eq!(render(&tokenizer), "[user]q");
-    }
-
-    let plain = test_support::tokenizer_dir();
-    let error = load_from_source(
-        plain.path().to_str().unwrap(),
-        None,
-        None,
-        ChatRenderer::Encoder,
-    )
-    .await
-    .err()
-    .expect("no encoder for this checkpoint");
-    assert!(error.to_string().contains("no prompt encoder"), "{error}");
-    // A refusal is a configuration error: typed, so the load can tell it
-    // from other failures (it stands when no worker serves the model or
-    // every worker's bundle is refused as well), and its message is what
-    // the step's retry rule refuses to retry.
-    assert!(error.is::<ChatRendererRefused>(), "{error:?}");
-    assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
-}
-
-/// A worker's bundle that `--chat-renderer` refuses fails as a local
-/// refusal does: the install hands the refusal back typed, and the load's
-/// failure is the refusal's own message, which the step does not retry. A
-/// worker failure of another kind names both attempts and is retried.
-#[tokio::test]
-async fn a_refusal_of_a_workers_bundle_is_not_retried() {
-    let dir = test_support::tokenizer_dir();
-    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
-    let bundle = bundle_of([("tokenizer.json", tokenizer)]);
-    let app_context = app_context_for_tests(
-        RouterConfig::builder()
-            .round_robin_policy()
-            .chat_renderer(ChatRenderer::Encoder)
-            .build_unchecked(),
-        Arc::new(WorkerRegistry::new()),
-    );
-    let refused = install_bundle(&app_context, "t", "m", bundle, None)
-        .await
-        .err()
-        .expect("no encoder for the bundle's checkpoint");
-    assert!(refused.is::<ChatRendererRefused>(), "{refused:?}");
-
-    let step_failure = |message: String| WorkflowError::StepFailed {
-        step_id: StepId::new("load_tokenizer"),
-        message,
-    };
-    let local = anyhow::anyhow!("no tokenizer at the source");
-    let message = fallback_failure(&local, refused);
-    assert!(
-        message.starts_with(ChatRendererRefused::PREFIX),
-        "{message}"
-    );
-    assert!(!LoadTokenizerStep.is_retryable(&step_failure(message)));
-
-    let message = fallback_failure(&local, anyhow::anyhow!("get_tokenizer failed"));
-    assert!(message.contains("no tokenizer at the source"), "{message}");
-    assert!(LoadTokenizerStep.is_retryable(&step_failure(message)));
-}
-
-/// A worker whose bundle `--chat-renderer` refuses does not stop the fetch:
-/// a worker exports the files it holds, so under `template` a bundle with no
-/// chat template is refused and the next worker's, which carries one,
-/// installs. Only when every worker's bundle is refused does the refusal
-/// come back, typed, and the step not retry it: a refusal beside a worker
-/// that failed otherwise stays retried, as a retry may reach that worker,
-/// and so does a fetch that failed with no refusal.
-#[tokio::test]
-async fn a_refused_workers_bundle_leaves_the_next_worker_to_try() {
-    let dir = test_support::tokenizer_dir();
-    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
-    let bare = || bundle_of([("tokenizer.json", tokenizer.clone())]);
-    let app_context = app_context_for_tests(
-        RouterConfig::builder()
-            .round_robin_policy()
-            .chat_renderer(ChatRenderer::Template)
-            .build_unchecked(),
-        Arc::new(WorkerRegistry::new()),
-    );
-    let install = |bundle: StreamBundle| {
-        let app_context = &app_context;
-        async move {
-            install_bundle(app_context, "t", "m", bundle, None)
-                .await
-                .map_err(WorkerFailure::Install)
-        }
-    };
-    let name = |_: &StreamBundle| "worker".to_string();
-    let step_failure = |message: String| WorkflowError::StepFailed {
-        step_id: StepId::new("load_tokenizer"),
-        message,
-    };
-    let local = anyhow::anyhow!("no tokenizer at the source");
-
-    let tokenizer = first_installed(
-        "m",
-        vec![bare(), templated_bundle(&tokenizer)],
-        name,
-        install,
-    )
-    .await
-    .expect("the second worker's bundle carries the template");
-    let entry_render = tokenizer
-        .apply_chat_template(
-            &[serde_json::json!({"role": "user", "content": "hi"})],
-            llm_tokenizer::chat_template::ChatTemplateParams::default(),
-        )
-        .unwrap();
-    assert_eq!(entry_render, "[hi]");
-
-    let refused = first_installed("m", vec![bare(), bare()], name, install)
-        .await
-        .err()
-        .expect("no worker's bundle carries a template");
-    assert!(refused.is::<ChatRendererRefused>(), "{refused:?}");
-    assert!(!LoadTokenizerStep.is_retryable(&step_failure(fallback_failure(&local, refused))));
-
-    let failed = first_installed("m", vec![bare()], name, |_| async {
-        Err(WorkerFailure::Fetch(
-            "worker w get_tokenizer failed".to_string(),
-        ))
-    })
-    .await
-    .err()
-    .expect("no worker answers");
-    assert!(!failed.is::<ChatRendererRefused>(), "{failed:?}");
-    assert!(LoadTokenizerStep.is_retryable(&step_failure(fallback_failure(&local, failed))));
-
-    // The first worker's bundle refused, the second worker unreachable.
-    let mut reached = false;
-    let failed = first_installed("m", vec![bare(), bare()], name, |bundle| {
-        let unreachable = std::mem::replace(&mut reached, true);
-        async move {
-            if unreachable {
-                return Err(WorkerFailure::Fetch(
-                    "worker w get_tokenizer failed".to_string(),
-                ));
-            }
-            install(bundle).await
-        }
-    })
-    .await
-    .err()
-    .expect("no worker's bundle installs");
-    assert!(!failed.is::<ChatRendererRefused>(), "{failed:?}");
-    assert!(
-        failed.to_string().contains("--chat-renderer template"),
-        "{failed}"
-    );
-    assert!(LoadTokenizerStep.is_retryable(&step_failure(fallback_failure(&local, failed))));
-}
-
-/// A local checkpoint `--chat-renderer` refuses does not stop the load
-/// while workers serve the model: a worker's bundle holds the files it has,
-/// so under `template` a local directory without a chat template gives way
-/// to a worker's bundle that carries one. When every worker's bundle is
-/// refused too, or no worker serves the model, the refusal comes back typed
-/// and the step does not retry it; beside a worker that failed otherwise
-/// the failure is retried, as a retry may reach that worker.
-#[tokio::test]
-async fn a_local_refusal_leaves_the_workers_bundles_to_try() {
-    let dir = test_support::tokenizer_dir();
-    let source = dir.path().to_str().unwrap();
-    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
-    let bare = || bundle_of([("tokenizer.json", tokenizer.clone())]);
-    let app_context = app_context_for_tests(
-        RouterConfig::builder()
-            .round_robin_policy()
-            .chat_renderer(ChatRenderer::Template)
-            .build_unchecked(),
-        Arc::new(WorkerRegistry::new()),
-    );
-    let install = |bundle: StreamBundle| {
-        let app_context = &app_context;
-        async move {
-            install_bundle(app_context, "t", "m", bundle, None)
-                .await
-                .map_err(WorkerFailure::Install)
-        }
-    };
-    let name = |_: &StreamBundle| "worker".to_string();
-    let refusal = || async {
-        let error = load_from_source(source, None, None, ChatRenderer::Template)
-            .await
-            .err()
-            .expect("no template in the local directory");
-        assert!(error.is::<ChatRendererRefused>(), "{error:?}");
-        error
-    };
-    let retried = |message: &str| {
-        LoadTokenizerStep.is_retryable(&WorkflowError::StepFailed {
-            step_id: StepId::new("load_tokenizer"),
-            message: message.to_string(),
-        })
-    };
-
-    let tokenizer = workers_after_local(
-        source,
-        refusal().await,
-        vec![templated_bundle(&tokenizer)],
-        |bundles| first_installed("m", bundles, name, install),
-    )
-    .await
-    .expect("the worker's bundle carries the template");
-    let rendered = tokenizer
-        .apply_chat_template(
-            &[serde_json::json!({"role": "user", "content": "hi"})],
-            llm_tokenizer::chat_template::ChatTemplateParams::default(),
-        )
-        .unwrap();
-    assert_eq!(rendered, "[hi]");
-
-    let refused = workers_after_local(source, refusal().await, vec![bare(), bare()], |bundles| {
-        first_installed("m", bundles, name, install)
-    })
-    .await
-    .err()
-    .expect("no bundle carries a template");
-    assert!(
-        refused.starts_with(ChatRendererRefused::PREFIX),
-        "{refused}"
-    );
-    assert!(!retried(&refused), "{refused}");
-
-    // A fetch that ran would fail as no worker serving the model does: a
-    // retried failure.
-    let alone = workers_after_local(
-        source,
-        refusal().await,
-        Vec::<StreamBundle>::new(),
-        |_| async { Err(anyhow::anyhow!("No ready or pending gRPC worker available")) },
-    )
-    .await
-    .err()
-    .expect("no worker serves the model");
-    assert!(alone.starts_with(ChatRendererRefused::PREFIX), "{alone}");
-    assert!(!retried(&alone), "{alone}");
-
-    let reached = &std::cell::Cell::new(false);
-    let failed = workers_after_local(
-        source,
-        refusal().await,
-        vec![bare(), bare()],
-        move |bundles| {
-            first_installed("m", bundles, name, move |bundle| {
-                let unreachable = reached.replace(true);
-                async move {
-                    if unreachable {
-                        return Err(WorkerFailure::Fetch(
-                            "worker w get_tokenizer failed".to_string(),
-                        ));
-                    }
-                    install(bundle).await
-                }
-            })
-        },
-    )
-    .await
-    .err()
-    .expect("no worker's bundle installs");
-    assert!(retried(&failed), "{failed}");
-}
-
-/// A bundle of `tokenizer` (a `tokenizer.json`'s text) beside a chat
-/// template that renders the first message's content in brackets.
-fn templated_bundle(tokenizer: &str) -> StreamBundle {
-    bundle_of([
-        ("tokenizer.json", tokenizer.to_string()),
-        (
-            "tokenizer_config.json",
-            serde_json::json!({"chat_template": "[{{ messages[0]['content'] }}]"}).to_string(),
-        ),
-    ])
-}
-
-/// A TokenSpeed engine whose tokenizer fetch hands back its bundle in one
-/// chunk; it answers no other call.
-struct BundleEngine(StreamBundle);
-
-type EngineStream<T> =
-    std::pin::Pin<Box<dyn futures::Stream<Item = Result<T, tonic::Status>> + Send>>;
-
-#[tonic::async_trait]
-impl TokenSpeedScheduler for BundleEngine {
-    type GenerateStream = EngineStream<ts::GenerateResponse>;
-    type SubscribeKvEventsStream = EngineStream<common::KvEventBatch>;
-    type GetTokenizerStream = EngineStream<common::GetTokenizerChunk>;
-
-    async fn generate(
-        &self,
-        _: tonic::Request<ts::GenerateRequest>,
-    ) -> Result<tonic::Response<Self::GenerateStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn health_check(
-        &self,
-        _: tonic::Request<ts::HealthCheckRequest>,
-    ) -> Result<tonic::Response<ts::HealthCheckResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn abort(
-        &self,
-        _: tonic::Request<ts::AbortRequest>,
-    ) -> Result<tonic::Response<ts::AbortResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn get_model_info(
-        &self,
-        _: tonic::Request<ts::GetModelInfoRequest>,
-    ) -> Result<tonic::Response<ts::GetModelInfoResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn get_server_info(
-        &self,
-        _: tonic::Request<ts::GetServerInfoRequest>,
-    ) -> Result<tonic::Response<ts::GetServerInfoResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn get_loads(
-        &self,
-        _: tonic::Request<ts::GetLoadsRequest>,
-    ) -> Result<tonic::Response<ts::GetLoadsResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn subscribe_kv_events(
-        &self,
-        _: tonic::Request<common::SubscribeKvEventsRequest>,
-    ) -> Result<tonic::Response<Self::SubscribeKvEventsStream>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn flush_cache(
-        &self,
-        _: tonic::Request<common::FlushCacheRequest>,
-    ) -> Result<tonic::Response<common::FlushCacheResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn start_profile(
-        &self,
-        _: tonic::Request<common::StartProfileRequest>,
-    ) -> Result<tonic::Response<common::ProfileResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn stop_profile(
-        &self,
-        _: tonic::Request<common::StopProfileRequest>,
-    ) -> Result<tonic::Response<common::ProfileResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("bundle engine"))
-    }
-
-    async fn get_tokenizer(
-        &self,
-        _: tonic::Request<common::GetTokenizerRequest>,
-    ) -> Result<tonic::Response<Self::GetTokenizerStream>, tonic::Status> {
-        let chunk = common::GetTokenizerChunk {
-            data: self.0.compressed_data.clone(),
-            sha256: self.0.sha256.clone(),
-        };
-        Ok(tonic::Response::new(Box::pin(futures::stream::iter([Ok(
-            chunk,
-        )]))))
-    }
-}
-
-/// The registration step itself, under `template`, for a local directory
-/// without a chat template: a ready gRPC worker of the model whose bundle
-/// carries one registers that bundle's tokenizer, which renders the
-/// template; with no worker serving the model the step fails with the
-/// typed refusal, which it does not retry.
-#[tokio::test]
-async fn a_local_refusal_registers_a_workers_bundle_with_a_template() {
-    let dir = test_support::tokenizer_dir();
-    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
-    let under_template = |workers: WorkerRegistry| {
-        app_context_for_tests(
-            RouterConfig::builder()
-                .round_robin_policy()
-                .chat_renderer(ChatRenderer::Template)
-                .build_unchecked(),
-            Arc::new(workers),
-        )
-    };
-
-    let (address, engine) = serve_on_loopback(tonic::transport::Server::builder().add_service(
-        TokenSpeedSchedulerServer::new(BundleEngine(templated_bundle(&tokenizer))),
-    ))
-    .await;
-    let workers = WorkerRegistry::new();
-    workers
-        .register(Arc::new(
-            BasicWorkerBuilder::new(format!("grpc://{address}"))
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .runtime_type(RuntimeType::TokenSpeed)
-                .model(ModelCard::new("m"))
-                .health_config(no_health_check())
-                .status(WorkerStatus::Ready)
-                .build(),
-        ))
-        .expect("register worker");
-    let entry = registered(&under_template(workers), request("m", dir.path())).await;
-    assert_eq!(rendered(&entry), "[hi]");
-    engine.abort();
-
-    let app_context = under_template(WorkerRegistry::new());
-    let mut context = WorkflowContext::new(
-        WorkflowInstanceId::new(),
-        create_tokenizer_workflow_data(request("m", dir.path()), Arc::clone(&app_context)),
-    );
-    let error = LoadTokenizerStep
-        .execute(&mut context)
-        .await
-        .expect_err("no worker serves the model");
-    assert!(
-        error.to_string().contains(ChatRendererRefused::PREFIX),
-        "{error}"
-    );
-    assert!(!LoadTokenizerStep.is_retryable(&error), "{error}");
-}
-
-/// `--chat-renderer encoder` refuses a Kimi-K2.5 checkpoint without a chat
-/// template at registration, as a configuration error: its encoder renders
+/// The architecture decides what a load renders with: a DeepSeek V4.1
+/// checkpoint that ships a chat template renders with its encoder, not
 /// through the template.
 #[tokio::test]
-async fn the_encoder_choice_refuses_a_kimi_k25_checkpoint_without_a_template() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
-    std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
-    )
-    .unwrap();
-    let error = load_from_source(
-        dir.path().to_str().unwrap(),
-        None,
-        None,
-        ChatRenderer::Encoder,
-    )
-    .await
-    .err()
-    .expect("no template to render with");
-    assert!(error.is::<ChatRendererRefused>(), "{error:?}");
-    assert!(error.to_string().contains("Kimi-K2.5"), "{error}");
-}
-
-/// Loads of one checkpoint under two `--chat-renderer` choices hold two
-/// tokenizers while the first is still held, each rendering as its own
-/// choice says; a load under the first choice again shares the first.
-#[tokio::test]
-async fn loads_of_one_checkpoint_under_two_chat_renderer_choices_hold_two_tokenizers() {
+async fn a_deepseek_v41_checkpoint_with_a_chat_template_loads_with_its_encoder() {
     let dir = test_support::tokenizer_dir();
     std::fs::write(
         dir.path().join("config.json"),
@@ -1133,33 +621,22 @@ async fn loads_of_one_checkpoint_under_two_chat_renderer_choices_hold_two_tokeni
         "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
     )
     .unwrap();
-    let source = dir.path().to_str().unwrap();
-    let render = |tokenizer: &Arc<dyn Tokenizer>| {
-        tokenizer
-            .apply_chat_template(
-                &[serde_json::json!({"role": "user", "content": "q"})],
-                llm_tokenizer::chat_template::ChatTemplateParams {
-                    add_generation_prompt: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-    };
-
-    let encoder = load_from_source(source, None, None, ChatRenderer::Auto)
+    let tokenizer = load_from_source(dir.path().to_str().unwrap(), None, None)
         .await
         .unwrap();
-    let template = load_from_source(source, None, None, ChatRenderer::Template)
-        .await
+    let rendered = tokenizer
+        .apply_chat_template(
+            &[serde_json::json!({"role": "user", "content": "q"})],
+            llm_tokenizer::chat_template::ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            },
+        )
         .unwrap();
-    assert!(!Arc::ptr_eq(&encoder, &template));
-    assert!(render(&encoder).contains("Reasoning Effort: 75"));
-    assert_eq!(render(&template), "[user]q");
-
-    let again = load_from_source(source, None, None, ChatRenderer::Auto)
-        .await
-        .unwrap();
-    assert!(Arc::ptr_eq(&encoder, &again));
+    assert!(
+        rendered.contains("Reasoning Effort: 75"),
+        "the V4.1 encoder renders the prompt: {rendered}"
+    );
 }
 
 /// A load that panics on the pool unwinds the step's task, as it did when
@@ -1174,7 +651,7 @@ async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
 /// did before: the hub is not asked for it.
 #[tokio::test]
 async fn a_path_that_is_not_there_fails_as_it_did_on_the_runtime() {
-    let error = load_from_source("/no/such/tokenizer", None, None, ChatRenderer::Auto)
+    let error = load_from_source("/no/such/tokenizer", None, None)
         .await
         .err()
         .expect("nothing stands at the path");
@@ -1519,12 +996,8 @@ async fn a_released_load_and_an_untrusted_load_of_one_directory_hold_two_tokeniz
     let dir = test_support::tokenizer_dir();
     let source = dir.path().to_str().unwrap();
 
-    let released = load_from_source(source, None, None, ChatRenderer::Auto)
-        .await
-        .unwrap();
-    let untrusted = load_from_source(source, None, Some(false), ChatRenderer::Auto)
-        .await
-        .unwrap();
+    let released = load_from_source(source, None, None).await.unwrap();
+    let untrusted = load_from_source(source, None, Some(false)).await.unwrap();
 
     assert!(!Arc::ptr_eq(&released, &untrusted));
 }

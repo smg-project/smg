@@ -58,6 +58,10 @@ impl EngineProtocol for TrtllmProtocol {
         TrtllmRequestType::Abort.to_frame()
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.rid)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.rid
     }
@@ -77,6 +81,13 @@ impl EngineProtocol for TrtllmProtocol {
         // Rank routing is by ZMQ identity: each shim dials in with its own
         // engine index and the connector picks one by load.
         None
+    }
+
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        request
+            .disaggregated
+            .as_ref()
+            .is_some_and(|params| params.request_type == "context_only")
     }
 
     fn validate(request: &Self::Request) -> Result<()> {
@@ -148,7 +159,7 @@ mod tests {
         protocol::{
             sglang::output::{BatchTokenIDSlimOutput, ControlReplySlim, MatchedStop},
             trtllm::request::TrtllmSamplingParams,
-            EngineLoad,
+            EngineLoad, EngineOutput,
         },
     };
 
@@ -322,5 +333,51 @@ mod tests {
             error.contains("`TrtllmGenerateReqInput` has 9 fields on the engine's side"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn context_only_disaggregated_requests_retain_kv_on_finish() {
+        use crate::protocol::trtllm::request::TrtllmDisaggregated;
+
+        let mut request = TrtllmGenerateReqInput::default();
+        assert!(!TrtllmProtocol::retains_kv_on_finish(&request));
+
+        request.disaggregated = Some(TrtllmDisaggregated {
+            request_type: "generation_only".to_string(),
+            ..TrtllmDisaggregated::default()
+        });
+        assert!(!TrtllmProtocol::retains_kv_on_finish(&request));
+
+        request.disaggregated = Some(TrtllmDisaggregated {
+            request_type: "context_only".to_string(),
+            ..TrtllmDisaggregated::default()
+        });
+        assert!(TrtllmProtocol::retains_kv_on_finish(&request));
+
+        // Rejected/aborted TensorRT-LLM `context_only` outputs finish
+        // abnormally and must not be classified as normal KV-pinning finishes.
+        let batch = BatchTokenIDSlimOutput {
+            rids: vec!["ok".into(), "rejected".into(), "err-status".into()],
+            output_ids: vec![vec![1], vec![], vec![]],
+            finished_reasons: vec!["stop".into(), "abort".into(), "stop".into()],
+            finished_messages: vec![None, Some("rejected".into()), None],
+            finished_matched: vec![None, None, None],
+            prompt_tokens: vec![4, 4, 4],
+            completion_tokens: vec![1, 0, 0],
+            cached_tokens: vec![0, 0, 0],
+            output_token_logprobs_val: vec![vec![], vec![], vec![]],
+            output_token_logprobs_idx: vec![vec![], vec![], vec![]],
+            engine_index: 0,
+            kv_used_tokens: 100,
+            kv_total_tokens: 200,
+            finished_status: vec![None, None, Some(400)],
+            ..Default::default()
+        };
+        let decoded =
+            TrtllmProtocol::decode_batch(&[Bytes::from(encode_msgpack(&batch).unwrap())], &())
+                .unwrap();
+        assert!(decoded.outputs[0].finished() && decoded.outputs[0].completed_normally());
+        assert!(decoded.outputs[1].finished() && !decoded.outputs[1].completed_normally());
+        assert!(decoded.outputs[2].finished() && !decoded.outputs[2].completed_normally());
     }
 }
