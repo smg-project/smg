@@ -1333,6 +1333,9 @@ struct RankSample {
     /// Verdict ordering starts over on a policy or term change. Width
     /// history in last_pushed_at still spans those changes.
     verdict_floor: Option<Instant>,
+    /// A placeholder must postdate the reply, even when the poll
+    /// borrowed request counts with an earlier measurement time.
+    poll_receipt: Option<Instant>,
     /// Most recent positive width by sample time. The floor may still be
     /// higher until a profiled poll retires the older evidence.
     explicit_width: Option<(usize, Instant)>,
@@ -1385,6 +1388,7 @@ impl RankSample {
             received: None,
             pushed_sample_at: None,
             last_pushed_at: self.last_pushed_at,
+            poll_receipt: Some(at).max(self.poll_receipt.filter(|_| self.belongs_to(version))),
             // Measured pushes are backdated by a transport margin.
             // Only a record predating the request even with that
             // allowance is unambiguously older than the poll.
@@ -1413,6 +1417,7 @@ impl RankSample {
     ) {
         // Retired telemetry may replace an excluded row, but an old
         // receipt cannot move this generation's verdict time backwards.
+        self.poll_receipt = self.poll_receipt.filter(|_| self.belongs_to(version));
         self.verdict_floor = Some(at).max(self.verdict_floor.filter(|_| self.belongs_to(version)));
         self.version = version;
         self.received = Some(received);
@@ -1861,12 +1866,12 @@ impl<G: Generation> WorkerMonitor<G> {
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         // Out-of-order pushes prove liveness but cannot replace a newer
         // push or vote down its veto. A cold placeholder must also postdate
-        // a live poll row, whose timestamp is the poll's receipt time.
+        // the receipt of the last live poll row.
         let superseded = !retired
             && slot.is_ok_and(|i| {
                 let sample = &file.samples[i];
                 let latest = if record.dp_rank_count() == Some(0) {
-                    report.loads[i].sampled_at.max(sample.verdict_floor)
+                    sample.poll_receipt.max(sample.verdict_floor)
                 } else {
                     sample.verdict_floor
                 };
@@ -2940,7 +2945,9 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
                     let vote = classic.judge_poll(worker, load, file.as_deref(), &merged, version);
-                    if let Some(file) = file.filter(|_| vote == Some(true) || merged.pushed > 0) {
+                    if let Some(file) = file.filter(|_| {
+                        vote == Some(true) || merged.pushed > 0 || merged.copied_pressure > 0
+                    }) {
                         file.note_vote(version, vote);
                     }
                 }

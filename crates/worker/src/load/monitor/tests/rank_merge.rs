@@ -1340,4 +1340,27 @@ async fn rank_width_a_departing_veto_allows_the_first_copied_clear() {
     );
     assert_eq!(clears.load(Ordering::Relaxed), before + 1);
     assert!(!w.is_overloaded());
+    let mut queued = PushedRecord::default().dp_rank_count(0);
+    queued.snapshot.num_waiting_uncached_tokens = 1;
+    monitor.apply_pushed_load(&w, 1, &queued, at(1025));
+    versioned_poll(&monitor, &w, at(1008), WorkerLoadResponse::default());
+    assert_eq!(clears.load(Ordering::Relaxed), before + 1);
+}
+
+#[tokio::test]
+async fn rank_width_copied_pressure_cannot_backdate_the_placeholder_cutoff() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.apply_pushed_load(&w, 1, &pushed(1).with_requests(1, 8), at(1010));
+    let mut poll = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    poll.loads[1].num_waiting_reqs = 8;
+    versioned_poll(&monitor, &w, at(1000), poll);
+    let mut cold = PushedRecord::default().dp_rank_count(0);
+    cold.age = Duration::from_millis(45);
+    monitor.apply_pushed_load(&w, 1, &cold, at(1070));
+    assert!(w.is_overloaded());
+    monitor.apply_pushed_load(&w, 1, &cold, at(1130));
+    assert!(!w.is_overloaded());
 }
