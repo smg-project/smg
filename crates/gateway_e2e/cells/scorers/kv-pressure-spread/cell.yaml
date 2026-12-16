@@ -1,0 +1,71 @@
+shows: Under kv-pressure with a spread of 0.3, a conversation stays on its worker at a KV spread of 0.2 and moves to the less loaded worker at 0.45.
+
+workers:
+  - name: a
+  - name: b
+
+# Mock workers send no cache events, so `prefix-affinity` reads the
+# gateway's record of the prompts it sent. A request's head names its
+# conversation. A worker's KV usage is the `token_usage` it states.
+script:
+  # Three conversations start on `a`, the one worker not busy.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 4 }
+  - send:
+      as: first
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - &head { role: system, content: "You answer the questions of conversation alpha ${n}." }
+          - &question
+            role: user
+            content: >-
+              A walking group plans a day on the coast path. They start at the harbour at
+              eight, walk north past the lighthouse and the old lifeboat station, and stop
+              for lunch at the village with the stone bridge. In the afternoon they follow
+              the cliff top to the bay, where a bus takes them back to the harbour. The
+              group has twelve walkers, two of them new to long walks, and one dog. Plan
+              the day hour by hour, and say where the group should rest.
+  # `a` is busy now and `b` idle. The workers use 0.5 and 0.3 of their KV
+  # caches: a spread of 0.2, under the limit, so affinity holds.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.5 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.3 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: second
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages:
+          - *head
+          - *question
+          - &answer { role: assistant, content: mock }
+          - &next { role: user, content: "Which rest stop has shelter if it rains?" }
+  # A spread of 0.45 is past the limit: affinity yields to load. No
+  # ceiling is written, so 0.75 alone would open no gate. The running
+  # count marks the new report.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.75 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 4 }
+  - send:
+      as: third
+      count: 3
+      body:
+        model: mock-model
+        max_tokens: 1
+        messages: [*head, *question, *answer, *next, *answer, { role: user, content: "How long is the walk to the bay?" }]
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 3 } }
+  # Least load alone would send these to `b`.
+  - answers: { of: second, status: 200, worker: { a: 3 } }
+  # Affinity that held past the gate would send these to `a`.
+  - answers: { of: third, status: 200, worker: { b: 3 } }
+  - received: { a: 6, b: 3 }

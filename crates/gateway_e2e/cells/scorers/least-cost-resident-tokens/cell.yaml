@@ -1,0 +1,22 @@
+shows: Under least-cost with the term load.resident_tokens alone, the gateway sends every request to the worker that reports fewer resident tokens.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Both report resident tokens: `a` far fewer, and the worse in every
+  # other field. Each states a running count an idle worker does not
+  # report, so its wait shows the gateway read its statement.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 4, token_usage: 0.9, num_resident_tokens: 1000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.1, num_resident_tokens: 50000 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 0 }
+  - send: { as: probe, count: 6 }
+
+expect:
+  # 1,000 against 50,000. Any other term would pick `b`.
+  - answers: { of: probe, status: 200, worker: { a: 6 } }
+  - received: { a: 6, b: 0 }

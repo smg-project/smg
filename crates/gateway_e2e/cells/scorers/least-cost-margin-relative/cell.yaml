@@ -1,0 +1,30 @@
+shows: Under least-cost with a relative margin of 0.5, or a bare margin of 2, workers queueing 4 and 5 tie and share the requests, and one queueing 7 takes none.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # Queues of 4, 5 and 7. Half the least cost is 2, so both margins
+  # reach 6: `b` ties with `a`, and `c` stands outside.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 4 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 5 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 7 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 5 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 7 }
+  - send: { as: relative, count: 20 }
+  - send: { as: bare, count: 20, headers: { x-margin: bare } }
+
+expect:
+  # With no margin `a` would take all twenty of each.
+  - answers: { of: relative, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
+  - answers: { of: bare, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: bare }
+      is: 20

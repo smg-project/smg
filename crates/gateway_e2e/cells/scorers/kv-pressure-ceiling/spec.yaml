@@ -1,0 +1,14 @@
+# Prefix affinity holds a conversation on the worker that served its
+# first turn until the KV gate opens; then least-load alone places it.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure: { ceiling: 0.8 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

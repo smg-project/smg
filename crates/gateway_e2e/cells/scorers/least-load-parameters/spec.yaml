@@ -1,0 +1,17 @@
+# The expected wait drains token work at 10,000 tokens a second and counts
+# a queued request whose tokens are not reported as 2,000. It outweighs
+# a least-cost stage of queue depth three to two.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-load: { default_throughput: 10000, mean_prefill_tokens: 2000, weight: 3 }
+      - least-cost:
+          weight: 2
+          terms: { load.queued: 1 }
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

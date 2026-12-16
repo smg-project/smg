@@ -1,0 +1,28 @@
+# Two profiles cost a row by its queue. `relative` ties the rows within
+# half the least cost of it; `bare`, a request carrying `x-margin: bare`,
+# within 2, the absolute margin a bare number writes.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-margin]
+profiles:
+  relative:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          margin: { relative: 0.5 }
+          unreported: missing-as-zero
+    pick: best
+  bare:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          margin: 2
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-margin, values: [bare] } }
+    profile: bare
+  - match: { model: "*" }
+    profile: relative

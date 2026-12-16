@@ -1,0 +1,13 @@
+# Cost is the running count a worker reports, and nothing else.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.running: 1 }
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

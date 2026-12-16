@@ -1,0 +1,21 @@
+shows: Under least-load with a KV-pressure weight of 0.5, a worker at 0.75 KV usage loses every request to one with a slightly longer queue.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # At 2,000 tokens a second, `a` waits 0.5 s for its queue plus
+  # 0.5 x 0.75 / 0.25, 2 s; `b` waits 1 s.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000, token_usage: 0.75 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 2000, token_usage: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 1 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 1 }
+  - send: { as: probe, count: 6 }
+
+expect:
+  # At the default weight of 0.15, `a` would wait 0.95 s and win.
+  - answers: { of: probe, status: 200, worker: { b: 6 } }
+  - received: { a: 0, b: 6 }

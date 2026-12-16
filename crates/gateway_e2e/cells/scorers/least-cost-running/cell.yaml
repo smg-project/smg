@@ -1,0 +1,21 @@
+shows: Under least-cost with the term load.running alone, the gateway sends every request to the worker that reports fewer running requests.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `a` runs one request against four on `b`, and is the worse in every
+  # other field.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 6, token_usage: 0.9, num_waiting_uncached_tokens: 9000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, token_usage: 0.1 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 6 }
+  - until:
+      report_read: { worker: b, running: 4, waiting: 0 }
+  - send: { as: probe, count: 6 }
+
+expect:
+  # A queue, KV or waiting-token term would pick `b`.
+  - answers: { of: probe, status: 200, worker: { a: 6 } }
+  - received: { a: 6, b: 0 }

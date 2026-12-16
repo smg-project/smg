@@ -1,0 +1,36 @@
+shows: Under least-cost with unreported over-least, a worker whose reports carry no waiting-token count ties the least reported cost with no request in flight, and loses with one.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+  - name: c
+
+script:
+  # `a` states its queue by depth alone. `b` costs 500 and `c` 800.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 500 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 800 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 3 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 2 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 2 }
+  # Nothing in flight on `a`: it costs 500, and ties with `b`.
+  - send: { as: idle, count: 20 }
+  # 6,000 passes: this request stays in flight on `a`, which now costs
+  # 1,500, above `c` too.
+  - send:
+      as: long
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send: { as: busy, count: 6 }
+
+expect:
+  # Counted as zero, `a` would take every request of both sends.
+  - answers: { of: idle, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
+  - answers: { of: busy, status: 200, worker: { b: 6 } }
+  - received: { a: { min: 2 }, b: { min: 7 }, c: 0 }

@@ -1,0 +1,20 @@
+shows: Under least-cost with the term load.waiting_uncached_tokens alone, the gateway sends every request to the worker with fewer uncached tokens waiting, though its queue is longer.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Six short prompts wait on `a`, one long prompt on `b`.
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 6, num_waiting_uncached_tokens: 600, token_usage: 0.9 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 9000, token_usage: 0.1 } }
+  - until:
+      report_read: { worker: a, running: 3, waiting: 6 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 1 }
+  - send: { as: probe, count: 6 }
+
+expect:
+  # 600 tokens against 9,000. The queue depth would pick `b`.
+  - answers: { of: probe, status: 200, worker: { a: 6 } }
+  - received: { a: 6, b: 0 }

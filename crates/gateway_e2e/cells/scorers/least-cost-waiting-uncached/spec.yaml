@@ -1,0 +1,13 @@
+# Cost is the uncached prompt tokens waiting in a worker's queue.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.waiting_uncached_tokens: 1 }
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

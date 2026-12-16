@@ -1,0 +1,14 @@
+# The expected wait prices KV pressure at 0.5 seconds for each unit of
+# `k / (1 - k)`, where `k` is a worker's share of its KV cache in use. A
+# mean prefill of one token keeps the credit the gateway gives its own
+# sends until the next report, at that mean, from moving the pick.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-load: { kv_pressure_weight: 0.5, mean_prefill_tokens: 1 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

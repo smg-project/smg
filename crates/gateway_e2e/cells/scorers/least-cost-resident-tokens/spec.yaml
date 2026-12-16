@@ -1,0 +1,13 @@
+# Cost is the tokens a worker reports resident in its KV cache.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - least-cost:
+          terms: { load.resident_tokens: 1 }
+          unreported: missing-as-zero
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

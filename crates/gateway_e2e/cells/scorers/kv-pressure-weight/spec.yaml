@@ -1,0 +1,15 @@
+# Prefix affinity holds a conversation on the worker that served its
+# first turn until the KV gate opens; then least-load alone places it.
+# The gate's stage orders nothing, so its weight of 50 moves no pick.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - kv-pressure: { weight: 50, ceiling: 0.8 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
