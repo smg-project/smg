@@ -20,11 +20,11 @@
 //! (no tokens); nothing is kept per relayed batch.
 //!
 //! A snapshot is one pass over the entries that clones the per-block `Arc`s.
-//! The relay cuts it ([`LiveState::begin_snapshot`]) under its lock together
+//! The relay cuts it (`LiveState::begin_snapshot`) under its lock together
 //! with the sequence the state is current through, so the cut is atomic:
 //! every batch up to that sequence is in it and every later one reaches the
 //! subscriber through the live channel afterwards. The pass itself runs in
-//! steps ([`LiveState::copy_snapshot`]), each a short hold of the lock; a
+//! steps (`LiveState::copy_snapshot`), each a short hold of the lock; a
 //! slot changed before a step reaches it is copied as it stood at the cut,
 //! so the copy is exactly the state at the cut. Everything else, the
 //! parent-first order, the run merging and the batch protos, happens outside
@@ -517,7 +517,7 @@ impl LiveState {
 
     /// The live set as it stands: the per-block records shared, nothing
     /// copied. One pass over the entries in one go; the relay copies in
-    /// steps ([`Self::begin_snapshot`]).
+    /// steps (`LiveState::begin_snapshot`).
     pub fn snapshot(&self) -> Snapshot {
         let ranks = self
             .ranks
@@ -681,6 +681,12 @@ pub(crate) struct Retired {
 
 /// A snapshot cut by [`LiveState::begin_snapshot`] and being copied in
 /// steps.
+///
+/// It must end either with [`LiveState::copy_snapshot`] saying it is
+/// complete or with [`LiveState::abandon_snapshot`]: one simply dropped
+/// leaves its copy logs in the state for good, so the state keeps saving
+/// every slot changed below the cut and holding every rank cleared since.
+#[must_use = "finish it through `LiveState::copy_snapshot` or release it with `LiveState::abandon_snapshot`"]
 pub(crate) struct SnapshotCopy {
     id: u64,
     /// Per rank holding blocks at the cut, in rank order: what is copied.
