@@ -2745,8 +2745,9 @@ impl Relaying<'_> {
 /// - an end marker on a page under the mark: nothing was dropped, the replay
 ///   is complete (a page at the mark or over it may have lost its tail before
 ///   a late end marker got in, so the next page confirms it);
-/// - `until` reached, or passed by a buffer that rolled past it (a gap's end:
-///   what lies past it the live socket brings);
+/// - `until` reached, or a page whose first batch is already past it (the
+///   buffer rolled past the rest of the range; a gap's end: what lies past it
+///   the live socket brings);
 /// - a page that brings nothing, a page that fails after the first, the page
 ///   bound or the time budget ([`REPLAY_BUDGET_TIMEOUTS`] times `timeout`,
 ///   over every connect, send and receive of every page): incomplete.
@@ -2888,8 +2889,10 @@ impl<'a> Replay<'a> {
 enum PageEnd {
     /// The engine's end marker.
     Marker,
-    /// A batch at the range's end, or the first past it (the buffer rolled
-    /// past the rest of the range): what lies past it is the live socket's.
+    /// A batch at the range's end, or a page whose first batch is already
+    /// past it (the buffer rolled past the rest of the range): what lies past
+    /// it is the live socket's. A later batch past it is a mid-burst skip
+    /// (`Open`).
     Until,
     /// Silence, a skip ahead mid-burst, or the deadline: the page may be cut.
     Open,
@@ -2898,10 +2901,11 @@ enum PageEnd {
 /// One replay request on a fresh DEALER (so a page's stragglers never mix
 /// into the next): the batches from `from` while they come consecutively,
 /// and how the page ended. The first batch may start past
-/// `from` (the buffer rolled past it); a later one that skips ahead is the
-/// high-water mark dropping mid-burst, and ends the page before it. The first
-/// reply may take `timeout`; after it, `idle` of silence ends the page. The
-/// page also ends at the batch that reaches `until` and at `deadline`, which
+/// `from` (the buffer rolled past it); a later one that skips ahead, past
+/// `until` or not, is the high-water mark dropping mid-burst, and ends the
+/// page before it. The first reply may take `timeout`; after it, `idle` of
+/// silence ends the page. The page also ends at the batch that reaches
+/// `until`, at a first batch already past `until`, and at `deadline`, which
 /// bounds the connect, the send and every receive.
 async fn replay_page(
     endpoint: &str,
