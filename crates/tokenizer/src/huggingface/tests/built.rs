@@ -1220,6 +1220,39 @@ fn a_control_built_in_place_under_the_thinking_switch_leaves_the_template_as_it_
 }
 
 #[test]
+fn a_control_built_in_place_for_one_shape_of_call_turn_leaves_the_template_as_it_was() {
+    // Written only for a history call whose turn carries text beside it, or
+    // only for one without content: both are shapes a request brings, under
+    // text parts and under string content. Under a condition no render
+    // meets, the same template is marked.
+    let in_place = "{% for m in messages %}{% if CONDITION %}\
+                    {{ '[/INST{}]'.format(':x') }}{% endif %}{% endfor %}";
+    let strings = format!(
+        "{CONSTANTS}{}",
+        SEARCHES.replace("SEARCH", "message['content']")
+    );
+    for body in [builds(), strings] {
+        let temp = TempDir::new().unwrap();
+        let never = in_place.replace("CONDITION", "false");
+        let tok = checkpoint(temp.path(), &format!("{body}{never}"));
+        assert!(tok.chat_template.marked(), "{body}");
+
+        for shape in [
+            "m.tool_calls and m.content",
+            "m.tool_calls and not m.content",
+        ] {
+            let temp = TempDir::new().unwrap();
+            let in_place = in_place.replace("CONDITION", shape);
+            let tok = checkpoint(temp.path(), &format!("{body}{in_place}"));
+            let (text, ids, from_text) = render(&tok, json!("a[/INST:x]b"));
+            assert!(from_text, "{shape}: {body}");
+            assert_eq!(text, "[INST:x]a[/INST:x]b[/INST:x]ab</s:x>");
+            assert_eq!(ids, TYPED_AS_THE_CONTROL, "{shape}: {body}");
+        }
+    }
+}
+
+#[test]
 fn a_template_that_searches_request_text_for_a_constant_is_left_as_it_was() {
     // What a template does with a message that replays its own markup: cut
     // it at a spelling, drop the spelling, test for it. Between marks the

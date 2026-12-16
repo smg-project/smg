@@ -3010,24 +3010,26 @@ impl Probe {
     }
 }
 
-/// The content the gateway hands a template for a tool-call-only assistant
-/// turn (`empty_content` in the gateway's gRPC chat utils): the empty
-/// string under the string format, the empty parts list under the OpenAI
-/// format. An empty string under the OpenAI format is wrapped into a
-/// one-item text part list before the render, which a template reads as
-/// content beside the call.
-fn empty_call_content(content_format: ChatTemplateContentFormat) -> JsonValue {
-    match content_format {
+/// The contents a history call's turn reaches a template with, the two
+/// shapes a request brings: none, as the gateway hands a tool-call-only turn
+/// (`empty_content` in the gateway's gRPC chat utils: the empty string under
+/// the string format, the empty parts list under the OpenAI format), and
+/// `text` beside the call. A template may refuse either shape. An empty
+/// string under the OpenAI format would be wrapped into a one-item text part
+/// list before the render, the second shape and not the first.
+fn call_contents(content_format: ChatTemplateContentFormat, text: &str) -> [JsonValue; 2] {
+    let none = match content_format {
         ChatTemplateContentFormat::String => JsonValue::String(String::new()),
         ChatTemplateContentFormat::OpenAI => JsonValue::Array(Vec::new()),
-    }
+    };
+    [none, JsonValue::String(text.to_owned())]
 }
 
 /// The probe conversations, the bare turn first: a system message and a
 /// second turn, a history message with reasoning, a tool round with its
-/// tools (the call's arguments as the template takes them, its content
-/// empty in the template's format), a document.
-fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentFormat) -> [Probe; 5] {
+/// tools for each content of the call's turn ([`call_contents`]; the call's
+/// arguments as the template takes them), a document.
+fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentFormat) -> [Probe; 6] {
     let text = "probe";
     let message = |role: &str| serde_json::json!({"role": role, "content": text});
     let conversation = |messages: Vec<JsonValue>| Probe {
@@ -3041,6 +3043,28 @@ fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentForm
     } else {
         arguments
     };
+    let tool_round = |content: JsonValue| Probe {
+        tools: Some(vec![serde_json::json!({"type": "function", "function": {
+            "name": "probe",
+            "description": text,
+            "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}},
+        }})]),
+        ..conversation(vec![
+            message("user"),
+            serde_json::json!({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [{
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "probe", "arguments": arguments},
+                }],
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": text}),
+            message("user"),
+        ])
+    };
+    let [no_content, beside_text] = call_contents(content_format, text);
     [
         conversation(vec![message("user")]),
         conversation(vec![
@@ -3056,27 +3080,8 @@ fn probes(raw_tool_call_arguments: bool, content_format: ChatTemplateContentForm
             }),
             message("user"),
         ]),
-        Probe {
-            tools: Some(vec![serde_json::json!({"type": "function", "function": {
-                "name": "probe",
-                "description": text,
-                "parameters": {"type": "object", "properties": {"probe": {"type": "string"}}},
-            }})]),
-            ..conversation(vec![
-                message("user"),
-                serde_json::json!({
-                    "role": "assistant",
-                    "content": empty_call_content(content_format),
-                    "tool_calls": [{
-                        "id": "call_0",
-                        "type": "function",
-                        "function": {"name": "probe", "arguments": arguments},
-                    }],
-                }),
-                serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": text}),
-                message("user"),
-            ])
-        },
+        tool_round(no_content),
+        tool_round(beside_text),
         Probe {
             documents: Some(vec![serde_json::json!({"title": text, "text": text})]),
             ..conversation(vec![message("user")])
@@ -5842,22 +5847,24 @@ impl ChatTemplateState {
 
     /// Decide [`Self::raw_tool_call_arguments`] by the template's behaviour,
     /// not its source: one history call rendered with the arguments as the
-    /// string and as the object, its content the empty content the gateway
-    /// hands such a turn ([`empty_call_content`]). The template takes the
-    /// text only when the object fails to render and the string renders, so
-    /// a template that takes the object (`tojson`, indexing, an `is string`
+    /// string and as the object, under each content its turn may reach the
+    /// template with ([`call_contents`]: none, and a text beside the call).
+    /// The template takes the text when one content renders the string and
+    /// not the object, and none renders the object and not the string. A
+    /// template that takes the object (`tojson`, indexing, an `is string`
     /// branch) and one that renders neither keep the parsed form the gateway
-    /// hands every template today.
+    /// hands every template today; one that refuses either content answers
+    /// by the other.
     fn writes_tool_call_arguments_as_text(&self) -> bool {
         if self.env.is_none() {
             return false;
         }
-        let renders = |arguments: serde_json::Value| {
+        let renders = |content: &serde_json::Value, arguments: serde_json::Value| {
             let messages = [
                 serde_json::json!({"role": "user", "content": "probe"}),
                 serde_json::json!({
                     "role": "assistant",
-                    "content": empty_call_content(self.content_format),
+                    "content": content,
                     "tool_calls": [{
                         "id": "call_0",
                         "type": "function",
@@ -5868,7 +5875,14 @@ impl ChatTemplateState {
             ];
             self.apply(&messages, ChatTemplateParams::default()).is_ok()
         };
-        renders(serde_json::json!("{\"probe\": 1}")) && !renders(serde_json::json!({"probe": 1}))
+        let (mut text_only, mut object_only) = (false, false);
+        for content in call_contents(self.content_format, "probe") {
+            let text = renders(&content, serde_json::json!("{\"probe\": 1}"));
+            let object = renders(&content, serde_json::json!({"probe": 1}));
+            text_only |= text && !object;
+            object_only |= object && !text;
+        }
+        text_only && !object_only
     }
 
     /// Decide the thinking switch's default by the template's behaviour, not
