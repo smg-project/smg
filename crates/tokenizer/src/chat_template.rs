@@ -888,6 +888,18 @@ impl ThinkDetector {
     }
 }
 
+/// Which of a request's kwargs set the thinking switch the gateway reads (see
+/// `ChatTemplateState::kwargs_switch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchFrom {
+    /// A `thinking_mode` of `"thinking"` or `"chat"`.
+    ModeWord,
+    /// The boolean under the key.
+    Key,
+    /// The boolean under the key's alias.
+    Alias,
+}
+
 /// The thinking switch a template's renders show (see
 /// [`ChatTemplateState::rendered_thinking_key`]).
 struct RenderedKey {
@@ -4985,15 +4997,17 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
-        // The alias this template reads that the kwargs set: the switch came
-        // from it where the key is not given.
-        let alias_read = self.alias.filter(|alias| {
-            params
-                .template_kwargs
-                .is_some_and(|kwargs| kwargs.contains_key(alias.as_kwarg()))
-        });
-        self.template_for(&params)
-            .render_with_continuation(messages, params, switch, alias_read)
+        // The alias whose boolean set the switch: not one that is null or no
+        // boolean, nor one a mode word or the key outranks.
+        let alias_read = switch
+            .filter(|(_, from)| *from == SwitchFrom::Alias)
+            .and(self.alias);
+        self.template_for(&params).render_with_continuation(
+            messages,
+            params,
+            switch.map(|(thinking, _)| thinking),
+            alias_read,
+        )
     }
 
     /// The template a request renders through (see
@@ -5046,7 +5060,7 @@ impl ChatTemplateState {
     /// Render through this template; `switch` is the thinking switch the
     /// request's kwargs set as the gateway reads them, under the answers of
     /// the template the request was prepared by (see [`Self::kwargs_switch`]),
-    /// and `alias_read` the alias of that template's key the kwargs set.
+    /// and `alias_read` the alias of that template's key whose boolean set it.
     fn render_with_continuation(
         &self,
         mut messages: Cow<'_, [serde_json::Value]>,
@@ -5755,9 +5769,12 @@ impl ChatTemplateState {
     /// The thinking switch a request's kwargs set, read as the gateway reads
     /// it under this template's answers: a `thinking_mode` of `"thinking"`
     /// or `"chat"` where the template takes those words, else the boolean
-    /// under its key, else the boolean under the key's alias.
-    /// `None` where the kwargs set none, or the key takes words.
-    fn kwargs_switch(&self, kwargs: Option<&HashMap<String, serde_json::Value>>) -> Option<bool> {
+    /// under its key, else the boolean under the key's alias, with which of
+    /// them set it. `None` where the kwargs set none, or the key takes words.
+    fn kwargs_switch(
+        &self,
+        kwargs: Option<&HashMap<String, serde_json::Value>>,
+    ) -> Option<(bool, SwitchFrom)> {
         let kwargs = kwargs?;
         let boolean = |name: &str| kwargs.get(name).and_then(serde_json::Value::as_bool);
         let words = self
@@ -5767,10 +5784,16 @@ impl ChatTemplateState {
                 "chat" => Some(false),
                 _ => None,
             })
-            .flatten();
+            .flatten()
+            .map(|thinking| (thinking, SwitchFrom::ModeWord));
         words.or_else(|| match self.thinking_key_name? {
             key @ (ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking) => {
-                boolean(key.as_kwarg()).or_else(|| boolean(self.alias?.as_kwarg()))
+                boolean(key.as_kwarg())
+                    .map(|thinking| (thinking, SwitchFrom::Key))
+                    .or_else(|| {
+                        boolean(self.alias?.as_kwarg())
+                            .map(|thinking| (thinking, SwitchFrom::Alias))
+                    })
             }
             ThinkingKeyName::ReasoningEffort | ThinkingKeyName::ThinkingMode => None,
         })
@@ -5875,10 +5898,12 @@ impl ChatTemplateState {
 
     /// Decide the thinking switch's default by the template's behaviour, not
     /// its source: one bare user turn with the generation prompt, rendered
-    /// with the switch absent, on and off, at one instant (a template may
-    /// write the time). The absent render is the default:
+    /// with the switch absent, and with its key on and off, at one instant (a
+    /// template may write the time). The absent render is the default:
     /// on where it equals the on render alone, off where it equals the off
-    /// render alone. `None` where the renders do not say, and the text
+    /// render alone; where the key's renders do not say, the alias's on and
+    /// off renders are asked the same (an alias with prompts of its own may
+    /// render the absent prompt). `None` where the renders do not say, and the text
     /// matcher's answer stands ([`detect_thinking_toggle`]): a template with
     /// no switch, a bare turn that does not render, a switch that moves
     /// nothing on a bare turn, an absent render that is a prompt of its own.
@@ -5888,9 +5913,10 @@ impl ChatTemplateState {
         // One instant for the three renders: a template that writes the time
         // (`strftime_now`) must not tell them apart by the clock alone.
         let now = render_instant();
-        let render = |thinking: Option<bool>| {
-            let kwargs = thinking
-                .map(|thinking| HashMap::from([(key.as_kwarg().to_string(), key.value(thinking))]));
+        let render = |thinking: Option<(ThinkingKeyName, bool)>| {
+            let kwargs = thinking.map(|(name, thinking)| {
+                HashMap::from([(name.as_kwarg().to_string(), name.value(thinking))])
+            });
             let params = ChatTemplateParams {
                 add_generation_prompt: true,
                 template_kwargs: kwargs.as_ref(),
@@ -5899,12 +5925,18 @@ impl ChatTemplateState {
             };
             self.apply(&messages, params).ok()
         };
-        let (absent, on, off) = (render(None)?, render(Some(true))?, render(Some(false))?);
-        match (absent == on, absent == off) {
-            (true, false) => Some(ThinkingToggle::DefaultOn),
-            (false, true) => Some(ThinkingToggle::DefaultOff),
-            _ => None,
+        let absent = render(None)?;
+        // The key's renders, then the alias's where the key's do not say (an
+        // alias with prompts of its own may render the absent prompt).
+        for name in iter::once(key).chain(self.alias) {
+            let (on, off) = (render(Some((name, true)))?, render(Some((name, false)))?);
+            match (absent == on, absent == off) {
+                (true, false) => return Some(ThinkingToggle::DefaultOn),
+                (false, true) => return Some(ThinkingToggle::DefaultOff),
+                _ => {}
+            }
         }
+        None
     }
 
     /// Decide the thinking switch's key by the template's behaviour, as
@@ -5917,7 +5949,8 @@ impl ChatTemplateState {
     ///   key is the one whose value a render with both given follows. The
     ///   other is its alias, read where the key is not given, in either order
     ///   (`enable_thinking` beside DeepSeek-V4.1's `thinking`, `thinking` beside
-    ///   the `enable_thinking` of `enable_thinking | default(thinking)`).
+    ///   the `enable_thinking` of `enable_thinking | default(thinking)`), unless
+    ///   a value of it renders the key's opposite prompt.
     /// - A tri-state text answer (`thinking_mode`) stands where
     ///   `"enabled"` and `"disabled"` render apart, or no boolean switches;
     ///   otherwise the boolean is the key (DeepSeek-V4.1's templates refuse
@@ -5972,6 +6005,11 @@ impl ChatTemplateState {
         }
         let (key, alias, (on, off)) = match (thinking, enable_thinking) {
             (Some(by_thinking), Some(by_enable)) => {
+                // The other boolean is no alias where a value of it renders the
+                // key's opposite prompt: off would render the key's on prompt.
+                let agrees = |key: &(String, String), other: &(String, String)| {
+                    other.0 != key.1 && other.1 != key.0
+                };
                 let both = |thinking: bool| {
                     render(&[
                         ("thinking", thinking.into()),
@@ -5984,7 +6022,7 @@ impl ChatTemplateState {
                 {
                     (
                         ThinkingKeyName::Thinking,
-                        Some(ThinkingKeyName::EnableThinking),
+                        agrees(&by_thinking, &by_enable).then_some(ThinkingKeyName::EnableThinking),
                         by_thinking,
                     )
                 } else if on_off.as_ref() == Some(&by_enable.1)
@@ -5992,7 +6030,7 @@ impl ChatTemplateState {
                 {
                     (
                         ThinkingKeyName::EnableThinking,
-                        Some(ThinkingKeyName::Thinking),
+                        agrees(&by_enable, &by_thinking).then_some(ThinkingKeyName::Thinking),
                         by_enable,
                     )
                 } else {
@@ -6035,10 +6073,79 @@ impl ChatTemplateState {
             }
             self.alias = rendered.alias;
             self.thinking_mode_words = rendered.thinking_mode_words;
+        } else if matches!(
+            self.thinking_key_name,
+            Some(ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking)
+        ) && self.renders_no_boolean_switch()
+        {
+            // The key still takes a request's preference (it may shape the
+            // history), but the generation prompt does not follow it: the
+            // parser starts where the prefill leaves the model.
+            self.thinking_toggle = ThinkingToggle::None;
         }
         if let Some(default) = self.rendered_thinking_default() {
             self.thinking_toggle = default;
         }
+        // The source walk can miss a `<think>` the prompt writes; one the
+        // render shows open is open.
+        self.prefill_opens_think_block |= self.rendered_prefill_opens_think_block();
+    }
+
+    /// Whether no request value of the boolean switch the text names moves
+    /// the generation prompt: one bare user turn with the generation prompt,
+    /// rendered with neither boolean and with each of `thinking` and
+    /// `enable_thinking` on and off, renders one prompt. A template that names
+    /// the switch only to overwrite it at its root (Llama 3.3 Nemotron Super
+    /// v1.5's), as a field of a history message (LFM2.5's), as a namespace it
+    /// sets from the messages' text (Nemotron Nano v2's), or to shape the
+    /// history alone has none a request can set for the prompt's end. `false`
+    /// where a render fails: the renders do not say.
+    fn renders_no_boolean_switch(&self) -> bool {
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        // One instant for every render, as in `rendered_thinking_default`.
+        let now = render_instant();
+        let render = |switch: Option<(&str, bool)>| {
+            let kwargs = switch.map(|(name, value)| {
+                HashMap::from([(name.to_string(), serde_json::Value::Bool(value))])
+            });
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: kwargs.as_ref(),
+                now: Some(now),
+                ..Default::default()
+            };
+            self.apply(&messages, params).ok()
+        };
+        let Some(absent) = render(None) else {
+            return false;
+        };
+        ["thinking", "enable_thinking"].into_iter().all(|name| {
+            [true, false]
+                .into_iter()
+                .all(|value| render(Some((name, value))).is_some_and(|prompt| prompt == absent))
+        })
+    }
+
+    /// Whether the generation prompt of one bare user turn, as the template
+    /// renders it with no thinking kwargs, leaves a `<think>` block open: the
+    /// text after the turn, read by the source walk's own text test. It
+    /// catches what the walk of the source misses: a `<think>` built by
+    /// concatenation (MiniMax M2's `']~b]ai' ~ '\n' ~ '<think>' ~ '\n'`), or
+    /// written outside the `add_generation_prompt` branch (ERNIE 4.5
+    /// Thinking's). `false` where the turn does not render or its text is not
+    /// found.
+    fn rendered_prefill_opens_think_block(&self) -> bool {
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            now: Some(render_instant()),
+            ..Default::default()
+        };
+        self.apply(&messages, params).ok().is_some_and(|prompt| {
+            prompt.rfind("probe").is_some_and(|at| {
+                ThinkDetector::think_block_open_after_text(&prompt[at + "probe".len()..], false)
+            })
+        })
     }
 }
 

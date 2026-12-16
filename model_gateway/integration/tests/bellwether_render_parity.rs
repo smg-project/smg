@@ -440,9 +440,34 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
 /// [`thinking_switch`]). Keys take the forms of [`Listed`] with `thinking` in the place of
 /// `render`: `<slug>/thinking/<request>` names one request of one model, `<slug>/thinking/*`
 /// every request of a model, and `*/thinking/<request>` one request of every model. An unlisted
-/// disagreement, an entry that covers none of a request that rendered, and an entry of a loaded
-/// model that covers no request asked fail the run (see [`Report::thinking_failures`]).
-const KNOWN_THINKING_DIFFERENCES: &[(&str, &str)] = &[];
+/// disagreement, an entry no disagreement counts for while it covers a request that rendered,
+/// and an entry of a loaded model that covers no request asked fail the run (see
+/// [`Report::thinking_failures`]).
+const KNOWN_THINKING_DIFFERENCES: &[(&str, &str)] = &[
+    (
+        "baichuan-m2-32b/thinking/*",
+        "the template's `thinking_mode` takes `on` and `off` and renders MiniMax M3's `enabled` \
+         and `disabled`, the words the gateway's tri-state switch writes and reads, as an absent \
+         switch, so the gateway reads a switch no request it makes moves",
+    ),
+    (
+        "k2-v2-instruct/thinking/*",
+        "the template's default `medium` effort opens `<think_fast>`, a think block this \
+         check's `<think>` test does not read, and the switch is on as the source's `high` \
+         branch (`<think>`) reads it, so the model starts inside the block it is in",
+    ),
+    (
+        "kanana-2-3b-instruct/thinking/*",
+        "the template's `thinking_mode` takes `no_think` (its default, an empty thought) and \
+         `auto`, and opens the thought for any other word, MiniMax M3's `disabled` included, \
+         while the gateway's tri-state switch writes and reads M3's words",
+    ),
+    (
+        "qwen3.8-2.4t-a95b/thinking/enable_thinking-off",
+        "the template refuses `enable_thinking: false` (\"Disabling thinking is not \
+         supported\"), so the gateway answers that request with the template's error",
+    ),
+];
 /// List tokenizer load failures with their cause and tracking reference. An unlisted failure
 /// or a listed model whose tokenizer loads fails the run.
 const KNOWN_UNLOADED: &[(&str, &str)] = &[
