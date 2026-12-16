@@ -11,7 +11,7 @@ use std::{
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use smg_grand_central::engine::FixedFacts;
 use smg_worker::{
-    identity::basic::BasicWorker,
+    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType},
     test_support::{no_health_check, worker_with_model_aliases},
 };
 
@@ -501,7 +501,7 @@ fn wildcard_routing_pool_reuses_global_snapshot() {
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].url(), "http://worker1:8080");
     assert!(Arc::ptr_eq(&first, &second));
-    assert!(after_first > before);
+    assert_eq!(after_first, before, "publication already built the pool");
     assert_eq!(Arc::strong_count(&http_worker), after_first);
 
     registry

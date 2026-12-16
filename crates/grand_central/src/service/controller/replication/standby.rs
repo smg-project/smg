@@ -852,7 +852,7 @@ pub(crate) fn synced_within(load_poll_interval: Duration) -> Duration {
 /// Hands `elector` the sync `lag` reads, so a synced standby takes first.
 pub(crate) fn elect_synced_first(elector: &mut Elector, lag: &Arc<Lag>) {
     let (read, told) = (Arc::clone(lag), Arc::clone(lag));
-    elector.unsynced_at(move |at| read.unsynced_at(at));
+    elector.unsynced_at(move |at| read.follows().then(|| read.unsynced_at(at)));
     elector.tells_take(move |lease| told.tell(lease));
 }
 

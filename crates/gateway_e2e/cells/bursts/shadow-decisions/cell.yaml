@@ -1,0 +1,34 @@
+shows: A shadow profile decides beside each of ten live decisions that leave together, so the shadow series counts ten while the workers receive the live ten alone.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: burst, count: 10, at_once: true }
+
+expect:
+  - answers:
+      of: burst
+      status: 200
+      worker: { a: 5, b: 5 }
+  # The shadow's picks reach no worker.
+  - received: { a: 5, b: 5 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live }
+      is: 10
+  # One shadow decision for each live one.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single }
+      is: 10
+  # The shadow's one worker meets the live turn on five of the ten.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 5
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 5

@@ -950,7 +950,7 @@ impl ShortVocab {
     /// prefix; the longest prefixed piece does not bound any other text, and
     /// a piece longer than it is not found for one. The caller holds that:
     /// this function has no prefix to test the text by.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn id_of_kind(
         &self,
         text: &str,
@@ -984,7 +984,7 @@ impl ShortVocab {
     /// [`SHORT_PIECE_MAX_BYTES`] bytes and the table holds it; none for such
     /// a text the table lacks once the seed took every short piece; from
     /// `map` for every other text.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn id(&self, text: &str, map: impl FnOnce(&str) -> Option<u32>) -> Option<u32> {
         let Some(key) = ShortPieceKey::of(text.as_bytes()) else {
             return map(text);

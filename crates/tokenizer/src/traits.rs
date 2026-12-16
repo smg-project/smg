@@ -61,6 +61,74 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// One message of a chat request, as a renderer reads it to write the tool
+/// results of a turn in the order of their calls: what
+/// [`Tokenizer::rendered_tool_result_order`] is asked with, one a message, in
+/// request order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolTurn<'a> {
+    /// An assistant message with a `tool_calls` list, an empty one too: the
+    /// ids of its calls, in the order of the list.
+    Calls(Vec<&'a str>),
+    /// A tool message: the id of the call it answers (`tool_call_id`).
+    Result(&'a str),
+    /// A user message.
+    User,
+    /// Any other message, an assistant message without a `tool_calls` list
+    /// among them.
+    Other,
+}
+
+/// What renders a checkpoint's chat prompts: the model's own prompt encoder,
+/// where the tokenizer has a port of it (DeepSeek V3.2, V4 and V4.1,
+/// Inkling2, GLM-5.3, Kimi K2.5 and K3), or the Jinja chat template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRenderer {
+    /// The model's own prompt encoder where the tokenizer has one, the chat
+    /// template otherwise. For DeepSeek's checkpoints the encoder is what
+    /// DeepSeek's API serves.
+    #[default]
+    Auto,
+    /// The model's own prompt encoder; a checkpoint without one is refused.
+    Encoder,
+    /// The Jinja chat template (the checkpoint's, or the one given in its
+    /// place), even where the tokenizer has the model's encoder; a checkpoint
+    /// without a template is refused.
+    Template,
+}
+
+impl ChatRenderer {
+    /// Every value, in the order `--help` lists them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Encoder, Self::Template];
+
+    /// The value as the configuration and the command line spell it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Encoder => "encoder",
+            Self::Template => "template",
+        }
+    }
+}
+
+impl std::fmt::Display for ChatRenderer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ChatRenderer {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|renderer| renderer.as_str() == value)
+            .ok_or_else(|| format!("{value:?} is not a chat renderer: auto, encoder or template"))
+    }
+}
+
 /// Renderer behaviours the gateway mirrors when it prepares a request, so
 /// the rendered prompt and the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,6 +137,9 @@ pub struct RendererCapabilities {
     pub media_handling: MediaHandling,
     /// The renderer reads `enable_thinking` as an alias of its thinking key.
     pub enable_thinking_alias: bool,
+    /// The renderer takes a `thinking_mode` of `"thinking"` or `"chat"` ahead
+    /// of its thinking key (DeepSeek-V4.1's chat templates).
+    pub thinking_mode_words: bool,
     /// With `add_generation_prompt` false and `continue_final_message` set
     /// the renderer continues a trailing assistant message itself (no EOS, no
     /// generation header); the gateway must keep the message instead of
@@ -1003,6 +1074,29 @@ pub trait Tokenizer: Encoder + Decoder {
         None
     }
 
+    /// The places of a chat request's messages in the order the rendered
+    /// prompt holds them, under a renderer that writes the tool results of a
+    /// turn in the order of the calls they answer, whatever order the request
+    /// lists them in. `turns` describes the messages, one a message, in
+    /// request order. `None` when the renderer makes no such move, and when
+    /// the move leaves this request in request order.
+    ///
+    /// The answer holds every place once. The tool messages of a run (the
+    /// user and tool messages that stand between two messages of any other
+    /// role) change places among themselves, by the rank of the call each
+    /// answers in the last `tool_calls` list ahead of the run; one that
+    /// answers no call of that list ranks with its first call, and equal
+    /// ranks keep their request order. A run behind an empty list, or behind
+    /// no list, stays as it is. Every other message keeps its place.
+    ///
+    /// This is the move [`Self::rendered_message_order`] leaves out: a caller
+    /// that pairs the media of a request with the placeholders of its prompt
+    /// asks here where that answer is `None`.
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        let _ = turns;
+        None
+    }
+
     /// Get the thinking toggle support for this template.
     fn thinking_toggle(&self) -> ThinkingToggle {
         ThinkingToggle::None
@@ -1048,6 +1142,13 @@ pub trait Tokenizer: Encoder + Decoder {
         RendererCapabilities::default()
     }
 
+    /// Whether Messages must project its explicit thinking toggle into the
+    /// renderer's boolean kwarg to give it precedence over native effort.
+    /// This does not change Chat or the renderer's own precedence rules.
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        false
+    }
+
     /// Whether the renderer reads the template kwarg `name`. The gateway hands
     /// a request's controls to the template as kwargs (`tool_choice`,
     /// `response_format`) and leaves out one the renderer never reads: it
@@ -1080,6 +1181,21 @@ pub trait Tokenizer: Encoder + Decoder {
         Err(anyhow::anyhow!(
             "set_chat_template is not supported by this tokenizer"
         ))
+    }
+
+    /// Render chat prompts with `renderer`, chosen once, right after the
+    /// tokenizer loads ([`ChatRenderer::Auto`] keeps what the load picked).
+    /// Refuses [`ChatRenderer::Encoder`] for a checkpoint the tokenizer has
+    /// no encoder for and [`ChatRenderer::Template`] for one without a chat
+    /// template. The default answers a tokenizer that renders through its
+    /// template alone.
+    fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
+        match renderer {
+            ChatRenderer::Auto | ChatRenderer::Template => Ok(()),
+            ChatRenderer::Encoder => Err(anyhow::anyhow!(
+                "chat renderer `encoder`: this tokenizer has no prompt encoder of the model's own"
+            )),
+        }
     }
 
     /// The largest id the tokenizer knows, added tokens included, as vLLM's

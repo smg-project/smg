@@ -758,7 +758,7 @@ fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTo
     let merges = merges.to_vec();
     let proven = table
         .merges_build_up(&merges)
-        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size()));
+        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size(), table.byte_tokens()));
     (table, proven)
 }
 
@@ -920,7 +920,7 @@ fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
     assert_proven_merge_whole(&bpe, &table, &proven);
     assert!(held > 0 && held <= whole, "{held} proven of {whole} whole");
     // A range short of the vocabulary proves nothing past it.
-    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300);
+    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300, table.byte_tokens());
     assert!((300..size as u32).all(|id| !short.holds(id)));
 }
 
@@ -1251,11 +1251,12 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let every = WholeTokens(vec![u64::MAX; size.div_ceil(64)].into_boxed_slice());
     let model = ModelWrapper::BPE(bpe);
     let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::super::NativeEncoder::vocabulary_seed_proven(
+        super::super::NativeEncoder::vocabulary_seed_proven::<false>(
             &model,
             None,
             &alphabet,
             &table,
+            None,
             &every,
             std::time::Instant::now(),
         )
@@ -1272,7 +1273,7 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
                 .map(String::as_str)
                 .unwrap_or_default();
             assert!(
-                message.contains("proven but not the merge of its bytes"),
+                message.contains("proven but not the merge of its symbols"),
                 "{message}"
             );
         }
@@ -1283,6 +1284,87 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
             assert_eq!(ids, [id], "the proof's ids");
         }
     }
+}
+
+/// The sentencepiece seed takes a proven entry's ids from the proof too:
+/// over a byte-fallback model whose `abcd` merges to `a` `bc` `d`, a proof
+/// that claims every entry seeds `abcd` (keyed by its own text) with its own
+/// id where assertions are off and trips the check where they are on. A
+/// seed that merged the entry's characters regardless would pass neither.
+#[test]
+fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
+    let mut vocab = Vocab::default();
+    let mut add = |token: String| {
+        let id = vocab.len() as u32;
+        vocab.entry(token).or_insert(id);
+    };
+    add("<unk>".to_owned());
+    for byte in 0..=255u8 {
+        add(format!("<0x{byte:02X}>"));
+    }
+    for token in ["a", "b", "c", "d", "bc", "ab", "cd", "abcd"] {
+        add(token.to_owned());
+    }
+    let merges: Merges = [("b", "c"), ("a", "b"), ("c", "d"), ("ab", "cd")]
+        .iter()
+        .map(|&(a, b)| (a.to_owned(), b.to_owned()))
+        .collect();
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .byte_fallback(true)
+        .unk_token("<unk>".to_owned())
+        .build()
+        .expect("a byte-fallback BPE");
+    let id = bpe.token_to_id("abcd").expect("abcd");
+    let size = bpe.get_vocab_size();
+    let model = ModelWrapper::BPE(bpe);
+    let chars = super::super::sentencepiece::CharSymbols::from_model(
+        &model,
+        super::super::sentencepiece::Marker::Never,
+        None,
+    )
+    .expect("the sentencepiece path");
+    let (mut symbols, mut ids) = (Vec::new(), Vec::new());
+    chars.merge("abcd", &mut symbols, &mut ids);
+    assert_ne!(ids, [id], "abcd does not merge whole");
+    let mut bits = vec![0u64; size.div_ceil(64)];
+    bits[id as usize / 64] |= 1 << (id % 64);
+    let only_abcd = WholeTokens(bits.into_boxed_slice());
+    let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::super::NativeEncoder::vocabulary_seed_proven::<true>(
+            &model,
+            None,
+            &bytes_char_array(),
+            chars.table(),
+            Some(&chars),
+            &only_abcd,
+            std::time::Instant::now(),
+        )
+    }));
+    assert_eq!(seeded.is_err(), cfg!(debug_assertions));
+    match seeded {
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or_default();
+            let expected = format!("entry {id} proven but not the merge of its symbols");
+            assert!(message.contains(&expected), "{message}");
+        }
+        Ok((seed, _, _)) => {
+            let key = super::super::short_pieces::ShortPieceKey::of(b"abcd").expect("a key");
+            let mut ids = Vec::new();
+            assert!(seed.ids_into(key, &mut ids));
+            assert_eq!(ids, [id], "the proof's ids");
+        }
+    }
+}
+
+/// The byte-level alphabet as an array, which the seed's signature takes.
+fn bytes_char_array() -> [char; 256] {
+    let mut alphabet = [' '; 256];
+    alphabet.copy_from_slice(&bytes_char()[..]);
+    alphabet
 }
 
 #[test]
@@ -2037,6 +2119,80 @@ fn a_rank_vocabulary_pre_forms_its_characters() {
     }
 }
 
+/// A piece of every length from 0 to 600 bytes merges to the model's ids,
+/// whichever segment it takes: 32 symbols up to 32 bytes, 128 beyond (that
+/// no piece outgrows the short segment is checked where a segment is read,
+/// under debug assertions). Every pattern starts with `中`, three bytes and
+/// one symbol, the one character that pre-forms, so the pre-formed path
+/// takes the piece; ASCII and `é` (two bytes, two symbols: it does not
+/// pre-form) fill it. At the border, `中` with `é` pushes 30, 31 and 38
+/// symbols in 32, 33 and 40 bytes, and ten `文` and two ASCII bytes, or
+/// eleven `文` (it does not pre-form: three byte symbols each), push 32
+/// and 33.
+#[test]
+fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
+    let (_, alphabet) = alphabet_vocab();
+    let zhong = mapped(&alphabet, "中".as_bytes());
+    let [e4, b8, ad] = [0, 1, 2].map(|i| zhong.chars().nth(i).expect("a byte").to_string());
+    let e4b8 = format!("{e4}{b8}");
+    let bpe = model_with(
+        &[(&e4, &b8), (&e4b8, &ad), (&zhong, &zhong)].map(|(a, b)| (a.as_str(), b.as_str())),
+        false,
+    );
+    let table = table_of(&bpe);
+    assert_eq!(table.preformed_characters(), 1);
+    let mut empty = Vec::new();
+    assert!(!table.merge_preformed(b"", &mut empty) && empty.is_empty());
+    let units: [&[u8]; 3] = [b"a", "中".as_bytes(), "é".as_bytes()];
+    for len in 0..=600usize {
+        for pattern in [&[1usize][..], &[1, 0], &[1, 2], &[1, 2, 0]] {
+            let mut piece = Vec::new();
+            let mut at = 0;
+            while piece.len() < len {
+                let unit = units[pattern[at % pattern.len()]];
+                if piece.len() + unit.len() <= len {
+                    piece.extend_from_slice(unit);
+                } else {
+                    piece.push(b'a');
+                }
+                at += 1;
+            }
+            assert_eq!(piece.len(), len);
+            let (ids, answered) = table_ids_preformed(&table, &piece);
+            assert_eq!(
+                ids,
+                model_ids(&bpe, &alphabet, &piece),
+                "{len} bytes, pattern {pattern:?}"
+            );
+            assert_eq!(
+                answered,
+                piece.starts_with("中".as_bytes()),
+                "{len} bytes, pattern {pattern:?}"
+            );
+        }
+    }
+    // At the border, answered by the pre-formed path: 30 symbols in 32 bytes
+    // (the fullest short segment merged), 31 in 33, and 38 in 40 (which
+    // would outgrow a short segment).
+    for piece in [
+        "中".to_owned() + &"é".repeat(14) + "a",
+        "中".to_owned() + &"é".repeat(15),
+        "中".to_owned() + &"é".repeat(18) + "a",
+    ] {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert!(answered, "{piece}");
+    }
+    // 32 and 33 byte symbols with nothing that pre-forms: the first fills
+    // the short segment to its last slot, the second takes 33 slots of the
+    // long one, and the path declines before it merges either.
+    for piece in ["文".repeat(10) + "ab", "文".repeat(11)] {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert!(!answered, "{piece}");
+    }
+}
+
 #[test]
 fn a_run_of_one_character_overflows_the_stack_arrays_and_a_pair_no_token_holds_is_cut() {
     // 中 pre-forms and (中, 中) merges: a run of n 中 is one segment of n
@@ -2366,4 +2522,87 @@ fn the_listing_holds_every_token_under_its_id() {
         Listing::of(&twice).is_none(),
         "two tokens on one id: no listing"
     );
+}
+
+/// A head or tail fragment blocks pre-formation only when every byte of the
+/// fragment matches, whether the piece takes the short or the long segment.
+/// The fragment merges rank ahead of the character's own merges, so a
+/// matching fragment that fails to block changes the merged ids against the
+/// model, while a near-miss blocked by mistake merges to the same ids and
+/// only `answered` catches it; every near-miss shares the boundary byte of a
+/// fragment so it passes the rule's bit filter and reaches the byte compare.
+#[test]
+fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
+    let (_, alphabet) = alphabet_vocab();
+    let ch = "中";
+    let zhong = mapped(&alphabet, ch.as_bytes());
+    let [e4, b8, ad] = [0, 1, 2].map(|i| zhong.chars().nth(i).expect("a byte").to_string());
+    let e4b8 = format!("{e4}{b8}");
+    // Two-byte heads (`ab`, `dc`) and a one-byte head (`z`) ending in `e4`,
+    // and two-byte tails (`xy`, `zw`) and a one-byte tail (`q`) starting with
+    // `ad`, all ranked ahead of `(e4, b8)` and `(e4b8, ad)` so the model's
+    // ids differ whenever a matching fragment fails to block pre-formation.
+    let a = mapped(&alphabet, b"a");
+    let b = mapped(&alphabet, b"b");
+    let c = mapped(&alphabet, b"c");
+    let d = mapped(&alphabet, b"d");
+    let x = mapped(&alphabet, b"x");
+    let y = mapped(&alphabet, b"y");
+    let w = mapped(&alphabet, b"w");
+    let z = mapped(&alphabet, b"z");
+    let q = mapped(&alphabet, b"q");
+    let ab = format!("{a}{b}");
+    let dc = format!("{d}{c}");
+    let xy = format!("{x}{y}");
+    let zw = format!("{z}{w}");
+    let bpe = model_with(
+        &[
+            (&a, &b),
+            (&d, &c),
+            (&x, &y),
+            (&z, &w),
+            (&ab, &e4),
+            (&dc, &e4),
+            (&z, &e4),
+            (&ad, &xy),
+            (&ad, &zw),
+            (&ad, &q),
+            (&e4, &b8),
+            (&e4b8, &ad),
+            (&zhong, &zhong),
+        ]
+        .map(|(l, r)| (l.as_str(), r.as_str())),
+        false,
+    );
+    let table = table_of(&bpe);
+    assert_eq!(table.preformed_characters(), 1);
+    let cases = [
+        // Exact matches of 1-byte and 2-byte head and tail fragments block pre-formation.
+        (format!("ab{ch}m"), false),
+        (format!("dc{ch}m"), false),
+        (format!("z{ch}m"), false),
+        (format!("m{ch}xy"), false),
+        (format!("m{ch}zw"), false),
+        (format!("m{ch}q"), false),
+        // Near-misses whose boundary byte (`b`, `c`, `z`, `x`) passes the rule's
+        // bit filter and reaches the fragment compare let the character pre-form.
+        (format!("cb{ch}m"), true),
+        (format!("ac{ch}m"), true),
+        (format!("m{ch}zy"), true),
+        (format!("m{ch}xz"), true),
+        // Short (<= 32 B) and long (> 32 B) repeats hitting head and tail checks.
+        (format!("{ch}xy").repeat(6), false),
+        (format!("ab{ch}").repeat(6), false),
+        (format!("{ch}xz").repeat(6), true),
+        (format!("cb{ch}").repeat(6), true),
+        (format!("{ch}xy").repeat(10), false),
+        (format!("ab{ch}").repeat(10), false),
+        (format!("{ch}xz").repeat(10), true),
+        (format!("cb{ch}").repeat(10), true),
+    ];
+    for (piece, expected_answered) in &cases {
+        let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
+        assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
+        assert_eq!(answered, *expected_answered, "{piece}");
+    }
 }

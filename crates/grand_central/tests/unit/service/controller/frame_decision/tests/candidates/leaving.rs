@@ -1,8 +1,5 @@
-//! The cases of a decision made inside a removal: behind the world the
-//! store's write of the removal published, and ahead of the object's end.
-//! The holder counts the removal there ([`Objects::leaving`]), and each
-//! taking of a gateway's places holds the leaving worker back
-//! ([`super::super::taken_of_members`]).
+//! During removal, `taken_of_members` excludes workers absent from both the decision's world and
+//! the store's current world. This must cover alternates because dispatch can use one directly.
 
 use std::{
     cell::RefCell,
@@ -31,12 +28,8 @@ use crate::{
     },
 };
 
-/// What `asked` answers inside the removal of the row `id`, a removal
-/// through the holder of `replica`: where the store's write of it has let
-/// its locks go. There the holder counts the removal, the world the write
-/// published names the worker no more, and the registry lists every object
-/// it listed. Behind the removal the count is let go and the object has
-/// left.
+/// Run `asked` after the store publishes the removal and releases its locks, while the holder
+/// still counts the removal and the registry still lists the object.
 pub(super) fn inside_removal<A: 'static>(
     replica: &Rc<JournaledReplica>,
     id: WorkerId,
@@ -62,19 +55,13 @@ pub(super) fn inside_removal<A: 'static>(
     answer.expect("the store's write let its locks go")
 }
 
-/// Every worker a decision names, its alternates with it.
 fn named(decision: &Decision) -> Vec<WorkerId> {
     let picked = decision.pick().into_iter();
     let targets = picked.flat_map(|pick| pick.targets.iter());
     targets.map(|target| target.id).collect()
 }
 
-/// A single request's decision inside a removal names the leaving worker
-/// on no target: not first, and not as an alternate, which a dispatch
-/// takes with no decision more. Ahead of the removal a whole decision
-/// names both workers. The gateway's veto then holds the second back. The
-/// world the removal publishes holds that veto no more: inside the removal
-/// the worker is held back as no member.
+/// The published removal also drops the veto, so membership alone must exclude the worker here.
 #[test]
 fn a_single_decision_inside_a_removal_names_the_leaving_worker_on_no_target() {
     let replica = Rc::new(JournaledReplica::new());
@@ -83,7 +70,6 @@ fn a_single_decision_inside_a_removal_names_the_leaving_worker_on_no_target() {
     store.apply(spec).expect("above the unbound start");
     let (stays, leaves) = (member(store, objects, 0), member(store, objects, 1));
     let now = Instant::now();
-    // The workers each of eight frames names.
     let asked = move |store: &MemoryStore, objects: &Objects<Members>| {
         let frame = |n: u8| frame_for(BOOKED, n, u64::from(n));
         let decided = |n| served(store, objects, frame(n), GATEWAY, (now, now), None);
@@ -98,9 +84,6 @@ fn a_single_decision_inside_a_removal_names_the_leaving_worker_on_no_target() {
     assert_eq!(inside, vec![vec![stays]; 8], "the leaving worker is named");
 }
 
-/// A decision inside the removal of its model's one worker is shed as one
-/// whose worker a gateway's veto holds back: with no endpoint, under the
-/// health stage. Behind the removal it is shed as one over no worker.
 #[test]
 fn a_decision_inside_the_removal_of_its_models_one_worker_is_shed_as_under_a_veto() {
     let replica = Rc::new(JournaledReplica::new());
@@ -120,11 +103,7 @@ fn a_decision_inside_the_removal_of_its_models_one_worker_is_shed_as_under_a_vet
     assert_eq!(asked(store, objects), behind, "over no worker");
 }
 
-/// A decision inside a removal takes a member that joined behind its
-/// world as before. The decision reads a world older than that member's
-/// join, as one in flight does: the store's standing world lists the
-/// member, so it is held back by nothing. The older world lists the
-/// leaving worker too, which the decision takes under that world's vetoes.
+/// The old world still lists the leaver under its vetoes. The current world lists the joiner.
 #[test]
 fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     let replica = Rc::new(JournaledReplica::new());
@@ -132,8 +111,6 @@ fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     let spec = preset("random", 1);
     store.apply(spec).expect("above the unbound start");
     let leaves = member(store, objects, 0);
-    // The world a decision in flight took, and one more member that joins
-    // behind it, written ready.
     let older = store.snapshot();
     let key = String::from("http://late:8000");
     let facts = WorkerFacts {
@@ -168,10 +145,7 @@ fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     assert_eq!(inside, both, "the member is held back");
 }
 
-/// A pair's decision inside the removal of a decode names that decode on
-/// no target, and a frame that asks its decode later is filed no chosen
-/// decode that is leaving: a dispatch that names the chosen side needs no
-/// decode call. Ahead of the removal a pick names either decode.
+/// Even with `decode_later`, dispatch can use the chosen decode without a decode call.
 #[test]
 fn a_pairs_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     let replica = Rc::new(JournaledReplica::new());
@@ -184,13 +158,11 @@ fn a_pairs_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     let leaves = side_member(store, objects, "d1", Role::Decode, None);
     MemoryStore::set_term(store, 1);
     let now = Instant::now();
-    // A frame that asks its decode later.
     let later = |n| {
         let mut frame = at_prefill(n, WireModes::NONE, None);
         frame.decode_later = true;
         frame
     };
-    // The pairs each of eight such frames names.
     let asked = move |store: &MemoryStore, objects: &Objects<Members>| {
         let decided = |n| served_pair(store, objects, later(n), GATEWAY, now);
         (1..=8).map(|n| pairs_of(&decided(n))).collect::<Vec<_>>()
@@ -199,7 +171,6 @@ fn a_pairs_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     let names = |decode| ahead.iter().flatten().any(|&(_, named)| named == decode);
     assert!(names(stays) && names(leaves), "either decode: {ahead:?}");
     let inside = inside_removal(&replica, leaves, move |store, objects| {
-        // One more is filed: its decode side stands chosen, with no lease.
         let (filed, _, decode) = leased_pair(store, objects, later(9), now);
         assert_eq!(decode, None, "the decode side stands chosen");
         let mut pairs = asked(store, objects);
@@ -213,8 +184,6 @@ fn a_pairs_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     }
 }
 
-/// A pair's decision inside the removal of a prefill names that prefill on
-/// no target. Ahead of the removal a pick names either prefill.
 #[test]
 fn a_pairs_decision_inside_a_removal_names_the_leaving_prefill_on_no_target() {
     let replica = Rc::new(JournaledReplica::new());
@@ -226,7 +195,6 @@ fn a_pairs_decision_inside_a_removal_names_the_leaving_prefill_on_no_target() {
     let leaves = side_member(store, objects, "p1", Role::Prefill, None);
     let decode = side_member(store, objects, "d0", Role::Decode, None);
     let now = Instant::now();
-    // The pairs each of eight frames names.
     let asked = move |store: &MemoryStore, objects: &Objects<Members>| {
         let frame = |n| at_prefill(n, WireModes::NONE, None);
         let decided = |n| served_pair(store, objects, frame(n), GATEWAY, now);
@@ -242,9 +210,6 @@ fn a_pairs_decision_inside_a_removal_names_the_leaving_prefill_on_no_target() {
     }
 }
 
-/// A decode call's decision inside the removal of a decode names that
-/// decode on no target. The pair is held ahead of the removal, with its
-/// prefill sent. Ahead of the removal a call's pick names either decode.
 #[test]
 fn a_decode_calls_decision_inside_a_removal_names_the_leaving_decode_on_no_target() {
     let replica = Rc::new(JournaledReplica::new());
@@ -267,7 +232,6 @@ fn a_decode_calls_decision_inside_a_removal_names_the_leaving_decode_on_no_targe
     };
     assert!(MemoryStore::dispatched(store, GATEWAY, lease.id, sent, now));
     let chosen = pairs_of(&first)[0].1;
-    // The pairs each of eight calls behind the held prefill names.
     let asked = move |store: &MemoryStore, objects: &Objects<Members>| {
         let loads = Arc::new(LoadSnapshot::default());
         let held = (prefill, Some((chosen, 0)));

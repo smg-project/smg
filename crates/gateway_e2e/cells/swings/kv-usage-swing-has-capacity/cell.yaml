@@ -1,0 +1,33 @@
+shows: A bare has-capacity passes over the worker whose stated KV usage is past the overload threshold, and takes it in turn again once its usage falls under.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # 950 thousandths of KV is past the gateway's default ceiling of 800.
+  # The running counts mark each phase's reports.
+  - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.95 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, token_usage: 0.1 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
+  - send: { as: kv-past, count: 6 }
+  - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.5 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - wait: { ms: 200 }
+  - send: { as: kv-under, count: 6 }
+
+expect:
+  # Round robin alone would send three of the six to a.
+  - answers: { of: kv-past, status: 200, worker: { b: 6 } }
+  - answers: { of: kv-under, status: 200, worker: { a: 3, b: 3 }, in_turn: true }
+  - received: { a: 3, b: 9 }
