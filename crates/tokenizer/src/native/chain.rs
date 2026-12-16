@@ -328,26 +328,16 @@ impl Scanner {
 
     /// Calls `f` with each piece of `text` as its byte range, in order; the
     /// pieces tile the text, as three `Split` stages that keep their gaps
-    /// leave no character out. `words` says the run loops take their word
-    /// scans (a long input, or a unit that opens as ASCII text; see the
-    /// encoder's `WORD_SCAN_MIN_BYTES`): the walk is compiled both ways and
-    /// the choice is made once per unit. A unit [`block`]'s pass serves
-    /// ([`Self::by_blocks`]) is read by blocks, any other by the scanner's
-    /// own loop. `f` is taken by value, so that a caller's closure can ask
-    /// to be compiled into the walk (`#[inline(always)]` on the closure, as
-    /// the encoder's probe does).
+    /// leave no character out. Test entry point forwarding to
+    /// [`Self::pieces_block_words`] and [`Self::pieces_other`] with the same
+    /// dispatch the encoder uses (`words` turns on word scans;
+    /// [`Self::by_blocks`] selects [`block`]'s pass).
     #[cfg(test)]
-    pub(super) fn pieces<F: FnMut(usize, usize)>(&self, text: &str, words: bool, mut f: F) {
-        if self.by_blocks(text, words) {
-            if words {
-                self.pieces_by_blocks::<true, F>(text, &mut f);
-            } else {
-                self.pieces_by_blocks::<false, F>(text, &mut f);
-            }
-        } else if words {
-            self.pieces_as::<true, F>(text, &mut f);
+    pub(super) fn pieces<F: FnMut(usize, usize)>(&self, text: &str, words: bool, f: F) {
+        if words && self.by_blocks(text, true) {
+            self.pieces_block_words(text, f);
         } else {
-            self.pieces_as::<false, F>(text, &mut f);
+            self.pieces_other(text, words, f);
         }
     }
 
@@ -355,17 +345,25 @@ impl Scanner {
     /// (`WORDS = true`). Separated from [`Self::pieces_other`] so callers can
     /// compile a different per-piece callback into the template and non-word
     /// loops without perturbing the block-words loop's register allocation.
+    /// Caller must ensure [`Self::by_blocks`]`(text, true)` holds (`self.blocks`
+    /// is true and `text` meets the block pass's bounds); otherwise the fixed
+    /// ASCII pass does not match this scanner's cuts.
     pub(super) fn pieces_block_words<F: FnMut(usize, usize)>(&self, text: &str, mut f: F) {
+        debug_assert!(self.by_blocks(text, true));
         self.pieces_by_blocks::<true, F>(text, &mut f);
     }
 
     /// Walks `text` through the remaining chain loops (`pieces_by_blocks`
     /// with `WORDS = false`, or [`Self::pieces_as`] with word scans on or off).
+    /// When `words` is true, the caller has already ruled out
+    /// [`Self::by_blocks`]`(text, true)`, so this enters `pieces_as::<true, F>`
+    /// directly without repeating `block::has_stretch`.
     pub(super) fn pieces_other<F: FnMut(usize, usize)>(&self, text: &str, words: bool, mut f: F) {
-        if self.by_blocks(text, words) {
-            self.pieces_by_blocks::<false, F>(text, &mut f);
-        } else if words {
+        if words {
+            debug_assert!(!self.by_blocks(text, true));
             self.pieces_as::<true, F>(text, &mut f);
+        } else if self.by_blocks(text, false) {
+            self.pieces_by_blocks::<false, F>(text, &mut f);
         } else {
             self.pieces_as::<false, F>(text, &mut f);
         }
@@ -389,7 +387,8 @@ impl Scanner {
             && block::has_stretch(text.as_bytes())
     }
 
-    /// [`Self::pieces`] through [`block`]'s pass, word scans on or off. The
+    /// Walks `text` through [`block`]'s pass, word scans on or off, backing
+    /// [`Self::pieces_block_words`] and [`Self::pieces_other`]. The
     /// pass cuts each stretch of plain ASCII. What lies between two
     /// stretches and behind the last one is cut here by the scanner's loop
     /// with a bound, from the piece the pass left open up to the first
@@ -401,7 +400,7 @@ impl Scanner {
     /// [`block::MAX_WALK`]. The pass begins at any piece start and the
     /// scanner at any other: no rule of the template reads the text before
     /// a piece's start, and a group of the first stage begins at each of
-    /// its cuts. Out of line: compiled into [`Self::pieces`], it made the
+    /// its cuts. Out of line: compiled into [`Self::pieces_other`], it made the
     /// scanner's own loop there dearer (counted on a memorized text of
     /// 1.5 KB in another script: about a hundred instructions a text).
     #[inline(never)]
@@ -431,8 +430,8 @@ impl Scanner {
         f(start, end);
     }
 
-    /// [`Self::pieces`] by the scanner's own loop, with the word scans on or
-    /// off.
+    /// Walks `text` by the scanner's own loop, with the word scans on or off,
+    /// backing [`Self::pieces_other`].
     fn pieces_as<const WORDS: bool, F: FnMut(usize, usize)>(&self, text: &str, f: &mut F) {
         self.pieces_from::<WORDS, false, F>(text, 0, usize::MAX, f);
     }
