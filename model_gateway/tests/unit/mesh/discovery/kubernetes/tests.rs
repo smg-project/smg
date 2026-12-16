@@ -1682,14 +1682,8 @@ fn a_waiting_pod_that_takes_the_name_in_a_relist_ends_what_it_answered_as() {
     let mut routers = RouterPods::default();
     routers.apply_router_event(&Apply(without_ip), &config, &table, 7000);
     routers.apply_router_event(&Apply(green.clone()), &config, &table, 7000);
-    // The mesh's record of `g` answering at green's socket for no pod it follows.
-    let socket = "10.1.0.2:7100";
-    let claim = [
-        &1usize.to_le_bytes()[..],
-        &socket.len().to_le_bytes()[..],
-        socket.as_bytes(),
-    ]
-    .concat();
+    // The mesh's record of `g` answering at green's socket for discovery `r1` without a followed pod.
+    let claim = encode_claim("10.1.0.2:7100", "r1", &[]);
     state
         .write()
         .get_mut("this-gateway")
@@ -2085,4 +2079,161 @@ fn this_gateways_pod_seen_with_no_ip_leaves_the_name_to_a_namesake() {
         .get("r1")
         .map(|held| (status_of(held), held.address.clone()));
     assert_eq!(held, Some((NodeStatus::Alive, "10.1.0.2:7100".to_owned())));
+}
+
+fn encode_claim(socket: &str, discovery: &str, pods: &[&str]) -> Vec<u8> {
+    let mut bytes = 0u64.to_le_bytes().to_vec();
+    bytes.extend((2 + pods.len()).to_le_bytes());
+    for text in [socket, discovery].into_iter().chain(pods.iter().copied()) {
+        bytes.extend(text.len().to_le_bytes());
+        bytes.extend(text.as_bytes());
+    }
+    bytes
+}
+
+fn report_probe_for(state: &ClusterState, key: &str, address: &str) {
+    state
+        .write()
+        .entry("this-gateway".into())
+        .and_modify(|own| {
+            let report = [[0].as_slice(), &[0; 16], address.as_bytes()].concat();
+            own.metadata.insert(key.to_owned(), report);
+        });
+}
+
+/// A waiting pod that starts terminating without an IP keeps its last known socket through
+/// termination and final removal, so a join sent in between is voided when it is deleted.
+#[test]
+fn a_waiting_pod_terminating_without_an_ip_retains_its_socket_for_removal() {
+    use Event::{Apply, Delete};
+
+    let (config, blue, green) = router_namesakes();
+    let mut green_without_ip = green.clone();
+    green_without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let state = table_with_this_gateway_at("10.9.0.9:7000");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(not_ready(blue)), &config, &table, 7000);
+    routers.apply_router_event(&Apply(green), &config, &table, 7000);
+    state
+        .write()
+        .get_mut("this-gateway")
+        .expect("this gateway's entry")
+        .metadata
+        .insert("name-of:g".into(), encode_claim(GREEN_SOCKET, "r1", &[]));
+    report_probe_at(&state, GREEN_SOCKET);
+    let before_term = probe_report(&state);
+    routers.apply_router_event(
+        &Apply(terminating(green_without_ip.clone())),
+        &config,
+        &table,
+        7000,
+    );
+    let after_term = probe_report(&state);
+    assert_ne!(after_term, before_term, "termination ends at last socket");
+    assert!(
+        state.read()["this-gateway"]
+            .metadata
+            .contains_key("name-of:g"),
+        "namesake_terminating keeps alias until final removal"
+    );
+    routers.apply_router_event(
+        &Delete(terminating(green_without_ip)),
+        &config,
+        &table,
+        7000,
+    );
+    let own = state.read()["this-gateway"].clone();
+    assert_ne!(
+        own.metadata["probe-peer:r2"], after_term,
+        "IP-less delete ends at retained socket"
+    );
+    assert!(
+        !own.metadata.contains_key("name-of:g"),
+        "final removal clears alias claim"
+    );
+}
+
+/// A socketless waiting pod that acquires its first IP during a deferred relist handoff
+/// adopts its previously confirmed alias, so deleting it voids that alias's probes.
+#[test]
+fn a_socketless_waiting_pod_acquiring_an_ip_in_a_relist_adopts_its_alias() {
+    use Event::{Apply, Delete, Init, InitApply, InitDone};
+
+    let (config, blue, green) = router_namesakes();
+    let mut blue_here = blue.clone();
+    blue_here.metadata.uid = Some("uid-blue-here".into());
+    blue_here.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let mut green_without_ip = green.clone();
+    green_without_ip.status.as_mut().expect("pod status").pod_ip = None;
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(blue), &config, &table, 7000);
+    routers.apply_router_event(&Apply(green_without_ip), &config, &table, 7000);
+    state
+        .write()
+        .get_mut("this-gateway")
+        .expect("this gateway's entry")
+        .metadata
+        .insert(
+            "name-of:g".into(),
+            encode_claim(GREEN_SOCKET, "r1", &["r1"]),
+        );
+    report_probe_for(&state, "probe-peer:g", "10.9.0.8:7100");
+    for event in [
+        Init,
+        InitApply(blue_here),
+        InitApply(green.clone()),
+        InitDone,
+    ] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    let before_delete = state.read()["this-gateway"].metadata["probe-peer:g"].clone();
+    routers.apply_router_event(&Delete(green), &config, &table, 7000);
+    let own = state.read()["this-gateway"].clone();
+    assert!(
+        !own.metadata.contains_key("name-of:g"),
+        "alias claim released"
+    );
+    assert_ne!(
+        own.metadata["probe-peer:g"], before_delete,
+        "deletion voids alias probe"
+    );
+}
+
+/// A waiting pod that is newly terminating during a deferred relist handoff adopts its
+/// alias before recording termination, so a pending probe of that alias is voided at once.
+#[test]
+fn a_relisted_newly_terminating_namesake_adopts_its_alias_before_ending() {
+    use Event::{Apply, Init, InitApply};
+
+    let (config, blue, green) = router_namesakes();
+    let mut blue_here = blue.clone();
+    blue_here.metadata.uid = Some("uid-blue-here".into());
+    blue_here.status.as_mut().expect("pod status").pod_ip = Some("10.1.0.3".into());
+    let state = table_with_this_gateway_at("10.1.0.3:7100");
+    let table = members(&state);
+    let mut routers = RouterPods::default();
+    routers.apply_router_event(&Apply(blue), &config, &table, 7000);
+    routers.apply_router_event(&Apply(green.clone()), &config, &table, 7000);
+    state
+        .write()
+        .get_mut("this-gateway")
+        .expect("this gateway's entry")
+        .metadata
+        .insert(
+            "name-of:g".into(),
+            encode_claim(GREEN_SOCKET, "r1", &["r1"]),
+        );
+    report_probe_for(&state, "probe-peer:g", "10.9.0.8:7100");
+    let before = state.read()["this-gateway"].metadata["probe-peer:g"].clone();
+    for event in [Init, InitApply(blue_here), InitApply(terminating(green))] {
+        routers.apply_router_event(&event, &config, &table, 7000);
+    }
+    assert_ne!(
+        state.read()["this-gateway"].metadata["probe-peer:g"],
+        before,
+        "termination voids alias probe immediately"
+    );
 }

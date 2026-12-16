@@ -117,6 +117,13 @@ fn pod_socket(
     Some(SocketAddr::new(ip, port))
 }
 
+#[derive(Clone)]
+struct WaitingPod {
+    pod: Pod,
+    /// The latest socket seen for this waiting pod's UID, kept across IP-less updates.
+    socket: Option<SocketAddr>,
+}
+
 struct WatchedPod {
     uid: String,
     namespace: Option<String>,
@@ -127,7 +134,7 @@ struct WatchedPod {
     socket: Option<SocketAddr>,
     /// The latest sight of each pod of this name waiting in another namespace, in the
     /// order they came.
-    namesakes: Vec<Pod>,
+    namesakes: Vec<WaitingPod>,
     /// Namespaces of `namesakes` that a relist has not listed yet.
     unlisted_namesakes: Vec<Option<String>>,
 }
@@ -151,39 +158,26 @@ impl WatchedPod {
     /// since taken.
     fn end_namesakes(
         &mut self,
-        ended: impl Fn(&Pod) -> bool,
+        ended: impl Fn(&WaitingPod) -> bool,
         carried: Option<SocketAddr>,
         name: &str,
-        config: &MeshDiscoveryConfig,
         members: &MemberTable,
-        default_mesh_port: u16,
     ) {
-        let (gone, waiting): (Vec<Pod>, Vec<Pod>) = std::mem::take(&mut self.namesakes)
-            .into_iter()
-            .partition(ended);
+        let (gone, waiting): (Vec<WaitingPod>, Vec<WaitingPod>) =
+            std::mem::take(&mut self.namesakes)
+                .into_iter()
+                .partition(ended);
         self.namesakes = waiting;
-        let mut sockets: Vec<SocketAddr> = gone
-            .iter()
-            .filter_map(|seen| pod_socket(seen, name, config, default_mesh_port))
-            .collect();
+        let mut sockets: Vec<SocketAddr> = gone.iter().filter_map(|seen| seen.socket).collect();
         sockets.extend(carried.filter(|socket| !sockets.contains(socket)));
         self.end_namesake_at(sockets, false, name, members);
     }
 
     /// Moves the holder's pod to `socket`. A waiting pod seen there has left it, so it ends
     /// there first, as later ends of waiting pods spare the holder's socket.
-    fn take_socket(
-        &mut self,
-        socket: Option<SocketAddr>,
-        name: &str,
-        config: &MeshDiscoveryConfig,
-        members: &MemberTable,
-        default_mesh_port: u16,
-    ) {
-        let vacated = socket.filter(|&at| {
-            Some(at) != self.socket
-                && waiting_at(at, &self.namesakes, name, config, default_mesh_port)
-        });
+    fn take_socket(&mut self, socket: Option<SocketAddr>, name: &str, members: &MemberTable) {
+        let vacated =
+            socket.filter(|&at| Some(at) != self.socket && waiting_at(at, &self.namesakes));
         if let Some(at) = vacated {
             log_pod_change(name, members.namesake_ended(name, vec![at.to_string()]));
         }
@@ -221,7 +215,7 @@ struct RouterPods {
     by_name: HashMap<String, WatchedPod>,
     /// Pods waiting for a name no pod holds, in the order they came, until a relist under
     /// way lists them or completes without them.
-    unlisted_waiting: HashMap<String, Vec<Pod>>,
+    unlisted_waiting: HashMap<String, Vec<WaitingPod>>,
     /// The namespace and UID of the pod of each name last seen at this gateway's own
     /// socket, which holds no name: a delete of an earlier pod there ends nothing.
     pods_at_this_gateway: HashMap<String, (Option<String>, String)>,
@@ -285,7 +279,7 @@ impl RouterPods {
                     pod.unlisted_namesakes = pod
                         .namesakes
                         .iter()
-                        .map(|seen| seen.metadata.namespace.clone())
+                        .map(|seen| seen.pod.metadata.namespace.clone())
                         .collect();
                 }
                 return;
@@ -294,18 +288,16 @@ impl RouterPods {
                 for (name, pod) in &mut self.by_name {
                     let unlisted = std::mem::take(&mut pod.unlisted_namesakes);
                     pod.end_namesakes(
-                        |seen| unlisted.contains(&seen.metadata.namespace),
+                        |seen| unlisted.contains(&seen.pod.metadata.namespace),
                         None,
                         name,
-                        config,
                         members,
-                        default_mesh_port,
                     );
                 }
                 for (name, waiting) in std::mem::take(&mut self.unlisted_waiting) {
                     let sockets: Vec<String> = waiting
                         .iter()
-                        .filter_map(|seen| pod_socket(seen, &name, config, default_mesh_port))
+                        .filter_map(|seen| seen.socket)
                         .map(|socket| socket.to_string())
                         .collect();
                     if !sockets.is_empty() {
@@ -349,46 +341,89 @@ impl RouterPods {
         // socket if it moved or replaced that UID, and ends there a waiting pod seen at its
         // socket. It takes the name if it can, and the others wait behind it.
         if let Some(waiting) = self.unlisted_waiting.remove(name) {
-            let (own, others): (Vec<Pod>, Vec<Pod>) = waiting
+            let (own, others): (Vec<WaitingPod>, Vec<WaitingPod>) = waiting
                 .into_iter()
-                .partition(|seen| seen.metadata.namespace == *namespace);
-            let taken =
-                socket.filter(|&at| waiting_at(at, &others, name, config, default_mesh_port));
+                .partition(|seen| seen.pod.metadata.namespace == *namespace);
+            let same_waiting = own
+                .last()
+                .filter(|seen| seen.pod.metadata.uid.as_ref() == Some(uid));
+            // A late delete of a waiting pod already replaced ends nothing.
+            if deleted && !own.is_empty() && same_waiting.is_none() {
+                let mut kept = own;
+                kept.extend(others);
+                self.unlisted_waiting.insert(name.to_owned(), kept);
+                return;
+            }
+            let ending = pod.metadata.deletion_timestamp.is_some();
+            let taken = socket.filter(|&at| waiting_at(at, &others));
             let mut ended: Vec<String> = own
                 .iter()
                 .filter_map(|seen| {
-                    let at = pod_socket(seen, name, config, default_mesh_port)?;
-                    let same = seen.metadata.uid.as_ref() == Some(uid) && socket == Some(at);
+                    let at = seen.socket?;
+                    let same = !deleted
+                        && seen.pod.metadata.uid.as_ref() == Some(uid)
+                        && (socket == Some(at) || (socket.is_none() && ending));
                     (!same && taken != Some(at)).then(|| at.to_string())
                 })
                 .collect();
+            if let Some(at) = socket.filter(|&at| deleted && !own.is_empty() && taken != Some(at)) {
+                let at = at.to_string();
+                if !ended.contains(&at) {
+                    ended.push(at);
+                }
+            }
             ended.extend(taken.map(|at| at.to_string()));
             if !ended.is_empty() {
                 log_pod_change(name, members.namesake_ended(name, ended));
             }
+            if deleted && !own.is_empty() {
+                if !others.is_empty() {
+                    self.unlisted_waiting.insert(name.to_owned(), others);
+                }
+                return;
+            }
+            // Adopt verified provisional claims before recording a takeover or termination.
+            let adopt_at = same_waiting
+                .filter(|seen| {
+                    !deleted
+                        && !at_this_gateway
+                        && (seen.socket.is_none()
+                            || seen.socket == socket
+                            || (socket.is_none() && ending))
+                })
+                .and_then(|seen| socket.or(seen.socket));
             // A pod that terminated while it waited ended then, so it takes the name as such,
             // unless it is now listed at this gateway's own socket.
-            let ended_waiting = own.last().filter(|seen| {
-                !at_this_gateway
-                    && seen.metadata.uid.as_ref() == Some(uid)
-                    && seen.metadata.deletion_timestamp.is_some()
+            let ended_waiting = same_waiting.filter(|seen| {
+                !deleted && !at_this_gateway && seen.pod.metadata.deletion_timestamp.is_some()
             });
             if let Some(seen) = ended_waiting {
                 self.promote(name, seen.clone(), config, members, default_mesh_port);
             }
-            let waited_here = own.iter().any(|seen| {
-                seen.metadata.uid.as_ref() == Some(uid)
-                    && pod_socket(seen, name, config, default_mesh_port) == socket
-            });
-            self.apply_router_event(event, config, members, default_mesh_port);
-            if waited_here {
-                self.took_name(name, Some(uid.as_str()), socket, members);
+            if let Some(at) = adopt_at {
+                members.pod_took_name(name, at.to_string());
+            }
+            if !deleted
+                && !at_this_gateway
+                && ending
+                && socket.is_none()
+                && ended_waiting.is_none()
+                && adopt_at.is_some()
+            {
+                let mut tracked = WatchedPod::new(uid.clone(), namespace.clone());
+                tracked.terminating = true;
+                tracked.socket = adopt_at;
+                self.by_name.insert(name.to_owned(), tracked);
+                let at = adopt_at.map(|at| at.to_string());
+                log_pod_change(name, members.pod_terminating(name, at));
+            } else {
+                self.apply_router_event(event, config, members, default_mesh_port);
             }
             match self.by_name.get_mut(name) {
                 Some(holder) => {
                     holder.unlisted_namesakes = others
                         .iter()
-                        .map(|seen| seen.metadata.namespace.clone())
+                        .map(|seen| seen.pod.metadata.namespace.clone())
                         .collect();
                     holder.namesakes = others;
                 }
@@ -404,9 +439,9 @@ impl RouterPods {
             .get_mut(name)
             .filter(|held| held.namespace != *namespace)
         {
-            let waits = |seen: &Pod| seen.metadata.namespace == *namespace;
+            let waits = |seen: &WaitingPod| seen.pod.metadata.namespace == *namespace;
             let replaced = match holder.namesakes.iter().rfind(|seen| waits(seen)) {
-                Some(seen) => seen.metadata.uid.as_ref() != Some(uid),
+                Some(seen) => seen.pod.metadata.uid.as_ref() != Some(uid),
                 None => replaced_here,
             };
             // A late delete of a pod already replaced ends nothing.
@@ -415,7 +450,7 @@ impl RouterPods {
             }
             if replaced || deleted {
                 let carried = socket.filter(|_| deleted);
-                holder.end_namesakes(waits, carried, name, config, members, default_mesh_port);
+                holder.end_namesakes(waits, carried, name, members);
             }
             if deleted {
                 return;
@@ -425,10 +460,10 @@ impl RouterPods {
                     .unlisted_namesakes
                     .retain(|unlisted| unlisted != namespace);
             }
-            let seen_elsewhere = holder.namesakes.iter().any(|seen| {
-                seen.metadata.uid.as_ref() == Some(uid)
-                    && pod_socket(seen, name, config, default_mesh_port).is_some()
-            });
+            let seen_elsewhere = holder
+                .namesakes
+                .iter()
+                .any(|seen| seen.pod.metadata.uid.as_ref() == Some(uid) && seen.socket.is_some());
             // First seen at this gateway's socket, the pod waits for no name, as below,
             // and its namespace's earlier sights go with it.
             if at_this_gateway && !seen_elsewhere {
@@ -441,23 +476,34 @@ impl RouterPods {
                 namespace.as_deref().unwrap_or_default(),
                 holder.namespace.as_deref().unwrap_or_default()
             );
-            // The pod ends at a socket it leaves, for another or for none, and where it
-            // starts to terminate, when the watch sees it, so its latest sight alone is
-            // replayed when the name is handed on.
+            // The pod ends at a socket it leaves and where it starts to terminate, retaining
+            // its last known socket across IP-less updates for termination and final removal.
             let seen = holder.namesakes.iter().position(waits);
-            let (seen_at, was_ending) = seen.map_or((None, false), |at| {
+            let (seen_at, current_at, was_ending) = seen.map_or((None, None, false), |at| {
                 let seen = &holder.namesakes[at];
-                let seen_at = pod_socket(seen, name, config, default_mesh_port);
-                (seen_at, seen.metadata.deletion_timestamp.is_some())
+                (
+                    seen.socket,
+                    pod_socket(&seen.pod, name, config, default_mesh_port),
+                    seen.pod.metadata.deletion_timestamp.is_some(),
+                )
             });
-            let left = seen_at.filter(|&at| socket != Some(at));
             let ending = pod.metadata.deletion_timestamp.is_some();
-            let ends_here = socket.filter(|&at| ending && (seen_at != Some(at) || !was_ending));
+            let effective = socket.or(seen_at);
+            let left = if ending {
+                seen_at.filter(|&at| socket.is_some_and(|next| next != at))
+            } else {
+                current_at.filter(|&at| socket != Some(at))
+            };
+            let ends_here = effective.filter(|&at| ending && (!was_ending || seen_at != Some(at)));
             holder.end_namesake_at(left, false, name, members);
             holder.end_namesake_at(ends_here, true, name, members);
+            let waiting = WaitingPod {
+                pod: pod.clone(),
+                socket: effective,
+            };
             match seen {
-                Some(at) => holder.namesakes[at].clone_from(pod),
-                None => holder.namesakes.push(pod.clone()),
+                Some(at) => holder.namesakes[at] = waiting,
+                None => holder.namesakes.push(waiting),
             }
             return;
         }
@@ -509,7 +555,7 @@ impl RouterPods {
             }
             // A socket first seen while it terminates is reported too, so its end reaches it.
             let moved = socket.is_some() && socket != ending.socket;
-            ending.take_socket(socket, name, config, members, default_mesh_port);
+            ending.take_socket(socket, name, members);
             ending.listed = true;
             if !std::mem::replace(&mut ending.terminating, true) || moved {
                 let socket = socket.map(|socket| socket.to_string());
@@ -527,7 +573,7 @@ impl RouterPods {
         if replaced {
             held.socket = None;
         }
-        held.take_socket(socket, name, config, members, default_mesh_port);
+        held.take_socket(socket, name, members);
         held.uid.clone_from(uid);
         held.listed = true;
         held.terminating = false;
@@ -577,18 +623,19 @@ impl RouterPods {
         self.hand_on(name, config, members, default_mesh_port);
     }
 
-    /// Hands `name` to the waiting pod `pod`, with what it answered as at its socket while it
-    /// waited. One that terminated while it waited ended at its socket then, so the mesh is
-    /// told where it is, not that it ends again.
+    /// Hands `name` to the waiting pod `waiting`, with what it answered as at its socket
+    /// while it waited. One that terminated while it waited ended at its socket then, so the
+    /// mesh is told where it is, not that it ends again.
     fn promote(
         &mut self,
         name: &str,
-        pod: Pod,
+        waiting: WaitingPod,
         config: &MeshDiscoveryConfig,
         members: &MemberTable,
         default_mesh_port: u16,
     ) {
-        let socket = pod_socket(&pod, name, config, default_mesh_port);
+        let pod = waiting.pod;
+        let socket = waiting.socket;
         let at_this_gateway =
             socket.is_some_and(|socket| members.is_own_address(&socket.to_string()));
         let pod_uid = pod.metadata.uid.clone();
@@ -600,6 +647,17 @@ impl RouterPods {
                 self.by_name.insert(name.to_owned(), ended);
                 let socket = socket.map(|socket| socket.to_string());
                 log_pod_change(name, members.pod_seen_terminating(name, socket));
+            }
+            Some(uid)
+                if pod_socket(&pod, name, config, default_mesh_port).is_none()
+                    && socket.is_some()
+                    && !at_this_gateway =>
+            {
+                let mut held = WatchedPod::new(uid.clone(), pod.metadata.namespace.clone());
+                held.socket = socket;
+                self.by_name.insert(name.to_owned(), held);
+                let socket = socket.map(|socket| socket.to_string());
+                log_pod_change(name, members.pod_not_ready_at(name, socket));
             }
             _ => self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port),
         }
@@ -639,18 +697,17 @@ impl RouterPods {
         };
         let (mut namesakes, unlisted) = (held.namesakes, held.unlisted_namesakes);
         while !self.by_name.contains_key(name) {
-            let listed = |pod: &Pod| !unlisted.contains(&pod.metadata.namespace);
+            let listed = |seen: &WaitingPod| !unlisted.contains(&seen.pod.metadata.namespace);
             let Some(next) = namesakes.iter().position(listed) else {
                 break;
             };
-            let pod = namesakes.remove(next);
+            let waiting = namesakes.remove(next);
             // The pod taking the name takes its socket from a pod that waits behind it.
-            let taken = pod_socket(&pod, name, config, default_mesh_port)
-                .filter(|&at| waiting_at(at, &namesakes, name, config, default_mesh_port));
+            let taken = waiting.socket.filter(|&at| waiting_at(at, &namesakes));
             if let Some(at) = taken {
                 log_pod_change(name, members.namesake_ended(name, vec![at.to_string()]));
             }
-            self.promote(name, pod, config, members, default_mesh_port);
+            self.promote(name, waiting, config, members, default_mesh_port);
         }
         match self.by_name.get_mut(name) {
             Some(holder) => {
@@ -667,16 +724,8 @@ impl RouterPods {
 
 /// Whether a pod in `waiting` was seen last at `socket`. A pod seen there since has taken
 /// it, so the waiting pod ends there before that pod's write.
-fn waiting_at(
-    socket: SocketAddr,
-    waiting: &[Pod],
-    name: &str,
-    config: &MeshDiscoveryConfig,
-    default_mesh_port: u16,
-) -> bool {
-    waiting
-        .iter()
-        .any(|seen| pod_socket(seen, name, config, default_mesh_port) == Some(socket))
+fn waiting_at(socket: SocketAddr, waiting: &[WaitingPod]) -> bool {
+    waiting.iter().any(|seen| seen.socket == Some(socket))
 }
 
 fn log_pod_change(name: &str, written: Option<Written>) {
