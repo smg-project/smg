@@ -366,9 +366,11 @@ impl RouterPods {
             if !ended.is_empty() {
                 log_pod_change(name, members.namesake_ended(name, ended));
             }
-            // A pod that terminated while it waited ended then, so it takes the name as such.
+            // A pod that terminated while it waited ended then, so it takes the name as such,
+            // unless it is now listed at this gateway's own socket.
             let ended_waiting = own.last().filter(|seen| {
-                seen.metadata.uid.as_ref() == Some(uid)
+                !at_this_gateway
+                    && seen.metadata.uid.as_ref() == Some(uid)
                     && seen.metadata.deletion_timestamp.is_some()
             });
             if let Some(seen) = ended_waiting {

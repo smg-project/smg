@@ -1245,6 +1245,56 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let reply = answer("a", ANOTHER_POD, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
     };
+    let alias_at_a_socket_it_left_ends_with_the_namesake_there: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
+        let left = state.read()["r1"].clone();
+        confirm(&state, &left, "g", ELSEWHERE);
+        let target = restart_probe_of(&state, "g");
+        let pending = Probe::start(&target, &state.read(), "m");
+        members.namesake_ended("r1", vec![POD.into()]);
+        let late = answer("g", MOVED, NodeStatus::Alive);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
+    let alias_a_restart_answers_again_ends: Row = || {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let discovery = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![discovery.clone()]);
+        confirm(&state, &discovery, "a", ELSEWHERE);
+        let Some((_, r2)) = members.pod_ready("r2", MOVED.into()) else {
+            return false;
+        };
+        confirm(&state, &r2, "a", ANOTHER_POD);
+        members.pod_deleted("r2");
+        let leave = NodeState {
+            version: 50,
+            ..entry("a", ANOTHER_POD, NodeStatus::Leaving, None)
+        };
+        gossip(&state, "m").merge_state(vec![leave]);
+        gossip(&state, "m").merge_state(vec![entry("r1", POD, NodeStatus::Alive, Some(""))]);
+        let Some(target) = restart_targets(&state.read(), "m")
+            .find(|(held, _)| held.name == "r1")
+            .map(|(held, address)| NodeState {
+                address: address.to_string(),
+                ..held.clone()
+            })
+        else {
+            return false;
+        };
+        let retry = Probe::start(&target, &state.read(), "m");
+        let back = answer("a", ANOTHER_POD, NodeStatus::Alive);
+        GossipController::record_in_table(&state, "m", &retry, &back);
+        members.pod_ready("r1", POD.into());
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("a", ANOTHER_POD, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
     let alias_another_pod_confirmed_before_the_watch_counts: Row = || {
         let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
         let members = MemberTable::new(Arc::clone(&state), "m");
@@ -1562,6 +1612,14 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         (
             "an alias bound mid-dial at the socket it then left",
             alias_bound_mid_dial_before_a_move_ends,
+        ),
+        (
+            "an alias bound at a socket it left, ended by the namesake there",
+            alias_at_a_socket_it_left_ends_with_the_namesake_there,
+        ),
+        (
+            "an alias a restart of its discovery answers as again",
+            alias_a_restart_answers_again_ends,
         ),
     ]
     .into_iter()

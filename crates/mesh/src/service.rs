@@ -722,13 +722,10 @@ impl NameClaim {
             .collect()
     }
 
-    /// Records that `pods` at `socket` confirmed `member` last; with none, no pod did.
+    /// Records that `pods` at `socket` confirmed `member` last; with none, a pod the watch
+    /// does not follow there did, such as a namesake waiting for the name.
     fn confirm(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
         let key = format!("{NAME_OF}{member}");
-        if pods.is_empty() {
-            own.metadata.remove(&key);
-            return;
-        }
         let texts: Vec<String> = std::iter::once(socket.to_owned()).chain(pods).collect();
         let mut bytes = Vec::new();
         put_texts(&mut bytes, &texts);
@@ -736,7 +733,8 @@ impl NameClaim {
     }
 
     /// Records the member a discovery's alias binds: the pods seen at its socket at the
-    /// dial, else the discovery's own pod unless the watch saw that pod leave the socket.
+    /// dial, else the discovery's own pod unless the watch saw that pod leave the socket, else
+    /// a pod it does not follow there.
     fn bind(own: &mut NodeState, probe: &Probe<'_>, member: &str) {
         let socket = probe.target.address.as_str();
         let mut pods = Self::pods_at_dial(own, probe);
@@ -757,6 +755,14 @@ impl NameClaim {
             .collect()
     }
 
+    /// The members a pod the watch does not follow confirmed last at one of `sockets`.
+    fn unfollowed_at(own: &NodeState, sockets: &[String]) -> Vec<String> {
+        Self::each(own)
+            .filter(|(_, claim)| claim.pods.is_empty() && sockets.contains(&claim.socket))
+            .map(|(member, _)| member.to_owned())
+            .collect()
+    }
+
     /// Drops the claims of the pod `name` at `sockets` once it is gone, so a pod that
     /// takes its name starts with none there.
     fn release(own: &mut NodeState, name: &str, sockets: &[String]) {
@@ -766,8 +772,16 @@ impl NameClaim {
             .collect();
         for (member, mut claim) in released {
             claim.pods.retain(|pod| pod != name);
-            Self::confirm(own, &member, &claim.socket, claim.pods);
+            if claim.pods.is_empty() {
+                Self::forget(own, &member);
+            } else {
+                Self::confirm(own, &member, &claim.socket, claim.pods);
+            }
         }
+    }
+
+    fn forget(own: &mut NodeState, member: &str) {
+        own.metadata.remove(&format!("{NAME_OF}{member}"));
     }
 
     fn holds(&self, name: &str, sockets: &[String]) -> bool {
@@ -875,6 +889,12 @@ fn note_probe_address(
     let check_while_live = matches!(write, Write::Ready { address, .. }
         if held.is_some_and(|member| is_confirmed(member) && member.address != *address));
     let held_address = held.map(|held| held.address.clone());
+    // A reply as the member a discovery's alias binds at the dialed socket binds it again.
+    let rebinds = matches!(write, Write::Answer { probe, answer }
+    if table.get(&probe.target.name).is_some_and(|target| {
+        target.address == probe.target.address
+            && alias_member(target).as_deref() == Some(answer.name.as_str())
+    }));
     // A reply the probe takes names the pods seen at the dialed socket, though it changes
     // no entry, as a leave already held.
     let credited = match write {
@@ -912,7 +932,9 @@ fn note_probe_address(
                 }
             }
             let pods = NameClaim::pods_at_dial(own, probe);
-            if !pods.is_empty() {
+            if rebinds {
+                NameClaim::bind(own, probe, &answer.name);
+            } else if !pods.is_empty() {
                 NameClaim::confirm(own, &answer.name, &probe.target.address, pods);
             }
         }
@@ -966,7 +988,13 @@ fn note_probe_address(
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             if !matches!(write, Write::Terminating { .. }) {
                 own.metadata.remove(&format!("{POD_SEEN}{name}"));
-                NameClaim::release(own, name, &ended.sockets);
+                // One its watch never saw at a socket frees what its discovery's alias bound
+                // to its name, so the next pod of the name starts with none of it.
+                let mut released = ended.sockets.clone();
+                if released.iter().all(String::is_empty) {
+                    released.extend(held_address);
+                }
+                NameClaim::release(own, name, &released);
             }
         }
         Write::SeenTerminating { socket, .. } => {
@@ -986,9 +1014,14 @@ fn note_probe_address(
                 .filter(|at| !holder.as_ref().is_some_and(|holder| holder.has_socket(at)))
                 .cloned()
                 .collect();
-            let names = NameClaim::names_of(own, name, &theirs);
+            let unfollowed = NameClaim::unfollowed_at(own, sockets);
+            let mut names = NameClaim::names_of(own, name, &theirs);
+            names.extend(unfollowed.iter().cloned());
             if !terminating {
                 NameClaim::release(own, name, &theirs);
+                for member in &unfollowed {
+                    NameClaim::forget(own, member);
+                }
             }
             let ended = PodTrace {
                 sockets: sockets.clone(),
@@ -1746,7 +1779,8 @@ impl MemberTable {
     }
 
     /// Follows the pod `name`, terminating at `socket`, that took the name after it ended
-    /// there while it waited for it, so its removal or replacement ends it there again.
+    /// there while it waited for it: writes the live member under the name Down, where the
+    /// rule lets it, and its removal or replacement ends it there again.
     pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
         self.write(Write::SeenTerminating { name, socket })
     }
