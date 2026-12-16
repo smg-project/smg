@@ -469,7 +469,7 @@ struct DirectEncoders {
     #[cfg(feature = "tokenizers-v1")]
     v1: Option<V1Encoder>,
     native: Option<NativeEncoder>,
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     unigram: Option<UnigramEncoder>,
 }
 
@@ -505,7 +505,13 @@ impl DirectEncoders {
             match NativeEncoder::from_tokenizer(tokenizer) {
                 Ok(native) => (Some(native), None, None, EncodePath::Native, None),
                 Err(byte_level) => match WordPieceEncoder::from_tokenizer(tokenizer) {
-                    Ok(wordpiece) => (None, Some(wordpiece), None, EncodePath::Native, None),
+                    Ok(wordpiece) => (
+                        None,
+                        Some(Box::new(wordpiece)),
+                        None,
+                        EncodePath::Native,
+                        None,
+                    ),
                     Err(wordpiece) => match UnigramEncoder::from_tokenizer(tokenizer) {
                         Ok(unigram) => (None, None, Some(unigram), EncodePath::Native, None),
                         Err(unigram) => {
@@ -610,7 +616,7 @@ struct EncoderCore {
     /// The crate's direct WordPiece encoder (see `wordpiece`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer `native` does
     /// not serve.
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     /// The crate's direct Unigram encoder (see `unigram`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer neither encoder
     /// above serves.
@@ -676,7 +682,7 @@ impl EncoderCore {
     fn new(
         tokenizer: HfTokenizer,
         native: Option<NativeEncoder>,
-        wordpiece: Option<WordPieceEncoder>,
+        wordpiece: Option<Box<WordPieceEncoder>>,
         unigram: Option<UnigramEncoder>,
         vocabulary: Option<Vocabulary>,
         model_max_id: Option<TokenIdType>,
@@ -1706,7 +1712,7 @@ impl HuggingFaceTokenizer {
             processor_template,
         )?;
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template)
+            checkpoint.media_handling(&chat_template, &special_tokens)
         });
         let deepseek_v31 = tokenizer_path
             .parent()
@@ -4373,7 +4379,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .glm
             .as_ref()
             .map_or_else(Default::default, |checkpoint| {
-                checkpoint.media_handling(&self.chat_template)
+                checkpoint.media_handling(&self.chat_template, &self.special_tokens)
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
@@ -4387,12 +4393,15 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// Inspect the sibling `config.json` to decide which chat-template renderer to
 /// use. A missing or malformed file falls back to [`Renderer::Jinja`] without
 /// erroring (debug-logged), preserving backward compatibility for every model
-/// not in the architecture list. `has_chat_template` says whether the
-/// checkpoint (its configuration or a template file) or the operator gave a
-/// chat template: the DeepSeek V4 port stands in for the encoder module those
-/// checkpoints ship in place of one, so a checkpoint of that architecture
-/// with a template renders through the template, as the engine's own
-/// renderer does.
+/// not in the architecture list. The architecture alone decides, as it does
+/// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
+/// renders with it whatever chat template it carries or is given. GLM-5.3
+/// is decided beside this, by its architecture and its active template.
+/// `has_chat_template` (the checkpoint's configuration, a template file
+/// beside it, or the operator's) only names the case worth a warning: the
+/// DeepSeek V4 checkpoints ship no template, so a V4-architecture checkpoint
+/// with one (`HuggingFaceTB/nanowhale-100m`, which writes DeepSeek-V3's turn
+/// format) may have been trained on it.
 fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer {
     let path = dir.join("config.json");
     if !path.exists() {
@@ -4438,11 +4447,11 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
     }
     if arch_strs.contains(&"DeepseekV4ForCausalLM") {
         if has_chat_template {
-            debug!(
+            warn!(
                 ?path,
-                "DeepseekV4 architecture with a chat template of its own; using Jinja renderer"
+                "DeepseekV4 architecture with a chat template: the V4 encoder renders its \
+                 prompts, not the template"
             );
-            return Renderer::Jinja;
         }
         debug!(?path, "selected DeepseekV4 chat-template renderer");
         return Renderer::DeepseekV4;

@@ -63,6 +63,8 @@ pub(crate) use self::{
         pick_drawn_ruled,
     },
 };
+#[cfg(feature = "in-process")]
+use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -1654,11 +1656,21 @@ impl PoolRecords {
 
     /// States to the engine's `scratch` what the list says of `rows`, its
     /// rows as one decision wrote them whole ([`Self::write_over`]): the
-    /// rows and the list's key ([`Scratch::whole`]). The one place a front
-    /// states the word.
+    /// rows and the list's key ([`Scratch::whole`]). With
+    /// [`Self::say_whole_side`], the one place a front states the word.
     #[inline]
     fn say_whole(&self, rows: &[Candidate], scratch: &mut Scratch) {
         scratch.whole(rows, self.whole_key);
+    }
+
+    /// [`Self::say_whole`] for the `side` of a pair whose rows these are.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn say_whole_side(&self, side: PairSide, rows: &[Candidate], scratch: &mut Scratch) {
+        match side {
+            PairSide::Prefill => scratch.whole_prefills(rows, self.whole_key),
+            PairSide::Decode => scratch.whole_decodes(rows, self.whole_key),
+        }
     }
 
     /// Every worker's record for one decision, written into `rows` in the
