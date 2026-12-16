@@ -328,6 +328,8 @@ fn a_run_reads_each_side_by_its_own_table_and_judges_the_head() {
     assert_eq!(again.gate, gate);
     assert_eq!(again.bars, read("bars.md"));
     assert_eq!(again.failures, read("failures.md"));
+    assert_eq!(again.scaling, read("scaling.md"));
+    assert_eq!(again.results, read("results.txt"));
 
     // The folder holds a finished run: a second run does not write over it.
     let error = run_cells(&asked, None, None).unwrap_err();

@@ -1,0 +1,56 @@
+shows: Under the controller, a consistent-hash ring keeps each of eight routing keys on one of three gRPC workers, and sends forty keys to the workers whose ring points they name.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself, with its own turn, when the
+  # controller's answer takes longer than this wait (5 ms unwritten). A busy
+  # machine can outlast 5 ms, so the cell waits the most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+  - name: c
+    wire: grpc
+
+script:
+  # Each key's three requests one after the other. No sessions rule is
+  # bound: the ring places each request by the key's hash alone.
+  - send: { as: key-1, count: 3, headers: { x-conv: key-1 } }
+  - send: { as: key-2, count: 3, headers: { x-conv: key-2 } }
+  - send: { as: key-3, count: 3, headers: { x-conv: key-3 } }
+  - send: { as: key-4, count: 3, headers: { x-conv: key-4 } }
+  - send: { as: key-5, count: 3, headers: { x-conv: key-5 } }
+  - send: { as: key-6, count: 3, headers: { x-conv: key-6 } }
+  - send: { as: key-7, count: 3, headers: { x-conv: key-7 } }
+  - send: { as: key-8, count: 3, headers: { x-conv: key-8 } }
+  # Forty keys, one request each. Point n of a worker stands at the hash of
+  # `<address>#n`, so the worker a key names owns it on any ports.
+  - send: { as: points-of-a, count: 14, headers: { x-conv: "${a}#${n}" } }
+  - send: { as: points-of-b, count: 13, headers: { x-conv: "${b}#${n}" } }
+  - send: { as: points-of-c, count: 13, headers: { x-conv: "${c}#${n}" } }
+
+expect:
+  # Any other pick would take three workers in turn, or by load.
+  - answers: { of: key-1, status: 200, one_worker: true }
+  - answers: { of: key-2, status: 200, one_worker: true }
+  - answers: { of: key-3, status: 200, one_worker: true }
+  - answers: { of: key-4, status: 200, one_worker: true }
+  - answers: { of: key-5, status: 200, one_worker: true }
+  - answers: { of: key-6, status: 200, one_worker: true }
+  - answers: { of: key-7, status: 200, one_worker: true }
+  - answers: { of: key-8, status: 200, one_worker: true }
+  # A key that reaches the controller as one value for every request would
+  # put all forty on one worker.
+  - answers: { of: points-of-a, status: 200, worker: { a: 14 } }
+  - answers: { of: points-of-b, status: 200, worker: { b: 13 } }
+  - answers: { of: points-of-c, status: 200, worker: { c: 13 } }
+  # A gRPC placement the controller answered counts under `controller`; one
+  # the gateway made by itself would count under its profile.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller, connection_mode: grpc }
+      is: 64

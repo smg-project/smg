@@ -315,6 +315,14 @@ impl EngineOutput for SglangOutput {
     fn finished(&self) -> bool {
         self.finish_reason.is_some()
     }
+
+    fn completed_normally(&self) -> bool {
+        self.finish_reason
+            .as_deref()
+            .is_some_and(|reason| !reason.eq_ignore_ascii_case("abort"))
+            && self.finish_err_type.is_none()
+            && self.finish_status.is_none_or(|status| status < 400)
+    }
 }
 
 impl BatchTokenIDSlimOutput {

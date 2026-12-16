@@ -1204,7 +1204,10 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         )
         if not response.loads:
             return None
-        return engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = len(ranks)
+        return record
 
     async def GetTokenizer(
         self,

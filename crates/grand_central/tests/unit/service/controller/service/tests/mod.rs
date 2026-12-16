@@ -701,6 +701,7 @@ fn saw(holder: &str, term: u64) -> ElectionObservation {
         holder: holder.to_owned(),
         term,
         looked: true,
+        takeovers: [0; 2],
     }
 }
 
@@ -972,6 +973,7 @@ fn a_follower_names_the_holder_its_last_look_saw() {
         holder: String::new(),
         term: 5,
         looked: false,
+        takeovers: [0; 2],
     });
     assert_eq!(service.leader_info(now), answer("", "", 5, false));
 }

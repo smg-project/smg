@@ -7,6 +7,7 @@ use smg_grand_central::engine::{LentList, PartnerClasses, PublishedList};
 use smg_worker::{
     identity::basic::Worker,
     pd::pairing::{PairingMismatch, PdPairing, PdPairingMode},
+    registry::RoutingSnapshot,
 };
 
 use crate::routers::common::{pair_classes, place_request::stated_facts, snapshot::RoutingPool};
@@ -83,6 +84,9 @@ pub(crate) struct PdPairIndex {
     pub partners: Vec<Arc<[Arc<dyn Worker>]>>,
     /// Set when both pools have workers and no pair is compatible.
     pub refusal: Option<PairingRefusal>,
+    /// The generation the pools are of, in which a retry finds the
+    /// engines it tried.
+    generation: Arc<RoutingSnapshot>,
     published: OnceLock<Published>,
 }
 
@@ -93,7 +97,31 @@ struct Published {
 }
 
 impl PdPairIndex {
+    /// The pairs of `generation`'s pools on `wire` under `mode`.
+    pub(crate) fn of(generation: Arc<RoutingSnapshot>, wire: PdWire, mode: PdPairingMode) -> Self {
+        let (prefill, decode) = wire.pools();
+        let prefill_pool = Arc::clone(generation.pool(prefill));
+        let decode_pool = Arc::clone(generation.pool(decode));
+        Self::paired(generation, prefill_pool, decode_pool, wire, mode)
+    }
+
+    /// The pairs of the two lists, in a generation of their workers alone.
+    #[cfg(test)]
     pub(crate) fn build(
+        prefill_pool: Arc<[Arc<dyn Worker>]>,
+        decode_pool: Arc<[Arc<dyn Worker>]>,
+        wire: PdWire,
+        mode: PdPairingMode,
+    ) -> Self {
+        use smg_worker::registry::Generation;
+
+        let members = prefill_pool.iter().chain(decode_pool.iter()).cloned();
+        let generation = Arc::new(RoutingSnapshot::of(members.collect()));
+        Self::paired(generation, prefill_pool, decode_pool, wire, mode)
+    }
+
+    fn paired(
+        generation: Arc<RoutingSnapshot>,
         prefill_pool: Arc<[Arc<dyn Worker>]>,
         decode_pool: Arc<[Arc<dyn Worker>]>,
         wire: PdWire,
@@ -138,8 +166,13 @@ impl PdPairIndex {
             prefill: prefill.into(),
             partners,
             refusal,
+            generation,
             published: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn generation(&self) -> &RoutingSnapshot {
+        &self.generation
     }
 
     /// Build once per index on first use by the engine. Concurrent callers wait for initialization.
@@ -167,6 +200,8 @@ impl PdPairIndex {
     }
 
     pub(crate) fn empty(wire: PdWire) -> Self {
+        use smg_worker::registry::Generation;
+
         Self {
             wire,
             prefill_pool: Arc::from([]),
@@ -174,6 +209,7 @@ impl PdPairIndex {
             prefill: Arc::from([]),
             partners: Vec::new(),
             refusal: None,
+            generation: Arc::new(RoutingSnapshot::of(Arc::from([]))),
             published: OnceLock::new(),
         }
     }
