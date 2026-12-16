@@ -1661,10 +1661,12 @@ fn the_typed_response_format_overrides_a_chat_template_kwargs_entry() {
             json!({"type": "json_object"}),
         ),
         ("custom".to_string(), json!(true)),
+        (RESPONSE_SCHEMA_KEY.to_string(), json!({"type": "array"})),
     ]));
     let typed = serde_json::to_value(request.response_format.as_ref().unwrap()).unwrap();
     let kwargs = kwargs_for(&request);
     assert_eq!(kwargs[RESPONSE_FORMAT_KEY], typed);
+    assert!(!kwargs.contains_key(RESPONSE_SCHEMA_KEY), "{kwargs:?}");
     assert_eq!(kwargs.get("custom"), Some(&json!(true)));
 
     let unread = build_chat_template_kwargs(
@@ -1675,10 +1677,87 @@ fn the_typed_response_format_overrides_a_chat_template_kwargs_entry() {
         &|| false,
     );
     assert_eq!(unread[RESPONSE_FORMAT_KEY], json!({"type": "json_object"}));
+    assert_eq!(unread[RESPONSE_SCHEMA_KEY], json!({"type": "array"}));
 
     request.response_format = None;
     let kwargs = kwargs_for(&request);
     assert_eq!(kwargs[RESPONSE_FORMAT_KEY], json!({"type": "json_object"}));
+    assert_eq!(kwargs[RESPONSE_SCHEMA_KEY], json!({"type": "array"}));
+}
+
+/// Kimi K3's renderer writes the schema of a `json_schema` format from a
+/// `response_schema` kwarg where one is given, else from the format's own
+/// schema. Under the typed `response_format` the client's `response_schema`
+/// goes too, so the prompt names the schema decoding enforces (the typed
+/// format's) and not the client's. A kwarg format alone keeps it.
+#[test]
+fn k3_renders_the_typed_schema_over_a_client_response_schema() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let ranks: String = (0u32..256)
+        .map(|b| format!("{} {b}\n", STANDARD.encode([b as u8])))
+        .collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("tiktoken.model"), ranks).expect("tiktoken.model");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"added_tokens_decoder": {
+                "300": {"content": "<|open|>", "special": false},
+                "301": {"content": "<|close|>", "special": false},
+                "302": {"content": "<|sep|>", "special": false},
+                "303": {"content": "<|end_of_msg|>", "special": true}
+            }}"#,
+    )
+    .expect("tokenizer_config.json");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+    )
+    .expect("config.json");
+    let tokenizer = llm_tokenizer::create_tokenizer(dir.path().to_str().expect("utf-8 path"))
+        .expect("the K3 stand-in");
+    let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "r", "schema": {"type": "object"}
+        }},
+        "chat_template_kwargs": {
+            "response_format": {"type": "json_object"},
+            "response_schema": {"type": "array"}
+        }
+    }))
+    .expect("the request");
+    let render = |request: &ChatCompletionRequest| {
+        process_with_derived_profile(
+            request,
+            tokenizer.as_ref(),
+            None,
+            MediaPartOrder::MediaFirst,
+        )
+        .expect("render")
+        .0
+        .text
+    };
+    let text = render(&request);
+    assert!(
+        text.contains("schema:\n```json\n{\"type\":\"object\"}\n```"),
+        "{text:?}"
+    );
+    assert!(!text.contains("array"), "{text:?}");
+
+    request.response_format = None;
+    request.chat_template_kwargs = Some(HashMap::from([
+        (
+            RESPONSE_FORMAT_KEY.to_string(),
+            json!({"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}),
+        ),
+        ("response_schema".to_string(), json!({"type": "array"})),
+    ]));
+    let text = render(&request);
+    assert!(
+        text.contains("schema:\n```json\n{\"type\":\"array\"}\n```"),
+        "{text:?}"
+    );
 }
 
 /// A control the template never reads is not handed to it: a `response_format`

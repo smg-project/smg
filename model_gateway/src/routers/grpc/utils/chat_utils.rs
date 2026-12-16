@@ -758,6 +758,9 @@ pub(crate) fn process_content_format(
 pub(super) const REASONING_EFFORT_KEY: &str = "reasoning_effort";
 pub(super) const TOOL_CHOICE_KEY: &str = "tool_choice";
 const RESPONSE_FORMAT_KEY: &str = "response_format";
+/// The kwarg Kimi K3's renderer takes a `json_schema` format's schema from
+/// ahead of the format's own (`kimi_k3_xtml::push_response_format`).
+const RESPONSE_SCHEMA_KEY: &str = "response_schema";
 
 /// The template kwarg both prompt paths tell the tool choice through: the
 /// chat value as sent, so a renderer reads one shape under
@@ -777,7 +780,9 @@ pub(crate) fn insert_tool_choice_kwarg(
 /// rendering, defaulting, and validation); an explicit `chat_template_kwargs`
 /// entry wins, except for two keys. The typed `response_format` owns its key,
 /// written over an entry, so the prompt names the format the decoding
-/// constraint enforces (an entry alone still reaches the template). The
+/// constraint enforces (an entry alone still reaches the template); a
+/// `response_schema` entry, which a renderer would read ahead of the typed
+/// format's schema, goes with it. The
 /// request-level effort (`thinking.effort`, else the top-level field) owns
 /// `reasoning_effort`, as the engine's own server renders it, written over an
 /// entry as the request's provider profile hands it to the template
@@ -840,6 +845,7 @@ fn build_chat_template_kwargs(
     if let Some(response_format) = response_format {
         if let Ok(value) = serde_json::to_value(response_format) {
             combined.insert(RESPONSE_FORMAT_KEY.to_string(), value);
+            combined.remove(RESPONSE_SCHEMA_KEY);
         }
     }
     if request.effective_reasoning_effort().is_some() {
