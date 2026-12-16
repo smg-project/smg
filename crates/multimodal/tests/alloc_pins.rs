@@ -3176,3 +3176,181 @@ fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
         );
     }
 }
+
+/// Pixtral's one-pass wire writes a 1024x768 RGB image directly into its output
+/// wire buffer without allocating or zero-filling an intermediate 2.36 MB
+/// planar byte buffer: only one large allocation (`wire`) on a cold pool.
+#[test]
+fn pixtral_one_pass_wire_holds_no_intermediate_planes() {
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let image = DynamicImage::ImageRgb8(RgbImage::new(1024, 768));
+
+    assert!(
+        processor
+            .preprocess_wire(&[&image], EncoderDtype::Float16)
+            .is_none(),
+        "1024x768 (float16): declined to two-pass road"
+    );
+    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    counted(|| {
+                        processor
+                            .preprocess_wire(&[&image], dtype)
+                            .expect("float dtype returns Some")
+                            .expect("1024x768 passthrough succeeds")
+                    })
+                })
+                .join()
+                .expect("wire thread")
+        });
+        returned(inputs);
+        assert_eq!(
+            count.large, 1,
+            "1024x768 ({dtype}): expected only the output wire large buffer, got {count:?}"
+        );
+    }
+}
+
+/// Small and stack-table Pixtral wires (`8x8` and `17x17` with `patch_size=1`,
+/// plus `32x32` with `patch_size=16`) allocate no 1,536-byte or 3,072-byte heap
+/// wire table in any float dtype.
+#[test]
+fn small_pixtral_wires_allocate_no_heap_table() {
+    use llm_multimodal::vision::{preprocessor_config::PatchSize, processors::PixtralProcessor};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let default_proc = PixtralProcessor::new();
+    let unit_cfg = PreProcessorConfig {
+        patch_size: Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        }),
+        ..Default::default()
+    };
+    let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+
+    for (proc, side, dtypes) in [
+        (
+            &unit_proc,
+            8u32,
+            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
+        ),
+        (
+            &unit_proc,
+            17u32,
+            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
+        ),
+        (
+            &default_proc,
+            32u32,
+            &[EncoderDtype::BFloat16, EncoderDtype::Float32][..],
+        ),
+    ] {
+        let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
+        for &dtype in dtypes {
+            let wire_bytes = 3 * side as usize * side as usize * dtype.element_size();
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (inputs, count) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        counted(|| {
+                            proc.preprocess_wire(&[&image], dtype)
+                                .expect("float dtype returns Some")
+                                .expect("passthrough RGB image succeeds")
+                        })
+                    })
+                    .join()
+                    .expect("wire thread")
+            });
+            returned(inputs);
+            assert!(
+                count.bytes < wire_bytes + 1_536,
+                "{side}x{side} ({dtype}): allocated {} bytes (wire {wire_bytes}), exceeds wire_bytes + 1_536",
+                count.bytes
+            );
+        }
+    }
+}
+
+/// Refusing an empty image in the middle or at the end of a same-size Pixtral
+/// batch allocates no large buffer, leaks no bytes, and recycles nothing to
+/// the pool (`after == baseline`).
+#[test]
+fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
+    use common::counting_alloc::HELD_BYTES;
+    use llm_multimodal::vision::{preprocessor_config::PatchSize, processors::PixtralProcessor};
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    let big_cfg = PreProcessorConfig {
+        patch_size: Some(PatchSize {
+            height: Some(512),
+            width: Some(512),
+        }),
+        ..Default::default()
+    };
+    let big_proc = PixtralProcessor::from_preprocessor_config(&big_cfg);
+    let good = DynamicImage::ImageRgb8(RgbImage::new(16, 16));
+    let big = DynamicImage::ImageRgb8(RgbImage::new(512, 512));
+    let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
+
+    for (label, proc, batch) in [
+        ("middle 0x0", &processor, vec![&good, &empty, &good]),
+        ("trailing 0x0", &processor, vec![&good, &empty]),
+        ("pooled-scale trailing 0x0", &big_proc, vec![&big, &empty]),
+    ] {
+        let expected = proc.preprocess(&batch).expect_err("preprocess refuses");
+        assert!(
+            proc.preprocess_wire(&batch, EncoderDtype::Float16)
+                .is_none(),
+            "{label} (float16): declined"
+        );
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (err, baseline, after, count) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let [baseline, _] = HELD_BYTES.get();
+                        let (res, count) = counted(|| {
+                            proc.preprocess_wire(&batch, dtype)
+                                .expect("returns Some")
+                                .expect_err("refused")
+                        });
+                        let [after, _] = HELD_BYTES.get();
+                        (res, baseline, after, count)
+                    })
+                    .join()
+                    .expect("wire thread")
+            });
+            assert_eq!(err.to_string(), expected.to_string(), "{label} ({dtype})");
+            assert_eq!(count.large, 0, "{label} ({dtype}): {count:?}");
+            assert_eq!(
+                after,
+                baseline,
+                "{label} ({dtype}): leaked or recycled {} bytes",
+                after.saturating_sub(baseline)
+            );
+        }
+    }
+}
