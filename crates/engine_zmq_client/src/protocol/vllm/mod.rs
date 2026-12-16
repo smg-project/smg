@@ -31,7 +31,8 @@ use crate::{
         handshake::EngineCoreReadyResponse,
         vllm::{
             output::{
-                decode_engine_core_outputs, DpControlMessage, EngineCoreOutput, EngineCoreOutputs,
+                decode_engine_core_outputs, DpControlMessage, EngineCoreFinishReason,
+                EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -70,6 +71,25 @@ impl EngineOutput for EngineCoreOutput {
 
     fn finished(&self) -> bool {
         EngineCoreOutput::finished(self)
+    }
+
+    fn completed_normally(&self) -> bool {
+        match self.finish_reason {
+            Some(
+                EngineCoreFinishReason::Stop
+                | EngineCoreFinishReason::Length
+                | EngineCoreFinishReason::Repetition,
+            ) => true,
+            Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error) | None => false,
+        }
+    }
+
+    fn generated_tokens(&self) -> bool {
+        !self.new_token_ids.is_empty()
+    }
+
+    fn retains_kv_on_finish(&self) -> bool {
+        self.kv_transfer_params.is_some()
     }
 }
 
@@ -121,6 +141,18 @@ impl VllmLayout {
 /// transport and decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
 
+/// Read the connector's transfer direction without copying the sampling parameters.
+fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
+    request
+        .sampling_params
+        .as_ref()
+        .and_then(|params| params.extra_args.as_ref())
+        .and_then(|args| args.get("kv_transfer_params"))
+        .and_then(|params| params.get(key))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 impl EngineProtocol for VllmProtocol {
     type Request = EngineCoreRequest;
     type Output = EngineCoreOutput;
@@ -147,12 +179,24 @@ impl EngineProtocol for VllmProtocol {
         true
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.request_id)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.request_id
     }
 
     fn data_parallel_rank(request: &Self::Request) -> Option<u32> {
         request.data_parallel_rank
+    }
+
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        transfer_flag(request, "do_remote_decode")
+    }
+
+    fn retains_kv_on_abort(request: &Self::Request) -> bool {
+        !request.abort_immediately && transfer_flag(request, "do_remote_prefill")
     }
 
     fn validate(request: &Self::Request) -> Result<()> {
