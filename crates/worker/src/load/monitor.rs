@@ -2343,8 +2343,9 @@ impl<G: Generation> WorkerMonitor<G> {
         // Decide all retirement cutoffs before splicing. Otherwise a
         // pre-change push can replace the poll's only live voter and
         // then be retired when the width evidence is applied.
-        let dropped_legacy_floor = confirming
-            && width.complete
+        // A racing omission may prevent membership confirmation even
+        // though the poll still clears a listed row's wider push floor.
+        let dropped_legacy_floor = clear_floor
             && !width.pinned
             && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
                 width.mask & rank_bit(row.dp_rank) != 0
@@ -2355,10 +2356,8 @@ impl<G: Generation> WorkerMonitor<G> {
                         .explicit_width
                         .is_some_and(|(n, at)| at >= asked && n >= s.width.pushed_floor())
             });
-        let remapped = confirming
-            && (replaces_member
-                || (omitted != 0 && anchor.conflict.is_some())
-                || dropped_legacy_floor);
+        let remapped = dropped_legacy_floor
+            || (confirming && (replaces_member || (omitted != 0 && anchor.conflict.is_some())));
         let added = if confirming {
             anchor.additions(width.mask)
         } else {
