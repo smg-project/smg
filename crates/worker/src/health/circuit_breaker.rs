@@ -262,7 +262,8 @@ impl CircuitBreaker {
         &self.config
     }
 
-    /// Check if a request can be executed (lock-free hot path)
+    /// Check if a request can be executed. Lock-free unless an open
+    /// circuit's timeout has passed: that move takes the lock.
     #[inline]
     pub fn can_execute(&self) -> bool {
         let state = self.state();
@@ -273,7 +274,8 @@ impl CircuitBreaker {
         }
     }
 
-    /// Get the current state (lock-free)
+    /// Get the current state. Lock-free unless an open circuit's timeout has
+    /// passed: that move takes the lock.
     #[inline]
     pub fn state(&self) -> CircuitState {
         self.check_and_update_state_returning()
@@ -288,7 +290,8 @@ impl CircuitBreaker {
         from_routing_word(self.routing.load(Ordering::Acquire)).0
     }
 
-    /// Check and update state, returning the current state (lock-free)
+    /// Check and update state, returning the current state. Lock-free unless
+    /// an open circuit's timeout has passed: that move takes the lock.
     #[inline]
     fn check_and_update_state_returning(&self) -> CircuitState {
         let (state, entered_ms) = from_routing_word(self.routing.load(Ordering::Acquire));
@@ -1470,7 +1473,9 @@ mod tests {
                     cb.record_outcome_while_closed(false);
                 }
                 Record::Timeout => {
-                    cb.state();
+                    // A routing read that loaded the first opening past its
+                    // timeout, deciding under the lock after the reopen.
+                    cb.put_on_trial_at_timeout();
                 }
                 Record::ClearStreak => cb.clear_failure_streak(),
             }
