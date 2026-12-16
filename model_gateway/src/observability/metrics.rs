@@ -850,8 +850,9 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_cache_aware_policy_branch_total",
-        "Cache-aware tree-mode selection branch (tree_match, spill, expected_wait_fallback, \
-         first_healthy_fallback), by selection policy"
+        "Cache-aware selection branch by selection policy: tree mode (tree_match, spill, \
+         expected_wait_fallback, first_healthy_fallback) and event mode (event_hit, event_miss, \
+         event_spill, warmup_slice, warmup_divert)"
     );
     describe_counter!(
         "smg_selection_decisions_total",

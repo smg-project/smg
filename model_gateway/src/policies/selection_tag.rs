@@ -37,7 +37,8 @@ pub const NOT_DEEPEST: &str = "not_deepest";
 
 /// The outcome of a pick that holds `held` of the request's prefix, where the
 /// deepest any worker the decision read holds is `deepest` (both in one
-/// unit, as the tree or the KV index held them at the decision). `every_holder_read` says the decision read each holder's own depth;
+/// unit, as the tree or the KV index held them at the decision).
+/// `every_holder_read` says the decision read each holder's own depth;
 /// without it a pick outside the deepest holders whose depth it did not read
 /// (`held` at zero) is [`NOT_DEEPEST`], not a [`NON_HOLDER`].
 pub fn outcome(held: f64, deepest: f64, every_holder_read: bool) -> &'static str {
