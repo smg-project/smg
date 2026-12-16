@@ -98,11 +98,17 @@ It then applies the [tenant's cap](policy-spec.md#tenants).
 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
-| `filter` | list | Each a name, or `has-room` with its rule | `[]` | The filters, in order. |
+| `filter` | list | Each a name, `has-room` with its rule, or `has-capacity` with its setting | `[]` | The filters, in order. |
 | `score` | list | Each a name, or a name with its weight and settings | `[]` | The scorers. |
 | `pick` | string or map | One picker | Required | The picker: a name, or `best` or `best-with-temperature` with settings. |
 | `sent_ttl_ms` | integer | 1 or above | Unset: sends do not expire by age | How long a send counts, in milliseconds. |
 | `sent_report_delay_ms` | integer | 1 or above | Unset | How long after a send a report must be sampled to end it, in milliseconds. |
+
+### `has-capacity` with a setting
+
+| Field | Type | Bounds | Default | Meaning |
+|---|---|---|---|---|
+| `refuse_when_all_overloaded` | boolean | Explicit values must agree within each [live or shadow decision](stages.md#when-every-worker-is-overloaded) and with a block that sheds | unset | Answer 503 when load limits close every worker. Unset inherits the binding's rule. With `false` the profile picks among them. |
 
 ### `has-room` with a rule
 
@@ -223,14 +229,22 @@ Limits that read only reports or signals steer placement without holding request
 | `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
 | `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |
 
-`load.max_running` counts requests, so its metrics should count requests too: `load.running`, `load.queued` or `sent.requests`.
+`load.max_running` counts requests, so its metrics should count requests too: `load.running`, `load.queued` or `sent.requests`, or `sent.in_flight` on its own.
+Summing `sent.in_flight` with `load.running` or `load.queued` counts a running or queued request twice.
 A worker that states no running window always has capacity under such a limit.
 One worker's metrics sum to at most 1e27: more is over every ceiling a role can state, so no judgment changes.
 The reader knows no unit of a metric, and takes a token metric under it unchecked.
 
-One name in `metrics` is a load limit's own: `sent.uncached_tokens`, for the `single` role, in a host's own process and in the standalone service.
+Two names in `metrics` are a load limit's own.
+`sent.uncached_tokens` works for the `single` role in a host's own process and in the standalone service.
 A load limit of the `prefill` or `decode` role takes it too in a host's own process, where `pd-pair` and `epd` bindings alone name its admission.
 Every other load limit refuses it.
+
+`sent.in_flight` works for the `single` role under a host that says `counting_worker_load`.
+Every other load limit refuses it.
+It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
+A load report does not clear it, and normal completions free room at the next restate.
+A batch of N sub-requests is admitted as one request and can push the count up to N-1 past the limit.
 
 ### `admissions.<name>.scheduler`
 

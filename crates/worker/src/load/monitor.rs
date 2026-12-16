@@ -32,11 +32,12 @@
 //!   alone and will skip non-Ready workers on its next tick). A worker
 //!   that turns `Ready` from `Pending` is asked at once by the loops of
 //!   its groups (see Polling).
-//! - `RecvError::Lagged`: stop every loop, clear shared state, and
+//! - `RecvError::Lagged`: stop every loop, reset scoring, and
 //!   rebuild from the current registry snapshot. Monitoring state is
 //!   derived data; full rebuild is the recovery mechanism. A worker
 //!   that pushed its loads and left in the lost window is evicted
-//!   there, as its event would have.
+//!   there, as its event would have. Admission keeps each surviving
+//!   registration's last publication, including a start or withdrawal.
 //!
 //! ## Polling
 //!
@@ -49,12 +50,10 @@
 //!    protection on a group member needs the data (the original
 //!    conditional gate — never "never poll").
 //! 2. Fetch loads concurrently from each of them that its load stream
-//!    does not serve and whose last fetch has answered.
-//! 3. For each batch of answers, those that come within
-//!    `POLLED_PUBLISH_WINDOW` of its first: update load-aware policies and
-//!    the DP cache.
-//! 4. Atomically clear the stale entries of the batch's workers from the
-//!    watch channel and merge in the fresh loads.
+//!    does not serve and whose last fetch, in any group, is delivered.
+//! 3. Batch answers within `POLLED_PUBLISH_WINDOW` of the first. Merge
+//!    newer and queued pushes and publish each outcome for the registration asked.
+//! 4. Pass the merged reports to load-aware policies and the DP cache.
 //!
 //! A group's interval is the smallest its workers state for themselves, in
 //! whole seconds, and the monitor's own where none states one
@@ -96,12 +95,13 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Weak,
     },
+    thread::ThreadId,
     time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
 use futures::{future::BoxFuture, stream::FuturesUnordered};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use reqwest::StatusCode;
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::{
@@ -124,7 +124,7 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadReceiver, LoadSnapshot, LoadState},
+        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced},
     },
     metrics::{
         intern_model_label,
@@ -546,28 +546,20 @@ pub trait LoadConsumer: Send + Sync {
     }
 }
 
-/// A worker's pushed report on file, with the incarnation whose record
-/// started it. A reset holds the report to that worker: one that left, was
-/// replaced or left `Ready` while registry events were lost is evicted
-/// there ([`WorkerMonitor::evict_lost_pushers`]). The pusher was the
-/// registry's worker at the URL when its record started the report,
-/// `Ready` or not, and the report holds that worker's records alone: a
-/// record of any other worker starts it again or is dropped.
+/// Only the registered worker can start a file, including while `Pending`.
+/// A replacement at the same URL starts its own file and queue entry.
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
-    /// Minimum expected DP rank count (1 for pinned workers; declared `dp_size`
-    /// or polled width for unpinned workers so partial pushes stay incomplete).
-    expected_dp_ranks: usize,
+    /// A failure already complete at this push cannot retire it.
+    next_completion: u64,
+    /// The worker's declared width and evidence from polls and pushes.
+    coverage: RankCoverage,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
-    /// A record came while the pusher was not `Ready`: its rank is on file
-    /// and its engine series is held. The file stays in the flush's queue
-    /// until a flush finds the pusher `Ready`: that one writes every
-    /// rank's series, publishes the report and clears the mark.
+    /// Hold a non-Ready worker's series until its first publication.
     series_held: bool,
-    /// The pusher stands in the flush's queue: a record of the same window
-    /// queues it once.
+    /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
 }
 
@@ -594,26 +586,58 @@ fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
     declared.unwrap_or(1).max(1)
 }
 
-type PolledRankWidth = (Weak<dyn Worker>, usize);
+type PolledRankWidth = (Weak<dyn Worker>, RankCoverage);
+
+/// A fallback union can span successive frontends. Keep it separate from
+/// widths learned directly from a declaration or a single poll.
+#[derive(Clone, Copy, Default)]
+struct RankCoverage {
+    expected: usize,
+    observed: u64,
+}
+
+impl RankCoverage {
+    /// Count global rank IDs, including those seen only on a previous poll.
+    fn floor(self) -> usize {
+        self.expected.max(self.observed.count_ones() as usize)
+    }
+
+    /// An attested listing replaces speculative IDs even before KV profiling.
+    /// Only a complete poll or a departure can shrink the independent width.
+    fn observe(&mut self, poll: &PolledWidth, ranks: u64, reset_width: bool, verified: bool) {
+        let expected = poll.declared.max(poll.polled);
+        self.expected = if reset_width {
+            expected
+        } else {
+            self.expected.max(expected)
+        };
+        if reset_width || (verified && poll.polled >= self.expected) {
+            self.observed = ranks;
+        } else {
+            self.observed |= ranks;
+        }
+    }
+}
 
 fn same_worker_weak(weak: &Weak<dyn Worker>, worker: &Arc<dyn Worker>) -> bool {
     weak.strong_count() > 0 && std::ptr::addr_eq(weak.as_ptr(), Arc::as_ptr(worker))
 }
 
-/// Count distinct considered DP ranks in `load`, capped at `MAX_RANKS` (zero heap alloc).
-fn distinct_dp_ranks(load: &WorkerLoadResponse) -> usize {
-    let mut seen = [0_i32; value_bounds::MAX_RANKS];
-    let mut count = 0;
-    for row in &load.loads {
-        if value_bounds::considers(None, row.dp_rank) && !seen[..count].contains(&row.dp_rank) {
-            seen[count] = row.dp_rank;
-            count += 1;
-            if count == value_bounds::MAX_RANKS {
-                break;
-            }
-        }
+/// Only unpinned workers track rank sets, each bounded by `MAX_RANKS`.
+fn rank_bit(rank: i32) -> u64 {
+    const { assert!(value_bounds::MAX_RANKS <= u64::BITS as usize) };
+    if value_bounds::considers(None, rank) {
+        1_u64 << rank
+    } else {
+        0
     }
-    count
+}
+
+/// Distinct managed rank IDs, independent of row order and the lowest ID.
+fn rank_mask(load: &WorkerLoadResponse) -> u64 {
+    load.loads
+        .iter()
+        .fold(0, |mask, row| mask | rank_bit(row.dp_rank))
 }
 
 /// Whether a poll carries per-rank telemetry (gRPC `GetLoads`, even when KV
@@ -646,9 +670,57 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
     {
         let declared = pushed_expected_dp_ranks(worker);
         if declared > 1 {
-            load.dp_rank_count = load
-                .dp_rank_count
-                .max(i32::try_from(declared).unwrap_or(i32::MAX));
+            let floor = i32::try_from(declared).unwrap_or(i32::MAX);
+            if floor > load.dp_rank_count {
+                load.dp_rank_count = floor;
+                load.dp_rank_count_unverified = true;
+            }
+        }
+    }
+}
+
+/// What merging a poll's answer into a pushed file did to the answer.
+#[derive(Default)]
+struct MergedPoll {
+    pushed: usize,
+    dropped_from_verdict: bool,
+}
+
+/// What one poll says of a worker's DP rank width.
+struct PolledWidth {
+    declared: usize,
+    polled: usize,
+    complete: bool,
+    ranks: u64,
+    verified: bool,
+}
+
+impl PolledWidth {
+    fn of(worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) -> Self {
+        let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+        let ranks = rank_mask(load);
+        let polled = if worker.dp_rank().is_some() {
+            usize::from(!load.loads.is_empty())
+        } else {
+            // gRPC servicers (e.g. Python vLLM `scheduler_loads.py`) advertise
+            // managed width via `dp_rank_count`; HTTP `/v1/loads` uses row count.
+            let advertised = if is_grpc {
+                usize::try_from(load.dp_rank_count).unwrap_or(0)
+            } else {
+                0
+            };
+            (ranks.count_ones() as usize).max(advertised)
+        };
+        Self {
+            declared: pushed_expected_dp_ranks(worker),
+            polled,
+            complete: confirms_complete_ranks(load),
+            ranks: if carries_per_rank_telemetry(is_grpc, load) {
+                ranks
+            } else {
+                0
+            },
+            verified: is_grpc && load.verified_dp_rank_count().is_some(),
         }
     }
 }
@@ -659,20 +731,97 @@ impl PushedFile {
     }
 
     /// An empty report started by `pusher`, seeded with any pre-push polled width.
-    fn started_by(pusher: &Arc<dyn Worker>, polled_expected: usize) -> Self {
-        let expected_dp_ranks = if pusher.dp_rank().is_some() {
-            1
-        } else {
-            pushed_expected_dp_ranks(pusher).max(polled_expected)
-        };
+    fn started_by(pusher: &Arc<dyn Worker>, mut coverage: RankCoverage) -> Self {
+        coverage.expected = coverage.expected.max(pushed_expected_dp_ranks(pusher));
         Self {
-            report: WorkerLoadResponse::default(),
-            expected_dp_ranks,
+            report: WorkerLoadResponse {
+                dp_rank_count_unverified: true,
+                ..WorkerLoadResponse::default()
+            },
+            coverage,
             pusher: Arc::clone(pusher),
+            next_completion: 0,
             samples: Vec::new(),
             series_held: false,
             queued: false,
         }
+    }
+
+    /// The widest positive `dp_rank_count` a rank on file last pushed (`0`
+    /// when none has been advertised or after a confirmed complete poll).
+    fn advertised_pushed_dp_ranks(&self) -> usize {
+        self.samples
+            .iter()
+            .map(|sample| sample.pushed_width)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// When a file spans two frontends, a complete set of matching
+    /// push advertisements corroborates the new poll's smaller ID set.
+    fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
+        self.report
+            .loads
+            .iter()
+            .zip(&self.samples)
+            .filter(|(row, sample)| {
+                poll.ranks & rank_bit(row.dp_rank) != 0 && sample.pushed_width == poll.polled
+            })
+            .count()
+            == poll.polled
+    }
+
+    /// The rank count a report of `rows` rows publishes at least, from the
+    /// pushes on file: the widest positive `dp_rank_count` a rank on file
+    /// last pushed and, while an unpinned rank still has a placeholder
+    /// row, one more than `rows` so the report reads as partial. That
+    /// count is no width: a single-rank worker whose engine has not reported
+    /// yet publishes `1/2`.
+    fn pushed_dp_ranks(&self, rows: usize) -> usize {
+        let advertised = self.advertised_pushed_dp_ranks();
+        if self.pusher.dp_rank().is_none() && self.report.loads.iter().any(|row| row.is_placeholder)
+        {
+            advertised.max(rows.saturating_add(1))
+        } else {
+            advertised
+        }
+    }
+
+    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
+        self.queued = false;
+        if self.report.loads.is_empty() {
+            return None;
+        }
+        for sample in &mut self.samples {
+            sample.unpublished = false;
+        }
+        if self.series_held {
+            for at in 0..self.report.loads.len() {
+                self.write_rank_series(at, self.pusher.model_id());
+            }
+            self.series_held = false;
+        }
+        let mut load = self.report.clone();
+        self.stamp(&mut load, timestamp);
+        load.dp_rank_count = i32::try_from(
+            load.loads
+                .len()
+                .max(self.coverage.floor())
+                .max(self.pushed_dp_ranks(load.loads.len())),
+        )
+        .unwrap_or(i32::MAX);
+        Some(LoadOutcome::report(Arc::new(load)))
+    }
+
+    fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
+        if self.report.timestamp.is_empty() {
+            let at = timestamp.get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
+            self.report.timestamp.clone_from(at);
+        }
+        load.timestamp.clone_from(&self.report.timestamp);
+        "pushed".clone_into(&mut load.version);
+        load.sampled_at = self.report.sampled_at;
+        load.aggregate = None;
     }
 
     // When a rank leaves, remove its sample at the same index.
@@ -680,6 +829,8 @@ impl PushedFile {
         &mut self,
         mut keep: impl FnMut(&mut SchedulerLoadSnapshot, &mut RankSample) -> bool,
     ) {
+        let pusher = &self.pusher;
+        let mut models = None;
         let stated = &mut self.samples;
         let (mut read, mut kept) = (0, 0);
         self.report.loads.retain_mut(|row| {
@@ -691,6 +842,16 @@ impl PushedFile {
                     *slot = own;
                 }
                 kept += 1;
+            } else {
+                // The reports lock serializes these writes with pushes and
+                // polls. After pruning, eviction can no longer find this ID.
+                Metrics::remove_engine_rank_metrics(
+                    pusher.url(),
+                    models.get_or_insert_with(|| worker_model_ids(pusher)),
+                    row.dp_rank,
+                    registered_engine_role(*pusher.worker_type()),
+                    |_, _| false,
+                );
             }
             stays
         });
@@ -743,9 +904,16 @@ impl PushedFile {
 #[derive(Clone, Copy, Default)]
 struct RankSample {
     version: Option<(u64, u64)>,
+    /// The receipt of the rank's last push. A row a poll laid has none.
+    received: Option<Instant>,
+    /// The rank's last push is in no publication yet.
+    unpublished: bool,
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
+    /// Latest positive `dp_rank_count` advertised by this rank's push on an
+    /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
+    pushed_width: usize,
 }
 
 impl RankSample {
@@ -763,22 +931,27 @@ impl RankSample {
         self.version > version || (pushed_since && self.belongs_to(version))
     }
 
-    fn polled(at: Instant, version: Option<(u64, u64)>) -> Self {
+    fn polled(at: Instant, version: Option<(u64, u64)>, pushed_width: usize) -> Self {
         Self {
             version,
+            received: None,
+            unpublished: false,
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
+            pushed_width,
         }
     }
 
     fn date(
         &mut self,
         entry: &mut SchedulerLoadSnapshot,
-        at: Instant,
+        (at, received): (Instant, Instant),
         version: Option<(u64, u64)>,
     ) {
         self.version = version;
+        self.received = Some(received);
+        self.unpublished = true;
         self.verdict_excluded = false;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -898,6 +1071,10 @@ pub struct WorkerMonitor<G> {
     /// memo as it is, whenever they begin and end.
     native_loads_memo: Arc<DashMap<String, NativeLoadsFile>>,
     group_handles: Mutex<HashMap<WorkerGroupKey, GroupState>>,
+    polls: Mutex<PollOrder>,
+    delivered: Condvar,
+    /// The workers with a fetch open in a loop, with its run ([`FetchClaims`]).
+    fetching: Arc<Mutex<FxHashMap<usize, u64>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     eviction_flush_task: Mutex<Option<JoinHandle<()>>>,
     liveness_sweep_task: Mutex<Option<JoinHandle<()>>>,
@@ -917,11 +1094,9 @@ pub struct WorkerMonitor<G> {
     /// Pre-push DP rank width learned from polls per URL; consumed when the
     /// incarnation starts its [`PushedFile`].
     polled_dp_ranks: Mutex<FxHashMap<String, PolledRankWidth>>,
-    /// The workers whose report changed since the last coalesced publish,
-    /// each the incarnation that pushed, for the publish fence. A file's
-    /// mark keeps its pusher here once a window, so a record hashes no URL
-    /// and copies no key for it.
-    pending_pushed: Mutex<Vec<Arc<dyn Worker>>>,
+    /// A join can take its own pending report without flushing other workers.
+    /// The queue holds the worker alive while its address is the key.
+    pending_pushed: Mutex<FxHashMap<usize, Arc<dyn Worker>>>,
     pushed_notify: Arc<Notify>,
     pushed_flush_task: Mutex<Option<JoinHandle<()>>>,
     /// What the polls did, for a host's read ([`Self::poll_totals`]). A
@@ -931,13 +1106,15 @@ pub struct WorkerMonitor<G> {
     classic: Option<Arc<ClassicLoadSink<G>>>,
 }
 
-/// A worker's published copy of its pushed report, with the worker it came
-/// from for the publish fence.
-type PushedReport = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
+/// Each member gets its own rows, or `None` when the fetch failed.
+type MemberAnswer = (Arc<dyn Worker>, Option<WorkerLoadResponse>);
+type EngineAnswer = Vec<MemberAnswer>;
 
-/// One engine's answer of a tick: its polled members, each with its own
-/// report of it, `None` where the fetch failed.
-type EngineAnswer = Vec<(Arc<dyn Worker>, Option<WorkerLoadResponse>)>;
+struct HostRanks {
+    // An empty answer names only departures: each rank's receipt says whether it is newer.
+    newer: Option<FxHashSet<i32>>,
+    leaving: FxHashSet<i32>,
+}
 
 /// Telemetry a record does not carry (an event batch's record is the core
 /// only; a heartbeat's and a stream's first carry it all) stays what the
@@ -1072,12 +1249,15 @@ impl<G: Generation> WorkerMonitor<G> {
             load_state,
             native_loads_memo: Arc::new(DashMap::new()),
             group_handles: Mutex::new(HashMap::new()),
+            polls: Mutex::new(PollOrder::default()),
+            delivered: Condvar::new(),
+            fetching: Arc::new(Mutex::new(FxHashMap::default())),
             event_task: Mutex::new(None),
             eviction_flush_task: Mutex::new(None),
             liveness_sweep_task: Mutex::new(None),
             pushed_reports: Mutex::new(FxHashMap::default()),
             polled_dp_ranks: Mutex::new(FxHashMap::default()),
-            pending_pushed: Mutex::new(Vec::new()),
+            pending_pushed: Mutex::new(FxHashMap::default()),
             pushed_notify: Arc::new(Notify::new()),
             pushed_flush_task: Mutex::new(None),
             poll_counts: Arc::new(PollCounts::default()),
@@ -1121,8 +1301,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// no state. Other records mark the stream live, even if the rank exceeds
     /// the report's bounds or the handle cannot start a report. Only the current
     /// handle at the URL can start or replace one. The sink and liveness still
-    /// hear a worker outside `Ready`, but its rows and gauges wait for a flush
-    /// that finds it `Ready`.
+    /// hear a worker outside `Ready`. Its rows and gauges follow when a join
+    /// or flush finds it `Ready`.
     pub fn apply_pushed_load<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1173,13 +1353,14 @@ impl<G: Generation> WorkerMonitor<G> {
             if !self.worker_registry.is_current_handle(worker) {
                 return;
             }
-            let polled_expected = self
+            let coverage = self
                 .polled_dp_ranks
                 .lock()
                 .remove(url)
                 .filter(|(w, _)| same_worker_weak(w, worker))
-                .map_or(1, |(_, width)| width);
-            let started = PushedFile::started_by(worker, polled_expected);
+                .map(|(_, coverage)| coverage)
+                .unwrap_or_default();
+            let started = PushedFile::started_by(worker, coverage);
             if let Some(left) = reports.insert(url.to_string(), started) {
                 // The report replaced was a worker's whose eviction is still
                 // to come. The sink forgets it here, under this hold, so the
@@ -1188,6 +1369,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // below, and the others read the sentinel until this
                 // worker reports them. A series that a poll of this worker
                 // wrote, with the row it published, is not cleared.
+                self.unqueue(&left);
                 self.sink.forget(&left.pusher);
                 self.clear_series(&reports, &left.pusher, Some(&left.report));
             }
@@ -1222,18 +1404,36 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                report.dp_rank_count =
-                    i32::try_from(report.loads.len().max(file.expected_dp_ranks))
-                        .unwrap_or(i32::MAX);
                 // A row that is new on the file has had nothing stated.
                 file.samples.insert(at, RankSample::default());
                 at
             }
         };
         if let Some(stated) = file.samples.get_mut(at) {
-            stated.date(&mut report.loads[at], sampled_at, version);
+            stated.date(&mut report.loads[at], (sampled_at, received_at), version);
+            if file.pusher.dp_rank().is_none() {
+                file.coverage.observed |= rank_bit(dp_rank);
+                if let Some(width) = record.dp_rank_count() {
+                    report.loads[at].is_placeholder = width == 0;
+                    if width > 0 {
+                        stated.pushed_width = width as usize;
+                    }
+                }
+            }
         }
+        let pushed_floor = file.pushed_dp_ranks(file.report.loads.len());
+        let report = &mut file.report;
+        report.dp_rank_count = i32::try_from(
+            report
+                .loads
+                .len()
+                .max(file.coverage.floor())
+                .max(pushed_floor),
+        )
+        .unwrap_or(i32::MAX);
         report.sampled_at = Some(sampled_at);
+        report.timestamp.clear();
+        file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
@@ -1260,7 +1460,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // series is held back with the rows: a worker that is not `Ready`
         // keeps the sentinel its eviction wrote, so a stream that ends
         // there leaves no load that reads as live. Its file is marked, and
-        // the flush that finds the worker `Ready` writes the held series.
+        // the first publication after it turns `Ready` writes the series.
         if ready {
             file.write_rank_series(at, worker.model_id());
         } else {
@@ -1275,7 +1475,9 @@ impl<G: Generation> WorkerMonitor<G> {
         // that pushed last: the file's pusher, queued once a window.
         if !file.queued {
             file.queued = true;
-            self.pending_pushed.lock().push(Arc::clone(worker));
+            self.pending_pushed
+                .lock()
+                .insert(Arc::as_ptr(worker).addr(), Arc::clone(worker));
         }
         drop(reports);
         self.start_pushed_flusher();
@@ -1306,6 +1508,36 @@ impl<G: Generation> WorkerMonitor<G> {
         routing_needs_load || self.engine_metrics || overload_needs_load
     }
 
+    fn poll_mode_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+        interval: Duration,
+    ) -> PollMode {
+        let mode = self.sink.poll_mode(worker, now, interval);
+        if mode == PollMode::Poll || self.classic.is_none() {
+            return mode;
+        }
+        // A replacement can be polled before eviction drops its predecessor's receipts.
+        let reports = self.pushed_reports.lock();
+        let Some(file) = reports
+            .get(worker.url())
+            .filter(|file| file.pushed_by(worker))
+        else {
+            return PollMode::Poll;
+        };
+        // Fresh pushes can name an entirely different frontend. Ask for
+        // membership until a poll reconciles the historical rank IDs.
+        let advertised = file.advertised_pushed_dp_ranks();
+        if advertised > 0
+            && file.report.loads.len() >= advertised
+            && file.coverage.observed.count_ones() as usize > advertised
+        {
+            return PollMode::Fallback;
+        }
+        mode
+    }
+
     #[cfg(test)]
     pub(crate) fn poll_mode(&self, url: &str, now: Instant, interval: Duration) -> PollMode {
         self.classic.as_ref().map_or(PollMode::Poll, |classic| {
@@ -1320,180 +1552,256 @@ impl<G: Generation> WorkerMonitor<G> {
             .is_some_and(|classic| classic.has_receipt(url, rank))
     }
 
-    /// Record a worker's polled DP rank width before any `PushedFile` exists,
-    /// preserving learned width across incomplete polls and updating on complete ones.
-    fn record_polled_rank_width(
-        &self,
-        worker: &Arc<dyn Worker>,
-        declared: usize,
-        polled_width: usize,
-        confirmed_complete: bool,
-    ) {
+    /// Preserve the same rank evidence before and after the first push.
+    fn note_polled_width(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
+        if worker.dp_rank().is_some() || !self.worker_registry.is_current_handle(worker) {
+            return;
+        }
+        let width = PolledWidth::of(worker, load);
         let mut polled = self.polled_dp_ranks.lock();
-        let prev = polled
-            .get(worker.url())
+        if let Some((_, coverage)) = polled
+            .get_mut(worker.url())
             .filter(|(w, _)| same_worker_weak(w, worker))
-            .map_or(1, |(_, width)| *width);
-        let updated = if confirmed_complete {
-            declared.max(polled_width)
-        } else {
-            prev.max(polled_width).max(declared)
-        };
-        if updated > 1 {
-            polled.insert(worker.url().to_string(), (Arc::downgrade(worker), updated));
-        } else {
-            polled.remove(worker.url());
+        {
+            coverage.observe(&width, width.ranks, width.complete, width.verified);
+            return;
+        }
+        let mut coverage = RankCoverage::default();
+        coverage.observe(&width, width.ranks, width.complete, width.verified);
+        if coverage.expected > 1 || coverage.observed != 0 {
+            polled.insert(worker.url().to_string(), (Arc::downgrade(worker), coverage));
         }
     }
 
-    /// As in a tick, the sink and the file reconcile under one lock.
+    /// Floor the merged count at the expanded row count, retained rows, learned
+    /// width (including fallback unions) and widest outstanding push. An outgoing
+    /// placeholder needs one more than the row count to keep the report partial.
+    /// That extra slot is temporary and never becomes a learned rank.
+    fn floor_rank_count(
+        &self,
+        worker: &Arc<dyn Worker>,
+        file: Option<&PushedFile>,
+        load: &mut WorkerLoadResponse,
+        polled_rows: usize,
+    ) {
+        let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
+        let mut min_count = if load.loads.len() > polled_rows {
+            load.loads.len()
+        } else {
+            0
+        };
+        if worker.dp_rank().is_none()
+            && load.ranks_are_dp_ranks()
+            && carries_per_rank_telemetry(is_grpc, load)
+        {
+            let learned = match file {
+                Some(file) => file
+                    .coverage
+                    .floor()
+                    .max(file.advertised_pushed_dp_ranks())
+                    .max(file.report.loads.len()),
+                None => self
+                    .polled_dp_ranks
+                    .lock()
+                    .get(worker.url())
+                    .filter(|(w, _)| same_worker_weak(w, worker))
+                    .map_or(0, |(_, coverage)| coverage.floor()),
+            };
+            min_count = min_count.max(learned);
+            // A legacy idle row and a cold placeholder can have identical gauges.
+            if load.loads.iter().any(|row| row.is_placeholder) {
+                min_count = min_count.max(load.loads.len().saturating_add(1));
+            }
+        }
+        if min_count > 0 {
+            let floor = i32::try_from(min_count).unwrap_or(i32::MAX);
+            if floor > load.dp_rank_count {
+                load.dp_rank_count = floor;
+                load.dp_rank_count_unverified = true;
+            }
+        }
+    }
+
+    /// As in a tick, the sink and the file reconcile under one lock. Returns
+    /// the rows the file carried into the poll.
     #[cfg(test)]
     pub(crate) fn apply_polled_load(
         &self,
         url: &str,
         load: &WorkerLoadResponse,
         polled_at: Instant,
-    ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
+    ) -> usize {
         let worker = self.worker_registry.get_by_url(url);
-        let mut adjusted;
-        let load = if let Some(worker) = worker.as_ref() {
-            adjusted = load.clone();
-            floor_declared_rank_count(worker, &mut adjusted);
-            &adjusted
-        } else {
-            load
-        };
-        let mut reports = self.pushed_reports.lock();
-        let mut ranks = PolledRanks::default();
-        if let Some(classic) = self.classic.as_ref() {
-            let on_file = reports
-                .get(url)
-                .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)))
-                .map(|file| &file.report);
-            classic.merge(url, load, on_file, polled_at, &mut ranks);
+        let mut load = load.clone();
+        if let Some(worker) = &worker {
+            floor_declared_rank_count(worker, &mut load);
         }
+        if !load.ranks_are_dp_ranks() {
+            return 0;
+        }
+        let mut reports = self.pushed_reports.lock();
         let file = reports
             .get_mut(url)
             .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)));
-        self.lay_polled(worker.as_ref(), file, load, &ranks, polled_at, None)
+        match (file, &worker) {
+            (Some(file), _) => {
+                self.lay_polled(file, &mut load, None, (polled_at, polled_at), None)
+                    .pushed
+            }
+            (None, Some(worker)) => {
+                self.note_polled_width(worker, &load);
+                0
+            }
+            (None, None) => 0,
+        }
     }
 
-    /// Return the ranks retained over the poll and their report's sample time.
-    /// Remove departing ranks so a later push cannot publish them again.
-    /// Retain the learned rank width per worker incarnation even before the
-    /// first push, and shrink it only on a confirmed membership change.
-    /// Each rank that takes the poll dates both token counts at `polled_at`.
+    /// Merge each rank once for both the file and the poll. An omitted row is
+    /// published with the poll only if its push is newer than the poll, or
+    /// is unpublished and its rank does not leave. The poll takes the place
+    /// of the queued flush. The file's expected rank width shrinks only on a
+    /// confirmed membership change.
     fn lay_polled(
         &self,
-        worker: Option<&Arc<dyn Worker>>,
-        file: Option<&mut PushedFile>,
-        load: &WorkerLoadResponse,
-        ranks: &PolledRanks,
-        polled_at: Instant,
+        file: &mut PushedFile,
+        load: &mut WorkerLoadResponse,
+        host: Option<&HostRanks>,
+        (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
-    ) -> (Vec<SchedulerLoadSnapshot>, Option<Instant>) {
-        // A rollup from a gateway registered as a worker is keyed by
-        // downstream worker, not by rank: its entries all say rank 0 and
-        // would collapse into one slot (the sink's merge and the DP cache
-        // apply the same guard).
-        if !load.ranks_are_dp_ranks() {
-            return (Vec::new(), None);
+    ) -> MergedPoll {
+        let mut local = PolledRanks::default();
+        if let Some(classic) = &self.classic {
+            let url = file.pusher.url();
+            classic.merge(url, load, Some(&file.report), asked, &mut local);
         }
-        let owner = worker.or_else(|| file.as_deref().map(|file| &file.pusher));
-        let pinned = owner.and_then(|w| w.dp_rank());
-        let is_grpc = owner.is_some_and(|w| *w.connection_mode() == ConnectionMode::Grpc);
-        let declared = owner.map_or(1, pushed_expected_dp_ranks);
-        let polled_width = if pinned.is_some() {
-            usize::from(!load.loads.is_empty())
-        } else {
-            // gRPC servicers (e.g. Python vLLM `scheduler_loads.py`) advertise
-            // managed width via `dp_rank_count`; HTTP `/v1/loads` uses row count.
-            let advertised = if is_grpc {
-                usize::try_from(load.dp_rank_count).unwrap_or(0)
-            } else {
-                0
-            };
-            distinct_dp_ranks(load).max(advertised)
-        };
-        let confirmed_complete = confirms_complete_ranks(load);
-        let Some(file) = file else {
-            if let Some(worker) = worker
-                .filter(|w| w.dp_rank().is_none() && self.worker_registry.is_current_handle(w))
-            {
-                self.record_polled_rank_width(worker, declared, polled_width, confirmed_complete);
-            }
-            return (Vec::new(), None);
-        };
-        let on_file = file.report.loads.len();
+        let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
-        let mut newer = Vec::new();
-        file.retain_rows(|row, stated| {
-            let pushed = ranks.newer.contains(&row.dp_rank);
-            let keep = stated.keeps_rank(version, pushed);
-            if !keep {
-                if let Some(entry) = load.loads.iter().find(|entry| entry.dp_rank == row.dp_rank) {
-                    row.clone_from(entry);
-                    row.sampled_at = Some(polled_at);
-                    *stated = RankSample::polled(polled_at, version);
+        let clear_pushed_width = !stale_version && width.complete;
+        let on_file = file.report.loads.len();
+        let listed = load.loads.len();
+        let mut pushed = 0;
+        let mut excluded = false;
+        file.retain_rows(|row, sample| {
+            let rank = &row.dp_rank;
+            let (newer, leaving) = match host {
+                Some(host) => {
+                    let leaves = host.leaving.contains(rank);
+                    let newer = host.newer.as_ref().map_or_else(
+                        || !leaves && sample.received.is_some_and(|at| at >= asked),
+                        |set| set.contains(rank),
+                    );
+                    (newer, leaves)
+                }
+                None => (local.newer.contains(rank), local.leaving.contains(rank)),
+            };
+            let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
+            if !sample.keeps_rank(version, newer) {
+                if let Some(i) = slot {
+                    let polled_row = &load.loads[i];
+                    row.clone_from(polled_row);
+                    row.sampled_at = Some(received);
+                    let pushed_width = if clear_pushed_width {
+                        0
+                    } else {
+                        sample.pushed_width
+                    };
+                    *sample = RankSample::polled(received, version, pushed_width);
                     return true;
                 }
-            }
-            if keep || pushed {
-                newer.push(row.clone());
-                return true;
-            }
-            if ranks.leaving.contains(&row.dp_rank) {
-                false
-            } else {
-                // Exclude omitted pre-poll rows from overload verdicts until
-                // refreshed, but only when this poll actually wrote a verdict
-                // (empty polls on `OverloadWriter` hosts write no verdict).
-                if version.is_none() || !load.loads.is_empty() {
-                    stated.verdict_excluded = true;
+                // An omitted pre-poll row stays out of overload verdicts until
+                // refreshed, unless the poll listed no row on an
+                // `OverloadWriter` host (an empty poll is no reading there).
+                if !newer && !leaving && (version.is_none() || listed > 0) {
+                    excluded |= !sample.verdict_excluded;
+                    sample.verdict_excluded = true;
                 }
-                true
+                if !newer && (leaving || !sample.unpublished) {
+                    return !leaving;
+                }
             }
+            sample.unpublished = false;
+            if let Some(i) = slot {
+                load.loads[i].clone_from(row);
+            } else {
+                let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
+                load.loads
+                    .insert(at.unwrap_or(load.loads.len()), row.clone());
+            }
+            pushed += 1;
+            true
         });
-        let report = &mut file.report;
-        let retained = report.loads.len();
+        self.unqueue(file);
+        file.queued = false;
+        // A concurrent push can add a rank to the membership seen by
+        // the poll. A same-rank replacement leaves the ID set intact.
+        let same_members = load.loads.len() == listed;
+        let verified = !stale_version && same_members && width.verified;
+        // A narrow zero-capacity answer cannot retire ranks. Keep the
+        // identities as well as the width of every row that survives.
+        let remapped = verified
+            && !width.complete
+            && file.pusher.dp_rank().is_none()
+            && width.polled
+                >= file
+                    .coverage
+                    .expected
+                    .max(file.advertised_pushed_dp_ranks())
+            && (width.polled >= on_file || file.confirms_pushed_set(&width));
+        if remapped {
+            // An attested remap at the same or greater width can retire old
+            // IDs before KV profiling. Otherwise the next push republishes
+            // ranks from the previous frontend alongside the new ones.
+            file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
+        }
+        let retained = file.report.loads.len();
         let departed = retained < on_file;
-        file.expected_dp_ranks = if pinned.is_some() {
-            1
-        } else if !stale_version && (confirmed_complete || departed) {
-            declared.max(polled_width).max(retained)
-        } else {
-            file.expected_dp_ranks.max(polled_width).max(declared)
-        };
-        report.dp_rank_count =
-            i32::try_from(retained.max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
+        if file.pusher.dp_rank().is_none() {
+            let ranks = if same_members {
+                width.ranks
+            } else {
+                rank_mask(load)
+            };
+            let reset_width = !stale_version && (width.complete || departed);
+            file.coverage.observe(&width, ranks, reset_width, remapped);
+        }
+        let pushed_floor = file.pushed_dp_ranks(retained);
+        let report = &mut file.report;
+        report.dp_rank_count = i32::try_from(retained.max(file.coverage.floor()).max(pushed_floor))
+            .unwrap_or(i32::MAX);
         if departed {
             if let Some(classic) = &self.classic {
                 classic.retain_receipts(file.pusher.url(), report);
             }
         }
-        let sampled_at = if newer.is_empty() {
-            None
-        } else {
-            report.sampled_at
-        };
-        (newer, sampled_at)
+        if pushed > 0 {
+            // Pushed files stay unverified until per-rank width tracking lands,
+            // so any poll carrying pushed rows stays conservatively unverified.
+            load.dp_rank_count_unverified = true;
+            // Date each row so a carried push cannot acknowledge a later send.
+            load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
+            for row in &mut load.loads {
+                row.sampled_at.get_or_insert(received);
+            }
+        }
+        MergedPoll {
+            pushed,
+            dropped_from_verdict: excluded || departed,
+        }
     }
 
-    /// A batch of a group's answers, for the sink: every Ready worker of
-    /// the group, polled or served by its stream, and each report of the
-    /// batch as it is published, with whether its answer carried rank
-    /// capacity. It is said whether or not a fetch succeeded, and with no
-    /// report at the end of a tick that no answer came in.
-    fn end_tick(
+    /// The sink can call back into the monitor here. Every Ready member
+    /// takes part even when no fetch succeeded. Reports carry the merged
+    /// rows and whether the poll itself supplied rank capacity.
+    fn end_tick<T: std::borrow::Borrow<WorkerLoadResponse>>(
         &self,
         workers: &[Arc<dyn Worker>],
-        group_loads: &[(Arc<dyn Worker>, WorkerLoadResponse, bool)],
+        group_loads: &[(Arc<dyn Worker>, T, bool)],
     ) {
         let reports: Vec<PolledReport<'_>> = group_loads
             .iter()
             .map(|(worker, report, carries_rank_capacity)| PolledReport {
                 worker,
-                report,
+                report: report.borrow(),
                 carries_rank_capacity: *carries_rank_capacity,
             })
             .collect();
@@ -1503,125 +1811,206 @@ impl<G: Generation> WorkerMonitor<G> {
         });
     }
 
-    /// The end of a tick that polled: each answer's `smg_engine_*` series
-    /// and the group's rows, under one hold of the lock of the reports. A
-    /// record writes its series under that lock and the sentinel is
-    /// written there, so no record and no eviction runs between a poll's
-    /// series and its row, which the sentinel's guard reads. The series
-    /// are written behind the publish's own fence, read under the hold:
-    /// an answer for a worker that left during the fetch writes none. A
-    /// row the publish takes from a worker that left ends under the same
-    /// hold ([`Self::publish_rows`]). `failed` are the polled workers whose
-    /// fetch failed.
-    fn publish_polled(
+    /// Only a later answer supersedes a report or withdrawal. A later failure
+    /// retires that answer, even when another group delivers the failure first.
+    fn begin_delivery(
         &self,
-        model_id: &str,
-        polled_urls: &[String],
-        group_loads: Vec<(Arc<dyn Worker>, WorkerLoadResponse, bool)>,
-        failed: &[Arc<dyn Worker>],
-    ) {
-        let reports = self.pushed_reports.lock();
-        // Every successful load poll is also the canonical observability
-        // sample. Load-aware policies already require this poll; the
-        // explicit engine-metrics option only forces polling when routing
-        // does not. Reusing the response avoids a second Engine RPC. (A
-        // pushed record feeds the same gauges from `apply_pushed_load`.)
-        for (worker, load, _) in &group_loads {
-            if self.load_state.is_current_incarnation(worker) {
-                Metrics::record_engine_load(
-                    worker.as_ref(),
-                    model_id,
-                    registered_engine_role(*worker.worker_type()),
-                    load,
-                );
-            }
+        run: u64,
+        engines: &mut Vec<PollAnswer>,
+        failures: &mut FxHashMap<usize, u64>,
+    ) -> Option<PollTurn<'_, G>> {
+        let mut order = self.polls.lock();
+        self.delivered
+            .wait_while(&mut order, |o| o.delivering.is_some() && o.run == run);
+        if run != order.run {
+            return None;
         }
-        // Merge into the shared snapshot in one rebuild: clear stale entries
-        // for the polled URLs first, then insert the fresh loads — each
-        // paired with the worker that produced it so the incarnation fence
-        // can drop reports that raced a removal or replacement. Workers that
-        // failed this tick get their stale entries pruned along with the
-        // rest: what the snapshot keeps of one is `LoadState::publish`'s to
-        // say. The responses move (no deep clones): the metrics pass above
-        // took its references.
-        let fresh: Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)> = group_loads
-            .into_iter()
-            .map(|(worker, load, _)| (worker, Arc::new(load)))
-            .collect();
-        self.publish_rows(&reports, polled_urls, fresh, failed);
+        engines.retain_mut(|answer| {
+            answer.engine.retain(|(worker, response)| {
+                if !self.load_state.is_current_incarnation(worker) {
+                    // Failures still name the workers asked.
+                    return response.is_none();
+                }
+                let key = Arc::as_ptr(worker).addr();
+                let last = order.last.entry(key).or_default();
+                if answer.completed <= last.answered
+                    || (response.is_none() && answer.completed <= last.failed)
+                {
+                    return false;
+                }
+                if response.is_none() {
+                    last.failed = answer.completed;
+                } else {
+                    last.answered = answer.completed;
+                }
+                if last.failed > last.answered {
+                    failures.insert(key, last.failed);
+                }
+                true
+            });
+            !answer.engine.is_empty()
+        });
+        order.delivering = Some(std::thread::current().id());
+        Some(PollTurn(self))
     }
 
-    /// Publish rows, and end each row the publish took away from a worker
-    /// that is not its URL's `Ready` worker: a row that went under its
-    /// successor's, or one a tick pruned behind its worker's leave. That
-    /// worker's eviction finds no row of its own, so its batch can name no
-    /// rank the row held past the worker's width, or finds no row at the
-    /// URL and writes nothing. The row's series end here instead, but for
-    /// the ones a live writer writes ([`Self::clear_series`]). A row taken
-    /// from the URL's `Ready` worker, whose fetch failed this tick or
-    /// answered with no row for it, ends nothing: the row leaves the
-    /// snapshot's entries, and where the fetch failed (`failed`) the
-    /// snapshot keeps it beside them ([`LoadState::publish`]). `reports`
-    /// is the locked map of the pushed reports.
-    fn publish_rows(
+    fn publish_polled(
         &self,
-        reports: &FxHashMap<String, PushedFile>,
-        group_urls: &[String],
-        fresh: Vec<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)>,
-        failed: &[Arc<dyn Worker>],
-    ) {
-        for (worker, row) in self.load_state.publish(group_urls, fresh, failed) {
+        run: u64,
+        model_id: &str,
+        workers: &[Arc<dyn Worker>],
+        mut engines: Vec<PollAnswer>,
+    ) -> bool {
+        let mut failures = FxHashMap::default();
+        let Some(_delivery) = self.begin_delivery(run, &mut engines, &mut failures) else {
+            return false;
+        };
+        if engines.is_empty() {
+            self.end_tick::<WorkerLoadResponse>(workers, &[]);
+            return true;
+        }
+        let mut told = false;
+        for answer in &engines {
+            told |= self.tell_failure(&answer.engine, answer.asked);
+        }
+        // A sink that restarts the monitor from that call ends this run.
+        if told && self.polls.lock().run != run {
+            return false;
+        }
+        // A push between merge and publication could be withdrawn by the older poll.
+        let mut reports = self.pushed_reports.lock();
+        let mut outcomes = Vec::with_capacity(engines.len());
+        let mut group_loads = Vec::new();
+        let mut timestamp = None;
+        for answer in engines {
+            let mut engine = answer.engine;
+            engine.retain(|(worker, response)| {
+                if !self.load_state.is_current_incarnation(worker) {
+                    return false;
+                }
+                let key = Arc::as_ptr(worker).addr();
+                let Some(&failed) = failures.get(&key) else {
+                    return true;
+                };
+                let file = reports.get(worker.url()).filter(|f| f.pushed_by(worker));
+                if file.is_some_and(|f| f.next_completion > failed) {
+                    failures.remove(&key);
+                    return response.is_some();
+                }
+                true
+            });
+            let times = (answer.asked, answer.received);
+            let capacity =
+                self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
+            for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
+                let Some(load) = response else {
+                    let push = self.queued_report(&mut reports, &worker, &mut timestamp);
+                    let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
+                    outcomes.push((worker, outcome));
+                    continue;
+                };
+                if load.loads.is_empty() {
+                    outcomes.push((worker, LoadOutcome::Empty));
+                    continue;
+                }
+                if self.load_state.is_current_incarnation(&worker) {
+                    let role = registered_engine_role(*worker.worker_type());
+                    let record =
+                        |id: &str| Metrics::record_engine_load(worker.as_ref(), id, role, &load);
+                    if worker.any_model(&mut |card| card.id != model_id) {
+                        for model in worker_model_ids(&worker) {
+                            record(&model);
+                        }
+                    } else {
+                        record(model_id);
+                    }
+                }
+                let load = Arc::new(load);
+                let mut report = LoadOutcome::report(Arc::clone(&load));
+                if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
+                    report = report.retired();
+                }
+                outcomes.push((Arc::clone(&worker), report));
+                group_loads.push((worker, load, carries_capacity));
+            }
+        }
+        debug!(
+            "Fetched loads from {}/{} polled workers for {model_id}",
+            group_loads.len(),
+            outcomes.len()
+        );
+        if !outcomes.is_empty() {
+            self.clear_replaced(&reports, self.load_state.publish(outcomes));
+        }
+        drop(reports);
+        if !group_loads.is_empty() {
+            let rows = group_loads.iter().map(|(_, load, _)| load.loads.len());
+            self.poll_counts.published(rows.sum());
+        }
+        self.end_tick(workers, &group_loads);
+        true
+    }
+
+    /// A successor can displace a row ahead of its eviction. End the old
+    /// series here while the row still names all its ranks, except those
+    /// a live writer writes ([`Self::clear_series`]).
+    fn clear_replaced(&self, reports: &FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
+        for (worker, row) in replaced {
             self.clear_series(reports, &worker, Some(&row));
         }
     }
 
     #[cfg(test)]
-    fn reconcile_engine(
-        &self,
-        engine: &mut [(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
-        polled_at: Instant,
-    ) -> Vec<bool> {
+    fn reconcile_engine(&self, engine: &mut [MemberAnswer], polled_at: Instant) -> Vec<bool> {
         self.reconcile_poll(engine, polled_at, None)
     }
 
-    /// Reconcile ranks and judge the result under the reports lock so a
-    /// newer push cannot be undone. A failed fetch needs no lock.
+    #[cfg(test)]
     fn reconcile_poll(
         &self,
-        engine: &mut [(Arc<dyn Worker>, Option<WorkerLoadResponse>)],
+        engine: &mut [MemberAnswer],
         polled_at: Instant,
         version: Option<(u64, u64)>,
     ) -> Vec<bool> {
-        // Only the poll's own token counts qualify it for the rank cache.
-        // A short answer feeds the cache but retracts no rank from the file.
-        let carries_rank_capacity: Vec<bool> = engine
-            .iter()
-            .map(|(_, response)| {
-                response
-                    .as_ref()
-                    .is_some_and(|load| load.has_absolute_token_data() && load.ranks_are_dp_ranks())
-            })
-            .collect();
-        if engine.iter().all(|(_, response)| response.is_none()) {
-            let members: Vec<Arc<dyn Worker>> = engine
+        self.tell_failure(engine, polled_at);
+        let times = (polled_at, Instant::now());
+        let mut reports = self.pushed_reports.lock();
+        self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+    }
+
+    // A host can reenter here. The gateway applies failures under the reports lock.
+    fn tell_failure(&self, engine: &[MemberAnswer], at: Instant) -> bool {
+        let told = self.classic.is_none()
+            && !engine.is_empty()
+            && engine.iter().all(|(_, response)| response.is_none());
+        if told {
+            let members: Vec<_> = engine
                 .iter()
                 .map(|(worker, _)| Arc::clone(worker))
                 .collect();
-            self.sink.fetch_failed(&members, polled_at);
-            return carries_rank_capacity;
+            self.sink.fetch_failed(&members, at);
         }
-        let with_rows = engine
-            .iter()
-            .any(|(_, response)| response.as_ref().is_some_and(|load| !load.loads.is_empty()));
+        told
+    }
+
+    fn merge_poll(
+        &self,
+        reports: &mut FxHashMap<String, PushedFile>,
+        engine: &mut [MemberAnswer],
+        (asked, received): (Instant, Instant),
+        version: Option<(u64, u64)>,
+        retired: &FxHashMap<usize, u64>,
+    ) -> Vec<bool> {
+        if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
+            return vec![false; engine.len()];
+        }
         for (worker, response) in &mut *engine {
             if let Some(load) = response.as_mut() {
                 floor_declared_rank_count(worker, load);
             }
         }
-        let read_at = Instant::now();
-        let mut reports = self.pushed_reports.lock();
-        let ranks = {
-            let answer: Vec<PolledMember<'_>> = engine
+        let host = self.classic.is_none().then(|| {
+            let members: Vec<_> = engine
                 .iter()
                 .map(|(worker, response)| PolledMember {
                     worker,
@@ -1632,100 +2021,80 @@ impl<G: Generation> WorkerMonitor<G> {
                         .map(|file| &file.report),
                 })
                 .collect();
-            if with_rows {
-                self.sink.report(&answer, polled_at)
-            } else if let Some(classic) = &self.classic {
-                // Retain `newer` for ranks that pushed during an empty poll so
-                // `lay_polled` does not mark them `verdict_excluded`.
-                classic.report(&answer, polled_at)
+            let listed = members
+                .iter()
+                .any(|m| m.answer.is_some_and(|load| !load.loads.is_empty()));
+            let (newer, leaving) = if listed {
+                let ranks = self.sink.report(&members, asked);
+                (Some(ranks.newer.into_iter().collect()), ranks.leaving)
             } else {
-                PolledRanks {
-                    newer: Vec::new(),
-                    leaving: self.sink.report_empty(&answer, polled_at),
-                }
-            }
-        };
-        // As on file, ranks that pushed since the poll began keep their
-        // rows even if the answer omitted them. The rest take the poll.
-        for (worker, response) in engine {
-            let Some(load) = response else {
-                continue;
+                (None, self.sink.report_empty(&members, asked))
             };
+            HostRanks {
+                newer,
+                leaving: leaving.into_iter().collect(),
+            }
+        });
+        let mut timestamp = None;
+        let mut capacity = Vec::with_capacity(engine.len());
+        for (worker, response) in engine {
             let mut file = reports
                 .get_mut(worker.url())
                 .filter(|file| file.pushed_by(worker));
-            let (newer, stream_sampled_at) = self.lay_polled(
-                Some(worker),
-                file.as_deref_mut(),
-                load,
-                &ranks,
-                read_at,
-                version,
-            );
-            if load.loads.is_empty() {
-                continue;
-            }
-            let pushed = newer.len();
-            // The earlier instant keeps credit for sends the push missed,
-            // even if the polled rows count them again until the next report.
-            // Two polls can carry the same push, so date their own rows.
-            load.sampled_at = Some(stream_sampled_at.map_or(read_at, |at| at.min(read_at)));
-            if stream_sampled_at.is_some() {
-                for row in &mut load.loads {
-                    row.sampled_at.get_or_insert(read_at);
+            let mut merged = MergedPoll::default();
+            if let Some(load) = response {
+                // A gateway rollup repeats rank numbers across downstream workers.
+                let ranks = load.ranks_are_dp_ranks();
+                capacity.push(ranks && load.has_absolute_token_data());
+                load.sampled_at = Some(received);
+                if ranks {
+                    let polled_rows = load.loads.len();
+                    match file.as_deref_mut() {
+                        Some(file) => {
+                            merged = self.lay_polled(
+                                file,
+                                load,
+                                host.as_ref(),
+                                (asked, received),
+                                version,
+                            );
+                            if merged.pushed > 0 && merged.pushed == load.loads.len() {
+                                file.stamp(load, &mut timestamp);
+                            }
+                        }
+                        None => self.note_polled_width(worker, load),
+                    }
+                    if !load.loads.is_empty() {
+                        self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                    }
                 }
-            }
-            let polled_rows = load.loads.len();
-            for row in newer {
-                if let Some(entry) = load
-                    .loads
-                    .iter_mut()
-                    .find(|entry| entry.dp_rank == row.dp_rank)
-                {
-                    *entry = row;
-                } else {
-                    let at = load
-                        .loads
-                        .iter()
-                        .position(|entry| entry.dp_rank > row.dp_rank)
-                        .unwrap_or(load.loads.len());
-                    load.loads.insert(at, row);
-                }
-            }
-            // Keep `dp_rank_count` at or above the rows carried and any learned
-            // unpinned per-rank width (already updated by `lay_polled` on
-            // confirmed shrinks), so incomplete/zero-capacity polls stay partial.
-            let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
-            let mut min_count = if load.loads.len() > polled_rows {
-                load.loads.len()
             } else {
-                0
+                capacity.push(false);
+            }
+            let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
+                if let Some(classic) = &self.classic {
+                    let member = PolledMember {
+                        worker,
+                        answer: response.as_ref(),
+                        on_file: None,
+                    };
+                    classic.report_empty(&[member], asked);
+                }
+                continue;
             };
-            if worker.dp_rank().is_none()
-                && load.ranks_are_dp_ranks()
-                && carries_per_rank_telemetry(is_grpc, load)
-            {
-                let learned = match file.as_deref() {
-                    Some(file) => file.expected_dp_ranks.max(file.report.loads.len()),
-                    None => self
-                        .polled_dp_ranks
-                        .lock()
-                        .get(worker.url())
-                        .filter(|(w, _)| same_worker_weak(w, worker))
-                        .map_or(0, |(_, width)| *width),
-                };
-                min_count = min_count.max(learned);
+            // Replaying a push is no new evidence of engine progress.
+            if merged.pushed < load.loads.len() {
+                let state = worker.runtime_state();
+                let waiting = load.total_waiting_reqs();
+                liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
             }
-            if min_count > 0 {
-                load.dp_rank_count = load
-                    .dp_rank_count
-                    .max(i32::try_from(min_count).unwrap_or(i32::MAX));
-            }
-            if let (Some(classic), Some(version)) = (&self.classic, version) {
-                classic.judge_poll(worker, load, file.as_deref(), pushed, version);
+            if let Some(classic) = &self.classic {
+                if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
+                    classic.judge_poll(worker, load, file.as_deref(), &merged, version);
+                }
             }
         }
-        carries_rank_capacity
+        capacity
     }
 
     /// The coalescing publisher of pushed reports, started on the first one:
@@ -1755,75 +2124,75 @@ impl<G: Generation> WorkerMonitor<G> {
         *task = Some(handle);
     }
 
-    /// Publish every worker whose report changed since the last flush: the
-    /// poll's wire shape is built here, once per window per worker, from the
-    /// report its records updated in place. A report a poll's empty answer
-    /// emptied has nothing to publish (that poll's publish pruned the entry).
-    /// A report the fence refuses publishes nothing and prunes nothing: the
-    /// row its worker published before is the eviction's to remove. A file
-    /// marked while its worker was not `Ready` stays queued through the
-    /// flushes that find it so. The first that finds the worker `Ready`
-    /// writes its held series and publishes its row, with no record since.
+    fn unqueue(&self, file: &PushedFile) {
+        if file.queued {
+            self.pending_pushed
+                .lock()
+                .remove(&Arc::as_ptr(&file.pusher).addr());
+        }
+    }
+
+    fn queued_report(
+        &self,
+        reports: &mut FxHashMap<String, PushedFile>,
+        worker: &Arc<dyn Worker>,
+        timestamp: &mut Option<String>,
+    ) -> Option<LoadOutcome> {
+        let file = reports
+            .get_mut(worker.url())
+            .filter(|f| f.queued && f.pushed_by(worker))?;
+        self.unqueue(file);
+        file.take_queued(timestamp)
+    }
+
+    /// A join takes its own queued push under the same lock as the flusher.
+    fn publish_ready(&self, workers: impl IntoIterator<Item = Arc<dyn Worker>>, rebuild: bool) {
+        let mut reports = self.pushed_reports.lock();
+        let mut timestamp = None;
+        let starts = workers
+            .into_iter()
+            .filter(|worker| self.load_state.is_current_incarnation(worker))
+            .map(|worker| {
+                let report = self.queued_report(&mut reports, &worker, &mut timestamp);
+                (worker, report.unwrap_or(LoadOutcome::Start))
+            })
+            .collect();
+        let replaced = if rebuild {
+            self.load_state.recover(starts)
+        } else {
+            self.load_state.publish(starts)
+        };
+        self.clear_replaced(&reports, replaced);
+    }
+
+    /// Keep a held report queued until its worker is Ready. A poll may
+    /// have emptied the file, or a successor may have taken its URL.
     pub(crate) fn flush_pushed(&self) {
         let mut reports = self.pushed_reports.lock();
         let mut pending = self.pending_pushed.lock();
         if pending.is_empty() {
             return;
         }
-        let timestamp = chrono::Utc::now().to_rfc3339();
-        let mut fresh: Vec<PushedReport> = Vec::with_capacity(pending.len());
-        let mut held: Vec<Arc<dyn Worker>> = Vec::new();
-        for worker in pending.drain(..) {
-            // A worker whose file went to the next worker at its URL has
-            // nothing here: that one queued itself.
+        let mut timestamp = None;
+        let mut fresh = Vec::with_capacity(pending.len());
+        pending.retain(|_, worker| {
             let Some(file) = reports
                 .get_mut(worker.url())
-                .filter(|file| file.pushed_by(&worker))
+                .filter(|file| file.pushed_by(worker))
             else {
-                continue;
+                return false;
             };
-            file.queued = false;
-            if file.report.loads.is_empty() {
-                continue;
+            if file.series_held && !self.load_state.is_current_incarnation(worker) {
+                return true;
             }
-            if file.series_held {
-                if !self.load_state.is_current_incarnation(&worker) {
-                    // Held still, and the fence would refuse it: it stays
-                    // queued for the flush that finds its worker `Ready`.
-                    file.queued = true;
-                    held.push(worker);
-                    continue;
-                }
-                for at in 0..file.report.loads.len() {
-                    file.write_rank_series(at, worker.model_id());
-                }
-                file.series_held = false;
+            if let Some(report) = file.take_queued(&mut timestamp) {
+                fresh.push((Arc::clone(worker), report));
             }
-            let report = &file.report;
-            let dp_rank_count =
-                i32::try_from(report.loads.len().max(file.expected_dp_ranks)).unwrap_or(i32::MAX);
-            fresh.push((
-                worker,
-                Arc::new(WorkerLoadResponse {
-                    timestamp: timestamp.clone(),
-                    version: "pushed".to_string(),
-                    dp_rank_count,
-                    loads: report.loads.clone(),
-                    aggregate: None,
-                    sampled_at: report.sampled_at,
-                }),
-            ));
-        }
-        // Under the hold of the reports still: no record has queued one of
-        // these workers since the drain above.
-        pending.extend(held);
+            false
+        });
         drop(pending);
         if !fresh.is_empty() {
-            // No URL is pruned. A report the fence admits overwrites its
-            // worker's row, and a row of another worker it overwrites ends
-            // there. A refused one leaves the row to the eviction, which
-            // writes the sentinel of the series with it.
-            self.publish_rows(&reports, &[], fresh, &[]);
+            self.clear_replaced(&reports, self.load_state.publish(fresh));
         }
     }
 
@@ -1871,7 +2240,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// told to end and the new task's handle takes the slot. The groups'
     /// loops end at the rebuild from the registry. An eviction flusher
     /// that still stands is kept: it may have taken the wakeup of an
-    /// eviction it has not applied yet.
+    /// eviction it has not applied yet. A start from a sink's callback
+    /// resets the snapshot and the sink as that callback's delivery ends.
     pub fn start_event_loop(self: &Arc<Self>) {
         // Capture the receiver before reconciling so events that fire
         // during reconcile are buffered, not lost.
@@ -1933,70 +2303,36 @@ impl<G: Generation> WorkerMonitor<G> {
         replace(&self.liveness_sweep_task, sweep_handle);
     }
 
-    /// End what [`Self::start_event_loop`] started, for a host that reads
-    /// its workers' loads for a part of its life alone. The event task ends
-    /// first, so no group starts behind this call. Then every group's
-    /// polling loop, the eviction flusher, the liveness sweep and the
-    /// publisher of pushed reports end. Each task's end is awaited, so no
-    /// tick of a loop that stands publishes behind the reset, and none
-    /// writes a verdict there. One kind of loop is not awaited: that of a
-    /// group that ended, changed its interval or had another loop spawned
-    /// over it ahead of the call. It was
-    /// told to end there, and a tick of it that is past its fetch can
-    /// still publish. Every pusher is evicted then, and the mark of a
-    /// stream that pushes goes off every registered worker. Last the
-    /// monitor resets as its rebuild from the registry does: the shared
-    /// snapshot is published empty, the probe memo goes, and the sink is
-    /// told the reset ([`LoadSink::reset`]). By default this clears the
-    /// registry's overload vetoes.
+    /// End what [`Self::start_event_loop`] started. End the event task
+    /// first so it cannot start another group, then abort and await the
+    /// remaining loops, flushers and sweep whose handles we still own.
+    /// A replaced loop can finish a fetch later. The reset rejects its
+    /// results and lets any ongoing sink calls finish before [`LoadSink::reset`].
+    /// It clears the probe memo, the snapshot and, by default, overload vetoes.
+    /// Receivers stay subscribed across the empty snapshot and the next
+    /// start, which reads the registry anew.
     ///
-    /// The monitor then runs no task: its snapshot is empty, its probe memo
-    /// is gone and its sink was told the reset. No pusher has a report on
-    /// file, and the sink was told to forget each one that had
-    /// ([`LoadSink::forget`]). The receivers stay subscribed and read the
-    /// empty snapshot, and [`Self::start_event_loop`] starts the monitor
-    /// again over the registry as it stands at that call.
+    /// Dropping the host's handle need not stop polling. Each group holds
+    /// the monitor across a poll. Overlapping polls can keep it alive forever.
     ///
-    /// A drop is no such end. A group's loop holds the monitor across its
-    /// poll, so a monitor its host dropped lives until no poll is in
-    /// flight. Where the polls of two groups each outlast the period, each
-    /// loop takes the monitor again while the other's poll holds it, and
-    /// the monitor polls on with no host.
+    /// A rebuild keeps a Ready pusher's file because its stream continues.
+    /// A stop may interrupt that stream. Evict every pusher before reset
+    /// ([`LoadSink::forget`]), including queued and held records, so neither
+    /// a flush nor the next push can republish ranks from the previous run.
+    /// As for polled workers, engine series keep their values while their
+    /// worker remains the registry's Ready worker at its URL. Others get
+    /// the sentinel.
     ///
-    /// A stopped monitor still takes a pushed record
-    /// ([`Self::apply_pushed_load`]), as one that was never started does.
-    /// So a worker whose stream pushes can carry an overload veto with no
-    /// poll behind it, until the next start: its rebuild from the registry
-    /// tells the sink the reset.
+    /// Clear every registered worker's stream mark, even without a file.
+    /// Silence during a stop says nothing about reachability. Keeping the
+    /// mark could veto the worker from the first sweep until contact.
+    /// An eviction alone keeps it because a registered worker that leaves
+    /// Ready is still judged by its stream. The next push marks it again.
     ///
-    /// No pusher's file outlives a stop. Behind the tasks' end and ahead of
-    /// the reset, the stop evicts every pusher, whatever its worker's
-    /// status: the report on file with every rank it holds, the publish it
-    /// queued or held, and what the sink keeps of the worker
-    /// ([`LoadSink::forget`]). The engine series of a pusher that stays
-    /// `Ready` keep their last value, as a polled worker's do through a
-    /// stop: the sentinel is written where the worker is no longer the
-    /// registry's `Ready` worker at its URL. The reset alone keeps the
-    /// file of a pusher that stays `Ready`: behind a rebuild the monitor's
-    /// tasks and the pusher's stream both go on, and the file is that
-    /// worker's newest word. A stop ends the run, and a host may hand a
-    /// stopped monitor no record. A file kept through the stop would then be as
-    /// old as the stop at the next start, where a publish it queued or its
-    /// worker's next record would publish every rank it held. So a host
-    /// that stops and starts its monitor in turn starts each worker from no
-    /// report: the start polls it as a worker that never pushed, and its
-    /// file starts again at its stream's next record.
-    ///
-    /// The liveness sweep reads such a worker as one that never pushed too.
-    /// Behind the tasks' end the stop takes the mark of a stream that
-    /// pushes off every registered worker, whether a report of it was on
-    /// file or not. Left marked, a worker that its host heard on no channel
-    /// for the stale threshold would read unreachable from the next start's
-    /// first sweep to its first contact. A stopped monitor polls nothing,
-    /// so that silence says nothing of the worker. Its stream's next record
-    /// marks it again. An eviction alone keeps the mark: a worker that
-    /// leaves `Ready` and stays registered is judged by its stream's
-    /// silence still.
+    /// A stopped or never-started monitor still accepts pushes
+    /// ([`Self::apply_pushed_load`]). Without one the next start polls the
+    /// worker as one that never pushed. With one the worker can carry an
+    /// overload veto until the next start resets the sink.
     ///
     /// A stop dropped at its first wait puts the event task's handle back.
     /// That task was told to end, and a poll of it that still runs can
@@ -2062,21 +2398,14 @@ impl<G: Generation> WorkerMonitor<G> {
         self.stop_all_groups();
     }
 
-    /// Stop every per-group polling loop, evict every pusher that is no longer
-    /// the registry's `Ready` worker at its URL
-    /// ([`Self::evict_lost_pushers`]), clear the shared load snapshot and the
-    /// probe memo, and say the reset to the sink ([`LoadSink::reset`]): the
-    /// monitor's own drops its DP-rank cache and fails every overload veto
-    /// open.
-    ///
-    /// Called from the rebuild from the registry, which is the bootstrap
-    /// reconcile path and the `RecvError::Lagged` rebuild, and from
-    /// [`Self::stop`] behind the end of every task. The monitor's drop does
-    /// not call it: the drop aborts the tasks and says nothing to the sink.
-    /// Always clears, even when no groups were running, so a lag-recovery
-    /// rebuild cannot inherit stale per-rank loads from a previous
-    /// incarnation. Idempotent.
+    /// End the run, including its admission records.
     pub(crate) fn stop_all_groups(&self) {
+        self.reset_groups(None);
+    }
+
+    /// A stop clears admission too. On startup and lag recovery, preserve
+    /// surviving registrations and seed new ones before polling resumes.
+    fn reset_groups(&self, ready: Option<Vec<Arc<dyn Worker>>>) {
         let drained: Vec<(WorkerGroupKey, GroupState)> = {
             let mut handles = self.group_handles.lock();
             handles.drain().collect()
@@ -2090,31 +2419,42 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
 
-        // The lost pushers go first, and every queued eviction is applied
-        // at once: the sentinel of a worker's engine series follows the
-        // snapshot entry an eviction removes, and the clear below leaves
-        // none.
+        // Invalidate open fetches. Another thread's batch in the sink finishes
+        // first; a callback of this thread's batch resets as its turn ends.
+        let caller = std::thread::current().id();
+        {
+            let mut order = self.polls.lock();
+            order.run += 1;
+            order.last.clear();
+            self.delivered.notify_all();
+            self.delivered
+                .wait_while(&mut order, |o| o.delivering.is_some_and(|by| by != caller));
+            if order.delivering.is_some() {
+                order.resets_behind.push(ready);
+                return;
+            }
+            order.delivering = Some(caller);
+        }
+        let _turn = PollTurn(self);
+        self.reset_state(ready);
+    }
+
+    /// Clear what the run left, behind its last delivery.
+    fn reset_state(&self, ready: Option<Vec<Arc<dyn Worker>>>) {
         self.evict_lost_pushers();
         self.flush_pending_evictions();
 
-        // Always clear every cache. Skipping when `drained.is_empty()`
-        // would leave stale per-rank loads behind for any caller that
-        // seeded the cache without going through a group loop, and
-        // makes the function harder to reason about as a "reset".
-        //
-        // The probe memo is dropped with the rest rather than retained
-        // per live URL: workers removed during the lag window would
-        // otherwise leak entries, and the cost is one re-probe per
-        // worker on a path that only runs on lag recovery.
-        self.load_state.clear();
+        // Pushes can populate the caches even when no loop ran. Drop the
+        // probe memo too, since missed removals would leak entries.
+        match ready {
+            Some(workers) => self.publish_ready(workers, true),
+            None => self.load_state.clear(),
+        }
         self.native_loads_memo.clear();
         self.polled_dp_ranks.lock().retain(|_, (w, _)| {
             w.upgrade()
                 .is_some_and(|w| self.load_state.is_current_incarnation(&w))
         });
-        // What the sink keeps is void with the feed, and the sink is told:
-        // the monitor's own drops its cache of rank loads and fails every
-        // overload veto open.
         self.sink.reset();
     }
 
@@ -2122,22 +2462,16 @@ impl<G: Generation> WorkerMonitor<G> {
     ///
     /// Used as the synchronous bootstrap path and as the lag-recovery
     /// rebuild after `RecvError::Lagged`. Stops every existing loop,
-    /// clears the cached snapshot, then walks the registry to start
-    /// fresh loops for each non-empty group.
+    /// seeds new registrations, then starts fresh loops for each group.
     fn reconcile_from_registry(self: &Arc<Self>) {
-        // Stop everything first so the rebuild starts from a clean slate.
-        self.stop_all_groups();
-
-        // Walk every worker once and bucket them by group.
-        let workers = self.worker_registry.get_all();
-        let mut group_keys: HashMap<WorkerGroupKey, ()> = HashMap::new();
-        for worker in workers {
-            for key in group_keys_for_worker(&worker) {
-                group_keys.insert(key, ());
-            }
-        }
-
-        for key in group_keys.into_keys() {
+        let mut workers = self.worker_registry.get_all();
+        let groups: FxHashSet<_> = workers.iter().flat_map(group_keys_for_worker).collect();
+        workers.retain(|worker| {
+            worker.status() == WorkerStatus::Ready
+                && self.loads_wanted(std::slice::from_ref(worker))
+        });
+        self.reset_groups(Some(workers));
+        for key in groups {
             self.reconcile_group(&key);
         }
     }
@@ -2209,21 +2543,21 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Evict the loads of every pusher that is no longer the `Ready` worker
-    /// the registry holds at its URL: it left, was replaced or left `Ready`
-    /// while registry events were lost, so no event evicted it. The test is
-    /// the publish fence's ([`LoadState::is_current_incarnation`]): the
-    /// eviction a lost event owed is made here. A pusher that stays keeps
-    /// its report, and the sink its receipts: its stream is not the
-    /// monitor's to stop. A worker that is still registered starts its
-    /// report again at its next record, and one registered at the URL
-    /// later starts a report of its own.
+    /// Apply evictions lost with registry events. The stream survives a
+    /// rebuild, including a push held for a still `Pending` registration.
     fn evict_lost_pushers(&self) {
         let lost: Vec<Arc<dyn Worker>> = self
             .pushed_reports
             .lock()
             .values()
-            .filter(|file| !self.load_state.is_current_incarnation(&file.pusher))
+            .filter(|file| {
+                let current = self.worker_registry.is_current_handle(&file.pusher);
+                !current
+                    || !matches!(
+                        file.pusher.status(),
+                        WorkerStatus::Ready | WorkerStatus::Pending
+                    )
+            })
             .map(|file| Arc::clone(&file.pusher))
             .collect();
         for pusher in &lost {
@@ -2253,6 +2587,10 @@ impl<G: Generation> WorkerMonitor<G> {
     /// that stays registered, and the stop alone takes the mark off
     /// ([`Self::stop`]).
     fn evict_worker_loads(&self, worker: &Arc<dyn Worker>) {
+        // A worker that stays registered keeps the order of its answers.
+        if !self.worker_registry.is_current_handle(worker) {
+            self.polls.lock().last.remove(&Arc::as_ptr(worker).addr());
+        }
         let url = worker.url();
         self.native_loads_memo
             .remove_if(url, |_, file| file.is_of(worker));
@@ -2277,16 +2615,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 // The series go with the report, under this hold and with
                 // or without a published row: a record ahead of the first
                 // publish wrote them too.
-                if let Some(file) = &report {
+                if let Some(file) = report {
+                    self.unqueue(&file);
                     self.clear_series(&reports, worker, Some(&file.report));
-                }
-                // Its place in the flush's queue goes too, where a held
-                // report waits. A worker whose file its successor took
-                // over keeps its place until the next flush, which skips it.
-                if report.is_some_and(|file| file.queued) {
-                    self.pending_pushed
-                        .lock()
-                        .retain(|queued| !Arc::ptr_eq(queued, worker));
                 }
             }
         }
@@ -2411,13 +2742,14 @@ impl<G: Generation> WorkerMonitor<G> {
         let group_key = key.clone();
         let joins = Arc::new(Joined::default());
         let joined = Arc::clone(&joins);
+        let open = OpenFetches::new(self);
 
         #[expect(
             clippy::disallowed_methods,
             reason = "Group polling loop runs for the lifetime of the group; the JoinHandle is stored in group_handles and aborted on group removal, or at the monitor's stop or drop"
         )]
         let handle = tokio::spawn(async move {
-            group_monitor_loop(monitor, group_key, interval, joined).await;
+            group_monitor_loop(monitor, group_key, interval, joined, open).await;
         });
 
         let mut handles = self.group_handles.lock();
@@ -2434,18 +2766,15 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Have each group of `worker` whose loop stands ask it ahead of the
-    /// group's next beat: the worker joined the group behind a beat, by a
-    /// registration, in another worker's place or by its turn from
-    /// `Pending` to `Ready`, and holds no report until it is asked
-    /// ([`group_monitor_loop`]). A group with no loop is told nothing: the
-    /// loop a reconcile starts for it asks its workers at its first beat.
-    /// Nor is any loop told of a worker that is not `Ready`: a tick asks
-    /// `Ready` workers alone, and the turn of a `Pending` worker to `Ready`
-    /// is said here.
+    /// A registration, replacement or turn from `Pending` can come between
+    /// ticks. Publish its queued push or start before waking existing loops.
+    /// A new loop asks its workers at its first tick.
     fn ask_joined(&self, worker: &Arc<dyn Worker>) {
         if worker.status() != WorkerStatus::Ready {
             return;
+        }
+        if self.loads_wanted(std::slice::from_ref(worker)) {
+            self.publish_ready([Arc::clone(worker)], false);
         }
         let handles = self.group_handles.lock();
         for key in group_keys_for_worker(worker) {
@@ -2602,23 +2931,6 @@ impl<G: Generation> WorkerMonitor<G> {
         response
     }
 
-    /// Preserve an empty unpinned engine response's positive `dp_rank_count`
-    /// when `for_dp_rank(None)` yields `None`, avoiding false rank retractions.
-    fn scoped_report(
-        report: Option<WorkerLoadResponse>,
-        dp_rank: Option<usize>,
-        empty_count: i32,
-    ) -> WorkerLoadResponse {
-        match report {
-            Some(report) => report,
-            None if dp_rank.is_none() && empty_count > 0 => WorkerLoadResponse {
-                dp_rank_count: empty_count,
-                ..Default::default()
-            },
-            None => WorkerLoadResponse::default(),
-        }
-    }
-
     /// A native answer as one worker's report. An engine's is scoped to the
     /// worker's DP rank, if any: a missing rank is unavailable, not a reason
     /// to substitute the backend-wide Prometheus average. A gateway's fleet
@@ -2629,14 +2941,7 @@ impl<G: Generation> WorkerMonitor<G> {
         dp_rank: Option<usize>,
     ) -> WorkerLoadResponse {
         match path {
-            NativeLoadsPath::Engine => {
-                let empty_count = if load.loads.is_empty() {
-                    load.dp_rank_count
-                } else {
-                    0
-                };
-                Self::scoped_report(load.for_dp_rank(dp_rank), dp_rank, empty_count)
-            }
+            NativeLoadsPath::Engine => load.for_dp_rank(dp_rank).unwrap_or_default(),
             NativeLoadsPath::Gateway => load,
         }
     }
@@ -2652,25 +2957,12 @@ impl<G: Generation> WorkerMonitor<G> {
         let Some((last, ahead)) = members.split_last() else {
             return;
         };
-        let empty_count = if answer.loads.is_empty() {
-            answer.dp_rank_count
-        } else {
-            0
-        };
         for member in ahead {
-            let dp_rank = member.dp_rank();
-            reports.push(Some(Self::scoped_report(
-                Self::copy_for_dp_rank(&answer, dp_rank),
-                dp_rank,
-                empty_count,
-            )));
+            reports.push(Some(
+                Self::copy_for_dp_rank(&answer, member.dp_rank()).unwrap_or_default(),
+            ));
         }
-        let last_rank = last.dp_rank();
-        reports.push(Some(Self::scoped_report(
-            answer.for_dp_rank(last_rank),
-            last_rank,
-            empty_count,
-        )));
+        reports.push(Some(answer.for_dp_rank(last.dp_rank()).unwrap_or_default()));
     }
 
     /// [`WorkerLoadResponse::for_dp_rank`] of a copy, for a member that
@@ -2690,10 +2982,12 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut of_rank = answer.loads.iter().filter(|load| load.dp_rank == rank);
         let mut loads = vec![of_rank.next()?.clone()];
         loads.extend(of_rank.cloned());
+        let single_unique = loads.len() == 1;
         Some(WorkerLoadResponse {
             timestamp: answer.timestamp.clone(),
             version: answer.version.clone(),
-            dp_rank_count: i32::try_from(loads.len()).ok()?,
+            dp_rank_count: 1,
+            dp_rank_count_unverified: answer.dp_rank_count_unverified || !single_unique,
             loads,
             aggregate: None,
             sampled_at: answer.sampled_at,
@@ -2824,6 +3118,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 mut response,
             }) => {
                 response.loads = loads;
+                // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
+                // a `dp_rank_count_verified` field, so keep them unverified.
+                response.dp_rank_count_unverified = true;
                 NativeLoads::Available(response)
             }
             // Not a load response.
@@ -3169,11 +3466,14 @@ impl<G: Generation> WorkerMonitor<G> {
             // never mistake a truncated report for a full listing.
             if let Some(answer) = report {
                 let one_engine = answer.ranks_are_dp_ranks();
+                let before = answer.loads.len();
                 value_bounds::bound_ranks(&mut answer.loads, member.dp_rank(), one_engine);
                 if member.dp_rank().is_some() {
                     // `for_dp_rank` counted the scoped rows, a repeated one
                     // among them: a pinned member's count is its rows kept.
                     answer.dp_rank_count = i32::try_from(answer.loads.len()).unwrap_or(i32::MAX);
+                } else if one_engine && answer.loads.len() != before {
+                    answer.dp_rank_count_unverified = true;
                 }
             }
             let dropped: usize = report
@@ -3430,13 +3730,8 @@ async fn run_event_loop<G: Generation>(
                 // worker that is the registry's `Ready` worker again keeps
                 // its loads: its feed has carried on since.
                 if new_status == WorkerStatus::Ready {
-                    // A `Pending` worker joined its groups behind a beat:
-                    // their loops ask it ahead of the next. A worker that
-                    // comes back into the ready set is picked up by the
-                    // group's polling loop, which reads the registry on
-                    // every tick. A report held while the worker was not
-                    // `Ready` waits in the flush's queue: the flusher is
-                    // woken to publish it.
+                    // A returning worker waits for the next tick. Wake the
+                    // flusher for any held push the join did not take.
                     if old_status == WorkerStatus::Pending {
                         monitor.ask_joined(&worker);
                     }
@@ -3507,6 +3802,7 @@ async fn group_monitor_loop<G: Generation>(
     group_key: WorkerGroupKey,
     interval: Duration,
     joins: Arc<Joined>,
+    mut open: OpenFetches,
 ) {
     let mut interval_timer = tokio::time::interval(interval);
     // A tick ends at the next one at the latest, so no fetch overruns one.
@@ -3515,7 +3811,6 @@ async fn group_monitor_loop<G: Generation>(
     // between them.
     interval_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    let mut open = OpenFetches::default();
     // The timer's next beat: its first comes at once, ahead of any join.
     let mut next = tokio::time::Instant::now();
     loop {
@@ -3569,15 +3864,116 @@ async fn group_monitor_loop<G: Generation>(
     }
 }
 
-type PollAnswer = (Instant, Option<(u64, u64)>, EngineAnswer);
+struct PollAnswer {
+    asked: Instant,
+    received: Instant,
+    version: Option<(u64, u64)>,
+    engine: EngineAnswer,
+    completed: u64,
+}
+
+static NEXT_POLL_COMPLETION: AtomicU64 = AtomicU64::new(1);
+
+impl PollAnswer {
+    fn new(asked: Instant, version: Option<(u64, u64)>, engine: EngineAnswer) -> Self {
+        Self {
+            asked,
+            received: tokio::time::Instant::now().into_std(),
+            version,
+            engine,
+            completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PollCompletions {
+    answered: u64,
+    failed: u64,
+}
+
+#[derive(Default)]
+struct PollOrder {
+    run: u64,
+    last: FxHashMap<usize, PollCompletions>,
+    /// The thread whose delivery or reset holds the turn.
+    delivering: Option<ThreadId>,
+    /// Resets that callbacks in the turn asked for, each with the workers it seeds.
+    resets_behind: Vec<Option<Vec<Arc<dyn Worker>>>>,
+}
+
+/// The turn of one delivery or reset. Callbacks can reenter the collector,
+/// a restart included: hold no locks there. The sink hears nothing of a run
+/// after its reset, so a reset asked for in the turn runs as the turn ends.
+struct PollTurn<'a, G: Generation>(&'a WorkerMonitor<G>);
+
+impl<G: Generation> Drop for PollTurn<'_, G> {
+    fn drop(&mut self) {
+        let monitor = self.0;
+        let mut order = monitor.polls.lock();
+        while !order.resets_behind.is_empty() {
+            let resets = std::mem::take(&mut order.resets_behind);
+            drop(order);
+            for ready in resets {
+                monitor.reset_state(ready);
+            }
+            order = monitor.polls.lock();
+        }
+        order.delivering = None;
+        monitor.delivered.notify_all();
+    }
+}
 
 /// Fetches outlive their tick. No tick waits past its end or asks an engine twice.
-#[derive(Default)]
 struct OpenFetches {
     answers: FuturesUnordered<BoxFuture<'static, PollAnswer>>,
     /// The first member of each of those fetches: its engine is asked no
     /// second time while the fetch is open.
     asked: Vec<Arc<dyn Worker>>,
+    claims: FetchClaims,
+}
+
+/// One fetch of a worker is open at a time in a run, from the ask to the
+/// delivery of its answer, so a worker in two groups has its answers
+/// delivered in the order they complete. A loop claims an engine's free
+/// members in one step, and a claim binds no later run.
+struct FetchClaims {
+    fetching: Arc<Mutex<FxHashMap<usize, u64>>>,
+    run: u64,
+    /// Each claimed worker by its address, held so no other takes that address.
+    own: FxHashMap<usize, Arc<dyn Worker>>,
+}
+
+impl FetchClaims {
+    fn claim(&mut self, mut members: Vec<Arc<dyn Worker>>) -> Vec<Arc<dyn Worker>> {
+        let mut fetching = self.fetching.lock();
+        members.retain(|worker| {
+            let key = Arc::as_ptr(worker).addr();
+            if fetching.get(&key).is_some_and(|&run| run >= self.run) {
+                return false;
+            }
+            fetching.insert(key, self.run);
+            self.own.insert(key, Arc::clone(worker));
+            true
+        });
+        members
+    }
+
+    fn release(&mut self, workers: impl IntoIterator<Item = usize>) {
+        let mut fetching = self.fetching.lock();
+        for key in workers {
+            if self.own.remove(&key).is_some() && fetching.get(&key) == Some(&self.run) {
+                fetching.remove(&key);
+            }
+        }
+    }
+}
+
+impl Drop for FetchClaims {
+    fn drop(&mut self) {
+        let owned: Vec<usize> = self.own.keys().copied().collect();
+        self.release(owned);
+    }
 }
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
@@ -3620,6 +4016,33 @@ async fn by<T>(
 }
 
 impl OpenFetches {
+    fn new<G: Generation>(monitor: &WorkerMonitor<G>) -> Self {
+        Self {
+            answers: FuturesUnordered::new(),
+            asked: Vec::new(),
+            claims: FetchClaims {
+                fetching: Arc::clone(&monitor.fetching),
+                run: monitor.polls.lock().run,
+                own: FxHashMap::default(),
+            },
+        }
+    }
+
+    /// A loop whose run ended drops what it holds open and polls on in the current run.
+    fn publish<G: Generation>(
+        &mut self,
+        monitor: &WorkerMonitor<G>,
+        model_id: &str,
+        workers: &[Arc<dyn Worker>],
+        engines: Vec<PollAnswer>,
+    ) -> bool {
+        let published = monitor.publish_polled(self.claims.run, model_id, workers, engines);
+        if !published {
+            *self = Self::new(monitor);
+        }
+        published
+    }
+
     /// Asks the engines of `workers` at `now`: the poll decision per worker,
     /// and one fetch an engine for its members that their stream does not
     /// serve.
@@ -3632,29 +4055,24 @@ impl OpenFetches {
         workers: &[Arc<dyn Worker>],
     ) {
         let on_connection = group_key.connection_mode != ConnectionMode::Http;
-        let mut polled: Vec<Arc<dyn Worker>> = Vec::with_capacity(workers.len());
-        for worker in workers {
-            let mut mode = monitor.sink.poll_mode(worker, now, interval);
-            // A replacement can be polled before eviction drops its predecessor's receipts.
-            if mode != PollMode::Poll && monitor.classic.is_some() {
-                let reports = monitor.pushed_reports.lock();
-                if reports
-                    .get(worker.url())
-                    .is_none_or(|file| !file.pushed_by(worker))
-                {
-                    mode = PollMode::Poll;
-                }
-            }
-            monitor
-                .poll_counts
-                .decided(worker.url(), mode, on_connection);
-            if mode != PollMode::Suppressed {
-                polled.push(Arc::clone(worker));
-            }
-        }
         let version = monitor.classic.as_ref().and_then(|sink| sink.version());
-        for members in polled_engines(&polled) {
-            self.asked.extend(members.first().cloned());
+        for engine in polled_engines(workers) {
+            // A member asked in another group is asked behind that answer.
+            let mut members = self.claims.claim(engine);
+            members.retain(|worker| {
+                let mode = monitor.poll_mode_for(worker, now, interval);
+                monitor
+                    .poll_counts
+                    .decided(worker.url(), mode, on_connection);
+                if mode == PollMode::Suppressed {
+                    self.claims.release([Arc::as_ptr(worker).addr()]);
+                }
+                mode != PollMode::Suppressed
+            });
+            let Some(first) = members.first() else {
+                continue;
+            };
+            self.asked.push(Arc::clone(first));
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
             let counts = Arc::clone(&monitor.poll_counts);
             let connection_mode = group_key.connection_mode;
@@ -3666,7 +4084,7 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                (now, version, answer)
+                PollAnswer::new(now, version, answer)
             }));
         }
     }
@@ -3686,7 +4104,7 @@ async fn poll_group_once<G: Generation>(
         group_key,
         interval,
         now,
-        &mut OpenFetches::default(),
+        &mut OpenFetches::new(monitor),
         None,
         None,
     )
@@ -3815,8 +4233,8 @@ async fn poll_group<G: Generation>(
         // The engines whose answer comes behind the tick that asked them.
         let late: Vec<Arc<dyn Worker>> = engines
             .iter()
-            .filter(|(asked_at, _, _)| *asked_at < now)
-            .filter_map(|(_, _, engine)| engine.first())
+            .filter(|answer| answer.asked < now)
+            .filter_map(|answer| answer.engine.first())
             .map(|(worker, _)| Arc::clone(worker))
             .collect();
         if open.answers.is_empty() {
@@ -3824,94 +4242,23 @@ async fn poll_group<G: Generation>(
         } else {
             let answered: FxHashSet<(bool, &str)> = engines
                 .iter()
-                .filter_map(|(_, _, engine)| engine.first())
+                .filter_map(|answer| answer.engine.first())
                 .map(|(worker, _)| engine_of(worker.as_ref()))
                 .collect();
             open.asked
                 .retain(|asked| !answered.contains(&engine_of(asked.as_ref())));
         }
 
-        let mut group_loads: Vec<(Arc<dyn Worker>, WorkerLoadResponse, bool)> = Vec::new();
-        // The URL set the publish prunes: the workers the batch's engines
-        // were asked for only, so a worker served by its stream keeps its
-        // entry (the pushed path owns it) and one whose engine has not
-        // answered keeps its last report until it does. Without the prune
-        // of a batch that fetched nothing, a group that starts timing out
-        // keeps publishing its previous loads forever — subscribers see a
-        // stale snapshot indefinitely.
-        let mut urls: Vec<String> = Vec::with_capacity(engines.len());
-        // The polled workers whose fetch failed, apart from those whose engine
-        // answered with no row: the publish keeps a failed one's last report
-        // beside the entries.
-        let mut failed: Vec<Arc<dyn Worker>> = Vec::new();
-        for (asked_at, version, mut engine) in engines {
-            // A fetch that failed is said to the sink for the workers it
-            // was asked for, as at any tick: that word names workers and
-            // lays nothing at a URL.
-            let failed_fetch = engine.iter().all(|(_, response)| response.is_none());
-            if failed_fetch {
-                monitor.reconcile_poll(&mut engine, asked_at, version);
-            }
-            // An answer for a worker whose URL another worker holds by now
-            // says nothing at that URL: the rank counts and the row there
-            // are the other worker's once its own poll wrote them, and what
-            // the worker that left still has there goes with its eviction.
-            engine.retain(|(worker, _)| {
-                monitor
-                    .worker_registry
-                    .get_by_url(worker.url())
-                    .is_none_or(|holder| Arc::ptr_eq(&holder, worker))
-            });
-            // With no member left nothing is published, and an answer that
-            // came is not told to the sink, where an engine with no answer
-            // reads as a fetch that failed.
-            if engine.is_empty() {
-                continue;
-            }
-            // No member of a fetch that failed carries rank capacity.
-            let carries_rank_capacity = if failed_fetch {
-                vec![false; engine.len()]
-            } else {
-                monitor.reconcile_poll(&mut engine, asked_at, version)
-            };
-            for ((worker, response), carries_rank_capacity) in
-                engine.into_iter().zip(carries_rank_capacity)
-            {
-                urls.push(worker.url().to_string());
-                let Some(load) = response else {
-                    failed.push(worker);
-                    continue;
-                };
-                if load.loads.is_empty() {
-                    continue;
-                }
-                // The wedged rule reads the queue depth off every report.
-                let waiting: i64 = load
-                    .loads
-                    .iter()
-                    .map(|rank| i64::from(rank.num_waiting_reqs))
-                    .sum();
-                let state = worker.runtime_state();
-                liveness::on_load_report(&worker, state.as_deref(), waiting, None, false, None);
-                group_loads.push((worker, load, carries_rank_capacity));
-            }
+        let delivered: Vec<usize> = engines
+            .iter()
+            .flat_map(|answer| &answer.engine)
+            .map(|(worker, _)| Arc::as_ptr(worker).addr())
+            .collect();
+        if !open.publish(monitor, &group_key.model_id, &workers, engines) {
+            return;
         }
-
-        monitor.end_tick(&workers, &group_loads);
+        open.claims.release(delivered);
         told = true;
-
-        if group_loads.is_empty() {
-            debug!("No loads fetched for group {group_key}, pruning stale entries");
-        } else {
-            debug!(
-                "Fetched loads from {}/{} polled workers in group {group_key}",
-                group_loads.len(),
-                urls.len()
-            );
-            let rows = group_loads.iter().map(|(_, load, _)| load.loads.len());
-            monitor.poll_counts.published(rows.sum());
-        }
-        monitor.publish_polled(&group_key.model_id, &urls, group_loads, &failed);
 
         // An engine whose answer came behind the tick that asked it is
         // asked again at once, as a tick of its own would ask it: the
@@ -3929,7 +4276,7 @@ async fn poll_group<G: Generation>(
     }
 
     if asks && !told {
-        monitor.end_tick(&workers, &[]);
+        open.publish(monitor, &group_key.model_id, &workers, Vec::new());
     }
 }
 
@@ -4990,18 +5337,279 @@ mod native_loads_tests {
             monitor.apply_pushed_load(&worker, rank, &PushedRecord::requests(3, 0), Instant::now());
         }
         monitor.apply_pushed_load(&ranked, 64, &PushedRecord::requests(3, 0), Instant::now());
-        let pushed = monitor.pushed_reports.lock();
-        let filed = &pushed[ranked.url()].report.loads;
-        let pushed = &pushed[worker.url()].report.loads;
+        {
+            let pushed = monitor.pushed_reports.lock();
+            let filed = &pushed[ranked.url()].report.loads;
+            let pushed = &pushed[worker.url()].report.loads;
 
-        let last = |loads: &[SchedulerLoadSnapshot]| loads.last().map(|load| load.dp_rank);
-        assert_eq!(
-            (polled.loads.len(), polled.dp_rank_count, pushed.len()),
-            (64, 65, 64)
+            let last = |loads: &[SchedulerLoadSnapshot]| loads.last().map(|load| load.dp_rank);
+            assert_eq!(
+                (polled.loads.len(), polled.dp_rank_count, pushed.len()),
+                (64, 65, 64)
+            );
+            assert_eq!(
+                polled.verified_dp_rank_count(),
+                None,
+                "truncating rank 64 must not certify the remaining 64 rows as a complete total"
+            );
+            assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
+            assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));
+            assert_eq!((last(&kept.loads), last(filed)), (Some(64), Some(64)));
+        }
+
+        // First push advertising width 2 on an unpinned worker without declared width
+        // must floor `dp_rank_count` to 2 so `lists_every_rank()` stays false.
+        let unpinned_dp2 = reg_worker(&registry, "grpc://advertised-dp2.invalid:9000", |b| b);
+        monitor.apply_pushed_load(
+            &unpinned_dp2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(2),
+                ..Default::default()
+            },
+            Instant::now(),
         );
-        assert_eq!((last(&polled.loads), last(pushed)), (Some(63), Some(63)));
-        assert_eq!((kept.loads.len(), kept.dp_rank_count), (1, 1));
-        assert_eq!((last(&kept.loads), last(filed)), (Some(64), Some(64)));
+        monitor.flush_pushed();
+        let advertised = monitor
+            .load_state
+            .snapshot()
+            .get(unpinned_dp2.url())
+            .expect("published partial push")
+            .clone();
+        assert_eq!(
+            (
+                advertised.loads.len(),
+                advertised.dp_rank_count,
+                advertised.lists_every_rank(),
+                advertised.verified_dp_rank_count(),
+            ),
+            (1, 2, false, None),
+            "first push advertising dp_rank_count=2 must publish 1/2 (!lists_every_rank)"
+        );
+        // Decreasing advertised width 2 -> 1 lowers the pushed floor so rank 0 publishes 1/1.
+        monitor.apply_pushed_load(
+            &unpinned_dp2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(1),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let shrunk = monitor
+            .load_state
+            .snapshot()
+            .get(unpinned_dp2.url())
+            .expect("published shrunk push")
+            .clone();
+        assert_eq!(
+            (
+                shrunk.loads.len(),
+                shrunk.dp_rank_count,
+                shrunk.lists_every_rank()
+            ),
+            (1, 1, true),
+            "decreasing pushed dp_rank_count 2 -> 1 must lower the pushed floor to 1/1"
+        );
+        // Pinned rank workers ignore servicer-wide `dp_rank_count = Some(2)` and stay 1/1.
+        let pinned_dp2 = reg_worker(&registry, "grpc://pinned-dp2.invalid:9000", |b| {
+            b.dp_config(0, 2)
+        });
+        monitor.apply_pushed_load(
+            &pinned_dp2,
+            0,
+            &crate::common_proto::EngineLoad {
+                running_requests: 1,
+                dp_rank_count: Some(2),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let pinned_pub = monitor
+            .load_state
+            .snapshot()
+            .get(pinned_dp2.url())
+            .expect("published pinned push")
+            .clone();
+        assert_eq!(
+            (
+                pinned_pub.loads.len(),
+                pinned_pub.dp_rank_count,
+                pinned_pub.lists_every_rank()
+            ),
+            (1, 1, true),
+            "pinned rank worker must ignore managed dp_rank_count=2 and publish 1/1"
+        );
+        // 4 -> 2 transition with retained sibling rank 3 must keep `[0, 3]` partial
+        // (`!lists_every_rank()`) until rank 3 departs or is refreshed, whether
+        // rank 3 pushed `Some(4)` (`2/4`) or a `Some(0)` placeholder (`2/3`).
+        for (url, rank3_width, expected_count) in [
+            ("grpc://advertised-4to2.invalid:9000", 4, 4),
+            ("grpc://advertised-4to2-placeholder.invalid:9000", 0, 3),
+        ] {
+            let unpinned_4to2 = reg_worker(&registry, url, |b| b);
+            for (rank, width) in [(0, 4), (3, rank3_width), (0, 2)] {
+                monitor.apply_pushed_load(
+                    &unpinned_4to2,
+                    rank,
+                    &crate::common_proto::EngineLoad {
+                        running_requests: 1,
+                        dp_rank_count: Some(width),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                );
+            }
+            monitor.flush_pushed();
+            let partial_4to2 = monitor
+                .load_state
+                .snapshot()
+                .get(unpinned_4to2.url())
+                .expect("published 4->2 partial push")
+                .clone();
+            assert_eq!(
+                (
+                    partial_4to2.loads.len(),
+                    partial_4to2.dp_rank_count,
+                    partial_4to2.lists_every_rank()
+                ),
+                (2, expected_count, false),
+                "{url}: retained rank 3 must keep [0, 3] partial after rank 0 shrinks to 2"
+            );
+        }
+
+        // A placeholder-only `Some(0)` push before any positive width arrives must
+        // stay partial (`1/2`, `!lists_every_rank()`) rather than publishing `1/1`.
+        let placeholder_only = reg_worker(&registry, "grpc://placeholder-only.invalid:9000", |b| b);
+        monitor.apply_pushed_load(
+            &placeholder_only,
+            1,
+            &crate::common_proto::EngineLoad {
+                running_requests: 0,
+                dp_rank_count: Some(0),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let ph_pub = monitor
+            .load_state
+            .snapshot()
+            .get(placeholder_only.url())
+            .expect("published placeholder-only push")
+            .clone();
+        assert_eq!(
+            (
+                ph_pub.loads.len(),
+                ph_pub.dp_rank_count,
+                ph_pub.lists_every_rank()
+            ),
+            (1, 2, false),
+            "placeholder-only Some(0) push must stay partial (1/2) before any positive width arrives"
+        );
+        // Reconnecting that rank to a legacy servicer (`dp_rank_count: None`) must
+        // clear the superseded placeholder flag instead of sticking at `1/2`.
+        monitor.apply_pushed_load(
+            &placeholder_only,
+            1,
+            &PushedRecord::requests(1, 0),
+            Instant::now(),
+        );
+        monitor.flush_pushed();
+        let legacy_after_ph = monitor
+            .load_state
+            .snapshot()
+            .get(placeholder_only.url())
+            .expect("published legacy push after placeholder")
+            .clone();
+        assert_eq!(
+            (
+                legacy_after_ph.loads.len(),
+                legacy_after_ph.dp_rank_count,
+                legacy_after_ph.lists_every_rank()
+            ),
+            (1, 1, true),
+            "legacy None push must clear a superseded Some(0) placeholder flag"
+        );
+
+        // Duplicate-only removal (no out-of-range rank) must also invalidate verification.
+        let mut dup_only = host_answer(2);
+        dup_only.loads.insert(1, dup_only.loads[0].clone());
+        let dup_connector = SourceConnector::keeping(Some(dup_only));
+        let dup_worker = hosted_worker("http://dup-only.invalid:8000", &dup_connector, None);
+        let dup_polled = engine_fetch(vec![dup_worker], &DashMap::new())
+            .await
+            .pop()
+            .flatten()
+            .expect("the source's answer");
+        assert_eq!(dup_polled.loads.len(), 2);
+        assert_eq!(
+            dup_polled.verified_dp_rank_count(),
+            None,
+            "duplicate-only rank removal must invalidate verification"
+        );
+
+        // Synthetic `Starting` placeholder (`idle_load`, even on a 65-rank worker
+        // capped at 64) and native HTTP JSON responses must remain unverified.
+        let mut starting_spec = WorkerSpec::new("http://starting-dp65.invalid:8000");
+        starting_spec.dp_size = Some(65);
+        let starting_worker: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::from_spec(starting_spec).build());
+        starting_worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&starting_worker)).unwrap();
+        let _ = monitor
+            .load_state
+            .publish(vec![(Arc::clone(&starting_worker), LoadOutcome::Start)]);
+        let starting = monitor
+            .load_state
+            .snapshot()
+            .sample_for(&starting_worker)
+            .expect("starting placeholder")
+            .load
+            .clone();
+        assert_eq!(starting.dp_rank_count, 64);
+        assert_eq!(
+            starting.verified_dp_rank_count(),
+            None,
+            "synthetic Starting idle report must not certify verified rank width"
+        );
+        let stub = spawn_engine(StatusCode::OK, NATIVE_DP_BODY).await;
+        let http_worker = gauge_worker(&stub.url);
+        let (_, native) = WorkerMonitor::fetch_native_loads(&http_worker, None, 0)
+            .await
+            .expect("expected native HTTP load response");
+        assert_eq!(
+            native.verified_dp_rank_count(),
+            None,
+            "native HTTP JSON response without wire verification must stay unverified"
+        );
+
+        let connector = Arc::new(SourceConnector::default());
+        let members = [
+            hosted_worker(&stub.url, &connector, Some((0, 2))),
+            hosted_worker(&stub.url, &connector, Some((1, 2))),
+        ];
+        // Neither a copied nor a moved row gains verification when its sibling is missing.
+        for keep in [None, Some(0), Some(1)] {
+            let mut answer = native.clone();
+            answer
+                .loads
+                .retain(|r| keep.is_none_or(|rank| r.dp_rank == rank));
+            let mut reports = Vec::new();
+            WorkerMonitor::scope_to_members(&mut reports, &members, answer);
+            for (rank, report) in [0, 1].into_iter().zip(reports) {
+                let scoped = report.unwrap();
+                assert_eq!(
+                    scoped.loads.len(),
+                    usize::from(keep.is_none_or(|r| r == rank))
+                );
+                assert_eq!(scoped.verified_dp_rank_count(), None);
+            }
+        }
     }
 
     /// The rank workers of one engine share one call of their source: the
@@ -7339,46 +7947,6 @@ mod native_loads_tests {
         );
     }
 
-    /// A poll's answer may count more ranks than it lists: a partial report.
-    /// Carrying the stream's row of a rank the answer omits does not lower
-    /// that count to the rows the report now holds, so the report stays
-    /// partial for the readers that ask.
-    #[tokio::test]
-    async fn a_fallback_polls_larger_rank_count_stands_over_the_rows_it_carries() {
-        const RANK_1_OF_FOUR: &str = r#"{"dp_rank_count":4,"loads":[
-            {"dp_rank":1,"num_running_reqs":8,"num_waiting_reqs":0,
-             "num_used_tokens":500,"max_total_num_tokens":1000}]}"#;
-        let after = fallback_poll_after_rank_0_pushed(RANK_1_OF_FOUR).await;
-        assert_eq!(
-            after.rows,
-            vec![(0, 10), (1, 8)],
-            "the stream's row, at its rank's place"
-        );
-        assert_eq!(after.rank_count, 4, "the poll's own larger count stands");
-    }
-
-    /// The rank cache's test is asked of the poll's answer, not of the
-    /// report the stream's rows are laid over. An answer with no token
-    /// capacity leaves the cache nothing of the worker, as it did before,
-    /// though the row it carries holds capacity; the poll still publishes
-    /// the carried row.
-    #[tokio::test]
-    async fn a_fallback_poll_without_token_capacity_feeds_no_rank_cache_over_a_carried_row() {
-        const RANK_1_NO_CAPACITY: &str = r#"{"loads":[
-            {"dp_rank":1,"num_running_reqs":8,"num_waiting_reqs":0,
-             "num_used_tokens":0,"max_total_num_tokens":0}]}"#;
-        let after = fallback_poll_after_rank_0_pushed(RANK_1_NO_CAPACITY).await;
-        assert_eq!(
-            after.rows,
-            vec![(0, 10), (1, 8)],
-            "the stream's row, at its rank's place"
-        );
-        assert_eq!(
-            after.cached, None,
-            "the answer carries no capacity: the cache holds nothing of the worker"
-        );
-    }
-
     /// What the worker's next pushed record publishes after a fallback poll
     /// whose answer does not name a rank that pushed nothing since the tick
     /// began: the published rows (rank, running requests), the published
@@ -7539,68 +8107,42 @@ mod native_loads_tests {
         );
     }
 
-    /// A row with no token capacity is the one synthesized from backend-wide
-    /// gauges: it names one rank and lists none. A rank it does not name
-    /// keeps its row and its receipt on file.
+    /// Neither a backend gauge nor an incomplete listing proves a quiet rank left.
     #[tokio::test]
-    async fn a_fallback_polls_row_without_token_capacity_retracts_no_rank_it_does_not_name() {
+    async fn a_short_poll_keeps_quiet_ranks_on_file_and_publishes_new_pushes() {
         const RANK_1_NO_CAPACITY: &str = r#"{"loads":[
             {"dp_rank":1,"num_running_reqs":8,"num_waiting_reqs":0,
              "num_used_tokens":0,"max_total_num_tokens":0}]}"#;
-        let after = next_record_after_a_poll_omits_quiet_rank_0(RANK_1_NO_CAPACITY, &[]).await;
-        assert_eq!(
-            after.rows,
-            vec![(0, 10), (1, 8)],
-            "the rank the row does not name stays on file"
-        );
-        assert_eq!(after.rank_count, 2, "both rows are counted");
-        assert_eq!(
-            after.mode,
-            PollMode::Fallback,
-            "rank 0's receipt stays, so the worker stays polled"
-        );
-    }
-
-    /// An answer that counts more ranks than it lists is short by its own
-    /// word: it says nothing of the ranks it leaves out, though its row
-    /// carries token capacity. A quiet rank it does not name keeps its row
-    /// and its receipt on file, and the worker's next record publishes both
-    /// rows. The rank cache takes the short answer's row all the same: here
-    /// the merge's test and the cache's part.
-    #[tokio::test]
-    async fn a_fallback_polls_answer_short_of_its_rank_count_retracts_no_rank_it_does_not_name() {
         const RANK_1_OF_FOUR: &str = r#"{"dp_rank_count":4,"loads":[
             {"dp_rank":1,"num_running_reqs":8,"num_waiting_reqs":0,
              "num_used_tokens":500,"max_total_num_tokens":1000}]}"#;
         const RANK_64_OF_65: &str = r#"{"dp_rank_count":65,"loads":[
             {"dp_rank":64,"num_running_reqs":8,"num_waiting_reqs":0,
              "num_used_tokens":500,"max_total_num_tokens":1000}]}"#;
-        let after = next_record_after_a_poll_omits_quiet_rank_0(RANK_1_OF_FOUR, &[]).await;
-        assert_eq!(
-            after.rows,
-            vec![(0, 10), (1, 8)],
-            "the rank a short answer does not name stays on file"
-        );
-        assert_eq!(after.rank_count, 2, "both rows are counted");
-        assert_eq!(
-            after.mode,
-            PollMode::Fallback,
-            "rank 0's receipt stays, so the worker stays polled"
-        );
-        assert_eq!(
-            after.cached_after_poll,
-            Some(vec![(1, 500)]),
-            "the rank cache takes the short answer's row"
-        );
+        let both = vec![(0, 10), (1, 8)];
+        for (answer, count, listed, capacity) in [
+            (RANK_1_NO_CAPACITY, 2, true, false),
+            (RANK_1_OF_FOUR, 4, true, true),
+            (RANK_64_OF_65, 65, false, false),
+        ] {
+            let quiet = next_record_after_a_poll_omits_quiet_rank_0(answer, &[]).await;
+            assert_eq!(quiet.rows, both, "{answer}");
+            assert_eq!(quiet.rank_count, 2);
+            assert_eq!(quiet.mode, PollMode::Fallback, "the quiet receipt stays");
+            assert_eq!(quiet.cached_after_poll, capacity.then(|| vec![(1, 500)]));
 
-        // The same of a short answer whose one row is of a rank the report
-        // does not consider: it lists no row and still counts ranks.
-        let after = next_record_after_a_poll_omits_quiet_rank_0(RANK_64_OF_65, &[]).await;
-        assert_eq!(
-            (after.rows, after.mode),
-            (vec![(0, 10), (1, 8)], PollMode::Fallback),
-            "the rows and rank 0's receipt stay on file"
-        );
+            let fresh = fallback_poll_after_rank_0_pushed(answer).await;
+            let expected = if listed { both.as_slice() } else { &both[..1] };
+            assert_eq!(fresh.rows, expected, "{answer}");
+            assert_eq!(fresh.rank_count, count, "keep the advertised width");
+            assert_eq!(
+                fresh.sampled_at,
+                Some(fresh.pushed_at - PUSHED_ONE_WAY_MARGIN)
+            );
+            assert!(fresh.overloaded);
+            assert_eq!(fresh.next_rows, both);
+            assert_eq!(fresh.cached, capacity.then_some((Some(900), Some(500))));
+        }
     }
 
     /// A retraction takes the retracted rank's receipt alone. Three ranks
@@ -7759,17 +8301,9 @@ mod native_loads_tests {
         );
     }
 
-    /// A worker whose load fetch fails loses its entry, as it always has:
-    /// the snapshot's own reads give none. The report it stated work in
-    /// stands beside the entries, as old as its sample, for
-    /// [`LoadSnapshot::report_or_kept`]: through a second failed tick, and
-    /// until its engine answers, with no row or with a fresh one. A report
-    /// that states no request is not kept, nor one sampled
-    /// [`KEPT_REPORT_LIFE`] ago, nor
-    /// the report of the worker a replacement took the URL from; and a
-    /// kept one ends with its worker's eviction.
+    /// Scoring keeps recent work through failures until expiry, an answer or departure.
     #[tokio::test]
-    async fn a_failed_fetch_keeps_a_working_report_beside_the_entries() {
+    async fn a_failed_fetch_keeps_a_busy_report_for_scoring_at_its_original_age() {
         const WORKING: (StatusCode, &str) = (
             StatusCode::OK,
             r#"{"loads":[{"dp_rank":0,"num_running_reqs":8,"num_waiting_reqs":8}]}"#,
@@ -7837,7 +8371,7 @@ mod native_loads_tests {
         assert_eq!(
             reads(),
             (None, Some((8, sampled))),
-            "a failed fetch prunes the entry and keeps the report beside it, as old as its sample"
+            "the report leaves the live view but keeps its sample time for scoring"
         );
         let publishes = monitor.load_state.publish_count();
         tick().await;
@@ -7880,9 +8414,10 @@ mod native_loads_tests {
             aged.sampled_at.is_some(),
             "the clock is older than the bound"
         );
+        let aged = LoadOutcome::report(Arc::new(aged));
         let _ = monitor
             .load_state
-            .publish_group(&[], vec![(Arc::clone(&worker), Arc::new(aged))]);
+            .publish(vec![(Arc::clone(&worker), aged)]);
         tick().await;
         assert_eq!(
             reads(),
@@ -8012,7 +8547,8 @@ mod native_loads_tests {
             (4, 4, true)
         );
 
-        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete.
+        // Multi-frontend vLLM ignores cluster-wide `dp_size` so 2-of-4 frontends report complete,
+        // including when records stamp `dp_rank_count = Some(2)` on global ranks `[2, 3]`.
         for (url, ranks) in [
             ("grpc://vllm-a.invalid:50051", [0, 1]),
             ("grpc://vllm-b.invalid:50051", [2, 3]),
@@ -8028,6 +8564,40 @@ mod native_loads_tests {
                 "{url}"
             );
         }
+        let fe_b_stamped = reg_worker(&reg, "grpc://vllm-b-stamped.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .discovered_labels(dp4())
+        });
+        let stamped_two = crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&fe_b_stamped, 2, &stamped_two, t0);
+        mon.flush_pushed();
+        assert_eq!(
+            shape(
+                mon.load_state
+                    .snapshot()
+                    .get(fe_b_stamped.url())
+                    .expect("first rank on stamped multi-frontend vLLM")
+            ),
+            (1, 2, false),
+            "first global rank 2 advertising dp_rank_count=2 stays 1/2"
+        );
+        mon.apply_pushed_load(&fe_b_stamped, 3, &stamped_two, t0);
+        mon.flush_pushed();
+        assert_eq!(
+            shape(
+                mon.load_state
+                    .snapshot()
+                    .get(fe_b_stamped.url())
+                    .expect("both ranks on stamped multi-frontend vLLM")
+            ),
+            (2, 2, true),
+            "global ranks [2, 3] advertising dp_rank_count=2 must publish 2/2, not 2/4"
+        );
 
         // Verified `zmq_engine_group(4)` survives short 1-row poll; absolute-token short poll is floored.
         let v4 = reg_worker(&reg, "grpc://vllm-4.invalid:50051", |b| {
@@ -8303,6 +8873,531 @@ mod native_loads_tests {
             )),
             (2, 4, false)
         );
+
+        // Single-row pushed width survives an incomplete zero-capacity 1/1 fallback
+        // poll, while a complete profiled poll clears or drops superseded widths.
+        let width_rec = |n| crate::common_proto::EngineLoad {
+            running_requests: 1,
+            dp_rank_count: Some(n),
+            ..Default::default()
+        };
+        let single_zcap = reg_worker(&reg, "grpc://pushed-single-zcap.invalid:50051", vllm);
+        mon.apply_pushed_load(&single_zcap, 0, &width_rec(4), t0);
+        mon.flush_pushed();
+        let mut single_eng = vec![(Arc::clone(&single_zcap), Some(dp_poll(1, &[0], 0)))];
+        let _ = mon.reconcile_engine(&mut single_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(single_eng[0].1.as_ref().unwrap()),
+            (1, 4, false),
+            "zero-capacity 1/1 poll must preserve rank 0's pushed width 4"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &single_zcap,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (1, 4, false),
+            "subsequent push after zero-capacity 1/1 poll must retain pushed width 4"
+        );
+
+        let pushed_4to2 = reg_worker(&reg, "grpc://pushed-4to2.invalid:50051", vllm);
+        for (rank, n) in [(0, 4), (3, 0), (0, 2)] {
+            mon.apply_pushed_load(&pushed_4to2, rank, &width_rec(n), t0);
+        }
+        mon.flush_pushed();
+        let _ = mon.apply_polled_load(
+            pushed_4to2.url(),
+            &dp_poll(2, &[0, 1], 1000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &pushed_4to2,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (1, 2, false),
+            "complete poll dropping rank 3 removes its width-4 floor"
+        );
+
+        let pushed_2to1 = reg_worker(&reg, "grpc://pushed-2to1.invalid:50051", vllm);
+        mon.apply_pushed_load(&pushed_2to1, 0, &width_rec(2), t0);
+        mon.flush_pushed();
+        let _ = mon.apply_polled_load(
+            pushed_2to1.url(),
+            &dp_poll(1, &[0], 1000),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &pushed_2to1,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (1, 1, true),
+            "complete poll confirming 1 rank clears rank 0's pushed width 2"
+        );
+
+        // Merging a zero-capacity `[0, 1]` poll with an unpublished `Some(0)`
+        // placeholder rank 3 produces `[0, 1, 3]` and must floor to `3/4`
+        // (`!lists_every_rank()`) using the outgoing report's row count.
+        let merged_ph = reg_worker(&reg, "grpc://merged-placeholder.invalid:50051", vllm);
+        mon.apply_pushed_load(&merged_ph, 0, &width_rec(2), t0);
+        mon.flush_pushed();
+        mon.apply_pushed_load(&merged_ph, 3, &width_rec(0), t0 + Duration::from_secs(1));
+        let mut merged_ph_eng = vec![(Arc::clone(&merged_ph), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut merged_ph_eng, t0 + Duration::from_secs(1));
+        let merged_ph_out = merged_ph_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(merged_ph_out),
+            (3, 4, false),
+            "merged poll carrying a Some(0) placeholder must stay partial (3/4)"
+        );
+
+        // A verified zero-capacity `[0, 1]` poll superseding a `Some(0)` placeholder
+        // clears the placeholder flag so the verified `2/2` poll stays verified `2/2`.
+        let verified_zcap = reg_worker(&reg, "grpc://verified-zcap-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&verified_zcap, 0, &width_rec(0), t0);
+        mon.apply_pushed_load(&verified_zcap, 1, &width_rec(2), t0);
+        mon.flush_pushed();
+        let mut verified_zcap_eng =
+            vec![(Arc::clone(&verified_zcap), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut verified_zcap_eng, t0 + Duration::from_secs(1));
+        let verified_zcap_out = verified_zcap_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(verified_zcap_out),
+            (2, 2, true),
+            "verified zero-capacity [0, 1] poll clears superseded placeholder flag"
+        );
+        assert_eq!(
+            verified_zcap_out.verified_dp_rank_count(),
+            Some(2),
+            "verified zero-capacity [0, 1] poll remains verified after clearing placeholder"
+        );
+
+        // A flushed placeholder rank 3 omitted from a verified remap
+        // must not invalidate an outgoing verified zero-capacity `[0, 1]` poll.
+        let omitted_ph = reg_worker(&reg, "grpc://omitted-ph-verified.invalid:50051", vllm);
+        mon.apply_pushed_load(&omitted_ph, 3, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut omitted_ph_eng = vec![(Arc::clone(&omitted_ph), Some(dp_poll(2, &[0, 1], 0)))];
+        let _ = mon.reconcile_engine(&mut omitted_ph_eng, t0 + Duration::from_secs(1));
+        let omitted_ph_out = omitted_ph_eng[0].1.as_ref().unwrap();
+        assert_eq!(
+            shape(omitted_ph_out),
+            (2, 2, true),
+            "omitted flushed placeholder rank 3 must not inflate verified [0, 1] poll"
+        );
+        assert_eq!(
+            omitted_ph_out.verified_dp_rank_count(),
+            Some(2),
+            "omitted flushed placeholder rank 3 must preserve poll verification"
+        );
+
+        // A complete-by-capacity but unverified poll (e.g. Rust servicer GetLoads
+        // while rank 1 is still zero-filled) must not clear rank 1's placeholder flag.
+        let still_ph = reg_worker(&reg, "grpc://complete-unverified-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&still_ph, 0, &width_rec(2), t0);
+        mon.apply_pushed_load(&still_ph, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut unverified_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        unverified_poll.loads[1].is_placeholder = true;
+        let mut still_ph_eng = vec![(Arc::clone(&still_ph), Some(unverified_poll))];
+        let _ = mon.reconcile_engine(&mut still_ph_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(still_ph_eng[0].1.as_ref().unwrap()),
+            (2, 3, false),
+            "unverified complete poll must keep rank 1's placeholder flag"
+        );
+        assert_eq!(
+            shape(&push_snap(
+                &mon,
+                &still_ph,
+                &[0],
+                &idle,
+                t0 + Duration::from_secs(2)
+            )),
+            (2, 3, false),
+            "subsequent rank 0 push must remain partial while rank 1 is still a placeholder"
+        );
+
+        // An unverified zero-capacity `1/1` poll for rank 0 while rank 1 is
+        // retained on file must floor to the distinct union width (`1/2`).
+        let unverified_omitted =
+            reg_worker(&reg, "grpc://unverified-omitted-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&unverified_omitted, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let legacy_1of1 = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(1, &[0], 0)
+        };
+        let mut unverified_omitted_eng = vec![(Arc::clone(&unverified_omitted), Some(legacy_1of1))];
+        let _ = mon.reconcile_engine(&mut unverified_omitted_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(unverified_omitted_eng[0].1.as_ref().unwrap()),
+            (1, 2, false),
+            "unverified zero-capacity 1/1 poll omitting retained rank 1 must stay 1/2"
+        );
+
+        // Mixed-snapshot unverified poll: rank 0 stays unreported (idle) while
+        // rank 1 reports real running requests. The poll itself stays unverified
+        // partial (`2/3`), rank 1's placeholder flag clears, and a subsequent
+        // `Some(2)` push from rank 0 publishes complete `2/2`.
+        let mixed_ph = reg_worker(&reg, "grpc://mixed-snapshot-ph.invalid:50051", vllm);
+        mon.apply_pushed_load(&mixed_ph, 0, &width_rec(0), t0);
+        mon.apply_pushed_load(&mixed_ph, 1, &width_rec(0), t0);
+        mon.flush_pushed();
+        let mut mixed_poll = WorkerLoadResponse {
+            dp_rank_count_unverified: true,
+            ..dp_poll(2, &[0, 1], 1000)
+        };
+        mixed_poll.loads[0].is_placeholder = true;
+        mixed_poll.loads[1].num_running_reqs = 3;
+        let mut mixed_eng = vec![(Arc::clone(&mixed_ph), Some(mixed_poll))];
+        let _ = mon.reconcile_engine(&mut mixed_eng, t0 + Duration::from_secs(1));
+        assert_eq!(
+            shape(mixed_eng[0].1.as_ref().unwrap()),
+            (2, 3, false),
+            "mixed poll with unreported rank 0 must remain unverified partial (2/3)"
+        );
+        mon.apply_pushed_load(&mixed_ph, 0, &width_rec(2), t0 + Duration::from_secs(2));
+        mon.flush_pushed();
+        let mixed_after = mon
+            .load_state
+            .snapshot()
+            .get(mixed_ph.url())
+            .expect("published mixed push after rank 0 reports")
+            .clone();
+        assert_eq!(
+            shape(&mixed_after),
+            (2, 2, true),
+            "rank 1's real poll activity cleared its placeholder so rank 0's Some(2) push publishes 2/2"
+        );
+    }
+
+    /// A verified poll establishes membership even if a push updates one reading.
+    #[tokio::test]
+    async fn same_rank_push_preserves_verified_poll_membership() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let w = reg_worker(&reg, "grpc://same-rank.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+        });
+        let asked = Instant::now();
+        let record = |width| crate::common_proto::EngineLoad {
+            dp_rank_count: Some(width),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&w, 3, &record(0), asked - Duration::from_secs(1));
+        mon.flush_pushed();
+        mon.apply_pushed_load(&w, 0, &record(2), asked + Duration::from_millis(1));
+        let mut engine = [(w, Some(dp_poll(2, &[0, 1], 0)))];
+        mon.reconcile_engine(&mut engine, asked);
+        let load = engine[0].1.as_ref().unwrap();
+        assert_eq!(shape(load), (2, 2, true));
+        assert_eq!(load.verified_dp_rank_count(), None);
+    }
+
+    /// Unprofiled fallback polls cannot prove that a previously seen rank left.
+    #[tokio::test]
+    async fn alternating_fallback_polls_retain_the_union_until_a_complete_poll() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let w = reg_worker(&reg, "grpc://alternating.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+        });
+        let at = Instant::now();
+        let placeholder = crate::common_proto::EngineLoad {
+            dp_rank_count: Some(0),
+            ..Default::default()
+        };
+        mon.apply_pushed_load(&w, 1, &placeholder, at);
+        mon.flush_pushed();
+        for rank in [0, 1] {
+            let mut poll = dp_poll(1, &[rank], 0);
+            poll.dp_rank_count_unverified = true;
+            poll.loads[0].num_running_reqs = 1;
+            let mut engine = [(Arc::clone(&w), Some(poll))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            assert_eq!(
+                shape(engine[0].1.as_ref().unwrap()),
+                (1, 2, false),
+                "rank {rank}"
+            );
+        }
+        let mut engine = [(w, Some(dp_poll(1, &[1], 1000)))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(2));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (1, 1, true));
+    }
+
+    /// A reported idle rank can carry explicit zero gauges on a legacy wire.
+    #[tokio::test]
+    async fn idle_snapshot_fields_preserve_unverified_resident_totals() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let w = reg_worker(&reg, "grpc://idle-snapshot.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+        });
+        let mut poll = dp_poll(2, &[0, 1], 1024);
+        poll.dp_rank_count_unverified = true;
+        for (row, resident) in poll.loads.iter_mut().zip([512, 0]) {
+            row.active_token_usage = Some(0.0);
+            row.num_resident_tokens = Some(resident);
+        }
+        let mut engine = [(w, Some(poll))];
+        mon.reconcile_engine(&mut engine, Instant::now());
+        let report = engine[0].1.as_ref().unwrap();
+        assert_eq!(report.total_resident_tokens(), Some(512));
+        assert_eq!(report.verified_dp_rank_count(), None);
+    }
+
+    /// An older servicer cannot distinguish a zero-filled row from a real idle rank.
+    #[tokio::test]
+    async fn legacy_idle_rows_keep_their_count_without_verifying_the_poll() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        for pushed in [false, true] {
+            let w = reg_worker(
+                &reg,
+                &format!("grpc://legacy-{pushed}.invalid:50051"),
+                |b| {
+                    b.connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Sglang)
+                },
+            );
+            let mut poll = if pushed {
+                push_snap(&mon, &w, &[0], &PushedRecord::requests(1, 0), at);
+                dp_poll(2, &[0, 1], 1024)
+            } else {
+                dp_poll(1, &[0], 1024)
+            };
+            poll.dp_rank_count_unverified = true;
+            let mut engine = [(w, Some(poll))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            let report = engine[0].1.as_ref().unwrap();
+            assert!(report.lists_every_rank());
+            assert_eq!(report.verified_dp_rank_count(), None);
+        }
+    }
+
+    /// The same number of rows may name different ranks on consecutive polls.
+    #[tokio::test]
+    async fn fallback_rank_ids_survive_poll_only_rows_and_the_first_push() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        for first_push in [0, 1, 2] {
+            let w = reg_worker(
+                &reg,
+                &format!("grpc://swap-{first_push}.invalid:50051"),
+                |b| b.connection_mode(ConnectionMode::Grpc),
+            );
+            for (step, ranks) in [[0, 1], [1, 2]].into_iter().enumerate() {
+                if step == first_push {
+                    push_snap(&mon, &w, &[1], &PushedRecord::requests(1, 0), at);
+                }
+                let mut poll = dp_poll(2, &ranks, 0);
+                poll.dp_rank_count_unverified = true;
+                for row in &mut poll.loads {
+                    row.num_running_reqs = 1;
+                }
+                let mut engine = [(Arc::clone(&w), Some(poll))];
+                mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+                let expected = if step == 0 {
+                    (2, 2, true)
+                } else {
+                    (2, 3, false)
+                };
+                assert_eq!(
+                    shape(engine[0].1.as_ref().unwrap()),
+                    expected,
+                    "push at {first_push}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn remap_pushes_require_a_confirming_poll_despite_fresh_receipts() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        for (case, old_width) in [None, Some(0), Some(2)].into_iter().enumerate() {
+            let w = reg_worker(
+                &reg,
+                &format!("grpc://poll-first-{case}.invalid:50051"),
+                |b| {
+                    b.connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Vllm)
+                },
+            );
+            if let Some(width) = old_width {
+                let old = crate::common_proto::EngineLoad {
+                    dp_rank_count: Some(width),
+                    ..Default::default()
+                };
+                for rank in [2, 3] {
+                    mon.apply_pushed_load(&w, rank, &old, at);
+                }
+                mon.flush_pushed();
+            } else {
+                mon.apply_polled_load(w.url(), &dp_poll(2, &[2, 3], 0), at);
+            }
+            let record = crate::common_proto::EngineLoad {
+                dp_rank_count: Some(2),
+                ..Default::default()
+            };
+            for rank in [0, 1] {
+                mon.apply_pushed_load(&w, rank, &record, at);
+            }
+            mon.flush_pushed();
+            let mode =
+                || mon.poll_mode_for(&w, at + Duration::from_secs(2), Duration::from_secs(10));
+            assert_eq!(mode(), PollMode::Fallback);
+            let mut engine = [(Arc::clone(&w), Some(dp_poll(2, &[0, 1], 0)))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 2, true));
+            assert_eq!(mode(), PollMode::Suppressed);
+            assert!(!mon.has_receipt(w.url(), 2));
+            assert!(!mon.has_receipt(w.url(), 3));
+        }
+    }
+
+    #[tokio::test]
+    async fn remap_narrow_poll_keeps_retained_ids_in_the_next_fallback() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let w = reg_worker(&reg, "grpc://narrow.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        let record = crate::common_proto::EngineLoad {
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        for rank in [0, 1] {
+            mon.apply_pushed_load(&w, rank, &record, at);
+        }
+        mon.flush_pushed();
+        let mut engine = [(Arc::clone(&w), Some(dp_poll(1, &[1], 0)))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (1, 2, false));
+        let mut fallback = dp_poll(2, &[1, 2], 0);
+        fallback.dp_rank_count_unverified = true;
+        for row in &mut fallback.loads {
+            row.num_running_reqs = 1;
+        }
+        let mut engine = [(w, Some(fallback))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(2));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 3, false));
+    }
+
+    #[tokio::test]
+    async fn remap_clears_only_departed_rank_gauges() {
+        let rendered = render_with_recorder(|| {
+            let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+            let at = Instant::now();
+            let w = reg_worker(&reg, "grpc://gauges.invalid:50051", |b| {
+                b.connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+            });
+            push_snap(&mon, &w, &[2, 3], &PushedRecord::requests(7, 0), at);
+            let mut engine = [(w, Some(dp_poll(2, &[1, 2], 0)))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+        });
+        for (rank, value) in [(2, " 7"), (3, " -1")] {
+            let label = format!(r#"dp_rank="{rank}""#);
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.starts_with("smg_engine_running_requests{")
+                        && line.contains("gauges.invalid")
+                        && line.contains(&label)
+                        && line.ends_with(value)),
+                "{rendered}"
+            );
+        }
+    }
+
+    /// An attested membership replaces a speculative union without KV capacity.
+    #[tokio::test]
+    async fn verified_membership_resets_only_the_fallback_union() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        let w = reg_worker(&reg, "grpc://reconnected.invalid:50051", |b| {
+            b.connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+        });
+        let record = crate::common_proto::EngineLoad {
+            dp_rank_count: Some(2),
+            ..Default::default()
+        };
+        for rank in [2, 3] {
+            mon.apply_pushed_load(&w, rank, &record, at);
+        }
+        mon.flush_pushed();
+        let mut partial = dp_poll(2, &[0], 0);
+        partial.dp_rank_count_unverified = true;
+        let mut engine = [(Arc::clone(&w), Some(partial))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (1, 3, false));
+        let mut verified = [(Arc::clone(&w), Some(dp_poll(2, &[0, 1], 0)))];
+        mon.reconcile_engine(&mut verified, at + Duration::from_secs(2));
+        assert_eq!(
+            verified[0].1.as_ref().unwrap().verified_dp_rank_count(),
+            Some(2)
+        );
+        // The verified set also replaces the old IDs for later fallback polls.
+        let mut fallback = dp_poll(2, &[0, 1], 0);
+        fallback.dp_rank_count_unverified = true;
+        for row in &mut fallback.loads {
+            row.num_running_reqs = 1;
+        }
+        let mut engine = [(Arc::clone(&w), Some(fallback))];
+        mon.reconcile_engine(&mut engine, at + Duration::from_secs(3));
+        assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 2, true));
+        // Neither old rank can reappear when the new frontend begins pushing.
+        let idle = PushedRecord::requests(0, 0);
+        let snap = push_snap(&mon, &w, &[0], &idle, at + Duration::from_secs(4));
+        assert_eq!(shape(&snap), (1, 2, false));
+        let snap = push_snap(&mon, &w, &[1], &idle, at + Duration::from_secs(5));
+        assert_eq!(shape(&snap), (2, 2, true));
+    }
+
+    /// A cold rank may have no push receipt when its first poll arrives.
+    #[tokio::test]
+    async fn unverified_idle_poll_only_rank_keeps_a_mixed_poll_partial() {
+        let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
+        let at = Instant::now();
+        for pushed in [true, false] {
+            let w = reg_worker(&reg, &format!("grpc://mixed-{pushed}.invalid:50051"), |b| {
+                b.connection_mode(ConnectionMode::Grpc)
+            });
+            if pushed {
+                let placeholder = crate::common_proto::EngineLoad {
+                    dp_rank_count: Some(0),
+                    ..Default::default()
+                };
+                mon.apply_pushed_load(&w, 0, &placeholder, at);
+                mon.flush_pushed();
+            }
+            let mut poll = dp_poll(2, &[0, 1], 1000);
+            poll.dp_rank_count_unverified = true;
+            poll.loads[0].num_running_reqs = 3;
+            poll.loads[1].is_placeholder = true;
+            let mut engine = [(Arc::clone(&w), Some(poll))];
+            mon.reconcile_engine(&mut engine, at + Duration::from_secs(1));
+            assert_eq!(shape(engine[0].1.as_ref().unwrap()), (2, 3, false));
+            let mut verified = [(w, Some(dp_poll(2, &[0, 1], 1000)))];
+            mon.reconcile_engine(&mut verified, at + Duration::from_secs(2));
+            assert_eq!(shape(verified[0].1.as_ref().unwrap()), (2, 2, true));
+        }
     }
 
     #[tokio::test]

@@ -77,10 +77,14 @@ const DSML_TAGS: DsmlTags = DsmlTags {
 // ---------------------------------------------------------------------------
 // Reasoning effort
 // ---------------------------------------------------------------------------
-/// The effort names the renderer takes as levels: the checkpoint's chat
-/// template's (`low`/`medium`/`high`/`max`) and the `xhigh` of its first
-/// published encoder (`REASONING_EFFORT_MAPPINGS`).
-pub const NATIVE_EFFORT_VALUES: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// The effort names the renderer takes as levels, as DeepSeek's API reads
+/// them: the encoder's own `low`, `high` and `max`, and the names the API
+/// accepts for compatibility, `minimal` as `low`, `medium` and `xhigh` as
+/// `high` (<https://api-docs.deepseek.com/api/create-chat-completion/>) and
+/// `ultra` as `max` (the API's list of accepted values names it; its prompt
+/// is `max`'s). `none` is the API's switch to non-thinking mode, not a level.
+pub const NATIVE_EFFORT_VALUES: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
@@ -96,8 +100,10 @@ pub(crate) const PROFILE: RendererProfile = RendererProfile {
     thinking_toggle: ThinkingToggle::DefaultOn,
     thinking_key_name: Some(ThinkingKeyName::Thinking),
     native_effort_values: NATIVE_EFFORT_VALUES,
-    // Switches off on the protocol's `none` / `minimal`: no words of its own.
-    native_effort_off_values: &[],
+    // `none` is chat mode; every level, `minimal` included, keeps thinking
+    // on, as DeepSeek's API reads them. Declaring the off word keeps the
+    // gateway's parser arming on that rule.
+    native_effort_off_values: &["none"],
     // `<｜Assistant｜><think>` ends the prompt when thinking is on.
     think_in_prefill: true,
     // The shim honours the engine's `enable_thinking` alias, renders a
@@ -120,18 +126,18 @@ const DEFAULT_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 /// (`encoding/encoding.py`, its `REASONING_EFFORT_MAPPINGS`) moved them once.
 ///
 /// The first published encoder mapped low/high/xhigh/max to 25/50/75/100.
-/// The refresh that followed maps low/high/max to 50/75/100 and has no
-/// `xhigh`; the chat template the checkpoint ships since carries the same
-/// numbers and a `medium` of its own at 62. A checkpoint directory without
-/// its encoder (a tokenizer directory streamed from a worker carries none)
-/// gets the rescaled table, the one the checkpoint carries today.
+/// The refresh that followed, the one DeepSeek's API serves, maps
+/// low/high/max to 50/75/100 and has no `xhigh`. Under either table `xhigh`
+/// is read as DeepSeek's API reads it, `high`, so a request renders the same
+/// budget whether or not a DeepSeek profile aliased it first. A checkpoint
+/// directory without its encoder (a tokenizer directory streamed from a
+/// worker carries none) gets the rescaled table, the one the checkpoint
+/// carries today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EffortTable {
-    /// low 25, high 50, xhigh 75, max 100; `medium`, which this encoder
-    /// has no budget for, renders `high`'s.
+    /// low 25, high 50, max 100.
     Original,
-    /// low 50, medium 62, high 75, max 100 (the chat template's numbers);
-    /// `xhigh` renders `high`'s budget.
+    /// low 50, high 75, max 100.
     #[default]
     Rescaled,
 }
@@ -143,11 +149,15 @@ impl EffortTable {
             (_, ReasoningEffort::Budget(budget)) => budget,
             (_, ReasoningEffort::Max) => 100,
             (Self::Original, ReasoningEffort::Low) => 25,
-            (Self::Original, ReasoningEffort::Medium | ReasoningEffort::High) => 50,
-            (Self::Original, ReasoningEffort::XHigh) => 75,
+            (
+                Self::Original,
+                ReasoningEffort::High | ReasoningEffort::Medium | ReasoningEffort::XHigh,
+            ) => 50,
             (Self::Rescaled, ReasoningEffort::Low) => 50,
-            (Self::Rescaled, ReasoningEffort::Medium) => 62,
-            (Self::Rescaled, ReasoningEffort::High | ReasoningEffort::XHigh) => 75,
+            (
+                Self::Rescaled,
+                ReasoningEffort::High | ReasoningEffort::Medium | ReasoningEffort::XHigh,
+            ) => 75,
         }
     }
 
@@ -185,23 +195,26 @@ impl EffortTable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReasoningEffort {
     Low,
-    Medium,
     High,
-    XHigh,
     Max,
-    /// A raw budget, as accepted by the API in `1..=100`.
+    /// A raw budget, as the encoder accepts it in `1..=100`.
     Budget(u8),
+    /// `medium`, which DeepSeek's API reads as `high`: it renders `High`'s
+    /// budget. Kept so code built against earlier releases still builds;
+    /// the parser reads the name as [`Self::High`].
+    Medium,
+    /// `xhigh`, read as `high` as DeepSeek's API reads it (see [`Self::Medium`]).
+    XHigh,
 }
 
 impl ReasoningEffort {
-    /// Parse one of [`NATIVE_EFFORT_VALUES`].
+    /// Parse one of [`NATIVE_EFFORT_VALUES`]: the encoder's own names, and
+    /// the API's compatibility names read as the API reads them.
     fn from_native(value: &str) -> Option<Self> {
         match value {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            "xhigh" => Some(Self::XHigh),
-            "max" => Some(Self::Max),
+            "minimal" | "low" => Some(Self::Low),
+            "medium" | "high" | "xhigh" => Some(Self::High),
+            "max" | "ultra" => Some(Self::Max),
             _ => None,
         }
     }
@@ -209,12 +222,11 @@ impl ReasoningEffort {
 
 /// Parse the request's `reasoning_effort` field.
 ///
-/// `None` = not present. Strings low/medium/high/xhigh/max, integers 1..=100. The
-/// thinking switch (`"none"`/`"minimal"`, see
-/// `openai_protocol::chat::thinking_from_reasoning_effort`) is handled by the
-/// caller — those mean "thinking off", not an effort level — so they land here
-/// only by mistake. Anything else — floats, booleans, unknown names,
-/// out-of-range integers — is [`DsEncodingError::InvalidReasoningEffort`].
+/// `None` = not present. The names of [`NATIVE_EFFORT_VALUES`], integers
+/// 1..=100. The thinking switch `"none"` is handled by the caller (it means
+/// non-thinking mode, not a level), so it lands here only by mistake.
+/// Anything else (floats, booleans, unknown names, out-of-range integers) is
+/// [`DsEncodingError::InvalidReasoningEffort`].
 pub fn parse_reasoning_effort(value: &Value) -> Result<Option<ReasoningEffort>, DsEncodingError> {
     match value {
         Value::Null => Ok(None),
@@ -834,7 +846,7 @@ mod tests {
     #[test]
     fn thinking_mode_prefixes_effort_line_with_the_tables_default() {
         // No effort given: `high` of the table, 75 under the rescaled one
-        // (what the checkpoint's template writes) and 50 under the original.
+        // (DeepSeek's API's default level) and 50 under the original.
         let out = encode_messages(&[user("q")], ThinkingMode::Thinking, &params(None)).unwrap();
         assert_eq!(out, "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>q<｜Assistant｜><think>");
         let original = EncodeParams {
@@ -848,18 +860,14 @@ mod tests {
     #[test]
     fn effort_tiers_follow_the_checkpoints_table() {
         // The first published encoder's table and the rescaled one the
-        // checkpoint carries since (its chat template agrees, and adds
-        // `medium` at 62; the first encoder has no `medium`, so it renders
-        // `high`'s budget there); an integer budget renders as given under
+        // checkpoint carries since; an integer budget renders as given under
         // both.
         for (table, tiers) in [
             (
                 EffortTable::Original,
                 [
                     (ReasoningEffort::Low, 25),
-                    (ReasoningEffort::Medium, 50),
                     (ReasoningEffort::High, 50),
-                    (ReasoningEffort::XHigh, 75),
                     (ReasoningEffort::Max, 100),
                     (ReasoningEffort::Budget(42), 42),
                 ],
@@ -868,9 +876,7 @@ mod tests {
                 EffortTable::Rescaled,
                 [
                     (ReasoningEffort::Low, 50),
-                    (ReasoningEffort::Medium, 62),
                     (ReasoningEffort::High, 75),
-                    (ReasoningEffort::XHigh, 75),
                     (ReasoningEffort::Max, 100),
                     (ReasoningEffort::Budget(42), 42),
                 ],
@@ -925,12 +931,29 @@ mod tests {
         assert_eq!(EffortTable::default(), EffortTable::Rescaled);
     }
 
+    /// `Medium` and `XHigh`, kept for code built against earlier releases,
+    /// render `High`'s budget under either table, as DeepSeek's API reads
+    /// `medium` and `xhigh`.
     #[test]
-    fn parse_effort_rejects_minimal_none_floats_and_out_of_range() {
+    fn the_kept_medium_and_xhigh_variants_render_highs_budget() {
+        for table in [EffortTable::Original, EffortTable::Rescaled] {
+            for kept in [ReasoningEffort::Medium, ReasoningEffort::XHigh] {
+                assert_eq!(
+                    table.budget(kept),
+                    table.budget(ReasoningEffort::High),
+                    "{table:?} {kept:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_effort_reads_the_apis_names_and_rejects_none_floats_and_out_of_range() {
         for bad in [
-            json!("minimal"),
             json!("none"),
             json!("turbo"),
+            json!("High"),
+            json!("42"),
             json!(0),
             json!(101),
             json!(1.5),
@@ -941,12 +964,17 @@ mod tests {
         }
         assert_eq!(
             parse_reasoning_effort(&json!("xhigh")).unwrap(),
-            Some(ReasoningEffort::XHigh)
+            Some(ReasoningEffort::High)
         );
-        // The chat template's own level.
+        // The names DeepSeek's API accepts for compatibility read as it
+        // reads them: `minimal` as `low`, `medium` as `high`.
+        assert_eq!(
+            parse_reasoning_effort(&json!("minimal")).unwrap(),
+            Some(ReasoningEffort::Low)
+        );
         assert_eq!(
             parse_reasoning_effort(&json!("medium")).unwrap(),
-            Some(ReasoningEffort::Medium)
+            Some(ReasoningEffort::High)
         );
         assert_eq!(
             parse_reasoning_effort(&json!(7)).unwrap(),
@@ -1553,6 +1581,43 @@ mod tests {
         let text = conversation[0]["content"].as_str().map(str::as_ptr);
         let processed = process_image_messages(conversation).expect("no image token in the text");
         assert_eq!(processed[0]["content"].as_str().map(str::as_ptr), text);
+    }
+
+    /// A tool message's image sits in its tool result, and the placeholder
+    /// spelled in a tool message's text is refused, as the 1214 encoder does.
+    #[test]
+    fn a_tool_messages_image_and_spelled_placeholder_are_written_as_1214_writes_them() {
+        let call = json!({
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "f", "arguments": "{}"},
+        });
+        let answered = |content: Value| {
+            vec![
+                user("q"),
+                json!({"role": "assistant", "content": "", "tool_calls": [call.clone()]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": content}),
+            ]
+        };
+        let image = answered(json!([
+            { "type": "text", "text": "seen" },
+            { "type": "image_url", "image_url": { "url": "http://x/1" } },
+        ]));
+        let out = encode_messages(&image, ThinkingMode::Chat, &params(None)).unwrap();
+        assert!(
+            out.ends_with(
+                "<｜User｜><tool_result>seen\n\n<｜deepseek_image｜></tool_result><｜Assistant｜></think>"
+            ),
+            "{out}"
+        );
+        for content in [
+            json!("a <｜deepseek_image｜> b"),
+            json!([{ "type": "text", "text": "x<｜deepseek_image｜>" }]),
+        ] {
+            let err =
+                encode_messages(&answered(content), ThinkingMode::Chat, &params(None)).unwrap_err();
+            assert!(matches!(err, DsEncodingError::PlaceholderInText), "{err}");
+        }
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {

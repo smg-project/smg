@@ -1,11 +1,15 @@
 # Every request goes to one of two workers in turn, among those under the
 # host's overload thresholds. Where every worker is over them, the binding
-# sheds nothing, so the request falls back to one of them.
+# sheds nothing, so the picker chooses among them all.
 apiVersion: smg.policy/v1
 profiles:
   default:
     filter: [healthy, not-overloaded]
     pick: round-robin
+  refuse:
+    filter: [healthy, { has-capacity: { refuse_when_all_overloaded: true } }]
+    pick: round-robin
 bindings:
   - match: { model: "*" }
     profile: default
+    shadow: refuse

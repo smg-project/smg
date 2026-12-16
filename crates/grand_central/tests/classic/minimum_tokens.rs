@@ -1,27 +1,10 @@
-//! The classic minimum-tokens rank rows: one worker with its data-parallel
-//! ranks, what the gateway's rank cache is handed step by step (a poll's
-//! answer, a poll that failed, the worker's loads dropped) and the requests
-//! that asked the policy for a rank. A row holds the rank each request
-//! took, `null` where the gateway found none.
+//! Replay the gateway's minimum-tokens policy through the worker crate's rank cache.
+//! One object represents the whole worker or one pinned rank. The cache books estimated
+//! tokens on the chosen rank. A null pick means it found no rank.
 //!
-//! What this replay proves: the worker crate's own rank choice, under the
-//! load monitor a host of the engine over worker lists builds (the bed of
-//! the load sheets, [`Bed`]). A poll goes through the monitor's poll of the
-//! worker's group, a failed poll is the engine failing the call, the
-//! worker's loads are dropped by the monitor's own loop, and a request asks
-//! the monitor's rank cache for its rank, which books the request's tokens
-//! on it, as the gateway's policy does. The worker stands as one object for
-//! all its ranks, as the recording gateway held it, or as the object of its
-//! one rank where the row says it stands for one. Every row replays as
-//! recorded.
-//!
-//! What it does not prove: the engine's choice among rank objects. The
-//! engine serves no rank option. Routing settings that ask for the
-//! gateway's minimum-tokens rank choice make no document
-//! (`refuse_unsupported` in `src/document/routing_settings.rs`: "under the
-//! controller a rank is a candidate of the profile"), and no rank is chosen
-//! behind a pick. Where each rank is a worker object the engine picks among
-//! them by its profile, and these rows are not its answers.
+//! The engine has no rank option or rank choice after a pick. With separate rank objects
+//! its profile chooses among them. These rows do not test that choice. Routing settings
+//! requesting minimum-tokens rank selection produce no spec (see `refuse_unsupported`).
 
 use std::time::Instant;
 
@@ -34,13 +17,10 @@ use smg_worker::{
 
 use super::load_bed::{paused, Bed, Laid, STEP};
 
-/// What these rows record, as a sheet's head names it: the rank the
-/// gateway's minimum-tokens policy gives a request on one worker.
 pub const POLICY: &str = "minimum_tokens";
 
-/// One rank's row in a poll's answer: the tokens its cache uses, which is
-/// the count the rank cache reads, its token capacity, and the context
-/// tokens of the requests it holds where the rank reports them.
+/// Token counts per rank. The rank cache reads used cache tokens. Resident tokens count
+/// the context of held requests where reported.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Figures {
     used: u32,
@@ -51,8 +31,7 @@ struct Figures {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// A poll's answer: a row a rank, in rank order, `None` where the
-    /// answer omits the rank.
+    /// Rank order, with `None` for an omitted rank.
     Poll(Vec<Option<Figures>>),
     /// A poll that failed.
     Failed,
@@ -62,8 +41,6 @@ enum Step {
     Pick { cost: u32 },
 }
 
-/// What a row recorded: the rank each request took, `None` where the
-/// gateway found none.
 #[derive(Debug, Deserialize)]
 struct Outcome {
     sequence: Vec<Option<u16>>,
@@ -85,7 +62,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// A poll's answer as an engine sends it: one entry for each rank it names.
 fn answer(ranks: u16, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     let count = |n: u32| i32::try_from(n).expect("a recorded count fits the report's field");
     WorkerLoadResponse {
@@ -107,10 +83,7 @@ fn answer(ranks: u16, figures: &[Option<Figures>]) -> WorkerLoadResponse {
     }
 }
 
-/// The row's worker among a host's objects: one object for all its ranks,
-/// or the object of the one rank it stands for. The rank cache reads token
-/// counts alone, so the holder states no threshold and the worker none of
-/// its own.
+/// The rank cache uses token counts alone, so both host and worker omit thresholds.
 fn bed(row: &Row) -> Result<Bed, String> {
     let no_veto = OverloadThresholds {
         waiting_requests: None,
@@ -120,8 +93,6 @@ fn bed(row: &Row) -> Result<Bed, String> {
     Bed::new(row.ranks, laid, no_veto, Overload::default())
 }
 
-/// The rank the monitor's rank cache gives each request of the row, `None`
-/// where it finds none.
 fn replay(row: &Row) -> Result<Vec<Option<u16>>, String> {
     paused(async {
         let bed = bed(row)?;
@@ -140,8 +111,6 @@ fn replay(row: &Row) -> Result<Vec<Option<u16>>, String> {
                 Step::Evict => bed.evict().await?,
                 Step::Pick { cost } => {
                     let cost = isize::try_from(*cost).map_err(|err| err.to_string())?;
-                    // The select the gateway's policy forwards a request
-                    // to: it names the rank and books the cost on it.
                     let rank = cache.select_and_increment_lowest_dp_load(worker.as_ref(), cost);
                     let rank = rank.map(u16::try_from).transpose();
                     picks.push(rank.map_err(|err| err.to_string())?);
@@ -152,14 +121,11 @@ fn replay(row: &Row) -> Result<Vec<Option<u16>>, String> {
     })
 }
 
-/// `None` when the ranks a row's requests take here are the recorded ones;
-/// the reason otherwise.
 fn held(row: &Row, here: &[Option<u16>]) -> Option<String> {
     let recorded = row.outcome.sequence.as_slice();
     (here != recorded).then(|| format!("recorded {recorded:?}, replayed {here:?}"))
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -184,8 +150,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The sheet whole: every row as recorded, fifteen with the worker as one
-/// object for all its ranks and three with the worker as one rank's object.
 #[test]
 fn the_sheet_replays_whole_under_both_layouts_it_records() {
     let sheet: Sheet =
@@ -199,8 +163,6 @@ fn the_sheet_replays_whole_under_both_layouts_it_records() {
     assert_eq!((sheet.rows.len(), pinned), (18, 3));
 }
 
-/// A row is held to the rank each of its requests took: a copied row whose
-/// first request recorded another answer is a defect by that request.
 #[test]
 fn a_row_that_recorded_another_rank_is_a_defect() {
     let mut sheet: serde_json::Value = serde_json::from_str(INLINE).expect("the inline rows");
@@ -213,8 +175,6 @@ fn a_row_that_recorded_another_rank_is_a_defect() {
     assert!(why.starts_with("recorded [None]"), "{why}");
 }
 
-/// A worker that stands for one rank of its engine is laid as that rank's
-/// object, and one that stands for every rank states the width and no rank.
 #[test]
 fn a_worker_of_one_rank_is_laid_as_that_ranks_object() {
     let sheet: Sheet = serde_json::from_str(INLINE).expect("the inline rows");
@@ -236,8 +196,7 @@ fn a_worker_of_one_rank_is_laid_as_that_ranks_object() {
     assert_eq!(seen, [true; 2], "an inline row of each layout");
 }
 
-/// A few of the sheet's rows, copied whole: every run of the suite replays
-/// them.
+/// Complete rows copied from the recorded sheet.
 pub const INLINE: &str = r#"{
   "recorded_from": "615542c4c69bb28fb3cb3e9e4ee29a8e2be0a7bc",
   "policy": "minimum_tokens",

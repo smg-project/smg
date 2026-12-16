@@ -4281,26 +4281,29 @@ impl RouterTrait for PDRouter {
             let placed = match selected {
                 Ok(placed) => placed,
                 Err(miss) => {
-                    // A miss that says nothing keeps the answer below and
-                    // reads no pool for it, as the gateway's own selection
-                    // never did. The engine's word is judged with no shed,
-                    // since the count judges no pool's load: a prefill pool
-                    // nobody is in keeps the answer below too.
-                    let judged = (miss != SingleMiss::UNSAID).then(|| {
+                    // Counts judge no pool load. A classic miss needs no pool read.
+                    let judged = if miss == SingleMiss::UNSAID {
+                        None
+                    } else {
                         let prefills = placement::candidates(
                             &self.worker_registry,
                             model_id,
                             RoutingPool::HttpPrefill,
                             None,
                         );
-                        placement::miss_failure(miss, prefills.as_slice(), model_id, false)
-                    });
+                        Some(placement::classify_miss(
+                            miss,
+                            prefills.as_slice(),
+                            model_id,
+                            false,
+                        ))
+                    };
                     return match judged {
-                        Some(
+                        Some(placement::MissVerdict::Other(
                             PlacementFailure::NoPlanBound(refusal)
                             | PlacementFailure::DecisionFailed(refusal)
                             | PlacementFailure::Refused(refusal),
-                        ) => self.report_refusal(
+                        )) => self.report_refusal(
                             "PDRouter::route_messages_count_tokens",
                             model_id,
                             refusal,
@@ -4664,6 +4667,53 @@ mod tests {
 
         let with_image = chat(around(image("https://example.com/a.png")));
         let words = chat(json!([text, text])).estimated_input_tokens(None);
+        assert_eq!(with_image.estimated_input_tokens(Some(&first)), words);
+        assert_eq!(with_image.estimated_input_tokens(None), words);
+    }
+
+    #[test]
+    fn a_messages_request_routes_on_a_marker_at_the_place_of_each_media_or_file_block() {
+        let message = |blocks: Value| -> CreateMessageRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": blocks}]
+            }))
+            .unwrap()
+        };
+        let count = |blocks: Value| -> CountMessageTokensRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": blocks}]
+            }))
+            .unwrap()
+        };
+        let routed = |blocks: Value| message(blocks).routing_inputs().0.unwrap();
+        let text = json!({"type": "text", "text": "what does it show"});
+        let image = |url: &str| json!({"type": "image", "source": {"type": "url", "url": url}});
+        let around = |block: Value| json!([text, block, text]);
+
+        assert_eq!(
+            routed(json!([text, text])),
+            "what does it show what does it show"
+        );
+        let first = routed(around(image("https://example.com/a.png")));
+        let other = routed(around(image("https://example.com/b.png")));
+        assert_eq!(first, routed(around(image("https://example.com/a.png"))));
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let (count_text, _) = PDRouter::count_tokens_routing_text(
+            count(around(image("https://example.com/a.png"))),
+            true,
+        );
+        assert_eq!(count_text.as_deref(), Some(first.as_str()));
+
+        let with_image = message(around(image("https://example.com/a.png")));
+        let words = message(json!([text, text])).estimated_input_tokens(None);
         assert_eq!(with_image.estimated_input_tokens(Some(&first)), words);
         assert_eq!(with_image.estimated_input_tokens(None), words);
     }

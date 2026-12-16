@@ -3,7 +3,12 @@
 //! This module provides composable transforms that match HuggingFace image processor
 //! behavior, enabling pure Rust preprocessing without Python dependencies.
 
-use std::{cell::RefCell, f64::consts::PI, ops::Range};
+use std::{
+    cell::RefCell,
+    f64::consts::PI,
+    ops::Range,
+    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard, TryLockError},
+};
 
 use fast_image_resize::{
     images::{Image as FirImage, ImageRef as FirImageRef},
@@ -379,6 +384,8 @@ fn deinterleave_contiguous(
 }
 
 /// [`deinterleave_contiguous`] through a per-channel table: one load per byte.
+// Inlined so that each band closure that calls it is the whole loop.
+#[inline(always)]
 fn deinterleave_contiguous_by_table(
     rgb: &[u8],
     r_plane: &mut [f32],
@@ -570,6 +577,56 @@ pub fn to_tensor(image: &DynamicImage) -> Array3<f32> {
 pub(crate) fn to_tensor_by_table(image: &DynamicImage, table: &[[f32; 256]; 3]) -> Array3<f32> {
     let (w, h, raw) = rgb_bytes(image);
     build_planar_tensor_by_table(&raw, w, h, table)
+}
+
+/// [`to_tensor_by_table`] of an image whose first `white_above` rows and
+/// last `white_below` rows are white (every byte 255): those rows' floats
+/// are `white[c]`, written as a fill, and the rows between go through the
+/// table. With `white[c]` the table's own `table[c][255]`, the floats are
+/// [`to_tensor_by_table`]'s, bit for bit.
+pub(crate) fn to_tensor_by_table_under_white_rows(
+    image: &DynamicImage,
+    table: &[[f32; 256]; 3],
+    white: [f32; 3],
+    white_above: usize,
+    white_below: usize,
+) -> Array3<f32> {
+    let (w, h, raw) = rgb_bytes(image);
+    debug_assert!(
+        white_above + white_below <= h,
+        "{white_above} + {white_below} white rows past an image {h} rows high"
+    );
+    let pixels = h * w;
+    let (top, bottom) = (white_above * w, (h - white_below) * w);
+    debug_assert!(
+        raw[..top * 3].iter().chain(&raw[bottom * 3..]).all(|&byte| byte == 255),
+        "a row of the {white_above} above or {white_below} below is not white: its fill differs from the table"
+    );
+    let mut data = planar_storage(&raw, pixels);
+    for (plane, white) in data.chunks_exact_mut(pixels).zip(white) {
+        plane[..top].fill(white);
+        plane[bottom..].fill(white);
+    }
+    let (r_plane, rest) = data.split_at_mut(pixels);
+    let (g_plane, b_plane) = rest.split_at_mut(pixels);
+    // The image's rows go through a band walk of this function's own: the one
+    // call `deinterleave_rgb_to_planes_by_table` makes, copied on purpose. A
+    // third caller of that function keeps the compiler from inlining it into
+    // the whole-image table walks other processors run, which then pay a call
+    // each. The two hand the kernel the same closure.
+    deinterleave_banded(
+        &raw[top * 3..bottom * 3],
+        &mut r_plane[top..bottom],
+        &mut g_plane[top..bottom],
+        &mut b_plane[top..bottom],
+        move |rgb, r, g, b| deinterleave_contiguous_by_table(rgb, r, g, b, table),
+    );
+
+    #[expect(
+        clippy::expect_used,
+        reason = "data has exactly 3*h*w elements by construction"
+    )]
+    Array3::from_shape_vec((3, h, w), data).expect("shape matches pre-allocated buffer")
 }
 
 /// Convert image to tensor [C, H, W] without normalization (keeps [0, 255]).
@@ -970,7 +1027,7 @@ const PIL_BICUBIC_SUPPORT: f64 = 2.0;
 const PIL_LANCZOS_SUPPORT: f64 = 3.0;
 const PIL_BILINEAR_SUPPORT: f64 = 1.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PilResizeFilter {
     Bicubic,
     Lanczos,
@@ -1280,6 +1337,12 @@ impl FixedKernel {
         self
     }
 
+    /// The heap bytes the kernel holds.
+    fn heap_bytes(&self) -> usize {
+        let taps = &self.taps;
+        capacity_bytes(&self.bounds) + capacity_bytes(&taps.values) + capacity_bytes(&taps.starts)
+    }
+
     /// The rounding term an accumulator starts from.
     #[inline]
     fn half(&self) -> i32 {
@@ -1401,7 +1464,7 @@ fn pil_h_outputs<const C: usize>(row: &[u8], kernel: &FixedKernel, first: usize,
     }
 }
 
-/// How [`pil_resample_horizontal`] runs its rows: the portable per-output
+/// How [`pil_resample_horizontal_into`] runs its rows: the portable per-output
 /// loop; on an x86-64 processor that reports AVX2, the 16-bit multiply-add
 /// steps of [`avx2::h_band`] over the kernel's taps split for them; on one
 /// that reports AVX-512 VNNI and VBMI, the byte dot products of
@@ -1466,34 +1529,73 @@ impl BandScratch {
     }
 }
 
-impl WidthPass {
+/// The arm [`WidthPass::new`] takes on this host, and so the layout of the
+/// taps it builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WidthArm {
+    Portable,
     #[cfg(target_arch = "x86_64")]
-    fn new<const C: usize>(kernel: &FixedKernel) -> Self {
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+impl WidthArm {
+    #[cfg(target_arch = "x86_64")]
+    fn here() -> Self {
         if avx512::detected() {
-            return Self::Avx512(Avx512Taps::new::<C>(kernel));
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            Self::Avx2(SplitTaps::of_width::<C>(kernel))
+            Self::Avx512
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            Self::Avx2
         } else {
             Self::Portable
         }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    fn new<const C: usize>(_kernel: &FixedKernel) -> Self {
+    fn here() -> Self {
         Self::Portable
+    }
+}
+
+impl WidthPass {
+    fn new<const C: usize>(
+        #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))] kernel: &FixedKernel,
+    ) -> Self {
+        match WidthArm::here() {
+            WidthArm::Portable => Self::Portable,
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx2 => Self::Avx2(SplitTaps::of_width::<C>(kernel)),
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx512 => Self::Avx512(Avx512Taps::new::<C>(kernel)),
+        }
+    }
+
+    /// The heap bytes the taps of the arm's layout hold.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Portable => 0,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2(split) => {
+                let words = [&split.hi, &split.lo, &split.wide].map(capacity_bytes);
+                words.into_iter().sum::<usize>() + capacity_bytes(&split.fours)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512(Avx512Taps::Groups(groups)) => {
+                capacity_bytes(&groups.table) + capacity_bytes(&groups.steps)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512(Avx512Taps::Long(long)) => capacity_bytes(&long.table),
+        }
     }
 
     /// Whether [`Self::new`] picks the AVX2 rows on this host, for a caller
     /// that asks before it has a kernel.
     fn runs_avx2_rows() -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            !avx512::detected() && std::arch::is_x86_feature_detected!("avx2")
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            false
+        match WidthArm::here() {
+            #[cfg(target_arch = "x86_64")]
+            WidthArm::Avx2 => true,
+            _ => false,
         }
     }
 
@@ -1595,8 +1697,13 @@ fn split_tap(tap: i32) -> (i16, i16) {
 /// second time in `wide`, as the vector that sums two outputs at once reads
 /// them: per two outputs `(2j, 2j + 1)` and per pair, eight lanes, the pair
 /// of the even output four times and the pair of the odd one four times (zero
-/// where the axis ends on an even output). Whole taps of every width pass
-/// stand with `fours`, where every four outputs read ([`four_starts`]).
+/// where the axis ends on an even output). Split taps of a width pass over
+/// three- or four-channel pixels interleave each pair's high and low halves
+/// `[hi, lo]` in `lo` (`2 * pairs` words per output, `hi` empty) so each
+/// group of four taps is four contiguous words. Whole taps of every width pass
+/// and split taps over three or four channels of up to
+/// [`SPLIT_FOURS_MAX_GROUPS`] groups stand with `fours`, where every four
+/// outputs read ([`four_starts`]).
 #[cfg(target_arch = "x86_64")]
 struct SplitTaps {
     hi: Vec<i32>,
@@ -1621,6 +1728,12 @@ struct FourStarts {
 /// The longest distance [`FourStarts`] holds.
 #[cfg(target_arch = "x86_64")]
 const NEAR_STEPS: usize = u8::MAX as usize;
+
+/// The largest group count (groups of four taps) that [`avx2::h_split_fours`]
+/// runs in a fixed-group form reading [`SplitTaps`]' `fours`; longer split
+/// windows loop with `G = 0`, which discards `near` and never reads `fours`.
+#[cfg(target_arch = "x86_64")]
+const SPLIT_FOURS_MAX_GROUPS: usize = 6;
 
 /// [`FourStarts`] of every whole four of the outputs of `bounds` over
 /// `C`-channel pixels. Empty where one window begins before its four's
@@ -1665,7 +1778,7 @@ impl SplitTaps {
     /// [`avx2::h_whole_levels`]).
     fn of_width<const C: usize>(kernel: &FixedKernel) -> Self {
         let whole_step = if C == 1 { 16 } else { 4 };
-        let mut split = Self::new(kernel, 0, kernel.bounds.len(), 4, whole_step);
+        let mut split = Self::build(kernel, 0, kernel.bounds.len(), 4, whole_step, C != 1);
         if split.whole && C != 1 {
             let pairs = split.pairs;
             // One allocation of the table's length (eight lanes a pair for
@@ -1681,7 +1794,10 @@ impl SplitTaps {
             }));
             split.wide = wide;
         }
-        if split.whole {
+        // Whole taps of every width pass and split taps over three or four
+        // channels up to `SPLIT_FOURS_MAX_GROUPS` groups read `fours`; longer
+        // split kernels loop with `G = 0` and leave `fours` empty.
+        if split.whole || (C != 1 && split.pairs / 2 <= SPLIT_FOURS_MAX_GROUPS) {
             split.fours = four_starts::<C>(&kernel.bounds);
         }
         split
@@ -1693,6 +1809,17 @@ impl SplitTaps {
         count: usize,
         step: usize,
         whole_step: usize,
+    ) -> Self {
+        Self::build(kernel, first, count, step, whole_step, false)
+    }
+
+    fn build(
+        kernel: &FixedKernel,
+        first: usize,
+        count: usize,
+        step: usize,
+        whole_step: usize,
+        interleave: bool,
     ) -> Self {
         let outputs = kernel.taps.rows(first..first + count);
         let longest = outputs.clone().map(<[i32]>::len).max().unwrap_or(0);
@@ -1718,6 +1845,25 @@ impl SplitTaps {
             };
         }
         let pairs = longest.max(1).next_multiple_of(step) / 2;
+        if interleave {
+            let mut lo = vec![0_i32; count * 2 * pairs];
+            for (dst, taps) in lo.chunks_exact_mut(2 * pairs).zip(outputs) {
+                for (slot, pair) in dst.as_chunks_mut::<2>().0.iter_mut().zip(taps.chunks(2)) {
+                    let (hi0, lo0) = split_tap(pair[0]);
+                    let (hi1, lo1) = pair.get(1).map_or((0, 0), |&tap| split_tap(tap));
+                    slot[0] = lane_pair(hi0, hi1);
+                    slot[1] = lane_pair(lo0, lo1);
+                }
+            }
+            return Self {
+                hi: Vec::new(),
+                lo,
+                wide: Vec::new(),
+                fours: Vec::new(),
+                pairs,
+                whole,
+            };
+        }
         let mut hi = vec![0_i32; count * pairs];
         let mut lo = vec![0_i32; count * pairs];
         for ((hi, lo), taps) in hi
@@ -2085,7 +2231,20 @@ impl HeightPass {
             Self::Portable => pil_v_band(src, first_row, kernel, row_len, y0, band),
             #[cfg(target_arch = "x86_64")]
             Self::Avx2 => {
-                if !std::arch::is_x86_feature_detected!("avx2") {
+                if row_len == 1 {
+                    let half = kernel.half();
+                    for (i, out) in band.iter_mut().enumerate() {
+                        let (start, n) = kernel.bounds[y0 + i];
+                        let start = start - first_row;
+                        let mut sum = half;
+                        for (k, &tap) in kernel.taps[y0 + i].iter().take(n).enumerate() {
+                            sum += i32::from(src[start + k]) * tap;
+                        }
+                        *out = kernel.clip8(sum);
+                    }
+                    return;
+                }
+                if row_len < 32 || !std::arch::is_x86_feature_detected!("avx2") {
                     return pil_v_band(src, first_row, kernel, row_len, y0, band);
                 }
                 let split = SplitTaps::new(kernel, y0, band.len() / row_len, 2, 2);
@@ -2142,15 +2301,12 @@ mod avx2 {
     /// a multiple of four taps reads at most three pixels past its last tap.
     const PADDING_PIXELS: usize = 4;
 
-    /// Output rows `[y0, y0 + band.len() / (out_w * C))` of the width pass,
-    /// two source rows per step. Each row is spread to four bytes per pixel
-    /// in a zero-padded scratch row; per output, every four source pixels of
-    /// the two rows load as one vector (a row per 128-bit half), two
-    /// shuffles pair the bytes of pixels (0, 1) and (2, 3) channel by
-    /// channel as 16-bit lanes, and the multiply-adds against the taps'
-    /// pairs `(t0, t1)` and `(t2, t3)` sum two pixels of one channel per
-    /// lane, the high and the low halves of the taps into accumulators of
-    /// their own. A band's odd last row runs alone in both halves.
+    /// Output rows `[y0, y0 + band.len() / (out_w * C))` of the width pass:
+    /// whole taps go to [`h_whole_band`], split taps over three or four
+    /// channels go to [`h_split_band`], and split taps over one channel spread
+    /// two rows per step to four bytes per pixel in a zero-padded scratch row
+    /// and sum them in [`h_outputs`]. A band's odd last row runs alone in both
+    /// halves.
     #[target_feature(enable = "avx2")]
     #[expect(
         clippy::too_many_arguments,
@@ -2169,6 +2325,9 @@ mod avx2 {
         if split.whole {
             return h_whole_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
         }
+        if C != 1 {
+            return h_split_band::<C>(src, kernel, split, in_w, out_w, y0, band, scratch);
+        }
         let row_in = in_w * C;
         let row_out = out_w * C;
         let scratch_len = (in_w + PADDING_PIXELS) * 4;
@@ -2182,16 +2341,468 @@ mod avx2 {
         let mut pairs = band.chunks_exact_mut(2 * row_out);
         let mut y = y0;
         for pair in pairs.by_ref() {
-            spread::<C>(&src[y * row_in..(y + 1) * row_in], first);
-            spread::<C>(&src[(y + 1) * row_in..(y + 2) * row_in], second);
+            spread(&src[y * row_in..(y + 1) * row_in], first);
+            spread(&src[(y + 1) * row_in..(y + 2) * row_in], second);
             let (out_a, out_b) = pair.split_at_mut(row_out);
             h_outputs::<C>(first, second, kernel, split, out_a, Some(out_b));
             y += 2;
         }
         let rest = pairs.into_remainder();
         if !rest.is_empty() {
-            spread::<C>(&src[y * row_in..(y + 1) * row_in], first);
+            spread(&src[y * row_in..(y + 1) * row_in], first);
             h_outputs::<C>(first, first, kernel, split, rest, None);
+        }
+    }
+
+    /// The width pass over split 22-bit taps ([`SplitTaps`], `!split.whole`)
+    /// for three- or four-channel pixels: the rows are read where they lie, no
+    /// spread copy. An output reads `reach` bytes from its window's first
+    /// pixel (its padded taps, and for three channels the four bytes a
+    /// sixteen-byte load takes past its four pixels); the outputs whose read
+    /// would pass the row's end read a copy of the row's last pixels with
+    /// zeros behind it instead, the only bytes the scratch holds. Two rows go
+    /// together, four outputs per pack ([`h_split_fours`]), then the row's
+    /// last outputs ([`h_split_outputs`]).
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's scratch rides along so every band of a pass reuses it"
+    )]
+    fn h_split_band<const C: usize>(
+        src: &[u8],
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        in_w: usize,
+        out_w: usize,
+        y0: usize,
+        band: &mut [u8],
+        scratch: &mut BandScratch,
+    ) {
+        debug_assert!(
+            C == 3 || C == 4,
+            "h_split_band takes three- or four-channel pixels"
+        );
+        debug_assert!(
+            split.pairs >= 2 && split.pairs.is_multiple_of(2),
+            "split width taps are padded to groups of four (even pair count >= 2)"
+        );
+        let row_in = in_w * C;
+        let row_out = out_w * C;
+        let reach = 4 * C * (split.pairs / 2 - 1) + 16;
+        // The first output whose read passes the row, and the first pixel
+        // any output from it on reads.
+        let safe = kernel
+            .bounds
+            .iter()
+            .position(|&(x0, _)| x0 * C + reach > row_in)
+            .unwrap_or(out_w);
+        // The outputs before it that pack four at a time across two rows.
+        let fours = safe - safe % 4;
+        // The outputs of them whose fours read the rows under one bounds test.
+        let near = 4 * split
+            .fours
+            .iter()
+            .take(fours / 4)
+            .take_while(|four| four.base as usize + NEAR_STEPS + reach <= row_in)
+            .count();
+        let tail_from = kernel.bounds[safe..]
+            .iter()
+            .map(|&(x0, _)| x0)
+            .min()
+            .unwrap_or(in_w);
+        let kept = (in_w - tail_from) * C;
+        let tail_len = kept + reach;
+        let tails = scratch.bytes(2 * tail_len);
+        let (tail_a, tail_b) = tails.split_at_mut(tail_len);
+        // The zeros behind the copied pixels, so the kernel owes nothing to
+        // what the scratch held before this band.
+        tail_a[kept..].fill(0);
+        tail_b[kept..].fill(0);
+        let mut steps = band.chunks_exact_mut(2 * row_out);
+        let mut y = y0;
+        for step in steps.by_ref() {
+            let rows = src[y * row_in..(y + 2) * row_in].split_at(row_in);
+            tail_a[..kept].copy_from_slice(&rows.0[tail_from * C..]);
+            tail_b[..kept].copy_from_slice(&rows.1[tail_from * C..]);
+            let (out_a, out_b) = step.split_at_mut(row_out);
+            h_split_fours::<C, true>(rows, (fours, near), kernel, split, (out_a, out_b));
+            h_split_outputs::<C>(rows, 0, fours..safe, kernel, split, out_a, Some(out_b));
+            let tails = (&*tail_a, &*tail_b);
+            h_split_outputs::<C>(
+                tails,
+                tail_from * C,
+                safe..out_w,
+                kernel,
+                split,
+                out_a,
+                Some(out_b),
+            );
+            y += 2;
+        }
+        let rest = steps.into_remainder();
+        if !rest.is_empty() {
+            let row_a = &src[y * row_in..(y + 1) * row_in];
+            tail_a[..kept].copy_from_slice(&row_a[tail_from * C..]);
+            let rows = (row_a, row_a);
+            h_split_fours::<C, false>(rows, (fours, near), kernel, split, (rest, &mut []));
+            h_split_outputs::<C>(rows, 0, fours..safe, kernel, split, rest, None);
+            h_split_outputs::<C>(
+                (tail_a, tail_a),
+                tail_from * C,
+                safe..out_w,
+                kernel,
+                split,
+                rest,
+                None,
+            );
+        }
+    }
+
+    /// Outputs `0..fours` (a multiple of four) of two rows of three- or
+    /// four-channel pixels over split taps into `outs.0` and, when `TWO_ROWS`
+    /// is true, `outs.1`. Each output sums both rows in one vector (one row
+    /// per 128-bit half) against its broadcast high and low tap halves, and
+    /// every four outputs pack both rows together without a cross-lane shuffle
+    /// ([`h_split_fours_of`]). Windows of up to six groups of four taps run in
+    /// the form fixed to their group count; longer windows loop.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn h_split_fours<const C: usize, const TWO_ROWS: bool>(
+        rows: (&[u8], &[u8]),
+        counts: (usize, usize),
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        outs: (&mut [u8], &mut [u8]),
+    ) {
+        if counts.0 == 0 {
+            return;
+        }
+        // The fixed-group arms below must match `SPLIT_FOURS_MAX_GROUPS`.
+        const _: () = assert!(super::SPLIT_FOURS_MAX_GROUPS == 6);
+        match split.pairs / 2 {
+            1 => h_split_fours_of::<C, 1, TWO_ROWS>(rows, counts, kernel, split, outs),
+            2 => h_split_fours_of::<C, 2, TWO_ROWS>(rows, counts, kernel, split, outs),
+            3 => h_split_fours_of::<C, 3, TWO_ROWS>(rows, counts, kernel, split, outs),
+            4 => h_split_fours_of::<C, 4, TWO_ROWS>(rows, counts, kernel, split, outs),
+            5 => h_split_fours_of::<C, 5, TWO_ROWS>(rows, counts, kernel, split, outs),
+            6 => h_split_fours_of::<C, 6, TWO_ROWS>(rows, counts, kernel, split, outs),
+            _ => h_split_fours_of::<C, 0, TWO_ROWS>(rows, counts, kernel, split, outs),
+        }
+    }
+
+    /// [`h_split_fours`] over windows of `G` groups of four taps; `0` loops
+    /// over each output's own `n.div_ceil(4)` groups ([`split_two_rows`]),
+    /// skipping the zero groups an edge window is padded with. Outputs `0..near`
+    /// read both rows by [`SplitTaps`]' `fours` under one bounds test per four
+    /// outputs; `near..fours`, and every four when `G == 0`, test each window
+    /// by itself.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn h_split_fours_of<const C: usize, const G: usize, const TWO_ROWS: bool>(
+        (row_a, row_b): (&[u8], &[u8]),
+        (fours, near): (usize, usize),
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        (out_a, out_b): (&mut [u8], &mut [u8]),
+    ) {
+        let shuffles = (paired::<C>(0), paired::<C>(1));
+        let half = _mm256_set1_epi32(kernel.half());
+        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
+        let groups = if G == 0 { split.pairs / 2 } else { G };
+        let stride = 4 * groups;
+        let reach = 4 * C * (groups - 1) + 16;
+        let row_len = row_a.len().min(row_b.len());
+        let (row_a, row_b) = (&row_a[..row_len], &row_b[..row_len]);
+        let out_len = if TWO_ROWS {
+            out_a.len().min(out_b.len())
+        } else {
+            out_a.len()
+        };
+        let mut place_a = &mut out_a[..out_len];
+        let mut place_b = if TWO_ROWS {
+            &mut out_b[..out_len]
+        } else {
+            out_b
+        };
+        let near = if G == 0 { 0 } else { near.min(fours) };
+        let (taps_near, taps_far) = split.lo[..fours * stride].split_at(near * stride);
+        for (four, taps_four) in split.fours[..near / 4]
+            .iter()
+            .zip(taps_near.chunks_exact(4 * stride))
+        {
+            let base = four.base as usize;
+            let (ra, rb) = (
+                &row_a[base..base + NEAR_STEPS + reach],
+                &row_b[base..base + NEAR_STEPS + reach],
+            );
+            let [s1, s2, s3] = four.steps;
+            let (s1, s2, s3) = (usize::from(s1), usize::from(s2), usize::from(s3));
+            let r0 = split_two_rows_of::<C, G>(
+                &ra[..reach],
+                &rb[..reach],
+                &taps_four[..stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let r1 = split_two_rows_of::<C, G>(
+                &ra[s1..s1 + reach],
+                &rb[s1..s1 + reach],
+                &taps_four[stride..2 * stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let r2 = split_two_rows_of::<C, G>(
+                &ra[s2..s2 + reach],
+                &rb[s2..s2 + reach],
+                &taps_four[2 * stride..3 * stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let r3 = split_two_rows_of::<C, G>(
+                &ra[s3..s3 + reach],
+                &rb[s3..s3 + reach],
+                &taps_four[3 * stride..4 * stride],
+                shuffles,
+                half,
+                shift,
+            );
+            let (bytes_a, bytes_b) = two_rows_of_four::<C>([r0, r1, r2, r3]);
+            place_a = put_four::<C>(place_a, bytes_a);
+            if TWO_ROWS {
+                place_b = put_four::<C>(place_b, bytes_b);
+            }
+        }
+        for (bounds, taps_four) in kernel.bounds[near..fours]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(taps_far.chunks_exact(4 * stride))
+        {
+            let mut rows = [_mm256_setzero_si256(); 4];
+            for k in 0..4 {
+                let (x0, n) = bounds[k];
+                let at = x0 * C;
+                if G == 0 {
+                    let g = n.div_ceil(4);
+                    let span = if g == 0 { 0 } else { 4 * C * (g - 1) + 16 };
+                    let (wa, wb) = (&row_a[at..at + span], &row_b[at..at + span]);
+                    let t = &taps_four[k * stride..k * stride + 4 * g];
+                    rows[k] = split_two_rows::<C>(wa, wb, t, shuffles, half, shift);
+                } else {
+                    let (wa, wb) = (&row_a[at..at + reach], &row_b[at..at + reach]);
+                    let t = &taps_four[k * stride..(k + 1) * stride];
+                    rows[k] = split_two_rows_of::<C, G>(wa, wb, t, shuffles, half, shift);
+                }
+            }
+            let (bytes_a, bytes_b) = two_rows_of_four::<C>(rows);
+            place_a = put_four::<C>(place_a, bytes_a);
+            if TWO_ROWS {
+                place_b = put_four::<C>(place_b, bytes_b);
+            }
+        }
+    }
+
+    /// Four outputs of two rows from their shifted channel sums (low half
+    /// `row_a`, high half `row_b`): saturating packs put each row's four
+    /// pixels in order inside its 128-bit half, and for three channels one
+    /// in-lane shuffle closes over the unused fourth byte in both rows.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn two_rows_of_four<const C: usize>([r0, r1, r2, r3]: [__m256i; 4]) -> (__m128i, __m128i) {
+        let bytes = _mm256_packus_epi16(_mm256_packs_epi32(r0, r1), _mm256_packs_epi32(r2, r3));
+        let packed = if C == 4 {
+            bytes
+        } else {
+            let closed = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+            _mm256_shuffle_epi8(bytes, _mm256_set_m128i(closed, closed))
+        };
+        (
+            _mm256_castsi256_si128(packed),
+            _mm256_extracti128_si256::<1>(packed),
+        )
+    }
+
+    /// Shifted channel sums of one output across two rows over `G` groups of
+    /// four split taps stored interleaved as `[h0, l0, h1, l1]` per group (low
+    /// half `window_a`, high half `window_b`). The group body is written out
+    /// here and not shared with [`split_group_madd`], so the fixed kernels of
+    /// one to six groups keep the code they compile to.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_two_rows_of<const C: usize, const G: usize>(
+        window_a: &[u8],
+        window_b: &[u8],
+        taps: &[i32],
+        (first, second): (__m256i, __m256i),
+        half: __m256i,
+        shift: __m128i,
+    ) -> __m256i {
+        let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
+        for group in 0..G {
+            let (Some(a), Some(b), Some(&[h0, l0, h1, l1])) = (
+                window_a[group * 4 * C..].first_chunk::<16>(),
+                window_b[group * 4 * C..].first_chunk::<16>(),
+                taps[group * 4..].first_chunk::<4>(),
+            ) else {
+                break;
+            };
+            let pixels = _mm256_set_m128i(load16(b), load16(a));
+            let p01 = _mm256_shuffle_epi8(pixels, first);
+            let p23 = _mm256_shuffle_epi8(pixels, second);
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(h0)));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(l0)));
+            sum_hi = _mm256_add_epi32(sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(h1)));
+            sum_lo = _mm256_add_epi32(sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(l1)));
+        }
+        recombined(sum_hi, sum_lo, shift)
+    }
+
+    /// One group of four split taps accumulated into `sum_hi` and `sum_lo`
+    /// across two rows (`a` low half, `b` high half).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_group_madd(
+        a: &[u8; 16],
+        b: &[u8; 16],
+        taps: &[i32; 4],
+        (first, second): (__m256i, __m256i),
+        sum_hi: &mut __m256i,
+        sum_lo: &mut __m256i,
+    ) {
+        let pixels = _mm256_set_m128i(load16(b), load16(a));
+        let p01 = _mm256_shuffle_epi8(pixels, first);
+        let p23 = _mm256_shuffle_epi8(pixels, second);
+        *sum_hi = _mm256_add_epi32(*sum_hi, _mm256_madd_epi16(p01, _mm256_set1_epi32(taps[0])));
+        *sum_lo = _mm256_add_epi32(*sum_lo, _mm256_madd_epi16(p01, _mm256_set1_epi32(taps[1])));
+        *sum_hi = _mm256_add_epi32(*sum_hi, _mm256_madd_epi16(p23, _mm256_set1_epi32(taps[2])));
+        *sum_lo = _mm256_add_epi32(*sum_lo, _mm256_madd_epi16(p23, _mm256_set1_epi32(taps[3])));
+    }
+
+    /// Shifted channel sums of one output across two rows over interleaved
+    /// split taps `[h0, l0, h1, l1]` whose group count is read from `taps`
+    /// (low half `window_a`, high half `window_b`). Each window holds exactly
+    /// the bytes its taps read (`4 * C * (groups - 1) + 16`): a longer window
+    /// would move the three-channel remainder off its groups. Four-channel
+    /// rows walk sixteen-byte chunks directly; three-channel rows walk 48-byte
+    /// chunks (four groups, sixteen pixels) so every sixteen-byte load sits at
+    /// a fixed offset inside its chunk with no per-group length check.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn split_two_rows<const C: usize>(
+        window_a: &[u8],
+        window_b: &[u8],
+        taps: &[i32],
+        shuffles: (__m256i, __m256i),
+        half: __m256i,
+        shift: __m128i,
+    ) -> __m256i {
+        debug_assert!(
+            {
+                let span = (taps.len() / 4)
+                    .checked_sub(1)
+                    .map_or(0, |groups| 4 * C * groups + 16);
+                window_a.len() == span && window_b.len() == span
+            },
+            "split_two_rows reads windows sized to their taps"
+        );
+        let (mut sum_hi, mut sum_lo) = (_mm256_setzero_si256(), half);
+        if C == 4 {
+            for ((a, b), t) in window_a
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(window_b.as_chunks::<16>().0)
+                .zip(taps.as_chunks::<4>().0)
+            {
+                split_group_madd(a, b, t, shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            return recombined(sum_hi, sum_lo, shift);
+        }
+        let shuffles_hi = (paired_shifted::<3>(0, 4), paired_shifted::<3>(1, 4));
+        let (a_quads, a_rem) = window_a.as_chunks::<48>();
+        let (b_quads, b_rem) = window_b.as_chunks::<48>();
+        let (t_quads, t_rem) = taps.as_chunks::<16>();
+        for ((a48, b48), t16) in a_quads.iter().zip(b_quads).zip(t_quads) {
+            let tg = t16.as_chunks::<4>().0;
+            if let (Some(a), Some(b)) = (a48.first_chunk::<16>(), b48.first_chunk::<16>()) {
+                split_group_madd(a, b, &tg[0], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[12..].first_chunk::<16>(), b48[12..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[1], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[24..].first_chunk::<16>(), b48[24..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[2], shuffles, &mut sum_hi, &mut sum_lo);
+            }
+            if let (Some(a), Some(b)) =
+                (a48[32..].first_chunk::<16>(), b48[32..].first_chunk::<16>())
+            {
+                split_group_madd(a, b, &tg[3], shuffles_hi, &mut sum_hi, &mut sum_lo);
+            }
+        }
+        for (group, t) in t_rem.as_chunks::<4>().0.iter().enumerate() {
+            let (Some(a), Some(b)) = (
+                a_rem[group * 12..].first_chunk::<16>(),
+                b_rem[group * 12..].first_chunk::<16>(),
+            ) else {
+                break;
+            };
+            split_group_madd(a, b, t, shuffles, &mut sum_hi, &mut sum_lo);
+        }
+        recombined(sum_hi, sum_lo, shift)
+    }
+
+    /// Outputs `outputs` of two rows of three- or four-channel pixels over
+    /// interleaved split taps, into `out_a` and, when given, `out_b`: `rows`
+    /// holds the rows' bytes from byte `origin` on.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn h_split_outputs<const C: usize>(
+        (row_a, row_b): (&[u8], &[u8]),
+        origin: usize,
+        outputs: Range<usize>,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        out_a: &mut [u8],
+        mut out_b: Option<&mut [u8]>,
+    ) {
+        let shuffles = (paired::<C>(0), paired::<C>(1));
+        let half = _mm256_set1_epi32(kernel.half());
+        let shift = _mm_cvtsi32_si128(kernel.precision as i32);
+        let zero = _mm256_setzero_si256();
+        let stride = 2 * split.pairs;
+        for x in outputs {
+            let (x0, n) = kernel.bounds[x];
+            let groups = n.div_ceil(4);
+            let at = x0 * C - origin;
+            let span = if groups == 0 {
+                0
+            } else {
+                4 * C * (groups - 1) + 16
+            };
+            let (window_a, window_b) = (&row_a[at..at + span], &row_b[at..at + span]);
+            let taps = &split.lo[x * stride..x * stride + 4 * groups];
+            let shifted = split_two_rows::<C>(window_a, window_b, taps, shuffles, half, shift);
+            let bytes = _mm256_packus_epi16(_mm256_packs_epi32(shifted, shifted), zero);
+            store::<C>(
+                out_a,
+                x,
+                _mm_cvtsi128_si32(_mm256_castsi256_si128(bytes)).to_le_bytes(),
+            );
+            if let Some(out_b) = out_b.as_deref_mut() {
+                store::<C>(
+                    out_b,
+                    x,
+                    _mm_cvtsi128_si32(_mm256_extracti128_si256::<1>(bytes)).to_le_bytes(),
+                );
+            }
         }
     }
 
@@ -2320,10 +2931,17 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     fn paired<const C: usize>(pair: usize) -> __m256i {
+        paired_shifted::<C>(pair, 0)
+    }
+
+    /// [`paired`] starting at byte `offset` of the sixteen-byte load.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn paired_shifted<const C: usize>(pair: usize, offset: usize) -> __m256i {
         let mut b = [-1_i8; 16];
         for channel in 0..C {
-            b[4 * channel] = (2 * pair * C + channel) as i8;
-            b[4 * channel + 2] = ((2 * pair + 1) * C + channel) as i8;
+            b[4 * channel] = (offset + 2 * pair * C + channel) as i8;
+            b[4 * channel + 2] = (offset + (2 * pair + 1) * C + channel) as i8;
         }
         let half = _mm_setr_epi8(
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
@@ -2805,49 +3423,18 @@ mod avx2 {
         sums
     }
 
-    /// `row` (`C`-channel pixels) as four bytes per pixel at the start of
-    /// `rgbx`, the bytes a pixel lacks zero (the fourth for three channels,
-    /// the last three for one); the bytes past the row keep the scratch's
-    /// zeros.
-    #[target_feature(enable = "avx2")]
+    /// `row` (one-channel pixels) as four bytes per pixel at the start of
+    /// `rgbx`, the last three bytes of each word zero; the bytes past the row
+    /// keep the scratch's zeros.
     #[inline]
-    fn spread<const C: usize>(row: &[u8], rgbx: &mut [u8]) {
-        if C == 4 {
-            rgbx[..row.len()].copy_from_slice(row);
-            return;
-        }
-        if C == 1 {
-            // A level leads its word and the lanes of the channels a grey
-            // row lacks sum zeros; the scratch is resliced to the stores'
-            // exact length first, as below.
-            let (wide, _) = rgbx.split_at_mut(4 * row.len());
-            for (wide, &level) in wide.as_chunks_mut::<4>().0.iter_mut().zip(row) {
-                *wide = u32::from(level).to_le_bytes();
-            }
-            return;
-        }
-        // Four pixels (12 bytes) spread to 16 per step; the step reads 16
-        // bytes, so every group whose read ends inside the row is done here
-        // (`12 * groups + 4 <= row.len()`, which is what `first_chunk` finds)
-        // and the last pixels one by one. The scratch is resliced to the
-        // stores' exact length first, so a short one panics on the bound
-        // instead of being written past.
-        let spread = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
-        let groups = row.len().saturating_sub(4) / 12;
-        let (wide, rest) = rgbx.split_at_mut(16 * groups);
-        for (group, wide) in wide.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            if let Some(bytes) = row[12 * group..].first_chunk::<16>() {
-                store16(wide, _mm_shuffle_epi8(load16(bytes), spread));
-            }
-        }
-        for (pixel, wide) in row[12 * groups..]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(rest.as_chunks_mut::<4>().0.iter_mut())
-        {
-            wide[..3].copy_from_slice(pixel);
-            wide[3] = 0;
+    fn spread(row: &[u8], rgbx: &mut [u8]) {
+        // A level leads its word and the lanes of the channels a gray row
+        // lacks sum zeros; the scratch is resliced to the stores' exact length
+        // first, so a short one panics on the bound instead of being written
+        // past.
+        let (wide, _) = rgbx.split_at_mut(4 * row.len());
+        for (wide, &level) in wide.as_chunks_mut::<4>().0.iter_mut().zip(row) {
+            *wide = u32::from(level).to_le_bytes();
         }
     }
 
@@ -2859,8 +3446,9 @@ mod avx2 {
         unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), bytes) }
     }
 
-    /// Every output of the two spread rows `row_a` (the low halves) and
-    /// `row_b` (the high halves) into `out_a` and, when given, `out_b`.
+    /// Every output of the two spread one-channel rows `row_a` (the low
+    /// halves) and `row_b` (the high halves) into `out_a` and, when given,
+    /// `out_b`.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn h_outputs<const C: usize>(
@@ -2978,6 +3566,18 @@ mod avx2 {
         unsafe { _mm_loadu_si128(bytes.as_ptr().cast::<__m128i>()) }
     }
 
+    /// Narrow-row threshold in bytes: rows narrower than two 32-byte AVX2
+    /// chunks (`row_len < 64`) use the unhoisted per-tap loop in
+    /// [`v_band_narrow`] because hoisted row-slice setup costs more than it
+    /// saves at one chunk (measured across `row_len = 32..=63` B).
+    const V_BAND_WIDE_MIN_ROW: usize = 64;
+
+    /// Quarter-permutation control for [`_mm256_permute4x64_epi64`] after the
+    /// two saturating packs in [`v_pack_32`]: the byte pack leaves the four
+    /// 8-byte quarters as `(0, 2, 1, 3)`, and `0b11_01_10_00` restores
+    /// `(0, 1, 2, 3)`.
+    const V_PACK_PERMUTE: i32 = 0b11_01_10_00;
+
     /// Output rows `[y0, y0 + band.len() / row_len)` of the height pass,
     /// thirty-two columns at a time across the taps, two source rows per
     /// step: each row's bytes widen to 16-bit lanes, the two rows interleave
@@ -2997,19 +3597,44 @@ mod avx2 {
         y0: usize,
         band: &mut [u8],
     ) {
-        if split.whole {
-            v_rows::<true>(src, first_row, kernel, split, row_len, y0, band);
+        if row_len >= V_BAND_WIDE_MIN_ROW {
+            v_band_wide(src, first_row, kernel, split, row_len, y0, band);
         } else {
-            v_rows::<false>(src, first_row, kernel, split, row_len, y0, band);
+            v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
         }
     }
 
-    /// [`v_band`] over the taps' split halves, or over `WHOLE` taps: one
-    /// multiply-add a pair of rows into the one accumulator, nothing to
-    /// recombine.
+    /// Out-of-line height pass for narrow rows (`row_len < 64`), keeping the
+    /// unhoisted per-tap loop separate from the wide hoisted roads so narrow
+    /// rows avoid per-row slice-array setup and stack spills.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn v_band_narrow(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        if split.whole {
+            v_rows_narrow::<true>(src, first_row, kernel, split, row_len, y0, band);
+        } else {
+            v_rows_narrow::<false>(src, first_row, kernel, split, row_len, y0, band);
+        }
+    }
+
+    /// Unhoisted per-tap height-pass row loop for narrow rows (`row_len < 64`).
+    /// Kept separate from the wide helpers by measurement: sharing the helper
+    /// functions inside this loop added 15 instructions to `v_band_narrow` in
+    /// fat-LTO release (`596 -> 611`), and hoisted slice setup costs more than
+    /// it saves below two 32-byte chunks. Shares [`V_PACK_PERMUTE`] with
+    /// [`v_pack_32`] so the unpack column order and quarter permute stay
+    /// coupled.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn v_rows<const WHOLE: bool>(
+    fn v_rows_narrow<const WHOLE: bool>(
         src: &[u8],
         first_row: usize,
         kernel: &FixedKernel,
@@ -3044,9 +3669,8 @@ mod avx2 {
                     let b = src[row_b * row_len + x * 32..][..32].as_chunks::<16>().0;
                     let (a0, a1) = (widened(&a[0]), widened(&a[1]));
                     let (b0, b1) = (widened(&b[0]), widened(&b[1]));
-                    // Columns 0..4 and 8..12 of the first sixteen, then 4..8
-                    // and 12..16, then the same of the second sixteen: the
-                    // order the packs below put back.
+                    // Each unpack interleaves columns (0..4, 8..12) then (4..8, 12..16)
+                    // within each 16-byte half; V_PACK_PERMUTE restores sequential order.
                     let columns = [
                         _mm256_unpacklo_epi16(a0, b0),
                         _mm256_unpackhi_epi16(a0, b0),
@@ -3070,13 +3694,9 @@ mod avx2 {
                         recombined(sums_hi[q], sums_lo[q], shift)
                     }
                 });
-                // Both packs saturate (`i32 -> i16` keeps the shifted sums,
-                // `i16 -> u8` is the clamp); packing (0..4, 8..12) with (4..8,
-                // 12..16) puts a half's sixteen columns in order, the byte
-                // pack leaves the four eight-byte quarters as 0, 2, 1, 3.
                 let bytes =
                     _mm256_packus_epi16(_mm256_packs_epi32(s0, s1), _mm256_packs_epi32(s2, s3));
-                store32(out, _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes));
+                store32(out, _mm256_permute4x64_epi64::<V_PACK_PERMUTE>(bytes));
             }
             let done = chunks.len() * 32;
             for (j, out) in rest.iter_mut().enumerate() {
@@ -3087,6 +3707,409 @@ mod avx2 {
                 }
                 *out = kernel.clip8(sum);
             }
+        }
+    }
+
+    /// Out-of-line height pass for wide rows (`row_len >= 64`) using hoisted
+    /// source-row slices and tap broadcasts.
+    #[target_feature(enable = "avx2")]
+    #[inline(never)]
+    fn v_band_wide(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        if row_len < V_BAND_WIDE_MIN_ROW {
+            debug_assert!(false, "row_len < V_BAND_WIDE_MIN_ROW");
+            v_band_narrow(src, first_row, kernel, split, row_len, y0, band);
+            return;
+        }
+        if split.whole {
+            v_rows::<true>(src, first_row, kernel, split, row_len, y0, band);
+        } else {
+            v_rows::<false>(src, first_row, kernel, split, row_len, y0, band);
+        }
+    }
+
+    /// Shifts, saturating-packs, and permutes four 8-lane column accumulators
+    /// back into thirty-two sequential output bytes.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_pack_32<const WHOLE: bool>(
+        sums_hi: [__m256i; 4],
+        sums_lo: [__m256i; 4],
+        shift: __m128i,
+    ) -> __m256i {
+        let [s0, s1, s2, s3] = std::array::from_fn(|q| {
+            if WHOLE {
+                _mm256_sra_epi32(sums_lo[q], shift)
+            } else {
+                recombined(sums_hi[q], sums_lo[q], shift)
+            }
+        });
+        // Both packs saturate (`i32 -> i16` keeps the shifted sums, `i16 -> u8`
+        // is the clamp); packing (0..4, 8..12) with (4..8, 12..16) puts a
+        // half's sixteen columns in order, and the byte pack leaves the four
+        // eight-byte quarters as 0, 2, 1, 3.
+        let bytes = _mm256_packus_epi16(_mm256_packs_epi32(s0, s1), _mm256_packs_epi32(s2, s3));
+        _mm256_permute4x64_epi64::<V_PACK_PERMUTE>(bytes)
+    }
+
+    /// Thirty-two source bytes widened to two 16-lane `u16` vectors.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_widen_32(chunk: &[u8; 32]) -> (__m256i, __m256i) {
+        let halves = chunk.as_chunks::<16>().0;
+        (widened(&halves[0]), widened(&halves[1]))
+    }
+
+    /// Interleaves two widened 32-byte row chunks into four column-pair vectors
+    /// (columns 0..4 and 8..12, then 4..8 and 12..16, for each 16-byte half).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_pair_cols(a: (__m256i, __m256i), b: (__m256i, __m256i)) -> [__m256i; 4] {
+        [
+            _mm256_unpacklo_epi16(a.0, b.0),
+            _mm256_unpackhi_epi16(a.0, b.0),
+            _mm256_unpacklo_epi16(a.1, b.1),
+            _mm256_unpackhi_epi16(a.1, b.1),
+        ]
+    }
+
+    /// Accumulates one row pair's four column vectors against broadcast tap
+    /// words `lo` (and `hi` when `!WHOLE`).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_madd_cols<const WHOLE: bool>(
+        cols: [__m256i; 4],
+        hi: __m256i,
+        lo: __m256i,
+        sums_hi: &mut [__m256i; 4],
+        sums_lo: &mut [__m256i; 4],
+    ) {
+        for q in 0..4 {
+            if !WHOLE {
+                sums_hi[q] = _mm256_add_epi32(sums_hi[q], _mm256_madd_epi16(cols[q], hi));
+            }
+            sums_lo[q] = _mm256_add_epi32(sums_lo[q], _mm256_madd_epi16(cols[q], lo));
+        }
+    }
+
+    /// One output row of `P` tap pairs (`1..=4`, windows of 1 to 8 rows): every
+    /// source row is sliced to 32-byte chunks once outside the horizontal loop
+    /// from one window slice (no per-row multiplication, clamp, or bounds check
+    /// inside the horizontal loop). Returns `false` if a slice invariant fails
+    /// so the caller falls back rather than leaving chunks unwritten.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_row_const<const WHOLE: bool, const P: usize>(
+        src: &[u8],
+        row_len: usize,
+        (start, n): (usize, usize),
+        (hi, lo): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        chunks: &mut [[u8; 32]],
+    ) -> bool {
+        let mut rem = &src[start * row_len..][..n * row_len];
+        let mut pairs_a: [&[[u8; 32]]; P] = [&[]; P];
+        let mut pairs_b: [&[[u8; 32]]; P] = [&[]; P];
+        for k in 0..P {
+            if rem.len() < row_len {
+                debug_assert!(false, "short window");
+                return false;
+            }
+            let (ra, after_a) = rem.split_at(row_len);
+            let (rb, next) = if after_a.len() >= row_len {
+                after_a.split_at(row_len)
+            } else {
+                (ra, after_a)
+            };
+            rem = next;
+            pairs_a[k] = ra.as_chunks::<32>().0;
+            pairs_b[k] = rb.as_chunks::<32>().0;
+        }
+        let n_chunks = chunks.len();
+        if (0..P).any(|k| pairs_a[k].len() < n_chunks || pairs_b[k].len() < n_chunks) {
+            debug_assert!(false, "short row");
+            return false;
+        }
+        let zero = _mm256_setzero_si256();
+        let tap_lo: [__m256i; P] = std::array::from_fn(|k| _mm256_set1_epi32(lo[k]));
+        let tap_hi: [__m256i; P] = std::array::from_fn(|k| {
+            if WHOLE {
+                zero
+            } else {
+                _mm256_set1_epi32(hi[k])
+            }
+        });
+        for (x, out) in chunks.iter_mut().enumerate() {
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
+            for k in 0..P {
+                let cols = v_pair_cols(v_widen_32(&pairs_a[k][x]), v_widen_32(&pairs_b[k][x]));
+                v_madd_cols::<WHOLE>(cols, tap_hi[k], tap_lo[k], &mut sums_hi, &mut sums_lo);
+            }
+            store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
+        }
+        true
+    }
+
+    /// Two adjacent whole-tap 4-tap output rows sharing the same four source
+    /// rows (`start_a == start_b`): each source pair widens and interleaves
+    /// once per 32-byte chunk into registers (12 YMMs live, streaming rows in
+    /// L1 order with no stack spills).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_two_rows_4tap_same(
+        src: &[u8],
+        row_len: usize,
+        start: usize,
+        (lo_a, lo_b): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        (out_a, out_b): (&mut [[u8; 32]], &mut [[u8; 32]]),
+    ) -> bool {
+        let win = &src[start * row_len..][..4 * row_len];
+        let (r0_bytes, win) = win.split_at(row_len);
+        let (r1_bytes, win) = win.split_at(row_len);
+        let (r2_bytes, r3_bytes) = win.split_at(row_len);
+        let r0 = r0_bytes.as_chunks::<32>().0;
+        let r1 = r1_bytes.as_chunks::<32>().0;
+        let r2 = r2_bytes.as_chunks::<32>().0;
+        let r3 = r3_bytes.as_chunks::<32>().0;
+        let n_chunks = out_a.len().min(out_b.len());
+        if r0.len() < n_chunks || r1.len() < n_chunks || r2.len() < n_chunks || r3.len() < n_chunks
+        {
+            debug_assert!(false, "v_two_rows_4tap_same source row shorter than chunks");
+            return false;
+        }
+        let (ta0, ta1) = (_mm256_set1_epi32(lo_a[0]), _mm256_set1_epi32(lo_a[1]));
+        let (tb0, tb1) = (_mm256_set1_epi32(lo_b[0]), _mm256_set1_epi32(lo_b[1]));
+        let zero = _mm256_setzero_si256();
+        for x in 0..n_chunks {
+            let mut sa = [half; 4];
+            let mut sb = [half; 4];
+            let mut dummy = [zero; 4];
+            let c01 = v_pair_cols(v_widen_32(&r0[x]), v_widen_32(&r1[x]));
+            v_madd_cols::<true>(c01, zero, ta0, &mut dummy, &mut sa);
+            v_madd_cols::<true>(c01, zero, tb0, &mut dummy, &mut sb);
+            let c23 = v_pair_cols(v_widen_32(&r2[x]), v_widen_32(&r3[x]));
+            v_madd_cols::<true>(c23, zero, ta1, &mut dummy, &mut sa);
+            v_madd_cols::<true>(c23, zero, tb1, &mut dummy, &mut sb);
+            store32(&mut out_a[x], v_pack_32::<true>(dummy, sa, shift));
+            store32(&mut out_b[x], v_pack_32::<true>(dummy, sb, shift));
+        }
+        true
+    }
+
+    /// One output row of five or more tap pairs (`n >= 9`): walks the leading
+    /// `n / 2 - 1` row pairs across `win[x * 32..]` in fixed `2 * row_len`
+    /// strides (so `row_len >= 32` hoists out of the tap loop with no per-tap
+    /// bounds check, multiply, or clamp), then adds the last full pair and any
+    /// odd trailing row from pre-sliced row chunks.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_row_general<const WHOLE: bool>(
+        src: &[u8],
+        row_len: usize,
+        (start, n): (usize, usize),
+        (hi, lo): (&[i32], &[i32]),
+        (half, shift): (__m256i, __m128i),
+        chunks: &mut [[u8; 32]],
+    ) -> bool {
+        let n_chunks = chunks.len();
+        if n_chunks == 0 || row_len < 32 {
+            debug_assert!(false, "v_row_general requires chunks and row_len >= 32");
+            return false;
+        }
+        let (full_pairs, has_odd) = (n / 2, n & 1 != 0);
+        let win = &src[start * row_len..(start + n) * row_len];
+        let (stride2, last_idx) = (2 * row_len, full_pairs - 1);
+        let [last_a, last_b, odd_row] = [2 * last_idx, 2 * last_idx + 1, n - 1]
+            .map(|r| win[r * row_len..][..row_len].as_chunks::<32>().0);
+        if [last_a, last_b, odd_row].iter().any(|r| r.len() < n_chunks) {
+            debug_assert!(false, "short general row");
+            return false;
+        }
+        let zero = _mm256_setzero_si256();
+        let (lead_lo, lead_hi) = (&lo[..last_idx], &hi[..last_idx]);
+        let (last_lo, last_hi) = (
+            _mm256_set1_epi32(lo[last_idx]),
+            if WHOLE {
+                zero
+            } else {
+                _mm256_set1_epi32(hi[last_idx])
+            },
+        );
+        let (odd_lo, odd_hi) = if has_odd {
+            (
+                _mm256_set1_epi32(lo[full_pairs]),
+                if WHOLE {
+                    zero
+                } else {
+                    _mm256_set1_epi32(hi[full_pairs])
+                },
+            )
+        } else {
+            (zero, zero)
+        };
+        for (x, out) in chunks.iter_mut().enumerate() {
+            let (mut sums_hi, mut sums_lo) = ([zero; 4], [half; 4]);
+            for (pair_bytes, (&hi_w, &lo_w)) in win[x * 32..]
+                .chunks_exact(stride2)
+                .zip(lead_hi.iter().zip(lead_lo))
+            {
+                let (ra, rb) = pair_bytes.split_at(row_len);
+                let (Some(a), Some(b)) = (ra.first_chunk::<32>(), rb.first_chunk::<32>()) else {
+                    debug_assert!(false, "v_row_general pair slice shorter than 32 bytes");
+                    return false;
+                };
+                let cols = v_pair_cols(v_widen_32(a), v_widen_32(b));
+                let tap_hi = if WHOLE { zero } else { _mm256_set1_epi32(hi_w) };
+                v_madd_cols::<WHOLE>(
+                    cols,
+                    tap_hi,
+                    _mm256_set1_epi32(lo_w),
+                    &mut sums_hi,
+                    &mut sums_lo,
+                );
+            }
+            let cols = v_pair_cols(v_widen_32(&last_a[x]), v_widen_32(&last_b[x]));
+            v_madd_cols::<WHOLE>(cols, last_hi, last_lo, &mut sums_hi, &mut sums_lo);
+            if has_odd {
+                let w = v_widen_32(&odd_row[x]);
+                v_madd_cols::<WHOLE>(
+                    v_pair_cols(w, w),
+                    odd_hi,
+                    odd_lo,
+                    &mut sums_hi,
+                    &mut sums_lo,
+                );
+            }
+            store32(out, v_pack_32::<WHOLE>(sums_hi, sums_lo, shift));
+        }
+        true
+    }
+
+    /// Scalar tail for the final `row_len % 32` columns of one height-pass row.
+    /// Kept pure-scalar without `#[target_feature]` so `#[inline(always)]`
+    /// inlines it cleanly in fat-LTO builds instead of emitting an out-of-line
+    /// call per row.
+    #[inline(always)]
+    fn v_row_tail(
+        src: &[u8],
+        kernel: &FixedKernel,
+        row_len: usize,
+        (start, n, y, done): (usize, usize, usize, usize),
+        rest: &mut [u8],
+    ) {
+        for (j, out) in rest.iter_mut().enumerate() {
+            let column = done + j;
+            let mut sum = kernel.half();
+            for (k, &tap) in kernel.taps[y].iter().take(n).enumerate() {
+                sum += i32::from(src[(start + k) * row_len + column]) * tap;
+            }
+            *out = kernel.clip8(sum);
+        }
+    }
+
+    /// Cold fallback for zero-tap rows and guarded wide-road exits, kept out of
+    /// line so [`v_band_wide`]'s hot loops avoid call-clobber spills.
+    #[cold]
+    #[inline(never)]
+    fn v_band_fallback(
+        src: &[u8],
+        kernel: &FixedKernel,
+        (first_row, row_len, y): (usize, usize, usize),
+        band: &mut [u8],
+    ) {
+        super::pil_v_band(src, first_row, kernel, row_len, y, band);
+    }
+
+    /// [`v_band_wide`] over the taps' split halves, or over `WHOLE` taps: one
+    /// multiply-add a pair of rows into the one accumulator, nothing to
+    /// recombine. Caller guarantees `row_len >= V_BAND_WIDE_MIN_ROW`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn v_rows<const WHOLE: bool>(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        split: &SplitTaps,
+        row_len: usize,
+        y0: usize,
+        band: &mut [u8],
+    ) {
+        let round = (
+            _mm256_set1_epi32(kernel.half()),
+            _mm_cvtsi32_si128(kernel.precision as i32),
+        );
+        let (mut rest_band, mut i, mut tap_off, two_rows) = (band, 0, 0, 2 * row_len);
+        while rest_band.len() >= row_len {
+            let (start, n) = kernel.bounds[y0 + i];
+            let (start, pairs) = (start - first_row, n.div_ceil(2));
+            let lo = &split.lo[tap_off..tap_off + pairs];
+            let hi = if WHOLE {
+                lo
+            } else {
+                &split.hi[tap_off..tap_off + pairs]
+            };
+            // Adjacent whole-tap 4-tap rows sharing the exact same four source
+            // rows widen each source pair once in registers (12 YMMs live).
+            if WHOLE && n == 4 && rest_band.len() >= two_rows {
+                let (sb, nb) = kernel.bounds[y0 + i + 1];
+                let start_b = sb - first_row;
+                if nb == 4 && start_b == start {
+                    let lo_b = &split.lo[tap_off + split.pairs..tap_off + split.pairs + 2];
+                    let (pair_band, next) = rest_band.split_at_mut(two_rows);
+                    rest_band = next;
+                    let wrote = {
+                        let (ra, rb) = pair_band.split_at_mut(row_len);
+                        let ((ca, resta), (cb, restb)) =
+                            (ra.as_chunks_mut::<32>(), rb.as_chunks_mut::<32>());
+                        let ok =
+                            v_two_rows_4tap_same(src, row_len, start, (lo, lo_b), round, (ca, cb));
+                        if ok && !resta.is_empty() {
+                            let done = ca.len() * 32;
+                            v_row_tail(src, kernel, row_len, (start, 4, y0 + i, done), resta);
+                            v_row_tail(src, kernel, row_len, (start_b, 4, y0 + i + 1, done), restb);
+                        }
+                        ok
+                    };
+                    if !wrote {
+                        v_band_fallback(src, kernel, (first_row, row_len, y0 + i), pair_band);
+                    }
+                    i += 2;
+                    tap_off += 2 * split.pairs;
+                    continue;
+                }
+            }
+            let (out_row, next) = rest_band.split_at_mut(row_len);
+            rest_band = next;
+            let wrote = {
+                let (chunks, rest) = out_row.as_chunks_mut::<32>();
+                let (row, taps) = ((start, n), (hi, lo));
+                let ok = match pairs {
+                    0 => false,
+                    1 => v_row_const::<WHOLE, 1>(src, row_len, row, taps, round, chunks),
+                    2 => v_row_const::<WHOLE, 2>(src, row_len, row, taps, round, chunks),
+                    3 => v_row_const::<WHOLE, 3>(src, row_len, row, taps, round, chunks),
+                    4 => v_row_const::<WHOLE, 4>(src, row_len, row, taps, round, chunks),
+                    _ => v_row_general::<WHOLE>(src, row_len, row, taps, round, chunks),
+                };
+                if ok && !rest.is_empty() {
+                    let done = chunks.len() * 32;
+                    v_row_tail(src, kernel, row_len, (start, n, y0 + i, done), rest);
+                }
+                ok
+            };
+            if !wrote {
+                v_band_fallback(src, kernel, (first_row, row_len, y0 + i), out_row);
+            }
+            i += 1;
+            tap_off += split.pairs;
         }
     }
 
@@ -3650,33 +4673,19 @@ mod avx512 {
 }
 
 /// Every row of `src` (`rows` rows of `in_w` interleaved pixels of `C`
-/// channels) resampled along the width to `out_w` pixels; rows banded across
-/// the pool (an output row depends on its own input row alone, so the banding
-/// changes nothing). The output is one of `buffers`.
-fn pil_resample_horizontal<const C: usize>(
-    src: &[u8],
-    rows: usize,
-    in_w: usize,
-    out_w: usize,
-    kernel: &FixedKernel,
-    buffers: Buffers,
-) -> Vec<u8> {
-    let mut out = buffers.output(rows * out_w * C);
-    pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, kernel, &mut out);
-    out
-}
-
-/// [`pil_resample_horizontal`] written into `out`, `rows * out_w * C` bytes.
+/// channels) resampled along the width to `out_w` pixels by `pass`, the
+/// width pass of `kernel`, into `out`, `rows * out_w * C` bytes; rows banded
+/// across the pool (an output row depends on its own input row alone, so the
+/// banding changes nothing).
 fn pil_resample_horizontal_into<const C: usize>(
     src: &[u8],
     rows: usize,
     in_w: usize,
     out_w: usize,
-    kernel: &FixedKernel,
+    (kernel, pass): (&FixedKernel, &WidthPass),
     out: &mut [u8],
 ) {
     let row_out = out_w * C;
-    let pass = &WidthPass::new::<C>(kernel);
     let tasks = par_threads(out.len(), rows);
     if tasks <= 1 {
         pass.rows::<C>(
@@ -3761,7 +4770,7 @@ fn pil_resample_vertical_into<const C: usize>(
 }
 
 /// Bytes of width-pass rows a band of the height pass reads at a time when
-/// both axes change ([`pil_resample_both`]): a band's rows stay in a core's
+/// both axes change ([`pil_resample_both_into`]): a band's rows stay in a core's
 /// second-level cache between the pass that writes them and the pass that
 /// reads them, in place of an intermediate image of every source row (88 MB
 /// for an 8192x8192 image resized to 3584x3584), which was paged in fresh per
@@ -3786,7 +4795,7 @@ struct BandedPasses<'a, const C: usize> {
     out_w: usize,
     width: &'a FixedKernel,
     height: &'a FixedKernel,
-    width_pass: WidthPass,
+    width_pass: &'a WidthPass,
     height_pass: HeightPass,
     band_bytes: usize,
     buffers: Buffers,
@@ -3864,37 +4873,14 @@ impl<const C: usize> BandedPasses<'_, C> {
 
 /// `src` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled on
 /// both axes to `out_w` x `out_h` by [`BandedPasses`] in bands of about
-/// `band_bytes`; the output rows are banded across the pool, each task with a
-/// buffer of its own. The output and those buffers are `buffers`'.
-fn pil_resample_both<const C: usize>(
-    src: &[u8],
-    (in_w, in_h): (usize, usize),
-    (out_w, out_h): (usize, usize),
-    width: &FixedKernel,
-    height: &FixedKernel,
-    band_bytes: usize,
-    buffers: Buffers,
-) -> Vec<u8> {
-    let mut out = buffers.output(out_h * out_w * C);
-    pil_resample_both_into::<C>(
-        src,
-        (in_w, in_h),
-        (out_w, out_h),
-        (width, height),
-        band_bytes,
-        buffers,
-        &mut out,
-    );
-    out
-}
-
-/// [`pil_resample_both`] written into `out`, `out_h * out_w * C` bytes; the
-/// band buffers are `buffers`'.
+/// `band_bytes`, with `width_pass` the width pass of `width`, into `out`,
+/// `out_h * out_w * C` bytes; the output rows are banded across the pool,
+/// each task with a band buffer of its own, taken from `buffers`.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
     (in_w, in_h): (usize, usize),
     (out_w, out_h): (usize, usize),
-    (width, height): (&FixedKernel, &FixedKernel),
+    (width, width_pass, height): (&FixedKernel, &WidthPass, &FixedKernel),
     band_bytes: usize,
     buffers: Buffers,
     out: &mut [u8],
@@ -3907,7 +4893,7 @@ fn pil_resample_both_into<const C: usize>(
         out_w,
         width,
         height,
-        width_pass: WidthPass::new::<C>(width),
+        width_pass,
         height_pass: HeightPass::new(),
         band_bytes,
         buffers,
@@ -4146,16 +5132,61 @@ pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dyna
     )
 }
 
+/// Resamples an 8-bit greyscale image with Pillow's bilinear filter into
+/// `out` (`out_w * out_h * 3` bytes) without calling `to_rgb8()`. At identity
+/// dimensions it spreads directly into `out`; when upscaling (`in_pixels <=
+/// out_pixels`) it spreads the smaller source and resamples directly into
+/// `out`; when downscaling it resamples one channel (pooled) and spreads only
+/// the smaller resized output.
+#[inline(never)]
+fn resize_bilinear_pil_luma_into(grey: &image::GrayImage, out_w: u32, out_h: u32, out: &mut [u8]) {
+    let (in_w, in_h) = (grey.width(), grey.height());
+    let levels = &grey.as_raw()[..in_w as usize * in_h as usize];
+    debug_assert_eq!(out.len(), out_w as usize * out_h as usize * 3);
+    if (in_w, in_h) == (out_w, out_h) {
+        spread_grey(levels, out);
+        return;
+    }
+    if u64::from(in_w) * u64::from(in_h) <= u64::from(out_w) * u64::from(out_h) {
+        let mut rgb = plain_buffer(3 * levels.len());
+        spread_grey(levels, &mut rgb);
+        resize_pil_bytes_into::<3>(
+            &rgb,
+            (in_w, in_h),
+            (out_w, out_h),
+            (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+            Buffers::Pooled,
+            out,
+        );
+        return;
+    }
+    let resized = resize_pil_bytes_in::<1>(
+        levels,
+        (in_w, in_h),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+        Buffers::Pooled,
+    );
+    spread_grey(&resized, out);
+    buffer_pool::recycle(resized);
+}
+
 /// [`resize_bilinear_pil`]'s bytes written into `out` (`out_w * out_h * 3`
 /// bytes, every one of them written) in place of a buffer of their own, for
 /// a caller that lays the image inside a larger buffer; the passes' band
-/// buffers are taken from the crate's pool.
+/// buffers are taken from the crate's pool. An 8-bit greyscale image skips
+/// `to_rgb8()`: it resamples its one channel when it shrinks and spreads its
+/// levels to RGB otherwise (`resize_bilinear_pil_luma_into`).
 pub(crate) fn resize_bilinear_pil_pooled_into(
     image: &DynamicImage,
     out_w: u32,
     out_h: u32,
     out: &mut [u8],
 ) {
+    if let DynamicImage::ImageLuma8(grey) = image {
+        resize_bilinear_pil_luma_into(grey, out_w, out_h, out);
+        return;
+    }
     let (in_w, in_h, rgb) = rgb_bytes(image);
     resize_pil_bytes_into::<3>(
         &rgb,
@@ -4235,31 +5266,384 @@ fn resize_pil_bytes_into<const C: usize>(
             "the Pillow-exact resample takes one, three or four channels"
         );
     }
+    let key = KernelKey::of::<C>(((in_w, in_h), (out_w, out_h)), (filter, quantization));
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
     debug_assert_eq!(out.len(), out_w * out_h * C);
     if out.is_empty() {
         // A zero-sized target has no pixels to write.
     } else if in_w == out_w && in_h == out_h {
         out.copy_from_slice(data);
-    } else if in_w == out_w {
-        let kernel = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_vertical_into::<C>(data, out_h, in_w, &kernel, out);
-    } else if in_h == out_h {
-        let kernel = FixedKernel::new(in_w, out_w, filter, quantization);
-        pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, &kernel, out);
     } else {
-        let width = FixedKernel::new(in_w, out_w, filter, quantization);
-        let height = FixedKernel::new(in_h, out_h, filter, quantization);
-        pil_resample_both_into::<C>(
-            data,
-            (in_w, in_h),
-            (out_w, out_h),
-            (&width, &height),
-            PIL_BAND_BYTES,
-            buffers,
-            out,
-        );
+        let sizes = ((in_w, in_h), (out_w, out_h));
+        KEPT_KERNELS.resample_into::<C>(&key, data, sizes, buffers, out);
     }
+}
+
+/// The sets of kernels the process keeps at most ([`KEPT_KERNELS`]), and the
+/// keys of the sets it built last and did not keep.
+const KEPT_SETS: usize = 4;
+
+/// The bytes the process's kept sets hold together at most, counted as
+/// each set's buffers' capacity and the allocation that holds the set
+/// ([`ResampleKernels::held_bytes`], 288 bytes of it the allocation on
+/// x86-64). Four sets of the largest resize a release class asks for
+/// (7680x4320 to 3584x2016) take, by filter, on the portable, AVX2 and
+/// AVX-512 layouts: Bicubic 1,310,944, 2,027,744 and 3,169,408 bytes;
+/// Lanczos 1,689,824, 2,636,000 and 4,098,944; Bilinear 926,096, 1,413,520
+/// and 2,233,904. A test holds that
+/// they fit. Were four sets of one size not to fit on an arm, keeping the
+/// fourth would push the least recently used out, and four such sizes in
+/// turn would be built again on every call: the bytes right, the gain
+/// smaller.
+const KEPT_BYTES: usize = 4 << 20;
+
+/// The heap bytes of `values`' capacity.
+fn capacity_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * size_of::<T>()
+}
+
+/// The kernels of one resample of `C`-channel pixels: the kernel of each
+/// axis that changes, and beside the width's its taps in the layout the
+/// width pass's arm reads them in.
+struct ResampleKernels {
+    width: Option<(FixedKernel, WidthPass)>,
+    height: Option<FixedKernel>,
+}
+
+impl ResampleKernels {
+    fn new<const C: usize>(key: &KernelKey) -> Self {
+        debug_assert_eq!(key.channels, C, "a width pass reads the key's channels");
+        // The sides are the key's 32-bit values, as on every other road to
+        // `FixedKernel::new`.
+        let ((in_w, in_h), (out_w, out_h)) = key.sides();
+        let (filter, quantization) = (key.filter, key.quantization);
+        let whole = key.window == (0, 0, key.target.0, key.target.1);
+        let [x, y, w, h] = <[u32; 4]>::from(key.window).map(|side| side as usize);
+        let axis = |from, to, outputs: Range<usize>| {
+            let kernel = FixedKernel::new(from, to, filter, quantization);
+            if whole {
+                kernel
+            } else {
+                kernel.window(outputs)
+            }
+        };
+        let width = (in_w != out_w).then(|| {
+            let kernel = axis(in_w, out_w, x..x + w);
+            let pass = WidthPass::new::<C>(&kernel);
+            (kernel, pass)
+        });
+        let height = (in_h != out_h).then(|| axis(in_h, out_h, y..y + h));
+        Self { width, height }
+    }
+
+    /// The heap bytes a kept set holds: its buffers' capacity and the one
+    /// allocation that holds the set, an `Arc`'s two counters and the set.
+    fn held_bytes(&self) -> usize {
+        self.heap_bytes() + size_of::<(AtomicUsize, AtomicUsize, Self)>()
+    }
+
+    /// The heap bytes the set's kernels and width taps hold: their buffers'
+    /// capacity.
+    fn heap_bytes(&self) -> usize {
+        let width = self.width.as_ref();
+        let passes = width.map_or(0, |(_, pass)| pass.heap_bytes());
+        let kernels = [width.map(|(kernel, _)| kernel), self.height.as_ref()];
+        passes
+            + kernels
+                .into_iter()
+                .flatten()
+                .map(FixedKernel::heap_bytes)
+                .sum::<usize>()
+    }
+
+    /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled
+    /// over these kernels into `out` (`out_w * out_h * C` bytes, every one of
+    /// them written): the sizes the passes read and write, the source's and
+    /// the target's for a whole resample, the window's rows or columns and
+    /// the window's size for a window; the passes' band buffers are taken
+    /// from `buffers`.
+    fn resample_into<const C: usize>(
+        &self,
+        data: &[u8],
+        (in_w, in_h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        buffers: Buffers,
+        out: &mut [u8],
+    ) {
+        match (&self.width, &self.height) {
+            (None, None) => out.copy_from_slice(data),
+            (None, Some(height)) => pil_resample_vertical_into::<C>(data, out_h, in_w, height, out),
+            (Some((width, pass)), None) => {
+                pil_resample_horizontal_into::<C>(data, in_h, in_w, out_w, (width, pass), out);
+            }
+            (Some((width, pass)), Some(height)) => pil_resample_both_into::<C>(
+                data,
+                (in_w, in_h),
+                (out_w, out_h),
+                (width, pass, height),
+                PIL_BAND_BYTES,
+                buffers,
+                out,
+            ),
+        }
+    }
+}
+
+/// Everything a set of kernels is built from: the channel count its width
+/// pass reads, the source and target sizes, the window of the target the
+/// kernels keep (`x, y, width, height`: the whole target for a whole
+/// resample), the filter, the quantization and the arm the width pass lays
+/// its taps out for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelKey {
+    channels: usize,
+    source: (u32, u32),
+    target: (u32, u32),
+    window: (u32, u32, u32, u32),
+    filter: PilResizeFilter,
+    quantization: KernelQuantization,
+    arm: WidthArm,
+}
+
+impl KernelKey {
+    /// The key of a whole resample from `source` to `target`.
+    fn of<const C: usize>(
+        (source, target): ((u32, u32), (u32, u32)),
+        kernel: (PilResizeFilter, KernelQuantization),
+    ) -> Self {
+        Self::of_window::<C>((source, target), (0, 0, target.0, target.1), kernel)
+    }
+
+    /// The key of the `window` of a resample from `source` to `target`.
+    fn of_window<const C: usize>(
+        (source, target): ((u32, u32), (u32, u32)),
+        window: (u32, u32, u32, u32),
+        (filter, quantization): (PilResizeFilter, KernelQuantization),
+    ) -> Self {
+        Self {
+            channels: C,
+            source,
+            target,
+            window,
+            filter,
+            quantization,
+            arm: WidthArm::here(),
+        }
+    }
+
+    /// The source and target sizes, as the passes index them.
+    fn sides(&self) -> ((usize, usize), (usize, usize)) {
+        let [in_w, in_h, out_w, out_h] =
+            [self.source.0, self.source.1, self.target.0, self.target.1].map(|side| side as usize);
+        ((in_w, in_h), (out_w, out_h))
+    }
+}
+
+/// The kernels of resamples the process met more than once, kept: at most
+/// [`KEPT_SETS`] sets, the most recently used first, and `most_bytes` of
+/// heap together. A single resize ([`Self::resample_into`]) keeps a set the
+/// second time its key is met within the last [`KEPT_SETS`] keys built and
+/// not kept, so a size met once builds its own set, allocates nothing more
+/// and pushes no kept set out. A clip ([`Self::shared`]) keeps its set the
+/// first time: it runs the set over every frame in the one call, so its
+/// size is already met more than once, the same reason a single resize
+/// waits for its second meeting; a clip of a size met once can so push out
+/// the least recently used set. A kept set is the set a call would build
+/// from the same key, so the bytes are the same. The lock is only tried
+/// (`try_lock`), never waited for: a request never waits on another's
+/// kernel build or resample. It is held for compares and moves of slots
+/// alone, and a call that finds it held builds its own set. What is kept
+/// stays until a newer set takes its place; nothing frees it otherwise.
+struct KeptKernels {
+    state: Mutex<KeptState>,
+    most_bytes: usize,
+}
+
+/// The slots of [`KeptKernels`], each list the most recent first and filled
+/// from the front.
+struct KeptState {
+    sets: [Option<KeptSet>; KEPT_SETS],
+    seen: [Option<KernelKey>; KEPT_SETS],
+}
+
+/// A kept set of kernels, what it was built from and the heap bytes it holds.
+struct KeptSet {
+    key: KernelKey,
+    kernels: Arc<ResampleKernels>,
+    bytes: usize,
+}
+
+/// What [`KeptKernels::find`] found for a key.
+enum Found {
+    /// A kept set of the key.
+    Kept(Arc<ResampleKernels>),
+    /// None, and the key was met among the last built: keep the set.
+    Again,
+    /// None, or the lock was held: build the set for this call alone.
+    Not,
+}
+
+/// The process's kept kernels.
+static KEPT_KERNELS: KeptKernels = KeptKernels::new(KEPT_BYTES);
+
+impl KeptKernels {
+    const fn new(most_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(KeptState {
+                sets: [const { None }; KEPT_SETS],
+                seen: [None; KEPT_SETS],
+            }),
+            most_bytes,
+        }
+    }
+
+    /// [`ResampleKernels::resample_into`] over the kernels of `key`, the
+    /// passes reading and writing the sizes given: a kept set's, or a set
+    /// built now, kept when its key was met among the last built.
+    fn resample_into<const C: usize>(
+        &self,
+        key: &KernelKey,
+        data: &[u8],
+        (source, target): ((usize, usize), (usize, usize)),
+        buffers: Buffers,
+        out: &mut [u8],
+    ) {
+        self.with_kernels::<C, _>(key, |kernels| {
+            kernels.resample_into::<C>(data, source, target, buffers, out);
+        });
+    }
+
+    /// `run` over the kernels of `key`: a kept set's, or a set built now,
+    /// kept when its key was met among the last built. The lock is released
+    /// before `run` starts, so no call waits on another's resample.
+    fn with_kernels<const C: usize, R>(
+        &self,
+        key: &KernelKey,
+        run: impl FnOnce(&ResampleKernels) -> R,
+    ) -> R {
+        match self.find(key) {
+            Found::Kept(kernels) => run(&kernels),
+            Found::Again => {
+                let kernels = Arc::new(ResampleKernels::new::<C>(key));
+                // The sets pushed out are freed here, the lock released.
+                drop(self.keep(*key, &kernels));
+                run(&kernels)
+            }
+            Found::Not => run(&ResampleKernels::new::<C>(key)),
+        }
+    }
+
+    /// The kernels of `key` for a caller that runs them more than once (the
+    /// frames of a clip): a kept set, or one built now and kept. It looks at
+    /// the kept sets alone and never puts a key on the keys met once.
+    fn shared<const C: usize>(&self, key: KernelKey) -> Arc<ResampleKernels> {
+        let kept = self.try_state().and_then(|mut state| state.kept(&key));
+        if let Some(kernels) = kept {
+            return kernels;
+        }
+        let kernels = Arc::new(ResampleKernels::new::<C>(&key));
+        drop(self.keep(key, &kernels));
+        kernels
+    }
+
+    /// The slots, unless another call holds them: `try_lock` and never
+    /// `lock`, so a request that meets the lock held builds its own kernels
+    /// in place of waiting for another request's. Nothing that can panic
+    /// runs while they are held (compares, moves of slots, an `Arc` clone):
+    /// should a holder panic all the same, every slot is still whole, so a
+    /// poisoned lock is read as it stands. Its callers, `find`, `keep` and
+    /// `shared`, end the guard's scope before they return, and what they
+    /// return (`Found`, the pushed-out sets, a kept set's `Arc`) owns no
+    /// guard, so nothing that runs over the kernels holds the lock.
+    fn try_state(&self) -> Option<MutexGuard<'_, KeptState>> {
+        match self.state.try_lock() {
+            Ok(state) => Some(state),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// The kept set of `key`, moved to the front; else whether `key` was
+    /// met among the last built (taken off that list), or not (put on it).
+    fn find(&self, key: &KernelKey) -> Found {
+        let Some(mut state) = self.try_state() else {
+            return Found::Not;
+        };
+        if let Some(kernels) = state.kept(key) {
+            return Found::Kept(kernels);
+        }
+        if take_seen(&mut state.seen, key) {
+            Found::Again
+        } else {
+            state.seen.rotate_right(1);
+            state.seen[0] = Some(*key);
+            Found::Not
+        }
+    }
+
+    /// Keeps `kernels`, built from `key`, in front of the kept sets, in
+    /// place of the least recently used ones it needs the room of, and takes
+    /// `key` off the keys met once; a set larger than the bytes bound by
+    /// itself is not kept and pushes nothing out, nor is a set another call
+    /// kept meanwhile. Returns the sets pushed out, which the caller frees
+    /// after the lock is released.
+    fn keep(&self, key: KernelKey, kernels: &Arc<ResampleKernels>) -> [Option<KeptSet>; KEPT_SETS] {
+        let mut dropped: [Option<KeptSet>; KEPT_SETS] = [const { None }; KEPT_SETS];
+        let bytes = kernels.held_bytes();
+        if bytes > self.most_bytes {
+            return dropped;
+        }
+        if let Some(mut state) = self.try_state() {
+            take_seen(&mut state.seen, &key);
+            let sets = &mut state.sets;
+            if !sets.iter().flatten().any(|kept| kept.key == key) {
+                let mut held: usize = sets.iter().flatten().map(|kept| kept.bytes).sum();
+                // The last slot is emptied for the shift; then the least
+                // recently used sets go until the new one fits.
+                for index in (0..KEPT_SETS).rev() {
+                    let full = index == KEPT_SETS - 1 || held + bytes > self.most_bytes;
+                    if full && sets[index].is_some() {
+                        dropped[index] = sets[index].take();
+                        held -= dropped[index].as_ref().map_or(0, |kept| kept.bytes);
+                    }
+                }
+                sets.rotate_right(1);
+                sets[0] = Some(KeptSet {
+                    key,
+                    kernels: Arc::clone(kernels),
+                    bytes,
+                });
+            }
+        }
+        dropped
+    }
+}
+
+impl KeptState {
+    /// The kept set of `key`, moved to the front.
+    #[inline(always)]
+    fn kept(&mut self, key: &KernelKey) -> Option<Arc<ResampleKernels>> {
+        for index in 0..KEPT_SETS {
+            if let Some(kept) = &self.sets[index] {
+                if kept.key == *key {
+                    let kernels = Arc::clone(&kept.kernels);
+                    self.sets[..=index].rotate_right(1);
+                    return Some(kernels);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Takes `key` off the keys met once, if it is there: whether it was.
+fn take_seen(seen: &mut [Option<KernelKey>; KEPT_SETS], key: &KernelKey) -> bool {
+    let Some(index) = seen.iter().position(|seen| *seen == Some(*key)) else {
+        return false;
+    };
+    seen[index] = None;
+    seen[index..].rotate_left(1);
+    true
 }
 
 /// The `window` (`x, y, width, height` of the output) of
@@ -4277,41 +5661,26 @@ fn resize_pil_bytes_window<const C: usize>(
     quantization: KernelQuantization,
 ) -> Vec<u8> {
     debug_assert!(x + w <= out_w && y + h <= out_h);
+    let sizes = ((in_w, in_h), (out_w, out_h));
+    let key = KernelKey::of_window::<C>(sizes, (x, y, w, h), (filter, quantization));
     let (in_w, in_h, out_w, out_h) = (in_w as usize, in_h as usize, out_w as usize, out_h as usize);
     let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
     if w == 0 || h == 0 {
         return Vec::new();
     }
-    let width = || FixedKernel::new(in_w, out_w, filter, quantization).window(x..x + w);
-    let height = || FixedKernel::new(in_h, out_h, filter, quantization).window(y..y + h);
+    let resample = |data: &[u8], source: (usize, usize)| {
+        let mut out = Buffers::Fresh.output(w * h * C);
+        let pass = (source, (w, h));
+        KEPT_KERNELS.resample_into::<C>(&key, data, pass, Buffers::Fresh, &mut out);
+        out
+    };
     match (in_w != out_w, in_h != out_h) {
         (false, false) => crop_bytes::<C>(data, in_w, (x, y, w, h)),
         // The window's rows are the source's: their columns alone.
-        (true, false) => pil_resample_horizontal::<C>(
-            &data[y * in_w * C..(y + h) * in_w * C],
-            h,
-            in_w,
-            w,
-            &width(),
-            Buffers::Fresh,
-        ),
+        (true, false) => resample(&data[y * in_w * C..(y + h) * in_w * C], (in_w, h)),
         // The window's columns are the source's: their rows alone.
-        (false, true) => pil_resample_vertical::<C>(
-            &crop_bytes::<C>(data, in_w, (x, 0, w, in_h)),
-            h,
-            w,
-            &height(),
-            Buffers::Fresh,
-        ),
-        (true, true) => pil_resample_both::<C>(
-            data,
-            (in_w, in_h),
-            (w, h),
-            &width(),
-            &height(),
-            PIL_BAND_BYTES,
-            Buffers::Fresh,
-        ),
+        (false, true) => resample(&crop_bytes::<C>(data, in_w, (x, 0, w, in_h)), (w, in_h)),
+        (true, true) => resample(data, (in_w, in_h)),
     }
 }
 
@@ -4418,15 +5787,15 @@ pub fn resize_bicubic_torch_aa_rgb(
 }
 
 /// The kernels a BICUBIC resize of RGB bytes builds for one source and target
-/// size, kept for the frames of a clip: every frame of that size runs the
-/// passes over the one set, where the one-off call computes the taps of
-/// each axis that changes again. The same taps through the same passes, so a
-/// frame's bytes are the one-off call's.
+/// size, shared by the frames of a clip: every frame of that size runs the
+/// passes over the one set, the process's kept set of that key where it has
+/// one ([`KEPT_KERNELS`]), where the one-off call may build each axis's taps
+/// again. The same taps through the same passes, so a frame's bytes are the
+/// one-off call's.
 pub(crate) struct ClipBicubic {
     source: (usize, usize),
     target: (usize, usize),
-    width: Option<FixedKernel>,
-    height: Option<FixedKernel>,
+    kernels: Arc<ResampleKernels>,
 }
 
 impl ClipBicubic {
@@ -4455,18 +5824,13 @@ impl ClipBicubic {
         target: (u32, u32),
         quantization: KernelQuantization,
     ) -> Option<Self> {
-        let source = (source.0 as usize, source.1 as usize);
-        let target = (target.0 as usize, target.1 as usize);
+        let key = KernelKey::of::<3>((source, target), (PilResizeFilter::Bicubic, quantization));
+        let (source, target) = key.sides();
         let empty = [source.0, source.1, target.0, target.1].contains(&0);
-        let kernel = |from: usize, to: usize| {
-            let filter = PilResizeFilter::Bicubic;
-            (from != to).then(|| FixedKernel::new(from, to, filter, quantization))
-        };
         (frames > 1 && !empty && source != target).then(|| Self {
             source,
             target,
-            width: kernel(source.0, target.0),
-            height: kernel(source.1, target.1),
+            kernels: KEPT_KERNELS.shared::<3>(key),
         })
     }
 
@@ -4483,25 +5847,11 @@ impl ClipBicubic {
         if !self.takes(width, height) || data.len() != expected {
             return None;
         }
-        let (band, fresh) = (PIL_BAND_BYTES, Buffers::Fresh);
-        match (&self.width, &self.height) {
-            (Some(width), Some(height)) => Some(pil_resample_both::<3>(
-                data,
-                self.source,
-                self.target,
-                width,
-                height,
-                band,
-                fresh,
-            )),
-            (Some(width), None) => Some(pil_resample_horizontal::<3>(
-                data, in_h, in_w, out_w, width, fresh,
-            )),
-            (None, Some(height)) => {
-                Some(pil_resample_vertical::<3>(data, out_h, in_w, height, fresh))
-            }
-            (None, None) => None,
-        }
+        let mut out = Buffers::Fresh.output(out_w * out_h * 3);
+        let (source, target) = (self.source, self.target);
+        self.kernels
+            .resample_into::<3>(data, source, target, Buffers::Fresh, &mut out);
+        Some(out)
     }
 
     /// [`Self::resize`]'s bytes as an image of the target size.
@@ -4737,6 +6087,12 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     )
 }
 
+/// Whether [`resize_bicubic_torch_aa_squared`] serves a `w` x `h` RGB image at
+/// `out` x `out`.
+pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
+    cfg!(target_arch = "x86_64") && w != h && w.max(h) != out && out != 0 && w.min(h) != 0
+}
+
 /// [`expand_to_square`] of an RGB image followed by [`resize_bicubic_torch_aa`]
 /// to `out` x `out`, with the square never built. The width pass reads a row
 /// alone, so the padding above and below a wide image is one resampled row of
@@ -4750,11 +6106,11 @@ pub(crate) fn resize_bicubic_torch_aa_squared(
     background: Rgb<u8>,
     out: u32,
 ) -> Option<RgbImage> {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let (side, size) = (w.max(h), out as usize);
-    if !cfg!(target_arch = "x86_64") || w == h || side == size || size == 0 || w.min(h) == 0 {
+    if !squared_resize_serves(rgb.width(), rgb.height(), out) {
         return None;
     }
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (side, size) = (w.max(h), out as usize);
     // Both axes go from `side` to `out`: one kernel serves the two passes.
     let kernel = &FixedKernel::new(
         side,
@@ -5678,6 +7034,32 @@ pub(crate) fn transpose_rgb(image: &RgbImage) -> RgbImage {
         reason = "data holds exactly height * width * 3 bytes by construction"
     )]
     RgbImage::from_raw(image.height(), image.width(), data).expect("transpose buffer size")
+}
+
+/// [`transpose_rgb`] for an 8-bit greyscale image (one byte per pixel),
+/// writing into a pooled buffer (`buffer_pool::take_kept`) so the caller can
+/// recycle it once resized.
+pub(crate) fn transpose_luma(image: &image::GrayImage) -> image::GrayImage {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let len = width * height;
+    let mut data = buffer_pool::take_kept(len);
+    if len > 0 {
+        let src = &image.as_raw()[..len];
+        for first in (0..width).step_by(TRANSPOSE_BLOCK) {
+            let columns = TRANSPOSE_BLOCK.min(width - first);
+            for (y, row) in src.chunks_exact(width).enumerate() {
+                for (dx, &level) in row[first..first + columns].iter().enumerate() {
+                    data[(first + dx) * height + y] = level;
+                }
+            }
+        }
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "data holds exactly height * width bytes by construction"
+    )]
+    image::GrayImage::from_raw(image.height(), image.width(), data)
+        .expect("luma transpose buffer size")
 }
 
 /// `image` pasted at (`x`, `y`) on a `width` x `height` canvas of
@@ -7843,10 +9225,218 @@ mod tests {
         }
     }
 
+    /// Pillow 22-bit split-tap resizes equal the per-sample `i64` reference
+    /// across every width-pass road: all three filters; one, three and four
+    /// channels; every output width remainder modulo four (`out_w` from 1
+    /// through 17 and 29 through 33, hitting zero fours, `fours..safe`,
+    /// `safe..out_w`, and `near..fours`); one-row, two-row and odd-height
+    /// frames (kept height and banded height); and scale factors covering
+    /// every group count from one through six, seven and twelve and beyond
+    /// (looping with `G = 0` and empty `fours`), and a downscale past 28:1
+    /// (empty `fours`). On AVX2-capable x86-64 hosts, also invokes
+    /// `WidthPass::Avx2(split).rows::<C>` directly against
+    /// `WidthPass::Portable.rows::<C>` so the AVX2 split-tap pass runs even on
+    /// hosts where `WidthArm::here` selects AVX-512.
+    #[test]
+    fn pillow_split_tap_width_pass_equals_the_i64_reference_across_every_road() {
+        fn check_all<const C: usize>(
+            (in_w, in_h, out_w, out_h): (usize, usize, usize, usize),
+            filter: PilResizeFilter,
+            seed: usize,
+        ) {
+            let data = gradient_of::<C>(in_w, in_h, seed);
+            let actual = resize_pil_bytes::<C>(
+                &data,
+                in_w as u32,
+                in_h as u32,
+                out_w as u32,
+                out_h as u32,
+                filter,
+                KernelQuantization::Pillow,
+            );
+            let expected = per_sample_reference_channels::<C>(
+                &data,
+                in_w,
+                in_h,
+                out_w,
+                out_h,
+                filter,
+                KernelQuantization::Pillow,
+            );
+            assert_same_bytes(
+                &actual,
+                &expected,
+                &format!("C={C} {filter:?} {in_w}x{in_h}->{out_w}x{out_h}"),
+            );
+        }
+
+        // Widths modulo 4 with 1, 2 and 3 rows (odd-only, pairs-only, both),
+        // kept height and resized height.
+        for out_w in [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 29, 30, 31, 32, 33] {
+            for (in_h, out_h) in [(1, 1), (2, 2), (3, 3), (5, 3)] {
+                for filter in [
+                    PilResizeFilter::Bilinear,
+                    PilResizeFilter::Bicubic,
+                    PilResizeFilter::Lanczos,
+                ] {
+                    check_all::<3>((100, in_h, out_w, out_h), filter, out_w * 7 + in_h);
+                }
+                check_all::<4>((100, in_h, out_w, out_h), PilResizeFilter::Bicubic, out_w);
+                check_all::<1>((100, in_h, out_w, out_h), PilResizeFilter::Bicubic, out_w);
+            }
+        }
+
+        // Group counts G = 1..=6, 7, 8, 12, 18, 24 and 40, 4000->336 Lanczos
+        // (18g), empty `fours` (>28:1), narrow source (1 pixel wide), and
+        // upscale past row length.
+        let group_cases = [
+            (1, 3, 7, 3),
+            (37, 3, 61, 3),
+            (160, 3, 101, 3),
+            (250, 3, 101, 3),
+            (350, 3, 101, 3),
+            (450, 3, 101, 3),
+            (550, 3, 101, 3),
+            (650, 3, 101, 3),
+            (750, 3, 103, 3),
+            (1150, 3, 101, 3),
+            (1750, 3, 101, 3),
+            (2350, 3, 101, 3),
+            (3950, 3, 101, 3),
+            (4000, 3, 336, 3),
+            (300, 3, 9, 3),
+            (300, 1, 9, 1),
+            (257, 7, 131, 5),
+        ];
+        for (i, case) in group_cases.into_iter().enumerate() {
+            for filter in [
+                PilResizeFilter::Bilinear,
+                PilResizeFilter::Bicubic,
+                PilResizeFilter::Lanczos,
+            ] {
+                check_all::<3>(case, filter, i * 19 + 5);
+            }
+            check_all::<4>(case, PilResizeFilter::Bicubic, i * 23 + 7);
+            check_all::<1>(case, PilResizeFilter::Bicubic, i * 29 + 11);
+        }
+
+        // On x86-64: verify the exact group counts, the `SPLIT_FOURS_MAX_GROUPS`
+        // table gate (non-empty for G <= 6 within NEAR_STEPS, empty for G > 6
+        // and C == 1), and execute `WidthPass::Avx2(split).rows::<C>` directly
+        // against `WidthPass::Portable` on AVX2-capable hosts (independent of
+        // whether `WidthArm::here` prefers AVX-512).
+        #[cfg(target_arch = "x86_64")]
+        {
+            fn check_avx2_rows<const C: usize>(
+                in_w: usize,
+                rows: usize,
+                out_w: usize,
+                filter: PilResizeFilter,
+                seed: usize,
+            ) -> usize {
+                let kernel = FixedKernel::new(in_w, out_w, filter, KernelQuantization::Pillow);
+                let split = SplitTaps::of_width::<C>(&kernel);
+                assert!(
+                    !split.whole,
+                    "C={C} {filter:?} {in_w}->{out_w} uses split taps"
+                );
+                let groups = split.pairs / 2;
+                if C == 1 {
+                    assert!(split.fours.is_empty(), "C=1 split taps leave fours empty");
+                } else {
+                    assert!(split.hi.is_empty(), "C={C} split taps interleave in lo");
+                    if groups > SPLIT_FOURS_MAX_GROUPS {
+                        assert!(
+                            split.fours.is_empty() && split.fours.capacity() == 0,
+                            "C={C} {filter:?} {in_w}->{out_w} ({groups} groups) skips fours"
+                        );
+                    } else if !four_starts::<C>(&kernel.bounds).is_empty() {
+                        assert_eq!(
+                            split.fours.len(),
+                            out_w / 4,
+                            "C={C} {filter:?} {in_w}->{out_w} ({groups} groups) builds fours"
+                        );
+                    }
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let data = gradient_of::<C>(in_w, rows, seed);
+                    let mut portable = vec![0_u8; rows * out_w * C];
+                    WidthPass::Portable.rows::<C>(
+                        &data,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut portable,
+                        &mut BandScratch::default(),
+                    );
+                    let mut vector = vec![0_u8; rows * out_w * C];
+                    let pass = WidthPass::Avx2(split);
+                    if C != 1 && groups > SPLIT_FOURS_MAX_GROUPS {
+                        let expected_bytes = match &pass {
+                            WidthPass::Avx2(s) => capacity_bytes(&s.lo),
+                            _ => 0,
+                        };
+                        assert_eq!(
+                            pass.heap_bytes(),
+                            expected_bytes,
+                            "C={C} {filter:?} {in_w}->{out_w}: no FourStarts bytes kept"
+                        );
+                    }
+                    pass.rows::<C>(
+                        &data,
+                        &kernel,
+                        in_w,
+                        out_w,
+                        0,
+                        &mut vector,
+                        &mut BandScratch::default(),
+                    );
+                    assert_same_bytes(
+                        &vector,
+                        &portable,
+                        &format!("forced AVX2 C={C} {filter:?} {in_w}x{rows}->{out_w} ({groups}g)"),
+                    );
+                }
+                groups
+            }
+
+            let mut seen_groups = Vec::new();
+            for (i, (in_w, rows, out_w, _)) in group_cases.into_iter().enumerate() {
+                for filter in [
+                    PilResizeFilter::Bilinear,
+                    PilResizeFilter::Bicubic,
+                    PilResizeFilter::Lanczos,
+                ] {
+                    let g = check_avx2_rows::<3>(in_w, rows, out_w, filter, i * 31 + 3);
+                    if filter == PilResizeFilter::Bicubic {
+                        seen_groups.push(g);
+                    }
+                    check_avx2_rows::<4>(in_w, rows, out_w, filter, i * 37 + 5);
+                    check_avx2_rows::<1>(in_w, rows, out_w, filter, i * 41 + 7);
+                }
+            }
+            for out_w in [1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16, 17, 29, 30, 31, 32, 33] {
+                for rows in [1, 2, 3] {
+                    check_avx2_rows::<3>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
+                    check_avx2_rows::<4>(100, rows, out_w, PilResizeFilter::Bicubic, out_w + rows);
+                }
+            }
+            for g in [1, 2, 3, 4, 5, 6, 7, 8, 12, 18, 24, 40] {
+                assert!(
+                    seen_groups.contains(&g),
+                    "group count {g} missing from {seen_groups:?}"
+                );
+            }
+        }
+    }
+
     /// A window of the resample computed alone equals the crop of the whole,
-    /// under both tap quantizations: the LLaVA 1.5 shapes (a 16:9 and a 9:16
-    /// source to a 336 short side, the center crop's window), small windows
-    /// at the edges, an axis kept, both axes kept.
+    /// under both tap quantizations, on each of three calls through the
+    /// process's store (which other tests use at the same time, so the test
+    /// asserts the bytes and not what the store kept): the LLaVA 1.5 shapes
+    /// (a 16:9 and a 9:16 source to a 336 short side, the center crop's
+    /// window), small windows at the edges, an axis kept, both axes kept.
     #[test]
     fn a_window_of_the_resample_equals_the_crop_of_the_whole() {
         let cases = [
@@ -7871,21 +9461,23 @@ mod tests {
                     PilResizeFilter::Bicubic,
                     quantization,
                 );
-                let actual = resize_pil_bytes_window::<3>(
-                    &data,
-                    (in_w as u32, in_h as u32),
-                    (out_w as u32, out_h as u32),
-                    (x as u32, y as u32, w as u32, h as u32),
-                    PilResizeFilter::Bicubic,
-                    quantization,
-                );
-                assert_same_bytes(
-                    &actual,
-                    &crop_bytes::<3>(&whole, out_w, (x, y, w, h)),
-                    &format!(
-                        "{quantization:?} taps, {in_w}x{in_h} -> {out_w}x{out_h}, window {x},{y} {w}x{h}"
-                    ),
-                );
+                for call in 0..3 {
+                    let actual = resize_pil_bytes_window::<3>(
+                        &data,
+                        (in_w as u32, in_h as u32),
+                        (out_w as u32, out_h as u32),
+                        (x as u32, y as u32, w as u32, h as u32),
+                        PilResizeFilter::Bicubic,
+                        quantization,
+                    );
+                    assert_same_bytes(
+                        &actual,
+                        &crop_bytes::<3>(&whole, out_w, (x, y, w, h)),
+                        &format!(
+                            "{quantization:?} taps, {in_w}x{in_h} -> {out_w}x{out_h}, window {x},{y} {w}x{h}, call {call}"
+                        ),
+                    );
+                }
             }
         }
     }
@@ -7935,6 +9527,55 @@ mod tests {
                 );
             } else {
                 assert!(squared.is_none(), "{w}x{h}");
+            }
+        }
+    }
+
+    /// [`squared_resize_serves`] matches [`resize_bicubic_torch_aa_squared`]'s
+    /// `Option` outcome on zero-sized, square, wide, tall, and
+    /// longer-side-equal-to-`out` inputs across both x86-64 and portable
+    /// targets.
+    #[test]
+    fn squared_resize_serves_matches_squared_resize_outcome() {
+        // Pin every clause of `squared_resize_serves` individually so dropping
+        // any single condition fails even when `resize_bicubic_torch_aa_squared`
+        // shares the same predicate.
+        assert!(
+            !squared_resize_serves(4, 4, 8),
+            "square image is not served"
+        );
+        assert!(
+            !squared_resize_serves(8, 4, 8),
+            "wide image whose longer side equals out is not served"
+        );
+        assert!(
+            !squared_resize_serves(4, 8, 8),
+            "tall image whose longer side equals out is not served"
+        );
+        assert!(!squared_resize_serves(0, 4, 8), "zero width is not served");
+        assert!(!squared_resize_serves(4, 0, 8), "zero height is not served");
+        assert!(!squared_resize_serves(4, 8, 0), "zero out is not served");
+        assert_eq!(
+            squared_resize_serves(4, 6, 8),
+            cfg!(target_arch = "x86_64"),
+            "tall non-square positive image is served on x86-64 only"
+        );
+        assert_eq!(
+            squared_resize_serves(6, 4, 8),
+            cfg!(target_arch = "x86_64"),
+            "wide non-square positive image is served on x86-64 only"
+        );
+
+        let background = Rgb([122, 116, 104]);
+        let dims = [0u32, 1, 2, 3, 4, 7, 8];
+        for &w in &dims {
+            for &h in &dims {
+                let rgb = RgbImage::new(w, h);
+                for &out in &dims {
+                    let served = squared_resize_serves(w, h, out);
+                    let actual = resize_bicubic_torch_aa_squared(&rgb, background, out).is_some();
+                    assert_eq!(actual, served, "{w}x{h} -> {out}x{out}");
+                }
             }
         }
     }
@@ -8153,6 +9794,902 @@ mod tests {
         assert!(!WidthPass::runs_avx2_rows());
     }
 
+    /// [`pil_resample_horizontal_into`] into a buffer of `buffers`, the width
+    /// pass built for the call.
+    fn pil_resample_horizontal<const C: usize>(
+        src: &[u8],
+        rows: usize,
+        in_w: usize,
+        out_w: usize,
+        kernel: &FixedKernel,
+        buffers: Buffers,
+    ) -> Vec<u8> {
+        let mut out = buffers.output(rows * out_w * C);
+        let pass = &WidthPass::new::<C>(kernel);
+        pil_resample_horizontal_into::<C>(src, rows, in_w, out_w, (kernel, pass), &mut out);
+        out
+    }
+
+    /// [`pil_resample_both_into`] into a buffer of `buffers`, the width pass
+    /// built for the call.
+    fn pil_resample_both<const C: usize>(
+        src: &[u8],
+        (in_w, in_h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        (width, height): (&FixedKernel, &FixedKernel),
+        band_bytes: usize,
+        buffers: Buffers,
+    ) -> Vec<u8> {
+        let mut out = buffers.output(out_h * out_w * C);
+        let width = (width, &WidthPass::new::<C>(width), height);
+        pil_resample_both_into::<C>(
+            src,
+            (in_w, in_h),
+            (out_w, out_h),
+            width,
+            band_bytes,
+            buffers,
+            &mut out,
+        );
+        out
+    }
+
+    /// The kept set of a key, if the store keeps one.
+    fn kept_set(kept: &KeptKernels, key: &KernelKey) -> Option<Arc<ResampleKernels>> {
+        let state = kept
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let set = state.sets.iter().flatten().find(|set| set.key == *key);
+        set.map(|set| Arc::clone(&set.kernels))
+    }
+
+    /// The keys a store keeps, the most recent first, after checking its
+    /// bounds and that each set's bytes are the bytes it holds.
+    fn kept_keys(kept: &KeptKernels) -> Vec<KernelKey> {
+        let state = kept
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sets: Vec<&KeptSet> = state.sets.iter().flatten().collect();
+        let filled = state.sets.iter().take_while(|set| set.is_some()).count();
+        assert_eq!(
+            filled,
+            sets.len(),
+            "the kept sets fill the slots from the front"
+        );
+        assert!(sets.iter().map(|set| set.bytes).sum::<usize>() <= kept.most_bytes);
+        for set in &sets {
+            assert_eq!(set.bytes, set.kernels.held_bytes());
+        }
+        sets.iter().map(|set| set.key).collect()
+    }
+
+    /// The key of a whole resample of sizes the passes index.
+    fn key_of<const C: usize>(
+        ((in_w, in_h), (out_w, out_h)): ((usize, usize), (usize, usize)),
+        kernel: (PilResizeFilter, KernelQuantization),
+    ) -> KernelKey {
+        let [in_w, in_h, out_w, out_h] = [in_w, in_h, out_w, out_h].map(|side| side as u32);
+        KernelKey::of::<C>(((in_w, in_h), (out_w, out_h)), kernel)
+    }
+
+    /// The bytes of `key`'s resample of `data` over a set built for it alone.
+    fn fresh_resample<const C: usize>(data: &[u8], key: &KernelKey) -> Vec<u8> {
+        let (source, target) = key.sides();
+        let mut out = vec![0_u8; target.0 * target.1 * C];
+        let kernels = ResampleKernels::new::<C>(key);
+        kernels.resample_into::<C>(data, source, target, Buffers::Fresh, &mut out);
+        out
+    }
+
+    /// On a store of the test's own, the first call of a key builds a set for
+    /// itself alone, the second builds and keeps one, the third runs over the
+    /// kept set; every one of them, and three calls through the process's
+    /// store (whose state the test does not read), writes the per-sample
+    /// reference's bytes: each filter, quantization and channel
+    /// count over both axes, one axis and a long window, up and down; and one
+    /// color resample large enough to spread over the pool, which this test
+    /// holds as the pool's own tests do.
+    #[test]
+    fn a_kept_set_of_kernels_resamples_the_bytes_of_a_fresh_one() {
+        fn check<const C: usize>(
+            data: &[u8],
+            (in_w, in_h, out_w, out_h): (usize, usize, usize, usize),
+            kernel: (PilResizeFilter, KernelQuantization),
+            what: &str,
+        ) {
+            let (filter, quantization) = kernel;
+            let expected = per_sample_reference_channels::<C>(
+                data,
+                in_w,
+                in_h,
+                out_w,
+                out_h,
+                filter,
+                quantization,
+            );
+            let kept = KeptKernels::new(KEPT_BYTES);
+            let sizes = ((in_w, in_h), (out_w, out_h));
+            let key = key_of::<C>(sizes, kernel);
+            for (call, buffers) in [
+                Buffers::Fresh,
+                Buffers::Pooled,
+                Buffers::Fresh,
+                Buffers::Pooled,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(
+                    kept_set(&kept, &key).is_some(),
+                    call >= 2,
+                    "{C} channels, {what}: kept before call {call}"
+                );
+                let mut out = vec![0_u8; out_w * out_h * C];
+                kept.resample_into::<C>(
+                    &key_of::<C>(sizes, kernel),
+                    data,
+                    sizes,
+                    buffers,
+                    &mut out,
+                );
+                assert_same_bytes(
+                    &out,
+                    &expected,
+                    &format!("call {call}, {C} channels, {what}"),
+                );
+            }
+            for _ in 0..3 {
+                let (in_w, in_h, out_w, out_h) =
+                    (in_w as u32, in_h as u32, out_w as u32, out_h as u32);
+                let out =
+                    resize_pil_bytes::<C>(data, in_w, in_h, out_w, out_h, filter, quantization);
+                assert_same_bytes(&out, &expected, &format!("process, {C} channels, {what}"));
+            }
+        }
+        use crate::vision::execution::POOL_TESTS;
+        let _serial = POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Both axes up and down, the height alone and the width alone each
+        // down and up, and a window longer than a row of outputs.
+        const CASES: [(usize, usize, usize, usize); 8] = [
+            (37, 23, 64, 32),
+            (33, 17, 7, 5),
+            (31, 23, 31, 17),
+            (31, 17, 31, 23),
+            (31, 23, 19, 23),
+            (19, 23, 31, 23),
+            (64, 5, 9, 5),
+            (300, 4, 97, 4),
+        ];
+        for quantization in [KernelQuantization::Pillow, KernelQuantization::TorchUint8] {
+            for filter in [
+                PilResizeFilter::Bicubic,
+                PilResizeFilter::Lanczos,
+                PilResizeFilter::Bilinear,
+            ] {
+                for (seed, &case) in CASES.iter().enumerate() {
+                    let (in_w, in_h, out_w, out_h) = case;
+                    let what =
+                        format!("{quantization:?} {filter:?}: {in_w}x{in_h} -> {out_w}x{out_h}");
+                    let kernel = (filter, quantization);
+                    check::<3>(&gradient_rgb(in_w, in_h, seed), case, kernel, &what);
+                    check::<4>(&gradient_rgba(in_w, in_h, seed), case, kernel, &what);
+                    check::<1>(&gradient_grey(in_w, in_h, seed), case, kernel, &what);
+                }
+            }
+            // Past the bytes an operation spreads from, its bands share the set.
+            let pooled = (640, 480, 512, 384);
+            assert!(pooled.2 * pooled.3 * 3 >= 1 << 19);
+            let what = format!("{quantization:?} Bicubic: 640x480 -> 512x384");
+            let data = gradient_rgb(pooled.0, pooled.1, 7);
+            check::<3>(
+                &data,
+                pooled,
+                (PilResizeFilter::Bicubic, quantization),
+                &what,
+            );
+        }
+    }
+
+    /// A key holds everything a set is built from: after a set is kept, a
+    /// resample whose key differs from it in exactly one input (the channel
+    /// count, either side of either size, the filter, the quantization; the
+    /// windows are the next test's) gets
+    /// a set of its own, and writes the bytes of a set built for it alone,
+    /// on its first call, its second and its third. The arm is the host's:
+    /// a kept set's width taps are in the layout of its key's arm.
+    #[test]
+    fn a_key_that_differs_in_one_field_gets_the_bytes_of_its_own_kernels() {
+        fn run<const C: usize>(kept: &KeptKernels, key: &KernelKey, seed: usize) {
+            let (source, target) = key.sides();
+            let data = match C {
+                1 => gradient_grey(source.0, source.1, seed),
+                3 => gradient_rgb(source.0, source.1, seed),
+                _ => gradient_rgba(source.0, source.1, seed),
+            };
+            let expected = fresh_resample::<C>(&data, key);
+            for call in 0..3 {
+                let mut out = vec![0_u8; target.0 * target.1 * C];
+                kept.resample_into::<C>(key, &data, (source, target), Buffers::Fresh, &mut out);
+                assert_same_bytes(&out, &expected, &format!("{key:?}, call {call}"));
+            }
+        }
+        let base = KernelKey::of::<3>(
+            ((41, 29), (23, 17)),
+            (PilResizeFilter::Bicubic, KernelQuantization::Pillow),
+        );
+        let mut variants = vec![
+            (
+                KernelKey {
+                    channels: 1,
+                    ..base
+                },
+                1,
+            ),
+            (
+                KernelKey {
+                    channels: 4,
+                    ..base
+                },
+                4,
+            ),
+        ];
+        for key in [
+            KernelKey {
+                source: (42, 29),
+                ..base
+            },
+            KernelKey {
+                source: (41, 30),
+                ..base
+            },
+            // A whole resample's window is its target.
+            KernelKey {
+                target: (24, 17),
+                window: (0, 0, 24, 17),
+                ..base
+            },
+            KernelKey {
+                target: (23, 18),
+                window: (0, 0, 23, 18),
+                ..base
+            },
+            KernelKey {
+                filter: PilResizeFilter::Lanczos,
+                ..base
+            },
+            KernelKey {
+                filter: PilResizeFilter::Bilinear,
+                ..base
+            },
+            KernelKey {
+                quantization: KernelQuantization::TorchUint8,
+                ..base
+            },
+        ] {
+            variants.push((key, 3));
+        }
+        for (seed, (variant, channels)) in variants.into_iter().enumerate() {
+            assert_ne!(variant, base);
+            let kept = KeptKernels::new(KEPT_BYTES);
+            run::<3>(&kept, &base, seed);
+            let first = kept_set(&kept, &base).expect("the base set is kept");
+            match channels {
+                1 => run::<1>(&kept, &variant, seed),
+                4 => run::<4>(&kept, &variant, seed),
+                _ => run::<3>(&kept, &variant, seed),
+            }
+            let other = kept_set(&kept, &variant).expect("the variant's set is kept");
+            assert!(
+                !Arc::ptr_eq(&first, &other),
+                "{variant:?} shares the base's set"
+            );
+            assert_eq!(kept_keys(&kept), [variant, base]);
+            for key in [base, variant] {
+                let set = kept_set(&kept, &key).expect("kept");
+                let arm = match &set.width {
+                    None => key.arm,
+                    Some((_, WidthPass::Portable)) => WidthArm::Portable,
+                    #[cfg(target_arch = "x86_64")]
+                    Some((_, WidthPass::Avx2(_))) => WidthArm::Avx2,
+                    #[cfg(target_arch = "x86_64")]
+                    Some((_, WidthPass::Avx512(_))) => WidthArm::Avx512,
+                };
+                assert_eq!(arm, key.arm, "{key:?}");
+                assert_eq!(key.arm, WidthArm::here());
+            }
+        }
+    }
+
+    /// A window's key holds its four fields: windows of one resample that
+    /// differ in exactly one of them each get a set of their own and write
+    /// the crop of the whole on their first, second and third call.
+    #[test]
+    fn a_window_that_differs_in_one_field_gets_the_bytes_of_its_own_kernels() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::TorchUint8);
+        let sizes = ((41, 29), (23, 17));
+        let data = gradient_rgb(41, 29, 11);
+        let whole = fresh_resample::<3>(&data, &KernelKey::of::<3>(sizes, kernel));
+        let kept = KeptKernels::new(KEPT_BYTES);
+        let windows = [
+            (3, 2, 9, 7),
+            (4, 2, 9, 7),
+            (3, 3, 9, 7),
+            (3, 2, 10, 7),
+            (3, 2, 9, 8),
+        ];
+        for window in windows {
+            let key = KernelKey::of_window::<3>(sizes, window, kernel);
+            let (x, y, w, h) = <[u32; 4]>::from(window).map(|side| side as usize).into();
+            for call in 0..3 {
+                let mut out = vec![0_u8; w * h * 3];
+                kept.resample_into::<3>(&key, &data, ((41, 29), (w, h)), Buffers::Fresh, &mut out);
+                let expected = crop_bytes::<3>(&whole, 23, (x, y, w, h));
+                assert_same_bytes(&out, &expected, &format!("{window:?}, call {call}"));
+            }
+            assert_eq!(kept_keys(&kept)[0], key);
+        }
+        assert_eq!(kept_keys(&kept).len(), KEPT_SETS);
+    }
+
+    /// The kept sets stay within their bounds: sets are kept from the second
+    /// time their key is met, the most recent first, a set used again moved
+    /// to the front, keys met once pushing no kept set out; no more sets
+    /// than the slots and no more heap bytes together than the bound, the
+    /// least recently used giving way; a set past the bytes bound by itself
+    /// never kept and pushing nothing out. The process's store is made with
+    /// the bytes bound [`KEPT_BYTES`]; its state is not read, as other tests
+    /// resize through it at the same time.
+    #[test]
+    fn the_kept_kernels_hold_the_sets_met_again_within_their_bounds() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let meet = |kept: &KeptKernels, width: usize| match kept.find(&key(width)) {
+            Found::Kept(_) => "kept",
+            Found::Again => {
+                kept.keep(
+                    key(width),
+                    &Arc::new(ResampleKernels::new::<3>(&key(width))),
+                );
+                "again"
+            }
+            Found::Not => "not",
+        };
+        let kept = KeptKernels::new(1 << 30);
+        for width in 100..106 {
+            assert_eq!(meet(&kept, width), "not");
+            assert_eq!(meet(&kept, width), "again");
+            assert_eq!(meet(&kept, width), "kept");
+        }
+        let last: Vec<_> = (102..106).rev().map(key).collect();
+        assert_eq!(kept_keys(&kept), last);
+        // The oldest kept set, used again, moves to the front.
+        assert_eq!(meet(&kept, 102), "kept");
+        assert_eq!(kept_keys(&kept)[0], key(102));
+        // Keys met once each, more of them than the slots, push nothing out;
+        // the last of them are still known a second time.
+        for width in 200..210 {
+            assert_eq!(meet(&kept, width), "not");
+        }
+        assert_eq!(kept_keys(&kept).len(), KEPT_SETS);
+        assert_eq!(kept_keys(&kept)[0], key(102));
+        assert_eq!(meet(&kept, 209), "again");
+        assert_eq!(kept_keys(&kept)[0], key(209));
+        assert_eq!(meet(&kept, 200), "not");
+
+        // Room for two sets of this size: a third pushes the oldest out.
+        let one_set = ResampleKernels::new::<3>(&key(100)).held_bytes();
+        let kept = KeptKernels::new(2 * one_set + one_set / 2);
+        for width in [100, 101, 102] {
+            meet(&kept, width);
+            meet(&kept, width);
+        }
+        assert_eq!(kept_keys(&kept), [key(102), key(101)]);
+        // A set past the bytes bound by itself is built and run, never kept,
+        // and pushes nothing out.
+        let large = KernelKey::of::<3>(((2000, 40), (32, 32)), kernel);
+        assert!(ResampleKernels::new::<3>(&large).held_bytes() > kept.most_bytes);
+        for _ in 0..3 {
+            let data = gradient_rgb(2000, 40, 1);
+            let mut out = vec![0_u8; 32 * 32 * 3];
+            kept.resample_into::<3>(&large, &data, large.sides(), Buffers::Fresh, &mut out);
+            assert_same_bytes(&out, &fresh_resample::<3>(&data, &large), "large");
+        }
+        assert_eq!(kept_keys(&kept), [key(102), key(101)]);
+
+        assert_eq!(KEPT_KERNELS.most_bytes, KEPT_BYTES);
+    }
+
+    /// The largest sets: a release class's largest resample fits the bound
+    /// four times over; a set of a 100,000- or 1,000,000-pixel-wide source is
+    /// kept in front, the least recently used sets giving way until the bytes
+    /// fit, or, past the bound by itself (how large a set is depends on the
+    /// width pass's arm), refused, pushing no kept set out.
+    #[test]
+    fn the_largest_sets_are_kept_or_refused_by_their_bytes() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let bytes = |key: &KernelKey| ResampleKernels::new::<3>(key).held_bytes();
+        // The 8k class (7680x4320) to the largest plan of a release processor:
+        // four sets of it fit on every arm, whatever the host runs.
+        let release = KernelKey::of::<3>(((7680, 4320), (3584, 2016)), kernel);
+        for filter in [
+            PilResizeFilter::Bicubic,
+            PilResizeFilter::Lanczos,
+            PilResizeFilter::Bilinear,
+        ] {
+            let release = KernelKey { filter, ..release };
+            for arm in arms() {
+                let set = set_on_arm(&release, arm).held_bytes();
+                assert!(4 * set <= KEPT_BYTES, "{filter:?} on {arm:?}: {set} bytes");
+            }
+        }
+        let widest = KernelKey::of::<3>(((1_000_000, 16), (1_000, 16)), kernel);
+        assert!(bytes(&widest) > KEPT_BYTES);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        for key in [
+            release,
+            KernelKey::of::<3>(((100_000, 16), (1_000, 16)), kernel),
+            KernelKey::of::<3>(((100_000, 16), (1_100, 16)), kernel),
+            release,
+            widest,
+            KernelKey::of::<3>(((200_000, 16), (1_000, 16)), kernel),
+        ] {
+            let before = kept_keys(&kept);
+            kept.shared::<3>(key);
+            let after = kept_keys(&kept);
+            if bytes(&key) <= KEPT_BYTES {
+                assert_eq!(after[0], key);
+                // The sets behind it are the most recent of those before it.
+                assert!(before
+                    .iter()
+                    .filter(|kept| **kept != key)
+                    .take(after.len() - 1)
+                    .eq(&after[1..]));
+            } else {
+                assert_eq!(after, before, "a set past the bound is not kept");
+            }
+        }
+    }
+
+    /// A call that panics while it holds the lock does not turn later calls
+    /// into rebuilds or panics: the poisoned lock is read as it stands and the
+    /// kept set still serves, with the same bytes.
+    #[test]
+    fn a_poisoned_lock_keeps_its_sets() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = KernelKey::of::<3>(((41, 29), (23, 17)), kernel);
+        let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
+        let first = kept.shared::<3>(key);
+        let holder = Arc::clone(&kept);
+        let panicked = std::thread::spawn(move || {
+            let _state = holder.state.lock().unwrap();
+            panic!("a holder panics");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(kept.state.is_poisoned());
+        let Found::Kept(again) = kept.find(&key) else {
+            panic!("the kept set is lost to the poisoned lock");
+        };
+        assert!(Arc::ptr_eq(&first, &again));
+        let data = gradient_rgb(41, 29, 3);
+        let mut out = vec![0_u8; 23 * 17 * 3];
+        kept.resample_into::<3>(&key, &data, key.sides(), Buffers::Fresh, &mut out);
+        assert_same_bytes(&out, &fresh_resample::<3>(&data, &key), "poisoned");
+    }
+
+    /// A call that finds the lock held builds its own set, keeps nothing and
+    /// waits for nothing: while this thread holds a store's lock, another
+    /// thread's three calls of one key (a first, a second and a third
+    /// meeting) each find it held and write a fresh set's bytes, and they
+    /// end while the lock is still held. A call that waited for the lock
+    /// would not end until it is released; the bound only fails such a call
+    /// and never one that tries.
+    #[test]
+    fn a_held_lock_builds_a_set_for_the_call_alone() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = KernelKey::of::<3>(((41, 29), (23, 17)), kernel);
+        let kept = Arc::new(KeptKernels::new(KEPT_BYTES));
+        let data = gradient_rgb(41, 29, 5);
+        let expected = fresh_resample::<3>(&data, &key);
+        use std::{sync::mpsc, time::Duration};
+
+        let held = kept.state.lock().unwrap();
+        let (done, ended) = mpsc::channel();
+        let caller = {
+            let kept = Arc::clone(&kept);
+            std::thread::spawn(move || {
+                let mut found = Vec::new();
+                for _ in 0..3 {
+                    found.push(matches!(kept.find(&key), Found::Not));
+                    let mut out = vec![0_u8; 23 * 17 * 3];
+                    kept.resample_into::<3>(&key, &data, key.sides(), Buffers::Fresh, &mut out);
+                    assert_same_bytes(&out, &expected, "held");
+                }
+                done.send(found).unwrap();
+            })
+        };
+        let found = ended.recv_timeout(Duration::from_secs(60));
+        drop(held);
+        caller.join().unwrap();
+        let found = found.expect("a call waited for the held lock");
+        assert_eq!(found, [true; 3], "a call found the held lock free");
+        assert_eq!(kept_keys(&kept), []);
+    }
+
+    /// The store's lock is free when the kernels are handed over: for 1, 3
+    /// and 4 channels, over a kept set, a set met again (kept by this call)
+    /// and a set met once, the closure `with_kernels` hands the kernels to
+    /// (here the test's own) finds another thread's `try_lock` succeeding and
+    /// that thread's look-up of the kept key finding the kept set, then runs
+    /// `ResampleKernels::resample_into` itself, as the store's entry does,
+    /// and writes a fresh set's bytes.
+    #[test]
+    fn the_lock_is_free_when_the_kernels_are_handed_over() {
+        fn check<const C: usize>(seed: usize) {
+            let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+            let key_of_width = |width| KernelKey::of::<C>(((width, 29), (23, 17)), kernel);
+            let kept = KeptKernels::new(KEPT_BYTES);
+            let image = gradient_of::<C>(43, 29, seed);
+            let kept_key = key_of_width(41);
+            for _ in 0..2 {
+                kept.with_kernels::<C, _>(&kept_key, |_| ());
+            }
+            let kept_kernels = kept_set(&kept, &kept_key).expect("kept");
+            assert!(matches!(kept.find(&key_of_width(43)), Found::Not));
+            for (width, what) in [(41, "kept"), (43, "met again"), (42, "met once")] {
+                let key = key_of_width(width);
+                let data = crop_bytes::<C>(&image, 43, (0, 0, width as usize, 29));
+                let expected = fresh_resample::<C>(&data, &key);
+                let (source, target) = key.sides();
+                let mut out = vec![0_u8; target.0 * target.1 * C];
+                let other = kept.with_kernels::<C, _>(&key, |kernels| {
+                    let other = std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let free = kept.state.try_lock().is_ok();
+                                let found = match kept.find(&kept_key) {
+                                    Found::Kept(set) => Arc::ptr_eq(&set, &kept_kernels),
+                                    Found::Again | Found::Not => false,
+                                };
+                                (free, found)
+                            })
+                            .join()
+                            .unwrap()
+                    });
+                    kernels.resample_into::<C>(&data, source, target, Buffers::Fresh, &mut out);
+                    other
+                });
+                assert_eq!(
+                    other,
+                    (true, true),
+                    "{C} channels, {what}: the lock is free, the kept set found"
+                );
+                assert_same_bytes(&out, &expected, &format!("{C} channels, {what}"));
+            }
+        }
+        check::<1>(9);
+        check::<3>(10);
+        check::<4>(11);
+    }
+
+    /// A gradient of `C` channels.
+    fn gradient_of<const C: usize>(w: usize, h: usize, seed: usize) -> Vec<u8> {
+        match C {
+            1 => gradient_grey(w, h, seed),
+            3 => gradient_rgb(w, h, seed),
+            _ => gradient_rgba(w, h, seed),
+        }
+    }
+
+    /// The arms whose width layouts a set can hold on this target: every
+    /// x86-64 arm, whatever the host runs (the builders are plain code).
+    fn arms() -> Vec<WidthArm> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            vec![WidthArm::Portable, WidthArm::Avx2, WidthArm::Avx512]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            vec![WidthArm::Portable]
+        }
+    }
+
+    /// The 3-channel set of `key` with its width taps in `arm`'s layout.
+    fn set_on_arm(key: &KernelKey, arm: WidthArm) -> ResampleKernels {
+        fn layout(
+            #[cfg_attr(not(target_arch = "x86_64"), expect(unused_variables))] kernel: &FixedKernel,
+            arm: WidthArm,
+        ) -> WidthPass {
+            match arm {
+                WidthArm::Portable => WidthPass::Portable,
+                #[cfg(target_arch = "x86_64")]
+                WidthArm::Avx2 => WidthPass::Avx2(SplitTaps::of_width::<3>(kernel)),
+                #[cfg(target_arch = "x86_64")]
+                WidthArm::Avx512 => WidthPass::Avx512(Avx512Taps::new::<3>(kernel)),
+            }
+        }
+        let mut set = ResampleKernels::new::<3>(key);
+        if let Some((kernel, pass)) = &mut set.width {
+            *pass = layout(kernel, arm);
+        }
+        set
+    }
+
+    /// A set's bytes are the capacity its buffers hold, not their length:
+    /// room reserved past a buffer's length in either kernel's bounds and
+    /// taps, and in the width taps of every layout this target builds (on
+    /// x86-64 the portable, AVX2 and both AVX-512 layouts, whatever the host
+    /// runs), counts element for element.
+    #[test]
+    fn a_set_s_bytes_are_its_buffers_capacity() {
+        fn grow<T>(set: &mut ResampleKernels, values: fn(&mut ResampleKernels) -> &mut Vec<T>) {
+            let before = set.heap_bytes();
+            let room = values(set).capacity();
+            values(set).reserve_exact(room + 64);
+            let added = (values(set).capacity() - room) * size_of::<T>();
+            assert!(added > 0);
+            assert_eq!(
+                set.heap_bytes(),
+                before + added,
+                "{}",
+                std::any::type_name::<T>()
+            );
+        }
+        fn width(set: &mut ResampleKernels) -> &mut FixedKernel {
+            &mut set.width.as_mut().expect("the width changes").0
+        }
+        fn height(set: &mut ResampleKernels) -> &mut FixedKernel {
+            set.height.as_mut().expect("the height changes")
+        }
+        fn pass(set: &mut ResampleKernels) -> &mut WidthPass {
+            &mut set.width.as_mut().expect("the width changes").1
+        }
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        // A short window (the AVX-512 arm groups its outputs) and a long one.
+        let keys = [((41, 29), (23, 17)), ((300, 29), (7, 17))];
+        let mut layouts = Vec::new();
+        for sizes in keys {
+            for arm in arms() {
+                let mut set = set_on_arm(&KernelKey::of::<3>(sizes, kernel), arm);
+                grow(&mut set, |set| &mut width(set).bounds);
+                grow(&mut set, |set| &mut width(set).taps.values);
+                grow(&mut set, |set| &mut width(set).taps.starts);
+                grow(&mut set, |set| &mut height(set).bounds);
+                grow(&mut set, |set| &mut height(set).taps.values);
+                grow(&mut set, |set| &mut height(set).taps.starts);
+                match pass(&mut set) {
+                    WidthPass::Portable => layouts.push("portable"),
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx2(_) => {
+                        fn split(set: &mut ResampleKernels) -> &mut SplitTaps {
+                            let WidthPass::Avx2(split) = pass(set) else {
+                                panic!("the AVX2 layout");
+                            };
+                            split
+                        }
+                        grow(&mut set, |set| &mut split(set).hi);
+                        grow(&mut set, |set| &mut split(set).lo);
+                        grow(&mut set, |set| &mut split(set).wide);
+                        grow(&mut set, |set| &mut split(set).fours);
+                        layouts.push("avx2");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx512(Avx512Taps::Groups(_)) => {
+                        fn groups(set: &mut ResampleKernels) -> &mut GroupTaps {
+                            let WidthPass::Avx512(Avx512Taps::Groups(groups)) = pass(set) else {
+                                panic!("the grouped AVX-512 layout");
+                            };
+                            groups
+                        }
+                        grow(&mut set, |set| &mut groups(set).table);
+                        grow(&mut set, |set| &mut groups(set).steps);
+                        layouts.push("avx512 groups");
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    WidthPass::Avx512(Avx512Taps::Long(_)) => {
+                        fn long(set: &mut ResampleKernels) -> &mut LongTaps {
+                            let WidthPass::Avx512(Avx512Taps::Long(long)) = pass(set) else {
+                                panic!("the long AVX-512 layout");
+                            };
+                            long
+                        }
+                        grow(&mut set, |set| &mut long(set).table);
+                        layouts.push("avx512 long");
+                    }
+                }
+            }
+        }
+        layouts.sort_unstable();
+        layouts.dedup();
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            layouts,
+            ["avx2", "avx512 groups", "avx512 long", "portable"]
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(layouts, ["portable"]);
+    }
+
+    /// A set pushed out of the store is returned to the caller of `keep`,
+    /// which frees it after the lock is released, and is found no more:
+    /// once the caller drops what `keep` returned, the pushed-out set's last
+    /// reference is the test's own. The same for a set pushed out by the
+    /// bytes bound.
+    #[test]
+    fn a_set_pushed_out_is_returned_to_the_caller_and_found_no_more() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let set = |width| Arc::new(ResampleKernels::new::<3>(&key(width)));
+        for (most_bytes, pushing) in [(1 << 30, 104), (0, 102)] {
+            let one_set = set(100).held_bytes();
+            let most_bytes = if most_bytes == 0 {
+                2 * one_set + one_set / 2
+            } else {
+                most_bytes
+            };
+            let kept = KeptKernels::new(most_bytes);
+            let first = set(100);
+            assert!(kept.keep(key(100), &first).iter().all(Option::is_none));
+            for width in 101..pushing {
+                assert!(kept
+                    .keep(key(width), &set(width))
+                    .iter()
+                    .all(Option::is_none));
+            }
+            assert_eq!(Arc::strong_count(&first), 2);
+            let pushed = kept.keep(key(pushing), &set(pushing));
+            let out: Vec<&KeptSet> = pushed.iter().flatten().collect();
+            assert_eq!(out.len(), 1, "one set pushed out by {pushing}");
+            assert_eq!(out[0].key, key(100));
+            assert!(Arc::ptr_eq(&out[0].kernels, &first));
+            assert!(
+                !matches!(kept.find(&key(100)), Found::Kept(_)),
+                "a pushed-out set is found"
+            );
+            drop(pushed);
+            assert_eq!(Arc::strong_count(&first), 1, "a pushed-out set lives on");
+            assert!(!kept_keys(&kept).contains(&key(100)));
+        }
+    }
+
+    /// Through `with_kernels`, which receives the sets `keep` pushes out:
+    /// after a fifth key is kept, the store holds four sets within its bytes,
+    /// the pushed-out key misses, and the pushed-out set's last reference is
+    /// the test's own, so the caller dropped it and put nothing back.
+    #[test]
+    fn a_set_pushed_out_through_the_entry_is_dropped_by_it() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        let meet = |width| kept.with_kernels::<3, _>(&key(width), |_| ());
+        for width in 100..104 {
+            meet(width);
+            meet(width);
+        }
+        let first = kept_set(&kept, &key(100)).expect("kept");
+        meet(104);
+        meet(104);
+        let held = kept_keys(&kept);
+        assert_eq!(held, [104, 103, 102, 101].map(key));
+        let state = kept.state.lock().unwrap();
+        let bytes: usize = state.sets.iter().flatten().map(|kept| kept.bytes).sum();
+        drop(state);
+        assert!(bytes <= KEPT_BYTES);
+        assert!(
+            !matches!(kept.find(&key(100)), Found::Kept(_)),
+            "a pushed-out set is found"
+        );
+        assert_eq!(Arc::strong_count(&first), 1, "a pushed-out set lives on");
+    }
+
+    /// Keeping a key takes exactly that key off the keys met once: of three
+    /// keys met once, the one kept leaves the list, and each of the other two
+    /// is known at its second meeting and kept then.
+    #[test]
+    fn keeping_a_key_takes_only_that_key_off_the_keys_met_once() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        for kept_one in [100, 101, 102] {
+            let kept = KeptKernels::new(KEPT_BYTES);
+            for width in [100, 101, 102] {
+                assert!(matches!(kept.find(&key(width)), Found::Not));
+            }
+            drop(kept.keep(
+                key(kept_one),
+                &Arc::new(ResampleKernels::new::<3>(&key(kept_one))),
+            ));
+            let seen = kept.state.lock().unwrap().seen;
+            assert!(
+                !seen.contains(&Some(key(kept_one))),
+                "{kept_one} still met once"
+            );
+            for width in [100, 101, 102]
+                .into_iter()
+                .filter(|width| *width != kept_one)
+            {
+                assert!(seen.contains(&Some(key(width))), "{width} left the list");
+                assert!(
+                    matches!(kept.find(&key(width)), Found::Again),
+                    "{width} treated as new"
+                );
+            }
+        }
+    }
+
+    /// A clip looks at the kept sets alone and never touches the keys met
+    /// once: after four keys met once by single resizes, one clip, or two
+    /// clips in one request (either order), every one of the four is still
+    /// known at its second meeting; and a key met once by a single resize
+    /// and then kept by a clip leaves the keys met once.
+    #[test]
+    fn a_clip_takes_no_slot_of_the_keys_met_once() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let key = |width| key_of::<3>(((width, 40), (32, 32)), kernel);
+        for clips in [&[200][..], &[200, 201], &[201, 200]] {
+            let kept = KeptKernels::new(KEPT_BYTES);
+            for width in [100, 101, 102, 103] {
+                assert!(matches!(kept.find(&key(width)), Found::Not));
+            }
+            for &clip in clips {
+                let set = kept.shared::<3>(key(clip));
+                assert!(Arc::ptr_eq(
+                    &set,
+                    &kept_set(&kept, &key(clip)).expect("kept")
+                ));
+            }
+            for width in [100, 101, 102, 103] {
+                assert!(
+                    matches!(kept.find(&key(width)), Found::Again),
+                    "clips {clips:?}: {width} pushed off the keys met once"
+                );
+            }
+        }
+        let kept = KeptKernels::new(KEPT_BYTES);
+        for width in [100, 101, 102] {
+            assert!(matches!(kept.find(&key(width)), Found::Not));
+        }
+        drop(kept.shared::<3>(key(101)));
+        let seen = kept.state.lock().unwrap().seen;
+        assert_eq!(seen, [Some(key(102)), Some(key(100)), None, None]);
+    }
+
+    /// A kept set is charged its buffers and the allocation that holds it:
+    /// a height-only set whose buffers take exactly the bound (1x1048568 to
+    /// 1x1) is refused, and a store bounded by exactly a set's charge keeps
+    /// that set.
+    #[test]
+    fn a_set_is_charged_its_buffers_and_its_own_allocation() {
+        let kernel = (PilResizeFilter::Bicubic, KernelQuantization::Pillow);
+        let block = size_of::<(AtomicUsize, AtomicUsize, ResampleKernels)>();
+        assert!(block > size_of::<ResampleKernels>());
+        let tall = key_of::<3>(((1, 1_048_568), (1, 1)), kernel);
+        let set = Arc::new(ResampleKernels::new::<3>(&tall));
+        if cfg!(target_pointer_width = "64") {
+            assert_eq!(set.heap_bytes(), KEPT_BYTES);
+        }
+        assert_eq!(set.held_bytes(), set.heap_bytes() + block);
+        let kept = KeptKernels::new(KEPT_BYTES);
+        assert!(kept.keep(tall, &set).iter().all(Option::is_none));
+        assert_eq!(
+            kept_keys(&kept),
+            [],
+            "a set past the bound with its block is kept"
+        );
+        let small = key_of::<3>(((100, 40), (32, 32)), kernel);
+        let set = Arc::new(ResampleKernels::new::<3>(&small));
+        let exact = KeptKernels::new(set.held_bytes());
+        drop(exact.keep(small, &set));
+        assert_eq!(
+            kept_keys(&exact),
+            [small],
+            "a set of exactly the bound is refused"
+        );
+    }
+
     /// The banded passes write the per-sample reference's bytes whatever the
     /// band budget: one output row per band (every band carries most of its
     /// rows from the one before), a few rows, the shipped budget and one
@@ -8191,8 +10728,7 @@ mod tests {
                     data,
                     (in_w, in_h),
                     (out_w, out_h),
-                    &width,
-                    &height,
+                    (&width, &height),
                     band_bytes,
                     Buffers::Fresh,
                 );
@@ -8206,8 +10742,7 @@ mod tests {
                     data,
                     (in_w, in_h),
                     (out_w, out_h),
-                    &width,
-                    &height,
+                    (&width, &height),
                     band_bytes,
                     Buffers::Pooled,
                 );
@@ -8478,15 +11013,22 @@ mod tests {
         }
         let grey = SplitTaps::of_width::<1>(&torch);
         assert!(grey.whole && grey.pairs.is_multiple_of(8));
-        // Pillow's 22-bit taps do not fit a lane: the split stands.
+        // Pillow's 22-bit taps do not fit a lane: the split stands, separate
+        // for one channel and interleaved `[hi, lo]` in `lo` for three or four.
         let pillow = FixedKernel::new(
             1024,
             336,
             PilResizeFilter::Bilinear,
             KernelQuantization::Pillow,
         );
-        let split = SplitTaps::of_width::<3>(&pillow);
-        assert!(!split.whole && split.hi.len() == split.lo.len());
+        let split_grey = SplitTaps::of_width::<1>(&pillow);
+        assert!(!split_grey.whole && split_grey.hi.len() == split_grey.lo.len());
+        let split_rgb = SplitTaps::of_width::<3>(&pillow);
+        assert!(
+            !split_rgb.whole
+                && split_rgb.hi.is_empty()
+                && split_rgb.lo.len() == 2 * 336 * split_rgb.pairs
+        );
     }
 
     /// Whole taps lie a second time for two outputs a vector: each output's
@@ -8525,10 +11067,11 @@ mod tests {
         assert!(SplitTaps::of_width::<3>(&pillow).wide.is_empty());
     }
 
-    /// Every four outputs of a width pass over whole taps stand with the
-    /// first byte they read and the distance of the other three windows
-    /// from it; a pass whose windows lie further apart than a byte counts
-    /// holds none, so its kernel tests every window by itself.
+    /// Every four outputs of a width pass over whole taps (or split taps over
+    /// three or four channels) stand with the first byte they read and the
+    /// distance of the other three windows from it; a pass whose windows lie
+    /// further apart than a byte counts holds none, so its kernel tests every
+    /// window by itself.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn pil_fours_start_within_a_byte_of_their_first() {
@@ -10766,6 +13309,410 @@ mod tests {
                 ClipBicubic::torch_aa(2, source, target).is_none(),
                 "{source:?}"
             );
+        }
+    }
+
+    /// Independent `i64` reference for one band of the vertical resample: exact
+    /// fixed-point multiply-accumulate `(half + sum(src * tap)) >> precision`
+    /// clamped to `0..=255` for every output row and column byte.
+    fn reference_v_band_i64(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        row_len: usize,
+        y0: usize,
+        out_rows: usize,
+    ) -> Vec<u8> {
+        let half = i64::from(kernel.half());
+        let shift = kernel.precision;
+        let mut out = vec![0_u8; out_rows * row_len];
+        for i in 0..out_rows {
+            let (start, n) = kernel.bounds[y0 + i];
+            let start = start - first_row;
+            let taps = &kernel.taps[y0 + i];
+            let dst = &mut out[i * row_len..(i + 1) * row_len];
+            for col in 0..row_len {
+                let mut sum = half;
+                for (k, &tap) in taps.iter().take(n).enumerate() {
+                    sum += i64::from(src[(start + k) * row_len + col]) * i64::from(tap);
+                }
+                dst[col] = (sum >> shift).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// Direct parity of the height pass (`HeightPass::new()` and, when AVX2 is
+    /// detected, explicit `HeightPass::Avx2` so AVX-512 hosts still test
+    /// `avx2::v_band`: `v_band_narrow`, `v_row_const::<WHOLE, 1..=4>`,
+    /// `v_two_rows_4tap_same`, `v_row_general::<WHOLE>`, and `v_row_tail`)
+    /// against the `i64` reference across every filter, quantization, tap count
+    /// from 1 through 160+ (upscales, 1:1, downscales 1.01:1 to 40:1, odd and
+    /// even tap counts, threshold `n = 8` vs `n = 9`), heights 1..=257, widths
+    /// 1..=65 and 1025 bytes, 1/3/4 channels, whole and split bands.
+    #[test]
+    fn height_pass_equals_the_i64_reference_across_every_shape_and_band() {
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
+        let mut passes = vec![HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        let pattern = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(seed * 13 + 7)) ^ (i >> 3)) as u8)
+                .collect()
+        };
+
+        // 1. Every filter x quantization x tap count (1..=40+ ratio) x border widths.
+        let filters = [
+            PilResizeFilter::Bilinear,
+            PilResizeFilter::Bicubic,
+            PilResizeFilter::Lanczos,
+        ];
+        let quants = [KernelQuantization::Pillow, KernelQuantization::TorchUint8];
+        let height_pairs: &[(usize, usize)] = &[
+            (1, 1),     // 1 tap
+            (2, 5),     // upscale (DIFF=0 same-4-row pairs)
+            (4, 16),    // strong upscale (many DIFF=0 pairs)
+            (17, 33),   // upscale non-multiple height
+            (32, 32),   // 1:1
+            (33, 31),   // slight downscale (1.06:1)
+            (45, 32),   // ~1.4:1 (5-6 taps)
+            (64, 32),   // 2:1 (7-8 taps: P=4, just under general threshold)
+            (73, 32),   // 2.28:1 (9-10 taps: P=5, just over general threshold)
+            (100, 32),  // 3.1:1 (odd/even general pairs)
+            (160, 20),  // 8:1
+            (320, 16),  // 20:1
+            (400, 10),  // 40:1 (up to 160+ taps)
+            (257, 131), // tall odd height
+            (5, 1),     // out_h = 1
+            (5, 2),     // out_h = 2
+            (7, 3),     // out_h = 3
+            (9, 4),     // out_h = 4
+            (11, 5),    // out_h = 5
+        ];
+        let widths = [1_usize, 2, 31, 32, 33, 63, 64, 65];
+        for &quant in &quants {
+            for &filter in &filters {
+                for &(in_h, out_h) in height_pairs {
+                    let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                    for &row_len in &widths {
+                        let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
+                        let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
+                        for &pass in &passes {
+                            let mut got = vec![0xA5_u8; out_h * row_len];
+                            pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                            assert_eq!(
+                                got, expected,
+                                "whole band mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Split bands (`first_row > 0`, `y0 > 0`) and wide rows (1025 bytes) across 1, 3, 4 channels.
+        for &quant in &quants {
+            for &filter in &filters {
+                for &(in_h, out_h) in &[(13, 33), (64, 32), (73, 32), (240, 19)] {
+                    let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                    for row_len in [32_usize, 33, 65, 1025] {
+                        let src = pattern(in_h * row_len, in_h + row_len);
+                        let mut y0 = 0;
+                        let step = (out_h / 3).max(1);
+                        while y0 < out_h {
+                            let band_rows = step.min(out_h - y0);
+                            let first_row = kernel.bounds[y0].0;
+                            let last_row = (y0..y0 + band_rows)
+                                .map(|y| kernel.bounds[y].0 + kernel.bounds[y].1)
+                                .max()
+                                .unwrap();
+                            let src_band = &src[first_row * row_len..last_row * row_len];
+                            let expected = reference_v_band_i64(
+                                src_band, first_row, &kernel, row_len, y0, band_rows,
+                            );
+                            for &pass in &passes {
+                                let mut got = vec![0x5A_u8; band_rows * row_len];
+                                pass.rows(src_band, first_row, &kernel, row_len, y0, &mut got);
+                                assert_eq!(
+                                    got, expected,
+                                    "split band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                                );
+                            }
+                            y0 += band_rows;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Full vertical-only resamples for 1, 3, and 4 channels against the i64 reference.
+        for &(in_h, out_h) in &[(8, 17), (64, 32), (75, 31)] {
+            let kernel = FixedKernel::new(
+                in_h,
+                out_h,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            for w in [1_usize, 11, 22, 65] {
+                let s1 = pattern(in_h * w, w + 1);
+                assert_eq!(
+                    pil_resample_vertical::<1>(&s1, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s1, 0, &kernel, w, 0, out_h)
+                );
+                let s3 = pattern(in_h * w * 3, w + 3);
+                assert_eq!(
+                    pil_resample_vertical::<3>(&s3, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s3, 0, &kernel, w * 3, 0, out_h)
+                );
+                let s4 = pattern(in_h * w * 4, w + 4);
+                assert_eq!(
+                    pil_resample_vertical::<4>(&s4, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s4, 0, &kernel, w * 4, 0, out_h)
+                );
+            }
+        }
+    }
+
+    /// Every narrow row length from 1 to 70 bytes matches the `i64` reference
+    /// across tap-pair counts 1, 2, 3, 4, 5, 6, and 8, whole and split taps,
+    /// one row, many rows, and a one-row band, exercising both host dispatch
+    /// and explicit `HeightPass::Avx2` when AVX2 is detected.
+    #[test]
+    fn height_pass_narrow_rows_1_to_70_bytes_equal_the_i64_reference() {
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
+        let mut passes = vec![HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        let pattern = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(41).wrapping_add(seed * 19 + 3)) ^ (i >> 2)) as u8)
+                .collect()
+        };
+        // Shapes hitting P = 1, 2, 3, 4, 5, 6, 8 (many rows) plus out_h = 1.
+        let shapes: &[(usize, usize, PilResizeFilter)] = &[
+            (16, 32, PilResizeFilter::Bilinear), // P=1
+            (16, 32, PilResizeFilter::Bicubic),  // P=2 (DIFF=0 same-4-row pairs)
+            (30, 20, PilResizeFilter::Bicubic),  // P=3
+            (40, 20, PilResizeFilter::Bicubic),  // P=4
+            (50, 20, PilResizeFilter::Bicubic),  // P=5
+            (60, 20, PilResizeFilter::Bicubic),  // P=6
+            (80, 20, PilResizeFilter::Bicubic),  // P=8
+            (8, 1, PilResizeFilter::Bicubic),    // 1 row (P=4)
+            (12, 1, PilResizeFilter::Bicubic),   // 1 row (P=6)
+        ];
+        for quant in [KernelQuantization::TorchUint8, KernelQuantization::Pillow] {
+            for &(in_h, out_h, filter) in shapes {
+                let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                for row_len in 1..=70_usize {
+                    let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
+                    let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
+                    for &pass in &passes {
+                        let mut got = vec![0xA5_u8; out_h * row_len];
+                        pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                        assert_eq!(
+                            got, expected,
+                            "narrow mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                        );
+                        // One-row band at a non-zero output row (`y0 > 0`, `first_row > 0`).
+                        if out_h > 1 {
+                            let y0 = out_h / 2;
+                            let (first_row, n) = kernel.bounds[y0];
+                            let sub = &src[first_row * row_len..(first_row + n) * row_len];
+                            let expected_one =
+                                reference_v_band_i64(sub, first_row, &kernel, row_len, y0, 1);
+                            let mut got_one = vec![0x5A_u8; row_len];
+                            pass.rows(sub, first_row, &kernel, row_len, y0, &mut got_one);
+                            assert_eq!(
+                                got_one, expected_one,
+                                "1-row band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-height / zero-tap windows (such as 22x0 -> 22x1 RGB through the
+    /// Pillow resize entries and `HeightPass::Avx2` directly) overwrite every
+    /// destination byte with `kernel.clip8(kernel.half())`, leaving no stale
+    /// marker bytes behind.
+    #[test]
+    fn height_pass_zero_tap_window_writes_every_byte_like_reference() {
+        // The AVX-512 height pass (not changed here) takes a window's last row
+        // as `start + n - 1` with no test for an empty window, which overflows
+        // in a debug build: the native entries are left out on a host that
+        // takes it.
+        #[cfg(target_arch = "x86_64")]
+        let native_takes_empty_windows = !avx512::detected();
+        #[cfg(not(target_arch = "x86_64"))]
+        let native_takes_empty_windows = true;
+
+        let mut passes = vec![HeightPass::Portable];
+        if native_takes_empty_windows {
+            let empty = DynamicImage::new_rgb8(22, 0);
+            let mut out = vec![0xA5_u8; 22 * 3];
+            resize_bilinear_pil_pooled_into(&empty, 22, 1, &mut out);
+            assert_eq!(out, vec![0_u8; 66]);
+            assert_eq!(
+                resize_bilinear_pil(&empty, 22, 1).into_bytes(),
+                vec![0_u8; 66]
+            );
+            assert_eq!(
+                resize_bicubic_pil(&empty, 22, 1).into_bytes(),
+                vec![0_u8; 66]
+            );
+            assert_eq!(
+                resize_lanczos_pil(&empty, 22, 1).into_bytes(),
+                vec![0_u8; 66]
+            );
+            passes.push(HeightPass::new());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        for quant in [KernelQuantization::Pillow, KernelQuantization::TorchUint8] {
+            let kernel = FixedKernel::new(0, 1, PilResizeFilter::Bilinear, quant);
+            let want = vec![kernel.clip8(kernel.half()); 66];
+            for &pass in &passes {
+                let mut dst = vec![0xA5_u8; 66];
+                pass.rows(&[], 0, &kernel, 66, 0, &mut dst);
+                assert_eq!(dst, want, "zero-tap mismatch quant={quant:?}");
+            }
+        }
+    }
+
+    /// Isolated pool reuse with a dirty (`0xA5`-filled) kept buffer of the
+    /// target's size class verifies address reuse and full-buffer overwrite
+    /// across every height-pass road, alongside 8- and 32-thread concurrency.
+    #[test]
+    fn height_pass_reuses_pooled_4k_buffer_and_matches_under_8_and_32_threads() {
+        let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
+            (0..w * h * 3)
+                .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)).wrapping_add(seed)) as u8)
+                .collect()
+        };
+        // Seed an isolated pool with a dirty buffer of the target class, then
+        // run `Buffers::Pooled` vertical resizes across every road (`DIFF=0`,
+        // `P=2`, `P=4`, `P>=5`, narrow `32..63` B, and zero-tap `22x0->22x1`),
+        // asserting both pointer reuse and exact equality with the i64 ref.
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let pooled_cases: &[(usize, usize, usize, PilResizeFilter, KernelQuantization)] = &[
+            (
+                64,
+                16,
+                64,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            ), // DIFF=0
+            (
+                65,
+                64,
+                32,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            ), // P=4
+            (
+                65,
+                100,
+                32,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::Pillow,
+            ), // P>=5 split
+            (
+                16,
+                40,
+                20,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::Pillow,
+            ), // 48B narrow
+            (
+                22,
+                0,
+                1,
+                PilResizeFilter::Bilinear,
+                KernelQuantization::Pillow,
+            ), // 0 taps
+        ];
+        // The AVX-512 height pass (not changed here) takes a window's last row
+        // as `start + n - 1` with no test for an empty window, which overflows
+        // in a debug build: that case is left out on a host that takes it.
+        #[cfg(target_arch = "x86_64")]
+        let native_takes_empty_windows = !avx512::detected();
+        #[cfg(not(target_arch = "x86_64"))]
+        let native_takes_empty_windows = true;
+        buffer_pool::with_pool(&MINE, || {
+            for &(w, in_h, out_h, filter, quant) in pooled_cases {
+                if in_h == 0 && !native_takes_empty_windows {
+                    continue;
+                }
+                let len = w * out_h * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xA5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                let src = make_rgb(w, in_h, w ^ in_h ^ out_h);
+                let expected = reference_v_band_i64(&src, 0, &kernel, w * 3, 0, out_h);
+                let got = pil_resample_vertical::<3>(&src, out_h, w, &kernel, Buffers::Pooled);
+                assert_eq!(
+                    got.as_ptr(),
+                    addr,
+                    "pooled output did not reuse dirty buffer for {w}x{in_h}->{out_h}"
+                );
+                assert_eq!(
+                    got, expected,
+                    "pooled output mismatch for {w}x{in_h}->{out_h}"
+                );
+                buffer_pool::recycle(got);
+            }
+        });
+
+        let cases: &[(u32, u32, u32, u32)] = &[
+            (16, 16, 64, 64),    // upscale (DIFF=0)
+            (96, 108, 96, 112),  // height-only near-1:1 (P=2)
+            (65, 64, 65, 32),    // height-only 2:1 (P=4)
+            (65, 100, 65, 32),   // height-only 3.1:1 (P>=5 general)
+            (129, 257, 129, 31), // height-only 8.3:1 (P>=16 general)
+        ];
+        let expected: Vec<Vec<u8>> = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, &(iw, ih, ow, oh))| {
+                let raw = make_rgb(iw as usize, ih as usize, idx + 7);
+                resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                    .expect("expected")
+                    .into_raw()
+            })
+            .collect();
+
+        for threads in [8_usize, 32] {
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let expected = &expected;
+                    s.spawn(move || {
+                        let idx = t % cases.len();
+                        let (iw, ih, ow, oh) = cases[idx];
+                        let raw = make_rgb(iw as usize, ih as usize, idx + 7);
+                        let got = resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                            .expect("threaded")
+                            .into_raw();
+                        assert_eq!(got, expected[idx], "thread {t} mismatch on case {idx}");
+                    });
+                }
+            });
         }
     }
 

@@ -1785,7 +1785,7 @@ pub(crate) enum ShedOver {
     /// pair with a decode of the pool none stands as it is, its limit
     /// aside, and they are wholly over their thresholds. A prefill that
     /// pairs with no decode is no part of that list: the gateway's own
-    /// selection holds no such prefill ([`vetoed::pairs_in`]).
+    /// selection holds no such prefill ([`vetoed::paired`]).
     Prefills,
     /// A pair's decodes, beside a prefill that pairs with a decode of the
     /// pool and stands: the whole decode list at the request's places is
@@ -2003,9 +2003,10 @@ impl WholeRows {
     /// place and its count. The word outlives the decisions it was said
     /// for: it stands until the next borrow of the thread's buffers, which
     /// takes it back before it hands out the scratch
-    /// (`Scratch::no_whole`). So a pass reads only a word its own front
-    /// said on the borrow the pass runs on, behind the write of the rows
-    /// it names, and that front holds those rows shared until its
+    /// (`Scratch::no_whole`, `Scratch::no_whole_sides`). So a pass reads
+    /// only a word its own front said on the borrow the pass runs on,
+    /// behind the write of the rows it names, and that front holds those
+    /// rows shared until its
     /// decisions are answered: a slice at the word's place and of its
     /// count is those very rows, as they were written. The count is
     /// compared first: a word of no rows, which is every word under a
@@ -2159,6 +2160,29 @@ impl Buffers {
     #[inline(always)]
     fn kept_all(&self, rows: usize) -> bool {
         self.kept.len() == rows
+    }
+
+    /// [`turn_whole`] for a pair's side, whose targets stand in the room its
+    /// run lends ([`score_side`]): `set` is the list's key. Out of line, so
+    /// each side's run holds one call of it and no second copy of
+    /// [`score_and`].
+    #[inline(never)]
+    fn score_turned(
+        &mut self,
+        profile: &Profile,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        targets: &mut Targets,
+        set: u64,
+    ) {
+        score_and(
+            profile,
+            facts,
+            candidates,
+            self,
+            targets,
+            turn_by_key(profile, facts, candidates, set),
+        );
     }
 
     /// Whether `row` is kept.
@@ -2873,6 +2897,21 @@ impl Scratch {
         self.single.say_whole(rows, key);
     }
 
+    /// [`Self::whole`] for a pair's prefill side, whose run takes these
+    /// buffers ([`run_pair_side`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn whole_prefills(&mut self, rows: &[Candidate], key: u64) {
+        self.single.say_whole(rows, key);
+    }
+
+    /// [`Self::whole`] for a pair's decode side ([`run_profile_joined`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn whole_decodes(&mut self, rows: &[Candidate], key: u64) {
+        self.decode.say_whole(rows, key);
+    }
+
     /// States, a side of a pair, whether a pick made with this scratch
     /// from here on for a pair's own side takes no turn of the rows it
     /// kept, where the side's stages decide it ([`stages_turnless`]): the
@@ -2912,12 +2951,22 @@ impl Scratch {
         self.found.is_some()
     }
 
-    /// Takes back the word of [`Self::whole`] by its count alone: a word of
-    /// no rows is read for no slice ([`WholeRows::of`]).
+    /// Takes back the word of [`Self::whole`] by its count alone: a word
+    /// of no rows is read for no slice ([`WholeRows::of`]).
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn no_whole(&mut self) {
         self.single.no_whole();
+    }
+
+    /// [`Self::no_whole`] and the word of a pair's decode side
+    /// ([`Self::whole_decodes`]): the borrows that run a pair's sides. A
+    /// single request's borrow states no decode word.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn no_whole_sides(&mut self) {
+        self.single.no_whole();
+        self.decode.no_whole();
     }
 
     /// The list the last pair's decision or encode decision made with
@@ -3069,8 +3118,9 @@ fn combine(
 /// Alternates follow a pick and never stand in for one: a picker that pushes
 /// no target has declined, and no survivor it passed over is appended. On
 /// return the compared set leads `buf.kept` and the buffers hold its scores
-/// ([`Buffers::scores`]).
-fn score_and_pick(
+/// ([`Buffers::scores`]). Speculative pairs rotate a separate set, even
+/// when a veto was lifted, so they never spend a live turn.
+fn score_and_pick<const TURNLESS: bool>(
     profile: &Profile,
     facts: &RequestFacts<'_>,
     candidates: &[Candidate],
@@ -3084,18 +3134,24 @@ fn score_and_pick(
         buf,
         targets,
         |kept, scores, band, targets| {
-            profile
-                .picker
-                .pick(facts, candidates, kept, scores, band, targets);
+            let picker = &profile.picker;
+            if TURNLESS {
+                let set = RoundRobin::set_key(candidates, kept);
+                let set = RoundRobin::key_with(set, TURNLESS_NAME);
+                let turn = picker.pick_among(set, kept.len());
+                push_turn(candidates, kept, turn, targets);
+            } else {
+                picker.pick(facts, candidates, kept, scores, band, targets);
+            }
         },
     );
 }
 
 /// [`score_and_pick`] with its pick step handed in: `pick` is given the
 /// compared set, its scores and the profile's band, and pushes the targets
-/// the picker's `pick` would. Inlined into each of its two callers, so the
+/// the picker's `pick` would. Inlined into each of its callers, so the
 /// pass of a profile's own `pick` holds no test of the other
-/// ([`turn_whole`]).
+/// ([`turn_by_key`]).
 #[inline(always)]
 fn score_and(
     profile: &Profile,
@@ -3514,7 +3570,9 @@ fn run_ranked(
     let profile = &engine.profiles[usize::from(index)];
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
-        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
     }
     rank_survivors(engine, index, facts, pool, candidates, buf)
 }
@@ -3728,8 +3786,8 @@ fn filter(
 
 /// The single plan's opening for a request a sessions rule pins or places:
 /// the profile's filters over the set's whole pool, the survivors left in
-/// `buf.kept`. `Some` is the plan's answer when a filter leaves nobody
-/// ([`single_emptied`]).
+/// `buf.kept`. `Some` answers a pass left with nobody: the shed, or the
+/// engine's pick among rows the all-vetoed rule kept ([`vetoed::steered`]).
 fn single_survivors(
     profile: &Profile,
     index: u16,
@@ -3740,38 +3798,41 @@ fn single_survivors(
     buf: &mut Buffers,
 ) -> Option<Decision> {
     let emptied_by = filter(profile, facts, cx, buf, set)?;
+    let rows = set.candidates;
+    if !buf.is_empty() {
+        return Some(vetoed::steered(None, index, facts, pool, rows, buf, None));
+    }
     Some(single_emptied(
-        index,
-        facts,
-        pool,
-        set.candidates,
-        emptied_by,
-        buf,
+        profile, index, facts, pool, rows, emptied_by, buf, None,
     ))
 }
 
 /// What the single plan decides over a pool its filter half emptied: the
-/// shed that names the stage, or the all-vetoed rule's pick where the rule
-/// left the rows it kept in `buf.kept` ([`vetoed::steered`]). Every path of
-/// the plan ends here when a stage leaves nobody, a plain request
-/// ([`run_single`]) and the two a sessions rule or an assignment places
-/// ([`single_survivors`]), and so does a side of a pair ([`run_side`]):
-/// what a plan asks of an emptied pool has this one home.
+/// shed that names the stage, or the pick under `profile` among the rows
+/// the all-vetoed rule kept in `buf.kept` ([`vetoed::steered`]). A plain
+/// request ([`run_single`]), a side of a pair ([`run_side`]) and a request
+/// of a sessions rule that kept no row ([`single_survivors`]) end here.
 ///
 /// Cold and out of line, its arguments in the order the shed takes them: a
 /// pass that keeps a row sets up nothing for this call.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the shed's arguments, then the decode a pair's decision named"
+)]
 fn single_emptied(
+    profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
     candidates: &[Candidate],
     emptied_by: &'static str,
     buf: &mut Buffers,
+    first: Option<(WorkerId, u16)>,
 ) -> Decision {
     if !buf.is_empty() {
-        return vetoed::steered(index, facts, pool, candidates, buf);
+        return vetoed::steered(Some(profile), index, facts, pool, candidates, buf, first);
     }
     shed(
         reason_of(emptied_by),
@@ -4162,7 +4223,7 @@ fn pick_survivors(
     targets: &mut Targets,
 ) {
     if !first.is_some_and(|first| keep_first(candidates, buf, first, targets)) {
-        score_and_pick(profile, facts, candidates, buf, targets);
+        score_and_pick::<false>(profile, facts, candidates, buf, targets);
     } else if !profile.scorers.is_empty() {
         // A kept decode spares the picker's turn alone: the scorers read
         // the survivors as ahead of a pick, and the trace holds their scores.
@@ -4183,10 +4244,15 @@ fn pick_survivors(
 /// writes no trace and no pass over the scores runs for one: the pick
 /// holds the trace it was made with, which names no profile. A shed is
 /// traced whatever the word: a side's shed is the pair's own answer.
+///
+/// `turns` says the profile's picker is the crate's own rotation
+/// ([`TURNS_ITS_SET`]). With no `first`, where its front said the key of
+/// these very rows ([`WholeRows`]) and every row passed, the turn is taken
+/// by that key.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the scoring half's inputs, the decode a pair's first decision named and the room"
+    reason = "the scoring half's inputs, the first decode, whether it turns a set and the room"
 )]
 fn score_side<const TOP: bool>(
     profile: &Profile,
@@ -4196,6 +4262,7 @@ fn score_side<const TOP: bool>(
     candidates: &[Candidate],
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
+    turns: bool,
     room: &mut Decision,
 ) {
     *room = Decision::Pick(Pick {
@@ -4207,7 +4274,13 @@ fn score_side<const TOP: bool>(
     let Decision::Pick(pick) = room else {
         return;
     };
-    pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets);
+    let turned = buf
+        .whole_of(candidates)
+        .filter(|_| turns && first.is_none() && buf.kept_all(candidates.len()));
+    match turned {
+        Some(whole) => buf.score_turned(profile, facts, candidates, &mut pick.targets, whole.key),
+        None => pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets),
+    }
     // The trace counts every survivor of the filters; its top rows are of
     // the compared set, which leads the survivors and alone holds scores.
     if pick.targets.is_empty() {
@@ -4219,6 +4292,34 @@ fn score_side<const TOP: bool>(
         // In line: the trace's fields are written where the pick stands.
         // Answered by a call, the trace was copied into the pick.
         pick.trace = trace_by::<false>(index, facts, pool, candidates, &buf.kept, buf.traced());
+    }
+}
+
+/// The pick [`score_and`] hands the rows it kept of `candidates`, where
+/// `set` is their list's key: with every row kept, the rotation's turn is
+/// taken by that key, with no read of the rows. A picker that narrowed the
+/// rows is asked for its `pick` as ever. Both whole forms take it
+/// ([`turn_whole`], [`Buffers::score_turned`]).
+#[inline(always)]
+fn turn_by_key<'a>(
+    profile: &'a Profile,
+    facts: &'a RequestFacts<'a>,
+    candidates: &'a [Candidate],
+    set: u64,
+) -> impl FnOnce(&[u32], &[f32], TieBand, &mut Targets) + 'a {
+    move |kept, scores, band, targets| {
+        if kept.len() != candidates.len() {
+            return profile
+                .picker
+                .pick(facts, candidates, kept, scores, band, targets);
+        }
+        debug_assert_eq!(
+            set,
+            RoundRobin::set_key(candidates, kept),
+            "the list's key is the key of every row kept"
+        );
+        let turn = profile.picker.pick_among(set, kept.len());
+        push_turn(candidates, kept, turn, targets);
     }
 }
 
@@ -4253,20 +4354,7 @@ fn turn_whole(
         candidates,
         buf,
         &mut targets,
-        |kept, scores, band, targets| {
-            if kept.len() != candidates.len() {
-                return profile
-                    .picker
-                    .pick(facts, candidates, kept, scores, band, targets);
-            }
-            debug_assert_eq!(
-                set,
-                RoundRobin::set_key(candidates, kept),
-                "the list's key is the key of every row kept"
-            );
-            let turn = profile.picker.pick_among(set, kept.len());
-            push_turn(candidates, kept, turn, targets);
-        },
+        turn_by_key(profile, facts, candidates, set),
     );
     let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
     if targets.is_empty() {
@@ -4408,7 +4496,7 @@ fn run_profile(
     buf: &mut Buffers,
     room: &mut Decision,
 ) {
-    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None, room);
+    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None, false, room);
 }
 
 /// The stage word of a room that no road has written yet ([`undecided`]).
@@ -4462,9 +4550,10 @@ fn run_pair_side(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    turns: bool,
     room: &mut Decision,
 ) {
-    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, room);
+    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 
 /// [`run_pair_side`] for the decode side of a pair's first decision. A pick
@@ -4486,9 +4575,10 @@ fn run_profile_joined(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    turns: bool,
     room: &mut Decision,
 ) {
-    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, room);
+    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 
 /// The body of [`run_profile`], which hands no `first`. A pair's decode
@@ -4539,6 +4629,7 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
+    turns: bool,
     room: &mut Decision,
 ) {
     let candidates = set.candidates;
@@ -4553,13 +4644,19 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
         };
         if let Some(emptied_by) = emptied {
             if OF_A_PAIR {
-                return side_emptied::<TOP>(index, facts, pool, candidates, emptied_by, buf, room);
+                return side_emptied::<TOP>(
+                    profile, index, facts, pool, candidates, emptied_by, buf, room,
+                );
             }
-            *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+            *room = single_emptied(
+                profile, index, facts, pool, candidates, emptied_by, buf, first,
+            );
             return;
         }
     }
-    score_side::<TOP>(profile, index, facts, pool, candidates, buf, first, room);
+    score_side::<TOP>(
+        profile, index, facts, pool, candidates, buf, first, turns, room,
+    );
 }
 
 /// The word that names a member no list holds, folded behind a set's rows
@@ -4591,24 +4688,11 @@ fn filter_side(
     filter(profile, facts, cx, buf, set)
 }
 
-/// The stages of a side under the front's word ([`filter_side`]), and
-/// behind them the scoring half with the word's turn in the place of the
-/// picker's `pick`. That turn is taken of the kept rows' set with one
-/// member more, which no list holds ([`TURNLESS_NAME`]): the rows' own
-/// rotation is not stepped, and such picks turn among themselves. The
-/// word is said of a side under the crate's own rotation alone, by a
-/// front that states every place of the side's list. Its fold's pass
-/// says no under the word ([`fold_side_held`]), so such a side is always
-/// one its stages decide.
-///
-/// It always answers a name. One the stages answer is answered as it is.
-/// Where they kept rows, the targets of the pick wait in the thread's
-/// cell ([`TURNLESS_PICK`]) and the answer is the picker's name, the one a
-/// pick that pushed no target is shed under: the side's home for a name
-/// makes the decision of them ([`side_emptied`]). So the stages' answer
-/// carries the word's pick with no argument more on its way. The name is
-/// read ahead of the cell's write: nothing that a host wrote runs between
-/// that write and the home's read.
+/// A speculative pair states every place and uses the built-in rotation.
+/// Its fold yields to the stages ([`fold_side_held`]). A lifted pass makes
+/// its own pick later. Otherwise the targets wait in [`TURNLESS_PICK`]
+/// for [`side_emptied`], with the picker's name as the stage of a decline.
+/// Read the name first so no host code runs between the write and the read.
 #[cold]
 #[inline(never)]
 fn stages_turnless(
@@ -4623,19 +4707,7 @@ fn stages_turnless(
         return emptied_by;
     }
     let mut targets = Targets::new();
-    score_and(
-        profile,
-        facts,
-        candidates,
-        buf,
-        &mut targets,
-        |kept, _, _, targets| {
-            let set = RoundRobin::set_key(candidates, kept);
-            let set = RoundRobin::key_with(set, TURNLESS_NAME);
-            let turn = profile.picker.pick_among(set, kept.len());
-            push_turn(candidates, kept, turn, targets);
-        },
-    );
+    score_and_pick::<true>(profile, facts, candidates, buf, &mut targets);
     let name = profile.picker.name();
     TURNLESS_PICK.set(Some(targets));
     name
@@ -4658,8 +4730,7 @@ thread_local! {
 /// pick of a side under the front's word waits in the thread's cell
 /// ([`stages_turnless`]), the decision is that pick's, written here by
 /// value as [`turn_whole`] writes a single request's: `emptied_by` is
-/// then the picker's name. Any other name is the emptied side's. Cold
-/// and out of line, its arguments those of [`single_emptied`].
+/// then the picker's name. Any other name is the emptied side's.
 ///
 /// `TOP` is the word of the side's scoring half ([`score_side`]). With
 /// it this end names the pick's best rows, as that half does. Without
@@ -4671,7 +4742,9 @@ thread_local! {
 /// ([`run_side`]).
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "single_emptied's, and the room")]
 fn side_emptied<const TOP: bool>(
+    profile: &Profile,
     index: u16,
     facts: &RequestFacts<'_>,
     pool: &PoolFacts<'_>,
@@ -4681,7 +4754,9 @@ fn side_emptied<const TOP: bool>(
     room: &mut Decision,
 ) {
     let Some(targets) = TURNLESS_PICK.take() else {
-        *room = single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        *room = single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
         return;
     };
     let scores = if TOP || targets.is_empty() {
@@ -5097,8 +5172,8 @@ fn with_lent<'f>(
 /// Under a profile none of whose filters declares the ring need
 /// ([`Filter::needs`]), `lent` is asked between the two halves, behind the
 /// filter half. A set the filters emptied ends where every side's does
-/// ([`single_emptied`]), in the all-vetoed rule's pick or in a shed, and
-/// asks nothing: no stage would read the place. The filter half reads
+/// ([`single_emptied`]): a shed asks nothing, as no stage would read the
+/// place, and the all-vetoed rule's pick is scored on it. The filter half reads
 /// `facts` as they stand, with no ring and no place, and the scoring half
 /// reads them with the ring and the places `lent` answers, where it
 /// answers any. Under a profile with such a filter (`ahead`), `lent` is
@@ -5126,11 +5201,19 @@ fn run_side_lent<'l>(
     let state = || with_lent(facts, lent());
     let stated = if ahead { state() } else { None };
     let shown = stated.as_ref().unwrap_or(facts);
-    if let Some(emptied_by) = filter(profile, shown, cx, buf, set) {
-        return single_emptied(index, shown, pool, candidates, emptied_by, buf);
+    let emptied = filter(profile, shown, cx, buf, set);
+    if let Some(emptied_by) = emptied.filter(|_| buf.is_empty()) {
+        return single_emptied(
+            profile, index, shown, pool, candidates, emptied_by, buf, None,
+        );
     }
     let stated = if ahead { stated } else { state() };
     let facts = stated.as_ref().unwrap_or(facts);
+    if let Some(emptied_by) = emptied {
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, first,
+        );
+    }
     score_survivors(profile, index, facts, pool, candidates, buf, first)
 }
 
@@ -5191,7 +5274,9 @@ fn run_single(
 ) -> Decision {
     let candidates = set.candidates;
     if let Some(emptied_by) = filter(profile, facts, cx, buf, set) {
-        return single_emptied(index, facts, pool, candidates, emptied_by, buf);
+        return single_emptied(
+            profile, index, facts, pool, candidates, emptied_by, buf, None,
+        );
     }
     score_survivors(profile, index, facts, pool, candidates, buf, None)
 }
@@ -7661,9 +7746,9 @@ pub struct Engine {
     /// ([`Self::walk`]): where the phase's bit stands, no binding is
     /// passed and no model's text is read.
     every_model: u8,
-    /// A shadow's placing assignment beside each binding, in the same
-    /// order. Empty when no binding names a shadow.
-    shadow_placing: Box<[Option<Assignment>]>,
+    /// Each binding's single shadow assignment and the overload rule its
+    /// shadows would use if promoted. Empty when no binding names a shadow.
+    shadow_rules: Box<[(Option<Assignment>, AllVetoed)]>,
     /// How each binding's shadow reads the rows its live decision was
     /// handed ([`ShadowRows`]), in the same order and as empty.
     shadow_rows: Box<[ShadowRows]>,
@@ -9840,13 +9925,13 @@ impl Engine {
         let shadows = bindings
             .iter()
             .any(|binding| binding.shadow.is_some() || binding.decode_shadow.is_some());
-        let mut shadow_placing = Vec::new();
+        let mut shadow_rules = Vec::new();
         let mut shadow_rows = Vec::new();
         let mut shadow_sides = Vec::new();
         let mut side_apart = Vec::new();
         let mut live = Vec::new();
         if shadows {
-            shadow_placing.reserve_exact(bindings.len());
+            shadow_rules.reserve_exact(bindings.len());
             live.resize(profiles.len(), false);
             for binding in &bindings {
                 for phase in PHASES {
@@ -9927,7 +10012,7 @@ impl Engine {
                         let marks = marks.get(i)?;
                         (!live[i]).then(|| placed_by(declared, marks.by_assignment()))
                     });
-                    shadow_placing.push(placing);
+                    shadow_rules.push((placing, AllVetoed::default()));
                 }
                 // A side of a pair is placed by the rule, or by the
                 // assignment where its picker leaves the placement to one.
@@ -10065,7 +10150,7 @@ impl Engine {
             bindings,
             by_model,
             every_model,
-            shadow_placing: shadow_placing.into_boxed_slice(),
+            shadow_rules: shadow_rules.into_boxed_slice(),
             shadow_rows: shadow_rows.into_boxed_slice(),
             shadow_sides: shadow_sides.into_boxed_slice(),
             side_apart: side_apart.into_boxed_slice(),
@@ -11275,9 +11360,58 @@ impl Engine {
     /// end trues it up and its place needs no lease for one.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_unadmitted(&self) -> bool {
-        !self.sent_credits.is_empty()
+        (!self.sent_credits.is_empty() || self.admitted_reads_sends())
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+    }
+
+    /// Whether an active admission has a load limit that reads sends (such as
+    /// `sent.requests`, `sent.tokens`, `sent.uncached_tokens`, or
+    /// `sent.in_flight`). Report-only load limits do not track sends.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "reads admission state under `in-process`"
+        )
+    )]
+    fn admitted_reads_sends(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        {
+            self.admitted.as_ref().is_some_and(|on| on.reads_sends())
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            false
+        }
+    }
+
+    /// Whether an active admission has a load limit that reads `sent.in_flight`.
+    #[cfg(feature = "in-process")]
+    fn admitted_reads_in_flight(&self) -> bool {
+        self.admitted
+            .as_ref()
+            .is_some_and(|on| on.reads_in_flight())
+    }
+
+    /// Whether a dispatch reaches an admission's send-reading load limits.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "reads dispatch routing under `in-process`"
+        )
+    )]
+    #[inline(always)]
+    pub(super) const fn tells_load_limits(&self) -> bool {
+        #[cfg(feature = "in-process")]
+        {
+            matches!(self.tells, Tells::LoadLimits | Tells::LoadLimitsHolding)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            false
+        }
     }
 
     /// Whether an admission of the document that is on states a limit of
@@ -11317,11 +11451,17 @@ impl Engine {
     /// worker sampled behind them states them. No profile of such a
     /// document writes a time limit of a send: the validation refuses one
     /// where no stage of the profile reads the count.
+    /// Under `sent.in_flight`, an unleased single placement must preserve its
+    /// engine notification target even when no admission pool has listed its
+    /// worker yet: a sibling admission may join the worker before the
+    /// placement acquires its `WorkerLoadGuard`, and acquiring or dropping
+    /// that guard must still update the sibling's latch.
     #[cfg(feature = "in-process")]
     pub(crate) fn sends_serve_load_limits(&self) -> bool {
         self.owes_sends_unadmitted()
             && self.seat_flags & ADMISSIONS != 0
             && self.sent_of.iter().all(Option::is_none)
+            && !self.admitted_reads_in_flight()
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
@@ -11333,7 +11473,7 @@ impl Engine {
         let holding = self.sent_credits.iter().any(credits);
         // An admission's load limits take each send behind the tallies, out of
         // line with them and on a road of their own.
-        let load_limits = self.seat_flags & ADMISSIONS != 0;
+        let load_limits = self.admitted_reads_sends();
         self.tells = match (load_limits, holding) {
             (false, false) => Tells::Whole,
             (false, true) => Tells::Holding,
@@ -11394,7 +11534,7 @@ impl Engine {
     /// [`Self::with_sends`] but for a rate limit's true-up: `hears` with what
     /// the counts of sends and a hold's load limits take.
     fn with_counts(&self, hears: EventSet) -> EventSet {
-        if self.sent_credits.is_empty() {
+        if self.sent_credits.is_empty() && !self.admitted_reads_sends() {
             return hears;
         }
         let hears = hears.with(EventKind::Dispatched);
@@ -11802,11 +11942,10 @@ impl Engine {
     }
 
     /// Whether the binding of `model`'s pair steers a pool the overload
-    /// veto empties to its least-vetoed worker ([`AllVetoed::Steer`]), and
-    /// does not shed it: `false` where the model's prefill resolves to no
-    /// binding. One lookup of the binding, asked off every decision that
-    /// places: by the call of a pair that names its worker where no decode
-    /// can be sent to.
+    /// veto empties ([`AllVetoed::Steer`]) and does not shed it: `false`
+    /// where the model's prefill resolves to no binding. One lookup of the
+    /// binding, asked off every decision that places: by the call of a pair
+    /// that names its worker where no decode can be sent to.
     #[cfg(feature = "in-process")]
     pub(crate) fn steers_all_vetoed(&self, model: &str) -> bool {
         let entry = self.resolve(model, Phase::Prefill);
@@ -12332,7 +12471,8 @@ impl Engine {
         // profile free to run beside the live one. A pair's word says
         // the same of a side of it.
         if rows != ShadowRows::Sides {
-            self.shadow_placing.get(at as usize).copied().flatten()?;
+            let &(placing, _) = self.shadow_rules.get(at as usize)?;
+            placing?;
         }
         Some((at, rows))
     }
@@ -13280,8 +13420,8 @@ impl Engine {
     /// a pool that lends its own word ([`PoolFacts::word`]). A picker the rows
     /// named join ([`Picker::joined_by_named`]) draws for a request that
     /// names rows and for no other. A pass the overload veto leaves nobody is
-    /// put to the binding's all-vetoed rule: the request goes to the
-    /// least-vetoed worker, or is shed where the binding says so. A pool the
+    /// put to the binding's all-vetoed rule: the profile places the request
+    /// among those workers, or it is shed where the binding says so. A pool the
     /// liveness doubt leaves nobody is put to the rule's second tier under
     /// either word: the request goes to a doubted worker, and where the
     /// binding sheds to one under its thresholds alone. A shed stands where
@@ -14326,26 +14466,18 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Option<Decision> {
         let (model, phase) = (facts.model, facts.phase);
-        // The request's own binding and its shadow's placing beside it: by
-        // the table where the engine holds one, and by a walk of the two
-        // together where it holds none. Behind a live decision that kept
-        // the place of the binding it found, the two are read at that
-        // place.
-        let (entry, placing) = match &self.by_model {
-            _ if FOUND => {
-                let at = scratch.found? as usize;
-                (self.bindings.get(at)?, self.shadow_placing.get(at)?)
-            }
-            Some(by_model) => {
-                let at = by_model.find(&self.bindings, model, phase)?;
-                (self.bindings.get(at)?, self.shadow_placing.get(at)?)
-            }
+        // Reuse the binding the live decision kept. Otherwise look up the
+        // binding and its shadow rules together, by table or by a walk.
+        let binding_and_rules = |at: usize| self.bindings.get(at).zip(self.shadow_rules.get(at));
+        let (entry, &(placing, vetoed)) = match &self.by_model {
+            _ if FOUND => binding_and_rules(scratch.found? as usize)?,
+            Some(by_model) => binding_and_rules(by_model.find(&self.bindings, model, phase)?)?,
             None => {
-                let mut bound = self.bindings.iter().zip(&self.shadow_placing);
+                let mut bound = self.bindings.iter().zip(&self.shadow_rules);
                 bound.find(|(entry, _)| entry.takes(model, phase))?
             }
         };
-        let placing = (*placing)?;
+        let placing = placing?;
         let index = entry.binding.shadow?;
         let profile = &self.profiles[usize::from(index)];
         let marks = self.marks[usize::from(index)];
@@ -14377,7 +14509,7 @@ impl Engine {
             partnered: None,
             fold: None,
             encode: false,
-            vetoed: entry.vetoed,
+            vetoed,
         };
         let binding = &entry.binding;
         let keyed = !facts.session_key.is_none();
@@ -14398,7 +14530,7 @@ impl Engine {
             }
         }
         if marks.keyed()
-            && vetoed::keeps_its_key(binding, placing, entry.vetoed, facts)
+            && vetoed::keeps_its_key(binding, placing, vetoed, facts)
             && vetoed::regular(candidates, cx)
         {
             // The binding's own set, as the live decision hands it: a pool
@@ -15350,7 +15482,7 @@ impl Engine {
                 if let Some(turned) = self.pool_turn(index, facts, pool, set, cx, buf) {
                     return turned;
                 }
-                score_and_pick(profile, facts, candidates, buf, &mut targets);
+                score_and_pick::<false>(profile, facts, candidates, buf, &mut targets);
                 profile.picker.as_ref()
             }
             Assignment::Random => {

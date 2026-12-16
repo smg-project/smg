@@ -10,7 +10,8 @@
 
 use std::{
     collections::VecDeque,
-    future::{pending, Future},
+    convert::Infallible,
+    future::{pending, ready, Future},
     pin::{pin, Pin},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -20,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::{
+    extract::FromRequestParts, http::request::Parts, middleware::from_extractor_with_state,
+};
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
@@ -38,7 +42,7 @@ use tonic_health::pb::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, Media, ProfileOptions},
+    admin_ops::{AdminOps, Call, Media, ProfileOptions},
     bootstrap::{accept_and_close, bind, handed, serve_encode_bootstrap, EncodeRooms},
     config::{ApiKey, Config, Role, SchedulerWire},
     drain::{Counted, InFlight, WorkerInFlight},
@@ -226,6 +230,52 @@ fn asks_for_key(
     }
 }
 
+/// The method a call to `path` counts under, on a worker whose scheduler
+/// service is `scheduler`: none for a call not for the worker's data.
+fn counted_call(scheduler: &str, path: &str) -> Option<Call> {
+    let (service, method) = path.strip_prefix('/')?.split_once('/')?;
+    if service == <HealthServer<MockHealth> as NamedService>::NAME {
+        return matches!(method, "Check" | "Watch").then_some(Call::Health);
+    }
+    if service != scheduler {
+        return None;
+    }
+    match method {
+        "HealthCheck" => Some(Call::Health),
+        "GetLoads" => Some(Call::GetLoads),
+        "GetTokenizer" => Some(Call::GetTokenizer),
+        "GetModelInfo" => Some(Call::GetModelInfo),
+        "GetServerInfo" => Some(Call::GetServerInfo),
+        "SubscribeKvEvents" => Some(Call::SubscribeKvEvents),
+        _ => None,
+    }
+}
+
+/// The first step of a worker's server: it counts each call as it arrives,
+/// before any check can refuse it (the API key's included).
+#[derive(Clone)]
+struct CallCounter {
+    ops: Arc<AdminOps>,
+    scheduler: &'static str,
+}
+
+/// What the counting step extracts: nothing, once the call is counted.
+struct CountedCall;
+
+impl FromRequestParts<CallCounter> for CountedCall {
+    type Rejection = Infallible;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        counter: &CallCounter,
+    ) -> impl Future<Output = Result<Self, Infallible>> + Send {
+        if let Some(call) = counted_call(counter.scheduler, parts.uri.path()) {
+            counter.ops.record_call(call);
+        }
+        ready(Ok(Self))
+    }
+}
+
 /// The worker behind both listener forms. `bootstrap` is the bootstrap
 /// listener its caller bound; with `None` the worker binds the port its
 /// configuration numbers, where it numbers one.
@@ -320,6 +370,10 @@ async fn serve_on(
     let overrides = overrides_at_start(&cfg, addr.map(|a| a.port()).unwrap_or(0));
     let key_check = asks_for_key(cfg.grpc_api_key.as_ref(), Arc::clone(&overrides));
     let wire = cfg.grpc_wire;
+    let counter = CallCounter {
+        ops: Arc::clone(&ops),
+        scheduler: service_name(wire),
+    };
     let health = MockHealth {
         overrides: Arc::clone(&overrides),
         stopped: stopped.clone(),
@@ -381,6 +435,7 @@ async fn serve_on(
             .initial_stream_window_size(Some(16 * 1024 * 1024))
             .initial_connection_window_size(Some(64 * 1024 * 1024))
             .max_frame_size(Some(1024 * 1024))
+            .layer(from_extractor_with_state::<CountedCall, _>(counter))
             .layer(InterceptorLayer::new(key_check));
         let routes = match wire {
             // An encode worker on this wire mounts the engine's encoder service
@@ -1755,6 +1810,18 @@ impl MockScheduler {
         }
     }
 
+    /// Reported `(dp_rank_count, dp_rank_count_verified)` for a `GetLoads`
+    /// answer: an unfiltered poll states the managed `dp_size` and verifies
+    /// only when every managed rank returned a row; a rank-filtered poll
+    /// states and verifies a single matching rank.
+    pub(super) fn load_rank_count(&self, wanted: Option<i32>, rows: usize) -> (i32, bool) {
+        if wanted.is_some() {
+            (i32::try_from(rows).unwrap_or(i32::MAX), rows == 1)
+        } else {
+            let width = self.dp_size();
+            (i32::try_from(width).unwrap_or(i32::MAX), rows == width)
+        }
+    }
     pub(crate) fn kv_events(
         &self,
         request: common::SubscribeKvEventsRequest,
@@ -2591,6 +2658,7 @@ fn load_changed(last: &common::EngineLoad, current: &common::EngineLoad) -> bool
         || last.engine_silence_ms.map(|ms| ms / 1000)
             != current.engine_silence_ms.map(|ms| ms / 1000)
         || last.prefill_pending_tokens != current.prefill_pending_tokens
+        || last.dp_rank_count != current.dp_rank_count
 }
 
 /// Rate noise is no change; a move of 5 % or 50 tokens per second is.
@@ -2614,6 +2682,7 @@ enum RankState {
 struct RankLoadSource {
     stated: Arc<stated_load::Source>,
     dp_rank: usize,
+    dp_rank_count: u32,
     state: RankState,
     loads_like: LoadsLike,
     step_reports: bool,
@@ -2631,6 +2700,7 @@ impl RankLoadSource {
         Self {
             stated: Arc::clone(&worker.stated),
             dp_rank,
+            dp_rank_count: u32::try_from(worker.dp_size()).unwrap_or(u32::MAX),
             state: match worker.ranks.get(dp_rank) {
                 Some(rank) => RankState::Realistic(rank.clone()),
                 None => RankState::Canned(worker.in_flight.clone()),
@@ -2683,7 +2753,7 @@ impl RankLoadSource {
                 .num_resident_tokens
                 .map(|held| u64::try_from(held).unwrap_or(0));
         }
-        if self.wire == SchedulerWire::TokenSpeed {
+        if matches!(self.wire, SchedulerWire::TokenSpeed | SchedulerWire::Vllm) {
             record.active_token_usage = fields.active_token_usage.flatten();
         }
         record.engine_reports_steps = Some(self.step_reports);
@@ -2691,6 +2761,7 @@ impl RankLoadSource {
             record.engine_silence_ms = silence_ms(&rank.engine);
             record.prefill_pending_tokens = Some(pending_u32(&rank.prefill_pending));
         }
+        record.dp_rank_count = Some(self.dp_rank_count);
         Some(LoadSample {
             record,
             values: fields.values.unwrap_or_else(|| Arc::clone(&self.values)),
@@ -2704,6 +2775,7 @@ struct RankClock {
     /// The sequence a heartbeat repeats. Older event subscribers need a batch first.
     sequence: Option<u64>,
     last: Option<(LoadSample, Instant)>,
+    last_telemetry_at: Option<Instant>,
     idle_heartbeats: u32,
 }
 
@@ -2713,6 +2785,7 @@ impl RankClock {
             source,
             sequence,
             last: None,
+            last_telemetry_at: None,
             idle_heartbeats: 0,
         }
     }
@@ -2743,6 +2816,7 @@ impl RankClock {
         if !self.due(&current, now) {
             return None;
         }
+        self.last_telemetry_at = Some(now);
         let mut record = self.sent(current, now, sample);
         record.load_only = true;
         Some(common::KvEventBatch {
@@ -2757,10 +2831,17 @@ impl RankClock {
     fn stamp(&mut self, batch: &mut common::KvEventBatch, sample: &mut u64) {
         // A muted rank still advances the sequence its next heartbeat repeats.
         self.sequence = Some(batch.sequence_number);
-        let current = self.source.sample(*sample > 0);
+        let now = Instant::now();
+        let send_telemetry = self
+            .last_telemetry_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= HEARTBEAT_INTERVAL);
+        let current = self.source.sample(!send_telemetry);
         batch.load = current.map(|current| {
+            if send_telemetry {
+                self.last_telemetry_at = Some(now);
+            }
             self.idle_heartbeats = 0;
-            self.sent(current, Instant::now(), sample)
+            self.sent(current, now, sample)
         });
     }
 
@@ -2974,6 +3055,45 @@ mod tests {
         assert!(fetch.next().await.is_none());
     }
 
+    /// A call counts under its method on the worker's scheduler service and
+    /// on the standard health service, and under none elsewhere.
+    #[test]
+    fn a_call_counts_under_its_method_only_on_the_services_the_worker_serves() {
+        let scheduler = service_name(SchedulerWire::Sglang);
+        let other = service_name(SchedulerWire::Vllm);
+        let health = <HealthServer<MockHealth> as NamedService>::NAME;
+        let table = [
+            (format!("/{scheduler}/HealthCheck"), Some(Call::Health)),
+            (format!("/{scheduler}/GetLoads"), Some(Call::GetLoads)),
+            (
+                format!("/{scheduler}/GetTokenizer"),
+                Some(Call::GetTokenizer),
+            ),
+            (
+                format!("/{scheduler}/GetModelInfo"),
+                Some(Call::GetModelInfo),
+            ),
+            (
+                format!("/{scheduler}/GetServerInfo"),
+                Some(Call::GetServerInfo),
+            ),
+            (
+                format!("/{scheduler}/SubscribeKvEvents"),
+                Some(Call::SubscribeKvEvents),
+            ),
+            (format!("/{health}/Check"), Some(Call::Health)),
+            (format!("/{health}/Watch"), Some(Call::Health)),
+            (format!("/{scheduler}/Generate"), None),
+            (format!("/{other}/HealthCheck"), None),
+            (format!("/{other}/GetLoads"), None),
+            (format!("/{health}/List"), None),
+            ("/".to_owned(), None),
+        ];
+        for (path, call) in table {
+            assert_eq!(counted_call(scheduler, &path), call, "{path}");
+        }
+    }
+
     /// A worker that asks for its API key serves a call that carries it as
     /// `authorization: Bearer KEY`, on the scheduler's service and on the
     /// standard health service alike, and refuses one with no key or another
@@ -2984,6 +3104,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let overrides = overrides::fresh_for_port(addr.port());
+        // A port an earlier test served keeps its counts, so this reads the change.
+        let health_calls = || {
+            AdminOps::find(&format!("grpc:{}", addr.port()))
+                .and_then(|ops| ops.status()["calls"]["health"].as_u64())
+                .unwrap_or(0)
+        };
+        let before = health_calls();
         let cfg = Config {
             grpc_api_key: Some(ApiKey(KEY.to_owned())),
             ..Config::default()
@@ -3050,6 +3177,11 @@ mod tests {
             .expect("the keyed check is served");
         assert_eq!(answer.into_inner().status(), ServingStatus::Serving);
         assert_eq!(overrides.key_refusals(), 4, "each refusal is counted");
+        assert_eq!(
+            health_calls() - before,
+            6,
+            "each call counts, refused or served"
+        );
     }
 
     /// A recorder forwards its calls unchecked, so one configured with a key
@@ -4310,6 +4442,7 @@ mod tests {
         RankLoadSource {
             stated: Arc::default(),
             dp_rank,
+            dp_rank_count: 1,
             state: RankState::Realistic(Rank {
                 engine,
                 prefill_pending: Arc::default(),
@@ -4733,7 +4866,11 @@ mod tests {
         let engines: Vec<Engine> = (0..3)
             .map(|_| Engine::spawn(engine::EngineParams::default()))
             .collect();
-        let source = |rank: usize| load_source(engines[rank].clone(), rank);
+        let source = |rank: usize| {
+            let mut source = load_source(engines[rank].clone(), rank);
+            source.dp_rank_count = 3;
+            source
+        };
         engines[1].fault_load_mute(true);
         let seventh = common::KvEventBatch {
             sequence_number: 7,

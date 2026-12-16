@@ -25,6 +25,7 @@
 mod held_places;
 mod kinds;
 mod pair_drawn;
+mod places;
 mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
@@ -54,7 +55,6 @@ use smg_worker::{
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
-use self::kinds::Kinds;
 pub use self::single::decide;
 pub(crate) use self::{
     held_places::HeldPlaces,
@@ -63,6 +63,9 @@ pub(crate) use self::{
         pick_drawn_ruled,
     },
 };
+use self::{kinds::Kinds, places::Places};
+#[cfg(feature = "in-process")]
+use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -532,10 +535,9 @@ impl<'a> Live<'a> {
     ///   asks once a record ([`Singly::write`]), or once a decision where
     ///   its caller holds the answer ([`Singly::write_as`]).
     /// - `state`, the worker's own, where its list stands
-    ///   ([`PoolRecords::counted`]): the routing state is not read, and
-    ///   health and in-flight count are [`state_stated`]'s. The session
-    ///   counts are still read on the object. A whole write hands `state`
-    ///   for every row or for none.
+    ///   ([`PoolRecords::counted`]): the object is not read. Health and
+    ///   in-flight count are [`state_stated`]'s, and the session counts are
+    ///   `state`'s. A whole write hands `state` for every row or for none.
     #[inline(always)]
     fn object_as<const REST: bool>(
         &self,
@@ -563,18 +565,24 @@ impl<'a> Live<'a> {
             row.health.overloaded = overloaded;
         }
         if let Some(key) = self.counted_key {
-            row.session_in_flight =
-                u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
+            let in_flight = match state {
+                Some(state) => state.routing_key_inflight(key),
+                None => worker.routing_key_inflight(key),
+            };
+            row.session_in_flight = u16::try_from(in_flight).unwrap_or(u16::MAX);
         }
         if self.row.sessions() {
-            row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+            let keys = match state {
+                Some(state) => state.routing_key_load(),
+                None => worker.routing_key_load(),
+            };
+            row.active_sessions = u16::try_from(keys).unwrap_or(u16::MAX);
         }
     }
 
-    /// Whether a stage of the spec reads either session count only a worker
-    /// object keeps ([`Self::object_as`]): the request key's, or the keys in
-    /// flight. Asked once a list by a write handed every worker's own state
-    /// ([`Self::states_over`]).
+    /// Whether a stage of the spec reads either session count, the request
+    /// key's or the keys in flight ([`Self::object_as`]). Asked once a list
+    /// by a write handed every worker's own state ([`Self::states_over`]).
     #[inline(always)]
     const fn counts_sessions(&self) -> bool {
         self.counted_key.is_some() || self.row.sessions()
@@ -597,8 +605,8 @@ impl<'a> Live<'a> {
     /// are the list's, one a worker ([`PoolRecords::counted`]).
     ///
     /// Whether a stage reads a session count is asked once, ahead of the
-    /// rows ([`Self::counts_sessions`]): where one does, each row is also
-    /// written by its worker's object ([`Self::object_as`]); where none
+    /// rows ([`Self::counts_sessions`]): where one does, each row is
+    /// written by [`Self::object_as`], with its worker named; where none
     /// does, rows and states are walked alone, with no worker named. Asking
     /// per row, with each worker named, cost 133 instructions more over a
     /// list of 8 rows that carry a report and 1,085 over 64.
@@ -723,7 +731,7 @@ pub(crate) fn stated_role(spec: &WorkerSpec) -> Role {
 /// A worker's rank as its record states it, by its registration, and the
 /// first where it states none: one reading for a list's record and for the
 /// report a stage is told.
-pub(super) fn stated_rank(spec: &WorkerSpec) -> u16 {
+pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
@@ -910,10 +918,8 @@ pub struct PoolRecords {
     /// ([`Self::meeting`]). None for a list of one kind, which the entry
     /// above judges, or of more kinds than a judgement's word holds.
     kinds: Option<Kinds>,
-    /// The ids in their own order, each with its worker's position
-    /// ([`Self::place_of`]). Empty where two rows of the list carry one
-    /// id.
-    places: Box<[(WorkerId, u32)]>,
+    /// Each id with its worker's position ([`Self::place_of`]).
+    places: Places,
     /// The list's cut for each mask of label selectors a binding of the
     /// spec holds its workers to ([`Cut`]), in the spec's mask order. Empty
     /// under a spec with no binding to labels.
@@ -1085,15 +1091,7 @@ impl PoolRecords {
             })
             .collect();
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
-        let mut places: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
-        places.sort_unstable();
-        // An id two rows carry names neither of them.
-        if places
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
-        {
-            places.clear();
-        }
+        let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         // The rows that carry each mask a binding of the spec holds
         // its workers to, by position.
@@ -1141,7 +1139,7 @@ impl PoolRecords {
             demand_facts,
             least,
             kinds,
-            places: places.into(),
+            places,
             carrying,
             engine_rows,
             engine_ends,
@@ -1310,27 +1308,23 @@ impl PoolRecords {
 
     /// The place in the list of the worker whose id is `id`
     /// ([`Self::ids`]), and `None` where the list holds none: finds the
-    /// record an id names ([`Self::read`]) by one binary search over ids
-    /// sorted once a list, allocating nothing.
+    /// record an id names ([`Self::read`]) by one read of a map built once
+    /// a list, allocating nothing.
     ///
     /// Where two rows of the list carry one id (one address listed twice,
     /// or two addresses of one fingerprint), no id of the list has a place.
     #[must_use]
     pub fn place_of(&self, id: WorkerId) -> Option<u32> {
-        let at = self
-            .places
-            .binary_search_by_key(&id, |&(listed, _)| listed)
-            .ok()?;
-        self.places.get(at).map(|&(_, place)| place)
+        self.places.of_id(id)
     }
 
-    /// The list's ids in rising order, each with its place: what
-    /// [`Self::place_of`] searches. A reader that holds ids in rising
+    /// The list's ids in rising order, each with the place
+    /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list
     /// carry one id.
     #[cfg(feature = "controller")]
     pub(crate) fn by_id(&self) -> &[(WorkerId, u32)] {
-        &self.places
+        self.places.ascending()
     }
 
     /// Whether an engine of the list holds several rows, as a data-parallel
@@ -1649,11 +1643,21 @@ impl PoolRecords {
 
     /// States to the engine's `scratch` what the list says of `rows`, its
     /// rows as one decision wrote them whole ([`Self::write_over`]): the
-    /// rows and the list's key ([`Scratch::whole`]). The one place a front
-    /// states the word.
+    /// rows and the list's key ([`Scratch::whole`]). With
+    /// [`Self::say_whole_side`], the one place a front states the word.
     #[inline]
     fn say_whole(&self, rows: &[Candidate], scratch: &mut Scratch) {
         scratch.whole(rows, self.whole_key);
+    }
+
+    /// [`Self::say_whole`] for the `side` of a pair whose rows these are.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn say_whole_side(&self, side: PairSide, rows: &[Candidate], scratch: &mut Scratch) {
+        match side {
+            PairSide::Prefill => scratch.whole_prefills(rows, self.whole_key),
+            PairSide::Decode => scratch.whole_decodes(rows, self.whole_key),
+        }
     }
 
     /// Every worker's record for one decision, written into `rows` in the

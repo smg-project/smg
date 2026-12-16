@@ -1,24 +1,15 @@
-//! The controller's replicas end to end (design 10.1): three controllers,
-//! each this package's binary in its own process, on ephemeral ports over
-//! one lease file, asked who leads by the generated client. One leads and
-//! the others name it by its id and its dialable address; the leader is
-//! killed, and a follower takes the lease under a higher term once the
-//! record stood still for its duration; that leader is stopped beside the
-//! last follower, which leads under a higher term. The replica left is
-//! stopped alone, releases the lease, and a replica started after it takes
-//! the released lease under a higher term. The case holds the run to order
-//! and terms, never to a clock: across every answer, no call sent after a
-//! replica answered as the leader under a term is answered as the leader
-//! under a lower one, one replica's terms never fall, and the replicas' logs
-//! hold no term's take twice. The promotion's time is read and printed; its
-//! bound is the settings' own with room for a loaded host.
+//! The generated client queries controller processes on ephemeral ports.
+//! See `Record::check` for term ordering across replies. Promotion timeouts allow
+//! for host delays. A pause past the renew deadline between a leader reply and
+//! a readiness probe can make the probe say follower until the next renewal
+//! in the same term. Sample the pair again.
 //!
-//! A second case kills a lone leader and starts it again under its
-//! identity: the new run leads under the term above, after the wait of
-//! every candidate.
-//!
-//! No stub server: the client is the generated one and the server is the
-//! binary. The cells at the end are the Numbers table's rows, run by name.
+//! Run Numbers measurements by name with `--ignored`. The lease duration, renew period
+//! and deadline default to 3 s, 1 s and 2 s unless `SMG_REPLICAS_TIMINGS_MS` overrides
+//! them. Repeated measurements default to five rounds (`SMG_REPLICAS_ROUNDS`).
+//! Lease loss, restart, duplicate identity and gateway startup measurements
+//! do not assert election correctness. This allows timing even immediate takes
+//! or restarts in the same term.
 #![expect(
     clippy::expect_used,
     reason = "the case's helpers run inside the test; a failure there is the test's failure"
@@ -55,8 +46,7 @@ use smg_grand_central::service::{
 };
 use tonic::Code;
 
-/// The order of the design's settings at a fifth of their size: a take
-/// after a kill lands in under a second on an idle host.
+/// One fifth of the default timings targets subsecond takeover after a kill on an idle host.
 fn short() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_millis(600);
@@ -65,12 +55,9 @@ fn short() -> ElectionSettings {
     settings
 }
 
-/// A stopped replica's listeners stay open a second: it answers `Leader`
-/// through its own hand-over.
+/// Keep listeners open so a stopped replica can answer `Leader` during handover.
 const SETTLE_SECS: u64 = 1;
 
-/// What a stopped replica logs when its election thread did not end within
-/// the grace period: the release was given up, and the lease expires.
 const GIVEN_UP: &str =
     "the election thread outlived the grace period; a lease it holds expires by its duration";
 
@@ -78,10 +65,8 @@ fn start(id: &str, lease: &Path, settings: ElectionSettings) -> Replica {
     Replica::start(id, Lease::File(lease), settings, SETTLE_SECS).expect("the replica starts")
 }
 
-/// The address a replica of the restart cases advertises: the holder
-/// identity is the id at this address whatever its listeners bind, so a
-/// second process started the same way is the first one's restart to the
-/// election. Nothing dials it: the cases ask each process where it listens.
+/// The id and advertised address must match across restarts even if listeners move.
+/// Dial each process at its bound address instead.
 const ADVERTISED: &str = "127.0.0.1:9";
 
 fn start_at(id: &str, lease: &Path, settings: ElectionSettings) -> Replica {
@@ -89,7 +74,6 @@ fn start_at(id: &str, lease: &Path, settings: ElectionSettings) -> Replica {
         .expect("the replica starts")
 }
 
-/// Samples until a replica answers as the leader: that answer.
 async fn led(record: &mut Record, replicas: &mut [Replica]) -> replicas::Answer {
     let started = Instant::now();
     loop {
@@ -102,7 +86,6 @@ async fn led(record: &mut Record, replicas: &mut [Replica]) -> replicas::Answer 
     }
 }
 
-/// One leader, named by every replica: its place and the term.
 async fn agreed(record: &mut Record, replicas: &mut [Replica]) -> (usize, u64) {
     record
         .agreed(replicas)
@@ -110,7 +93,6 @@ async fn agreed(record: &mut Record, replicas: &mut [Replica]) -> (usize, u64) {
         .expect("the replicas agree on a leader")
 }
 
-/// The first answer as the leader under a term above `term`.
 async fn promoted(
     record: &mut Record,
     replicas: &mut [Replica],
@@ -123,14 +105,12 @@ async fn promoted(
         .expect("a replica takes the lease")
 }
 
-/// The body of a replica's readiness probe.
 async fn readiness(replica: &Replica) -> (u16, String) {
     http_get(replica.admin, "/readiness")
         .await
         .expect("the readiness probe answers")
 }
 
-/// The record in the lease file now.
 fn stored(lease: &Path) -> LeaseRecord {
     FileLease::new(lease)
         .read()
@@ -161,11 +141,8 @@ async fn a_leader_restarted_under_its_identity_leads_under_the_term_above() {
         (identity.as_str(), first.info.term)
     );
 
-    // The same id at the same advertised address: the earlier run's record
-    // is under this run's own name. The new process answers into a record
-    // of its own: it answers term zero until its first look at the lease,
-    // which one record over both runs would read as the first run's term
-    // falling.
+    // Until its first lease read the restart answers term zero. Sharing a Record
+    // across runs would count that as a term regression for the same identity.
     replicas.push(start_at("replica-a", &lease, settings));
     let mut restarted = Record::default();
     let again = led(&mut restarted, &mut replicas).await;
@@ -206,12 +183,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     let mut record = Record::default();
     let mut out = std::io::stdout();
 
-    // One leader. The two others name it by its id and its dialable
-    // address, the holder identity of the lease's record, and each probe
-    // says its replica's role. A host loaded enough to move the lease
-    // between the samples is read again, and so is one that held the leader
-    // past its own deadline between them: its probe says follower until its
-    // next renewal lands, under the same term.
+    // Check roles and the lease only across matching samples of the leader and term.
     let settled = Instant::now() + ROOM;
     let (first, term) = loop {
         let (first, term) = agreed(&mut record, &mut replicas).await;
@@ -221,8 +193,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         }
         let held = stored(&lease);
         if agreed(&mut record, &mut replicas).await != (first, term) {
-            // Read again, under the loop's own clock: a lease that moves
-            // between every two looks is this case's failure, not its wait.
+            // Bound the retries even if the lease keeps moving between samples.
             assert!(
                 Instant::now() < settled,
                 "the lease kept moving between two looks at it"
@@ -238,13 +209,9 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
             })
             .collect();
         if probes == roles {
-            // The first leader took a lease no record stood for: its fence
-            // opened between two steps, and its line of leading comes at
-            // the step after. The kill waits for that line. A leader the
-            // host held past the lease's duration ahead of that step lost
-            // the lease and logs the loss in the line's place: the wait
-            // ends at either, and behind a loss the case settles on the
-            // leader that stands.
+            // On a new file the fence can open between ticks, before the next tick logs
+            // leadership. Wait before killing. A delay past the lease duration can yield
+            // a loss in place of that log entry, requiring a new sample.
             let leader = &replicas[first];
             assert!(
                 leader
@@ -266,9 +233,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         );
     };
 
-    // The scopes over the wire: a listener denies the calls of the scopes
-    // it does not mount. Those of its own it refuses as unauthenticated: no
-    // listener of these replicas takes an identity as told.
+    // An unmounted scope is denied. Even on the right listener these replicas
+    // do not trust a caller's stated identity.
     let follower = &replicas[(first + 1) % replicas.len()];
     for (listener, read, snapshot) in [
         (
@@ -302,8 +268,7 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         assert_eq!(refused.code(), snapshot, "GetSnapshot on {listener}");
     }
 
-    // THE KILL. The lease is not released: a follower takes it once the
-    // record stood still for its duration by that follower's own clock.
+    // SIGKILL leaves the lease held. The follower times the unchanged record on its own clock.
     let first_term = term;
     let mut killed = replicas.remove(first);
     killed.kill().expect("SIGKILL");
@@ -315,12 +280,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     assert!(term > successor.info.term || replicas[leader].id == successor.replica);
     assert_eq!(readiness(&replicas[leader]).await.0, 200);
 
-    // THE HAND-OVER AT A STOP. The leader is stopped beside the live
-    // follower, and the follower leads under a term above: it takes the
-    // released lease, or the one a leader held back past the duration lost
-    // before it read its stop. That leader has none to release and logs
-    // nothing, so its log cannot tell the two apart, and this stop is read
-    // by order alone: who leads next.
+    // A leader delayed past the lease duration may lose it before handling SIGTERM
+    // and log no release. With a live follower, check succession by term alone.
     let mut gone = vec![killed];
     let mut stopped = replicas.remove(leader);
     stopped.terminate().expect("SIGTERM");
@@ -333,12 +294,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     );
     gone.push(stopped);
 
-    // THE RELEASE. The replica that is left runs alone, so nothing but its
-    // own release can move the lease. It closes its fence, releases the
-    // lease and exits clean, and the stop is read from what it left: the
-    // release in its log, and the record released under its term. A release
-    // given up at the grace period is in the log too: that stop tests
-    // nothing, and the replica started after it is stopped in its turn.
+    // A lone leader must close its fence before releasing. Only its own release can
+    // clear the lease. If it gives up at the grace period, repeat with its successor.
     let term = loop {
         let (alone, term) = agreed(&mut record, &mut replicas).await;
         let mut stopped = replicas.remove(alone);
@@ -375,10 +332,6 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         }
     };
 
-    // The replica started after the release takes the released lease under
-    // a higher term and leads alone. A host that held it past its own
-    // deadline between the answer and the probe reads follower until its
-    // next renewal lands, under the same term: the pair is read again.
     let settled = Instant::now() + ROOM;
     let (last, term) = loop {
         let (last, taken) = agreed(&mut record, &mut replicas).await;
@@ -395,11 +348,8 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
     assert_eq!(stored(&lease).holder, replicas[last].identity());
     assert_eq!(stored(&lease).term, term);
 
-    // The election's promise over every answer of the run, and no term's
-    // take twice across every replica's log.
     record.check().expect("the election's promise holds");
-    // The last leader lives on: its take's line reaches the log a moment
-    // after its answer turned.
+    // A live leader may answer before logging its take.
     assert!(
         replicas[last]
             .logs(|leader| leader.takes().last() == Some(&term))
@@ -413,12 +363,9 @@ async fn three_replicas_elect_one_leader_and_hand_over_at_its_kill_and_at_its_st
         .flat_map(Replica::takes)
         .collect();
     takes.sort_unstable();
-    // A take's line is written at a step of its holder that ends inside its
-    // fence. A holder the host held past its renew deadline wrote none, and
-    // one held past the lease's duration lost the lease to the term above:
-    // such a term stands in the lease and in no log. So the logs hold a
-    // term's take once at most, each of a term the lease held, and the last
-    // leader's last.
+    // A take is logged only at a step ending inside the fence. A delay past the
+    // renew deadline can suppress the entry. Past the lease duration the holder
+    // can lose the term without ever logging the take.
     writeln!(out, "TAKES_LOGGED {takes:?} OF_TERMS 1..={term}").expect("stdout");
     assert!(
         takes
@@ -572,12 +519,7 @@ async fn a_lone_leader_logs_the_retry_second_once_per_rising_floor() {
     assert_eq!(retries, [high + 1, high + 2], "{log}");
 }
 
-/// A gateway's term floor above the leader's term (design 10.1), over two
-/// replicas and one lease file. The gateway holds a term the lease does not:
-/// its `Hello` under that floor is refused, the leader gives the lease up,
-/// and the take after it is above the floor, where the gateway's next
-/// `Hello` under the same floor is welcomed. A term never goes back while a
-/// gateway that saw it lives.
+/// A term must not go backwards while a gateway that saw it still lives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     const GATEWAY: &str = "gateway-a";
@@ -598,9 +540,7 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
         "a floor above the leader's term is refused"
     );
 
-    // The leader gave the lease up under the floor it was shown, and the
-    // take after it is above that floor: whichever replica leads there
-    // welcomes the gateway under its floor.
+    // The leader releases at the floor. Whichever replica leads above it can welcome the gateway.
     let said = Instant::now();
     let welcomed = loop {
         let mut answers = Vec::with_capacity(replicas.len());
@@ -625,9 +565,7 @@ async fn a_gateways_floor_above_the_leaders_term_moves_the_lease_above_it() {
     record.check().expect("the election's promise holds");
 }
 
-/// The middle of a sorted list and its last entry. A group with no sample
-/// (no round ran, or none passed its filter) has neither and is refused by
-/// its name.
+/// Each group needs a sample even when its filter excludes whole rounds.
 fn median_and_worst(name: &str, samples: &mut [u128]) -> (u128, u128) {
     assert!(
         !samples.is_empty(),
@@ -640,10 +578,8 @@ fn median_and_worst(name: &str, samples: &mut [u128]) -> (u128, u128) {
     )
 }
 
-/// A delay under `period` that moves with the round, so the kills, the
-/// stops and the starts fall across the leader's renew period and not in
-/// step with it: steps of the golden ratio's fraction cover a period
-/// evenly.
+/// Use 0.618 of a period, about the golden ratio's fractional part, to spread
+/// kills, stops and starts across the renewal cycle.
 fn spread(round: u64, offset: u64, period: Duration) -> Duration {
     let thousandths = (round * 618 + offset) % 1000;
     period * u32::try_from(thousandths).unwrap_or_default() / 1000
@@ -652,8 +588,6 @@ fn spread(round: u64, offset: u64, period: Duration) -> Duration {
 /// A day in microseconds: a wall stamp's time of day, as a log line's.
 const DAY_MICROS: u64 = 86_400_000_000;
 
-/// One line a group of a measurement cell: its count, best, median and
-/// worst.
 fn summaries<const N: usize>(out: &mut impl Write, groups: [(&str, &mut Vec<u128>); N]) {
     for (name, samples) in groups {
         let n = samples.len();
@@ -674,22 +608,7 @@ fn rounds(variable: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// The Numbers table's failover rows at the design's default settings
-/// (3 s, 1 s, 2 s) or at the timings the environment names: the
-/// promotion's time over `SMG_REPLICAS_ROUNDS` kills
-/// and as many stops (default 5), three replicas kept by a fresh one after
-/// each. The replicas start out of step, and each kill, stop and fresh
-/// start falls at another point of the renew period. A kill is read three
-/// ways: from the kill to the first answer as the leader, from the dead
-/// leader's last renewal to the take (the two wall stamps of the lease's
-/// records), and from the dead leader's fence closing (its last renewal
-/// plus the renew deadline) to the take. A stop is read three ways: from
-/// the signal to the successor's first answer as the leader, by this
-/// test's clock; from the signal to the release, by the stopped leader's
-/// own log; and from that signal to the take, by the stamp the successor
-/// wrote in the lease, which no wait of this test's calls can stretch. A
-/// measurement, run by name with `--ignored`; it asserts the election's
-/// promise alone.
+/// Time to the first leader reply includes polling delay. Lease and log timestamps exclude it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn promotion_times_over_repeated_kills_and_stops() {
@@ -766,8 +685,7 @@ async fn promotion_times_over_repeated_kills_and_stops() {
             .logged_at_micros("SIGTERM received")
             .expect("the stopped leader logged its signal");
         let Some(released) = stopped.logged_at_micros("the lease is released") else {
-            // A leader stalled past the duration before its signal lost
-            // the lease and has none to release: no stop's round.
+            // A stall past expiry can leave the stopped leader with no lease to release.
             assert!(
                 stopped.lost_its_lease(),
                 "the stopped leader logged its release:\n{}",
@@ -783,7 +701,6 @@ async fn promotion_times_over_repeated_kills_and_stops() {
             continue;
         };
         let release_us = u128::from(released.saturating_sub(signal));
-        // The take's wall stamp on the clock of the signal's log line.
         let take_ms =
             u128::from((taken.acquired_at_micros % DAY_MICROS).saturating_sub(signal)) / 1000;
         writeln!(
@@ -816,10 +733,7 @@ async fn promotion_times_over_repeated_kills_and_stops() {
     writeln!(out, "LEADER_ANSWERS_RECORDED {}", record.len()).expect("stdout");
 }
 
-/// The Numbers table's idle rows at the same timings: the CPU
-/// time and the resident size of a leader and of a follower over
-/// `SMG_REPLICAS_IDLE_SECS` seconds (default 60) with no client. A
-/// measurement, run by name with `--ignored`.
+/// No client traffic during the idle window (`SMG_REPLICAS_IDLE_SECS`, default 60 seconds).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn cpu_and_resident_memory_of_an_idle_leader_and_an_idle_follower() {
@@ -862,8 +776,7 @@ async fn cpu_and_resident_memory_of_an_idle_leader_and_an_idle_follower() {
     record.check().expect("the election's promise holds");
 }
 
-/// The longest run of samples in a row that met a condition, from the
-/// run's first sample to its last.
+/// Longest consecutive run of matching samples, timed from first to last.
 #[derive(Default)]
 struct Stretch {
     since: Option<Instant>,
@@ -881,45 +794,24 @@ impl Stretch {
     }
 }
 
-/// What a removed lease file costs, at the design's default settings or at
-/// the timings the environment names. Over `SMG_REPLICAS_ROUNDS` rounds
-/// (default 5) a replica starts over a new lease file and its first answer
-/// as the leader is timed from its start; a standby joins; the lease file
-/// is removed under the leader, at another point of the renew period each
-/// round; and both replicas are asked `Leader` every few milliseconds until
-/// one answers as the leader above the lost term and a renew deadline more.
-/// A removal is read four ways: the longest run of samples in which both
-/// answered as the leader, the longest in which neither did, the removal to
-/// the first answer above the lost term, and whether the election's promise
-/// held over the round's answers. A measurement, run by name with
-/// `--ignored`; it asserts nothing of the election, so it reads a binary
-/// that takes a removed record at once as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_lease_file_removed_under_a_live_leader_with_a_standby_looking() {
     lost_under_a_live_leader(Loss::Removed).await;
 }
 
-/// The same rounds with the record's holder cleared in place, the term, the
-/// stamps and the duration kept, as a hand's patch of the holder leaves it:
-/// a write through the store, so no renewal in flight puts the holder back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_holder_cleared_in_place_under_a_live_leader_with_a_standby_looking() {
     lost_under_a_live_leader(Loss::Cleared).await;
 }
 
-/// The same rounds with no standby looking: the lease file is removed under
-/// a lone live leader and a second replica starts right then. It never saw
-/// the lease held, so it takes at once under its own run's first term, and
-/// the round reads its own first answer as the leader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_replica_started_while_a_live_leaders_lease_file_is_gone() {
     lost_under_a_live_leader(Loss::Started).await;
 }
 
-/// How a round of the three cells above loses the lease's record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Loss {
     Removed,
@@ -928,7 +820,6 @@ enum Loss {
 }
 
 impl Loss {
-    /// The name on the printed lines.
     fn label(self) -> &'static str {
         match self {
             Loss::Removed => "REMOVED",
@@ -938,11 +829,9 @@ impl Loss {
     }
 }
 
-/// The compare-and-swaps a clearing may lose to renewals before the cell
-/// ends by name.
 const CLEARINGS: u32 = 100;
 
-/// The rounds of the three cells above.
+/// After the first qualifying leader reply, sample for another renew deadline.
 async fn lost_under_a_live_leader(loss: Loss) {
     let label = loss.label();
     let mut out = std::io::stdout();
@@ -968,14 +857,11 @@ async fn lost_under_a_live_leader(loss: Loss) {
             agreed(&mut record, &mut replicas).await;
             tokio::time::sleep(spread(round, 0, period)).await;
         }
-        // The loss is read against the term of the record it moved: a
-        // change of leader after the last agreement would leave an agreed
-        // term one behind.
+        // Use the affected record's term. Leadership may have changed since agreement.
         let term = match loss {
             Loss::Cleared => {
-                // A compare and swap through the store: a renewal that
-                // lands first moves the record, and the clearing is tried
-                // again, a bounded number of times.
+                // Clear only the holder through the store so an in-flight renewal
+                // cannot restore it. Retry if a renewal wins first.
                 let mut store = FileLease::new(&lease);
                 (0..CLEARINGS)
                     .find_map(|_| {
@@ -989,9 +875,7 @@ async fn lost_under_a_live_leader(loss: Loss) {
                     .expect("a clearing lands within its tries")
             }
             Loss::Removed | Loss::Started => {
-                // The removal under the store's own lock, as a writer of
-                // the store moves the file: no renewal in flight puts the
-                // record back.
+                // Use the store's lock so an in-flight renewal cannot restore the file.
                 let lock = std::fs::File::create(dir.path().join("lease.lock")).expect("the lock");
                 lock.lock().expect("the store's lock");
                 let term = stored(&lease).term;
@@ -1015,9 +899,8 @@ async fn lost_under_a_live_leader(loss: Loss) {
             two.read(leaders == 2, at);
             nobody.read(leaders == 0, at);
             if taken.is_none() {
-                // A standby takes above the lost term. A replica started
-                // after the loss counts from its own run's first term, so
-                // its take is read by its name.
+                // Match a newcomer by name. It never saw the held lease and can take at once
+                // in its own first term. With a standby present at loss, require a higher term.
                 taken = answers
                     .iter()
                     .find(|a| {
@@ -1080,15 +963,7 @@ async fn lost_under_a_live_leader(loss: Loss) {
     .expect("stdout");
 }
 
-/// What a leader's restart costs, at the design's default settings or at
-/// the timings the environment names. Over `SMG_REPLICAS_ROUNDS` rounds
-/// (default 5) a lone leader under an advertised identity is killed, at
-/// another point of its renew period each round, and started again at once;
-/// the kill to the new run's first answer as the leader is read by this
-/// test's clock, with the term before and after. A measurement, run by name
-/// with `--ignored`; it asserts nothing of the election, so it reads a
-/// binary that leads again under its earlier run's term, or one that takes
-/// with no wait, as well.
+/// Time the kill to the restart's first leader reply on the test clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn restart_times_of_a_leader_under_its_identity() {
@@ -1130,14 +1005,7 @@ async fn restart_times_of_a_leader_under_its_identity() {
     .expect("stdout");
 }
 
-/// What the restart's wait is for, at the same timings. Over the rounds a
-/// second process is started under a live leader's identity, at another
-/// point of the leader's renew period each round, and both are asked
-/// `Leader` every few milliseconds for a lease duration and a renew period
-/// more. A round is read two ways: the longest run of samples in which both
-/// answered as the leader, and whether the second process led at all. A
-/// measurement, run by name with `--ignored`; it asserts nothing of the
-/// election, so it reads a binary that takes with no wait as well.
+/// A restart must wait because a process with the same identity may still be leading.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_second_process_started_under_a_live_leaders_identity() {
@@ -1183,9 +1051,6 @@ async fn a_second_process_started_under_a_live_leaders_identity() {
     writeln!(out, "TWIN_ROUNDS n={rounds} second_led={second_led}").expect("stdout");
 }
 
-/// Says `Hello` to each of `replicas` in turn until one answers `Welcome`:
-/// the time since `started`. What answered each `Hello` before it is
-/// counted by name.
 async fn first_welcome(
     replicas: &[Replica],
     started: Instant,
@@ -1206,14 +1071,7 @@ async fn first_welcome(
     }
 }
 
-/// What a start costs a gateway, at the design's default settings or at
-/// the timings the environment names. Over `SMG_REPLICAS_ROUNDS` rounds
-/// (default 5) a controller starts alone over the lease in its own
-/// process, as one replica runs by default, and then three start over one
-/// new lease file. A gateway says `Hello` to each replica in turn every few
-/// milliseconds, and its first `Welcome` is timed from the first start;
-/// what answered every `Hello` before it is counted by name. A measurement,
-/// run by name with `--ignored`; it asserts nothing of the election.
+/// Compare the default in-process lease for one controller with a new shared file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_gateways_first_welcome_after_a_start() {

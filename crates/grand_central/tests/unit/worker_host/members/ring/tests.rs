@@ -1,6 +1,4 @@
-//! The cases of the ring a worker host lays over a generation's members:
-//! the wire contract's recipe, held by the answers the contract records
-//! of a gateway's own ring.
+//! The membership ring must match the gateway's points and walks recorded in the wire contract.
 
 use std::sync::Arc;
 
@@ -13,10 +11,7 @@ use crate::{
 };
 
 const MODEL: &str = "m";
-/// The contract's three workers.
 const WORKERS: [&str; 3] = ["http://w0:8000", "http://w1:8000", "http://w2:8000"];
-/// Where the contract's value "session-a" stands: its walk asks the third
-/// worker, the second and the first.
 const SESSION_A: u64 = 0xf73b_ad05_1bc2_1359;
 
 /// The ring over the workers at `urls`, in one list that states no id.
@@ -24,15 +19,13 @@ fn ring_over(urls: &[&str]) -> MembersRing {
     laid_over(urls, None)
 }
 
-/// [`ring_over`], laid over the ring `before`.
 fn laid_over(urls: &[&str], before: Option<&MembersRing>) -> MembersRing {
     let workers: Vec<Arc<dyn Worker>> = urls.iter().map(|url| ready_worker(url, MODEL)).collect();
     let list = PublishedList::new(workers.into());
     MembersRing::over([list.lent()].into_iter(), before)
 }
 
-/// The addresses a walk from `position` asks about, in its order, where
-/// none is taken.
+/// Reject every address to record the full walk in order.
 fn walk(ring: &MembersRing, position: u64) -> Vec<String> {
     let mut asked = Vec::new();
     ring.walk(position, &mut |address| {
@@ -42,8 +35,6 @@ fn walk(ring: &MembersRing, position: u64) -> Vec<String> {
     asked
 }
 
-/// A worker's point stands where the contract records it of a gateway's
-/// ring: the first, the second and the last point of each of three workers.
 #[test]
 fn a_point_stands_where_the_contract_records_it() {
     let known = [
@@ -62,8 +53,7 @@ fn a_point_stands_where_the_contract_records_it() {
     }
 }
 
-/// A point's number is written in decimal with no zero ahead of it, at
-/// one digit, at two and at three: every point stands where its text does.
+/// Point numbers use decimal digits without leading zeros.
 #[test]
 fn every_point_stands_where_its_text_does() {
     let ring = ring_over(&[]);
@@ -73,10 +63,7 @@ fn every_point_stands_where_its_text_does() {
     }
 }
 
-/// A value stands where the contract records it, and its walk asks the
-/// three workers in the recorded order: the owner first, then the worker
-/// that takes the value where the owner is refused. Two of the values are
-/// the hex of a content hash, as an item's key is written.
+/// Walk from the owner to the next worker on refusal. Item keys use hex content hashes.
 #[test]
 fn a_value_is_placed_and_walked_as_the_contract_records_it() {
     let ring = ring_over(&WORKERS);
@@ -98,8 +85,6 @@ fn a_value_is_placed_and_walked_as_the_contract_records_it() {
     }
 }
 
-/// The order of the lists a ring is laid over moves no point: the walk of
-/// a value is the recorded one whatever list holds which worker.
 #[test]
 fn the_lists_order_moves_no_point() {
     let turned = ring_over(&[WORKERS[2], WORKERS[0], WORKERS[1]]);
@@ -107,8 +92,7 @@ fn the_lists_order_moves_no_point() {
     assert_eq!(walk(&turned, SESSION_A), recorded);
 }
 
-/// A walk stops at the worker that is taken. A ring of no worker asks
-/// about none, and still says where a text stands.
+/// An empty ring still assigns positions to keys.
 #[test]
 fn a_walk_stops_where_a_worker_is_taken() {
     let ring = ring_over(&WORKERS);
@@ -124,8 +108,7 @@ fn a_walk_stops_where_a_worker_is_taken() {
     assert_eq!(none.position("session-a"), SESSION_A);
 }
 
-/// A place past the ring's highest point is owned by the worker of its
-/// lowest, and a place at a point by that point's worker.
+/// An exact match belongs to that point's worker. Positions past the highest wrap to the lowest.
 #[test]
 fn the_ring_wraps_to_its_lowest_point() {
     let ring = ring_over(&WORKERS);
@@ -146,9 +129,7 @@ fn the_ring_wraps_to_its_lowest_point() {
     assert_eq!(owner(lowest.0), lowest.1);
 }
 
-/// A walk by ids names a worker by the id its list states of it, and by
-/// its address's id where its list states none. A worker that stands in
-/// two lists stands on the ring once, under the first list's word.
+/// Deduplicate by address. If the first list gives no id, use the address-derived id.
 #[test]
 fn a_walk_names_a_worker_by_the_id_its_first_list_states() {
     let worker = |url| ready_worker(url, MODEL);
@@ -170,12 +151,9 @@ fn a_walk_names_a_worker_by_the_id_its_first_list_states() {
     });
     let third = WorkerId::from_address(WORKERS[2]);
     assert_eq!(named, [third, WorkerId(71), WorkerId(70)]);
-    // The walk by addresses asks the same workers in the same order.
     assert_eq!(walk(&ring, SESSION_A), [WORKERS[2], WORKERS[1], WORKERS[0]]);
 }
 
-/// A ring of more workers than a walk marks in place asks about each of
-/// them once.
 #[test]
 fn a_walk_over_many_workers_asks_each_once() {
     let many = MARKED_IN_PLACE + 44;
@@ -192,10 +170,7 @@ fn a_walk_over_many_workers_asks_each_once() {
     assert_eq!(asked.len(), many, "no worker is asked about twice");
 }
 
-/// A ring laid over an earlier one is the ring laid over none, point for
-/// point and worker for worker: where a worker joined, where one left,
-/// where both did, where the workers' order turned, where no worker stays,
-/// and where either ring is empty.
+/// Reusing an earlier ring must give the same workers and points as a full rebuild.
 #[test]
 fn a_ring_laid_over_another_is_the_ring_laid_whole() {
     let urls: Vec<String> = (0..40).map(|at| format!("http://w{at}:8000")).collect();
@@ -220,14 +195,9 @@ fn a_ring_laid_over_another_is_the_ring_laid_whole() {
     }
 }
 
-/// The points an earlier ring's workers keep stand under their workers'
-/// new places, and a worker that left keeps none. Two kept points at one
-/// place stand by those new places, though the workers changed their
-/// order.
+/// Break ties between retained points by the workers' new positions after removals and reordering.
 #[test]
 fn kept_points_stand_under_their_workers_new_places() {
-    // Three workers stood on the ring: the second left, and the first and
-    // the third changed their order.
     let moved = [1, GONE, 0];
     let apart = [(5, 0), (7, 2), (9, 1), (11, 0)];
     assert_eq!(carried(&apart, &moved), [(5, 1), (7, 0), (11, 1)]);
@@ -235,9 +205,6 @@ fn kept_points_stand_under_their_workers_new_places() {
     assert_eq!(carried(&met, &moved), [(5, 1), (7, 0), (7, 1), (11, 0)]);
 }
 
-/// The kept points and the joined ones stand as one list in the ring's
-/// order, whichever holds the first point and the last, and where either
-/// list is empty.
 #[test]
 fn kept_and_joined_points_stand_in_one_order() {
     let kept = vec![(2, 0), (4, 0), (9, 0)];
@@ -249,9 +216,7 @@ fn kept_and_joined_points_stand_in_one_order() {
     assert_eq!(*merged(kept.clone(), Vec::new()), kept[..]);
 }
 
-/// A ring names its workers by their addresses and holds no worker's
-/// object: a worker ends with the last list that holds it, though its
-/// ring stays.
+/// The ring keeps addresses so a worker can drop with the last list that holds it.
 #[test]
 fn a_ring_holds_no_worker_object() {
     let worker = ready_worker(WORKERS[0], MODEL);

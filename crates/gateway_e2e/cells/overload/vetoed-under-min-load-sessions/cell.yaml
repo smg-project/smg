@@ -1,0 +1,27 @@
+shows: Under min_load no new key is placed on the overloaded worker, though it has as few requests in flight as the others.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  # One request at a time: none is in flight at a decision, so the three
+  # workers tie and a key is drawn among them.
+  - send:
+      as: new
+      count: 40
+      headers: { x-session-id: "k-${n}" }
+
+expect:
+  # Drawn among three, `a` would take a third of the forty keys. Split
+  # evenly between `b` and `c`, either falls under five once in five
+  # million runs.
+  - answers: { of: new, status: 200, worker: { b: { min: 5 }, c: { min: 5 } } }
+  - received: { a: 0, b: { min: 5 }, c: { min: 5 } }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 40
