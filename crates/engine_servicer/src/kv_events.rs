@@ -58,10 +58,15 @@
 //!   ending at that cut (chunk 0 begins with `AllBlocksCleared`, the stores
 //!   follow parents first), then live events from the next sequence: no
 //!   gap, no duplicate. The gateway applies the chunks as a `snapshot`
-//!   resync. A relay serves a few snapshot streams at once
-//!   (`SMG_KV_EVENT_SNAPSHOT_STREAMS`) and builds each chunk on the blocking
-//!   pool, so a burst of snapshots takes little of the runtime it shares
-//!   with the engine link (the RPC layer still encodes each chunk as it
+//!   resync. Only the cut is taken in the subscribe call: the copy runs on
+//!   the blocking pool in short holds of that lock. Subscribers from zero
+//!   that come while a snapshot is built or served share it, and get each
+//!   rank's window since its cut after its chunks, so the same holds for
+//!   them; a restart since the cut, or a window that no longer reaches back
+//!   to it, starts a snapshot of their own. A relay serves a few snapshot
+//!   streams at once (`SMG_KV_EVENT_SNAPSHOT_STREAMS`) and builds each
+//!   chunk on the blocking pool, so a burst of snapshots takes little of
+//!   the runtime it shares with the engine link (the RPC layer still encodes each chunk as it
 //!   sends it). Their bytes can also be paced together
 //!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`; unset or 0, the default,
 //!   unpaced). Pacing stretches a snapshot's send, and the live batches
