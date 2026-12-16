@@ -32,6 +32,14 @@ pub enum TransformError {
     #[error("{0}")]
     CpuBudgetExhausted(String),
 
+    /// The processor refuses the item's geometry: its size or aspect ratio
+    /// is outside what the model takes (Qwen-VL's 200:1 aspect limit, a
+    /// side its cap shrinks to zero, more patches than the processor
+    /// admits). The request's media is at fault, not this process or the
+    /// checkpoint's config, which still report a `ShapeError`.
+    #[error("Unsupported media geometry: {0}")]
+    UnsupportedGeometry(String),
+
     /// The bytes the audio would decode to, or a resample of it would hold,
     /// are over the cap `knob` sets: a size refusal. `stage` names what was
     /// measured: `"decoded"`, which the decoder reports as

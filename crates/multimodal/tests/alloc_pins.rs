@@ -2076,7 +2076,10 @@ fn an_lfm2_vl_target_past_a_tile_is_refused_before_it_is_resized() {
         // test left there would serve a take without an allocation to count.
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         let (result, count) = counted(|| processor.preprocess(&[image]).map(drop));
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(TransformError::UnsupportedGeometry(_))),
+            "{result:?}"
+        );
         assert_eq!(count.large, 0, "{count:?}");
         for dtype in [
             EncoderDtype::BFloat16,

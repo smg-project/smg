@@ -333,7 +333,7 @@ impl MiniMaxM3VisionProcessor {
             )));
         };
         minimax_resize::check_video_pixel_budget(out_w, out_h, frame_count)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))
+            .map_err(|error| TransformError::UnsupportedGeometry(error.to_string()))
     }
 }
 
@@ -1010,10 +1010,13 @@ mod tests {
             let err = processor
                 .preprocess(&[&DynamicImage::new_rgb8(width, height)])
                 .expect_err("aspect ratio above 200:1 is rejected");
-            let TransformError::InvalidShape { actual, .. } = err else {
+            let TransformError::UnsupportedGeometry(message) = err else {
                 panic!("{width}x{height}: {err}");
             };
-            assert_eq!(actual, vec![height as usize, width as usize]);
+            assert!(
+                message.ends_with(&format!("for a {width}x{height} image")),
+                "{message}"
+            );
         }
     }
 
@@ -1027,10 +1030,10 @@ mod tests {
         let err = processor
             .preprocess(&images.iter().collect::<Vec<_>>())
             .expect_err("rejected");
-        let TransformError::InvalidShape { actual, .. } = err else {
+        let TransformError::UnsupportedGeometry(message) = err else {
             panic!("{err}");
         };
-        assert_eq!(actual, vec![30_000, 112]);
+        assert!(message.ends_with("for a 112x30000 image"), "{message}");
     }
 
     #[test]
@@ -1305,13 +1308,10 @@ mod tests {
             };
             364
         ];
-        let err = processor
-            .preprocess_video_rgb(&rgb, &clip)
-            .unwrap_err()
-            .to_string();
+        let err = processor.preprocess_video_rgb(&rgb, &clip).unwrap_err();
         assert!(
-            err.contains("301056000"),
-            "expected video pixel budget refusal, got: {err}"
+            matches!(&err, TransformError::UnsupportedGeometry(message) if message.contains("301056000")),
+            "expected video pixel budget refusal, got: {err:?}"
         );
 
         // An explicit processor `max_pixels` downscales those same frames to a

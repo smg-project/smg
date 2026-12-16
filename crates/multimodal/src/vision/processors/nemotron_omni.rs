@@ -316,8 +316,8 @@ impl NemotronGeometry {
     }
 }
 
-/// The storage of a clip's `frames` of `frame_len` floats each: a shape error
-/// where it passes `max_bytes`, the reserve error where it cannot be reserved.
+/// The storage of a clip's `frames` of `frame_len` floats each: the request's
+/// geometry where it passes `max_bytes`, the reserve error where it cannot be reserved.
 fn clip_storage(
     frames: usize,
     frame_len: usize,
@@ -327,7 +327,7 @@ fn clip_storage(
         .checked_mul(frame_len)
         .filter(|len| len.saturating_mul(size_of::<f32>()) <= max_bytes)
         .ok_or_else(|| {
-            TransformError::ShapeError(format!(
+            TransformError::UnsupportedGeometry(format!(
                 "a Nemotron-H Omni clip of {frames} frames of {frame_len} floats is past \
                  {max_bytes} bytes (SMG_VIDEO_MAX_DECODED_BYTES)"
             ))
@@ -811,7 +811,7 @@ impl NemotronOmniProcessor {
         })?;
         let grid = |&(width, height): &(u32, u32), budget| {
             self.plan_grid_within(width, height, budget).ok_or_else(|| {
-                TransformError::ShapeError(format!(
+                TransformError::UnsupportedGeometry(format!(
                     "a {width}x{height} image is too thin for Nemotron-H Omni's patch grid"
                 ))
             })
@@ -1687,7 +1687,7 @@ impl VisionPreProcessor for NemotronOmniProcessor {
             return Ok(self.tile_count(columns, rows) * self.geometry.tile_tokens());
         }
         let (rows, cols) = self.plan_grid(width, height).ok_or_else(|| {
-            TransformError::ShapeError(format!(
+            TransformError::UnsupportedGeometry(format!(
                 "a {width}x{height} image is too thin for Nemotron-H Omni's patch grid"
             ))
         })?;
@@ -1790,11 +1790,11 @@ mod tests {
         assert_eq!(processor.plan_grid(300_000, 8), None);
         // The count refuses what the grid planner refuses, as the
         // preprocessing does.
-        let error = processor
-            .calculate_num_tokens(300_000, 8)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("too thin"), "{error}");
+        let error = processor.calculate_num_tokens(300_000, 8).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(message) if message.contains("too thin")),
+            "{error:?}"
+        );
     }
 
     /// Grids the engine's `compute_params` gives these images when
@@ -2215,7 +2215,7 @@ mod tests {
     }
 
     /// In either layout, a clip whose storage passes the bytes it may hold is
-    /// a shape error; the same clip at that bound is processed.
+    /// the request's geometry; the same clip at that bound is processed.
     #[test]
     fn a_clip_past_its_byte_bound_is_refused_in_both_layouts() {
         let frames = distinct_frames();
@@ -2231,7 +2231,7 @@ mod tests {
             assert!(clip(bound).is_ok(), "{:?}", processor.layout);
             let refused = clip(bound - 1).err();
             assert!(
-                matches!(refused, Some(TransformError::ShapeError(_))),
+                matches!(refused, Some(TransformError::UnsupportedGeometry(_))),
                 "{:?}: {refused:?}",
                 processor.layout
             );

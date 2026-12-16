@@ -338,28 +338,32 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
         "video-hash".to_string(),
     );
 
-    // Its output refused, a shape its plan refuses, and the refusal of the
+    // Its output refused, a shape or a geometry its plan refuses, and the refusal of the
     // Qwen frame plan: each is answered from the RGB path, with no copy of
     // the frames and no second pass.
     for (processor, text) in [
         (
             RefusedRgb(|| TransformError::ReserveRefused("no room".to_string())),
-            "no room",
+            "Shape error: no room",
         ),
         (
             RefusedRgb(|| TransformError::ShapeError("no plan".to_string())),
-            "no plan",
+            "Shape error: no plan",
+        ),
+        (
+            RefusedRgb(|| TransformError::UnsupportedGeometry("too thin".to_string())),
+            "Unsupported media geometry: too thin",
         ),
         (
             RefusedRgb(qwen_frame_plan_refusal),
-            "a 1x1 frame resizes to 16408x16408 with a float tensor of 3230669568 bytes, above the 536870912 bytes the image decoder admits for one decoded image",
+            "Shape error: a 1x1 frame resizes to 16408x16408 with a float tensor of 3230669568 bytes, above the 536870912 bytes the image decoder admits for one decoded image",
         ),
     ] {
         let error = preprocess_clip(&processor, &video).expect_err("refused");
 
         assert_eq!(
             error.to_string(),
-            format!("Video preprocessing failed: Shape error: {text}")
+            format!("Video preprocessing failed: {text}")
         );
     }
 }

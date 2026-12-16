@@ -444,9 +444,18 @@ mod tests {
     fn test_smart_resize_extreme_aspect_ratio_error() {
         let processor = Qwen2VLProcessor::new();
 
-        // 300:1 aspect ratio - should fail
-        let result = processor.smart_resize(100, 30000);
-        assert!(result.is_err());
+        // 300:1 aspect ratio - should fail, as the request's geometry and in
+        // the reference's words
+        let error = processor.smart_resize(900, 3).unwrap_err();
+        assert!(
+            matches!(&error, TransformError::UnsupportedGeometry(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Unsupported media geometry: absolute aspect ratio must be smaller than 200, \
+             got 300 for a 3x900 image"
+        );
     }
 
     #[test]
@@ -735,7 +744,19 @@ mod tests {
         let limit = image::Limits::default().max_alloc.unwrap();
         assert!(33_554_432 * TENSOR_PIXEL_BYTES <= limit);
         let processor = Qwen2VLProcessor::from_config_for(&config, Modality::Image);
-        assert!(processor.calculate_num_tokens(640, 480).is_err());
+        assert!(matches!(
+            processor.calculate_num_tokens(640, 480),
+            Err(TransformError::InvalidShape { .. })
+        ));
+        // With the default floor the same bound serves an ordinary image and
+        // refuses a large one: the request's geometry.
+        let config = PreProcessorConfig::from_json(r#"{"max_pixels":33554432}"#).unwrap();
+        let processor = Qwen2VLProcessor::from_config_for(&config, Modality::Image);
+        assert!(processor.calculate_num_tokens(640, 480).is_ok());
+        assert!(matches!(
+            processor.calculate_num_tokens(6_000, 6_000),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
         // A config that plans within the limit reads as before.
         let within =
             Qwen2VLProcessor::from_config_for(&PreProcessorConfig::default(), Modality::Image);
@@ -756,6 +777,14 @@ mod tests {
         assert!(matches!(
             processor.smart_resize_video(2, 480, 640),
             Err(TransformError::ShapeError(_))
+        ));
+        // A bound alone past the limit refuses a large frame as the request's.
+        let config = PreProcessorConfig::from_json(r#"{"max_pixels":268435456}"#).unwrap();
+        let processor = Qwen2VLProcessor::from_config_for(&config, Modality::Video);
+        assert!(processor.smart_resize_video(2, 480, 640).is_ok());
+        assert!(matches!(
+            processor.smart_resize_video(2, 8_000, 8_000),
+            Err(TransformError::UnsupportedGeometry(_))
         ));
         // A config that plans within the limit reads as before.
         let within =

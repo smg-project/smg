@@ -604,8 +604,9 @@ mod tests {
             assert!(
                 matches!(
                     processor.inner.smart_resize_video(4, height, width),
-                    Err(TransformError::InvalidShape { expected, actual })
-                        if expected.contains("aspect ratio") && actual == [height, width]
+                    Err(TransformError::UnsupportedGeometry(message))
+                        if message.contains("aspect ratio")
+                            && message.contains(&format!("{width}x{height} video frames"))
                 ),
                 "{width} x {height}"
             );
@@ -767,6 +768,33 @@ mod tests {
             processor.inner.smart_resize_video(239, 720, 1280).unwrap(),
             (224, 416)
         );
+    }
+
+    /// A frame planned past the image decoder's allocation limit is the
+    /// request's geometry, unless the floor of one frame passes the limit: the
+    /// frames of a clip share the floor of the config. The plan alone is read.
+    #[test]
+    fn a_frame_past_the_allocation_limit_is_the_requests_unless_the_floor_passes_it() {
+        let processor = |floor: u32| {
+            let config = PreProcessorConfig {
+                size: Some(HashMap::from([
+                    ("shortest_edge".to_string(), floor),
+                    ("longest_edge".to_string(), 1 << 28),
+                ])),
+                ..Default::default()
+            };
+            Qwen3VLProcessor::from_config_for(&config, Modality::Video)
+        };
+        let shared = processor(1 << 26);
+        assert!(shared.inner.smart_resize_video(2, 480, 640).is_ok());
+        assert!(matches!(
+            shared.inner.smart_resize_video(2, 6_720, 6_720),
+            Err(TransformError::UnsupportedGeometry(_))
+        ));
+        assert!(matches!(
+            processor(1 << 28).inner.smart_resize_video(2, 480, 640),
+            Err(TransformError::ShapeError(_))
+        ));
     }
 
     #[test]

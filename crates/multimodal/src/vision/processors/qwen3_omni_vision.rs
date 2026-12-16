@@ -531,8 +531,8 @@ mod tests {
         }
         assert!(matches!(
             omni.inner.smart_resize_video(2, 2, 401),
-            Err(TransformError::InvalidShape { expected, .. })
-                if expected.contains("aspect ratio")
+            Err(TransformError::UnsupportedGeometry(message))
+                if message.contains("aspect ratio")
         ));
 
         // The whole road: two frames of 20x12 leave as one temporal patch
