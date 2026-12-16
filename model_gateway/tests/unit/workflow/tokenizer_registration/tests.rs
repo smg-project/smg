@@ -668,6 +668,32 @@ async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
     assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
 }
 
+/// `--chat-renderer encoder` refuses a Kimi-K2.5 checkpoint without a chat
+/// template at registration, as a configuration error: its encoder renders
+/// through the template.
+#[tokio::test]
+async fn the_encoder_choice_refuses_a_kimi_k25_checkpoint_without_a_template() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
+    std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
+    )
+    .unwrap();
+    let error = load_from_source(
+        dir.path().to_str().unwrap(),
+        None,
+        None,
+        ChatRenderer::Encoder,
+    )
+    .await
+    .err()
+    .expect("no template to render with");
+    assert!(error.is::<ChatRendererRefused>(), "{error:?}");
+    assert!(error.to_string().contains("Kimi-K2.5"), "{error}");
+}
+
 /// Loads of one checkpoint under two `--chat-renderer` choices hold two
 /// tokenizers while the first is still held, each rendering as its own
 /// choice says; a load under the first choice again shares the first.
