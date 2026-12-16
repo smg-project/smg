@@ -907,8 +907,11 @@ after_text() { # <count> <bump|publish time>: the commits a published version mi
   if [ "$2" = bump ]; then printf '%s commit(s) after its bump; the registry gave no publish time' "$1"; else printf '%s commit(s) after it was published (%s)' "$1" "$2"; fi
 }
 commits_changing() { # <ref> <path> <manifest> <publish time or empty> <text diff options...>
-  # Skip commits that only refresh lock versions. A failed history read or diff filter invalidates the count.
-  local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" changed touched commit diff
+  # Skip commits that only refresh lock versions, and one-parent commits whose only change under <path> (locks aside) is
+  # the [package] version line of <manifest>: a dependency's version requirement sits in another table and counts.
+  # A failed history read or diff filter invalidates the count.
+  local ref=$1 path=$2 manifest=$3 published=$4 moved locks=":(glob)$2/**/Cargo.lock" sources=":(exclude,glob)$2/**/Cargo.lock"
+  local listed changed="" touched commit parents parent merged files diff
   shift 4
   local diff_options=("$@")
   if [ -n "$published" ]; then
@@ -918,7 +921,31 @@ commits_changing() { # <ref> <path> <manifest> <publish time or empty> <text dif
     moved=$(git log -1 "${diff_options[@]}" --format=%H -G'^version = ' "$ref" -- "$manifest") || return 1
     set -- "${moved:-$ref}..$ref"
   fi
-  changed=$(git rev-list "$@" -- "$path" ":(exclude,glob)$path/**/Cargo.lock") || return 1
+  listed=$(git rev-list "$@" -- "$path" "$sources") || return 1
+  for commit in $listed; do
+    parents=$(git rev-list --parents -n 1 "$commit") || return 1
+    read -r _ parent merged <<< "$parents"
+    files=$(git diff-tree --no-commit-id --name-status -r "$commit" -- "$path" "$sources") || return 1
+    if [ -z "$parent" ] || [ -n "$merged" ] || [ "$files" != $'M\t'"$manifest" ]; then
+      changed+=$'\n'$commit
+      continue
+    fi
+    # The whole manifest as context, so every changed line is read under its table's header.
+    diff=$(git show "${diff_options[@]}" --format= -U1000000 "$commit" -- "$manifest") || return 1
+    changed+=$'\n'$(awk -v commit="$commit" '
+      /^@@/ { body = 1; next }
+      !body { if ($0 !~ /^(diff --git |index |--- |\+\+\+ )/) { counted = 1; exit }; next }
+      /^\\/ { if (kind != " ") { counted = 1; exit }; next }
+      {
+        kind = substr($0, 1, 1); line = substr($0, 2)
+        if (line ~ /^[ \t]*\[/) { table = line; sub(/#.*/, "", table); gsub(/[ \t]/, "", table) }
+        if (kind == " ") next
+        if (table != "[package]" || line !~ /^[ \t]*version[ \t]*=/) { counted = 1; exit }
+        edits++
+      }
+      END { if (counted || !edits) print commit }
+    ' <<< "$diff") || return 1
+  done
   touched=$(git rev-list "$@" -- "$locks") || return 1
   for commit in $touched; do
     diff=$(git show "${diff_options[@]}" --format= -U0 "$commit" -- "$locks") || return 1

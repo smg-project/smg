@@ -2636,9 +2636,9 @@ def test_check_reads_the_registries_for_versions_published_already(repo: Sandbox
     # line): the tag's dispatch skipped it, so the commits after the publish time keep counting, tag or no tag
     repo.tool("tag", "1.14.0-rc.1", PUSH="1")
     early = "2000-01-01T00:00:00Z"
-    since_early = repo.git(
-        "rev-list", "--count", f"--after={early}", "origin/release/1.14", "--", "crates/symphony"
-    )
+    # every commit on the crate since then but the cut's bump, which changes only its version line
+    window = (f"--after={early}", "origin/release/1.14", "--", "crates/symphony")
+    since_early = int(repo.git("rev-list", "--count", *window)) - 1
     held = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB=f"smg-symphony=0.6.0@{early}")
     assert (
         f"smg-symphony 0.6.0 ({since_early} commit(s) after it was published ({early}))"
@@ -2702,6 +2702,51 @@ def test_the_registry_ignores_only_version_changes_in_a_lock(repo: Sandbox) -> N
     moved = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
     missed = "1 commit(s) after its bump; the registry gave no publish time"
     assert f"smg-symphony 0.6.0 ({missed})" in moved.stdout
+
+
+@pytest.mark.parametrize(
+    "version,requirement,source,missed",
+    [
+        # the [package] version line alone, set to the version the registry holds
+        ("0.6.1", "1.0.0", False, 0),
+        # a dependency's requirement: a version line under another table
+        ("0.6.0", "1.0.1", False, 1),
+        # the version line and a source file
+        ("0.6.1", "1.0.0", True, 1),
+    ],
+    ids=["package-version-only", "dependency-requirement", "source-and-version"],
+)
+def test_the_registry_ignores_only_the_package_version_line_of_a_manifest(
+    repo: Sandbox, version: str, requirement: str, source: bool, missed: int
+) -> None:
+    """A commit that sets a published crate's manifest to the version the registry holds (main after a release,
+    #12141) brings nothing the registry lacks; a dependency's requirement or a source change in it does."""
+    manifest = "crates/symphony/Cargo.toml"
+    serde = '\n[dependencies.serde]\nversion = "{}"\n'
+    repo.cut()  # smg-symphony 0.6.0
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put(manifest, versioned("smg-symphony", "0.6.0") + serde.format("1.0.0"))
+    repo.git("commit", "--quiet", "-am", "chore(symphony): takes serde")
+    repo.land_on_release()
+    published = utc_second_after(repo.git("log", "-1", "--format=%cI", "origin/release/1.14"))
+    time.sleep(1.1)
+    repo.put(manifest, versioned("smg-symphony", version) + serde.format(requirement))
+    if source:
+        repo.put(
+            "crates/symphony/src/lib.rs", "pub fn parse() {}\npub fn more() {}\npub fn later() {}\n"
+        )
+    repo.git("commit", "--quiet", "-am", "chore(symphony): later")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    done = repo.tool(
+        "check", "1.14.0-rc.1", check=False, CRATES_STUB=f"smg-symphony={version}@{published}"
+    )
+    if missed:
+        after = f"{missed} commit(s) after it was published ({published})"
+        assert f"smg-symphony {version} ({after})" in done.stdout
+    else:
+        assert "[ok]   registry:" in done.stdout
+        assert f"smg-symphony {version}" in done.stdout.split("[note] registry:")[-1]
 
 
 @pytest.mark.parametrize(
