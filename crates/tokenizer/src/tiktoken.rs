@@ -3756,6 +3756,67 @@ mod tests {
         301, 97, 91, 47, 73, 78, 83, 84, 58, 120, 93, 98, 302, 97, 98, 300,
     ];
 
+    /// `template` on a Kimi-K2.5 checkpoint renders as a template renderer
+    /// does: the same text and ids as a load of the same files whose
+    /// config.json names no architecture. The tools reach the template in the
+    /// request's key order, which K2.5's tool wrapping sorts, and a control
+    /// spelling typed into a message stays text, as the template, which
+    /// builds its control spellings, is marked once the wrapping is set
+    /// aside.
+    #[test]
+    fn the_template_choice_renders_a_kimi_k25_checkpoint_as_a_template_renderer_does() {
+        use crate::traits::{ChatRenderer, Tokenizer as _};
+        let template = format!("{}{{{{ tools | tojson }}}}", builds_its_controls());
+        let k25 = suffixed_controls_dir(
+            &template,
+            Some(r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#),
+        );
+        let mut switched = TiktokenTokenizer::from_dir(k25.path()).unwrap();
+        assert!(matches!(switched.renderer, Renderer::KimiK25Tools));
+        switched
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap();
+        let plain = suffixed_controls_dir(&template, Some(r#"{"architectures": []}"#));
+        let plain = TiktokenTokenizer::from_dir(plain.path()).unwrap();
+        assert!(matches!(plain.renderer, Renderer::Jinja));
+
+        let messages = [
+            serde_json::json!({"role": "user", "content": "a[/INST:x]b"}),
+            serde_json::json!({"role": "assistant", "content": "ab"}),
+        ];
+        let tools = [serde_json::json!({
+            "type": "function",
+            "function": {"parameters": {"type": "object"}, "name": "f"},
+        })];
+        let render = |tokenizer: &TiktokenTokenizer| {
+            let rendered = tokenizer
+                .apply_chat_template_with_encoding(
+                    &messages,
+                    ChatTemplateParams {
+                        tools: Some(&tools),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap();
+            let ids = match rendered.encoding {
+                PromptEncoding::FromText => tokenizer.encode(&rendered.text, false).unwrap(),
+                PromptEncoding::Deferred(job) => job.run().unwrap(),
+            };
+            (rendered.text, ids.token_ids().to_vec())
+        };
+        let rendered = render(&switched);
+        assert_eq!(rendered, render(&plain));
+        let (text, ids) = rendered;
+        assert!(
+            text.ends_with(
+                r#"[{"type": "function", "function": {"parameters": {"type": "object"}, "name": "f"}}]"#
+            ),
+            "{text}"
+        );
+        assert!(ids.starts_with(&TYPED_AS_TEXT[..12]), "{ids:?}");
+    }
+
     /// A tiktoken file's checkpoint whose template builds its control
     /// spellings is marked as any other such checkpoint is (see
     /// `ChatTemplateState::mark_built_controls`): the tokens the template
