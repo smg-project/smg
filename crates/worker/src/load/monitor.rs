@@ -2522,15 +2522,18 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         }
-        let dated = if !confirming {
-            dropped_floors
-        } else if dropped_floors != 0
-            || replaces_member
-            || (omitted != 0 && anchor.conflict.is_some())
-        {
+        // Reconfirming the same members can clear one rank's floor
+        // without retiring a lagging sibling's progress on every poll.
+        let retire_set = confirming
+            && (replaces_member
+                || (omitted != 0 && anchor.conflict.is_some())
+                || (dropped_floors != 0 && anchor.confirmed_mask != width.mask));
+        let dated = if retire_set {
             width.mask
+        } else if confirming {
+            dropped_floors | anchor.additions(width.mask)
         } else {
-            anchor.additions(width.mask)
+            dropped_floors
         };
         let partial = !load.lists_every_rank();
         // The poll consumes the pending flush. Let a complete push
@@ -2712,7 +2715,7 @@ impl<G: Generation> WorkerMonitor<G> {
         self.unqueue(file);
         file.queued = false;
         if dropped_floors != 0 {
-            if confirming {
+            if retire_set {
                 file.width.retire_before(asked);
             } else {
                 file.width.date_ranks(dropped_floors, asked);

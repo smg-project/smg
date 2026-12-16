@@ -1763,6 +1763,18 @@ async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
         monitor.poll_mode_for(&w, at(2100), Duration::from_secs(1)),
         PollMode::Fallback
     );
+    // An explicit, newer limit wins over the queued batch.
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(2995));
+    }
+    let mut reply = poll_with_slots(&[(0, 1000)], 2, 16);
+    reply.dp_rank_count_unverified = true;
+    polled_between(&monitor, &w, (at(3000), at(3005)), reply);
+    assert_eq!(
+        published_report(&monitor, w.url()).loads[0].max_running_requests,
+        16
+    );
+    assert_eq!(w.max_running_requests(), Some(20));
 }
 
 #[tokio::test]
@@ -1789,4 +1801,30 @@ async fn rank_width_receipt_silence_spends_accumulated_progress_credit() {
             monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(2110), None);
         }
     }
+}
+
+#[tokio::test]
+async fn rank_width_dropping_one_floor_keeps_other_ranks_progress() {
+    let (monitor, w) = rank_monitor("grpc://independent-progress:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let ranks = &[(0, 1000), (1, 1000)];
+    polled_at(&monitor, &w, t, poll_with_slots(ranks, 2, 8));
+    for i in 1..=8 {
+        let tick = i * 1000;
+        for rank in 0..if i == 1 { 1 } else { 3 } {
+            let mut row = rank_push(3, 4);
+            if rank == 1 {
+                row.age = Duration::from_secs(1);
+            }
+            monitor.apply_pushed_load(&w, rank, &row, at(tick - 100));
+        }
+        monitor.flush_pushed();
+        if i == 1
+            || monitor.poll_mode_for(&w, at(tick), Duration::from_secs(1)) != PollMode::Suppressed
+        {
+            polled_at(&monitor, &w, at(tick), poll_with_slots(ranks, 2, 0));
+        }
+    }
+    assert_eq!(w.max_running_requests(), Some(12));
 }
