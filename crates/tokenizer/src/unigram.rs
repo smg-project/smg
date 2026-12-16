@@ -294,12 +294,39 @@ impl Candidates {
     }
 }
 
+/// Why [`UnigramEncoder::from_tokenizer`] did not build a direct encoder.
+#[derive(Debug)]
+pub(crate) enum UnigramLoadError {
+    /// The tokenizer configuration falls outside the direct Unigram subset;
+    /// callers fall back to the library pipeline.
+    Declined(Declined),
+    /// The `precompiled_charsmap` is corrupt on an ASCII key or header/trie
+    /// walk read at load. Callers fail at load rather than falling back and
+    /// deferring a panic into request handling.
+    CorruptCharsmap(String),
+}
+
+impl From<Declined> for UnigramLoadError {
+    fn from(declined: Declined) -> Self {
+        Self::Declined(declined)
+    }
+}
+
+impl std::fmt::Display for UnigramLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Declined(declined) => std::fmt::Display::fmt(declined, f),
+            Self::CorruptCharsmap(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Checked view over a `spm_precompiled::Precompiled` binary charsmap
 /// (`[trie_size: u32, trie: [u32; trie_size / 4], normalized: utf8]`).
 ///
 /// Every double-array transition and replacement slice boundary is checked
-/// before indexing, so a malformed map declines cleanly at load instead of
-/// panicking under either `panic = "unwind"` or `panic = "abort"`.
+/// before indexing, returning `Err` with a corruption reason instead of
+/// panicking inside `spm_precompiled`.
 struct Charsmap {
     trie_raw: Vec<u8>,
     trie_len: usize,
@@ -308,34 +335,34 @@ struct Charsmap {
 
 impl Charsmap {
     /// Extracts and validates the header and UTF-8 replacement blob of `map`.
-    fn from_precompiled(map: &Precompiled) -> Result<Self, Declined> {
+    fn from_precompiled(map: &Precompiled) -> Result<Self, String> {
         let value = serde_json::to_value(map)
-            .map_err(|_| Declined::from("the precompiled character map cannot be serialized"))?;
+            .map_err(|_| String::from("the precompiled character map cannot be serialized"))?;
         let encoded = value
             .get("precompiled_charsmap")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| Declined::from("the precompiled character map has no bytes"))?;
+            .ok_or_else(|| String::from("the precompiled character map has no bytes"))?;
         let mut raw = STANDARD
             .decode(encoded)
-            .map_err(|_| Declined::from("the precompiled character map is not valid base64"))?;
+            .map_err(|_| String::from("the precompiled character map is not valid base64"))?;
         let header: [u8; 4] = raw
             .get(..4)
             .and_then(|slice| slice.try_into().ok())
-            .ok_or_else(|| Declined::from("the precompiled character map is truncated"))?;
+            .ok_or_else(|| String::from("the precompiled character map is truncated"))?;
         let trie_size = u32::from_le_bytes(header) as usize;
         let trie_len = trie_size / 4;
         let norm_start = trie_len
             .checked_mul(4)
             .and_then(|bytes| bytes.checked_add(4))
-            .ok_or_else(|| Declined::from("the precompiled character map header overflows"))?;
+            .ok_or_else(|| String::from("the precompiled character map header overflows"))?;
         if norm_start > raw.len() {
-            return Err(Declined::from(
+            return Err(String::from(
                 "the precompiled character map trie is truncated",
             ));
         }
         let norm_bytes = raw.split_off(norm_start);
         let norm = String::from_utf8(norm_bytes).map_err(|_| {
-            Declined::from("the precompiled character map replacements are not UTF-8")
+            String::from("the precompiled character map replacements are not UTF-8")
         })?;
         Ok(Self {
             trie_raw: raw,
@@ -354,14 +381,14 @@ impl Charsmap {
         Some(u32::from_le_bytes(bytes) as usize)
     }
 
-    /// Checked equivalent of `Precompiled::transform`: returns `Err(Declined)`
-    /// whenever the trie walk indexes past the array or the matched replacement
-    /// offset falls past the blob or inside a multi-byte UTF-8 character.
-    fn transform(&self, chunk: &str) -> Result<Option<&str>, Declined> {
+    /// Checked equivalent of `Precompiled::transform`: returns `Err` whenever
+    /// the trie walk indexes past the array or the matched replacement offset
+    /// falls past the blob or inside a multi-byte UTF-8 character.
+    fn transform(&self, chunk: &str) -> Result<Option<&str>, String> {
         let mut node_pos = 0usize;
         let mut unit = self
             .unit(node_pos)
-            .ok_or_else(|| Declined::from("the precompiled character map trie is malformed"))?;
+            .ok_or_else(|| String::from("the precompiled character map trie is malformed"))?;
         node_pos ^= (unit >> 10) << ((unit & (1usize << 9)) >> 6);
         let mut first_result: Option<usize> = None;
         for &c in chunk.as_bytes() {
@@ -371,14 +398,14 @@ impl Charsmap {
             node_pos ^= usize::from(c);
             unit = self
                 .unit(node_pos)
-                .ok_or_else(|| Declined::from("the precompiled character map trie is malformed"))?;
+                .ok_or_else(|| String::from("the precompiled character map trie is malformed"))?;
             if (unit & ((1usize << 31) | 0xFF)) != usize::from(c) {
                 break;
             }
             node_pos ^= (unit >> 10) << ((unit & (1usize << 9)) >> 6);
             if (unit >> 8) & 1 == 1 {
                 let leaf = self.unit(node_pos).ok_or_else(|| {
-                    Declined::from("the precompiled character map trie leaf is out of bounds")
+                    String::from("the precompiled character map trie leaf is out of bounds")
                 })?;
                 if first_result.is_none() {
                     first_result = Some(leaf & ((1usize << 31) - 1));
@@ -389,7 +416,7 @@ impl Charsmap {
             return Ok(None);
         };
         if index > self.norm.len() || !self.norm.is_char_boundary(index) {
-            return Err(Declined::from(
+            return Err(String::from(
                 "the precompiled character map replacement offset is malformed",
             ));
         }
@@ -401,7 +428,7 @@ impl Charsmap {
         self.norm
             .get(index..index2)
             .map(Some)
-            .ok_or_else(|| Declined::from("the precompiled character map replacement is malformed"))
+            .ok_or_else(|| String::from("the precompiled character map replacement is malformed"))
     }
 }
 
@@ -430,8 +457,9 @@ struct Admitted {
 
 impl Admitted {
     /// Builds the admitted non-ASCII bitsets by querying `map` once per
-    /// candidate code point, declining if any probe meets a malformed entry.
-    fn of(map: &Charsmap) -> Result<Self, Declined> {
+    /// candidate code point, returning `Err` if any candidate probe meets a
+    /// malformed entry.
+    fn of(map: &Charsmap) -> Result<Self, String> {
         let mut buffer = [0u8; 4];
         let mut two_byte = [0u64; TWO_BYTE_WORDS];
         for range in TWO_BYTE_CANDIDATES {
@@ -499,34 +527,37 @@ pub(crate) struct UnigramEncoder {
 }
 
 impl UnigramEncoder {
-    /// The encoder of `tokenizer`, or why it is not one this path
-    /// reproduces.
+    /// The encoder of `tokenizer`, or why it cannot be built: either
+    /// [`UnigramLoadError::Declined`] when the configuration is outside this
+    /// path's subset, or [`UnigramLoadError::CorruptCharsmap`] when the map
+    /// header or an ASCII key entry is corrupt.
     pub(crate) fn from_tokenizer<M: Model + ModelView>(
         tokenizer: &TokenizerOf<M>,
-    ) -> Result<Self, Declined> {
+    ) -> Result<Self, UnigramLoadError> {
         let ModelWrapper::Unigram(model) = tokenizer.get_model().wrapper() else {
-            return Err(Declined::from("the model is not Unigram"));
+            return Err(Declined::from("the model is not Unigram").into());
         };
         if tokenizer.get_truncation().is_some() {
-            return Err(Declined::from("truncation is configured"));
+            return Err(Declined::from("truncation is configured").into());
         }
         if tokenizer.get_padding().is_some() {
-            return Err(Declined::from("padding is configured"));
+            return Err(Declined::from("padding is configured").into());
         }
         let Some(NormalizerWrapper::Precompiled(normalizer)) = tokenizer.get_normalizer() else {
-            return Err(Declined::from(
-                "the normalizer is not a precompiled character map alone",
-            ));
+            return Err(
+                Declined::from("the normalizer is not a precompiled character map alone").into(),
+            );
         };
         if model.byte_fallback() {
-            return Err(Declined::from("the model falls back to bytes"));
+            return Err(Declined::from("the model falls back to bytes").into());
         }
         if model.alpha.is_some_and(|alpha| alpha != 0.0) {
-            return Err(Declined::from("the model samples its paths"));
+            return Err(Declined::from("the model samples its paths").into());
         }
         let marker = Self::marker(tokenizer)?;
         let (prefix, suffix) = WordPieceEncoder::frame(tokenizer)?;
         let added = Self::added_tokens(tokenizer)?;
+        let unknown = Self::unknown(model)?;
         // One pass over the pieces: the score of each, and what it adds to
         // the candidates.
         let mut score = Vec::with_capacity(model.get_vocab_size());
@@ -534,15 +565,19 @@ impl UnigramEncoder {
             score.push(*piece_score);
             piece.as_str()
         }));
-        let charsmap = Charsmap::from_precompiled(normalizer)?;
-        let kept = Self::kept(&charsmap)?;
-        let admitted = Box::new(Admitted::of(&charsmap)?);
+        let charsmap =
+            Charsmap::from_precompiled(normalizer).map_err(UnigramLoadError::CorruptCharsmap)?;
+        let kept = Self::kept(&charsmap).map_err(UnigramLoadError::CorruptCharsmap)?;
+        let admitted = Box::new(
+            Admitted::of(&charsmap)
+                .map_err(|reason| UnigramLoadError::Declined(Declined::from(reason)))?,
+        );
         Ok(Self {
             marker,
             added,
             prefix,
             suffix,
-            unknown: Self::unknown(model)?,
+            unknown,
             unknown_score: model.min_score - UNKNOWN_PENALTY,
             score,
             candidates,
@@ -586,7 +621,7 @@ impl UnigramEncoder {
     /// Which bytes of ASCII the character map leaves as they are: the map
     /// is asked for each. A carriage return is never one: with a line feed
     /// after it, it is one cluster.
-    fn kept(map: &Charsmap) -> Result<[bool; 128], Declined> {
+    fn kept(map: &Charsmap) -> Result<[bool; 128], String> {
         let mut kept = [false; 128];
         for (byte, slot) in (0u8..).zip(kept.iter_mut()) {
             let c = char::from(byte);

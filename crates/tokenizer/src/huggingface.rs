@@ -62,7 +62,7 @@ use crate::{
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
         SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
-    unigram::UnigramEncoder,
+    unigram::{UnigramEncoder, UnigramLoadError},
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
     wordpiece::WordPieceEncoder,
 };
@@ -523,7 +523,7 @@ impl DirectEncoders {
     /// else none and `tokenizers` encodes. The choice is logged once, with
     /// the reasons the paths before it declined, and counted per path
     /// ([`encode_path::encode_path_loads`]).
-    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Self {
+    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Result<Self> {
         #[cfg(feature = "tokenizers-v1")]
         let v1_declined = match V1Encoder::from_tokenizer(
             tokenizer,
@@ -532,12 +532,12 @@ impl DirectEncoders {
             Ok(v1) => {
                 encode_path::note_load(EncodePath::V1);
                 tracing::info!(path = %EncodePath::V1, "tokenizer encode path");
-                return Self {
+                return Ok(Self {
                     v1: Some(v1),
                     native: None,
                     wordpiece: None,
                     unigram: None,
-                };
+                });
             }
             Err(declined) => declined,
         };
@@ -557,7 +557,12 @@ impl DirectEncoders {
                     ),
                     Err(wordpiece) => match UnigramEncoder::from_tokenizer(tokenizer) {
                         Ok(unigram) => (None, None, Some(unigram), EncodePath::Native, None),
-                        Err(unigram) => {
+                        Err(UnigramLoadError::CorruptCharsmap(reason)) => {
+                            return Err(Error::msg(format!(
+                                "Failed to load tokenizer: invalid precompiled character map: {reason}"
+                            )));
+                        }
+                        Err(UnigramLoadError::Declined(unigram)) => {
                             let declined = match tokenizer.get_model().wrapper() {
                                 ModelWrapper::WordPiece(_) => wordpiece.to_string(),
                                 ModelWrapper::Unigram(_) => unigram.to_string(),
@@ -594,13 +599,13 @@ impl DirectEncoders {
             native_declined = native_declined.as_deref(),
             "tokenizer encode path"
         );
-        Self {
+        Ok(Self {
             #[cfg(feature = "tokenizers-v1")]
             v1: None,
             native,
             wordpiece,
             unigram,
-        }
+        })
     }
 
     /// Words the `tokenizers` model may cache per thread: none behind the
@@ -1666,7 +1671,7 @@ impl HuggingFaceTokenizer {
             }
         }
 
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        let mut encoders = DirectEncoders::choose(&tokenizer)?;
         let model_max_id = tokenizer.get_model().read().and_then(|read| read.max_id);
         let listing = tokenizer
             .get_model()
@@ -2529,7 +2534,11 @@ impl HuggingFaceTokenizer {
 
     /// Create from an existing HuggingFace tokenizer
     pub fn from_tokenizer(mut tokenizer: HfTokenizer) -> Self {
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        #[expect(
+            clippy::panic,
+            reason = "infallible constructor matches the library's load-time panic on a corrupt precompiled character map"
+        )]
+        let mut encoders = DirectEncoders::choose(&tokenizer).unwrap_or_else(|err| panic!("{err}"));
         Self::bound_bpe_cache(&mut tokenizer, encoders.bpe_words_cached());
         encoders.seed_native(tokenizer.get_model(), None, None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
