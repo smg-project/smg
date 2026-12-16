@@ -110,11 +110,13 @@ fn now_ms() -> u64 {
 /// Circuit breaker implementation using lock-free atomics for hot paths.
 ///
 /// This implementation avoids RwLock contention by using atomic operations
-/// for state checks (the most common operation). Only state transitions
-/// and the record of a failure use compare-and-swap, which is still
-/// lock-free. The one mutex serializes the state gauge writes a transition
-/// makes, so the gauge cannot end up behind the state; the check and record
-/// paths never take it.
+/// for state checks (the most common operation). The record of a failure
+/// counts by compare-and-swap, which is still lock-free. Two mutexes stay off
+/// the check path: `gauge_lock` serializes the state gauge writes a
+/// transition makes, so the gauge cannot end up behind the state, and
+/// `reset_lock` serializes a reset against a recorder's move to open. A
+/// recorder takes `reset_lock` only to open the circuit; an outcome that
+/// makes no such move takes no lock.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     /// Circuit state stored as atomic u8 (0=Closed, 1=Open, 2=HalfOpen)
@@ -135,6 +137,25 @@ pub struct CircuitBreaker {
     metrics: WorkerHandles,
     /// Serializes the state gauge writes (see `publish_state_gauge`).
     gauge_lock: Mutex<()>,
+    /// How many resets the breaker has had. A recorder reads it before it
+    /// counts an outcome and moves the circuit only if it still reads the
+    /// same number under `reset_lock`: an outcome counted before a reset
+    /// never moves the circuit after it. The epoch is bumped last in a
+    /// reset, after the streak is zeroed, so a recorder that reads the new
+    /// epoch is ordered after the zeroing, and one that counted into the
+    /// old streak read the old epoch.
+    ///
+    /// The cost is one-sided: a recorder that read the epoch before a reset
+    /// and counts its failure after it counts into the fresh streak, a
+    /// legitimate post-reset failure, yet finds the epoch moved and does not
+    /// open (or reopen) the circuit. The next failure does, or the window
+    /// expires and the count restarts.
+    reset_epoch: AtomicU64,
+    /// Serializes a reset's bump of `reset_epoch` and close against the
+    /// check and move of a recorder's transition. Only a transition takes
+    /// it; an outcome that makes none takes no lock and writes no word
+    /// beyond its own counters.
+    reset_lock: Mutex<()>,
 }
 
 impl CircuitBreaker {
@@ -161,6 +182,8 @@ impl CircuitBreaker {
             config,
             metrics: WorkerHandles::new(metric_label),
             gauge_lock: Mutex::new(()),
+            reset_epoch: AtomicU64::new(0),
+            reset_lock: Mutex::new(()),
         }
     }
 
@@ -258,6 +281,13 @@ impl CircuitBreaker {
 
     /// Record a failed request
     pub fn record_failure(&self) {
+        let epoch = self.reset_epoch.load(Ordering::Acquire);
+        let failures = self.count_failure();
+        self.settle_failure(epoch, failures);
+    }
+
+    /// Count a failure into the streak; returns the streak's count after it.
+    fn count_failure(&self) -> u64 {
         self.total_failures.fetch_add(1, Ordering::Relaxed);
         self.consecutive_successes.store(0, Ordering::Release);
         // A closed circuit's failure later than the window after the last one
@@ -292,19 +322,50 @@ impl CircuitBreaker {
 
         // The later time stays: a recorder that was delayed does not rewind it.
         self.last_failure_time_ms.fetch_max(now, Ordering::AcqRel);
+        failures
+    }
 
+    /// Move the circuit for a failure counted to `failures`, unless a reset
+    /// came after `epoch` was read (before the failure was counted).
+    fn settle_failure(&self, epoch: u64, failures: u64) {
         let current_state = CircuitState::from_int(self.state.load(Ordering::Acquire));
 
         match current_state {
             CircuitState::Closed => {
                 if failures >= u64::from(self.config.failure_threshold) {
-                    self.transition_to(CircuitState::Open);
+                    self.open_in_epoch(epoch, None);
                 }
             }
-            CircuitState::HalfOpen => {
-                self.transition_to(CircuitState::Open);
-            }
+            CircuitState::HalfOpen => self.open_in_epoch(epoch, None),
             CircuitState::Open => {}
+        }
+    }
+
+    /// Open the circuit, only while no reset has come after `epoch`. With
+    /// `from` set, it swaps only from that state; `None` swaps from any
+    /// state. The check and the swap are under `reset_lock`, so a reset
+    /// cannot slip between them.
+    fn open_in_epoch(&self, epoch: u64, from: Option<CircuitState>) {
+        let _guard = self.reset_lock.lock();
+        if self.reset_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        match from {
+            None => self.transition_to(CircuitState::Open),
+            Some(from) => {
+                if self
+                    .state
+                    .compare_exchange(
+                        from.as_int(),
+                        STATE_OPEN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    self.entered(from, CircuitState::Open, None);
+                }
+            }
         }
     }
 
@@ -331,6 +392,7 @@ impl CircuitBreaker {
             self.total_successes.fetch_add(1, Ordering::Relaxed);
             self.failure_streak.store(0, Ordering::Release);
         } else {
+            let epoch = self.reset_epoch.load(Ordering::Acquire);
             self.total_failures.fetch_add(1, Ordering::Relaxed);
             // The streak takes the failure as `record_failure` counts one
             // on a closed circuit: one swap commits the count with the
@@ -361,18 +423,8 @@ impl CircuitBreaker {
             self.last_failure_time_ms.fetch_max(now, Ordering::AcqRel);
             // From closed alone: a circuit another thread put on trial
             // behind the read above is not this call's to reopen.
-            if failures >= u64::from(self.config.failure_threshold)
-                && self
-                    .state
-                    .compare_exchange(
-                        STATE_CLOSED,
-                        STATE_OPEN,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .is_ok()
-            {
-                self.entered(CircuitState::Closed, CircuitState::Open, None);
+            if failures >= u64::from(self.config.failure_threshold) {
+                self.open_in_epoch(epoch, Some(CircuitState::Closed));
             }
         }
         self.publish_outcome(success);
@@ -463,10 +515,20 @@ impl CircuitBreaker {
     /// Reset the circuit breaker to closed state. A circuit that is closed
     /// already makes no transition, so the counters are zeroed and the gauges
     /// published here as well.
+    ///
+    /// Once it returns, the circuit opens only on failures counted after it:
+    /// a recorder that counted before the reset finds the epoch moved and
+    /// leaves the circuit alone (see `reset_epoch` for the one-sided cost).
     pub fn reset(&self) {
-        self.transition_to(CircuitState::Closed);
-        self.failure_streak.store(0, Ordering::Release);
-        self.consecutive_successes.store(0, Ordering::Release);
+        {
+            let _guard = self.reset_lock.lock();
+            self.transition_to(CircuitState::Closed);
+            self.failure_streak.store(0, Ordering::Release);
+            self.consecutive_successes.store(0, Ordering::Release);
+            // Last, so a recorder that reads the new epoch is ordered after
+            // the zeroing above (the `AcqRel` bump pairs with its `Acquire` load).
+            self.reset_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.publish_gauge_metrics();
     }
 
@@ -601,6 +663,8 @@ impl Clone for CircuitBreaker {
             config: self.config.clone(),
             metrics: WorkerHandles::new(self.metric_label()),
             gauge_lock: Mutex::new(()),
+            reset_epoch: AtomicU64::new(0),
+            reset_lock: Mutex::new(()),
         }
     }
 }
@@ -1211,6 +1275,135 @@ mod tests {
                 assert_eq!(cb.peek_state(), CircuitState::HalfOpen, "the trial stands");
             }
             cb.record_success();
+        }
+        done.store(true, Ordering::Relaxed);
+        racer.join().unwrap();
+    }
+
+    /// A failure counted before a reset opens no circuit after it: the
+    /// recorder is held between its count and its move, with no sleep.
+    #[test]
+    fn a_failure_counted_before_a_reset_opens_no_closed_circuit() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_config_and_label(config, String::new());
+        let epoch = cb.reset_epoch.load(Ordering::Acquire);
+        let failures = cb.count_failure();
+        assert_eq!(failures, 1);
+        cb.reset();
+        cb.settle_failure(epoch, failures);
+        assert_eq!(cb.peek_state(), CircuitState::Closed);
+        assert_eq!(cb.consecutive_failures(), 0);
+        // A failure counted after the reset still opens it.
+        cb.record_failure();
+        assert_eq!(cb.peek_state(), CircuitState::Open);
+    }
+
+    /// The same for a trial, through the `HalfOpen` arm: the reset closes
+    /// the circuit, it trips and goes on trial again, and the stale failure
+    /// settles on that new trial and must not reopen it.
+    #[test]
+    fn a_failure_counted_before_a_reset_reopens_no_trial() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_config_and_label(config, String::new());
+        cb.record_failure();
+        assert!(cb.try_half_open());
+        let epoch = cb.reset_epoch.load(Ordering::Acquire);
+        let failures = cb.count_failure();
+        cb.reset();
+        cb.record_failure();
+        assert!(cb.try_half_open());
+        assert_eq!(cb.peek_state(), CircuitState::HalfOpen);
+        cb.settle_failure(epoch, failures);
+        assert_eq!(cb.peek_state(), CircuitState::HalfOpen, "the trial stands");
+    }
+
+    /// The closed-only record opens through the same epoch check: a reset
+    /// between the record's read of the epoch and its move leaves the
+    /// circuit closed on an empty streak.
+    #[test]
+    fn a_closed_only_open_after_a_reset_moves_no_circuit() {
+        let cb = CircuitBreaker::new();
+        let epoch = cb.reset_epoch.load(Ordering::Acquire);
+        cb.reset();
+        cb.open_in_epoch(epoch, Some(CircuitState::Closed));
+        assert_eq!(cb.peek_state(), CircuitState::Closed);
+        cb.open_in_epoch(
+            cb.reset_epoch.load(Ordering::Acquire),
+            Some(CircuitState::Closed),
+        );
+        assert_eq!(cb.peek_state(), CircuitState::Open);
+    }
+
+    /// The closed-only record, replayed by hand: a failure that read the
+    /// epoch, counted to the threshold and was then reset away opens
+    /// nothing, and the streak stays empty. The recorder's steps run in
+    /// order with the reset held between its count and its move; the
+    /// stress test below covers the real entry points.
+    #[test]
+    fn a_record_while_closed_counted_before_a_reset_opens_nothing() {
+        let config = CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..Default::default()
+        };
+        let cb = CircuitBreaker::with_config_and_label(config, String::new());
+        assert!(cb.record_outcome_while_closed(false));
+        // The second failure reaches the threshold; hold it before its move.
+        let epoch = cb.reset_epoch.load(Ordering::Acquire);
+        cb.failure_streak.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(cb.consecutive_failures(), 2);
+        cb.reset();
+        cb.open_in_epoch(epoch, Some(CircuitState::Closed));
+        assert_eq!(cb.peek_state(), CircuitState::Closed);
+        assert_eq!(cb.consecutive_failures(), 0);
+        // Two failures after the reset trip it, as before.
+        assert!(cb.record_outcome_while_closed(false));
+        assert!(cb.record_outcome_while_closed(false));
+        assert_eq!(cb.peek_state(), CircuitState::Open);
+    }
+
+    /// A reset never leaves a circuit open on an empty streak by a failure
+    /// counted before it. One thread records failures at threshold 1 through
+    /// both entry points; the other resets, and once `reset` has returned an
+    /// open circuit must hold a streak: only a failure counted after the
+    /// reset can have opened it, and every failure leaves a count behind.
+    /// Only this thread zeroes the streak, so a streak of zero beside an
+    /// open circuit is a pre-reset failure's trip.
+    #[test]
+    fn a_reset_never_leaves_an_open_circuit_on_an_empty_streak() {
+        use std::sync::{atomic::AtomicBool, Arc};
+
+        let config = CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        };
+        let cb = Arc::new(CircuitBreaker::with_config_and_label(config, String::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let racer = {
+            let (cb, done) = (Arc::clone(&cb), Arc::clone(&done));
+            thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    cb.record_failure();
+                    cb.record_outcome_while_closed(false);
+                }
+            })
+        };
+        for _ in 0..20_000 {
+            cb.reset();
+            // State first, then the streak: an open state read here was
+            // opened by a count that is still in the streak unless a reset
+            // zeroed it under that failure.
+            let state = cb.peek_state();
+            let streak = cb.consecutive_failures();
+            assert!(
+                state != CircuitState::Open || streak > 0,
+                "open on an empty streak after a reset"
+            );
         }
         done.store(true, Ordering::Relaxed);
         racer.join().unwrap();
