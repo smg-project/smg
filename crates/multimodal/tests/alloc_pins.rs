@@ -3126,3 +3126,53 @@ fn small_llava_wires_allocate_no_heap_table() {
         }
     }
 }
+
+/// Llama 4's gathered `bfloat16` wire on x86-64 AVX2 writes a 336x336 RGB
+/// passthrough tile directly into the output wire buffer without taking a
+/// 338,688-byte `tile_blocks` planar buffer: only 1 large allocation (`wire`)
+/// on a cold pool, compared to 2 (`wire` + planar buffer) for `float16` and
+/// `float32`.
+#[test]
+fn llama4_bf16_wire_takes_no_tile_plane_buffer() {
+    use llm_multimodal::vision::processors::Llama4VisionProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = Llama4VisionProcessor::default();
+    let image = DynamicImage::ImageRgb8(RgbImage::new(336, 336));
+
+    #[cfg(target_arch = "x86_64")]
+    let gathered_bf16 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let gathered_bf16 = false;
+
+    for (dtype, expected_large) in [
+        (EncoderDtype::BFloat16, if gathered_bf16 { 1 } else { 2 }),
+        (EncoderDtype::Float16, 2),
+        (EncoderDtype::Float32, 2),
+    ] {
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let (inputs, count) = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    counted(|| {
+                        processor
+                            .preprocess_wire(&[&image], dtype)
+                            .expect("float dtype returns Some")
+                            .expect("336x336 passthrough succeeds")
+                    })
+                })
+                .join()
+                .expect("wire thread")
+        });
+        returned(inputs);
+        assert_eq!(
+            count.large, expected_large,
+            "336x336 ({dtype}): expected {expected_large} large buffer(s), got {count:?}"
+        );
+    }
+}
