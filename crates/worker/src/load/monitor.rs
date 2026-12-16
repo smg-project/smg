@@ -640,17 +640,29 @@ impl WidthAnchor {
         self.joined_at = None;
     }
 
-    fn additions(&self, current: u64) -> u64 {
+    /// A legacy listing can exclude a rank before the first verified
+    /// membership. A later confirmation must date that rank's return.
+    fn previous_members(&self) -> u64 {
         if self.confirmed_mask == 0 {
+            self.polled_mask
+        } else {
+            self.confirmed_mask
+        }
+    }
+
+    fn additions(&self, current: u64) -> u64 {
+        let previous = self.previous_members();
+        if previous == 0 {
             return 0;
         }
-        current & (!self.confirmed_mask | self.omitted_mask)
+        current & (!previous | self.omitted_mask)
     }
 
     fn confirm_members(&mut self, current: u64, asked: Instant) {
         let mut added = self.additions(current);
         self.omitted_mask = 0;
-        let previous = std::mem::replace(&mut self.confirmed_mask, current);
+        let previous = self.previous_members();
+        self.confirmed_mask = current;
         if previous & !current != 0 {
             self.retire_before(asked);
         } else if added != 0 {
@@ -787,8 +799,7 @@ impl WidthAnchor {
             }
         }
         let swapped = (w.complete || full_listing) && w.mask != 0 && {
-            let prev = std::mem::replace(&mut self.polled_mask, w.mask);
-            let remapped = prev != 0 && prev != w.mask;
+            let remapped = self.polled_mask != 0 && self.polled_mask != w.mask;
             if full_listing {
                 // A partial poll may have observed two generations before
                 // any complete listing. Retiring the extra IDs dates that swap.
@@ -797,6 +808,7 @@ impl WidthAnchor {
                 }
                 self.confirm_members(w.mask, asked);
             }
+            self.polled_mask = w.mask;
             self.conflict.take().is_some() || remapped
         };
         // A profiled legacy poll may shrink the width back to a previously
@@ -1482,10 +1494,12 @@ impl RankSample {
         version: Option<(u64, u64)>,
         width: RowWidth,
     ) {
+        // Retired telemetry may replace an excluded row, but an old
+        // receipt cannot move this generation's verdict time backwards.
+        self.verdict_floor = Some(at).max(self.verdict_floor.filter(|_| self.belongs_to(version)));
         self.version = version;
         self.received = Some(received);
         self.pushed_sample_at = Some(at);
-        self.verdict_floor = Some(at);
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
@@ -2155,7 +2169,7 @@ impl<G: Generation> WorkerMonitor<G> {
             && (!matches!(file.confirmation, Confirmation::Idle)
                 || excess_ids
                 || file.outside_polled_set()
-                || file.exceeds_conflict_width(observed)
+                || file.exceeds_conflict_width(observed.max(file.report.loads.len()))
                 || file.invalidated_ranks(file.samples.len()) != 0)
             && !file.defer_confirmation(now, interval)
         {
@@ -2396,7 +2410,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 rejected,
             )
         };
-        let replaces_member = anchor.confirmed_mask & !width.mask != 0;
+        let replaces_member = anchor.previous_members() & !width.mask != 0;
         let obsolete_omission = |rank: i32, sample: &RankSample| {
             sample
                 .pushed_sample_at
@@ -2433,7 +2447,26 @@ impl<G: Generation> WorkerMonitor<G> {
                         sample.keeps_rank(version, newer)
                             || (!leaving && (sample.unpublished || !can_remap))
                     }));
-        let remapped = confirming && replaces_member;
+        let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
+        // Decide all retirement cutoffs before splicing. Otherwise a
+        // pre-change push can replace the poll's only live voter and
+        // then be retired when the width evidence is applied.
+        let dropped_legacy_floor = confirming
+            && width.complete
+            && !width.pinned
+            && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
+                width.mask & rank_bit(row.dp_rank) != 0
+                    && matches!(s.width, RowWidth::Unknown(n) if n > poll_target)
+                    && s.pushed_sample_at.is_some_and(|at| at < asked)
+                    && s.keeps_rank(version, status(&row.dp_rank, s).0)
+                    && !s
+                        .explicit_width
+                        .is_some_and(|(n, at)| at >= asked && n >= s.width.pushed_floor())
+            });
+        let remapped = confirming
+            && (replaces_member
+                || (omitted != 0 && anchor.conflict.is_some())
+                || dropped_legacy_floor);
         let added = if confirming {
             anchor.additions(width.mask)
         } else {
@@ -2449,8 +2482,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let prior_verdict = (version.is_some() && !stale && thresholds.is_enabled()).then(|| {
             classic_sink::overload_vote(thresholds, &file.for_verdict(&file.report, version))
         });
-        let mut dropped_legacy_floor = false;
-        let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving, rejected) = status(rank, sample);
@@ -2521,10 +2552,6 @@ impl<G: Generation> WorkerMonitor<G> {
                     .explicit_width
                     .filter(|&(_, at)| at >= asked)
                     .map_or(0, |(n, _)| n);
-                // Even before the first complete listing, dropping a
-                // wider floor cannot make an old legacy reading current.
-                dropped_legacy_floor |= sample.pushed_sample_at.is_some_and(|at| at < asked)
-                    && sample.width.pushed_floor() > poll_target.max(retained);
                 sample.width = RowWidth::Unknown(retained);
             }
             load.dp_rank_count_unverified |= slot.is_none()

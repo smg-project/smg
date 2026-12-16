@@ -953,41 +953,45 @@ async fn rank_width_a_legacy_listing_must_reconcile_unlisted_pushes() {
 
 #[tokio::test]
 async fn rank_width_partial_attestation_preserves_matching_advertisements() {
-    let (monitor, w) = rank_monitor("grpc://partial-advertisement:9000");
-    let t = Instant::now();
-    let at = |s| t + Duration::from_secs(s);
-    let record = rank_push(2, 4);
-    for rank in [2, 3, 0] {
-        monitor.apply_pushed_load(&w, rank, &record, t);
+    for partial in [true, false] {
+        let (monitor, w) = rank_monitor("grpc://partial-advertisement:9000");
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let record = rank_push(2, 4);
+        for rank in [2, 3, 0] {
+            monitor.apply_pushed_load(&w, rank, &record, t);
+        }
+        monitor.flush_pushed();
+        if partial {
+            polled_at(&monitor, &w, at(1), poll_response(&[(0, 0)], 2, false));
+            assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        }
+        monitor.apply_pushed_load(&w, 1, &record, at(2));
+        monitor.flush_pushed();
+        for i in [3, 4] {
+            polled_at(
+                &monitor,
+                &w,
+                at(i),
+                poll_with_slots(&[(0, 0), (1, 0)], 2, 4),
+            );
+            let report = published_report(&monitor, w.url());
+            assert_eq!(report.dp_rank_count, 2);
+            assert!(report.lists_every_rank());
+        }
+        // The fallback retired 2 and 3. A delayed sample from the same
+        // generation cannot contribute capacity even on a surviving ID.
+        assert_eq!(w.max_running_requests(), Some(8));
+        let mut late = rank_push(2, 16);
+        late.age = Duration::from_millis(4500);
+        monitor.apply_pushed_load(&w, 0, &late, at(5));
+        monitor.flush_pushed();
+        assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        assert_eq!(w.max_running_requests(), Some(8));
+        monitor.apply_pushed_load(&w, 0, &record, at(6));
+        monitor.flush_pushed();
+        assert!(published_report(&monitor, w.url()).lists_every_rank());
     }
-    monitor.flush_pushed();
-    polled_at(&monitor, &w, at(1), poll_response(&[(0, 0)], 2, false));
-    assert!(!published_report(&monitor, w.url()).lists_every_rank());
-    monitor.apply_pushed_load(&w, 1, &record, at(2));
-    monitor.flush_pushed();
-    for i in [3, 4] {
-        polled_at(
-            &monitor,
-            &w,
-            at(i),
-            poll_with_slots(&[(0, 0), (1, 0)], 2, 4),
-        );
-        let report = published_report(&monitor, w.url());
-        assert_eq!(report.dp_rank_count, 2);
-        assert!(report.lists_every_rank());
-    }
-    // The fallback retired 2 and 3. A delayed sample from the same
-    // generation cannot contribute capacity even on a surviving ID.
-    assert_eq!(w.max_running_requests(), Some(8));
-    let mut late = rank_push(2, 16);
-    late.age = Duration::from_millis(4500);
-    monitor.apply_pushed_load(&w, 0, &late, at(5));
-    monitor.flush_pushed();
-    assert!(!published_report(&monitor, w.url()).lists_every_rank());
-    assert_eq!(w.max_running_requests(), Some(8));
-    monitor.apply_pushed_load(&w, 0, &record, at(6));
-    monitor.flush_pushed();
-    assert!(published_report(&monitor, w.url()).lists_every_rank());
 }
 
 #[tokio::test]
@@ -1058,4 +1062,102 @@ async fn rank_width_a_pre_shrink_legacy_reading_cannot_raise_capacity() {
         monitor.flush_pushed();
         assert!(published_report(&monitor, w.url()).lists_every_rank());
     }
+}
+
+#[tokio::test]
+async fn rank_width_a_rejoining_legacy_rank_needs_a_new_reading() {
+    for legacy in [true, false] {
+        let (monitor, w) = rank_monitor("grpc://rejoining-legacy:9000");
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut narrow = poll_with_slots(&[(0, 1000)], 1, 4);
+        narrow.dp_rank_count_unverified = legacy;
+        polled_at(&monitor, &w, t, narrow.clone());
+        narrow.dp_rank_count_unverified = false;
+        let mut live = pushed(1);
+        live.snapshot.max_running_requests = 4;
+        let mut old = pushed(1);
+        old.age = Duration::from_secs(3);
+        old.snapshot.max_running_requests = 16;
+        let received = at(1) + Duration::from_millis(50);
+        monitor.apply_pushed_load(&w, 0, &live, received);
+        monitor.apply_pushed_load(&w, 1, &old, received);
+        polled_between(&monitor, &w, (at(1), received), narrow);
+        assert_eq!(
+            monitor.poll_mode_for(&w, at(2), Duration::from_secs(10)),
+            PollMode::Fallback
+        );
+        polled_at(
+            &monitor,
+            &w,
+            at(2),
+            poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+        );
+        assert_eq!(w.max_running_requests(), Some(8));
+        old.age = Duration::from_secs(4);
+        monitor.apply_pushed_load(&w, 1, &old, at(3));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+        assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        monitor.apply_pushed_load(&w, 1, &live, at(4));
+        monitor.flush_pushed();
+        assert!(published_report(&monitor, w.url()).lists_every_rank());
+    }
+}
+
+#[tokio::test]
+async fn rank_width_fallback_must_reconcile_a_conflict_inside_the_listing() {
+    let (monitor, w) = rank_monitor("grpc://legacy-in-mask:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 2),
+    );
+    polled_at(&monitor, &w, at(1), poll_with_slots(&[(0, 1000)], 1, 4));
+    let mut expanded = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8);
+    expanded.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(2), expanded);
+    polled_at(&monitor, &w, at(3), poll_response(&[(0, 0)], 1, false));
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(4));
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(16));
+    let mode = |s| monitor.poll_mode_for(&w, at(s), Duration::from_secs(10));
+    assert_eq!(mode(5), PollMode::Fallback);
+    polled_at(
+        &monitor,
+        &w,
+        at(5),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(mode(6), PollMode::Suppressed);
+}
+
+#[tokio::test]
+async fn rank_width_a_conflicting_old_listing_cannot_validate_a_splice() {
+    let (monitor, w) = rank_monitor("grpc://legacy-splice:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    listing.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, listing);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1));
+    }
+    monitor.flush_pushed();
+    let narrow = poll_response(&[(0, 0)], 1, false);
+    polled_at(&monitor, &w, at(2), narrow.clone());
+    let received = at(3) + Duration::from_millis(50);
+    monitor.apply_pushed_load(&w, 1, &pushed(1), received);
+    polled_between(&monitor, &w, (at(3), received), narrow);
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.loads.len(), 2);
+    assert_eq!(report.dp_rank_count, 3);
 }

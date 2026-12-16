@@ -1055,3 +1055,63 @@ async fn rank_width_an_old_idle_measurement_cannot_replace_a_busy_poll() {
     monitor.apply_pushed_load(&w, 0, &idle, t + Duration::from_secs(3));
     assert!(!w.is_overloaded());
 }
+
+#[tokio::test]
+async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
+    for conflict in [false, true] {
+        let (registry, monitor) = build_monitor();
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://busy-swap:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(crate::test_support::no_health_check())
+                .overload_defaults(OverloadThresholds {
+                    waiting_requests: Some(8),
+                    token_usage: None,
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        monitor.apply_pushed_load(&w, if conflict { 1 } else { 0 }, &rank_push(2, 4), t);
+        monitor.flush_pushed();
+        if conflict {
+            polled_at(&monitor, &w, at(1000), poll_response(&[(0, 0)], 1, false));
+        }
+        let busy = pushed(1).with_requests(1, 8);
+        monitor.apply_pushed_load(&w, 0, &busy, at(2010));
+        assert!(w.is_overloaded());
+        let mut full = poll_with_slots(&[(0, 1000)], 1, 4);
+        full.loads[0].num_waiting_reqs = 8;
+        polled_between(&monitor, &w, (at(2000), at(2060)), full);
+        assert!(w.is_overloaded(), "conflict={conflict}");
+        assert_eq!(
+            published_report(&monitor, w.url()).loads[0].max_running_requests,
+            4,
+            "conflict={conflict}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_retired_receipt_cannot_move_verdict_time_backward() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, at(100), WorkerLoadResponse::default());
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(320));
+    monitor.flush_pushed();
+    versioned_poll(&monitor, &w, at(400), poll_response(&[(1, 0)], 2, false));
+    let mut retired = rank_push(2, 4);
+    retired.age = Duration::from_millis(430);
+    monitor.apply_pushed_load(&w, 0, &retired, at(500));
+    let mut busy = pushed(1).with_requests(1, 8).dp_rank_count(2);
+    busy.age = Duration::from_millis(380);
+    monitor.apply_pushed_load(&w, 0, &busy, at(600));
+    assert!(!w.is_overloaded());
+    busy.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 0, &busy, at(700));
+    assert!(w.is_overloaded());
+}
