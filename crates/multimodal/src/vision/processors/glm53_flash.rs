@@ -780,10 +780,11 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
 /// Whether a whole sub-patch of `patch` pixels a side goes to
 /// [`RgbSplitter::split_rows_short`] (sides eight to fifteen, GLM's fourteen
 /// among them) rather than [`RgbSplitter::split_rows`]. On x86-64 with AVX2
-/// the short form takes each row's one or two eight-pixel steps in place,
-/// where `split_rows` enters the split of one run once a row; on every other
-/// target (AArch64, x86-64 without AVX2) both are a split call a row. The
-/// planes are the same bytes on every target.
+/// the short form takes one sixteen-pixel step a row at fourteen whenever 48
+/// bytes remain from the row's start (and one or two eight-pixel steps
+/// otherwise) in place, where `split_rows` enters the split of one run once a
+/// row; on every other target (AArch64, x86-64 without AVX2) both are a split
+/// call a row. The planes are the same bytes on every target.
 pub(super) fn splits_short_rows(patch: usize) -> bool {
     (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch)
 }
@@ -829,13 +830,22 @@ fn write_wire_blocks<const SHORT_ROWS: bool>(
             let (red, rest) = planes.split_at_mut(plane);
             let (green, blue) = rest.split_at_mut(plane);
             if run == patch && rows == patch {
-                // The patch's rows lie a content row apart.
+                // The patch's rows lie a content row apart; leaving the rest of
+                // the frame in view on SHORT_ROWS lets the last row of a 14-pixel
+                // patch take the 16-pixel step except at the bottom-right corner.
                 let first = top * content_w + left;
-                let end = first + (patch - 1) * content_w + patch;
-                let source = &rgb[first * 3..end * 3];
                 if SHORT_ROWS {
-                    splitter.split_rows_short(source, content_w, red, green, blue, patch);
+                    splitter.split_rows_short(
+                        &rgb[first * 3..],
+                        content_w,
+                        red,
+                        green,
+                        blue,
+                        patch,
+                    );
                 } else {
+                    let end = first + (patch - 1) * content_w + patch;
+                    let source = &rgb[first * 3..end * 3];
                     splitter.split_rows(source, content_w, red, green, blue, patch);
                 }
             } else {
@@ -1686,6 +1696,8 @@ mod tests {
     #[test]
     fn an_image_takes_the_split_its_patch_side_chooses() {
         use crate::vision::rgb_runs::split_counts;
+        let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+            && RgbSplitter::detect().is_vector();
         for patch in 0..=20 {
             assert_eq!(
                 splits_short_rows(patch),
@@ -1745,6 +1757,21 @@ mod tests {
                 expected,
                 "{label}: (short, whole) splits of the band writer"
             );
+            if kernels && (8..16).contains(&patch) {
+                // At patch 14 the 140x84 content leaves only the bottom-right
+                // sub-patch's final row with fewer than 48 bytes (2 steps);
+                // slicing at each sub-patch's last pixel would take 120 steps.
+                let expected_steps = if patch == 14 {
+                    2
+                } else {
+                    whole * patch * if patch > 8 { 2 } else { 1 }
+                };
+                assert_eq!(
+                    after.eight_steps - before.eight_steps,
+                    expected_steps,
+                    "{label}: in-place eight-pixel steps of the band writer"
+                );
+            }
             let mut wire = vec![0; len];
             write_image_wire_in_bands_of::<false>(&rgb, geometry, params, &writer, &mut wire, 1)
                 .unwrap();
