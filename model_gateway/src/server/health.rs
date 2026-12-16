@@ -205,7 +205,7 @@ pub struct ModelReadiness {
     pub total_workers: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpdCapacity {
     Full,
     TextOnly,
@@ -568,7 +568,7 @@ impl ProbeState {
                     return None;
                 }
                 let capacity = if allow_text {
-                    epd_capacity(&workers, router_config, pairing, shed)
+                    epd_capacity(&workers, router_config, pairing, shed, true)
                 } else if router_config.is_sglang_epd()
                     && workers
                         .iter()
@@ -588,11 +588,13 @@ impl ProbeState {
                 );
                 full_pipeline |= capacity == EpdCapacity::Full && entry.ready;
                 // Encoder health may change between the pair scan and the
-                // per-role counts. The captured full pair can still serve text.
+                // per-role counts. Text uses its own overload candidate pool.
                 text_pair |= capacity == EpdCapacity::TextOnly
                     || (allow_text
                         && capacity == EpdCapacity::Full
-                        && entry.reason == Some("no_healthy_encode_worker"));
+                        && entry.reason == Some("no_healthy_encode_worker")
+                        && epd_capacity(&workers, router_config, pairing, shed, false)
+                            == EpdCapacity::TextOnly);
                 Some(entry)
             })
             .collect();
@@ -996,6 +998,7 @@ fn epd_capacity(
     config: &RouterConfig,
     mode: PdPairingMode,
     shed: bool,
+    check_media: bool,
 ) -> EpdCapacity {
     use std::collections::HashSet;
 
@@ -1005,43 +1008,31 @@ fn epd_capacity(
         config::types::PolicyConfig,
         routers::{
             common::kv_transfer::is_moriio_worker,
-            grpc::{
-                common::stages::pd_protocol::{PdDispatch, PdProtocol},
-                multimodal::{worker_accepts_media_refs, worker_language_model_only},
+            grpc::common::stages::{
+                encoder_feeds,
+                pd_protocol::{PdDispatch, PdProtocol},
+                WorkerSelectionStage,
             },
         },
     };
 
-    let mut encoders: Vec<_> = workers
-        .pool(RoutingPool::GrpcEncode)
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|w| {
-            w.prepared_input().is_some()
-                && worker_accepts_media_refs(*w)
-                && !worker_language_model_only(*w)
-                && admitted(*w, !shed)
-        })
-        .collect();
     let pairs = workers.pd_pairs(PdWire::Grpc, mode);
+    let encoders = if check_media {
+        WorkerSelectionStage::reference_encoders(workers, &pairs, config.engine_decides(), shed)
+    } else {
+        Vec::new()
+    };
     let cache_aware = matches!(
         config.mode.get_prefill_policy(&config.policy),
         PolicyConfig::CacheAware { .. }
     );
-    if config.engine_decides() && encoders.iter().any(|e| e.is_available()) {
-        encoders.retain(|e| e.is_available());
-    }
     // Image placement applies encoder compatibility before overload. Cache
     // the result once per worker, independent of how many pairs share it.
     let served: HashSet<_> = pairs
         .prefill
         .iter()
         .chain(pairs.decode_pool.iter())
-        .filter(|w| {
-            encoders
-                .iter()
-                .any(|e| prepared_input::compatible(*e, w.as_ref()))
-        })
+        .filter(|w| encoders.iter().any(|e| encoder_feeds(*e, w.as_ref())))
         .map(|w| w.url())
         .collect();
     let lift_prefill = !shed && cache_aware;
@@ -1051,7 +1042,11 @@ fn epd_capacity(
             .labels
             .contains_key(prepared_input::CAPABILITY_LABEL)
     };
-    let fits = |p: &dyn Worker, d: &dyn Worker| {
+    let fits = |p: &dyn Worker, d: &dyn Worker, media: bool| {
+        if media {
+            return p.metadata().spec.runtime_type == RuntimeType::Sglang
+                && prepared_input::pd_pair_fits(p, d);
+        }
         let runtime = p.metadata().spec.runtime_type;
         let Some(protocol) = PdProtocol::for_runtime(runtime) else {
             return false;
@@ -1088,7 +1083,7 @@ fn epd_capacity(
                     .filter(|d| eligible(d) && admitted(d.as_ref(), lift_decode || retry))
                 {
                     open = true;
-                    if fits(p.as_ref(), d.as_ref()) {
+                    if fits(p.as_ref(), d.as_ref(), media) {
                         return capacity;
                     }
                 }

@@ -870,14 +870,89 @@ async fn image_and_text_admit_different_revisions() {
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
+    let other = registry.get_by_url("grpc://127.0.0.1:9512").unwrap();
+    other.set_status(WorkerStatus::NotReady);
     let state = probe_state();
     let decode = registry.get_by_url(PREPARED_DECODE).unwrap();
     decode.set_overloaded(true);
     recompute(&state, &registry, &prepared_config());
     assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    // A late encoder loss must not borrow the media-only overload lift.
+    let workers = registry.get_routing_snapshot(PREPARED_MODEL);
+    assert_eq!(
+        epd_capacity(
+            &workers,
+            &prepared_config(),
+            PdPairingMode::Lenient,
+            false,
+            false
+        ),
+        EpdCapacity::Unavailable
+    );
+    other.set_status(WorkerStatus::Ready);
     decode.set_status(WorkerStatus::NotReady);
     recompute(&state, &registry, &prepared_config());
     assert!(state.readiness().workers_ready && state.readiness().text_only);
+}
+
+/// A malformed prepared contract has no encode class. A push producer
+/// does, even without a prefill, and can feed its own runtime's decode.
+#[tokio::test]
+async fn overload_uses_eligible_encoder_classes_and_handoffs() {
+    use openai_protocol::worker::RuntimeType;
+
+    let registry = prepared_pool("mooncake");
+    let mut config = prepared_config();
+    config.grand_central = true;
+    let state = probe_state();
+    let add = |port, role, runtime| {
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(runtime)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .label("mm_processor", "smg")
+    };
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    encoder.set_overloaded(true);
+    let mut invalid = test_capability(WorkerType::Encode, 1);
+    invalid.version = 2;
+    registry
+        .register(Arc::new(
+            add(9600, WorkerType::Encode, RuntimeType::Sglang)
+                .label("sglang_prepared", serde_json::to_string(&invalid).unwrap())
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+
+    registry
+        .register(Arc::new(
+            add(9601, WorkerType::Encode, RuntimeType::Vllm)
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_producer")
+                .label("ec_connector", "test")
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().text_only);
+
+    config.grand_central = false;
+    encoder.set_overloaded(false);
+    registry
+        .get_by_url(PREPARED_DECODE)
+        .unwrap()
+        .set_overloaded(true);
+    registry
+        .register(Arc::new(
+            add(9602, WorkerType::Decode, RuntimeType::Vllm).build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(!state.readiness().workers_ready);
 }
 
 /// A missing encoder cannot make an incompatible or unavailable pair usable.

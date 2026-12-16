@@ -241,6 +241,55 @@ impl WorkerSelectionStage {
         }
     }
 
+    /// Encoders eligible for an ordinary image reference at probe time.
+    /// Grand Central lifts overload only when no eligible class is open.
+    /// Classic can also lift when the open encoders feed no usable pair.
+    pub(crate) fn reference_encoders<'a>(
+        snapshot: &'a ModelWorkerSnapshot,
+        pairs: &PdPairIndex,
+        engine: bool,
+        shed: bool,
+    ) -> Vec<&'a dyn Worker> {
+        let columns = engine.then(|| snapshot.encode_columns(false, false, encode_offer));
+        let mut open = Vec::new();
+        let mut overloaded = Vec::new();
+        for (i, worker) in snapshot.pool(RoutingPool::GrpcEncode).iter().enumerate() {
+            let w = worker.as_ref();
+            let capable = match columns {
+                Some(c) => c.facts[i].class != 0 && c.facts[i].references,
+                None => {
+                    accepts_media_refs(w)
+                        && match PdProtocol::encode_handoff(w.metadata().spec.runtime_type) {
+                            Some(EncodeHandoff::PreparedInput) => w.prepared_input().is_some(),
+                            Some(EncodeHandoff::Push) => ec_role(w, "ec_producer"),
+                            _ => false,
+                        }
+                }
+            };
+            if !capable || !vision_capable(w) {
+                continue;
+            }
+            if w.is_available() {
+                open.push(w);
+            } else if !shed && overload::vetoed_by_overload_alone(w) {
+                overloaded.push(w);
+            }
+        }
+        if open.is_empty() {
+            return overloaded;
+        }
+        if !engine
+            && !overloaded.is_empty()
+            && !pair_admitted_by(pairs, None, &|w| {
+                (w.is_available() || overload::vetoed_by_overload_alone(w))
+                    && open.iter().any(|e| encoder_feeds(*e, w))
+            })
+        {
+            open.extend(overloaded);
+        }
+        open
+    }
+
     /// The widest decode window among the pairs a selection of `model_id`
     /// under `pin` could place a request on, with the rooms the request needs
     /// on that decode's runtime (`rooms_on`), when every one of those decodes
