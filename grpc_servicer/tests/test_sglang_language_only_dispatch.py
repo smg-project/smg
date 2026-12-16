@@ -6,8 +6,10 @@ manager whose scheduler socket records what it is sent."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -324,7 +326,7 @@ def test_a_failure_the_receiver_reports_reaches_the_scheduler_for_that_request(
             None,
             None,
             (grpc.StatusCode.INTERNAL, "the scheduler socket is closed"),
-            ["generation", "abort"],
+            ["generation"],
             id="a failed send ends the request with its error",
         ),
         pytest.param(
@@ -391,7 +393,7 @@ def test_no_request_waits_on_the_scheduler_socket(
 ):
     """The socket sends in order and the request ends through its state alone:
     the receiver is released at the send, nothing handed over is withdrawn,
-    and a send the socket fails aborts the request."""
+    and a send the socket fails ends the request with its error."""
     error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
     bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error if notice else None)
     servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
@@ -428,6 +430,72 @@ def test_no_request_waits_on_the_scheduler_socket(
     assert [release.is_set() for release in releases] == [True]
     assert not any(future.cancelled() for future in futures)
     assert manager.rid_to_state == {}
+
+
+@pytest.mark.parametrize(
+    ("send", "then", "ends"),
+    [
+        pytest.param("raises", None, "raised", id="a send the socket raises on raises"),
+        pytest.param("fails", None, "raised", id="a send the socket fails at once raises"),
+        pytest.param("pending", "sent", [], id="a pending send that goes out ends nothing"),
+        pytest.param("pending", "fails", ["closed"], id="a pending send that fails aborts"),
+        pytest.param("pending", "finished", [], id="a finished request is not aborted"),
+        pytest.param("pending", "retried", [], id="a later request under the id is not aborted"),
+        pytest.param("pending", "released", "released", id="a pending send holds no request"),
+    ],
+)
+def test_a_send_to_the_scheduler_ends_only_the_request_it_was_made_for(manager, send, then, ends):
+    """A send is never waited on: one the socket refuses at once raises, and one
+    it fails later aborts its request only while that request holds the id."""
+    error = OSError("closed")
+
+    async def scenario():
+        loop, errors = asyncio.get_running_loop(), []
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+        pending = loop.create_future()
+
+        def send_pyobj(obj):
+            manager.sent.append(obj)
+            if send == "raises":
+                raise error
+            if send == "fails":
+                failed = loop.create_future()
+                failed.set_exception(error)
+                return failed
+            return pending if len(manager.sent) == 1 else loop.create_future()
+
+        manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
+        obj = SimpleNamespace(rid="r", stream=True)
+        manager._req_stats_init(obj, None)
+        state = manager.rid_to_state["r"]
+        try:
+            await manager.send_for_request(obj, state)
+        except OSError:
+            return "raised"
+        if then == "released":
+            owner = weakref.ref(manager.rid_to_state.pop("r"))
+            del state
+            gc.collect()
+            return "released" if owner() is None else "held"
+        state.finished = then == "finished"
+        if then == "sent":
+            pending.set_result(None)
+        else:
+            pending.set_exception(error)
+        # The send's callback runs and schedules the abort; a retry takes the
+        # id before that abort runs.
+        await asyncio.sleep(0)
+        if then == "retried":
+            manager.rid_to_state.pop("r")
+            manager._req_stats_init(SimpleNamespace(rid="r", stream=True), None)
+        await _settle()
+        holder = manager.rid_to_state["r"]
+        assert (holder is state) == (then != "retried")
+        assert errors == [] and manager.asyncio_tasks == set()
+        queued = [holder.out_queue.get_nowait() for _ in range(holder.out_queue.qsize())]
+        return [response["error"] for response in queued]
+
+    assert asyncio.run(scenario()) == ends
 
 
 @pytest.mark.parametrize(

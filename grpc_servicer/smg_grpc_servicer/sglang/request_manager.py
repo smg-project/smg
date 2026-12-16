@@ -13,6 +13,7 @@ import signal
 import sys
 import threading
 import uuid
+import weakref
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from traceback import format_exc as get_exception_traceback
@@ -1291,27 +1292,39 @@ class GrpcRequestManager:
         """Hand ``obj`` to the scheduler on behalf of the request ``state``
         tracks, without waiting on the socket: it sends in order, so whatever
         is sent later follows ``obj``, and a stalled socket holds up no
-        consumer, abort or cancel. A send the socket fails later aborts that
-        request, if ``state`` still holds its id, with ``finished_reason`` or
-        the socket's error; one that fails at once raises here."""
+        consumer, abort or cancel. A send the socket refuses at once raises
+        here. One it fails later aborts the request with ``finished_reason`` or
+        the socket's error, only if ``state`` still holds the id when the abort
+        runs; until then the send holds no reference to ``state``."""
         sent = await self._send_to_scheduler(obj)
         if sent is None:
             return
-        rid = obj.rid
+        if sent.done():
+            if not sent.cancelled() and (error := sent.exception()) is not None:
+                raise error
+            return
+        rid, kind, owner = obj.rid, type(obj).__name__, weakref.ref(state)
 
         def abort_if_failed(sent: asyncio.Future) -> None:
             error = None if sent.cancelled() else sent.exception()
-            if error is None or self.rid_to_state.get(rid) is not state or state.finished:
+            if error is None:
                 return
-            logger.error(f"Failed to send {type(obj).__name__} of {rid} to the scheduler: {error}")
+            logger.error(f"Failed to send {kind} of {rid} to the scheduler: {error}")
             reason = finished_reason or {"type": "abort", "message": str(error)}
-            abort = asyncio.get_running_loop().create_task(
-                self.abort_request(rid, finished_reason=reason)
-            )
+            abort = asyncio.get_running_loop().create_task(self._abort_if_owned(rid, owner, reason))
             self.asyncio_tasks.add(abort)
             abort.add_done_callback(self.asyncio_tasks.discard)
 
         sent.add_done_callback(abort_if_failed)
+
+    async def _abort_if_owned(self, rid: str, owner: weakref.ref, finished_reason: dict) -> None:
+        """Abort ``rid`` while the request ``owner`` refers to still holds it
+        and runs; a later request under the same id is left alone."""
+        state = owner()
+        # abort_request finds the request by id before it first yields, so
+        # this check still holds when it does.
+        if state is not None and self.rid_to_state.get(rid) is state and not state.finished:
+            await self.abort_request(rid, finished_reason=finished_reason)
 
     async def _send_to_scheduler(self, obj):
         """Send an object to the scheduler via ZMQ. Returns the socket's send
