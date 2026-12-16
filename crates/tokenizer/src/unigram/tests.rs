@@ -1148,12 +1148,18 @@ fn compared_maps() -> Vec<(&'static str, Value)> {
     let line_feed_removed: &[(&str, &str)] = &[("\n", ""), ("\r\n", "q")];
     let line_feed_changed: &[(&str, &str)] = &[("\n", " \u{4e2d}"), ("\r\n", ""), ("\r", "x")];
     let empty: &[(&str, &str)] = &[];
+    let late_ideograph_rewrite: &[(&str, &str)] =
+        &[("\u{4e2d}\u{6587}", "CN"), ("\u{9fff}", "\u{9fff}x")];
     vec![
         ("first bytes", first_bytes_map()),
         ("answers", json!(character_map(answers))),
         ("line feed removed", json!(character_map(line_feed_removed))),
         ("line feed changed", json!(character_map(line_feed_changed))),
         ("empty", json!(character_map(empty))),
+        (
+            "late ideograph rewrite",
+            json!(character_map(late_ideograph_rewrite)),
+        ),
     ]
 }
 
@@ -3007,6 +3013,10 @@ fn unchanged_cjk_zero_copy_and_rewritten_ideographs_match_library() {
     let (benc, bmap) = with_map(&budget_cmap);
     let mut bdef = definition();
     bdef["normalizer"]["precompiled_charsmap"] = budget_cmap;
+    bdef["model"]["vocab"]
+        .as_array_mut()
+        .expect("vocab array")
+        .push(json!(["END", -2.0]));
     let blib = library(&bdef);
     assert!(
         !benc.admitted.cjk_ideographs_unchanged,
@@ -3019,9 +3029,18 @@ fn unchanged_cjk_zero_copy_and_rewritten_ideographs_match_library() {
         bmap.normalize_string(bsample)
     );
     let bwrapped = HuggingFaceTokenizer::from_tokenizer(blib.clone());
+    let got_enc = bwrapped.encode(bsample, false).expect("budget");
     assert_eq!(
-        bwrapped.encode(bsample, false).expect("budget").token_ids(),
-        blib.encode(bsample, false).expect("lib").get_ids(),
+        got_enc.token_ids(),
+        blib.encode(bsample, false).expect("lib").get_ids()
+    );
+    assert_ne!(
+        got_enc.token_ids(),
+        bwrapped
+            .encode("a\u{9ffe}b", false)
+            .expect("unrewritten")
+            .token_ids(),
+        "rewritten U+9FFF -> END must produce distinct token ids from unrewritten <unk>"
     );
 
     // 3d. Absent lead bytes cost two unit loads each (root + lead byte): 12
