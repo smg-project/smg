@@ -1018,6 +1018,7 @@ def test_managed_launcher_inherits_warmup_env_and_plans_text_only_stand_in(monke
         lambda *_args, **_kwargs: pytest.fail("managed P/D must not plan a media warmup step"),
     )
 
+    monkeypatch.setattr("smg_grpc_servicer.sglang.warmup.standin_kv_freed", lambda: False)
     managed = epd_launcher.launcher({"role": role})
     assert managed.warmup_env == WARMUP_ENV
 
@@ -1054,18 +1055,74 @@ def test_managed_launcher_inherits_warmup_env_and_plans_text_only_stand_in(monke
     if role == "prefill":
         assert len(plan.steps) == 1
         assert [req.data_parallel_rank for req in plan.steps[0].requests] == [0, 1]
-        # Opting into SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP adds the admission-step shape.
+        # Opting into SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP runs the full prefill
+        # ladder, multi-sequence prefill batches, logprob step, and second pass
+        # (still skipping the decode staircase and keeping media_leg off).
         monkeypatch.setattr(rust, "prepare_model_metadata", lambda _args: None)
         monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
         managed.prepare(args)
         opted_inputs = managed.warmup_inputs(args, facts)
         assert opted_inputs.prefill_only_step is True
+        assert opted_inputs.media_leg is False
         opted_plan = plan_warmup(opted_inputs, level="fast", nonce="abcd1234")
-        assert [s.name for s in opted_plan.steps] == ["prefill 8 tokens", "prefill 2048 tokens"]
-        assert all([r.data_parallel_rank for r in s.requests] == [0, 1] for s in opted_plan.steps)
+        assert not any(s.kind == "decode" for s in opted_plan.steps)
+        assert not any(s.kind == "media" for s in opted_plan.steps)
+        names = [s.name for s in opted_plan.steps]
+        assert "prefill 65 tokens" in names and "prefill 2048 tokens" in names
+        assert "prefill batch 4x64 tokens" in names and "prefill batch 4x65 tokens" in names
+        assert "prefill 8 tokens (logprob)" in names
+        assert all({r.data_parallel_rank for r in s.requests} == {0, 1} for s in opted_plan.steps)
     else:
         assert any(step.kind == "decode" for step in plan.steps)
         assert any(step.kind == "prefill" for step in plan.steps)
+
+
+def test_managed_launcher_resolves_server_args_for_warmup_after_kv_events_default(monkeypatch):
+    """ManagedLauncher.warmup_inputs resolves unresolved server_args so resolved
+    chunked_prefill_size reaches the warm-up planner without sealing args before
+    kv_events_default."""
+    from smg_grpc_servicer.sglang import epd_launcher
+    from smg_grpc_servicer.sglang import warmup as sglang_warmup
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.disaggregation.mode", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.utils",
+        SimpleNamespace(DisaggregationMode=object, FAKE_BOOTSTRAP_HOST="2.2.2.2"),
+    )
+    monkeypatch.setattr(
+        sglang_warmup, "resolved_server_args", lambda args: getattr(args, "resolved", args)
+    )
+
+    class SealingArgs(SimpleNamespace):
+        def resolve_once(self):
+            assert self.kv_events_config is not None
+            self.resolved = SimpleNamespace(
+                disaggregation_mode="prefill", attn_dp_size=2, chunked_prefill_size=4096
+            )
+            self._resolution_finished = True
+
+    args = SealingArgs(
+        disaggregation_mode="prefill",
+        language_only=True,
+        dp_size=2,
+        enable_dp_attention=True,
+        chunked_prefill_size=8192,
+        kv_events_config=None,
+        port=30011,
+    )
+    facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
+
+    managed = epd_launcher.launcher({"role": "prefill"})
+    # kv_events_default mutates kv_events_config while args are still unsealed.
+    assert managed.kv_events_default(args) is not None
+    assert args.kv_events_config is not None
+    assert not hasattr(args, "resolved")
+
+    inputs = managed.warmup_inputs(args, facts)
+    assert inputs is not None
+    assert inputs.max_num_batched_tokens == 4096
+    assert inputs.data_parallel_size == 2
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
