@@ -239,7 +239,7 @@ pub(crate) fn attach_tools(messages: &mut Vec<Value>, tools: &[Value]) {
 /// encoder writes it after a system message an assistant turn follows); a
 /// conversation the moves leave on the assistant's turn ends on an empty
 /// system message ([`reopen_after_the_assistant`]); one of empty system
-/// messages alone keeps them ([`only_empty_systems`]).
+/// messages alone keeps one ([`only_empty_systems`]).
 fn normalize_v4(messages: &[Value]) -> Option<Vec<Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -262,7 +262,7 @@ fn normalize_v4(messages: &[Value]) -> Option<Vec<Value>> {
         return None;
     }
     if only_empty_systems(messages) {
-        return developers_as_systems(messages);
+        return one_empty_system(messages);
     }
     let mut system_text: Vec<&str> = Vec::new();
     let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
@@ -299,7 +299,7 @@ fn normalize_v4(messages: &[Value]) -> Option<Vec<Value>> {
 /// save one between two assistant turns, which stays so that the later turn
 /// keeps its header; a conversation the drop leaves on the assistant's turn
 /// ends on an empty system message ([`reopen_after_the_assistant`]); one of
-/// empty system messages alone keeps them ([`only_empty_systems`]).
+/// empty system messages alone keeps one ([`only_empty_systems`]).
 fn normalize_v41(messages: &[Value]) -> Option<Vec<Value>> {
     let changes = messages.iter().any(|message| match ApiRole::of(message) {
         ApiRole::Developer => true,
@@ -310,7 +310,7 @@ fn normalize_v41(messages: &[Value]) -> Option<Vec<Value>> {
         return None;
     }
     if only_empty_systems(messages) {
-        return developers_as_systems(messages);
+        return one_empty_system(messages);
     }
     let mut normalized: Vec<Value> = Vec::with_capacity(messages.len());
     let mut between_assistant_turns = false;
@@ -332,8 +332,8 @@ fn normalize_v41(messages: &[Value]) -> Option<Vec<Value>> {
 /// Whether every message is an empty system or developer message. DeepSeek's
 /// API drops them all and opens the assistant's turn after the empty
 /// conversation; the encoders open it after a trailing system message (V4.1
-/// after one that is not the conversation's first), so they stay, a
-/// `developer` one as a system message.
+/// after one that is not the conversation's first), so one empty system
+/// message stands for them ([`one_empty_system`]).
 fn only_empty_systems(messages: &[Value]) -> bool {
     messages
         .iter()
@@ -401,18 +401,18 @@ fn as_system(message: &Value, role: ApiRole) -> Value {
     message
 }
 
-/// `messages` with each `developer` message written as a system message, or
-/// `None` where none is one.
-fn developers_as_systems(messages: &[Value]) -> Option<Vec<Value>> {
-    messages
-        .iter()
-        .any(|message| ApiRole::of(message) == ApiRole::Developer)
-        .then(|| {
-            messages
-                .iter()
-                .map(|message| as_system(message, ApiRole::of(message)))
-                .collect()
-        })
+/// The one empty system message a conversation of empty system messages
+/// renders as, or `None` where it is that message already. One, not one for
+/// each: V4's encoder looks back over the conversation from every message,
+/// so each kept message would cost a walk of them all, and the render is the
+/// same (V4 writes the effort prefix and the generation header, as the API
+/// does; V4.1 writes no header after a lone system message, as it never
+/// does).
+fn one_empty_system(messages: &[Value]) -> Option<Vec<Value>> {
+    match messages {
+        [message] if *message == empty_system() => None,
+        _ => Some(vec![empty_system()]),
+    }
 }
 
 fn empty_system() -> Value {
@@ -474,7 +474,9 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
-    use crate::encoders::{deepseek_v32::ThinkingMode, deepseek_v4, deepseek_v41, marks};
+    use crate::encoders::{
+        deepseek_v32::ThinkingMode, deepseek_v4, deepseek_v41, ends_with_generation_header, marks,
+    };
 
     fn system(text: &str) -> Value {
         json!({ "role": "system", "content": text })
@@ -806,33 +808,57 @@ mod tests {
         assert_eq!(v41_conversation(&empty_between, &none).0, empty_between);
     }
 
-    /// A conversation of empty system messages alone keeps them, as
+    /// A conversation of empty system messages alone keeps one, as
     /// DeepSeek's API, which drops them, still opens the assistant's turn
     /// after the empty conversation: deepseek-recipe renders the generation
     /// header alone (after V4's effort prefix), as V4 renders a trailing
-    /// empty system message. Before, the drop emptied the conversation and
-    /// the prompt was the BOS token alone.
+    /// empty system message, in both thinking modes. V4.1 renders one or
+    /// several the same, a lone system message with no header after it (its
+    /// encoder writes none there). Before, the drop emptied the conversation
+    /// and the prompt was the BOS token alone; then each message was kept.
     #[test]
-    fn a_conversation_of_empty_system_messages_keeps_them() {
+    fn a_conversation_of_empty_system_messages_keeps_one() {
         let none = params(None, None);
-        for (messages, kept) in [
-            (vec![system("")], vec![system("")]),
-            (vec![system(""), system("")], vec![system(""), system("")]),
-            (vec![developer("")], vec![system("")]),
+        let v41_marked = |messages: &[Value]| {
+            let (conversation, _) = v41_conversation(messages, &none);
+            deepseek_v41::render_messages(
+                conversation,
+                None,
+                None,
+                ThinkingMode::Thinking,
+                &deepseek_v41::EncodeParams::default(),
+            )
+            .unwrap()
+        };
+        let lone = v41_marked(&[system("")]);
+        assert_eq!(
+            marks::strip(&lone),
+            "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the \
+             value, the more thorough the reasoning)\n\n"
+        );
+        assert!(!ends_with_generation_header(&lone));
+        for messages in [
+            vec![system("")],
+            vec![system(""), system("")],
+            vec![developer(""), system(""), developer("")],
         ] {
-            assert_eq!(v4(&messages, &none), kept);
-            assert_eq!(v41_conversation(&messages, &none).0, kept);
+            assert_eq!(v4(&messages, &none), [system("")]);
+            assert_eq!(v41_conversation(&messages, &none).0, [system("")]);
             for (mode, header) in [
                 (ThinkingMode::Thinking, "<｜Assistant｜><think>"),
                 (ThinkingMode::Chat, "<｜Assistant｜></think>"),
             ] {
+                let render = v4_render(&messages, mode);
                 assert_eq!(
-                    v4_render(&messages, mode),
+                    render,
                     format!("<｜begin▁of▁sentence｜>{header}"),
                     "{messages:?}"
                 );
             }
+            assert_eq!(v41_marked(&messages), lone, "{messages:?}");
         }
+        assert!(normalize_v4(&[system("")]).is_none());
+        assert!(normalize_v41(&[system("")]).is_none());
     }
 
     /// Under V4.1 a system, developer or tool message whose content is a list
