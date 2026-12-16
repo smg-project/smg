@@ -994,6 +994,25 @@ impl PolledWidth {
 }
 
 impl PushedFile {
+    /// A poll-laid row has no push time and blocks push-only confirmation.
+    fn oldest_push(&self) -> Option<Instant> {
+        self.samples
+            .iter()
+            .map(|s| s.pushed_sample_at)
+            .min()
+            .flatten()
+    }
+
+    fn note_clear(&mut self, version: Option<(u64, u64)>) {
+        if version.is_some() {
+            for sample in &mut self.samples {
+                if sample.counts_for_verdict(version) {
+                    sample.clear_counted = true;
+                }
+            }
+        }
+    }
+
     fn pushed_by(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.pusher, worker)
     }
@@ -1146,10 +1165,12 @@ impl PushedFile {
             && (!different_members || w.polled_mask == 0)
             && rows == count
             && polled_w.is_none_or(|p| p == rows)
-            && self.samples.iter().all(|s| s.pushed_sample_at.is_some())
         {
-            self.width.confirmed_mask = rank_mask(&self.report);
-            self.width.omitted_mask = 0;
+            // The last unverified poll may already list these IDs. Compare
+            // against the confirmed set before retiring earlier samples.
+            if let Some(first) = self.oldest_push() {
+                self.width.confirm_members(rank_mask(&self.report), first);
+            }
         }
     }
 
@@ -1284,6 +1305,8 @@ struct RankSample {
     /// A retired or out-of-order push left the live reading intact.
     /// Keep unpinned capacity partial until a fresh push or poll confirms it.
     rejected: bool,
+    /// This sample has already contributed to a versioned clear.
+    clear_counted: bool,
     width: RowWidth,
 }
 
@@ -1326,6 +1349,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             rejected: false,
+            clear_counted: false,
             width,
         }
     }
@@ -1343,6 +1367,7 @@ impl RankSample {
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
+        self.clear_counted = false;
         self.width = width;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -1897,7 +1922,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 } else {
                     Cow::Borrowed(&file.report)
                 };
-                classic.record_at(worker, dp_rank, &reading, received_at, version);
+                if classic.record_at(worker, dp_rank, &reading, received_at, version) == Some(false)
+                {
+                    file.note_clear(version);
+                }
             }
         } else {
             self.sink
@@ -2214,9 +2242,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
-            let newer =
-                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked));
-            (newer, leaving)
+            // A rejected receipt dates stream liveness only. Classify
+            // both freshness and departure using the accepted reading.
+            if sample.rejected && host.is_none() {
+                let fresh = sample.received.is_some_and(|at| at >= asked);
+                return (
+                    fresh,
+                    !fresh && width.complete && width.mask & rank_bit(*rank) == 0,
+                );
+            }
+            (
+                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked)),
+                leaving,
+            )
         };
         let replaces_member = anchor.confirmed_mask & !width.mask != 0;
         let obsolete_omission = |rank: i32, sample: &RankSample| {
@@ -2405,8 +2443,17 @@ impl<G: Generation> WorkerMonitor<G> {
             (retired_voter || departed)
                 && pushed == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
-                    before
-                        != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
+                    let after =
+                        classic_sink::overload_vote(thresholds, &file.for_verdict(load, version));
+                    // Retiring an abstaining row can expose a clear that
+                    // the surviving pushes already supplied to the writer.
+                    before != after
+                        && (after != Some(false)
+                            || file.samples.iter().any(|s| {
+                                s.counts_for_verdict(version)
+                                    && !s.clear_counted
+                                    && s.pushed_sample_at.is_some()
+                            }))
                 })
         };
         file.refresh_rank_count();
@@ -2732,7 +2779,10 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
-                    classic.judge_poll(worker, load, file.as_deref(), &merged, version);
+                    let vote = classic.judge_poll(worker, load, file.as_deref(), &merged, version);
+                    if let Some(file) = file.filter(|_| vote == Some(false) && merged.pushed > 0) {
+                        file.note_clear(version);
+                    }
                 }
             }
         }
