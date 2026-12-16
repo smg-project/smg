@@ -13,6 +13,7 @@ use std::{
 
 use engine_zmq_adapter::{ManagedExternalEncode, ZmqEngineClient};
 use futures::{Stream, StreamExt};
+use omq_tokio::{Options, Socket, SocketType};
 use prost::Message;
 use smg_grpc_client::{
     sglang_managed::{
@@ -23,7 +24,6 @@ use smg_grpc_client::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::Status;
-use zeromq::{PullSocket, Socket, SocketRecv};
 
 use super::State;
 use crate::{
@@ -209,11 +209,11 @@ pub struct ManagedNativeRuntime {
 
 impl ManagedNativeRuntime {
     /// Bind before native scheduler handshake, then keep the reader owned by that server.
-    pub async fn bind_metadata(endpoint: &str) -> Result<PullSocket, Status> {
+    pub async fn bind_metadata(endpoint: &str) -> Result<Socket, Status> {
         if !endpoint.starts_with("ipc://") {
             return Err(Status::invalid_argument("metadata requires same-host IPC"));
         }
-        let mut socket = PullSocket::new();
+        let socket = Socket::new(SocketType::Pull, Options::default());
         socket
             .bind(endpoint)
             .await
@@ -224,24 +224,25 @@ impl ManagedNativeRuntime {
     /// One reader per P instance; malformed/oversized events cannot be attributed safely and are
     /// dropped (bounded by each owner's prepared deadline), while binding-matched invalid layouts
     /// cancel their owner.
-    pub async fn read_metadata(&self, mut socket: PullSocket) -> Result<(), Status> {
+    pub async fn read_metadata(&self, socket: Socket) -> Result<(), Status> {
         let result = loop {
-            let frames = match socket.recv().await {
-                Ok(msg) => msg.into_vec(),
+            let message = match socket.recv().await {
+                Ok(message) => message,
                 Err(error) => break Err(Status::unavailable(error.to_string())),
             };
-            if frames.len() != 2 {
+            let (2, Some(rid), Some(layout)) = (message.len(), message.get(0), message.get(1))
+            else {
                 tracing::warn!(
-                    frame_count = frames.len(),
+                    frame_count = message.len(),
                     "native managed metadata frame count mismatch; dropping"
                 );
                 continue;
-            }
-            let Ok(rid) = std::str::from_utf8(&frames[0]) else {
+            };
+            let Ok(rid) = std::str::from_utf8(rid) else {
                 tracing::warn!("invalid native managed metadata rid; dropping");
                 continue;
             };
-            if let Err(error) = self.publish_layout(rid, &frames[1]) {
+            if let Err(error) = self.publish_layout(rid, layout) {
                 tracing::warn!(rid, %error, "native managed metadata refused");
             }
         };

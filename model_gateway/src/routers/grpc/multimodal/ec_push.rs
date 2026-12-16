@@ -463,16 +463,16 @@ async fn release_push(addr: &str, ids: &[String]) -> anyhow::Result<()> {
 async fn control_request(
     addr: &str,
     payload: serde_json::Value,
-    connection: &mut Option<zeromq::ReqSocket>,
+    connection: &mut Option<omq_tokio::Socket>,
 ) -> anyhow::Result<serde_json::Value> {
-    use zeromq::{Socket, SocketRecv, SocketSend};
+    use omq_tokio::{Options, Socket, SocketType};
     if connection.is_none() {
-        let mut socket = zeromq::ReqSocket::new();
+        let socket = Socket::new(SocketType::Req, Options::default());
         socket.connect(addr).await?;
         *connection = Some(socket);
     }
     let socket = connection
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| anyhow::anyhow!("EC connection missing"))?;
     socket.send(payload.to_string().into()).await?;
     let reply = socket.recv().await?;

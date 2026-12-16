@@ -46,7 +46,7 @@ futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rmpv.workspace = true
-zeromq.workspace = true
+omq-tokio.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]

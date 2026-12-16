@@ -56,9 +56,9 @@ use crate::{
     stated_load,
 };
 
-// zeromq queues sends and exposes no flush/linger operation. Keep both sockets
-// alive briefly after the last queued output so its background writer and the
-// frontend can consume it before input EOF fails the frontend's requests.
+// A send only queues its message. Keep both sockets alive briefly after the
+// last queued output so the socket writes it and the frontend consumes it
+// before input EOF fails the frontend's requests.
 // This is best-effort transport linger, not a delivery acknowledgement; the
 // process-wide drain deadline still bounds shutdown if the frontend is stuck.
 const OUTPUT_LINGER: Duration = Duration::from_secs(1);
@@ -2106,7 +2106,7 @@ mod tests {
                 reason = "serve loops until the test drops its handles"
             )]
             let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
-            let mut transport =
+            let transport =
                 connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
                     .await
                     .expect("frontend handshake");
@@ -2126,7 +2126,7 @@ mod tests {
             };
             let (payload, aux) = VllmProtocol::encode_add(&request, &layout).expect("an add");
             send_message(
-                &mut transport.input_send,
+                &transport.input_socket,
                 &engine_id,
                 EngineCoreRequestType::Add.to_frame(),
                 payload.into(),

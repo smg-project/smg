@@ -258,11 +258,11 @@ async fn a_refused_dial_to_the_encoder_is_answered_without_its_address() {
 /// Cleanup speaks the real JSON/REQ protocol and releases all TP shards.
 #[tokio::test]
 async fn dropped_push_releases_every_shard() {
-    use zeromq::{Socket, SocketRecv, SocketSend};
+    use omq_tokio::{Options, Socket, SocketType};
     for reject_first in [false, true] {
-        let mut first = zeromq::RepSocket::new();
+        let first = Socket::new(SocketType::Rep, Options::default());
         let addr = first.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
-        let mut second = zeromq::RepSocket::new();
+        let second = Socket::new(SocketType::Rep, Options::default());
         let other = second.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
         let ports: Vec<u16> = [&addr, &other]
             .iter()
@@ -281,7 +281,7 @@ async fn dropped_push_releases_every_shard() {
                 )
                 .await
                 .unwrap();
-            for (shard, socket) in [&mut first, &mut second].into_iter().enumerate() {
+            for (shard, socket) in [&first, &second].into_iter().enumerate() {
                 for id in ["one", "two"] {
                     let message = socket.recv().await.unwrap();
                     let message: serde_json::Value =
