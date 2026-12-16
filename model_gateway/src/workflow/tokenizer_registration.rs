@@ -372,7 +372,7 @@ async fn load_tokenizer(
 /// under `template`). The refusal stands, typed so the step does not retry
 /// it, when `workers` is empty or every worker's bundle is refused as well
 /// ([`first_installed`]); beside a worker that failed for another reason the
-/// load fails as that worker did, and is retried.
+/// load fails naming both attempts ([`fallback_failure`]), and is retried.
 async fn workers_after_local<W, Fut>(
     source: &str,
     local_err: anyhow::Error,
@@ -385,10 +385,18 @@ where
     if workers.is_empty() && local_err.is::<ChatRendererRefused>() {
         return Err(local_err.to_string());
     }
-    debug!(
-        "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
-        source, local_err
-    );
+    // A refusal is a configuration mismatch, and a worker's bundle replaces
+    // the source's files whole, so the operator hears of it.
+    if local_err.is::<ChatRendererRefused>() {
+        warn!(
+            "Local tokenizer source '{source}' refused ({local_err}); trying the gRPC workers' tokenizer bundles"
+        );
+    } else {
+        debug!(
+            "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
+            source, local_err
+        );
+    }
     fetch(workers)
         .await
         .map_err(|worker_err| fallback_failure(&local_err, worker_err))
@@ -805,7 +813,8 @@ fn select_chat_renderer(
 }
 
 /// The operator's `--chat-renderer` refused for a checkpoint: a configuration
-/// error that no other source of the same checkpoint and no retry can mend.
+/// error that no retry can mend, though another source of the checkpoint (a
+/// worker's bundle) may carry what this one lacks.
 #[derive(Debug, thiserror::Error)]
 #[error("--chat-renderer {chat_renderer}: {reason}")]
 struct ChatRendererRefused {

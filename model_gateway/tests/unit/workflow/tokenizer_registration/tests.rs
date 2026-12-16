@@ -676,9 +676,9 @@ async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
     .err()
     .expect("no encoder for this checkpoint");
     assert!(error.to_string().contains("no prompt encoder"), "{error}");
-    // A refusal is a configuration error: typed, so the load skips the
-    // workers' bundles of the same checkpoint, and its message is what the
-    // step's retry rule refuses to retry.
+    // A refusal is a configuration error: typed, so the load can tell it
+    // from other failures (it stands when no worker's bundle installs), and
+    // its message is what the step's retry rule refuses to retry.
     assert!(error.is::<ChatRendererRefused>(), "{error:?}");
     assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
 }
