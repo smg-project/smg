@@ -1528,8 +1528,11 @@ fn thinking_requests(tok: &dyn Tokenizer, model: &str) -> Vec<(String, Value)> {
     };
     let mut requests = vec![("default".to_string(), json!({}))];
     let words: &[&str] = match tok.thinking_key_name() {
-        // MiniMax documents its `thinking_mode` words; another model keyed on `thinking_mode`
-        // (Kanana 2's, with words of its own) is asked through `thinking.type` alone.
+        // MiniMax documents its `thinking_mode` words. Kanana 2's model card documents no thinking
+        // switch (huggingface.co/kakaocorp/kanana-2-3b-instruct), so it is asked through
+        // `thinking.type` alone, leaving one gap unasked: the gateway reads a raw `disabled` as off
+        // for every template keyed on `thinking_mode`, while Kanana 2's opens its thought for every
+        // word but its own `no_think`.
         Some(ThinkingKeyName::ThinkingMode)
             if ProviderProfile::for_model(model) == ProviderProfile::Minimax =>
         {
@@ -2700,6 +2703,14 @@ fn the_thinking_check_holds_each_generation_prompt_to_the_gateway_s_switch() {
             enable_thinking_alias: true,
             ..Default::default()
         });
+    let mode = MockTokenizer::new().with_thinking_key_name(ThinkingKeyName::ThinkingMode);
+    let asks_words = |model| {
+        thinking_requests(&mode, model)
+            .iter()
+            .any(|(name, _)| name.starts_with("thinking_mode-"))
+    };
+    assert!(asks_words("MiniMaxAI/MiniMax-M3"));
+    assert!(!asks_words("kakaocorp/kanana-2-3b-instruct"));
     let asked: Vec<String> = thinking_requests(&alias, "org/m")
         .into_iter()
         .map(|(name, _)| name)
