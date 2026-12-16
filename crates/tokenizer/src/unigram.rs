@@ -388,10 +388,13 @@ impl Charsmap {
         Some(u32::from_le_bytes(bytes) as usize)
     }
 
-    /// Checked equivalent of `Precompiled::transform`: returns `Err` whenever
-    /// the trie walk indexes past the array or the matched replacement offset
-    /// falls past the blob or inside a multi-byte UTF-8 character.
-    fn transform(&self, chunk: &str) -> Result<Option<&str>, String> {
+    /// Checked equivalent of `Precompiled::transform`'s trie walk and
+    /// replacement-offset validation: returns `Ok(None)` when no prefix of
+    /// `chunk` matches, `Ok(Some(index))` with a validated UTF-8 boundary
+    /// offset in `0..=self.norm.len()`, or `Err` whenever the trie walk indexes
+    /// past the array or the matched offset falls past the blob or inside a
+    /// multi-byte UTF-8 character.
+    fn lookup_offset(&self, chunk: &str) -> Result<Option<usize>, String> {
         let mut node_pos = 0usize;
         let mut unit = self
             .unit(node_pos)
@@ -427,6 +430,31 @@ impl Charsmap {
                 "the precompiled character map replacement offset is malformed",
             ));
         }
+        Ok(Some(index))
+    }
+
+    /// Whether the map leaves `chunk` unchanged (no prefix matches, or the
+    /// matched NUL- or EOF-terminated replacement equals `chunk`), inspecting
+    /// at most `chunk.len() + 1` bytes of the replacement blob.
+    fn leaves_unchanged(&self, chunk: &str) -> Result<bool, String> {
+        let Some(index) = self.lookup_offset(chunk)? else {
+            return Ok(true);
+        };
+        let want = chunk.as_bytes();
+        if want.contains(&0) {
+            return Ok(false);
+        }
+        let rest = &self.norm.as_bytes()[index..];
+        Ok(rest.starts_with(want) && rest.get(want.len()).is_none_or(|&b| b == 0))
+    }
+
+    /// Checked equivalent of `Precompiled::transform` for tests that inspect
+    /// the full matched replacement string.
+    #[cfg(test)]
+    fn transform(&self, chunk: &str) -> Result<Option<&str>, String> {
+        let Some(index) = self.lookup_offset(chunk)? else {
+            return Ok(None);
+        };
         let norm_bytes = self.norm.as_bytes();
         let mut index2 = index;
         while index2 < norm_bytes.len() && norm_bytes[index2] != 0 {
@@ -473,7 +501,7 @@ impl Admitted {
             for code in range.clone() {
                 if let Some(c) = char::from_u32(code) {
                     let text: &str = c.encode_utf8(&mut buffer);
-                    if map.transform(text)?.is_none_or(|to| to == text) {
+                    if map.leaves_unchanged(text)? {
                         let offset = (code - TWO_BYTE_FIRST) as usize;
                         two_byte[offset >> 6] |= 1u64 << (offset & 63);
                     }
@@ -485,7 +513,7 @@ impl Admitted {
             for code in range.clone() {
                 if let Some(c) = char::from_u32(code) {
                     let text: &str = c.encode_utf8(&mut buffer);
-                    if map.transform(text)?.is_none_or(|to| to == text) {
+                    if map.leaves_unchanged(text)? {
                         let offset = (code - PUNCT_FIRST) as usize;
                         punct[offset >> 6] |= 1u64 << (offset & 63);
                     }
@@ -635,10 +663,10 @@ impl UnigramEncoder {
             let c = char::from(byte);
             let mut buffer = [0; 4];
             let text: &str = c.encode_utf8(&mut buffer);
-            let unchanged = map.transform(text)?.is_none_or(|to| to == text);
+            let unchanged = map.leaves_unchanged(text)?;
             *slot = c != '\r' && unchanged;
         }
-        let _ = map.transform("\r\n")?;
+        let _ = map.lookup_offset("\r\n")?;
         Ok(kept)
     }
 
