@@ -621,9 +621,7 @@ impl WidthAnchor {
     fn bump(&mut self, samples: &mut [RankSample], at: Instant, corroborated: bool) {
         self.barrier = Some(self.barrier.map_or(at, |b| b.max(at)));
         for s in samples {
-            if s.pushed_sample_at.is_none_or(|t| t < at) {
-                s.advertised = 0;
-            }
+            s.advertised = s.advertised.filter(|&(_, sampled)| sampled >= at);
             let downgrade = match s.width {
                 RowWidth::Unknown(_) => !corroborated,
                 RowWidth::Verified { .. } | RowWidth::Unverified(_) => true,
@@ -670,10 +668,16 @@ impl WidthAnchor {
                 // Retiring an omitted rank cannot validate a contradictory
                 // shrink. Restore only independent evidence, not push bounds.
                 self.coverage.expected = self.coverage.expected.max(previous.expected);
-                self.conflict.get_or_insert_with(|| {
-                    let advertised = samples.iter().map(|s| s.advertised).max().unwrap_or(0);
-                    advertised.max(self.polled.map_or(0, |(n, ..)| n))
-                });
+                // A second contradiction can be the first with a known
+                // width. Preserve it before invalidating the advertisements.
+                if self.conflict.unwrap_or(0) == 0 {
+                    let advertised = samples
+                        .iter()
+                        .map(RankSample::advertised_width)
+                        .max()
+                        .unwrap_or(0);
+                    self.conflict = Some(advertised.max(self.polled.map_or(0, |(n, ..)| n)));
+                }
                 load.dp_rank_count_unverified = true;
                 (self.polled, self.polled_mask) = (None, 0);
                 return self.bump(samples, asked, false);
@@ -928,7 +932,7 @@ impl PushedFile {
             .iter()
             .zip(&self.samples)
             .filter(|(row, sample)| {
-                poll.mask & rank_bit(row.dp_rank) != 0 && sample.advertised == poll.polled
+                poll.mask & rank_bit(row.dp_rank) != 0 && sample.advertised_width() == poll.polled
             })
             .count()
             == poll.polled
@@ -970,13 +974,29 @@ impl PushedFile {
         self.width.polled_mask != 0 && rank_mask(&self.report) & !self.width.polled_mask != 0
     }
 
+    /// Polling again would move the freshness cutoff ahead of every push.
+    /// Wait for the next samples only if the stream covers every known ID.
+    fn waiting_for_margin(&self) -> bool {
+        let rows = self.samples.len();
+        rows > 0
+            && self.width.coverage.observed == rank_mask(&self.report)
+            && self.width.floor_at.is_some_and(|(asked, _)| {
+                self.samples.iter().all(|s| {
+                    // Receipts decide when to poll. Verification still
+                    // requires sample times beyond the one-way margin.
+                    s.received.is_some_and(|at| at >= asked)
+                        && matches!(s.width, RowWidth::Verified { count, .. } if count == rows)
+                })
+            })
+    }
+
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
     fn refresh_verification(&mut self) {
         let (rows, pinned) = (self.report.loads.len(), self.pusher.dp_rank().is_some());
         let (mut observed, mut common, mut all_ok, mut blocked) = (0, None, rows > 0, false);
         let mut advertised = 0;
         for s in &self.samples {
-            advertised = advertised.max(s.advertised);
+            advertised = advertised.max(s.advertised_width());
             observed = observed.max(s.width.pushed_floor());
             match s.width {
                 RowWidth::Verified { count, .. } => {
@@ -1158,9 +1178,9 @@ struct RankSample {
     /// Most recent positive width by sample time. The floor may still be
     /// higher until a profiled poll retires the older evidence.
     explicit_width: Option<(usize, Instant)>,
-    /// Latest trusted push width for remaps, or zero if unknown. A fallback
-    /// can replace the reading but cannot supply this evidence itself.
-    advertised: usize,
+    /// A fallback or delayed push can replace the reading without
+    /// replacing the last trusted advertisement or its sample time.
+    advertised: Option<(usize, Instant)>,
     /// The rank's last push is in no publication yet.
     unpublished: bool,
     used: Option<Instant>,
@@ -1170,6 +1190,10 @@ struct RankSample {
 }
 
 impl RankSample {
+    fn advertised_width(&self) -> usize {
+        self.advertised.map_or(0, |(n, _)| n)
+    }
+
     fn belongs_to(&self, version: Option<(u64, u64)>) -> bool {
         self.version == version
     }
@@ -1198,7 +1222,7 @@ impl RankSample {
             pushed_sample_at: None,
             last_pushed_at: self.last_pushed_at,
             explicit_width: None,
-            advertised: if clear_floor { 0 } else { self.advertised },
+            advertised: if clear_floor { None } else { self.advertised },
             unpublished: false,
             used: Some(at),
             total: Some(at),
@@ -1703,7 +1727,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 file.width.coverage.observed |= rank_bit(dp_rank);
             }
             if !stale && !racing_shrink {
-                s.advertised = stated.unwrap_or(0);
+                s.advertised = stated.filter(|&n| n > 0).map(|n| (n, sampled_at));
             }
             if let Some(n) = stated.filter(|&n| n > 0) {
                 // A late smaller width must not redate the inherited floor.
@@ -1816,16 +1840,20 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
-        let advertised = file.samples.iter().map(|s| s.advertised).max().unwrap_or(0);
-        let excess_ids = advertised > 0
-            && file.report.loads.len() >= advertised
-            && file.width.coverage.observed.count_ones() as usize > advertised;
+        let advertised = file
+            .samples
+            .iter()
+            .map(RankSample::advertised_width)
+            .max()
+            .unwrap_or(0);
+        let observed = file.width.coverage.observed.count_ones() as usize;
+        let excess_ids =
+            advertised > 0 && file.report.loads.len() >= advertised && observed > advertised;
         // Widthless streams can grow too. Do not suppress the only poll
         // that can reconcile ranks outside the last complete listing.
         if file.report.dp_rank_count_unverified
-            && (excess_ids
-                || file.outside_polled_set()
-                || file.exceeds_conflict_width(file.samples.len()))
+            && (excess_ids || file.outside_polled_set() || file.exceeds_conflict_width(observed))
+            && !file.waiting_for_margin()
         {
             return PollMode::Fallback;
         }
