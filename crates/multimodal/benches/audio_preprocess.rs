@@ -1,30 +1,10 @@
-//! Benchmark: Qwen3 audio preprocessing — decode-side resample plus the
-//! Whisper-compatible log-mel frontend.
+//! Track absolute regressions in Qwen3 resampling and Whisper-compatible log-mel extraction.
+//! Run `cargo bench -p llm-multimodal --bench audio_preprocess -- --save-baseline <name>`.
+//! Use `--baseline <name>` on a later run. Pin to one core (`taskset -c 0`) on a shared host.
 //!
-//! Run:  cargo bench -p llm-multimodal --bench audio_preprocess
-//!
-//! # What this bench is for, and what it is not for
-//!
-//! It is for **absolute regression tracking**: record a baseline with
-//! `--save-baseline <name>`, compare a later run with `--baseline <name>`, and
-//! notice when the cost of this path moves.
-//!
-//! It is **not** a tool for comparing two implementations of the same function.
-//! Criterion runs benchmark ids sequentially, so a "before" group and an
-//! "after" group are measured minutes apart; on a shared host, drift in load or
-//! memory-bandwidth pressure between the two lands entirely in the ratio. That
-//! is not hypothetical — while this path was being optimised, sequential arms
-//! put a guard's overhead at +7.7% while an interleaved A/B/A/B estimator and
-//! an order-swapped control both put it at +0.9%. Taking the sequential figure
-//! would have rejected a change that was in fact free.
-//!
-//! For a before/after question, interleave the two arms sample-by-sample in one
-//! process and report the distribution of per-pair ratios. Do not reach for
-//! this file.
-//!
-//! Pin to one core (`taskset -c 0`) when the host is shared; wall time on a
-//! pinned core tracked process CPU time to within 0.6% on the machine this was
-//! developed on.
+//! Avoid comparing implementations by Criterion ID. Sequential runs can fold changes in host
+//! load or memory bandwidth into the ratio. Instead, interleave samples in one process and
+//! report the distribution of paired ratios.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -33,9 +13,7 @@ use std::time::Duration;
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use llm_multimodal::audio::{DecodedAudio, Qwen3AudioProcessor};
 
-/// A deterministic waveform: a tone plus a little broadband content, so the
-/// mel filterbank sees energy across its bins rather than one spike. No RNG
-/// seeded from the clock — two runs benchmark the same bytes.
+/// Fixed-seed noise spreads energy across mel bins while keeping inputs identical across runs.
 fn waveform(sample_rate: usize, seconds: usize) -> Vec<f32> {
     let n = sample_rate * seconds;
     let mut state = 0x243f_6a88_u32;
@@ -50,9 +28,7 @@ fn waveform(sample_rate: usize, seconds: usize) -> Vec<f32> {
         .collect()
 }
 
-/// The mel frontend alone: clips already at the processor's rate skip
-/// `bandlimited_resample` entirely (`qwen3_audio.rs` compares the rates before
-/// resampling), so this isolates the STFT and the mel projection.
+/// Matching the processor's sample rate skips resampling to isolate STFT and mel projection.
 fn bench_log_mel(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let rate = processor.params().sample_rate;
@@ -79,9 +55,7 @@ fn bench_log_mel(c: &mut Criterion) {
     group.finish();
 }
 
-/// Resample plus mel: the cost a clip at a non-native rate actually pays. The
-/// gap against `qwen3_audio_log_mel_16khz` at the same duration is the
-/// resampler's share.
+/// At equal duration, the gap from `qwen3_audio_log_mel_16khz` estimates resampling cost.
 fn bench_resample_and_log_mel(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let mut group = c.benchmark_group("qwen3_audio_resample_and_log_mel");
@@ -107,9 +81,7 @@ fn bench_resample_and_log_mel(c: &mut Criterion) {
     group.finish();
 }
 
-/// A batch of unequal clips: each clip's frames come from its own samples and
-/// are laid in a batch as wide as the longest, so the batch costs the frames of
-/// its clips. Tracks that the batch behaviour does not regress.
+/// Each clip contributes its own frames even though the batch is as wide as the longest clip.
 fn bench_ragged_batch(c: &mut Criterion) {
     let processor = Qwen3AudioProcessor::new();
     let rate = processor.params().sample_rate;
