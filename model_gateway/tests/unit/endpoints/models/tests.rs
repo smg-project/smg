@@ -1026,6 +1026,43 @@ async fn an_alias_a_removed_model_shadowed_answers_no_card() {
     assert_eq!(found.status(), StatusCode::NOT_FOUND);
 }
 
+/// Alias `x` passes from external `a` to external `b` while the batch removes the local `b`.
+#[tokio::test]
+async fn an_alias_handed_on_in_a_removal_batch_answers_no_removed_card() {
+    let registry = WorkerRegistry::new();
+    for (url, id) in [
+        ("http://a.invalid:8000", "a"),
+        ("http://b.invalid:8000", "b"),
+    ] {
+        registry.register(external_worker(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "models": [{"id": id, "aliases": ["x"]}],
+        })));
+    }
+    register_worker(
+        &registry,
+        "http://local-b.invalid:8000",
+        vec![ModelCard::new("b")],
+    );
+    let headers = HeaderMap::new();
+    let retrieve = || retrieve_model_with(&registry, &headers, "x", rid());
+
+    let before = retrieve().await.status();
+    let during = registry.batch_membership(2, || {
+        assert!(registry
+            .remove_by_url("http://local-b.invalid:8000")
+            .is_some());
+        assert!(registry.remove_by_url("http://a.invalid:8000").is_some());
+        retrieve()
+            .now_or_never()
+            .expect("an answer without waiting")
+            .status()
+    });
+    let after = retrieve().await.status();
+    assert_eq!([before, during, after], [StatusCode::NOT_FOUND; 3]);
+}
+
 /// The in-place walk skips external workers and reads past the first
 /// self-hosted one: an external worker's card is not in the self-hosted
 /// inventory (404), each self-hosted worker's card is (200), whichever of

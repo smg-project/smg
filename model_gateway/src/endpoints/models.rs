@@ -241,15 +241,18 @@ pub(crate) async fn retrieve_model_with(
     model_id: &str,
     request_id: String,
 ) -> Response {
-    let canonical = registry.resolve_model_alias(model_id);
-    let wanted = canonical.as_deref().unwrap_or(model_id);
     let fleet = registry.global_generation();
-    let card = fleet
-        .routing()
-        .served_cards()
-        .card(wanted)
-        .cloned()
-        .or_else(|| indexed_card(registry, wanted));
+    let served = fleet.routing().served_cards();
+    let card = match registry.resolve_model_alias(model_id) {
+        // The alias table is live, so an alias answers only while a self-hosted worker serves
+        // its target in the live index; the card is the published one where the fleet has it.
+        Some(target) => indexed_card(registry, &target)
+            .map(|live| served.card(&target).cloned().unwrap_or(live)),
+        None => served
+            .card(model_id)
+            .cloned()
+            .or_else(|| indexed_card(registry, model_id)),
+    };
     let shape = ModelShape::from_headers(headers);
     match card {
         Some(card) => shape.single(card),
