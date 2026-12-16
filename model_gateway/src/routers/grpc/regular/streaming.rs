@@ -3858,7 +3858,11 @@ impl<'a> ChatStream<'a> {
                     }
                     Event::ToolCallEnd {
                         index: 0, ended, ..
-                    } if ended.is_closed() && counted >= self.spec.min_tokens => {
+                    } if ended.is_closed()
+                        && counted >= self.spec.min_tokens
+                        // A worker can send whole-chunk scores even when not requested.
+                        && chunk.output_logprobs().is_none_or(|scores| scores.is_empty()) =>
+                    {
                         visible = at + 1;
                         self.engine_outlived = true;
                         break;

@@ -3959,6 +3959,54 @@ async fn single_tool_call_does_not_finish_on_a_cut_or_malformed_call() {
 }
 
 #[tokio::test]
+async fn single_tool_call_keeps_scored_text_and_logprobs_together() {
+    let output = format!("{}TAIL", TWO_CALLS[0]);
+    for requested in [true, false] {
+        let mut request = single_call_request();
+        request.logprobs = requested;
+        let spec = chat_with_format(&request, Some("qwen3"), None, "", false);
+        let frames = vec![chunk_with_logprobs(0, &output), complete(0, "stop")];
+        let (result, events) = chat_events_with_spec(frames, spec, "0").await;
+        result.unwrap();
+        assert_eq!(logprob_carriers(&events), [("tool_calls", output.clone())]);
+        assert_eq!(
+            chat_text(&events, 0, "content"),
+            "TAIL",
+            "logprobs={requested}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_tool_call_usage_excludes_reasoning_after_the_close() {
+    let mut request = single_call_request();
+    request.separate_reasoning = true;
+    request
+        .stream_options
+        .as_mut()
+        .unwrap()
+        .continuous_usage_stats = Some(true);
+    let spec = chat_with_format(&request, Some("qwen3"), None, "", false);
+    let output = format!("<think>why</think>{}<think>extra</think>", TWO_CALLS[0]);
+    let frames = vec![chunk(0, &output), complete(0, "length")];
+    let (result, events) = chat_events_with_spec(frames, spec, "0").await;
+    result.unwrap();
+    assert_eq!(chat_text(&events, 0, "reasoning_content"), "why");
+    let reasoning = events
+        .iter()
+        .find(|e| e["choices"][0]["delta"]["reasoning_content"].is_string())
+        .unwrap();
+    let last = events.last().unwrap();
+    for event in [reasoning, last] {
+        assert_eq!(
+            event["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
+    }
+    assert_eq!(last["usage"]["completion_tokens"], output.len());
+}
+
+#[tokio::test]
 async fn single_tool_call_stop_leaves_ineligible_streams_unchanged() {
     let mut batch = single_call_spec("glm");
     batch.expected_choices = 2;
