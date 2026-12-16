@@ -2187,16 +2187,20 @@ impl<G: Generation> WorkerMonitor<G> {
             && width.verified.is_some_and(|n| {
                 n >= floor_before && (n >= on_file || file.confirms_pushed_set(&width))
             });
-        // When the listing covers the file, the new members will be
-        // dated at poll start. Keep the poll's own reading for them if
-        // a push arrived during the RPC but was sampled before it.
-        let added = if !stale
+        // A departure dates every survivor. A pure expansion only dates
+        // new members. Use the same cutoff as confirm_members before
+        // a racing push can displace the poll's admission capacity.
+        let dated = if !stale
             && !width.pinned
             && polled_verified.is_some()
             && (width.complete || can_remap)
             && rank_mask(&file.report) & !width.mask == 0
         {
-            file.width.additions(width.mask)
+            if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0 {
+                width.mask
+            } else {
+                file.width.additions(width.mask)
+            }
         } else {
             0
         };
@@ -2219,13 +2223,31 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
-            let pre_join = added & rank_bit(*rank) != 0
+            let pre_join = dated & rank_bit(*rank) != 0
                 && sample.pushed_sample_at.is_some_and(|at| at < asked);
             if !sample.keeps_rank(version, newer && !pre_join) {
                 if let Some(i) = slot {
-                    let polled_row = &load.loads[i];
-                    row.clone_from(polled_row);
-                    row.sampled_at = Some(received);
+                    let polled_row = &mut load.loads[i];
+                    // A new member can report after this reply but before
+                    // batch publication. The transport margin can backdate
+                    // it across the cutoff. Keep the newer queue and KV
+                    // pressure while taking capacity from the poll.
+                    if newer
+                        && pre_join
+                        && !row.is_placeholder
+                        && !polled_row.is_placeholder
+                        && sample.belongs_to(version)
+                        && sample.pushed_sample_at.is_some_and(|at| {
+                            at.checked_add(PUSHED_ONE_WAY_MARGIN)
+                                .is_some_and(|end| end > received)
+                        })
+                    {
+                        row.max_running_requests = polled_row.max_running_requests;
+                        polled_row.clone_from(row);
+                    } else {
+                        row.clone_from(polled_row);
+                        row.sampled_at = Some(received);
+                    }
                     // Replacing obsolete telemetry cannot erase a different
                     // width sampled after this poll started.
                     let racing = sample
@@ -2233,9 +2255,13 @@ impl<G: Generation> WorkerMonitor<G> {
                         .filter(|&(n, at)| !width.pinned && at >= asked && n != poll_target);
                     let mut next =
                         sample.polled(received, version, row_width(sample.width), clear_floor);
+                    // Even a matching advertisement can corroborate a
+                    // later remap before KV profiling completes.
+                    if clear_floor {
+                        next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
+                    }
                     if let Some((n, _)) = racing {
                         next.explicit_width = racing;
-                        next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
                         next.width = RowWidth::Unverified(n.max(next.width.pushed_floor()));
                         load.dp_rank_count_unverified = true;
                     }
@@ -2640,17 +2666,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 continue;
             };
             // Replaying a push is no new evidence of engine progress.
-            // A polled row from another rank does not override a newer
-            // worker-wide stall report received during the RPC.
-            if merged.pushed < load.loads.len()
-                && file
-                    .as_deref()
-                    .and_then(|f| f.last_push_receipt)
-                    .is_none_or(|at| at < asked)
-            {
+            if merged.pushed < load.loads.len() {
                 let state = worker.runtime_state();
-                let waiting = load.total_waiting_reqs();
-                liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
+                // Preserve a newer engine stall, but still check the
+                // merged queue when a healthy push covers just one rank.
+                let stalled = state.as_deref().is_some_and(|s| s.engine_stalled())
+                    && file
+                        .as_deref()
+                        .and_then(|f| f.last_push_receipt)
+                        .is_some_and(|at| at >= asked);
+                if !stalled {
+                    let waiting = load.total_waiting_reqs();
+                    liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
+                }
             }
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
