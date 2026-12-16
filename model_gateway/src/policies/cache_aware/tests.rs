@@ -7529,3 +7529,130 @@ fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean()
         "an unsampled holder must not subtract its discounted waiting_reqs from peers' sampled mean"
     );
 }
+
+#[test]
+fn messages_with_distinct_images_spread_across_workers_and_keep_affinity() {
+    use std::collections::HashSet;
+
+    use openai_protocol::{common::GenerationRequest, messages::CreateMessageRequest};
+    use serde_json::json;
+
+    let make = |messages: serde_json::Value| -> CreateMessageRequest {
+        serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 16,
+            "messages": messages,
+        }))
+        .unwrap()
+    };
+    let img = |id: usize| json!({"type": "image", "source": {"type": "url", "url": format!("https://example.com/img-{id}.png")}});
+
+    // 60 requests sharing one short prompt before distinct images spread across all 8 workers.
+    // Increment each chosen worker's in-flight load in waves of 8 so tie-breaking is deterministic
+    // while max - min load stays <= 1 (well below balance_abs_threshold = 32).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+        "http://w4:8000",
+        "http://w5:8000",
+        "http://w6:8000",
+        "http://w7:8000",
+    ]);
+    let mut seen_workers = HashSet::new();
+    let mut in_flight = Vec::with_capacity(8);
+    for i in 0..60 {
+        let req = make(json!([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe what appears in this image."},
+                img(i)
+            ]
+        }]));
+        let key = req.routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        seen_workers.insert(chosen);
+        workers[chosen].increment_load();
+        in_flight.push(chosen);
+        if in_flight.len() == workers.len() {
+            for idx in in_flight.drain(..) {
+                workers[idx].decrement_load();
+            }
+        }
+    }
+    for idx in in_flight.drain(..) {
+        workers[idx].decrement_load();
+    }
+    assert_eq!(seen_workers.len(), 8);
+
+    // Repeating an identical image request and appending a follow-up turn keep worker affinity.
+    let turn1 = make(json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "summarize this chart"},
+            img(999)
+        ]
+    }]));
+    let turn1_key = turn1.routing_text();
+    let first_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn1_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let repeat_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn1_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(repeat_worker, first_worker);
+
+    let turn2 = make(json!([
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "summarize this chart"},
+                img(999)
+            ]
+        },
+        {
+            "role": "assistant",
+            "content": "It shows quarterly revenue."
+        },
+        {
+            "role": "user",
+            "content": "Which quarter peaked?"
+        }
+    ]));
+    let turn2_key = turn2.routing_text();
+    let followup_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn2_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(followup_worker, first_worker);
+}

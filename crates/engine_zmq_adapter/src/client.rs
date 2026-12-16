@@ -2406,6 +2406,7 @@ impl ZmqEngineClient {
                 num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
                 num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
                 token_usage: Some(load.kv_cache_usage),
+                active_token_usage: load.active_kv_usage,
                 num_resident_tokens: load
                     .num_resident_tokens
                     .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
@@ -2627,6 +2628,8 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
         | Error::Io(_)
         | Error::Transport(_)
         | Error::ClientClosed { .. }
+        | Error::CancellationPending { .. }
+        | Error::CancellationCapacity
         | Error::EngineInputBlocked { .. }
         | Error::EngineInputFull { .. }
         | Error::EngineInputBytesFull { .. }
@@ -3188,6 +3191,10 @@ mod tests {
             request_id: "r".to_string(),
         };
         assert_eq!(zmq_status(stream_closed()).code(), Code::Unavailable);
+        let pending = Error::CancellationPending {
+            request_id: "r".into(),
+        };
+        assert_eq!(zmq_status(pending).code(), Code::Unavailable);
         let shared_dead = Error::Shared(Arc::new(Error::EngineCoreDead));
         assert_eq!(zmq_status(shared_dead).code(), Code::Unavailable);
         let shared_closed = Error::Shared(Arc::new(closed()));
@@ -5163,6 +5170,78 @@ mod tests {
                     format!("{name} ZMQ backend cannot serve a {wire} {request} request")
                 );
             }
+        }
+    }
+
+    /// A drained rank's load snapshot forwards the connector's zero active KV
+    /// usage while preserving the reported resident KV-cache ratio.
+    #[tokio::test]
+    async fn drained_vllm_rank_forwards_zero_active_token_usage() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{
+                    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
+                    RequestBatchOutputs,
+                },
+                stats::SchedulerStats,
+            },
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let request = vllm::GenerateRequest {
+            request_id: "idle-kv-req".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            ..Default::default()
+        };
+        let mut stream = client
+            .generate_vllm(request)
+            .await
+            .expect("submit vllm request");
+        engine.recv_request().await.expect("engine receives add");
+
+        let done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "idle-kv-req".into(),
+                new_token_ids: vec![4],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.42,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&done).unwrap())])
+            .await
+            .expect("engine sends terminal batch");
+        while let Some(item) = stream.next().await {
+            item.expect("stream chunk");
+        }
+
+        let loads = client.get_loads();
+        assert_eq!(loads.loads.len(), 1);
+        for snapshot in [&loads.loads[0], &client.rank_load(0).expect("rank 0 load")] {
+            assert_eq!(
+                (snapshot.num_running_reqs, snapshot.num_waiting_reqs),
+                (0, 0)
+            );
+            assert_eq!(snapshot.token_usage, Some(0.42));
+            assert_eq!(
+                snapshot.active_token_usage,
+                Some(0.0),
+                "drained rank should forward zero active KV usage"
+            );
         }
     }
 }
