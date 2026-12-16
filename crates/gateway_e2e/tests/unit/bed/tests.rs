@@ -62,6 +62,24 @@ pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].metrics
 }
 
+/// Adds a named gateway to `bed`, for a unit test.
+pub(crate) fn add_gateway(bed: &mut Bed, name: &str, url: &str, metrics: &str) {
+    bed.gateways.push(Gateway {
+        name: name.to_string(),
+        url: url.to_string(),
+        metrics: metrics.to_string(),
+    });
+}
+
+/// Sets the controller of `bed`, for a unit test.
+pub(crate) fn with_controller(bed: &mut Bed, name: &str, address: &str, metrics: &str) {
+    bed.controller = Some(Controller {
+        name: name.to_string(),
+        address: address.to_string(),
+        metrics: metrics.to_string(),
+    });
+}
+
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
 /// worker `listener`.
 pub(crate) fn with_admin(bed: &mut Bed, name: &str, admin: &str, listener: &str) {

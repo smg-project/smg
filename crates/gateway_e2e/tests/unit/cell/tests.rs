@@ -1290,22 +1290,97 @@ expect:
 }
 
 /// A leading controller and named gateways are run; a send goes `via` a
-/// gateway the cell names.
+/// gateway the cell names, and `metric.of` names a gateway, the controller or
+/// `each`.
 #[test]
 fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
-    let top = "controller: { replicas: [lead] }\ngateways: [a, b]\nworkers:\n";
+    let top = "controller: { replicas: [lead] }\ngateways: [g1, g2]\nworkers:\n";
     let accepted = edited(REPORT_READ, "  - wait: { ms: 5 }\n").replacen("workers:\n", top, 1);
     parse(&accepted).unwrap();
+    // Valid `send.via` and `metric.of` across gateways, the controller and `each`.
+    for (via, of) in [("g1", "g2"), ("g2", "lead"), ("g2", "each")] {
+        let text = accepted
+            .replacen("count: 20\n", &format!("count: 20\n      via: {via}\n"), 1)
+            .replacen("is: 20 }", &format!("is: 20, of: {of} }}"), 1)
+            .replacen(
+                "wait: { ms: 5 }",
+                &format!("until: {{ metric: {{ name: smg_hosts, of: {of}, is: 2 }} }}"),
+                1,
+            );
+        parse(&text).unwrap();
+    }
+    // Default gateway name is `gateway`.
+    parse(&edited(
+        "      count: 20\n",
+        "      count: 20\n      via: gateway\n",
+    ))
+    .unwrap();
+    parse(&edited("is: 20 }", "is: 20, of: gateway }")).unwrap();
     let via = |name: &str| {
         accepted.replacen(
-            "{ as: backlog,",
-            &format!("{{ as: backlog, via: {name},"),
+            "      count: 20\n",
+            &format!("      count: 20\n      via: {name}\n"),
+            1,
+        )
+    };
+    let of_expect =
+        |name: &str| accepted.replacen("is: 20 }", &format!("is: 20, of: {name} }}"), 1);
+    let of_until = |name: &str| {
+        accepted.replacen(
+            "wait: { ms: 5 }",
+            &format!("until: {{ metric: {{ name: smg_held, of: {name}, is: 1 }} }}"),
             1,
         )
     };
     let top = |key: &str| edited("workers:\n", &format!("{key}\nworkers:\n"));
+    let held_two = HELD.replacen("workers:", "gateways: [g1, g2]\nworkers:", 1);
     let refused = [
         (via("c"), "no gateway is named `c`"),
+        (via("~"), "`send.via` is null"),
+        (
+            accepted.replacen("{ as: backlog,", "{ as: backlog, via: g1,", 1),
+            "a send states `to` or `via`, not both",
+        ),
+        (
+            accepted.replacen("to: busy,", "to: null, via: g2,", 1),
+            "`send.to` is null",
+        ),
+        (
+            accepted.replacen("to: busy,", "to: ~,", 1),
+            "`send.to` is null",
+        ),
+        (
+            of_expect("c"),
+            "no gateway or controller replica is named `c`",
+        ),
+        (of_expect("~"), "`metric.of` is null"),
+        (
+            of_until("c"),
+            "no gateway or controller replica is named `c`",
+        ),
+        (of_until("~"), "`metric.of` is null"),
+        (
+            edited("is: 20 }", "is: 20, of: nope }"),
+            "no gateway is named `nope`",
+        ),
+        (
+            top("gateways: [each]"),
+            "the program name `each` is a word of the format",
+        ),
+        (
+            accepted.replacen("replicas: [lead]", "replicas: [each]", 1),
+            "the program name `each` is a word of the format",
+        ),
+        (
+            held_two.replacen("open: true", "via: g2, open: true", 1),
+            "the send `one` is held, and the next step is no `until` of a metric on its gateway \
+             `g2`",
+        ),
+        (
+            held_two.replacen("is: 1", "of: each, is: 1", 1),
+            "the send `one` is held, and the next step is no `until` of a metric on its gateway \
+             `g1`",
+        ),
         (top("gateways: []"), "`gateways` names no gateway"),
         (
             top("controller: { replicas: [] }"),
@@ -1319,6 +1394,13 @@ fn a_cell_under_a_leading_controller_with_named_gateways_is_accepted() {
         let refused = refusal(&text);
         assert!(refused.contains(says), "{says}: {refused}");
     }
+    // A held send via `g2` followed by an `until` of `g2` is accepted.
+    parse(
+        &held_two
+            .replacen("open: true", "via: g2, open: true", 1)
+            .replacen("is: 1", "of: g2, is: 1", 1),
+    )
+    .unwrap();
 }
 
 /// A key of the format that the harness cannot run yet is read, and refused
@@ -1376,13 +1458,12 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 2 of the script: `until.report_read` under `controller`",
         ),
         (
+            top("gateways: [g1, g2]"),
+            "step 2 of the script: `until.report_read` with more than one gateway",
+        ),
+        (
             HELD.replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
             "step 1 of the script: a held `send` under `controller`",
-        ),
-        // The gateway of a cell that names none is named `gateway`.
-        (
-            edited("      count: 20\n", "      count: 20\n      via: gateway\n"),
-            "step 4 of the script: `send.via`",
         ),
         (
             top("not_under: [{ mode: controller, why: A reason. }]"),
@@ -1447,14 +1528,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited("      count: 20\n", "      count: 20\n      via: g1\n").replacen(
-                "workers:\n",
-                "gateways: [g1]\nworkers:\n",
-                1,
-            ),
-            "step 4 of the script: `send.via`",
-        ),
-        (
             edited(
                 "      count: 20\n",
                 "      count: 20\n      cancel: { after_events: 40 }\n",
@@ -1485,10 +1558,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             until("ended: { of: backlog, count: 2 }"),
             "step 2 of the script: `ended`",
-        ),
-        (
-            until("metric: { name: smg_held, of: gateway, is: 1 }"),
-            "step 2 of the script: `metric.of`",
         ),
         (
             metric("since: start"),
@@ -1570,20 +1639,12 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 3 of the script: `state_load.rank`",
         ),
         (
-            edited("      count: 20\n", "      count: 20\n      via: ~\n"),
-            "step 4 of the script: `send.via`",
-        ),
-        (
             edited("      count: 20\n", "      count: 20\n      cancel: ~\n"),
             "step 4 of the script: `send.cancel`",
         ),
         (
             edited("open: true }", "open: true, ends: ~ }"),
             "step 1 of the script: `send.ends`",
-        ),
-        (
-            until("metric: { name: smg_held, of: ~, is: 1 }"),
-            "step 2 of the script: `metric.of`",
         ),
         (
             metric("since: ~"),

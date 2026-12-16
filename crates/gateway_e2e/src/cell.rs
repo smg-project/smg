@@ -58,7 +58,7 @@ pub use self::{
 };
 use crate::{
     files,
-    metrics::COUNTED_AT_DECISION,
+    metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
     suite,
     written::{key_written, Written},
 };
@@ -434,6 +434,10 @@ impl Cell {
                 is_plain_name(name),
                 "the program name `{name}` is not small letters, digits and dashes"
             );
+            ensure!(
+                name != EACH_GATEWAY,
+                "the program name `{name}` is a word of the format"
+            );
             let new = named.insert(name);
             ensure!(new, "two programs of the cell are named `{name}`");
         }
@@ -494,6 +498,16 @@ impl Cell {
         }
         self.programs()?;
         let gateways = self.gateway_names();
+        let leader = self.leader();
+        let known_page = |of: &str| -> Result<()> {
+            if of == EACH_GATEWAY || gateways.iter().any(|name| name == of) || leader == Some(of) {
+                return Ok(());
+            }
+            match leader {
+                Some(_) => bail!("no gateway or controller replica is named `{of}`"),
+                None => bail!("no gateway is named `{of}`"),
+            }
+        };
         if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
             return Err(not_supported_yet(word));
         }
@@ -555,18 +569,45 @@ impl Cell {
                     }
                     // Nothing else waits for held requests: without such a
                     // step they could still be on their way.
-                    let next = self.script.get(index + 1);
-                    let waited = matches!(next, Some(Step::Until(until))
-                        if matches!(until.condition, Condition::Metric(_)));
-                    ensure!(
-                        !send.held || waited,
-                        "{}: the send `{name}` is held, and the next step is no `until` of a \
-                         metric that waits for its requests",
-                        at()
-                    );
+                    if send.held {
+                        let send_gateway = send
+                            .via
+                            .as_ref()
+                            .and_then(Option::as_deref)
+                            .unwrap_or(&gateways[0]);
+                        match self.script.get(index + 1) {
+                            Some(Step::Until(Until {
+                                condition: Condition::Metric(metric),
+                                ..
+                            })) => {
+                                let matches = match &metric.of {
+                                    None => send_gateway == gateways[0],
+                                    Some(None) => true,
+                                    Some(Some(of)) => of == send_gateway,
+                                };
+                                ensure!(
+                                    matches,
+                                    "{}: the send `{name}` is held, and the next step is no \
+                                     `until` of a metric on its gateway `{send_gateway}`",
+                                    at()
+                                );
+                            }
+                            _ => bail!(
+                                "{}: the send `{name}` is held, and the next step is no `until` \
+                                 of a metric that waits for its requests",
+                                at()
+                            ),
+                        }
+                    }
                 }
                 Step::Until(until) => match &until.condition {
                     Condition::ReportRead(ReportRead::Worker(reads)) => {
+                        if gateways.len() > 1 {
+                            return Err(not_supported_yet(
+                                "`until.report_read` with more than one gateway",
+                            ))
+                            .with_context(at);
+                        }
                         reads.check(&known).with_context(at)?;
                     }
                     Condition::ReportRead(ReportRead::Every) => {
@@ -576,7 +617,7 @@ impl Cell {
                         if let Some(word) = metric.unsupported() {
                             return Err(not_supported_yet(word)).with_context(at);
                         }
-                        metric.check(&filled).with_context(at)?;
+                        metric.check(&filled, &known_page).with_context(at)?;
                     }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
@@ -711,7 +752,7 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
-                    metric.check(&filled).with_context(at)?;
+                    metric.check(&filled, &known_page).with_context(at)?;
                     let name = metric.name.as_str();
                     if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
                         bail!(

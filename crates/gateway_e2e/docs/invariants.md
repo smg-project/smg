@@ -20,7 +20,9 @@ Once every request has ended, the gateway books no request on a worker and holds
 | `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each listed worker that has counted a request of the gateway, read just before the page. A removed worker's series is retired on removal. |
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
 
-A worker counts a request only after the gateway booked it, so its row is on the page read next.
+A worker counts a request only after a gateway booked it, so its row is on that gateway's page read next.
+With more than one gateway, each worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
+Under a controller, the leader's holds read 0 as well.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.
 Its row is due once its count passes those, so a request it refused hides no row.
 Every row of both gauges reads 0.
@@ -34,7 +36,7 @@ Its `path` is the route the request matched, such as `/v1/responses/{response_id
 So the rule sums the rows of every route and status, apart from the routes the harness reads itself.
 Those are `/workers`, `/workers/{worker_id}` and `/readiness`, and a send on one of them is not counted either.
 A send that names a worker goes past the gateway and is not counted.
-The rows sum to the requests the script sent the gateway.
+The rows of each gateway sum to the requests the script sent that gateway.
 A placed request, one held then placed, one refused and one shed each count once.
 The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding`, `an_answer_where_the_script_sent_nothing_is_a_finding` and `a_send_is_counted_under_whatever_label_its_route_takes` trip it.
 
