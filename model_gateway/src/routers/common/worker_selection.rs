@@ -3,6 +3,7 @@
 //! Single public API: [`WorkerSelector::select_worker`].
 
 use std::{
+    future::Future,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -13,6 +14,7 @@ use openai_protocol::{
     messages::ListModelsQuery, models::ListModelsResponse, worker::ProviderType,
 };
 use parking_lot::Mutex;
+use rustc_hash::FxHashSet;
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
@@ -22,7 +24,10 @@ use smg_worker::{
     },
     registry::RoutingSnapshot,
 };
-use tokio::sync::OnceCell;
+use tokio::{
+    sync::OnceCell,
+    time::{sleep_until, timeout_at, Instant},
+};
 
 use crate::routers::{
     common::{
@@ -53,7 +58,15 @@ pub(crate) struct OpenAiInventoryRefresh(Mutex<Weak<InventoryRead>>);
 
 struct InventoryRead {
     workers: Vec<Arc<dyn Worker>>,
-    complete: OnceCell<bool>,
+    read: OnceCell<ModelsRead>,
+}
+
+/// What a read of workers' model lists found.
+struct ModelsRead {
+    /// The ids read, also those of a worker that keeps no card, as it serves any model.
+    found: FxHashSet<String>,
+    /// Whether each worker gave all of its cards.
+    complete: bool,
 }
 
 impl OpenAiInventoryRefresh {
@@ -66,7 +79,7 @@ impl OpenAiInventoryRefresh {
         }
         let refresh = Arc::new(InventoryRead {
             workers,
-            complete: OnceCell::new(),
+            read: OnceCell::new(),
         });
         *slot = Arc::downgrade(&refresh);
         refresh
@@ -123,21 +136,22 @@ impl<'a> WorkerSelector<'a> {
                 "Model discovery was incomplete. Retry the request.",
             )
         };
-        let result = tokio::time::timeout(MODEL_REFRESH_TIMEOUT, async {
+        let deadline = Instant::now() + MODEL_REFRESH_TIMEOUT;
+        let result = timeout_at(deadline, async {
             // Allow one retry on membership/health changes within the same
             // deadline. Further churn leaves the answer inconclusive.
             for _ in 0..2 {
                 let refresh = inventory.current(workers);
-                let complete = *refresh
-                    .complete
-                    .get_or_init(|| self.refresh_external_models(&refresh.workers, None))
+                let read = refresh
+                    .read
+                    .get_or_init(|| self.refresh_external_models(&refresh.workers, None, deadline))
                     .await;
                 workers = workers_now();
-                if has_model() {
+                if has_model() || read.found.contains(model_id) {
                     return Ok(());
                 }
                 if same_workers(&refresh.workers, &workers) {
-                    return Err(if complete {
+                    return Err(if read.complete {
                         error::model_not_found(model_id)
                     } else {
                         unavailable()
@@ -200,7 +214,8 @@ impl<'a> WorkerSelector<'a> {
         );
 
         let external_workers = self.external_model_workers(req.router.as_ref());
-        self.refresh_external_models(&external_workers, req.headers)
+        let deadline = Instant::now() + MODEL_REFRESH_TIMEOUT;
+        self.refresh_external_models(&external_workers, req.headers, deadline)
             .await;
 
         self.find_best_worker(req).ok_or_else(|| {
@@ -290,31 +305,35 @@ impl<'a> WorkerSelector<'a> {
     }
 
     /// Each worker uses its own configured key when the caller sends none.
-    /// Returns whether every worker in the supplied scope gave its inventory.
+    /// Each read ends by `deadline`, so a slow worker holds no request past
+    /// it, and keeps what it read by then.
     async fn refresh_external_models(
         &self,
         external_workers: &[Arc<dyn Worker>],
         headers: Option<&HeaderMap>,
-    ) -> bool {
+        deadline: Instant,
+    ) -> ModelsRead {
+        let mut read = ModelsRead {
+            found: FxHashSet::default(),
+            complete: true,
+        };
         if external_workers.is_empty() {
-            return true;
+            return read;
         }
 
         tracing::debug!(
             "Refreshing models for {} external workers",
             external_workers.len()
         );
-
-        let futures: Vec<_> = external_workers
-            .iter()
-            .map(|w| refresh_worker_models(self.registry, w, headers))
-            .collect();
-
-        // Timeout prevents a slow/unresponsive worker from blocking all
-        // requests that trigger refresh-on-miss.
-        tokio::time::timeout(MODEL_REFRESH_TIMEOUT, join_all(futures))
-            .await
-            .is_ok_and(|results| results.iter().all(Result::is_ok))
+        let reads = join_all(external_workers.iter().map(|worker| {
+            refresh_worker_models(self.registry, worker, headers, sleep_until(deadline))
+        }))
+        .await;
+        for worker_read in reads {
+            read.found.extend(worker_read.found);
+            read.complete &= worker_read.complete;
+        }
+        read
     }
 }
 
@@ -323,21 +342,26 @@ impl<'a> WorkerSelector<'a> {
 /// The caller's key is read and sent as the worker's URL's provider takes it
 /// (e.g. Anthropic's `x-api-key`), else the worker's own key is sent. A page
 /// with `has_more` is followed from its `last_id`. Where a later page cannot
-/// be read, the cards read are only added, as the unread page may hold any
-/// card the worker has.
+/// be read, or `until` ends the read first, the cards read are only added, as
+/// the unread page may hold any card the worker has.
 async fn refresh_worker_models(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
     headers: Option<&HeaderMap>,
-) -> Result<(), ()> {
+    until: impl Future<Output = ()>,
+) -> ModelsRead {
+    let mut until = std::pin::pin!(until);
     let Ok(client) = try_http_client(worker.as_ref()) else {
-        return Err(());
+        return ModelsRead {
+            found: FxHashSet::default(),
+            complete: false,
+        };
     };
     let url = worker.endpoint_url("/v1/models");
     let auth = ApiProvider::from_url(&url).extract_auth_header(headers, worker.api_key());
     let provider = ProviderType::from_url(&url);
     let mut model_cards = Vec::new();
-    let mut complete = true;
+    let mut parsed_every_card = true;
     let mut after_id: Option<String> = None;
     let read_every_page = loop {
         let asked = match &after_id {
@@ -354,14 +378,18 @@ async fn refresh_worker_models(
         if let Some(auth) = &auth {
             page_req = apply_provider_headers(page_req, &url, Some(auth));
         }
-        let Ok(page) = read_models_page(page_req, &url).await else {
+        let page = tokio::select! {
+            page = read_models_page(page_req, &url) => page,
+            () = until.as_mut() => break false,
+        };
+        let Ok(page) = page else {
             break false;
         };
         let Some(data) = page.get("data").and_then(serde_json::Value::as_array) else {
             break false;
         };
         let page_cards = ListModelsResponse::parse_upstream(&page, provider.clone());
-        complete &= data.len() == page_cards.len();
+        parsed_every_card &= data.len() == page_cards.len();
         model_cards.extend(page_cards);
         if page.get("has_more").and_then(serde_json::Value::as_bool) != Some(true) {
             break true;
@@ -379,12 +407,12 @@ async fn refresh_worker_models(
             }
         }
     };
+    let read = ModelsRead {
+        found: model_cards.iter().map(|card| card.id.clone()).collect(),
+        complete: read_every_page && parsed_every_card,
+    };
     if model_cards.is_empty() {
-        return if read_every_page && complete {
-            Ok(())
-        } else {
-            Err(())
-        };
+        return read;
     }
     tracing::info!(
         "Model refresh: found {} models from {}",
@@ -396,11 +424,7 @@ async fn refresh_worker_models(
     } else {
         registry.add_models(worker, model_cards);
     }
-    if read_every_page && complete {
-        Ok(())
-    } else {
-        Err(())
-    }
+    read
 }
 
 async fn read_models_page(
@@ -676,10 +700,19 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum SecondPage {
+        Read,
+        Fails,
+        Stalls,
+    }
+
     /// An upstream serving `/anthropic/v1/models` in two pages, `claude-a` then `claude-b`, the
-    /// second a 503 where `second_fails`; it records the `x-api-key` of each read.
+    /// second as `second` says; it records the `x-api-key` of each read and notifies a stall.
     #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
-    async fn two_page_provider(second_fails: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+    async fn two_page_provider(
+        second_page: SecondPage,
+    ) -> (String, Arc<Mutex<Vec<String>>>, Arc<tokio::sync::Notify>) {
         use axum::{
             http::{StatusCode, Uri},
             response::IntoResponse,
@@ -687,18 +720,28 @@ mod tests {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_by_app = Arc::clone(&seen);
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let stalled_by_app = Arc::clone(&stalled);
         let app = axum::Router::new().route(
             "/anthropic/v1/models",
             axum::routing::get(move |uri: Uri, headers: HeaderMap| {
                 let seen = Arc::clone(&seen_by_app);
+                let stalled = Arc::clone(&stalled_by_app);
                 async move {
                     let key = headers.get("x-api-key").and_then(|key| key.to_str().ok());
                     seen.lock().push(key.unwrap_or_default().to_owned());
                     let second = uri
                         .query()
                         .is_some_and(|query| query.split('&').any(|p| p == "after_id=claude-a"));
-                    if second && second_fails {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    match second_page {
+                        SecondPage::Fails if second => {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        SecondPage::Stalls if second => {
+                            stalled.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        _ => {}
                     }
                     let (id, has_more) = if second {
                         ("claude-b", false)
@@ -719,13 +762,13 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (format!("http://{addr}/anthropic"), seen)
+        (format!("http://{addr}/anthropic"), seen, stalled)
     }
 
     /// The model is on the second page; each page read carries the caller's `x-api-key`.
     #[tokio::test]
     async fn a_miss_reads_every_page_with_the_callers_key_for_the_workers_provider() {
-        let (url, seen) = two_page_provider(false).await;
+        let (url, seen, _) = two_page_provider(SecondPage::Read).await;
         let registry = WorkerRegistry::new();
         registry.register_or_replace(provider_worker(&url, "anthropic", "claude-old"));
         let mut headers = HeaderMap::new();
@@ -752,7 +795,12 @@ mod tests {
             ("?region=west", false, "claude-b", ["claude-a", "claude-b"]),
             ("", true, "claude-a", ["claude-a", "claude-old"]),
         ] {
-            let (url, _) = two_page_provider(second_fails).await;
+            let second_page = if second_fails {
+                SecondPage::Fails
+            } else {
+                SecondPage::Read
+            };
+            let (url, _, _) = two_page_provider(second_page).await;
             let registry = WorkerRegistry::new();
             let worker = provider_worker(&format!("{url}{query}"), "anthropic", "claude-old");
             registry.register_or_replace(Arc::clone(&worker));
@@ -774,34 +822,68 @@ mod tests {
         }
     }
 
-    /// A read of every page replaces the worker's cards. A read of part of them only adds the
-    /// cards of ids the worker holds none of, and a worker holding no card serves any model still.
+    /// A read of every page replaces the worker's cards. A read a failed or stalled page ends
+    /// only adds the cards of ids the worker holds none of, and a worker holding no card serves
+    /// any model still.
     #[tokio::test]
     async fn a_refresh_that_reads_part_of_the_pages_adds_cards_and_removes_none() {
+        use SecondPage::{Fails, Read, Stalls};
+
         let held = || ModelCard::new("claude-a").with_alias("x");
         let old = || ModelCard::new("claude-old");
         let none = Vec::<&str>::new;
-        for (second_fails, holds, wanted) in [
+        for (second_page, holds, wanted) in [
             (
-                false,
+                Read,
                 vec![held()],
                 vec![("claude-a", none()), ("claude-b", none())],
             ),
-            (true, vec![held()], vec![("claude-a", vec!["x"])]),
+            (Fails, vec![held()], vec![("claude-a", vec!["x"])]),
             (
-                true,
+                Fails,
                 vec![old()],
                 vec![("claude-old", none()), ("claude-a", none())],
             ),
-            (true, vec![], vec![]),
+            (
+                Stalls,
+                vec![old()],
+                vec![("claude-old", none()), ("claude-a", none())],
+            ),
+            (Fails, vec![], vec![]),
+            (Stalls, vec![], vec![]),
         ] {
-            let (url, _) = two_page_provider(second_fails).await;
+            let (url, _, stalled) = two_page_provider(second_page).await;
             let registry = WorkerRegistry::new();
-            let worker = provider_worker(&url, "anthropic", "claude-old");
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(&url)
+                    .runtime_type(RuntimeType::External)
+                    .models(holds.clone())
+                    .health_config(no_health_check())
+                    .build(),
+            );
             registry.register_or_replace(Arc::clone(&worker));
-            registry.refresh_models(&worker, holds.clone());
+            // The deadline passes once the stalled page is asked for, and never otherwise.
+            let until = async {
+                if second_page == Stalls {
+                    stalled.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
 
-            let read = refresh_worker_models(&registry, &worker, None).await;
+            let read = refresh_worker_models(&registry, &worker, None, until).await;
+            let mut found: Vec<&str> = read.found.iter().map(String::as_str).collect();
+            found.sort_unstable();
+            let wanted_found: &[&str] = match second_page {
+                Read => &["claude-a", "claude-b"],
+                Fails | Stalls => &["claude-a"],
+            };
+            assert_eq!(found, wanted_found, "{second_page:?}");
+            assert_eq!(
+                worker.supports_model("claude-z"),
+                holds.is_empty(),
+                "{holds:?}"
+            );
             let cards = worker.models();
             let cards: Vec<(&str, Vec<&str>)> = cards
                 .iter()
@@ -813,11 +895,41 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                (read.is_ok(), cards),
-                (!second_fails, wanted),
-                "holds {holds:?}, second page fails: {second_fails}"
+                (read.complete, cards),
+                (second_page == Read, wanted),
+                "holds {holds:?}, second page: {second_page:?}"
             );
         }
+    }
+
+    /// Prewarm takes a model the first page lists from a worker that serves any model and whose
+    /// second page fails, and the worker serves any model still.
+    #[tokio::test]
+    async fn prewarm_takes_a_model_a_partial_read_found_on_a_worker_serving_any_model() {
+        use axum::http::StatusCode;
+
+        let (url, _, _) = two_page_provider(SecondPage::Fails).await;
+        let registry = WorkerRegistry::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(&url)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(Arc::clone(&worker));
+        let selector = WorkerSelector::new(&registry);
+
+        let found = selector
+            .discover_openai_model("claude-a", &OpenAiInventoryRefresh::default())
+            .await;
+        let unread = selector
+            .discover_openai_model("claude-b", &OpenAiInventoryRefresh::default())
+            .await;
+        assert_eq!(
+            (found.is_ok(), unread.map_err(|response| response.status())),
+            (true, Err(StatusCode::SERVICE_UNAVAILABLE))
+        );
+        assert!(worker.supports_model("claude-b"));
     }
 
     /// What one pick reads of the workers does not grow with the fleet.
@@ -1000,18 +1112,20 @@ mod tests {
         let published = || registry.get_routing_snapshot(openai_protocol::UNKNOWN_MODEL_ID);
         let before = published();
         assert!(
-            refresh_worker_models(&registry, &slashed, None)
+            refresh_worker_models(&registry, &slashed, None, std::future::pending())
                 .await
-                .is_ok(),
+                .complete,
             "the refresh reads the stub's one model"
         );
         // The cards go through the registry: a snapshot is published for
         // them, and none when the same cards come again.
         let after = published();
         assert!(!Arc::ptr_eq(&before, &after));
-        refresh_worker_models(&registry, &slashed, None)
-            .await
-            .unwrap();
+        assert!(
+            refresh_worker_models(&registry, &slashed, None, std::future::pending())
+                .await
+                .complete
+        );
         assert!(Arc::ptr_eq(&after, &published()));
         assert_eq!(
             seen.lock().unwrap().as_slice(),
@@ -1215,10 +1329,16 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
         let queried = worker(&format!("http://127.0.0.1:{port}?token=s3cret"), false);
 
-        let refreshed = refresh_worker_models(&WorkerRegistry::new(), &queried, None).await;
+        let refreshed = refresh_worker_models(
+            &WorkerRegistry::new(),
+            &queried,
+            None,
+            std::future::pending(),
+        )
+        .await;
         server.abort();
 
-        assert!(refreshed.is_err());
+        assert!(!refreshed.complete);
         assert!(logs.contain(&format!(
             "Failed to parse models response from http://127.0.0.1:{port}/v1/models: "
         )));

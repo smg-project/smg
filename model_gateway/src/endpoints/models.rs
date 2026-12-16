@@ -324,11 +324,14 @@ fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) ->
         Some(model) => {
             let generation = registry.model_generation(&model);
             let live = generation.as_ref().map(|generation| generation.routing());
-            let card = match served.card(&model) {
-                Some(card) => live
-                    .is_some_and(|live| live.serves_self_hosted(&model))
-                    .then_some(Cow::Borrowed(card)),
-                None => live.and_then(|live| live.self_hosted_card(&model).map(Cow::Owned)),
+            // The card comes from the fleet that declares the alias, so the alias shows its limits.
+            let card = if served.declares(&model, name) {
+                served
+                    .card(&model)
+                    .filter(|_| live.is_some_and(|live| live.serves_self_hosted(&model)))
+                    .map(Cow::Borrowed)
+            } else {
+                live.and_then(|live| live.self_hosted_card(&model).map(Cow::Owned))
             };
             Answer::Alias { model, card }
         }

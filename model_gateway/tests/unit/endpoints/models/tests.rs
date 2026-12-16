@@ -999,15 +999,20 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
     let page = Default::default();
     let mut messages = HeaderMap::new();
     messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    for (case, registry) in [("renamed", renamed), ("replicas", replicas)] {
+    for (case, registry, wanted) in [
+        ("renamed", renamed, &["llama"][..]),
+        ("replicas", replicas, &["m", "x"][..]),
+    ] {
         let listed = registry_models_response(&registry, ModelShape::Anthropic, &page, rid()).await;
         let listed = json_of(listed).await;
+        assert_eq!(listed_ids(&listed), wanted, "{case}");
         for entry in listed["data"].as_array().expect("a list") {
             let id = entry["id"].as_str().expect("an id");
             let mut found =
                 json_of(retrieve_model_with(&registry, &messages, id, rid()).await).await;
-            // An alias retrieves its model's card under the model's id.
-            if found["id"] != *id {
+            // The alias retrieves its model's card under the model's id.
+            if id == "x" {
+                assert_eq!(found["id"], "m", "{case}");
                 found["id"] = Value::from(id);
                 found["display_name"] = Value::from(id);
             }
@@ -1016,27 +1021,38 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
     }
 }
 
-/// A list read from a fleet captured before a replacement made its only model id another
-/// model's alias still lists that id, as retrieval still answers it.
+/// A list read from a fleet captured before a replacement made a model id another model's alias
+/// still lists that id, with the card retrieval answers it with, not the captured fleet's.
 #[tokio::test]
 async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() {
-    let registry = registry_with(vec![ModelCard::new("x")]);
+    let registry = registry_with(vec![
+        ModelCard::new("x").with_context_length(4_096),
+        ModelCard::new("b").with_context_length(32_768),
+    ]);
     let captured = registry.global_generation();
     registry.register_or_replace(Arc::new(
         BasicWorkerBuilder::new("http://internal.invalid:8000")
             .worker_type(WorkerType::Regular)
-            .models(vec![ModelCard::new("b").with_alias("x")])
+            .models(vec![ModelCard::new("b")
+                .with_alias("x")
+                .with_context_length(4_096)])
             .health_config(no_health_check())
             .build(),
     ));
 
     let found = retrieve_model_with(&registry, &HeaderMap::new(), "x", rid()).await;
     assert_eq!(json_of(found).await["id"], "b");
-    let listed: Vec<String> = listed_cards(&registry, captured.routing())
+    let listed: Vec<(String, Option<u32>)> = listed_cards(&registry, captured.routing())
         .into_iter()
-        .map(|card| card.id)
+        .map(|card| (card.id, card.context_length))
         .collect();
-    assert_eq!(listed, ["x"]);
+    assert_eq!(
+        listed,
+        [
+            ("b".to_owned(), Some(32_768)),
+            ("x".to_owned(), Some(4_096))
+        ]
+    );
 }
 
 /// An alias the registry dropped when a model took its name stays dropped once that model goes.
