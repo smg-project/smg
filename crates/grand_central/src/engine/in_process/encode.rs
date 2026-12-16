@@ -854,6 +854,7 @@ impl EncodeLists<'_> {
         };
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
+                buffers.scratch.no_whole();
                 decide(&mut buffers, into);
                 // The word that a decision's picks take no turn of a list
                 // goes back with the buffers, as a pair's does

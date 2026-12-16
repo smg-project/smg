@@ -2873,6 +2873,21 @@ impl Scratch {
         self.single.say_whole(rows, key);
     }
 
+    /// [`Self::whole`] for a pair's prefill side, whose run takes these
+    /// buffers ([`run_pair_side`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn whole_prefills(&mut self, rows: &[Candidate], key: u64) {
+        self.single.say_whole(rows, key);
+    }
+
+    /// [`Self::whole`] for a pair's decode side ([`run_profile_joined`]).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn whole_decodes(&mut self, rows: &[Candidate], key: u64) {
+        self.decode.say_whole(rows, key);
+    }
+
     /// States, a side of a pair, whether a pick made with this scratch
     /// from here on for a pair's own side takes no turn of the rows it
     /// kept, where the side's stages decide it ([`stages_turnless`]): the
@@ -2912,12 +2927,14 @@ impl Scratch {
         self.found.is_some()
     }
 
-    /// Takes back the word of [`Self::whole`] by its count alone: a word of
-    /// no rows is read for no slice ([`WholeRows::of`]).
+    /// Takes back the word of [`Self::whole`] and of a pair's decode side
+    /// ([`Self::whole_decodes`]) by its count alone: a word of no rows is
+    /// read for no slice ([`WholeRows::of`]).
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn no_whole(&mut self) {
         self.single.no_whole();
+        self.decode.no_whole();
     }
 
     /// The list the last pair's decision or encode decision made with
@@ -3100,9 +3117,9 @@ fn score_and_pick<const TURNLESS: bool>(
 
 /// [`score_and_pick`] with its pick step handed in: `pick` is given the
 /// compared set, its scores and the profile's band, and pushes the targets
-/// the picker's `pick` would. Inlined into each of its two callers, so the
+/// the picker's `pick` would. Inlined into each of its callers, so the
 /// pass of a profile's own `pick` holds no test of the other
-/// ([`turn_whole`]).
+/// ([`turn_by_key`]).
 #[inline(always)]
 fn score_and(
     profile: &Profile,
@@ -4195,10 +4212,15 @@ fn pick_survivors(
 /// writes no trace and no pass over the scores runs for one: the pick
 /// holds the trace it was made with, which names no profile. A shed is
 /// traced whatever the word: a side's shed is the pair's own answer.
+///
+/// `turns` says the profile's picker is the crate's own rotation
+/// ([`TURNS_ITS_SET`]). With no `first`, where its front said the key of
+/// these very rows ([`WholeRows`]) and every row passed, the turn is taken
+/// by that key.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the scoring half's inputs, the decode a pair's first decision named and the room"
+    reason = "the scoring half's inputs, the first decode, whether it turns a set and the room"
 )]
 fn score_side<const TOP: bool>(
     profile: &Profile,
@@ -4208,6 +4230,7 @@ fn score_side<const TOP: bool>(
     candidates: &[Candidate],
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
+    turns: bool,
     room: &mut Decision,
 ) {
     *room = Decision::Pick(Pick {
@@ -4219,7 +4242,20 @@ fn score_side<const TOP: bool>(
     let Decision::Pick(pick) = room else {
         return;
     };
-    pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets);
+    let turned = buf
+        .whole_of(candidates)
+        .filter(|_| turns && first.is_none() && buf.kept_all(candidates.len()));
+    match turned {
+        Some(whole) => score_and(
+            profile,
+            facts,
+            candidates,
+            buf,
+            &mut pick.targets,
+            turn_by_key(profile, facts, candidates, whole.key),
+        ),
+        None => pick_survivors(profile, facts, candidates, buf, first, &mut pick.targets),
+    }
     // The trace counts every survivor of the filters; its top rows are of
     // the compared set, which leads the survivors and alone holds scores.
     if pick.targets.is_empty() {
@@ -4231,6 +4267,34 @@ fn score_side<const TOP: bool>(
         // In line: the trace's fields are written where the pick stands.
         // Answered by a call, the trace was copied into the pick.
         pick.trace = trace_by::<false>(index, facts, pool, candidates, &buf.kept, buf.traced());
+    }
+}
+
+/// The pick [`score_and`] hands the rows it kept of `candidates`, where
+/// `set` is their list's key: with every row kept, the rotation's turn is
+/// taken by that key, with no read of the rows. A picker that narrowed the
+/// rows is asked for its `pick` as ever. Both whole forms take it
+/// ([`turn_whole`], [`score_side`]).
+#[inline(always)]
+fn turn_by_key<'a>(
+    profile: &'a Profile,
+    facts: &'a RequestFacts<'a>,
+    candidates: &'a [Candidate],
+    set: u64,
+) -> impl FnOnce(&[u32], &[f32], TieBand, &mut Targets) + 'a {
+    move |kept, scores, band, targets| {
+        if kept.len() != candidates.len() {
+            return profile
+                .picker
+                .pick(facts, candidates, kept, scores, band, targets);
+        }
+        debug_assert_eq!(
+            set,
+            RoundRobin::set_key(candidates, kept),
+            "the list's key is the key of every row kept"
+        );
+        let turn = profile.picker.pick_among(set, kept.len());
+        push_turn(candidates, kept, turn, targets);
     }
 }
 
@@ -4265,20 +4329,7 @@ fn turn_whole(
         candidates,
         buf,
         &mut targets,
-        |kept, scores, band, targets| {
-            if kept.len() != candidates.len() {
-                return profile
-                    .picker
-                    .pick(facts, candidates, kept, scores, band, targets);
-            }
-            debug_assert_eq!(
-                set,
-                RoundRobin::set_key(candidates, kept),
-                "the list's key is the key of every row kept"
-            );
-            let turn = profile.picker.pick_among(set, kept.len());
-            push_turn(candidates, kept, turn, targets);
-        },
+        turn_by_key(profile, facts, candidates, set),
     );
     let trace = trace_of(index, facts, pool, candidates, &buf.kept, buf.traced());
     if targets.is_empty() {
@@ -4420,7 +4471,7 @@ fn run_profile(
     buf: &mut Buffers,
     room: &mut Decision,
 ) {
-    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None, room);
+    run_side::<false, true>(profile, index, facts, pool, set, cx, buf, None, false, room);
 }
 
 /// The stage word of a room that no road has written yet ([`undecided`]).
@@ -4474,9 +4525,10 @@ fn run_pair_side(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    turns: bool,
     room: &mut Decision,
 ) {
-    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, room);
+    run_side::<true, true>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 
 /// [`run_pair_side`] for the decode side of a pair's first decision. A pick
@@ -4498,9 +4550,10 @@ fn run_profile_joined(
     set: Set<'_>,
     cx: &Constraints<'_>,
     buf: &mut Buffers,
+    turns: bool,
     room: &mut Decision,
 ) {
-    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, room);
+    run_side::<true, false>(profile, index, facts, pool, set, cx, buf, None, turns, room);
 }
 
 /// The body of [`run_profile`], which hands no `first`. A pair's decode
@@ -4551,6 +4604,7 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
     first: Option<(WorkerId, u16)>,
+    turns: bool,
     room: &mut Decision,
 ) {
     let candidates = set.candidates;
@@ -4575,7 +4629,9 @@ fn run_side<const OF_A_PAIR: bool, const TOP: bool>(
             return;
         }
     }
-    score_side::<TOP>(profile, index, facts, pool, candidates, buf, first, room);
+    score_side::<TOP>(
+        profile, index, facts, pool, candidates, buf, first, turns, room,
+    );
 }
 
 /// The word that names a member no list holds, folded behind a set's rows
