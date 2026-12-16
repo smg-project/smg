@@ -293,6 +293,15 @@ def _presentable_key(key: str) -> bool:
     return bool(key) and key.isascii() and key.isprintable() and key == key.strip()
 
 
+def _require_presentable_key(key: str, flag: str, env: str) -> str:
+    if not _presentable_key(key):
+        raise ValueError(
+            f"the gateway's API key ({flag} or {env}) is not one a client can send as"
+            f" 'Authorization: Bearer <key>': {_PRESENTABLE_KEY_RULE}"
+        )
+    return key
+
+
 def _read_text(path: str, file_flag: str) -> str:
     try:
         return Path(path).read_text(encoding="utf-8")
@@ -3645,13 +3654,8 @@ class RouterArgs:
                 raise _given_twice(_API_KEY_SOURCES, prefix)
             return None, key_file
         if key is not None:
-            if not _presentable_key(key):
-                flag = _prefixed_flag(_API_KEY_SOURCES.flag, prefix)
-                raise ValueError(
-                    f"the gateway's API key ({flag} or {_API_KEY_SOURCES.env}) is not one a"
-                    f" client can send as 'Authorization: Bearer <key>': {_PRESENTABLE_KEY_RULE}"
-                )
-            return key, None
+            flag = _prefixed_flag(_API_KEY_SOURCES.flag, prefix)
+            return _require_presentable_key(key, flag, _API_KEY_SOURCES.env), None
         if disable_arg_fallback:
             return None, None
         worker_keys = cli_args_dict.get("api_key")
@@ -3662,10 +3666,20 @@ class RouterArgs:
         if worker_keys and key is None:
             raise ValueError(
                 "--api-key gives no key a client can send as 'Authorization: Bearer <key>'"
-                f" ({_PRESENTABLE_KEY_RULE}); give the gateway its own with --router-api-key or"
-                " SMG_API_KEY"
+                f" ({_PRESENTABLE_KEY_RULE}); give the workers one (HTTP workers are sent the"
+                " gateway's key), or give the gateway its own with --router-api-key or SMG_API_KEY"
             )
         return key, None
+
+    @staticmethod
+    def read_api_key_file(path: str, use_router_prefix: bool = False) -> str:
+        """The gateway's key from its key file, read as the binding reads it and
+        refused as a key given as a value is, for a launcher that hands the
+        gateway the value it checked in the file's place."""
+        prefix = "router_" if use_router_prefix else ""
+        flag = _prefixed_flag(_API_KEY_SOURCES.file_flag, prefix)
+        key = _read_secret_file(path, flag)
+        return _require_presentable_key(key, flag, _API_KEY_SOURCES.file_env)
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace, use_router_prefix: bool = False) -> RouterArgs:
@@ -3821,7 +3835,7 @@ class RouterArgs:
                 continue
             if args_dict.get(name) is not None:
                 raise _given_twice(sources, prefix)
-            args_dict[name] = _read_secret_file(url_file, sources.file_flag)
+            args_dict[name] = _read_secret_file(url_file, _prefixed_flag(sources.file_flag, prefix))
 
         # Parse per-tenant data-plane API keys: the flag's entries, else the
         # environment's (split at ',' and at line ends); a file's path goes

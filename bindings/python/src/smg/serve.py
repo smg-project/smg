@@ -724,16 +724,35 @@ def _grpc_health_check(host: str, port: int, timeout: float) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _find_available_ports(base_port: int, count: int, reserved: int | None = None) -> list[int]:
-    """Find *count* available ports starting near *base_port*, never *reserved*.
+def _gateway_listener_ports(args: argparse.Namespace) -> frozenset[int]:
+    """The ports the gateway binds: its --port, its metrics port and, when
+    set or enabled, its admin, probe and mesh ports."""
+    ports = {
+        args.port,
+        getattr(args, "router_prometheus_port", None),
+        getattr(args, "router_admin_port", None),
+        getattr(args, "router_health_check_port", None),
+    }
+    if getattr(args, "router_enable_mesh", False):
+        ports.add(args.router_mesh_port)
+    return frozenset(ports - {None})
 
+
+def _find_available_ports(
+    base_port: int, count: int, reserved: frozenset[int] = frozenset(), zmq: bool = False
+) -> list[int]:
+    """Find *count* available ports starting near *base_port*.
+
+    No worker takes a TCP port in *reserved*: its own port, or in ZMQ mode,
+    where the port names its ipc path, the handshake port derived from it.
     Uses socket bind test (no sglang dependency).  Ports are spaced with a
     small random offset to reduce collisions across concurrent launches.
     """
     ports: list[int] = []
     candidate = base_port
     while len(ports) < count:
-        if candidate != reserved and _is_port_available(candidate):
+        tcp_port = _zmq_handshake_port(_zmq_ipc_url(candidate)) if zmq else candidate
+        if tcp_port not in reserved and _is_port_available(candidate):
             ports.append(candidate)
             candidate += random.randint(1, 5)
         else:
@@ -853,8 +872,9 @@ def _check_http_worker_keys(
     args: argparse.Namespace,
     gateway_key: str | None,
     gateway_key_file: str | None,
-) -> None:
-    """Refuse a gateway key the HTTP workers would reject, or none at all.
+) -> str | None:
+    """Refuse a gateway key the HTTP workers would reject, or none at all;
+    return the key a key file held when it was read for the check.
 
     The gateway sends its own key to the workers. When the worker requires
     keys, one it does not accept passes the health check (unauthenticated) and
@@ -866,10 +886,11 @@ def _check_http_worker_keys(
     ``VLLM_API_KEY``, by the worker's own rule: vLLM takes the ``--api-key``
     list when one is given, even one with no usable entry, and reads
     ``VLLM_API_KEY`` only when none is; other backends read no such variable.
-    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves. A
-    key file is not compared: the gateway alone reads it, when it starts and
-    on each rotation, and a second read here could see another key, or none
-    from a pipe.
+    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves.
+    With keyed workers, a key file is read here, once, and the gateway starts
+    with the value checked: a second read could see another key, or none from
+    a pipe. The gateway then does not reload the file; the workers are sent
+    its starting key in any case.
     """
     worker_keys = getattr(args, "api_key", None)
     if isinstance(worker_keys, str):
@@ -877,12 +898,23 @@ def _check_http_worker_keys(
     if not worker_keys and args.backend == "vllm":
         worker_keys = [os.environ.get("VLLM_API_KEY")]
     worker_keys = [key for key in worker_keys or [] if key]
-    if worker_keys and gateway_key_file is None and gateway_key not in worker_keys:
+    if not worker_keys:
+        return None
+    file_key = None
+    if gateway_key_file is not None:
+        try:
+            gateway_key = file_key = RouterArgs.read_api_key_file(
+                gateway_key_file, use_router_prefix=True
+            )
+        except ValueError as error:
+            parser.error(str(error))
+    if gateway_key not in worker_keys:
         parser.error(
             "the workers require an API key (--api-key or VLLM_API_KEY): give the gateway"
             " one of them by --router-api-key, SMG_API_KEY or a key file; the gateway"
             " sends its key to the workers"
         )
+    return file_key
 
 
 def _add_trtllm_stub_args(parser: argparse.ArgumentParser) -> None:
@@ -1180,7 +1212,9 @@ def parse_serve_args(
                 f"{flags}: smg serve reaches HTTP workers over plain http on TCP at"
                 f" --worker-host/--worker-base-port; {hints}"
             )
-        _check_http_worker_keys(parser, args, gateway_key, gateway_key_file)
+        args.router_api_key_from_file = _check_http_worker_keys(
+            parser, args, gateway_key, gateway_key_file
+        )
 
     return backend, args, backend_args
 
@@ -1221,11 +1255,15 @@ class ServeOrchestrator:
     # -- internal -----------------------------------------------------------
 
     def _launch_workers(self) -> None:
-        # The gateway binds its port after the workers start: a probe finds it free.
+        # The gateway binds its listeners after the workers start: a probe finds them free.
+        zmq = getattr(self.args, "connection_mode", "grpc") == "zmq"
         ports = _find_available_ports(
-            self.args.worker_base_port, self.args.data_parallel_size, reserved=self.args.port
+            self.args.worker_base_port,
+            self.args.data_parallel_size,
+            reserved=_gateway_listener_ports(self.args),
+            zmq=zmq,
         )
-        if getattr(self.args, "connection_mode", "grpc") == "zmq":
+        if zmq:
             _reject_handshake_port_collisions(ports)
         host = self.args.worker_host
         for dp_rank, port in enumerate(ports):
@@ -1268,6 +1306,8 @@ class ServeOrchestrator:
         router_args.host = self.args.host
         router_args.port = self.args.port
         router_args.worker_urls = worker_urls
+        if (file_key := getattr(self.args, "router_api_key_from_file", None)) is not None:
+            router_args.api_key, router_args.api_key_file = file_key, None
         # The ZMQ handshake is shared across engine runtimes, so the router
         # cannot probe the wire protocol; forward the serve backend so the Rust
         # side stamps the startup workers' runtime. (RouterArgs.backend

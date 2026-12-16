@@ -535,10 +535,6 @@ class TestParseServeArgs:
             # The gateway's own sources replace the borrowed worker key.
             (["--api-key", "a", "b"], {"SMG_API_KEY": "z"}, False),
             (["--api-key", "a", "b"], {"SMG_API_KEY": "b"}, True),
-            # A key file is the gateway's to read, so it is not compared.
-            (["--api-key", "a", "--router-api-key-file", "/run/key"], {}, True),
-            (["--api-key", "a"], {"SMG_API_KEY_FILE": "/run/key"}, True),
-            ([], {"VLLM_API_KEY": "w", "SMG_API_KEY_FILE": "/run/key"}, True),
             # No key a client could present, the worker's or the gateway's own.
             (["--api-key", " a"], {}, False),
             (["--api-key", "valid", "k\u00e4"], {"SMG_API_KEY": "k\u00e4"}, False),
@@ -562,7 +558,6 @@ class TestParseServeArgs:
     @pytest.mark.parametrize(
         "file_flags",
         [
-            ["--router-api-key-file"],
             ["--router-tenant-api-keys-file"],
             ["--router-control-plane-api-keys-file"],
             ["--router-history-backend", "redis", "--router-redis-url-file"],
@@ -586,6 +581,57 @@ class TestParseServeArgs:
             assert os.read(read_end, 16) == b"a\n"
         finally:
             os.close(read_end)
+
+    @pytest.mark.parametrize(
+        ("file_key", "extra", "env", "accepted"),
+        [
+            ("a", ["--api-key", "a", "b"], {}, True),
+            ("z", ["--api-key", "a", "b"], {}, False),
+            ("w", [], {"VLLM_API_KEY": "w"}, True),
+            ("z", [], {"VLLM_API_KEY": "w"}, False),
+            ("k\u00e4", ["--api-key", "valid", "k\u00e4"], {}, False),
+        ],
+    )
+    def test_vllm_http_gateway_key_file_must_hold_a_worker_key(
+        self, file_key, extra, env, accepted, tmp_path, monkeypatch
+    ):
+        """With keyed workers, the key the gateway's file holds is checked like any other."""
+        key_file = tmp_path / "key"
+        key_file.write_text(f"{file_key}\n", encoding="utf-8")
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model", *extra]
+        argv += ["--router-api-key-file", str(key_file)]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+            patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+        ):
+            if accepted:
+                parse_serve_args(argv)
+            else:
+                with pytest.raises(SystemExit):
+                    parse_serve_args(argv)
+
+    def test_vllm_http_gateway_starts_with_the_key_file_value_it_checked(self, monkeypatch):
+        """One read: the gateway gets the value checked against the workers, not the file again."""
+        read_end, write_end = os.pipe()
+        os.write(write_end, b"a\n")
+        os.close(write_end)
+        monkeypatch.setenv("SMG_API_KEY_FILE", f"/dev/fd/{read_end}")
+        argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
+        argv += ["--api-key", "a", "--data-parallel-size", "1"]
+        try:
+            with (
+                patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+                patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+            ):
+                _, args, _ = parse_serve_args(argv)
+            orch = ServeOrchestrator("vllm", args, [])
+            orch.workers = [(MagicMock(), 31000)]
+            router_args = orch._build_router_args()
+        finally:
+            os.close(read_end)
+        assert (router_args.api_key, router_args.api_key_file) == ("a", None)
 
     def test_sglang_http_ignores_vllm_api_key(self, monkeypatch):
         """VLLM_API_KEY is vLLM's; an SGLang worker does not read it."""
@@ -672,6 +718,24 @@ class TestParseServeArgs:
             monkeypatch.setenv(name, value)
         args = argparse.Namespace(connection_mode="grpc", **given)
         with pytest.raises(ValueError, match="Bearer"):
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+
+    def test_unpresentable_worker_keys_are_fixed_at_the_worker_first(self):
+        """HTTP workers are sent the gateway's key, so only a worker key a client can send helps."""
+        args = argparse.Namespace(connection_mode="http", api_key=[" padded"])
+        with pytest.raises(ValueError, match="give the workers one"):
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+
+    @pytest.mark.parametrize("store", ["redis", "postgres"])
+    def test_unreadable_store_url_file_names_the_flag_serve_takes(self, store, tmp_path):
+        """The refusal names serve's --router-* flag, not the unprefixed one serve lacks."""
+        flag = {"redis": "redis-url-file", "postgres": "postgres-db-url-file"}[store]
+        args = argparse.Namespace(
+            connection_mode="http",
+            router_history_backend=store,
+            **{f"router_{flag.replace('-', '_')}": str(tmp_path / "missing")},
+        )
+        with pytest.raises(ValueError, match=f"^--router-{flag} "):
             RouterArgs.from_cli_args(args, use_router_prefix=True)
 
     @pytest.mark.parametrize("connection_mode", ["grpc", "http"])
@@ -2235,21 +2299,45 @@ class TestServeOrchestrator:
         assert orch.workers[0][1] == 50051
 
     @pytest.mark.parametrize(
-        ("worker_base_port", "data_parallel_size", "worker_ports"),
+        ("connection_mode", "listeners", "worker_base_port", "data_parallel_size", "worker_ports"),
         [
-            (8080, 1, [8081]),
-            (8079, 2, [8079, 8081]),
-            (31000, 2, [31000, 31001]),
+            ("http", {"port": 8080}, 8080, 1, [8081]),
+            ("http", {"port": 8080}, 8079, 2, [8079, 8081]),
+            ("http", {"port": 8080}, 31000, 2, [31000, 31001]),
+            ("http", {"port": 28999, "router_prometheus_port": 29000}, 28999, 1, [29001]),
+            ("http", {"port": 8080, "router_admin_port": 31000}, 31000, 1, [31001]),
+            ("http", {"port": 8080, "router_health_check_port": 31000}, 31000, 1, [31001]),
+            (
+                "http",
+                {"port": 8080, "router_enable_mesh": True, "router_mesh_port": 31000},
+                31000,
+                1,
+                [31001],
+            ),
+            ("http", {"port": 8080, "router_mesh_port": 31000}, 31000, 1, [31000]),
+            # A ZMQ worker's port names its ipc path; it takes the handshake port derived from it.
+            ("zmq", {"port": 26477}, 26477, 1, [26477]),
+            ("zmq", {"port": _zmq_handshake_port(_zmq_ipc_url(26477))}, 26477, 1, [26478]),
         ],
     )
-    def test_launch_workers_leaves_the_gateway_port_free(
-        self, worker_base_port, data_parallel_size, worker_ports
+    def test_launch_workers_leaves_the_gateway_listeners_free(
+        self,
+        connection_mode,
+        listeners,
+        worker_base_port,
+        data_parallel_size,
+        worker_ports,
+        monkeypatch,
     ):
-        """The gateway binds its --port after the workers start, so no worker takes it."""
+        """The gateway binds its listeners after the workers start, so no worker takes one."""
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         args = _make_args(
-            port=8080, worker_base_port=worker_base_port, data_parallel_size=data_parallel_size
+            connection_mode=connection_mode,
+            worker_base_port=worker_base_port,
+            data_parallel_size=data_parallel_size,
+            **listeners,
         )
-        orch = ServeOrchestrator("sglang", args, [])
+        orch = ServeOrchestrator("vllm", args, [])
         with (
             patch("smg.serve._is_port_available", return_value=True),
             patch("smg.serve.random.randint", return_value=1),
