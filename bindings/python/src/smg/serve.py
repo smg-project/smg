@@ -800,7 +800,7 @@ def _gateway_listener_ports(args: argparse.Namespace) -> frozenset[int]:
     }
     if getattr(args, "router_enable_mesh", False):
         ports.add(args.router_mesh_port)
-    return frozenset(ports - {None})
+    return frozenset(port for port in ports if port is not None)
 
 
 # A port in a worker option's address value: "host:N", "tcp://*:N", also
