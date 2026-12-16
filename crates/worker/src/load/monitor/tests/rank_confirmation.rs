@@ -1524,3 +1524,26 @@ async fn rank_width_a_delayed_group_cannot_rewind_the_progress_clock() {
     }
     assert_eq!(mode(1400), PollMode::Fallback);
 }
+
+#[tokio::test]
+async fn rank_width_a_replayed_sample_cannot_defer_after_a_poll() {
+    let (monitor, w) = rank_monitor("grpc://polled-replay:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    polled_at(&monitor, &w, t, full.clone());
+    let mut record = rank_push(2, 4);
+    for (rank, ms) in [(0, 30), (1, 30), (0, 1030)] {
+        monitor.apply_pushed_load(&w, rank, &record, at(ms));
+    }
+    monitor.flush_pushed();
+    assert_eq!(mode(2000), PollMode::Fallback);
+    polled_at(&monitor, &w, at(2000), full);
+    // Only rank 1 made progress since its last accepted sample.
+    monitor.apply_pushed_load(&w, 1, &record, at(2030));
+    record.age = Duration::from_secs(1);
+    monitor.apply_pushed_load(&w, 0, &record, at(2030));
+    monitor.flush_pushed();
+    assert_eq!(mode(3000), PollMode::Fallback);
+}
