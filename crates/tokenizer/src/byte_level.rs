@@ -3412,14 +3412,21 @@ pub(crate) mod tests {
         assert_eq!(imm.finish().expect("immediate finish"), "");
     }
 
-    /// A valid split UTF-8 character validates its settled bytes exactly once
-    /// (skipping `from_utf8_lossy`), while a previously checked prefix, an
-    /// invalid sequence (lone continuation, overlong, surrogate, 40-byte run),
-    /// and a truncated tail at `finish_into` all produce exact replacement text
-    /// and clear `pending` on finish.
+    /// A valid split UTF-8 character (alone or behind a short valid prefix
+    /// under [`REREAD_PREFIX`]) validates its settled bytes once (skipping
+    /// `from_utf8_lossy`), while a valid prefix of at least [`REREAD_PREFIX`]
+    /// bytes takes the checked-prefix [`Settled::Lossy`] road, invalid
+    /// sequences (lone continuation, overlong, surrogate, 40-byte run, literal
+    /// U+FFFD) emit exact replacement text, and `finish_into` drops a
+    /// truncated tail and clears `pending`.
     #[test]
     fn split_utf8_validates_once_and_invalid_and_finish_paths_hold() {
-        let mut b = ByteLevelTableBuilder::with_capacity(14);
+        let mut prefix_31 = vec![b'a'; REREAD_PREFIX - 1];
+        prefix_31.push(0xC3);
+        let mut prefix_32 = vec![b'a'; REREAD_PREFIX];
+        prefix_32.push(0xC3);
+
+        let mut b = ByteLevelTableBuilder::with_capacity(16);
         b.push(b"a", false); // 0: plain
         b.push(&[0xC3], false); // 1: 2-byte lead ('é')
         b.push(&[0xA9], false); // 2: continuation
@@ -3429,23 +3436,35 @@ pub(crate) mod tests {
         b.push(&[0xF0, 0x9F], false); // 6: 4-byte head ('😀')
         b.push(&[0x98], false); // 7: mid
         b.push(&[0x80], false); // 8: tail / lone continuation
-        b.push(&[b' ', 0xC3], false); // 9: valid prefix + lead
+        b.push(&[b' ', 0xC3], false); // 9: 1-byte valid prefix + lead (< REREAD_PREFIX)
         b.push(&[0xC0, 0xAF], false); // 10: overlong '/'
         b.push(&[0xED, 0xA0, 0x80], false); // 11: UTF-16 surrogate
         b.push(&[0xFF], false); // 12: lone invalid byte
         b.push("\u{FFFD}".as_bytes(), false); // 13: literal U+FFFD
+        b.push(&prefix_31, false); // 14: 31-byte valid prefix + lead (< REREAD_PREFIX)
+        b.push(&prefix_32, false); // 15: 32-byte valid prefix + lead (== REREAD_PREFIX)
         let table = b.finish();
 
-        // 1. Valid 2-, 3-, and 4-byte split runs validate the settled bytes once (not twice).
+        // 1. Valid 2-, 3-, and 4-byte split runs — alone or behind a valid
+        //    prefix shorter than `REREAD_PREFIX` — keep `checked == 0` and
+        //    validate the settled bytes once through `Settled::Valid`.
+        let want_31 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX - 1));
         for &(ids, want, settled_len) in &[
             (&[1u32, 2][..], "\u{00E9}", 2u64),
             (&[3u32, 4, 5][..], "\u{4E2D}", 3),
             (&[6u32, 7, 8][..], "\u{1F600}", 4),
+            (&[9u32, 2][..], " \u{00E9}", 3),
+            (
+                &[14u32, 2][..],
+                want_31.as_str(),
+                (REREAD_PREFIX + 1) as u64,
+            ),
         ] {
             let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
             let mut out = String::new();
             for &id in &ids[..ids.len() - 1] {
                 assert!(!dec.step_into(id, &mut out).expect("withhold"));
+                assert_eq!(dec.pending.checked, 0, "short prefix must keep checked=0");
             }
             let before = validated_bytes();
             assert!(dec
@@ -3460,12 +3479,36 @@ pub(crate) mod tests {
             assert!(!dec.finish_into(&mut out).expect("clean finish"));
         }
 
-        // 2. Checked prefix (`" "` + lead) and invalid runs (lone cont, overlong,
+        // 2. A valid prefix of `REREAD_PREFIX` bytes advances `checked` on the
+        //    first withheld token and settles through the checked-prefix
+        //    `Settled::Lossy` road; invalid runs (lone continuation, overlong,
         //    surrogate, 40-byte run, literal U+FFFD) emit the exact lossy text.
+        {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!dec
+                .step_into(15, &mut out)
+                .expect("withhold 32-byte prefix"));
+            assert_eq!(
+                dec.pending.checked, REREAD_PREFIX,
+                "32-byte valid prefix must advance checked to REREAD_PREFIX"
+            );
+            let before = validated_bytes();
+            assert!(dec.step_into(2, &mut out).expect("settle checked prefix"));
+            let want_32 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX));
+            assert_eq!(out, want_32);
+            // Settling reads the 2-byte unchecked suffix and then runs
+            // `from_utf8_lossy` over all 34 buffered bytes.
+            assert_eq!(
+                validated_bytes() - before,
+                (2 + want_32.len()) as u64,
+                "32-byte checked prefix must take the checked-prefix Settled::Lossy road"
+            );
+            assert!(dec.pending().is_empty());
+        }
         let invalid_40: Vec<u32> = std::iter::repeat_n(12, 40).chain([0]).collect();
         let want_40 = format!("{}a", "\u{FFFD}".repeat(40));
         for &(ids, want) in &[
-            (&[9u32, 2][..], " \u{00E9}"),
             (&[8u32, 0][..], "\u{FFFD}a"),
             (&[10u32, 0][..], "\u{FFFD}\u{FFFD}a"),
             (&[11u32, 0][..], "\u{FFFD}\u{FFFD}\u{FFFD}a"),
@@ -3497,5 +3540,140 @@ pub(crate) mod tests {
         assert_eq!(out, "\u{FFFD}");
         assert!(dec.step_into(0, &mut out).expect("step after finish"));
         assert_eq!(out, "\u{FFFD}a");
+    }
+
+    /// Chained multi-token UTF-8 splits (2-, 3-, and 4-byte characters split at
+    /// every position for 8 to 512 characters) and `[0xA9, b' ', 0xC3]` prefix
+    /// cycles advance `checked` on every subsequent withheld token so total
+    /// validation work stays linear within `4 *` input bytes.
+    #[test]
+    fn chained_split_utf8_and_prefix_cycles_stay_linear() {
+        let run_tokens = |tokens: &[&[u8]], want: &str| -> u64 {
+            let mut b = ByteLevelTableBuilder::with_capacity(tokens.len());
+            let mut ids = Vec::with_capacity(tokens.len());
+            let mut total_bytes = 0usize;
+            for (i, &tok) in tokens.iter().enumerate() {
+                b.push(tok, false);
+                ids.push(i as u32);
+                total_bytes += tok.len();
+            }
+            let table = b.finish();
+            let mut dec = ByteLevelIncremental::new(table, true, UnknownId::Drop);
+            let mut out = String::new();
+            let before = validated_bytes();
+            for &id in &ids {
+                dec.step_into(id, &mut out).expect("step");
+            }
+            dec.finish_into(&mut out).expect("finish");
+            let work = validated_bytes() - before;
+            assert_eq!(out, want);
+            let bound = 4 * total_bytes as u64;
+            assert!(
+                work > 0 && work <= bound,
+                "validated {work} bytes for {total_bytes} input bytes (bound {bound})"
+            );
+            work
+        };
+
+        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): matches the
+        //    80-byte linear baseline rather than re-validating completed chars.
+        let mut chain_16: Vec<&[u8]> = Vec::with_capacity(17);
+        chain_16.push(&[0xC3]);
+        chain_16.extend(std::iter::repeat_n(&[0xA9u8, 0xC3][..], 15));
+        chain_16.push(&[0xA9]);
+        let work_16 = run_tokens(&chain_16, &"\u{00E9}".repeat(16));
+        assert_eq!(work_16, 80);
+
+        // 2. Chains of 2-, 3-, and 4-byte characters split at every position,
+        //    8 to 512 characters long.
+        let cases: [(&str, &[usize]); 11] = [
+            ("\u{00E9}", &[1, 1]),
+            ("\u{4E2D}", &[1, 2]),
+            ("\u{4E2D}", &[2, 1]),
+            ("\u{4E2D}", &[1, 1, 1]),
+            ("\u{1F600}", &[1, 3]),
+            ("\u{1F600}", &[2, 2]),
+            ("\u{1F600}", &[3, 1]),
+            ("\u{1F600}", &[1, 1, 2]),
+            ("\u{1F600}", &[1, 2, 1]),
+            ("\u{1F600}", &[2, 1, 1]),
+            ("\u{1F600}", &[1, 1, 1, 1]),
+        ];
+        for (ch, splits) in cases {
+            let raw = ch.as_bytes();
+            let mut pieces = Vec::with_capacity(splits.len());
+            let mut pos = 0;
+            for &len in splits {
+                pieces.push(&raw[pos..pos + len]);
+                pos += len;
+            }
+            let mut bridge =
+                Vec::with_capacity(pieces.last().expect("last").len() + pieces[0].len());
+            bridge.extend_from_slice(pieces.last().expect("last"));
+            bridge.extend_from_slice(pieces[0]);
+
+            // Build one small vocab per topology and cycle token ids across
+            // lengths 8..=512.
+            let mut b = ByteLevelTableBuilder::with_capacity(pieces.len() + 1);
+            for &p in &pieces {
+                b.push(p, false);
+            }
+            let bridge_id = pieces.len() as u32;
+            b.push(&bridge, false);
+            let table = b.finish();
+
+            for &count in &[8usize, 16, 32, 64, 128, 256, 512] {
+                let mut ids = Vec::with_capacity(count * splits.len());
+                ids.push(0u32);
+                for _ in 0..count - 1 {
+                    for mid in 1..pieces.len() - 1 {
+                        ids.push(mid as u32);
+                    }
+                    ids.push(bridge_id);
+                }
+                for tail in 1..pieces.len() {
+                    ids.push(tail as u32);
+                }
+                let input_bytes = raw.len() * count;
+                let bound = 4 * input_bytes as u64;
+                let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+                let mut out = String::new();
+                let before = validated_bytes();
+                for &id in &ids {
+                    dec.step_into(id, &mut out).expect("step");
+                }
+                dec.finish_into(&mut out).expect("finish");
+                let work = validated_bytes() - before;
+                assert_eq!(out, ch.repeat(count), "ch={ch} splits={splits:?} n={count}");
+                assert!(
+                    work > 0 && work <= bound,
+                    "ch={ch} splits={splits:?} n={count}: validated {work} > bound {bound}"
+                );
+            }
+        }
+
+        // 3. `[b' ', 0xC3]` followed by 1,024 `[0xA9, b' ', 0xC3]` tokens and
+        //    `[0xA9]` stays linear within `4 *` its bytes.
+        let mut b = ByteLevelTableBuilder::with_capacity(3);
+        b.push(&[b' ', 0xC3], false); // 0
+        b.push(&[0xA9, b' ', 0xC3], false); // 1
+        b.push(&[0xA9], false); // 2
+        let table = b.finish();
+        let mut dec = ByteLevelIncremental::new(table, true, UnknownId::Drop);
+        let mut out = String::new();
+        let before = validated_bytes();
+        assert!(!dec.step_into(0, &mut out).expect("open"));
+        for _ in 0..1_024 {
+            assert!(!dec.step_into(1, &mut out).expect("cycle"));
+        }
+        assert!(dec.step_into(2, &mut out).expect("close"));
+        let work = validated_bytes() - before;
+        let input_bytes = 2 + 1_024 * 3 + 1;
+        let bound = 4 * input_bytes as u64;
+        assert_eq!(out, " \u{00E9}".repeat(1_025));
+        assert!(
+            work > 0 && work <= bound,
+            "prefix cycle validated {work} bytes for {input_bytes} input bytes (bound {bound})"
+        );
     }
 }
