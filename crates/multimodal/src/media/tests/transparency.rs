@@ -554,6 +554,8 @@ fn luma_a_composite_and_drop_alpha_use_pool_buffers() {
             &[],
             TransparencyPolicy::DropAlpha,
         );
+        // The drop returns RGB8, not the gray-alpha input handed back.
+        assert!(dropped.as_rgb8().is_some());
         // One 512 KiB buffer backs `dropped` and `la2`'s buffer was recycled:
         // an unpooled `la.to_rgb8()` output would leave both pooled buffers idle.
         assert_eq!(MINE.held(), 512 << 10);
@@ -626,7 +628,8 @@ fn gray_alpha_and_keyed_16bit_gray_reservations_match_main() {
     );
 
     // Keyed 16-bit greyscale PNG (reports La16) capped 1008x1008 -> 504:
-    // reserves 11,176,704 B, above the 8,128,512 B RGBA32F generic resize pass.
+    // reserves 11,176,704 B, above the 8,128,512 B RGBA32F generic resize pass
+    // at this cap (a cap nearer the source's size needs more than the charge).
     let keyed_l16 = png_header(1008, 1008, 16, 0, Some(&[0x01, 0x30]));
     assert_eq!(
         charge(
