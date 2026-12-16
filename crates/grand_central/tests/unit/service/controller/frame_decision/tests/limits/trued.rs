@@ -20,7 +20,7 @@ use crate::{
     },
     service::{
         controller::{
-            frame_decision::faulted,
+            frame_decision::filing::faulted,
             lifecycle::{
                 tests::{a_completed, a_released, completed},
                 OwnFailed,
