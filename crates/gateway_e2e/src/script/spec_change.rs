@@ -47,7 +47,7 @@ async fn run_within(
     client: &Client,
     open: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
-    let before = spec_state(&page_beside(open, client, bed).await?)?;
+    let before = spec_state(&page_beside(open, client, bed, None).await?)?;
     bed.replace_spec(&change.file)?;
     wait_for_change(change, before, within, bed, client, open).await
 }
@@ -64,7 +64,7 @@ async fn wait_for_change(
     let mut last = before;
     let reads = async {
         loop {
-            let page = page_beside(open, client, bed).await?;
+            let page = page_beside(open, client, bed, None).await?;
             let now = spec_state(&page)?;
             last = now;
             if verdict(change, before, now)? && Instant::now() < deadline {

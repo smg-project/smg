@@ -38,6 +38,13 @@ const REST_WITHIN: Duration = Duration::from_secs(5);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
 
+/// One reading at rest across every gateway and the controller, where one runs.
+struct AtRest {
+    booked: Vec<Series>,
+    gateways: Vec<(String, Vec<Sample>)>,
+    controller: Option<(String, Vec<Sample>)>,
+}
+
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
@@ -52,18 +59,60 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
     };
     let holds: Vec<Series> = holding(&spec).collect();
-    let sent = sent_to_gateway(&cell.cell);
+    let sent = sent_by_gateway(&cell.cell);
     settle(
         sleep(REST_WITHIN),
         || at_rest(seen, bed, client),
-        |(booked, page): &(Vec<Series>, Vec<Sample>)| {
-            let shown = [booked.as_slice(), holds.as_slice()].concat();
-            let mut findings = nothing_held(page, &shown);
-            findings.extend(metrics_add_up(sent, page));
-            findings
-        },
+        |read: &AtRest| rules_at_rest(read, &holds, &sent),
     )
     .await
+}
+
+/// Applies every at-rest rule across the bed's gateways and controller.
+fn rules_at_rest(read: &AtRest, holds: &[Series], sent: &BTreeMap<String, u64>) -> Vec<String> {
+    let many = read.gateways.len() > 1;
+    let label = |name: &str, finding: String| {
+        if many {
+            format!("`{name}`: {finding}")
+        } else {
+            finding
+        }
+    };
+    let mut findings = Vec::new();
+    if many {
+        for row in &read.booked {
+            let shown = read
+                .gateways
+                .iter()
+                .any(|(_, page)| page.iter().any(|sample| row.is(sample)));
+            if !shown {
+                findings.push(format!(
+                    "nothing held at rest: no gateway's page shows `{}` of {} `{}`",
+                    row.gauge, row.label, row.value
+                ));
+            }
+        }
+    }
+    for (name, page) in &read.gateways {
+        let shown = if many {
+            holds.to_vec()
+        } else {
+            [read.booked.as_slice(), holds].concat()
+        };
+        for finding in nothing_held(page, &shown) {
+            findings.push(label(name, finding));
+        }
+        let sent_here = sent.get(name).copied().unwrap_or(0);
+        if let Some(finding) = metrics_add_up(sent_here, page) {
+            findings.push(label(name, finding));
+        }
+    }
+    if let Some((name, page)) = &read.controller {
+        for finding in nothing_held(page, holds) {
+            findings.push(format!("`{name}`: {finding}"));
+        }
+    }
+    findings
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
@@ -80,7 +129,7 @@ async fn settle<T, F: Future<Output = Result<T>>>(
                 Ok(page) => rules(&page),
                 Err(error) => {
                     return vec![format!(
-                        "the rules could not read the gateway at rest: {error:#}"
+                        "the rules could not read the bed at rest: {error:#}"
                     )]
                 }
             };
@@ -106,10 +155,10 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     })
 }
 
-/// One reading at rest: the bookings the page must show, then the page. Each
-/// worker's count is read first, so a request it counted was booked at the
-/// gateway before the page is read.
-async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<(Vec<Series>, Vec<Sample>)> {
+/// One reading at rest: the bookings the pages must show, then every
+/// gateway's page and the controller's. Each worker's count is read first, so
+/// a request it counted was booked at its gateway before the pages are read.
+async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
     let mut booked = Vec::new();
     for worker in &bed.workers {
         if placed(seen, &worker.name, bed.received(client, worker).await?) {
@@ -120,8 +169,23 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<(Vec<Series>
             });
         }
     }
-    let page = http::get_text(client, bed.metrics_page(None)?).await?;
-    Ok((booked, metrics::parse(&page)))
+    let mut gateways = Vec::new();
+    for name in bed.gateway_names() {
+        let page = http::get_text(client, bed.metrics_page(Some(&name))?).await?;
+        gateways.push((name, metrics::parse(&page)));
+    }
+    let controller = match bed.controller_name() {
+        Some(name) => {
+            let page = http::get_text(client, bed.metrics_page(Some(name))?).await?;
+            Some((name.to_string(), metrics::parse(&page)))
+        }
+        None => None,
+    };
+    Ok(AtRest {
+        booked,
+        gateways,
+        controller,
+    })
 }
 
 /// A row the page must show: the row of `gauge` whose `label` reads `value`.
@@ -169,7 +233,7 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
     let mut findings: Vec<String> = missing
         .map(|row| {
             format!(
-                "nothing held at rest: the gateway's page shows no `{}` of {} `{}`",
+                "nothing held at rest: the page shows no `{}` of {} `{}`",
                 row.gauge, row.label, row.value
             )
         })
@@ -223,17 +287,23 @@ fn counted(path: &str) -> bool {
     !HARNESS_ROUTES.contains(&route)
 }
 
-/// The script's requests to the gateway that the rule counts: a send that
-/// names a worker goes past the gateway.
-fn sent_to_gateway(cell: &Cell) -> u64 {
-    let sends = cell.script.iter().filter_map(|step| match step {
-        Step::Send(send) if send.to.is_none() => Some(send),
-        _ => None,
-    });
-    sends
-        .filter(|send| counted(send.path.as_deref().unwrap_or(CHAT)))
-        .map(|send| u64::from(send.count))
-        .sum()
+/// The script's requests to each gateway that the rule counts: a send that
+/// names a worker goes past every gateway.
+fn sent_by_gateway(cell: &Cell) -> BTreeMap<String, u64> {
+    let gateways = cell.gateway_names();
+    let mut counts: BTreeMap<String, u64> = gateways.iter().map(|name| (name.clone(), 0)).collect();
+    let default = gateways.first().map(String::as_str);
+    for step in &cell.script {
+        let Step::Send(send) = step else { continue };
+        if send.to.is_some() || !counted(send.path.as_deref().unwrap_or(CHAT)) {
+            continue;
+        }
+        let via = send.via.as_ref().and_then(Option::as_deref).or(default);
+        if let Some(via) = via {
+            *counts.entry(via.to_string()).or_default() += u64::from(send.count);
+        }
+    }
+    counts
 }
 
 /// The admissions a binding names, by name: the gateway turns on only these,
