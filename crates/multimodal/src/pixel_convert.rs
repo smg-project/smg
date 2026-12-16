@@ -922,6 +922,12 @@ mod formula {
                 );
             }
         }
+
+        /// Whether this formula selected the affine FMA / blend path.
+        #[cfg(all(test, target_arch = "x86_64"))]
+        pub(crate) fn uses_affine(&self) -> bool {
+            self.affine.is_some()
+        }
     }
 
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
@@ -1307,8 +1313,23 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) fn write_bf16_affine_avx2(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
+    fn write_bf16_affine_avx2(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_bf16_affine_body!(dst, src, slope, intercept, mul_add_op);
+    }
+
+    /// Direct entry to the AVX2-without-FMA affine run path for tests.
+    #[cfg(test)]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_affine_nofma_for_test(
+        dst: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        kernel_or_plain!(
+            write_bf16_affine_avx2(dst, src, slope, intercept),
+            write_bf16_affine_scalar(dst, src, slope, intercept)
+        );
     }
 
     fn write_bf16_affine_scalar(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
@@ -1418,7 +1439,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) fn write_bf16_patches_avx2_affine(
+    fn write_bf16_patches_avx2_affine(
         dst: &mut [u8],
         rgb: &[u8],
         layout: &PatchGrid,
@@ -1427,6 +1448,23 @@ mod avx2 {
         intercept: [f32; 3],
     ) {
         write_bf16_patches_body!(dst, rgb, layout, pad, slope, intercept, mul_add_op);
+    }
+
+    /// Direct entry to the AVX2-without-FMA affine patch path for tests.
+    #[cfg(test)]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_patches_nofma_for_test(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    ) {
+        kernel_or_plain!(
+            write_bf16_patches_avx2_affine(dst, rgb, layout, pad, slope, intercept),
+            write_bf16_patches_affine_scalar(dst, rgb, layout, pad, slope, intercept)
+        );
     }
 
     fn write_bf16_patches_affine_scalar(
@@ -2593,5 +2631,364 @@ mod tests {
             }
         }
         assert!(StepsWriter::new(&half_steps(), EncoderDtype::Uint8).is_none());
+    }
+
+    /// All four normalization families used by the multimodal processors
+    /// (CLIP, Half/SigLIP 0.5, Gemma4, and ImageNet) reproduce all 768
+    /// `bfloat16` table entries bit-for-bit on both the AVX2+FMA path and the
+    /// AVX2-without-FMA path; non-finite normalizations and perturbed tables
+    /// are rejected.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_affine_reproduces_every_pipeline_normalization_on_fma_and_nofma() {
+        if !vector::detected() {
+            return;
+        }
+        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
+        let families = [
+            (
+                "CLIP",
+                PixelNorm {
+                    scale: 1.0,
+                    offset: [
+                        0.481_454_66_f64 as f32 * into_bytes,
+                        0.457_827_5_f64 as f32 * into_bytes,
+                        0.408_210_73_f64 as f32 * into_bytes,
+                    ],
+                    divisor: [
+                        0.268_629_54_f64 as f32 * into_bytes,
+                        0.261_302_58_f64 as f32 * into_bytes,
+                        0.275_777_11_f64 as f32 * into_bytes,
+                    ],
+                    channel_block: 196,
+                },
+            ),
+            (
+                "Half-0.5",
+                PixelNorm {
+                    scale: 1.0,
+                    offset: [0.5_f64 as f32 * into_bytes; 3],
+                    divisor: [0.5_f64 as f32 * into_bytes; 3],
+                    channel_block: 512,
+                },
+            ),
+            (
+                "Gemma4",
+                PixelNorm {
+                    scale: (1.0_f64 / 255.0) as f32,
+                    offset: [0.0; 3],
+                    divisor: [1.0; 3],
+                    channel_block: 256,
+                },
+            ),
+            (
+                "ImageNet",
+                PixelNorm {
+                    scale: 1.0,
+                    offset: [
+                        0.485_f64 as f32 * into_bytes,
+                        0.456_f64 as f32 * into_bytes,
+                        0.406_f64 as f32 * into_bytes,
+                    ],
+                    divisor: [
+                        0.229_f64 as f32 * into_bytes,
+                        0.224_f64 as f32 * into_bytes,
+                        0.225_f64 as f32 * into_bytes,
+                    ],
+                    channel_block: 256,
+                },
+            ),
+        ];
+        let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for (name, norm) in families {
+            let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+            let formula = Bf16Formula::reproducing(&norm, &tables)
+                .unwrap_or_else(|| panic!("{name}: formula declined"));
+            assert!(formula.uses_affine(), "{name}: affine road not selected");
+            let recip = norm.divisor.map(|d| 1.0 / d);
+            for ch in 0..3 {
+                let expected: Vec<u8> = tables[ch].iter().flat_map(|w| w.to_le_bytes()).collect();
+                let mut fma_out = vec![0xA5u8; 512];
+                formula.write(&mut fma_out, &all_bytes, ch);
+                assert_eq!(fma_out, expected, "{name} ch {ch}: dispatched affine");
+
+                let mut nofma_out = vec![0xA5u8; 512];
+                vector::write_bf16_affine_nofma_for_test(
+                    &mut nofma_out,
+                    &all_bytes,
+                    norm.scale * recip[ch],
+                    -norm.offset[ch] * recip[ch],
+                );
+                assert_eq!(nofma_out, expected, "{name} ch {ch}: no-FMA AVX2 affine");
+            }
+            let mut bad_tables = tables;
+            bad_tables[1][128] ^= 1;
+            assert!(
+                Bf16Formula::reproducing(&norm, &bad_tables).is_none(),
+                "{name}: accepted 1-ULP mismatch"
+            );
+        }
+
+        // Non-finite parameters never select the affine road.
+        for bad in [
+            PixelNorm {
+                scale: 1.0,
+                offset: [0.0; 3],
+                divisor: [0.0; 3],
+                channel_block: 1,
+            },
+            PixelNorm {
+                scale: f32::INFINITY,
+                offset: [0.0; 3],
+                divisor: [1.0; 3],
+                channel_block: 1,
+            },
+            PixelNorm {
+                scale: 1.0,
+                offset: [f32::NAN; 3],
+                divisor: [1.0; 3],
+                channel_block: 1,
+            },
+        ] {
+            let tables = bad.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+            assert!(Bf16Formula::reproducing(&bad, &tables).is_none_or(|f| !f.uses_affine()));
+        }
+    }
+
+    /// Every run length 0..=67 plus 196, 256, 392, 512 and 8192 at aligned and
+    /// unaligned output offsets (with guard canaries), and patch grids covering
+    /// tiny images (1x1, 2x2, 15x15), patch sides (1..=32 including 14 and 16),
+    /// and cut rows at every remainder 1..=16, match the table bit-for-bit on
+    /// both dispatched FMA and AVX2-without-FMA paths.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_affine_every_length_unaligned_offset_and_patch_border_matches_table() {
+        if !vector::detected() {
+            return;
+        }
+        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [
+                0.481_454_66_f64 as f32 * into_bytes,
+                0.457_827_5_f64 as f32 * into_bytes,
+                0.408_210_73_f64 as f32 * into_bytes,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32 * into_bytes,
+                0.261_302_58_f64 as f32 * into_bytes,
+                0.275_777_11_f64 as f32 * into_bytes,
+            ],
+            channel_block: 196,
+        };
+        let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+        let formula = Bf16Formula::reproducing(&norm, &tables).unwrap();
+        assert!(formula.uses_affine());
+        let recip = norm.divisor.map(|d| 1.0 / d);
+        let slope = recip.map(|r| norm.scale * r);
+        let intercept = std::array::from_fn(|c| -norm.offset[c] * recip[c]);
+
+        let lengths: Vec<usize> = (0..=67).chain([196, 256, 392, 512, 8192]).collect();
+        for len in lengths {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+            let expected: Vec<u8> = src
+                .iter()
+                .flat_map(|&v| tables[0][usize::from(v)].to_le_bytes())
+                .collect();
+            for offset in 0..4 {
+                let mut guarded = vec![0xA5u8; offset + len * 2 + 16];
+                formula.write(&mut guarded[offset..offset + len * 2], &src, 0);
+                assert!(guarded[..offset].iter().all(|&b| b == 0xA5));
+                assert_eq!(&guarded[offset..offset + len * 2], expected.as_slice());
+                assert!(guarded[offset + len * 2..].iter().all(|&b| b == 0xA5));
+
+                let mut nofma_guarded = vec![0x5Au8; offset + len * 2 + 16];
+                vector::write_bf16_affine_nofma_for_test(
+                    &mut nofma_guarded[offset..offset + len * 2],
+                    &src,
+                    slope[0],
+                    intercept[0],
+                );
+                assert!(nofma_guarded[..offset].iter().all(|&b| b == 0x5A));
+                assert_eq!(
+                    &nofma_guarded[offset..offset + len * 2],
+                    expected.as_slice()
+                );
+                assert!(nofma_guarded[offset + len * 2..].iter().all(|&b| b == 0x5A));
+            }
+        }
+
+        let pad = [0, 1, 2].map(|c| tables[c][0].to_le_bytes());
+        let mut layouts = vec![
+            PatchGrid {
+                image: (1, 1),
+                grid: (1, 1),
+                patch: 14,
+            },
+            PatchGrid {
+                image: (2, 2),
+                grid: (1, 1),
+                patch: 14,
+            },
+            PatchGrid {
+                image: (15, 15),
+                grid: (1, 1),
+                patch: 16,
+            },
+            PatchGrid {
+                image: (15, 15),
+                grid: (2, 2),
+                patch: 14,
+            },
+            PatchGrid {
+                image: (28, 28),
+                grid: (2, 2),
+                patch: 14,
+            },
+            PatchGrid {
+                image: (32, 32),
+                grid: (2, 2),
+                patch: 16,
+            },
+            PatchGrid {
+                image: (64, 33),
+                grid: (3, 2),
+                patch: 28,
+            },
+            PatchGrid {
+                image: (65, 33),
+                grid: (3, 2),
+                patch: 32,
+            },
+        ];
+        for rem in 1..=16 {
+            layouts.push(PatchGrid {
+                image: (rem, 3),
+                grid: (1, 1),
+                patch: 16,
+            });
+            layouts.push(PatchGrid {
+                image: (16 + rem, 3),
+                grid: (2, 1),
+                patch: 14,
+            });
+        }
+        for layout in layouts {
+            let rgb: Vec<u8> = (0..layout.image.0 * layout.image.1 * 3)
+                .map(|i| ((i * 59 + 7) % 256) as u8)
+                .collect();
+            let bytes = layout.cells().unwrap() * 2;
+            let mut expected = vec![0u8; bytes];
+            vector::write_bf16_patches_scalar(
+                &mut expected,
+                &rgb,
+                &layout,
+                pad,
+                norm.scale,
+                norm.offset,
+                recip,
+            );
+            let mut guarded = vec![0xA5u8; 3 + bytes + 16];
+            formula.write_patches(&mut guarded[3..3 + bytes], &rgb, &layout, pad);
+            assert!(guarded[..3].iter().all(|&b| b == 0xA5));
+            assert_eq!(&guarded[3..3 + bytes], expected.as_slice(), "{layout:?}");
+            assert!(guarded[3 + bytes..].iter().all(|&b| b == 0xA5));
+
+            let mut nofma = vec![0x5Au8; bytes];
+            vector::write_bf16_patches_nofma_for_test(
+                &mut nofma, &rgb, &layout, pad, slope, intercept,
+            );
+            assert_eq!(nofma, expected, "no-FMA {layout:?}");
+        }
+    }
+
+    /// Reusing a 4K-sized buffer for tiny outputs leaves no stale bytes, and
+    /// 8 and 32 concurrent threads writing runs and patch grids match the
+    /// tables bit-for-bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn bf16_affine_reuse_after_4k_and_concurrent_threads_match_table() {
+        if !vector::detected() {
+            return;
+        }
+        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [0.5_f64 as f32 * into_bytes; 3],
+            divisor: [0.5_f64 as f32 * into_bytes; 3],
+            channel_block: 196,
+        };
+        let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+        let writer = WireWriter::new(&norm, EncoderDtype::BFloat16).unwrap();
+
+        // 4K reuse: write a 3840x2160 single-channel plane, then reuse for 15x15 and 1x1.
+        let big_len = 3840 * 2160;
+        let big_src: Vec<u8> = (0..big_len).map(|i| (i % 256) as u8).collect();
+        let mut buf = vec![0u8; big_len * 2];
+        writer.write_run(&mut buf, &big_src, 0);
+        assert_eq!(
+            &buf[..512],
+            &(0..256)
+                .flat_map(|v| tables[0][v].to_le_bytes())
+                .collect::<Vec<u8>>()[..]
+        );
+        for tiny in [225usize, 4, 1] {
+            let src: Vec<u8> = (0..tiny).map(|i| ((i * 37 + 91) % 256) as u8).collect();
+            let expected: Vec<u8> = src
+                .iter()
+                .flat_map(|&v| tables[1][usize::from(v)].to_le_bytes())
+                .collect();
+            let sentinel_before = buf[tiny * 2..tiny * 2 + 16].to_vec();
+            writer.write_run(&mut buf[..tiny * 2], &src, 1);
+            assert_eq!(&buf[..tiny * 2], expected.as_slice());
+            assert_eq!(&buf[tiny * 2..tiny * 2 + 16], sentinel_before.as_slice());
+        }
+
+        // 8 and 32 concurrent threads on runs and patches.
+        for threads in [8usize, 32] {
+            std::thread::scope(|scope| {
+                for tid in 0..threads {
+                    let writer = &writer;
+                    let tables = &tables;
+                    scope.spawn(move || {
+                        let len = [1, 4, 8, 15, 16, 17, 31, 32, 33, 67, 196][tid % 11];
+                        let ch = tid % 3;
+                        let src: Vec<u8> = (0..len)
+                            .map(|i| ((i * 41 + tid * 13) % 256) as u8)
+                            .collect();
+                        let mut out = vec![0u8; len * 2];
+                        writer.write_run(&mut out, &src, ch);
+                        let expected: Vec<u8> = src
+                            .iter()
+                            .flat_map(|&v| tables[ch][usize::from(v)].to_le_bytes())
+                            .collect();
+                        assert_eq!(out, expected);
+
+                        let layout = PatchGrid {
+                            image: (15 + (tid % 5), 14 + (tid % 3)),
+                            grid: (2, 2),
+                            patch: if tid % 2 == 0 { 14 } else { 16 },
+                        };
+                        let rgb: Vec<u8> = (0..layout.image.0 * layout.image.1 * 3)
+                            .map(|i| ((i * 29 + tid) % 256) as u8)
+                            .collect();
+                        let mut patch_out = vec![0u8; layout.cells().unwrap() * 2];
+                        assert!(writer.write_patches(&mut patch_out, &rgb, &layout));
+                        let pad = [0, 1, 2].map(|c| tables[c][0].to_le_bytes());
+                        let mut scalar_out = vec![0u8; layout.cells().unwrap() * 2];
+                        vector::write_bf16_patches_scalar(
+                            &mut scalar_out,
+                            &rgb,
+                            &layout,
+                            pad,
+                            norm.scale,
+                            norm.offset,
+                            norm.divisor.map(|d| 1.0 / d),
+                        );
+                        assert_eq!(patch_out, scalar_out);
+                    });
+                }
+            });
+        }
     }
 }
