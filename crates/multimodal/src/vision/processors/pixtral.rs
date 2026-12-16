@@ -18,14 +18,18 @@
 //!   the reference pads such a batch to its largest image after normalizing,
 //!   with 0.0, a value no byte maps to
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell, sync::Arc};
 
 use image::DynamicImage;
 use ndarray::Array4;
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
+    encoder_inputs::{
+        f32_to_bf16_bits, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm,
+        PreprocessedEncoderInputs,
+    },
+    pixel_convert::{PatchFormula, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -35,6 +39,48 @@ use crate::{
         transforms::{plain_buffer, resize_bicubic_torch_aa_rgb, rgb_bytes, TransformError},
     },
 };
+
+/// Minimum per-image pixel count for `bfloat16`/`float32` batches to use the
+/// vectorized road instead of per-pixel scalar conversion: below 16 pixels
+/// (one AVX2 step), direct scalar conversion avoids vector setup overhead.
+const DIRECT_BF16_F32_MAX_PIXELS: usize = 15;
+
+/// Wire byte threshold matching `buffer_pool`'s smallest pooled class (256 KiB):
+/// wires below this threshold are taken empty via `buffer_pool::take_empty` and
+/// filled by appending each channel plane once, avoiding `try_take`'s zero-fill.
+const APPEND_WIRE_MAX_BYTES: usize = 256 * 1024;
+
+/// L1D-resident strip width (`3 * 8,192 = 24 KiB` across R, G and B).
+const WIRE_STRIP_PIXELS: usize = 8_192;
+
+thread_local! {
+    /// Reusable per-thread planar strip scratch (`3 * need` bytes, up to
+    /// `3 * WIRE_STRIP_PIXELS = 24 KiB`) so `write_wire_images_striped` and
+    /// large `float16` batches avoid zero-filling a 24 KiB stack array per call.
+    static WIRE_STRIP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Calls `f` with three `need`-byte scratch slices (`r`, `g`, `b`) backed by
+/// [`WIRE_STRIP_SCRATCH`] without zeroing previously written bytes; falls back
+/// to a fresh buffer only if re-entered on the same thread.
+fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut [u8]) -> R) -> R {
+    let total = 3 * need;
+    WIRE_STRIP_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.len() < total {
+                buf.resize(total, 0);
+            }
+            let (r, rest) = buf[..total].split_at_mut(need);
+            let (g, b) = rest.split_at_mut(need);
+            f(r, g, b)
+        } else {
+            let mut fallback = vec![0u8; total];
+            let (r, rest) = fallback.split_at_mut(need);
+            let (g, b) = rest.split_at_mut(need);
+            f(r, g, b)
+        }
+    })
+}
 
 /// Default normalization mean values (CLIP)
 const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
@@ -67,6 +113,15 @@ pub struct PixtralProcessor {
     /// the reference's fused arithmetic; its channel block is one image plane
     /// of the batch, set per call.
     norm: PixelNorm,
+    /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
+    /// reproduces `PixelNorm::table_f32` bit-for-bit.
+    bf16_formula: Option<PatchFormula>,
+    /// Precomputed `bfloat16` per-channel wire writer (reused by `< 256 KiB`
+    /// append paths and non-x86 targets).
+    bf16_writer: Option<Arc<WireWriter>>,
+    /// Precomputed `float32` per-channel wire writer (reused across calls with
+    /// zero per-request table allocation or formula verification).
+    f32_writer: Option<Arc<WireWriter>>,
 }
 
 impl Default for PixtralProcessor {
@@ -121,12 +176,21 @@ impl PixtralProcessor {
             .map(|s| [s[0], s[1], s[2]])
             .unwrap_or(DEFAULT_IMAGE_STD);
 
+        let norm = pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let table_f32 = norm.table_f32();
+        let bf16_formula = PatchFormula::of_table(&table_f32, &norm);
+        let bf16_writer = WireWriter::new(&norm, EncoderDtype::BFloat16).map(Arc::new);
+        let f32_writer = WireWriter::new(&norm, EncoderDtype::Float32).map(Arc::new);
+
         Self {
             max_size,
             patch_size,
             image_mean,
             image_std,
-            norm: pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1),
+            norm,
+            bf16_formula,
+            bf16_writer,
+            f32_writer,
         }
     }
 
@@ -225,6 +289,209 @@ impl PixtralProcessor {
         Ok(())
     }
 
+    /// Writes a same-size batch directly into a pooled `[B, 3, H, W]` wire
+    /// buffer in `bfloat16` or `float32` without allocating or zero-filling an
+    /// intermediate planar byte buffer. Returns `None` for `uint8`, `float16`,
+    /// or mixed-size batches (which fall back to
+    /// [`VisionPreProcessor::preprocess`]).
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        if matches!(dtype, EncoderDtype::Uint8 | EncoderDtype::Float16) {
+            return None;
+        }
+        if images.is_empty() {
+            return Some(Err(TransformError::EmptyBatch));
+        }
+        let (max_height, max_width) = self.resized_size(images[0]);
+        if !images[1..]
+            .iter()
+            .all(|image| self.resized_size(image) == (max_height, max_width))
+        {
+            return None;
+        }
+        Some(self.write_same_size_wire(images, (max_height, max_width), dtype))
+    }
+
+    fn write_same_size_wire(
+        &self,
+        images: &[&DynamicImage],
+        (height, width): (usize, usize),
+        dtype: EncoderDtype,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        // Refuse empty inputs ahead of reserving wire storage, delegating to
+        // `self.resized` so the error variant and message match `preprocess`.
+        if let Some(empty) = images
+            .iter()
+            .find(|image| image.width() == 0 || image.height() == 0)
+        {
+            self.resized(empty)?;
+        }
+        let batch_size = images.len();
+        let plane = height.checked_mul(width).ok_or_else(|| {
+            TransformError::ReserveRefused("pixtral wire plane overflow".to_string())
+        })?;
+        let elem = dtype.element_size();
+        let image_bytes = plane
+            .checked_mul(3)
+            .and_then(|bytes| bytes.checked_mul(elem))
+            .ok_or_else(|| {
+                TransformError::ReserveRefused("pixtral wire image size overflow".to_string())
+            })?;
+        let total = batch_size.checked_mul(image_bytes).ok_or_else(|| {
+            TransformError::ReserveRefused("pixtral wire length overflow".to_string())
+        })?;
+        let norm = PixelNorm {
+            channel_block: plane,
+            ..self.norm
+        };
+        let total_pixels = batch_size.saturating_mul(plane);
+        let wire = if total < APPEND_WIRE_MAX_BYTES {
+            let mut wire = buffer_pool::take_empty(total)
+                .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
+            if total_pixels <= DIRECT_BF16_F32_MAX_PIXELS {
+                self.append_wire_images_direct(images, &norm, dtype, &mut wire)?;
+            } else if let Some(writer) = self.writer_for(dtype) {
+                self.append_wire_images_striped(images, writer, elem, &mut wire)?;
+            } else {
+                self.append_wire_images_direct(images, &norm, dtype, &mut wire)?;
+            }
+            wire
+        } else {
+            let mut wire = buffer_pool::try_take(total)
+                .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
+            if dtype == EncoderDtype::BFloat16 && self.bf16_formula.is_some() {
+                if let Some(formula) = &self.bf16_formula {
+                    self.write_wire_images_bf16_formula(images, formula, image_bytes, &mut wire)?;
+                }
+            } else if let Some(writer) = self.writer_for(dtype) {
+                self.write_wire_images_striped(
+                    images,
+                    writer,
+                    plane,
+                    elem,
+                    image_bytes,
+                    &mut wire,
+                )?;
+            }
+            wire
+        };
+
+        let mut original_sizes = Vec::with_capacity(batch_size);
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
+        let mut image_sizes = Vec::with_capacity(batch_size * 2);
+        for image in images {
+            original_sizes.push((image.height(), image.width()));
+            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
+            image_sizes.push(height as i64);
+            image_sizes.push(width as i64);
+        }
+        let shape = vec![batch_size, 3, height, width];
+        let encoder_input =
+            EncoderInput::wire(wire, dtype, shape, norm).map_err(TransformError::ShapeError)?;
+        Ok(
+            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)
+                .with_extra(
+                    "image_sizes",
+                    ModelSpecificValue::int_2d(image_sizes, batch_size, 2),
+                ),
+        )
+    }
+
+    fn writer_for(&self, dtype: EncoderDtype) -> Option<&WireWriter> {
+        match dtype {
+            EncoderDtype::BFloat16 => self.bf16_writer.as_deref(),
+            EncoderDtype::Float32 => self.f32_writer.as_deref(),
+            EncoderDtype::Float16 | EncoderDtype::Uint8 => None,
+        }
+    }
+
+    #[inline(never)]
+    fn append_wire_images_direct(
+        &self,
+        images: &[&DynamicImage],
+        norm: &PixelNorm,
+        dtype: EncoderDtype,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), TransformError> {
+        for image in images {
+            let resized = self.resized(image)?;
+            let (pixels, _) = resized.as_chunks::<3>();
+            append_planes_direct(wire, pixels, norm, dtype);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn append_wire_images_striped(
+        &self,
+        images: &[&DynamicImage],
+        writer: &WireWriter,
+        elem: usize,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), TransformError> {
+        let splitter = RgbSplitter::detect();
+        let mut out = [0u8; 1024];
+        for image in images {
+            let resized = self.resized(image)?;
+            with_split_planes(&resized, splitter, |r, g, b| {
+                append_writer_plane(wire, r, writer, elem, 0, &mut out);
+                append_writer_plane(wire, g, writer, elem, 1, &mut out);
+                append_writer_plane(wire, b, writer, elem, 2, &mut out);
+            });
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_wire_images_bf16_formula(
+        &self,
+        images: &[&DynamicImage],
+        formula: &PatchFormula,
+        image_bytes: usize,
+        wire: &mut [u8],
+    ) -> Result<(), TransformError> {
+        for (image, slot) in images.iter().zip(wire.chunks_exact_mut(image_bytes.max(1))) {
+            let resized = self.resized(image)?;
+            formula.write_planes(slot, &resized);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_wire_images_striped(
+        &self,
+        images: &[&DynamicImage],
+        writer: &WireWriter,
+        plane: usize,
+        elem: usize,
+        image_bytes: usize,
+        wire: &mut [u8],
+    ) -> Result<(), TransformError> {
+        let splitter = RgbSplitter::detect();
+        let need = plane.min(WIRE_STRIP_PIXELS);
+        let plane_bytes = plane * elem;
+        with_strip_scratch(need, |r_buf, g_buf, b_buf| {
+            for (image, slot) in images.iter().zip(wire.chunks_exact_mut(image_bytes.max(1))) {
+                let resized = self.resized(image)?;
+                let (r_dst, rest) = slot.split_at_mut(plane_bytes);
+                let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
+                for (idx, chunk) in resized.chunks(need * 3).enumerate() {
+                    let n = chunk.len() / 3;
+                    splitter.split(chunk, &mut r_buf[..n], &mut g_buf[..n], &mut b_buf[..n]);
+                    let off = idx * need * elem;
+                    let bytes = n * elem;
+                    writer.write_run(&mut r_dst[off..off + bytes], &r_buf[..n], 0);
+                    writer.write_run(&mut g_dst[off..off + bytes], &g_buf[..n], 1);
+                    writer.write_run(&mut b_dst[off..off + bytes], &b_buf[..n], 2);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// One image's RGB bytes at its size behind its resize. An image already
     /// at its target size passes through, as the reference's resize does.
     fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
@@ -246,6 +513,82 @@ fn split_planes(rgb: &[u8], planes: &mut [u8]) {
     let (r_plane, rest) = planes.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
     RgbSplitter::detect().split(rgb, r_plane, g_plane, b_plane);
+}
+
+/// Maximum image pixel count split on the stack inside the append helpers so
+/// small images (`<= 1,024` px) allocate zero heap scratch on a fresh thread.
+const STACK_SPLIT_MAX_PIXELS: usize = 1_024;
+
+/// Splits `resized` once into three contiguous channel slices via `splitter`
+/// (on the stack for `<= STACK_SPLIT_MAX_PIXELS` so small images allocate no
+/// heap scratch; in `WIRE_STRIP_SCRATCH` above that) and runs `f(r, g, b)`.
+#[inline]
+fn with_split_planes(resized: &[u8], splitter: RgbSplitter, f: impl FnOnce(&[u8], &[u8], &[u8])) {
+    let plane = resized.len() / 3;
+    if plane <= 256 {
+        let (mut r, mut g, mut b) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+        splitter.split(resized, &mut r[..plane], &mut g[..plane], &mut b[..plane]);
+        f(&r[..plane], &g[..plane], &b[..plane]);
+    } else if plane <= STACK_SPLIT_MAX_PIXELS {
+        let (mut r, mut g, mut b) = (
+            [0u8; STACK_SPLIT_MAX_PIXELS],
+            [0u8; STACK_SPLIT_MAX_PIXELS],
+            [0u8; STACK_SPLIT_MAX_PIXELS],
+        );
+        splitter.split(resized, &mut r[..plane], &mut g[..plane], &mut b[..plane]);
+        f(&r[..plane], &g[..plane], &b[..plane]);
+    } else {
+        with_strip_scratch(plane, |r, g, b| {
+            splitter.split(resized, r, g, b);
+            f(r, g, b);
+        });
+    }
+}
+
+/// Appends all three channels of interleaved RGB `pixels` as three contiguous
+/// planes into `wire` directly from `norm`, without zero-filling `wire` or
+/// building a channel table.
+fn append_planes_direct(
+    wire: &mut Vec<u8>,
+    pixels: &[[u8; 3]],
+    norm: &PixelNorm,
+    dtype: EncoderDtype,
+) {
+    let norm_one =
+        |v: u8, ch: usize| (f32::from(v) * norm.scale - norm.offset[ch]) / norm.divisor[ch];
+    for ch in 0..3 {
+        match dtype {
+            EncoderDtype::Uint8 | EncoderDtype::Float16 => {}
+            EncoderDtype::BFloat16 => {
+                for px in pixels {
+                    wire.extend_from_slice(&f32_to_bf16_bits(norm_one(px[ch], ch)).to_le_bytes());
+                }
+            }
+            EncoderDtype::Float32 => {
+                for px in pixels {
+                    wire.extend_from_slice(&norm_one(px[ch], ch).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Appends one channel plane through `writer` into `wire` in 256-pixel chunks
+/// using caller-provided `out` (1 KiB) so `writer.write_run` runs AVX2 strips.
+#[inline]
+fn append_writer_plane(
+    wire: &mut Vec<u8>,
+    src: &[u8],
+    writer: &WireWriter,
+    elem: usize,
+    ch: usize,
+    out: &mut [u8; 1024],
+) {
+    for chunk in src.chunks(256) {
+        let bytes = chunk.len() * elem;
+        writer.write_run(&mut out[..bytes], chunk, ch);
+        wire.extend_from_slice(&out[..bytes]);
+    }
 }
 
 impl VisionPreProcessor for PixtralProcessor {
@@ -369,6 +712,14 @@ impl VisionPreProcessor for PixtralProcessor {
                     ModelSpecificValue::int_2d(image_sizes, batch_size, 2),
                 ),
         )
+    }
+
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        self.preprocess_into_wire(images, dtype)
     }
 
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
