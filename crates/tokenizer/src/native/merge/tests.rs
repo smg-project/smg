@@ -2696,7 +2696,7 @@ fn every_short_merge_arm_and_chunk_boundary_merges_to_the_models_ids() {
             tail_only[len - 2] = b'a';
             tail_only[len - 1] = b'a';
             check(&tail_only, &format!("tail-only len={len}"));
-            // Cross-chunk triple around every 8-byte boundary: `fghi` spanning 7..11, 15..19, etc.
+            // Cross-chunk triple around every 8-byte boundary: `fghi` spanning 6..10, 14..18, etc.
             let mut cross = vec![b'x'; len];
             for k in (6..len.saturating_sub(3)).step_by(8) {
                 cross[k..k + 4].copy_from_slice(b"fghi");
