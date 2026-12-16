@@ -1,8 +1,4 @@
-//! Configuration types for control plane authentication.
-//!
-//! Security features:
-//! - API keys are hashed at load time (never stored in plaintext in memory)
-//! - Constant-time comparison for API key validation
+//! Control plane roles, identity providers and service account keys.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -11,21 +7,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-/// Role-based access control for control plane APIs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// Full access to all control plane APIs (workers, wasm, tokenizers, etc.)
+    /// All control plane methods.
     Admin,
-    /// Read-only access to the control plane APIs: the GET and HEAD requests
-    /// (listing workers, loads, tokenizers, modules). Every mutating request
-    /// requires `Admin`. The default for tokens without a mapped role.
+    /// GET and HEAD only, except for admin-only paths. All mutations require `Admin`.
+    /// Tokens without a matching role default to `User`.
     #[default]
     User,
 }
 
 impl Role {
-    /// Check if this role has admin privileges (every control plane method).
     pub fn is_admin(self) -> bool {
         matches!(self, Role::Admin)
     }
@@ -55,12 +48,8 @@ impl std::str::FromStr for Role {
 /// JWT/OIDC configuration for external identity provider integration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtConfig {
-    /// OIDC issuer URL (e.g., `https://login.microsoftonline.com/{tenant}/v2.0`)
-    /// Used to discover JWKS endpoint via .well-known/openid-configuration.
-    /// Exactly the issuer identifier the provider publishes (the `issuer` of
-    /// its discovery document, the `iss` of its tokens), terminating slash
-    /// included when the identifier has one: a discovery document naming
-    /// another issuer is refused, as a token with another `iss` is.
+    /// Use the provider's exact issuer URL, including any trailing slash. Discovery documents
+    /// with a different `issuer` and tokens with a different `iss` are rejected.
     pub issuer: String,
 
     /// Expected audience claim (usually the client ID or API identifier)
@@ -70,14 +59,13 @@ pub struct JwtConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
 
-    /// Claim name containing the role (default: "roles"). Where the token
-    /// leaves it out, the "role", "roles", "groups" and "group" claims are
-    /// read only behind a role mapping, and only the names it holds count.
+    /// Role claim name (default `roles`). If the token omits it and the mapping is nonempty,
+    /// fall back to mapped names only in `role`, `roles`, `groups` and `group`.
     #[serde(default = "default_role_claim")]
     pub role_claim: String,
 
-    /// Mapping from IDP role/group names to gateway roles.
-    /// Example: {"Gateway.Admin": "admin", "Gateway.User": "user"}
+    /// Maps identity provider roles or groups to gateway roles. With no mapping, the configured
+    /// claim can supply `admin` or `user` directly.
     #[serde(default)]
     pub role_mapping: HashMap<String, Role>,
 
@@ -103,7 +91,6 @@ fn default_jwks_cache_ttl_secs() -> u64 {
 }
 
 impl JwtConfig {
-    /// Create a new JWT config with required fields.
     pub fn new(issuer: impl Into<String>, audience: impl Into<String>) -> Self {
         Self {
             issuer: issuer.into(),
@@ -116,29 +103,24 @@ impl JwtConfig {
         }
     }
 
-    /// Set explicit JWKS URI instead of using OIDC discovery.
     pub fn with_jwks_uri(mut self, jwks_uri: impl Into<String>) -> Self {
         self.jwks_uri = Some(jwks_uri.into());
         self
     }
 
-    /// Add a role mapping from IDP role to gateway role.
     pub fn with_role_mapping(mut self, idp_role: impl Into<String>, gateway_role: Role) -> Self {
         self.role_mapping.insert(idp_role.into(), gateway_role);
         self
     }
 }
 
-/// Hash an API key using SHA-256.
-/// Returns the hash as a fixed-size byte array.
 fn hash_api_key(key: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     hasher.finalize().into()
 }
 
-/// API key entry for service account authentication.
-/// The key is hashed at construction time and never stored in plaintext.
+/// [`ApiKeyEntry::new`] hashes the service account key at once and keeps only its SHA-256 hash.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiKeyEntry {
     /// Unique identifier for this key
@@ -147,11 +129,10 @@ pub struct ApiKeyEntry {
     /// Human-readable name/description
     pub name: String,
 
-    /// SHA-256 hash of the API key (never store plaintext)
     #[serde(skip)]
     key_hash: [u8; 32],
 
-    /// Role assigned to this API key
+    /// Defaults to [`Role::User`] when omitted during deserialization.
     #[serde(default)]
     pub role: Role,
 }
@@ -168,8 +149,6 @@ impl std::fmt::Debug for ApiKeyEntry {
 }
 
 impl ApiKeyEntry {
-    /// Create a new API key entry.
-    /// The key is immediately hashed and the plaintext is not stored.
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -185,27 +164,23 @@ impl ApiKeyEntry {
         }
     }
 
-    /// Check if the provided key matches this entry.
-    /// Uses constant-time comparison to prevent timing attacks.
+    /// Compare hashes in constant time to prevent timing attacks.
     pub fn verify(&self, key: &str) -> bool {
         let provided_hash = hash_api_key(key);
         self.key_hash.ct_eq(&provided_hash).into()
     }
 }
 
-/// Complete control plane authentication configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ControlPlaneAuthConfig {
-    /// JWT/OIDC configuration for external IDP.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwt: Option<JwtConfig>,
 
-    /// API keys for service accounts (parsed from CLI).
-    /// Format: "role:key" where role is "admin" or "user"
+    /// Service account keys from CLI arguments of the form `admin:key` or `user:key`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_keys: Vec<ApiKeyEntry>,
 
-    /// Enable audit logging for control plane operations
+    /// Defaults to true when omitted during deserialization.
     #[serde(default = "default_audit_enabled")]
     pub audit_enabled: bool,
 }
@@ -215,30 +190,25 @@ fn default_audit_enabled() -> bool {
 }
 
 impl ControlPlaneAuthConfig {
-    /// Check if any authentication method is configured.
     pub fn is_enabled(&self) -> bool {
         self.jwt.is_some() || !self.api_keys.is_empty()
     }
 
-    /// Check if JWT authentication is configured.
     pub fn has_jwt(&self) -> bool {
         self.jwt.is_some()
     }
 
-    /// Check if any API keys are configured.
     pub fn has_api_keys(&self) -> bool {
         !self.api_keys.is_empty()
     }
 
-    /// Find an API key by its value and return the entry if found.
-    /// Uses constant-time hash comparison to prevent timing attacks.
+    /// Uses [`ApiKeyEntry::verify`] for every entry.
     pub fn find_api_key(&self, key: &str) -> Option<&ApiKeyEntry> {
         matching_index(&self.api_keys, key).and_then(|index| self.api_keys.get(index))
     }
 }
 
-/// The position of the entry `key` matches: every entry is checked and none
-/// is skipped, so the scan's duration tells nothing of which key matched.
+/// Check every entry so the scan length cannot reveal which key matched.
 fn matching_index(entries: &[ApiKeyEntry], key: &str) -> Option<usize> {
     let mut found = None;
     for (index, entry) in entries.iter().enumerate() {
@@ -249,11 +219,8 @@ fn matching_index(entries: &[ApiKeyEntry], key: &str) -> Option<usize> {
     found
 }
 
-/// The control-plane API keys in force. Every clone shares the set, so a
-/// reload from the key file reaches the middleware's copy; a reader takes
-/// the set once and keeps it for its request. A reload never empties the
-/// set (an empty key file is refused where it is read), so a gate that
-/// required a key at start requires one still.
+/// Clones share reloads, including the middleware's copy. Take one snapshot per request.
+/// The file reader rejects empty key files so a reload cannot remove the key requirement.
 #[derive(Clone, Default)]
 pub struct ApiKeySet {
     entries: Arc<ArcSwap<Vec<ApiKeyEntry>>>,
@@ -279,17 +246,14 @@ impl ApiKeySet {
         self.entries.load().is_empty()
     }
 
-    /// The entry `key` matches in the set in force, if any, read through
-    /// the snapshot the lookup took: nothing of the entry is copied, and a
-    /// reload during the request leaves the match readable.
+    /// If found, the [`ApiKeyMatch`] retains the lookup snapshot.
     pub fn find(&self, key: &str) -> Option<ApiKeyMatch> {
         let entries = self.entries.load_full();
         let index = matching_index(&entries, key)?;
         Some(ApiKeyMatch { entries, index })
     }
 
-    /// Put `entries` in force and return the set they replace; a request
-    /// that took the previous set finishes under it.
+    /// Returns the old set. Requests holding its snapshot finish under it.
     pub fn replace(&self, entries: Vec<ApiKeyEntry>) -> Arc<Vec<ApiKeyEntry>> {
         self.entries.swap(Arc::new(entries))
     }
@@ -301,9 +265,7 @@ impl std::fmt::Debug for ApiKeySet {
     }
 }
 
-/// The entry a lookup matched, held through the set snapshot the lookup
-/// took: it reads as the entry, and the set may be replaced while a request
-/// holds it.
+/// Keeps the matched entry readable across reloads without copying it.
 pub struct ApiKeyMatch {
     entries: Arc<Vec<ApiKeyEntry>>,
     index: usize,
