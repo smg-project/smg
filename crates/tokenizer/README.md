@@ -206,8 +206,11 @@ gateway's request schema.
 Where the tokenizer has a port of a model's own prompt encoder (DeepSeek V3.2, V4 and V4.1,
 Kimi K2.5 and K3, Inkling2, GLM-5.3), `config.json`'s architecture selects it, whatever chat
 template the checkpoint ships or the operator gives: for DeepSeek's checkpoints that is the
-prompt DeepSeek's API serves. `Tokenizer::select_chat_renderer` changes that once, right after
-the load, and the gateway calls it with `--chat-renderer`:
+prompt DeepSeek's API serves. GLM-5.3 is the exception: its encoder is selected only while the
+active template is GLM-5.3's own, so under `auto` a `--chat-template` of another kind renders a
+GLM-5.3 checkpoint through that template. Kimi K2.5's encoder wraps the request's tools and
+renders through the chat template, so it needs one. `Tokenizer::select_chat_renderer` changes
+the selection once, right after the load, and the gateway calls it with `--chat-renderer`:
 
 | Choice | Renders with |
 |---|---|

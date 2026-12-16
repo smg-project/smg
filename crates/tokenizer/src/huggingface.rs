@@ -4401,7 +4401,9 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     /// [`ChatRenderer::Template`] renders through the Jinja template the load
     /// bound (the checkpoint's or the one given in its place), even for a
     /// checkpoint with the model's encoder; [`ChatRenderer::Encoder`] keeps
-    /// the encoder the load picked and refuses a checkpoint without one.
+    /// the encoder the load picked and refuses a load without one: a
+    /// checkpoint the architecture gives none, or a GLM checkpoint whose
+    /// active template is not GLM-5.3's.
     fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
         match renderer {
             ChatRenderer::Auto => {}
@@ -4409,7 +4411,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 if matches!(self.renderer, Renderer::Jinja) {
                     return Err(Error::msg(
                         "chat renderer `encoder`: the tokenizer has no prompt encoder for this \
-                         checkpoint (its config.json names no architecture it has one for)",
+                         checkpoint and chat template",
                     ));
                 }
             }
@@ -4438,7 +4440,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// not in the architecture list. The architecture alone decides, as it does
 /// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
 /// renders with it whatever chat template it carries or is given, and
-/// [`ChatRenderer::Template`] is the operator's way to the template.
+/// [`ChatRenderer::Template`] is the operator's way to the template. GLM-5.3
+/// is decided beside this, by its architecture and its active template.
 /// `has_chat_template` (the checkpoint's configuration, a template file
 /// beside it, or the operator's) only names the case worth a warning: the
 /// DeepSeek V4 checkpoints ship no template, so a V4-architecture checkpoint
@@ -4489,7 +4492,7 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
     }
     if arch_strs.contains(&"DeepseekV4ForCausalLM") {
         if has_chat_template {
-            info!(
+            warn!(
                 ?path,
                 "DeepseekV4 architecture with a chat template: under --chat-renderer auto the \
                  V4 encoder renders its prompts, and --chat-renderer template renders through \
