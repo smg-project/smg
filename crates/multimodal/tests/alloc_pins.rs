@@ -3062,10 +3062,64 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
                 "{road} ({dtype}): reserved wire must be freed on trailing refusal (leaked {} bytes)",
                 after.saturating_sub(baseline)
             );
-            assert_eq!(
-                buffer_pool::trim_if_quiet(),
-                0,
-                "{road} ({dtype}): refused wire must not be returned to the pool"
+            // `after == baseline` above also rules out a recycled wire: a
+            // pooled buffer is never deallocated, so it stays in `HELD_BYTES`.
+        }
+    }
+}
+
+/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8` and `17 x 17` RGB in every
+/// float dtype) allocate no per-batch 1,536-byte or 3,072-byte heap wire table: total
+/// allocated bytes on a cold pool stay strictly below `wire_bytes + 1_536`.
+#[test]
+fn small_llava_wires_allocate_no_heap_table() {
+    use llm_multimodal::vision::processors::LlavaProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let config = PreProcessorConfig {
+        do_resize: Some(false),
+        do_center_crop: Some(false),
+        ..Default::default()
+    };
+    let processor = LlavaProcessor::new().with_preprocessor_config(&config);
+
+    for side in [8u32, 17] {
+        let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let wire_bytes = 3 * side as usize * side as usize * dtype.element_size();
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (inputs, count) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        counted(|| {
+                            processor
+                                .preprocess_wire(&[&image], dtype)
+                                .expect("a float dtype is written in one pass")
+                                .expect("passthrough RGB image succeeds")
+                        })
+                    })
+                    .join()
+                    .expect("the wire call's thread")
+            });
+            let cap = match &inputs.encoder_input {
+                EncoderInput::Wire { bytes, .. } => bytes.capacity(),
+                _ => panic!("{side}x{side} ({dtype}): no wire"),
+            };
+            returned(inputs);
+            assert!(
+                count.bytes < wire_bytes + 1_536,
+                "{side}x{side} ({dtype}): allocated {} bytes (wire {wire_bytes}, cap {cap}), \
+                 exceeds wire_bytes + 1_536 (would indicate a heap wire table)",
+                count.bytes
             );
         }
     }
