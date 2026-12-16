@@ -181,15 +181,6 @@ impl BeyondTable {
 /// The symbols a piece of a byte-fallback vocabulary starts from, where its
 /// text may be cut, and the merges; see the module documentation.
 pub(super) struct CharSymbols {
-    /// `true` at [`pair_entry`] of `prev` and `cur`: no piece cut goes between
-    /// the raw bytes `prev` and `cur`: some vocabulary token holds them
-    /// adjacent (a space read as the marker, its last byte before the cut and
-    /// its first byte after it), or `cur` continues a UTF-8 character. Read
-    /// from the tokens' text, then rewritten for the raw text by
-    /// [`Self::bridge_raw_text`]. Placed first so the piece-cut loop reads it
-    /// at offset zero.
-    bridge: Box<[bool; BRIDGE_PAIRS]>,
-    marker: Marker,
     /// The token of each ASCII character, [`NO_ID`] for none.
     ascii: [u32; 128],
     /// Direct initial symbol of each raw ASCII byte: `b' '` holds the word
@@ -198,6 +189,14 @@ pub(super) struct CharSymbols {
     raw_ascii: [u32; 128],
     /// The token of each other character the vocabulary has, by scalar value.
     beyond: BeyondTable,
+    /// `true` at [`pair_entry`] of `prev` and `cur`: no piece cut goes between
+    /// the raw bytes `prev` and `cur`: some vocabulary token holds them
+    /// adjacent (a space read as the marker, its last byte before the cut and
+    /// its first byte after it), or `cur` continues a UTF-8 character. Read
+    /// from the tokens' text, then rewritten for the raw text by
+    /// [`Self::bridge_raw_text`].
+    bridge: Box<[bool; BRIDGE_PAIRS]>,
+    marker: Marker,
     /// The model's merges over its own ids.
     merges: MergeTable,
 }
@@ -233,11 +232,11 @@ impl CharSymbols {
         }
         let merges = MergeTable::from_model(model, ByteTokens::Hex, read)?;
         let mut symbols = Self {
-            bridge: Box::new([false; BRIDGE_PAIRS]),
-            marker,
             ascii: [NO_ID; 128],
             raw_ascii: [NO_ID; 128],
             beyond: BeyondTable::new(),
+            bridge: Box::new([false; BRIDGE_PAIRS]),
+            marker,
             merges,
         };
         for (id, token) in entries_of(bpe, read) {
