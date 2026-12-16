@@ -61,6 +61,24 @@ pub enum MediaHandling {
     TextOnly,
 }
 
+/// One message of a chat request, as a renderer reads it to write the tool
+/// results of a turn in the order of their calls: what
+/// [`Tokenizer::rendered_tool_result_order`] is asked with, one a message, in
+/// request order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolTurn<'a> {
+    /// An assistant message with a `tool_calls` list, an empty one too: the
+    /// ids of its calls, in the order of the list.
+    Calls(Vec<&'a str>),
+    /// A tool message: the id of the call it answers (`tool_call_id`).
+    Result(&'a str),
+    /// A user message.
+    User,
+    /// Any other message, an assistant message without a `tool_calls` list
+    /// among them.
+    Other,
+}
+
 /// Renderer behaviours the gateway mirrors when it prepares a request, so
 /// the rendered prompt and the request handling never disagree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,6 +87,9 @@ pub struct RendererCapabilities {
     pub media_handling: MediaHandling,
     /// The renderer reads `enable_thinking` as an alias of its thinking key.
     pub enable_thinking_alias: bool,
+    /// The renderer takes a `thinking_mode` of `"thinking"` or `"chat"` ahead
+    /// of its thinking key (DeepSeek-V4.1's chat templates).
+    pub thinking_mode_words: bool,
     /// With `add_generation_prompt` false and `continue_final_message` set
     /// the renderer continues a trailing assistant message itself (no EOS, no
     /// generation header); the gateway must keep the message instead of
@@ -1003,6 +1024,29 @@ pub trait Tokenizer: Encoder + Decoder {
         None
     }
 
+    /// The places of a chat request's messages in the order the rendered
+    /// prompt holds them, under a renderer that writes the tool results of a
+    /// turn in the order of the calls they answer, whatever order the request
+    /// lists them in. `turns` describes the messages, one a message, in
+    /// request order. `None` when the renderer makes no such move, and when
+    /// the move leaves this request in request order.
+    ///
+    /// The answer holds every place once. The tool messages of a run (the
+    /// user and tool messages that stand between two messages of any other
+    /// role) change places among themselves, by the rank of the call each
+    /// answers in the last `tool_calls` list ahead of the run; one that
+    /// answers no call of that list ranks with its first call, and equal
+    /// ranks keep their request order. A run behind an empty list, or behind
+    /// no list, stays as it is. Every other message keeps its place.
+    ///
+    /// This is the move [`Self::rendered_message_order`] leaves out: a caller
+    /// that pairs the media of a request with the placeholders of its prompt
+    /// asks here where that answer is `None`.
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        let _ = turns;
+        None
+    }
+
     /// Get the thinking toggle support for this template.
     fn thinking_toggle(&self) -> ThinkingToggle {
         ThinkingToggle::None
@@ -1046,6 +1090,13 @@ pub trait Tokenizer: Encoder + Decoder {
     /// Renderer behaviours the gateway mirrors when it prepares a request.
     fn renderer_capabilities(&self) -> RendererCapabilities {
         RendererCapabilities::default()
+    }
+
+    /// Whether Messages must project its explicit thinking toggle into the
+    /// renderer's boolean kwarg to give it precedence over native effort.
+    /// This does not change Chat or the renderer's own precedence rules.
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        false
     }
 
     /// Whether the renderer reads the template kwarg `name`. The gateway hands

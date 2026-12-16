@@ -409,27 +409,47 @@ impl Preformed {
         if rule != 0 {
             let rule = &self.rules[rule as usize];
             let j = i + len;
-            if i > 0
-                && bit(&rule.before, bytes[i - 1])
-                && rule
-                    .heads
-                    .iter()
-                    .any(|head| head.len() <= i && bytes[i - head.len()..i] == **head)
-            {
-                return None;
+            if i > 0 && bit(&rule.before, bytes[i - 1]) {
+                for head in &rule.heads {
+                    if head.len() <= i && fragment_eq(&bytes[i - head.len()..i], head) {
+                        return None;
+                    }
+                }
             }
-            if j < bytes.len()
-                && bit(&rule.after, bytes[j])
-                && rule
-                    .tails
-                    .iter()
-                    .any(|tail| j + tail.len() <= bytes.len() && bytes[j..j + tail.len()] == **tail)
-            {
-                return None;
+            if j < bytes.len() && bit(&rule.after, bytes[j]) {
+                for tail in &rule.tails {
+                    if j + tail.len() <= bytes.len() && fragment_eq(&bytes[j..j + tail.len()], tail)
+                    {
+                        return None;
+                    }
+                }
             }
         }
         Some(id)
     }
+}
+
+/// Whether `a` and `b` hold the same bytes, compared byte by byte from the
+/// end.
+///
+/// Not slice `==`: that is a `bcmp` call, and a call makes
+/// `merge_preformed_in` save and reload its live registers (7 to 9 of them)
+/// around every fragment it tests. On a short word that tests many fragments
+/// (one accented letter repeated nine times) the first encode takes about
+/// 40 % more instructions with the call, at identical work.
+#[inline(always)]
+fn fragment_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = a.len();
+    while k > 0 {
+        k -= 1;
+        if a[k] != b[k] {
+            return false;
+        }
+    }
+    true
 }
 
 /// Bit of the pair `key` in a filter of `bits` (a power of two) bits.

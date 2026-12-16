@@ -480,9 +480,11 @@ impl StopSequenceDecoder {
             && !self.rules.visible_stop_ids.contains(token_id)
         {
             // The common path of the appending form, in its owned shape: the
-            // decoder's own string for the token (one exact allocation, as
-            // before the appending form existed) rather than an empty string
-            // grown by appending into it.
+            // decoder's own string for the token rather than an empty string
+            // grown by appending into it. A whole token is one exact
+            // allocation, as before the appending form existed; a byte-level
+            // character completed across tokens is appended to an empty
+            // string.
             let text = self.sequence.append_token(token_id)?;
             self.decoded_bytes += text.len();
             return Ok(if text.is_empty() {

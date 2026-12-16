@@ -442,6 +442,21 @@ impl Fleet {
         self.urls.iter().map(String::as_str).collect()
     }
 
+    /// The worker the fleet's `slot`th request reached, by its place in
+    /// `urls`, and when it arrived: waits until that many have arrived.
+    #[cfg_attr(
+        not(feature = "discovery"),
+        expect(dead_code, reason = "only the discovery case reads arrivals")
+    )]
+    pub async fn arrival(&self, slot: usize) -> (usize, Instant) {
+        let receipt = self
+            .requests
+            .next(slot, false)
+            .await
+            .expect("a wait for a request that has not arrived ends on its receipt");
+        (receipt.worker, receipt.entered)
+    }
+
     /// Capture picks through drain before the shared decision history evicts them.
     pub async fn observe<T>(
         &self,
@@ -809,6 +824,8 @@ impl Gateway {
     /// Starts the gateway under the controller whose gateway listener is at
     /// `controller`, and returns once it is ready and lists every one of
     /// `workers`: a process that answers on a taken port lists none of them.
+    /// Two starts at once may pick the same port and both take the gateway
+    /// that binds it, so gateways of one fleet start one at a time.
     pub async fn start(
         controller: SocketAddr,
         workers: &[&str],
@@ -926,6 +943,8 @@ impl KillAt {
 const AHEAD_OF_RENEWAL: Duration = Duration::from_millis(50);
 const LEASE_LOOK: Duration = Duration::from_millis(1);
 const KILL_TOLERANCE: Duration = Duration::from_millis(20);
+/// Terms count whole seconds from 2026-01-01T00:00:00Z.
+const TERMS_FROM: Duration = Duration::from_secs(1_767_225_600);
 
 struct LeaseRead {
     started: time::Instant,
@@ -953,11 +972,22 @@ impl LeaseRead {
         Ok(sample)
     }
 
-    fn promoted(&self, file: &mut FileLease, holder: &str, term: u64) -> Result<Self, String> {
+    /// A shared take reaches at least the current second and exceeds the term it replaces.
+    fn promoted(
+        &self,
+        file: &mut FileLease,
+        holder: &str,
+        term: u64,
+        killed: SystemTime,
+    ) -> Result<Self, String> {
         let previous = self.record.term;
-        if term != previous + 1 {
+        let second = killed
+            .duration_since(UNIX_EPOCH + TERMS_FROM)
+            .map_err(|_| format!("SIGKILL at {killed:?} precedes the first term"))?
+            .as_secs();
+        if term <= previous || term < second {
             return Err(format!(
-                "expected one takeover from term {previous}, saw term {term}"
+                "expected a take above term {previous} at second {second} or later, saw term {term}"
             ));
         }
         Self::agreed(file, holder, term)
@@ -1099,6 +1129,15 @@ const LOAD_POLL_MS: &str = "100";
 impl Controllers {
     /// Plaintext replication needs both replicas to accept stated identities.
     pub async fn start(spec: &Path, replication: Replication) -> Result<Self, String> {
+        Self::start_with(spec, replication, &[]).await
+    }
+
+    /// As `start`, with `extra` flags on both replicas.
+    pub async fn start_with(
+        spec: &Path,
+        replication: Replication,
+        extra: &[&OsStr],
+    ) -> Result<Self, String> {
         let lease = lease_dir();
         let file = lease.path().join("lease");
         let election = ElectionSettings::default();
@@ -1115,7 +1154,7 @@ impl Controllers {
                     (LEADER, port),
                     Lease::File(&file),
                     election,
-                    &flags(spec, leader_told),
+                    &flags(spec, leader_told, extra),
                 )
             },
             |port| pair::free(STANDBY, port),
@@ -1139,7 +1178,7 @@ impl Controllers {
             (STANDBY, port),
             Lease::File(&file),
             election,
-            &flags(spec, standby_told),
+            &flags(spec, standby_told, extra),
         )?);
         let mut record = Record::default();
         let (leads, term) = record.agreed(replicas).await?;
@@ -1167,6 +1206,12 @@ impl Controllers {
     /// standby names its leader, and after the leader's death it leads.
     pub fn standby_address(&self) -> SocketAddr {
         self.processes.replicas[1].gateway
+    }
+
+    /// The process ids of the leader and of the standby.
+    pub fn pids(&self) -> [u32; 2] {
+        let replicas = &self.processes.replicas;
+        [replicas[self.leads].pid(), replicas[1 - self.leads].pid()]
     }
 
     async fn control(&self) -> Result<GrandCentralClient<Channel>, String> {
@@ -1290,6 +1335,7 @@ impl Controllers {
             &mut self.lease_file,
             &self.processes.replicas[1].identity(),
             answer.info.term,
+            killed,
         )?;
         self.latest.confirm(Some(&answer.info))?;
         self.leads = 1;
@@ -1297,11 +1343,18 @@ impl Controllers {
     }
 
     /// The time and sync state must come from the same term's first leading line.
+    /// The standby never led before the kill, so one takeover leads in one term.
     pub async fn promotion_after(&self, killed: SystemTime) -> Result<(Duration, bool), String> {
         let replica = &self.processes.replicas[self.leads];
         let term = self.latest.record.term;
         if !replica.logs(|r| r.takes().contains(&term)).await {
             return Err(format!("no leading line for term {term}"));
+        }
+        let takes = replica.takes();
+        if takes.iter().any(|&taken| taken != term) {
+            return Err(format!(
+                "expected one takeover, to term {term}; the standby led terms {takes:?}"
+            ));
         }
         promotion_after(&replica.log(), term, killed)
             .ok_or_else(|| format!("invalid promotion time or took_unsynced for term {term}"))
@@ -1332,15 +1385,17 @@ fn promotion_after(log: &str, term: u64, killed: SystemTime) -> Option<(Duration
     Some((led.duration_since(killed).ok()?, unsynced))
 }
 
-fn flags<'a>(spec: &'a Path, told: &'a str) -> [&'a OsStr; 6] {
-    [
+fn flags<'a>(spec: &'a Path, told: &'a str, extra: &[&'a OsStr]) -> Vec<&'a OsStr> {
+    let mut flags = vec![
         OsStr::new("--spec-file"),
         spec.as_os_str(),
         OsStr::new("--identity-as-told"),
         OsStr::new(told),
         OsStr::new("--load-monitor-interval-ms"),
         OsStr::new(LOAD_POLL_MS),
-    ]
+    ];
+    flags.extend_from_slice(extra);
+    flags
 }
 
 fn stating<T>(message: T) -> Request<T> {

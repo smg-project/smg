@@ -25,16 +25,16 @@
 //! `TenantBands` holds the priority table and each tenant's own priority and cap; the walk cuts the band it reads by it.
 
 #[cfg(feature = "in-process")]
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, mem::discriminant, sync::Arc};
 
 // `BesideAPair` is named only by doc links of this module.
 #[cfg(doc)]
 use super::BesideAPair;
-#[cfg(feature = "in-process")]
-use super::PrefillHolders;
 use super::{
     profile_index, slot, ByModel, Engine, Entry, Marks, Plan, Profile, PAIR_SIDES, PHASES,
 };
+#[cfg(feature = "in-process")]
+use super::{Binding, PrefillHolders};
 #[cfg(feature = "in-process")]
 use crate::document::spec::{
     routing_key::{KeptName, SourceRead},
@@ -1491,6 +1491,29 @@ impl Engine {
             .as_deref()
             .and_then(|table| table.asks(at as usize));
         asks.map_or(Needs::NONE, RequestMatch::needs)
+    }
+
+    /// The place of each hidden binding and of the first one ahead that hides it: a binding of its
+    /// plan that asks nothing of a request and names each of its models
+    /// ([`Binding::names_every_model_of`]). Once a document, at the square of the bindings' count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn hidden_bindings(&self) -> Vec<(usize, usize)> {
+        let mut unasking: Vec<(usize, &Binding)> = Vec::new();
+        let mut hidden = Vec::new();
+        for (place, entry) in (0_u32..).zip(&self.bindings) {
+            let own = &entry.binding;
+            let hides = |&&(_, ahead): &&(usize, &Binding)| {
+                discriminant(&ahead.plan) == discriminant(&own.plan)
+                    && ahead.names_every_model_of(own)
+            };
+            if let Some(&(first, _)) = unasking.iter().find(hides) {
+                hidden.push((place as usize, first));
+            }
+            if !self.asks_at(place) {
+                unasking.push((place as usize, own));
+            }
+        }
+        hidden
     }
 }
 

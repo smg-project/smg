@@ -70,7 +70,7 @@ concurrency:
 env:
   # The SMG release the images are built from on a dispatch that names no commit.
   # scripts/check_release_versions.py reads and bumps this line.
-  SMG_RELEASE_TAG: v1.17.0-dev
+  SMG_RELEASE_TAG: v1.18.0-dev
 
 permissions:
   contents: read

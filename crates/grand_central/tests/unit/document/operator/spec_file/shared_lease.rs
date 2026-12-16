@@ -451,6 +451,48 @@ fn a_file_the_validator_refuses_is_told_at_the_take_though_its_digest_stands() {
     assert_eq!(file.poll(), Look::Same, "told once");
 }
 
+/// A look between a take's new term and its count tells the refused file once.
+#[test]
+fn a_refused_file_read_while_a_take_is_counted_is_told_once() {
+    let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    let file = Arc::new(parking_lot::Mutex::new(file));
+    replace(
+        &bed.path,
+        format!("kind: PolicySpec\n{LEAST_LOAD}").as_bytes(),
+    );
+    assert_eq!(file.lock().poll(), Look::Settling);
+    let door = Arc::clone(&bed.generations);
+    let watched = Arc::clone(&file);
+    elector.at_take(move || {
+        watched.lock().poll();
+        door.at_take();
+    });
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(bed.rejected(), 1, "told under the take's term");
+    let mut file = file.lock();
+    let looks = [file.poll(), file.poll()];
+    assert_eq!(bed.rejected(), 1, "once under one term");
+    assert_eq!(looks, [Look::Same, Look::Same]);
+}
+
+/// A lease no other replica takes shows no term: each take tells a refused file again.
+#[test]
+fn a_refused_file_under_a_lease_of_its_own_is_told_again_at_each_take() {
+    let bed = bed(LEAST_LOAD.as_bytes());
+    let mut file = bed.start();
+    replace(
+        &bed.path,
+        format!("kind: PolicySpec\n{LEAST_LOAD}").as_bytes(),
+    );
+    assert!(settle(&mut file).is_err());
+    for told in 2..=3 {
+        bed.generations.at_take();
+        assert!(settle(&mut file).is_err(), "read again behind the take");
+        assert_eq!(file.poll(), Look::Same, "told once under one take");
+        assert_eq!(bed.rejected(), told);
+    }
+}
+
 /// A match at validation counts even if replication advances before we lock the document.
 #[test]
 fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
