@@ -530,6 +530,18 @@ impl PodTrace {
         self.sockets.iter().any(|at| at == socket)
     }
 
+    /// The latest socket alone: an alias bound at a socket the pod has left is not its.
+    fn current(&self) -> &[String] {
+        Self::current_of(&self.sockets)
+    }
+
+    fn current_of(sockets: &[String]) -> &[String] {
+        sockets
+            .first()
+            .map(std::slice::from_ref)
+            .unwrap_or_default()
+    }
+
     fn has_name(&self, name: &str) -> bool {
         self.names.iter().any(|named| named == name)
     }
@@ -597,7 +609,7 @@ impl PodSight {
     }
 
     /// Sees the pod again. A sight with no socket keeps the one seen last, and every sight
-    /// keeps among the pod's names the member of the alias its write clears at its sockets.
+    /// keeps among the pod's names the member of the alias held at its latest socket.
     fn seen(
         own: &NodeState,
         name: &str,
@@ -618,7 +630,7 @@ impl PodSight {
             sockets.retain(|at| !at.is_empty() && at != socket);
             sockets.insert(0, socket.to_owned());
         }
-        let alias = Self::held_alias(own, name, &sight.trace.sockets, held);
+        let alias = Self::held_alias(own, name, sight.trace.current(), held);
         if let Some(alias) = alias.filter(|alias| !sight.trace.has_name(alias)) {
             sight.trace.names.push(alias);
         }
@@ -705,7 +717,7 @@ impl PodSight {
             Some(sight) => sight.trace.sockets.clone(),
             None => held.map(|(at, _)| at.clone()).into_iter().collect(),
         };
-        let alias = Self::held_alias(own, name, &sockets, held);
+        let alias = Self::held_alias(own, name, PodTrace::current_of(&sockets), held);
         let mut names: Vec<String> = std::iter::once(name.to_owned())
             .chain(sight.into_iter().flat_map(|sight| sight.trace.names))
             .collect();
@@ -728,6 +740,7 @@ impl PodSight {
             .filter(|alias| !Self::claimed_elsewhere(own, name, alias))
     }
 
+    /// A terminating pod's claim is older than any alias bound since, so it vetoes none.
     fn claimed_elsewhere(own: &NodeState, name: &str, member: &str) -> bool {
         own.metadata
             .keys()
@@ -735,7 +748,9 @@ impl PodSight {
             .filter(|pod| *pod != name)
             .any(|pod| {
                 pod == member
-                    || Self::read(own, pod).is_some_and(|sight| sight.trace.has_name(member))
+                    || Self::read(own, pod).is_some_and(|sight| {
+                        sight.phase != PodPhase::Terminating && sight.trace.has_name(member)
+                    })
             })
     }
 }
@@ -997,7 +1012,11 @@ fn restart_hints<'a>(
                 let (reports, address) = SocketReports::read(value)?;
                 let checking =
                     reports.check_while_live && is_confirmed(held) && held.address != address;
-                if !checking && is_live(member_behind(table, held).unwrap_or(held)) {
+                // An alias speaks for its member only at the socket it was bound at.
+                let speaks_for = member_behind(table, held)
+                    .filter(|_| held.address == address)
+                    .unwrap_or(held);
+                if !checking && is_live(speaks_for) {
                     return None;
                 }
                 Some(RestartHint {

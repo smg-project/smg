@@ -1177,6 +1177,43 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let late = answer("a", ELSEWHERE, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &late).is_none()
     };
+    let alias_newer_than_a_terminating_claim_ends: Row = || {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let Some((_, r0)) = members.pod_ready("r0", MOVED.into()) else {
+            return false;
+        };
+        confirm(&state, &r0, "a", ELSEWHERE);
+        members.pod_terminating("r0", Some(MOVED.into()));
+        let discovery = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![discovery.clone()]);
+        let probe = Probe::start(&discovery, &state.read(), "m");
+        let moved = answer("a", ANOTHER_POD, NodeStatus::Alive);
+        if GossipController::record_in_table(&state, "m", &probe, &moved).is_none() {
+            return false;
+        }
+        members.pod_ready("r1", POD.into());
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("a", ANOTHER_POD, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
+    let alias_at_a_socket_it_left_counts: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_not_ready_at("r1", Some(MOVED.into()));
+        let left = state.read()["r1"].clone();
+        confirm(&state, &left, "g", ELSEWHERE);
+        members.pod_ready("r1", MOVED.into());
+        let g = state.read()["g"].clone();
+        let pending = Probe::start(&g, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("g", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
     let newer_discovery_over_a_repeated_termination_stands: Row = || {
         let (state, members, _) = watched_pod();
         members.pod_terminating("r1", Some(POD.into()));
@@ -1347,6 +1384,14 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         (
             "a newer discovery where it terminated, as it terminates at a new socket",
             newer_discovery_over_a_repeated_termination_stands,
+        ),
+        (
+            "an alias bound at its socket since another pod's termination",
+            alias_newer_than_a_terminating_claim_ends,
+        ),
+        (
+            "an alias bound at a socket it had left",
+            alias_at_a_socket_it_left_counts,
         ),
     ]
     .into_iter()
@@ -1600,7 +1645,7 @@ fn a_termination_reported_again_ends_a_member_at_the_socket_it_carries_alone() {
 }
 
 /// A restart probe that a Down discovery's socket answers under another name binds the
-/// alias there, so the socket is probed again once that member is gone.
+/// alias there alone: the socket is probed again once that member is gone, another at once.
 #[test]
 fn a_restart_answered_under_another_name_binds_a_down_discoverys_alias() {
     use NodeStatus::{Alive, Down, Leaving};
@@ -1620,6 +1665,18 @@ fn a_restart_answered_under_another_name_binds_a_down_discoverys_alias() {
     let reply = answer("Mesh_a", ELSEWHERE, Alive);
     GossipController::record_in_table(&state, "m", &probe, &reply).expect("a new member");
     assert_eq!(state.read()["r1"].metadata[DISCOVERED], b"Mesh_a");
+
+    // The alias holds back the reports at its own socket alone.
+    let elsewhere = NodeState {
+        version: 1,
+        ..entry("r1", ANOTHER_POD, Alive, Some(""))
+    };
+    gossip(&state, "m").merge_state(vec![elsewhere]);
+    let targets: Vec<String> = restart_targets(&state.read(), "m")
+        .filter(|(held, _)| held.name == "r1")
+        .map(|(_, at)| at.to_owned())
+        .collect();
+    assert_eq!(targets, [ANOTHER_POD]);
 
     let leave = NodeState {
         version: 9,
