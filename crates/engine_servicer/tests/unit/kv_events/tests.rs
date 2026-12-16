@@ -3885,15 +3885,54 @@ fn the_pacer_spaces_bytes_past_one_burst_at_its_rate() {
         close(second, Duration::from_secs(1)),
         "a second's bytes past the burst wait a second: {second:?}"
     );
-    let third = pacer.delay_at(RATE as usize / 2, now);
+    let third = pacer.reserve_at(RATE as usize / 2, now);
     assert!(
-        close(third, Duration::from_millis(1_500)),
-        "the next half second's wait behind them: {third:?}"
+        close(third.delay, Duration::from_millis(1_500)),
+        "the next half second's wait behind them: {:?}",
+        third.delay
     );
     // Bytes never sent give their time back.
-    pacer.refund(RATE as usize / 2);
+    pacer.refund_at(&third, now);
     let again = pacer.delay_at(RATE as usize / 2, now);
     assert!(close(again, Duration::from_millis(1_500)), "{again:?}");
+}
+
+/// A refund gives back only the part of its bytes' time still ahead: a
+/// reservation already past gives nothing, so bytes reserved after it on a
+/// clock that went idle meanwhile keep their time; one partly past gives
+/// back the rest.
+#[test]
+fn a_refund_gives_back_only_the_time_still_ahead_of_it() {
+    const RATE: u64 = 1 << 20;
+    let pacer = SnapshotPacer {
+        rate: RATE,
+        clock: parking_lot::Mutex::new(None),
+    };
+    let close = |got: Duration, want: Duration| got.abs_diff(want) < Duration::from_millis(1);
+    let start = Instant::now();
+    let first = pacer.reserve_at(RATE as usize, start);
+    // The clock goes idle; another stream reserves a second's bytes on it.
+    let later = start + Duration::from_secs(3);
+    let _second = pacer.reserve_at(RATE as usize, later);
+    pacer.refund_at(&first, later);
+    let behind = pacer.delay_at(RATE as usize, later);
+    assert!(
+        close(behind, Duration::from_secs(2) - SNAPSHOT_BURST),
+        "a refund long past took the second stream's time: the next waits {behind:?}"
+    );
+    // A quarter into a reservation, three quarters of it go back.
+    let pacer = SnapshotPacer {
+        rate: RATE,
+        clock: parking_lot::Mutex::new(None),
+    };
+    let first = pacer.reserve_at(RATE as usize, start);
+    let _queued = pacer.reserve_at(RATE as usize, start);
+    pacer.refund_at(&first, start + Duration::from_millis(250));
+    let next = pacer.delay_at(RATE as usize, start + Duration::from_millis(250));
+    assert!(
+        close(next, Duration::from_secs(2) - SNAPSHOT_BURST),
+        "three quarters of a second went back, not the whole: the next waits {next:?}"
+    );
 }
 
 /// Time the pacer sat idle banks no credit past one burst: after a quiet spell the next bytes wait their rate.
