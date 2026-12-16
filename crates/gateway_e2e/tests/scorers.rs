@@ -103,6 +103,9 @@ fn dropping_any_one_cost_term_or_using_active_kv_changes_the_winner() -> Result<
     Ok(())
 }
 
+/// The runner's tolerance on a metric's value (`SAME` in `src/metrics.rs`).
+const RUNNER_TOLERANCE: f64 = 1e-9;
+
 /// No report the engine may still hold in a newly stated one's place meets a load-limit wait.
 #[test]
 fn each_load_limit_wait_holds_only_on_every_newly_stated_report() -> Result<()> {
@@ -150,9 +153,9 @@ fn each_load_limit_wait_holds_only_on_every_newly_stated_report() -> Result<()> 
                 }) if wait.name.contains("load_limit_use_ratio") => {
                     waits += 1;
                     let is = wait.is.context("the wait's value")?;
-                    let target = (workers - is) * per_worker * workers;
                     let sum: u64 = stated.values().sum();
-                    if (target - sum as f64).abs() > 1e-6 {
+                    let reads = workers - sum as f64 / (per_worker * workers);
+                    if (reads - is).abs() > RUNNER_TOLERANCE {
                         faults.push(format!("{name}: {is} is no sum of {sum}"));
                     }
                     // Each sum the engine may read, and whether it holds an earlier report.
