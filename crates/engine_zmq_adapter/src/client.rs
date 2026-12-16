@@ -2177,8 +2177,10 @@ impl ZmqEngineClient {
         }
     }
 
-    /// Only TokenSpeed continues to report load when idle. Other engines
-    /// rely on polling for freshness and must not arm the stream silence timer.
+    /// TokenSpeed resends unchanged load every second, even when idle.
+    /// This keeps samples within the cache-aware policy's 6 s freshness
+    /// limit and contact within the default 15 s liveness timeout.
+    /// Engines without idle heartbeats rely on polling.
     pub fn has_load_heartbeat(&self) -> bool {
         matches!(self.backend, ZmqBackend::TokenSpeed(_))
     }

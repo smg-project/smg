@@ -1431,16 +1431,12 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// Retire engine-finished request ids from a rank. Idempotent: an id
     /// already retired by a racing path is simply absent.
     ///
-    /// When retirement empties the rank, its stored queue counts are zeroed
-    /// too: engines only report load on output batches (there is no
-    /// heartbeat), and the last batch a rank ever sends is sampled before its
-    /// final request's finish is committed — so an idle rank's last snapshot
-    /// permanently shows that request still resident. `kv_cache_usage` is left
-    /// as reported (cache pages outlive requests), while `active_kv_usage`
-    /// reads `Some(0.0)` only once engine completion or an authoritative idle
-    /// snapshot (`raw_counts == Some((0, 0))`) proves no in-flight or aborted
-    /// requests remain active and no transfer-backed prefill still pins KV
-    /// blocks.
+    /// Engines without idle heartbeats may send their last report before
+    /// the final request retires. This client routes every request, so it
+    /// can clear the queue counts when the rank drains. Keep KV usage as
+    /// reported because cached pages can outlive requests.
+    /// Report zero active KV usage only after the engine confirms the rank
+    /// is idle and no pending abort or prefill transfer still pins blocks.
     fn release_finished<'a>(
         &self,
         batch: BatchAccounting,

@@ -1327,7 +1327,7 @@ mod tests {
             let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
             let workers: Vec<_> = ["http://a:8000", "http://b:8000"]
                 .into_iter()
-                .map(|url| worker_of(url, role.clone()))
+                .map(|url| worker_of(url, role))
                 .collect();
             let loads = workers
                 .iter()
