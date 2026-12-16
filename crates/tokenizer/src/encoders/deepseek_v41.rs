@@ -782,7 +782,8 @@ pub(crate) fn render_messages(
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user-like turn with
-    // the thinking, a user turn otherwise.
+    // the thinking (unless it holds an image, see `holds_image`), a user turn
+    // otherwise.
     let messages = marks::into_without_marks(messages);
     let normalized = process_image_messages(messages)?;
     let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
