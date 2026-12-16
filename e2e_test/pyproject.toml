@@ -21,8 +21,9 @@ dependencies = [
   # infra.worker imports yaml at module level (the TRT-LLM config dump)
   "pyyaml",
   "requests",
-  # fixtures.mock_answers encodes a scripted answer with the model's tokenizer.json
-  "tokenizers",
+  # fixtures.mock_answers encodes a scripted answer with the model's tokenizer.json.
+  # Below 1.0: that release changes the Python API these fixtures call (#12536).
+  "tokenizers>=0.23,<1",
   "tqdm",
   "uvicorn>=0.30",
   "websockets",
