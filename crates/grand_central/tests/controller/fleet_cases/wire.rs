@@ -49,10 +49,6 @@ const HEADERS: u8 = 0x1;
 /// Each measured case's bound.
 const CASE: Duration = Duration::from_secs(60);
 
-/// Under the controller's five-second dispatch deadline, so only the ends themselves, not that
-/// deadline, can empty the gateway's leases.
-const DRAIN: Duration = Duration::from_secs(2);
-
 /// A request's bytes above this mean the proxy counted something twice.
 const MOST_A_REQUEST: u64 = 64 * 1024;
 
@@ -85,6 +81,10 @@ const PAIR_PLAN: &str = r#"{
 const PROMPT_TOKENS: u32 = 1_024;
 
 const BLOCK_TOKENS: u32 = 16;
+
+const OUTPUT_TOKENS: u32 = 128;
+
+const DURATION_MICROS: u32 = 100_000;
 
 /// One direction's bytes and its frames by type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -387,31 +387,71 @@ fn facts(kind: Kind, n: u64, hashes: &[u64]) -> RequestFacts<'_> {
     facts
 }
 
-/// One request's whole exchange as the gateway has it: its decision, its dispatch and its end.
-async fn request(link: &Link, kind: Kind, n: u64, hashes: &[u64]) -> Result<(), String> {
+/// Polls `check` until it holds before `started + span`, or fails naming `what`.
+async fn before_expiry(
+    what: &str,
+    started: Instant,
+    span: Duration,
+    mut check: impl FnMut() -> bool,
+) -> Result<(), String> {
+    while !check() {
+        if started.elapsed() >= span {
+            return Err(format!("{what}: not within {span:?}"));
+        }
+        tokio::time::sleep(Duration::from_micros(200)).await;
+    }
+    if started.elapsed() >= span {
+        return Err(format!("{what}: reached after {span:?}"));
+    }
+    Ok(())
+}
+
+/// One request's whole exchange as the gateway has it: its decision, its dispatch (waited on so
+/// the end crosses in its own frame, as behind a worker) and its end with representative usage.
+async fn request(
+    harness: &Harness,
+    link: &Link,
+    kind: Kind,
+    n: u64,
+    hashes: &[u64],
+) -> Result<(), String> {
     let id = format!("wire-{n}");
     let asked = Request::of(id.as_bytes(), facts(kind, n, hashes));
+    let started = Instant::now();
+    let span = Duration::from_millis(u64::from(link.welcome().dispatch_ttl_ms));
     let mut handle = Box::pin(DecisionGuard::<&InProcess>::asked(
-        link,
-        &asked,
-        Instant::now(),
-        ROOM,
+        link, &asked, started, ROOM,
     ))
     .await
     .map_err(|why| format!("no decision for {id}: {why:?}"))?;
+    let lease = handle.lease().ok_or("a decision with no lease")?.lease.id.0;
     let target = handle.take(0).ok_or("a decision with no target")?;
     let now = Instant::now();
     handle.dispatched(now);
-    let ended = Outcome::reported(200, TransportClass::Ok);
+    if target.pair.is_some() {
+        handle.dispatched_decode(now);
+    }
+    before_expiry("the dispatch reaches the controller", started, span, || {
+        harness.dispatched(ASKER, lease)
+    })
+    .await?;
+    let mut ended = Outcome::reported(200, TransportClass::Ok);
+    ended.duration_micros = DURATION_MICROS;
+    let mut generated = ended;
+    generated.tokens_in = PROMPT_TOKENS;
+    generated.tokens_out = OUTPUT_TOKENS;
+    let done = Instant::now();
     match target.pair {
-        None => handle.completed(&ended.with_served(Side::Single, target.id), now),
+        None => handle.completed(&generated.with_served(Side::Single, target.id), done),
         Some(pair) => {
-            handle.dispatched_decode(now);
-            handle.completed(&ended.with_served(Side::Decode, pair.decode_id), now);
-            handle.completed(&ended.with_served(Side::Prefill, target.id), now);
+            handle.completed(&generated.with_served(Side::Decode, pair.decode_id), done);
+            handle.completed(&ended.with_served(Side::Prefill, target.id), done);
         }
     }
-    Ok(())
+    before_expiry("each end reaches the controller", started, span, || {
+        harness.leases(ASKER) == 0
+    })
+    .await
 }
 
 /// Each way's counts once `asks` requests ended and their ends reached the controller.
@@ -425,12 +465,8 @@ async fn after_asks(
     let blocks = PROMPT_TOKENS / BLOCK_TOKENS;
     let hashes: Vec<u64> = (1..=u64::from(blocks)).collect();
     for n in asks {
-        request(link, kind, n, &hashes).await?;
+        request(harness, link, kind, n, &hashes).await?;
     }
-    within("each end reaches the controller", DRAIN, || {
-        harness.leases(ASKER) == 0
-    })
-    .await?;
     proxy.counts()
 }
 
@@ -450,9 +486,10 @@ async fn a_request(kind: Kind) -> Result<(Counts, Counts), String> {
     Ok(window)
 }
 
-/// Each way's counts over one keepalive interval with the link standing and nothing asked. A ping
-/// is due an interval after the last bytes read, so a window opened half an interval after the
-/// link's setup holds one ping and its answer, far from both edges.
+/// Each way's counts over one keepalive interval with the link standing and nothing asked. Both
+/// ends ping, the link's channel and the controller's listener, each an interval after the last
+/// bytes it read. So a window opened half an interval after the link's setup holds two pings and
+/// their two answers (four 17-byte frames), far from both edges.
 async fn idle() -> Result<(Counts, Counts), String> {
     let (harness, mut proxy, link) = Box::pin(proxied(Kind::RoundRobin)).await?;
     tokio::time::sleep(KEEPALIVE / 2).await;
@@ -735,7 +772,7 @@ mod changes {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "a measurement of the link's wire, run by name"]
-    async fn the_bytes_a_worker_change_and_a_spec_push_tell_a_gateway() -> Result<(), String> {
+    async fn the_bytes_a_worker_join_and_a_spec_push_tell_a_gateway() -> Result<(), String> {
         let mut out = io::stdout();
         writeln!(out, "WIRE joins={JOINS}").map_err(|error| error.to_string())?;
         let mut runs = [[(Counts::default(), Counts::default()); 2]; 2];
@@ -747,7 +784,7 @@ mod changes {
         let [[joins_one, push_one], [joins_two, push_two]] = runs;
         let figures = [
             (
-                "bytes_a_worker_change",
+                "bytes_a_worker_join",
                 "bytes",
                 Figure {
                     runs: [joins_one.1.bytes, joins_two.1.bytes],
@@ -764,7 +801,7 @@ mod changes {
             ),
         ];
         let rows = [
-            ("worker_changes", [joins_one, joins_two]),
+            ("worker_joins", [joins_one, joins_two]),
             ("spec_push", [push_one, push_two]),
         ];
         report(&mut out, &figures, "changes", &rows).map_err(|error| error.to_string())
