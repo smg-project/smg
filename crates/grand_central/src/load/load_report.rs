@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::worker::{LoadTelemetry, NamedValue, WorkerLoadResponse};
 
 use crate::{
     document::spec::AcrossRanks,
@@ -121,8 +121,17 @@ fn narrow(count: impl Into<i128>) -> u32 {
 /// One sample of a report: its header first, then one per rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReportSample {
-    Report { width: i32, at: Instant },
-    Rank { id: i32, at: Option<Instant> },
+    Report {
+        width: i32,
+        at: Instant,
+    },
+    Rank {
+        id: i32,
+        at: Option<Instant>,
+        used: (i32, Option<u32>),
+        total: (i32, Option<u32>),
+        kept: u8,
+    },
 }
 
 /// A poll can carry a push's time and update other ranks. Compare the
@@ -142,6 +151,11 @@ pub(crate) fn report_samples(
         report.loads.iter().map(|rank| ReportSample::Rank {
             id: rank.dp_rank,
             at: rank.sampled_at,
+            // A late heartbeat can correct a held count without
+            // advancing the request sample or refreshing dispatch credit.
+            used: (rank.num_used_tokens, rank.kept_used_tokens_age_ms),
+            total: (rank.max_total_num_tokens, rank.kept_total_tokens_age_ms),
+            kept: (rank.kept & (LoadTelemetry::USED_TOKENS | LoadTelemetry::TOTAL_TOKENS)).bits(),
         })
     };
     let mut changed = true;
