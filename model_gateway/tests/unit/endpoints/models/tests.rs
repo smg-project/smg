@@ -1055,6 +1055,30 @@ async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() 
     );
 }
 
+/// An alias that only an external card declares retrieves the card its model does, whichever of
+/// the model's self-hosted workers registered first.
+#[tokio::test]
+async fn an_alias_retrieves_the_card_its_model_retrieves() {
+    let registry = WorkerRegistry::new();
+    for at in 1..=16 {
+        register_worker(
+            &registry,
+            &format!("http://local-{at}.invalid:8000"),
+            vec![ModelCard::new("m").with_context_length(1_024 * at)],
+        );
+    }
+    registry.register(external_worker(serde_json::json!({
+        "url": "https://api.openai.com",
+        "runtime_type": "external",
+        "models": [{"id": "m", "aliases": ["x"]}],
+    })));
+
+    let headers = HeaderMap::new();
+    let model = json_of(retrieve_model_with(&registry, &headers, "m", rid()).await).await;
+    let alias = json_of(retrieve_model_with(&registry, &headers, "x", rid()).await).await;
+    assert_eq!(alias, model);
+}
+
 /// An alias the registry dropped when a model took its name stays dropped once that model goes.
 #[tokio::test]
 async fn an_alias_a_removed_model_shadowed_answers_no_card() {

@@ -325,29 +325,26 @@ impl RoutingSnapshot {
     /// one. It reads only the self-hosted members with a card.
     pub fn self_hosted_card(&self, model_id: &str) -> Option<ModelCard> {
         let mut card = None;
-        self.find_self_hosted_card(model_id, &mut |found| card = Some(found.clone()));
+        self.any_self_hosted_card(&mut |candidate| {
+            let hit = candidate.id == model_id;
+            if hit {
+                card = Some(candidate.clone());
+            }
+            hit
+        });
         card
     }
 
-    /// Whether a self-hosted member has a card of id `model_id`, without
-    /// copying it.
-    pub fn serves_self_hosted(&self, model_id: &str) -> bool {
-        self.find_self_hosted_card(model_id, &mut |_| {})
+    /// Whether a self-hosted member holds `card` as it is.
+    pub fn holds_self_hosted(&self, card: &ModelCard) -> bool {
+        self.any_self_hosted_card(&mut |candidate| candidate == card)
     }
 
-    fn find_self_hosted_card(&self, model_id: &str, found: &mut dyn FnMut(&ModelCard)) -> bool {
+    fn any_self_hosted_card(&self, hit: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
         self.carded_self_hosted
             .iter()
             .filter_map(|&at| self.members.get(at))
-            .any(|worker| {
-                worker.any_model(&mut |candidate| {
-                    let hit = candidate.id == model_id;
-                    if hit {
-                        found(candidate);
-                    }
-                    hit
-                })
-            })
+            .any(|worker| worker.any_model(&mut *hit))
     }
 
     /// The members that serve `model_id`, in member order: those with a card
@@ -564,8 +561,6 @@ pub struct ServedCards {
     /// Each alias as a card of its own, with the id of the card that
     /// declares it, sorted by alias.
     aliases: Box<[(String, ModelCard)]>,
-    /// Each alias's first position in `aliases`.
-    alias_at: FxHashMap<String, usize>,
     /// The external members' registration cards, one per id, sorted by id:
     /// the first member's, with its reached provider where the card names
     /// none.
@@ -633,15 +628,10 @@ impl ServedCards {
             .enumerate()
             .map(|(at, card)| (card.id.clone(), at))
             .collect();
-        let mut alias_at = FxHashMap::default();
-        for (at, (_, alias)) in aliases.iter().enumerate() {
-            alias_at.entry(alias.id.clone()).or_insert(at);
-        }
         Self {
             cards: cards.into_boxed_slice(),
             by_id,
             aliases: aliases.into_boxed_slice(),
-            alias_at,
             external: external.into_boxed_slice(),
         }
     }
@@ -665,18 +655,6 @@ impl ServedCards {
     /// declares it. An alias two ids declare is listed under both.
     pub fn aliases(&self) -> impl Iterator<Item = (&str, &ModelCard)> {
         self.aliases.iter().map(|(id, card)| (id.as_str(), card))
-    }
-
-    /// Whether a card of `id` declares `alias`.
-    pub fn declares(&self, id: &str, alias: &str) -> bool {
-        self.alias_at
-            .get(alias)
-            .and_then(|&at| self.aliases.get(at..))
-            .is_some_and(|from| {
-                from.iter()
-                    .take_while(|(_, card)| card.id == alias)
-                    .any(|(declarer, _)| declarer == id)
-            })
     }
 }
 
@@ -1014,9 +992,6 @@ mod tests {
             .map(|(id, alias)| (id, alias.id.as_str()))
             .collect();
         assert_eq!(aliases, [("n", "x"), ("m", "y"), ("n", "z")]);
-        let declared = [("n", "x"), ("m", "x"), ("n", "z"), ("n", "n"), ("e", "x")]
-            .map(|(id, alias)| served.declares(id, alias));
-        assert_eq!(declared, [true, false, true, false, false]);
         let external: Vec<_> = served.external().iter().map(|card| &card.id).collect();
         assert_eq!(external, ["e"]);
     }
