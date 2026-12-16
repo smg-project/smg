@@ -1,4 +1,4 @@
-shows: Under a controller each of two models' requests reaches only the worker that serves it, through the model's own binding.
+shows: Under a controller each of two models' bindings holds that model's requests to the one of its two workers its labels name.
 
 controller: { replicas: [lead] }
 
@@ -9,9 +9,15 @@ gateway:
   args: [--grand-central-answer-wait-ms, "50"]
 
 workers:
-  - name: plain
-  - name: code
-    args: [--model, code-model]
+  # The context length is the label `max_model_len` each binding names.
+  - name: plain-long
+    args: [--context-length, "65536"]
+  - name: plain-short
+    args: [--context-length, "32768"]
+  - name: code-long
+    args: [--model, code-model, --context-length, "65536"]
+  - name: code-short
+    args: [--model, code-model, --context-length, "32768"]
 
 script:
   - send: { as: plain-model, count: 4 }
@@ -21,10 +27,11 @@ script:
       body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
-  # Round-robin over both workers would split each send two and two.
-  - answers: { of: plain-model, status: 200, worker: { plain: 4 } }
-  - answers: { of: code-model, status: 200, worker: { code: 4 } }
-  - received: { plain: 4, code: 4 }
+  # Round-robin over a model's two workers would split its send two and
+  # two, and the other model's binding would send it to the other worker.
+  - answers: { of: plain-model, status: 200, worker: { plain-long: 4 } }
+  - answers: { of: code-model, status: 200, worker: { code-short: 4 } }
+  - received: { plain-long: 4, plain-short: 0, code-long: 0, code-short: 4 }
   - metric:
       name: smg_worker_selection_total
       labels: { model: mock-model, policy: controller }

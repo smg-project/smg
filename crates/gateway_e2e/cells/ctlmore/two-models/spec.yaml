@@ -1,13 +1,15 @@
-# Each model has a binding and a round-robin profile of its own: the
-# request's model decides its binding and which workers are its candidates.
+# Each model has a binding of its own, held by its labels to the one of
+# the model's two workers of one context length.
 apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
 profiles:
-  plain-rr:
-    pick: round-robin
-  code-rr:
+  rr:
     pick: round-robin
 bindings:
   - match: { model: mock-model }
-    profile: plain-rr
+    labels: [max_model_len=65536]
+    profile: rr
   - match: { model: code-model }
-    profile: code-rr
+    labels: [max_model_len=32768]
+    profile: rr

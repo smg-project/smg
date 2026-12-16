@@ -1,5 +1,5 @@
-# A round-robin profile with a sessions rule whose cap is one request of a
-# key in flight on its worker.
+# A round-robin profile with a sessions rule whose cap is three requests
+# of a key in flight on its worker.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
@@ -9,7 +9,7 @@ profiles:
 sessions:
   sticky:
     sticky_header: x-session-id
-    inflight_cap: 1
+    inflight_cap: 3
 bindings:
   - match: { model: "*" }
     profile: rr
