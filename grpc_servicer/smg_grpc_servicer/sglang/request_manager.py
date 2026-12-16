@@ -194,6 +194,7 @@ class GrpcReqState:
     # Session state
     session_id: str | None = None
     is_session_request: bool = False
+    is_health_check: bool = False
 
 
 def _ends_the_request(response: dict) -> bool:
@@ -361,6 +362,7 @@ class GrpcRequestManager:
         grpc_context: grpc.aio.ServicerContext | None = None,
         *,
         before_send: BeforeSend | None = None,
+        is_health_check: bool = False,
     ) -> AsyncGenerator[dict | list[dict], None]:
         """
         Submit a generation request to the scheduler with n>1 parallel sampling support.
@@ -385,7 +387,11 @@ class GrpcRequestManager:
             # not when the garbage collector finalizes the abandoned handler.
             async with aclosing(
                 self._handle_single_request(
-                    obj, request_id, grpc_context, before_send=before_send
+                    obj,
+                    request_id,
+                    grpc_context,
+                    before_send=before_send,
+                    is_health_check=is_health_check,
                 )
             ) as responses:
                 async for response in responses:
@@ -560,6 +566,7 @@ class GrpcRequestManager:
         *,
         log_metrics: bool = True,
         before_send: BeforeSend | None = None,
+        is_health_check: bool = False,
     ):
         """Handle a single request - core implementation without n>1 logic."""
         # Generate request ID if not provided
@@ -570,6 +577,7 @@ class GrpcRequestManager:
 
         self._req_stats_init(obj, grpc_context)
         state = self.rid_to_state[request_id]
+        state.is_health_check = is_health_check
         state.log_metrics = (
             log_metrics
             and getattr(obj, "log_metrics", True)
@@ -681,8 +689,11 @@ class GrpcRequestManager:
 
         The return value reports dispatch success, not engine termination.
         """
-        # Skip aborting health check requests (they clean themselves up)
-        if request_id.startswith("HEALTH_CHECK"):
+        # Skip aborting internal health check probes (they clean themselves up)
+        state = self.rid_to_state.get(request_id)
+        if state is not None and getattr(state, "is_health_check", False):
+            return False
+        if state is None and request_id.startswith("HEALTH_CHECK"):
             return False
 
         # A running scheduler request need not return AbortReq. Finish locally
@@ -1226,10 +1237,6 @@ class GrpcRequestManager:
         either due to explicit abort_request() call or scheduler-initiated abort
         (priority preemption, queue full, KV cache pressure, etc).
         """
-        # Skip health check requests
-        if recv_obj.rid.startswith("HEALTH_CHECK"):
-            return
-
         # Check if request still exists
         self.output_adapter.forget(recv_obj.rid)
         if recv_obj.rid not in self.rid_to_state:
@@ -1239,6 +1246,8 @@ class GrpcRequestManager:
             return
 
         state = self.rid_to_state[recv_obj.rid]
+        if getattr(state, "is_health_check", False):
+            return
         if state.finished:
             return
         self._collect_aborted_metrics(state)

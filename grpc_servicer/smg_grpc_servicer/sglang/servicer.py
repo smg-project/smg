@@ -103,6 +103,7 @@ logger = logging.getLogger(__name__)
 HEALTH_CHECK_TIMEOUT = int(os.getenv("SGLANG_HEALTH_CHECK_TIMEOUT", 20))
 # Profile round-trips include trace serialization, which can take minutes.
 PROFILE_COMM_TIMEOUT = 600.0
+ENCODE_FAILURE_SEND_TIMEOUT = 5.0
 
 
 # The grid only the Router's DeepSeek-V4.1 preprocessor sends with an image
@@ -360,8 +361,8 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         # Start the request manager's event loop using auto_create_handle_loop
         self.request_manager.auto_create_handle_loop()
 
-        # The transfer backend is resolved here once, with the model's config
-        # loaded: a launch whose frontend is the receiver does not start.
+        # Guard direct construction as well; serve_grpc runs the same refusal
+        # before launching schedulers.
         if server_args.language_only:
             refuse_a_frontend_receiver(server_args, "Python")
             self.encode_dispatch = EncodeDispatchBridge(server_args)
@@ -387,6 +388,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         logger.info(f"Receive generation request: {request.request_id}")
 
         response_generator = None
+        pending_encode_failures: set[asyncio.Task[None]] = set()
         try:
             # Convert gRPC request to internal format
             tokenized_req = self._convert_generate_request(request)
@@ -396,7 +398,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                 obj=tokenized_req,
                 request_id=request.request_id,
                 grpc_context=context,
-                before_send=self._encode_dispatch_for(request),
+                before_send=self._encode_dispatch_for(request, pending_encode_failures),
             )
 
             async for output in response_generator:
@@ -463,6 +465,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         except grpc.aio.AbortError:
             raise
         except NoEncoderRegistered as e:
+            logger.warning(f"Generate refused request {request.request_id}: {e}")
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         except ValueError as e:
             logger.warning(f"Generate invalid request {request.request_id}: {e}")
@@ -476,6 +479,11 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         finally:
             if response_generator is not None:
                 await response_generator.aclose()
+            if pending_encode_failures:
+                tasks = list(pending_encode_failures)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def Embed(
         self,
@@ -590,7 +598,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
                 # here, in the probe's own task, rather than whenever the
                 # garbage collector finalizes the abandoned stream.
                 async with aclosing(
-                    self.request_manager.generate_request(obj=health_req, request_id=rid)
+                    self.request_manager.generate_request(
+                        obj=health_req, request_id=rid, is_health_check=True
+                    )
                 ) as outputs:
                     async for _ in outputs:
                         # Got at least one response, server is healthy
@@ -1107,7 +1117,9 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         return record
 
     def _encode_dispatch_for(
-        self, grpc_req: sglang_scheduler_pb2.GenerateRequest
+        self,
+        grpc_req: sglang_scheduler_pb2.GenerateRequest,
+        pending_failures: set[asyncio.Task[None]] | None = None,
     ) -> BeforeSend | None:
         """On a language-side worker, the step that sends a request's media
         references to the encoders as SGLang's own frontend does, run by the
@@ -1139,15 +1151,19 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             obj: TokenizedGenerateReqInput, state: GrpcReqState
         ) -> Callable[[], None] | None:
             rid = obj.rid
-            request, release = dispatch.send(
-                rid,
-                image_urls,
-                video_urls,
-                audio_urls,
-                lambda message, code: asyncio.run_coroutine_threadsafe(
-                    self._forward_encode_failure(rid, state, message, code), loop
-                ),
-            )
+
+            def on_error(message: str, code: int) -> None:
+                if loop.is_closed():
+                    return
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self._forward_encode_failure(rid, state, message, code, pending_failures),
+                        loop,
+                    )
+                except RuntimeError:
+                    pass
+
+            request, release = dispatch.send(rid, image_urls, video_urls, audio_urls, on_error)
             if not request.need_wait_for_mm_inputs:
                 if release is not None:
                     release()
@@ -1163,7 +1179,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         return before_send
 
     async def _forward_encode_failure(
-        self, rid: str, state: GrpcReqState, message: str, code: int
+        self,
+        rid: str,
+        state: GrpcReqState,
+        message: str,
+        code: int,
+        pending: set[asyncio.Task[None]] | None = None,
     ) -> None:
         """A failure the receiver reports goes to the scheduler as SGLang's own
         frontend sends it (``EncoderDispatchErrorReq``): the scheduler fails
@@ -1179,20 +1200,34 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             return
         from sglang.srt.managers.io_struct import AbortReq, EncoderDispatchErrorReq
 
+        task = asyncio.current_task()
+        if pending is not None and task is not None:
+            pending.add(task)
         try:
-            sent = await self.request_manager._send_to_scheduler(
-                EncoderDispatchErrorReq(rid=rid, error_msg=message, error_code=code)
-            )
-            await sent
-        except Exception:
-            logger.exception("The encode failure of request %s could not reach the scheduler", rid)
-            if waiting():
-                await self.request_manager._handle_abort_req(
-                    AbortReq(
-                        rid=rid,
-                        finished_reason={"type": "abort", "message": message, "status_code": code},
-                    )
+            try:
+                sent = await self.request_manager._send_to_scheduler(
+                    EncoderDispatchErrorReq(rid=rid, error_msg=message, error_code=code)
                 )
+                if sent is not None:
+                    await asyncio.wait_for(sent, timeout=ENCODE_FAILURE_SEND_TIMEOUT)
+            except Exception:
+                logger.exception(
+                    "The encode failure of request %s could not reach the scheduler", rid
+                )
+                if waiting():
+                    await self.request_manager._handle_abort_req(
+                        AbortReq(
+                            rid=rid,
+                            finished_reason={
+                                "type": "abort",
+                                "message": message,
+                                "status_code": code,
+                            },
+                        )
+                    )
+        finally:
+            if pending is not None and task is not None:
+                pending.discard(task)
 
     # Helper methods for request/response conversion
 
