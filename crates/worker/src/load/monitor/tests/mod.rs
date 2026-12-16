@@ -6364,6 +6364,62 @@ async fn rank_width_verified_legacy_rows_do_not_force_fallback() {
 }
 
 #[tokio::test]
+async fn rank_width_push_remap_rejects_pre_remap_readings_after_a_legacy_update() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://push-remap-window:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_response(&[(1, 1000), (2, 1000)], 2, false),
+    );
+    let mut current = pushed(1).dp_rank_count(1);
+    current.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &current, at(1));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(1)
+    );
+    assert_eq!(w.max_running_requests(), Some(4));
+
+    let mut delayed = pushed(1).dp_rank_count(2);
+    delayed.snapshot.max_running_requests = 16;
+    delayed.age = Duration::from_secs(3);
+    monitor.apply_pushed_load(&w, 1, &delayed, at(2));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+
+    // Rank 0 no longer advertises its width. That does not revive rank 1.
+    let mut legacy = pushed(1);
+    legacy.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &legacy, at(3));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+
+    // A sample taken between the old poll and the new set is also obsolete.
+    delayed.age = Duration::from_millis(2500);
+    monitor.apply_pushed_load(&w, 1, &delayed, at(3) + Duration::from_millis(10));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+
+    let joined = current.dp_rank_count(2);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &joined, at(4));
+    }
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
 async fn rank_width_delayed_retired_rank_cannot_grow_the_window() {
     let (registry, monitor) = build_monitor();
     let w = grpc_worker("grpc://retired-rank:9000", None);

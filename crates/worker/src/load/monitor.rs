@@ -603,9 +603,9 @@ struct WidthAnchor {
     /// width (zero if unknown) solely to reject overfull unions.
     conflict: Option<usize>,
     barrier: Option<Instant>,
-    /// Only an explicit retraction retires every pre-poll reading. A
-    /// contradictory narrow poll can invalidate verification alone.
-    retracted_at: Option<Instant>,
+    /// Retractions and unanimous push remaps retire every earlier reading.
+    /// A contradictory poll can invalidate verification alone.
+    retired_before: Option<Instant>,
 }
 
 impl WidthAnchor {
@@ -656,7 +656,7 @@ impl WidthAnchor {
         (departed, ranks, floor_before): (bool, u64, usize),
     ) {
         if w.retraction {
-            self.retracted_at = Some(asked);
+            self.retired_before = self.retired_before.max(Some(asked));
             self.coverage = RankCoverage {
                 expected: w.declared,
                 // A retraction covers only rows older than the poll.
@@ -961,8 +961,8 @@ impl PushedFile {
     }
 
     /// A poll can confirm a rank's membership without redating its load.
-    /// A retraction invalidates every preceding reading, even if a cold
-    /// placeholder later names the same rank.
+    /// A retraction or push remap invalidates every earlier reading,
+    /// even if a cold placeholder later names the same rank.
     fn invalidated_ranks(&self, rows: usize) -> u64 {
         let w = &self.width;
         self.report
@@ -985,7 +985,7 @@ impl PushedFile {
                 let narrower = s
                     .explicit_width
                     .is_some_and(|(n, sampled)| sampled == at && n < rows);
-                if superseded || retired || narrower || w.retracted_at.is_some_and(|r| at < r) {
+                if superseded || retired || narrower || w.retired_before.is_some_and(|r| at < r) {
                     mask | bit
                 } else {
                     mask
@@ -1077,11 +1077,20 @@ impl PushedFile {
             || w.polled.is_some_and(|(p, ..)| p != rows);
         let latest = w.polled.map(|(.., a)| a).max(w.floor_at.map(|(_, r)| r));
         if let Some(at) = latest.filter(|_| unanimous && supersede) {
-            let cutoff = Some(at.checked_add(PUSHED_ONE_WAY_MARGIN).unwrap_or(at));
-            if self.samples.iter().all(|s| s.pushed_sample_at > cutoff) {
+            let cutoff = at.checked_add(PUSHED_ONE_WAY_MARGIN).unwrap_or(at);
+            let oldest = self
+                .samples
+                .iter()
+                .map(|s| s.pushed_sample_at)
+                .min()
+                .flatten();
+            if let Some(first) = oldest.filter(|&t| t > cutoff) {
                 (w.polled, w.polled_mask, w.floor_at) = (None, 0, None);
                 w.conflict = None;
+                // Keep overlapping polls eligible to reconcile membership.
+                // Earlier push readings cannot rejoin the new set.
                 w.bump(&mut [], at, false);
+                w.retired_before = Some(first);
                 w.coverage = RankCoverage {
                     expected: declared_dp_ranks(&self.pusher).unwrap_or(1).max(rows),
                     observed: rank_mask(&self.report),
@@ -1760,7 +1769,11 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         if let Some(s) = file.samples.get_mut(at) {
             let pinned = worker.dp_rank().is_some();
-            let stale = file.width.barrier.is_some_and(|b| sampled_at < b)
+            let stale = file
+                .width
+                .barrier
+                .max(file.width.retired_before)
+                .is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
             let stated = record.dp_rank_count().map(|n| {
                 if pinned {
