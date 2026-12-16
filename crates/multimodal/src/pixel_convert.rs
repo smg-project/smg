@@ -3751,11 +3751,13 @@ mod tests {
         }
     }
 
-    /// `StepsWriter::write_patches` reproduces the stepped `bfloat16` tables
-    /// bit-for-bit across all 256 byte values on both shipped (`0.5 / 0.5`) and
-    /// distinct-channel step sets, full and partial tiles, narrow `< 8` and
-    /// `8..=15` tails, and right/bottom padding, while declining `float16`,
-    /// `float32`, and non-reproducible step sets without touching `dst`.
+    /// [`StepsPatchWriter::write_patches`] and the scalar fallback clone
+    /// (`write_bf16_steps_patches_scalar`) reproduce the stepped `bfloat16`
+    /// tables bit-for-bit across all 256 byte values on both shipped
+    /// (`0.5 / 0.5`) and distinct-channel step sets, full and partial tiles,
+    /// narrow `< 8` and `8..=15` tails, and right/bottom padding, while
+    /// [`StepsWriter::patch_writer`] declines `float16`, `float32`, and
+    /// non-reproducible step sets.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn bf16_steps_patches_matches_table_across_bytes_sizes_and_padding() {
@@ -3778,6 +3780,7 @@ mod tests {
             let patch_writer = writer
                 .patch_writer()
                 .expect("reproducing bfloat16 steps writer offers patch_writer");
+            let formula = patch_writer.formula;
 
             // Every byte 0..=255 in every channel (single 16x16 full patch).
             let mut ramp_rgb = vec![0u8; 16 * 16 * 3];
@@ -3791,12 +3794,22 @@ mod tests {
                 grid: (1, 1),
                 patch: 16,
             };
+            let ramp_expected = expected_patches_from_tables(&ramp_layout, &ramp_rgb, &tables);
             let mut ramp_out = vec![0xA5u8; ramp_layout.cells().unwrap() * 2];
             patch_writer.write_patches(&mut ramp_out, &ramp_rgb, &ramp_layout);
+            assert_eq!(ramp_out, ramp_expected, "{name}: 256-byte ramp mismatch");
+            let mut ramp_scalar = vec![0xA5u8; ramp_layout.cells().unwrap() * 2];
+            avx2::write_bf16_steps_patches_scalar(
+                &mut ramp_scalar,
+                &ramp_rgb,
+                &ramp_layout,
+                formula.pad,
+                formula.factor,
+                formula.mean,
+            );
             assert_eq!(
-                ramp_out,
-                expected_patches_from_tables(&ramp_layout, &ramp_rgb, &tables),
-                "{name}: 256-byte ramp mismatch"
+                ramp_scalar, ramp_expected,
+                "{name}: scalar 256-byte ramp mismatch"
             );
 
             // Full tiles, narrow tails (1..=16), right-only, bottom-only, and
@@ -3865,10 +3878,20 @@ mod tests {
                     .map(|i| ((i * 53 + 17) % 256) as u8)
                     .collect();
                 let bytes = layout.cells().unwrap() * 2;
+                let expected = expected_patches_from_tables(&layout, &rgb, &tables);
                 let mut dst = vec![0x5Au8; bytes];
                 patch_writer.write_patches(&mut dst, &rgb, &layout);
-                let expected = expected_patches_from_tables(&layout, &rgb, &tables);
                 assert_eq!(dst, expected, "{name}: {layout:?}");
+                let mut scalar_dst = vec![0xA5u8; bytes];
+                avx2::write_bf16_steps_patches_scalar(
+                    &mut scalar_dst,
+                    &rgb,
+                    &layout,
+                    formula.pad,
+                    formula.factor,
+                    formula.mean,
+                );
+                assert_eq!(scalar_dst, expected, "{name}: scalar {layout:?}");
             }
         }
 

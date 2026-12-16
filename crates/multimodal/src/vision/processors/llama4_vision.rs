@@ -1606,7 +1606,8 @@ mod tests {
     /// `write_as` bytes across all wire dtypes (`bf16`, `f16`, `f32`, `u8 -> None`),
     /// all 10 `DynamicImage` color types, single/partial/global tile sizes
     /// (`1x1`, `2x2`, `17x17`, `335`, `336`, `337`, `672`, strips), mixed-size
-    /// batches of 1/2/10, and empty-batch / `0x0` first/middle/last edge cases.
+    /// batches of 1/2/10, and empty-batch / single-zero-side (`0x5`, `5x0`)
+    /// first/middle/last edge cases.
     #[test]
     fn llama4_gathered_wire_matches_two_pass_across_sizes_colors_dtypes_batches_and_refusals() {
         use image::{GrayAlphaImage, ImageBuffer, Luma, LumaA, RgbImage, Rgba};
@@ -1642,10 +1643,10 @@ mod tests {
                     one_pass.item_sizes, two_pass.item_sizes,
                     "{label} ({dtype}) item_sizes"
                 );
-                assert_eq!(
-                    one_pass.encoder_input.write_as(dtype),
-                    two_pass.encoder_input.write_as(dtype),
-                    "{label} ({dtype}) wire bytes"
+                assert_same_bytes(
+                    &one_pass.encoder_input.write_as(dtype),
+                    &two_pass.encoder_input.write_as(dtype),
+                    &format!("{label} ({dtype}) wire bytes"),
                 );
             }
         };
@@ -1749,7 +1750,8 @@ mod tests {
         assert_eq_two_pass(&refs2, "mixed_batch_2");
         assert_eq_two_pass(&refs10, "mixed_batch_10");
 
-        // Empty batch refusal matches preprocess; 0x0 images first/middle/last match preprocess.
+        // Empty batch refusal matches preprocess; single-zero-side (0x5, 5x0)
+        // images first/middle/last match preprocess.
         let exp_empty = processor.preprocess(&[]).expect_err("empty batch refuses");
         for dtype in [
             EncoderDtype::BFloat16,
