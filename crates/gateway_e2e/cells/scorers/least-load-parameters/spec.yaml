@@ -1,7 +1,12 @@
 # The expected wait drains token work at 10,000 tokens a second and counts
 # a queued request whose tokens are not reported as 2,000. It outweighs
 # a least-cost stage of queue depth three to two.
+# The setup binding's admission refuses nothing: its load limit shows the
+# queues the engine has read, and it rotates over the workers so each
+# takes one setup request.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
 profiles:
   default:
     filter: [healthy]
@@ -12,6 +17,17 @@ profiles:
           terms: { load.queued: 1 }
           unreported: missing-as-zero
     pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.queued }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*" }
     profile: default

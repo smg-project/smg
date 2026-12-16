@@ -1,24 +1,35 @@
 shows: Under least-cost with an absolute margin of 2, workers queueing 3 and 4 tie and share the requests, and one queueing 6 takes none.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   - name: b
   - name: c
 
 script:
+  # Until the load limit counts all three workers: see the README (#11676).
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
   # Queues of 3, 4 and 6: the least cost is 3, and 4 is within 2 of it.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 4 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 6 } }
+  # The load limit's workers less its use, 3 - 13/192, holds once the engine
+  # has read every report.
   - until:
-      report_read: { worker: a, running: 0, waiting: 3 }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 4 }
-  - until:
-      report_read: { worker: c, running: 0, waiting: 6 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.9322916667
   - send: { as: probe, count: 20 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1, c: 1 } }
   # With no margin `a` would take all twenty. `c` is 3 above the least.
   - answers: { of: probe, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
-  - received: { a: { min: 1 }, b: { min: 1 }, c: 0 }
+  - received: { a: { min: 2 }, b: { min: 2 }, c: 1 }

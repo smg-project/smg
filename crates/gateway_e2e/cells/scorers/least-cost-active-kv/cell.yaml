@@ -1,23 +1,35 @@
 shows: Under least-cost with the term load.active_kv_permille alone, the gateway sends every request to the worker with the lower active KV usage, not the lower total.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   - name: b
 
 script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # `a` holds most of its cache, but little of it active; `b` the
-  # reverse. Each states a running count an idle worker does not report,
-  # so its wait shows the gateway read its statement.
+  # reverse.
   - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 3, token_usage: 0.9, active_token_usage: 0.1 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.1, active_token_usage: 0.5 } }
+  # The load limit's workers less its use, 2 - 4/128, holds once the engine
+  # has read both reports.
   - until:
-      report_read: { worker: a, running: 3, waiting: 3 }
-  - until:
-      report_read: { worker: b, running: 1, waiting: 0 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
   - send: { as: probe, count: 6 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   # 100 permille against 500. The total share, the queue or the running
   # count would pick `b`.
   - answers: { of: probe, status: 200, worker: { a: 6 } }
-  - received: { a: 6, b: 0 }
+  - received: { a: 7, b: 1 }

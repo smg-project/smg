@@ -1,4 +1,4 @@
-shows: Written as a variant with its weight, least-requests sends each request to the worker with the fewest requests in flight, as the bare name does.
+shows: Written as a variant with weight two, least-requests outweighs fewest-sessions at 1.5 and sends each request to the worker with the fewest requests in flight.
 
 workers:
   # One decode pass every 100 ms: a request of N output tokens runs N passes.
@@ -11,7 +11,7 @@ workers:
 
 script:
   # `b` states more than `a` in every field: a scorer that read reports
-  # would pick `a`. This one reads the gateway's own count.
+  # would pick `a`. These read the gateway's own counts.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_resident_tokens: 1000 } }
   - state_load: { worker: b, load: { num_running_reqs: 5, num_waiting_reqs: 5, token_usage: 0.9, num_resident_tokens: 100000 } }
   - until:
@@ -53,9 +53,9 @@ script:
       body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
-  # Round robin would take the workers in turn. A scorer that counted
-  # sessions would send the first six to `a`, which holds none. A pick by
-  # the list's order alone would send all twelve to one worker.
+  # Round robin would take the workers in turn. At weight one the requests
+  # would yield to the sessions and send the first six to `a`, which holds
+  # none. A pick by the list's order alone would send all twelve to one worker.
   - answers:
       of: short
       status: 200

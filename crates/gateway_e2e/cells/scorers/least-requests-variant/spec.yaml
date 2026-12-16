@@ -1,6 +1,5 @@
-# The profile picks the worker with the fewest requests in flight through
-# the gateway, by the one stage written with its weight: alone, a weight
-# changes no order. A request carrying `x-pin: a` or `x-pin: b` is held to that
+# Requests in flight through the gateway, at weight two, outweigh sessions
+# in flight, at 1.5. A request carrying `x-pin: a` or `x-pin: b` is held to that
 # worker by the context it alone is labelled with: 65,536 or 32,768 tokens.
 apiVersion: smg.policy/v1
 view:
@@ -11,6 +10,7 @@ profiles:
     filter: [healthy]
     score:
       - least-requests: { weight: 2 }
+      - fewest-sessions: { weight: 1.5 }
     pick: best
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }

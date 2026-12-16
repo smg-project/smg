@@ -1,21 +1,34 @@
 shows: Under least-load with a KV-pressure weight of 0.5, a worker at 0.75 KV usage loses every request to one with a slightly longer queue.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   - name: b
 
 script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # At 2,000 tokens a second, `a` waits 0.5 s for its queue plus
   # 0.5 x 0.75 / 0.25, 2 s; `b` waits 1 s.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000, token_usage: 0.75 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 2000, token_usage: 0 } }
+  # The load limit's workers less its use, 2 - 2/128, holds once the engine
+  # has read both reports.
   - until:
-      report_read: { worker: a, running: 0, waiting: 1 }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 1 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.984375
   - send: { as: probe, count: 6 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   # At the default weight of 0.15, `a` would wait 0.95 s and win.
   - answers: { of: probe, status: 200, worker: { b: 6 } }
-  - received: { a: 0, b: 6 }
+  - received: { a: 1, b: 7 }

@@ -1,21 +1,34 @@
 shows: Under least-cost with the term load.running alone, the gateway sends every request to the worker that reports fewer running requests.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   - name: b
 
 script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
   # `a` runs one request against four on `b`, and is the worse in every
   # other field.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 6, token_usage: 0.9, num_waiting_uncached_tokens: 9000 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, token_usage: 0.1 } }
+  # The load limit's workers less its use, 2 - 5/128, holds once the engine
+  # has read both reports.
   - until:
-      report_read: { worker: a, running: 1, waiting: 6 }
-  - until:
-      report_read: { worker: b, running: 4, waiting: 0 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9609375
   - send: { as: probe, count: 6 }
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   # A queue, KV or waiting-token term would pick `b`.
   - answers: { of: probe, status: 200, worker: { a: 6 } }
-  - received: { a: 6, b: 0 }
+  - received: { a: 7, b: 1 }

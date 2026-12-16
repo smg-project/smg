@@ -2,13 +2,29 @@
 # `k / (1 - k)`, where `k` is a worker's share of its KV cache in use. A
 # mean prefill of one token keeps the credit the gateway gives its own
 # sends until the next report, at that mean, from moving the pick.
+# The setup binding's admission refuses nothing: its load limit shows the
+# queues the engine has read, and it rotates over the workers so each
+# takes one setup request.
 apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
 profiles:
   default:
     filter: [healthy]
     score:
       - least-load: { kv_pressure_weight: 0.5, mean_prefill_tokens: 1 }
     pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.queued }]
 bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
   - match: { model: "*" }
     profile: default

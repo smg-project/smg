@@ -1,5 +1,10 @@
 shows: Under kv-pressure at weight 50, affinity still wins the conflict with load until the KV gate opens, and load wins it after.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   - name: b
@@ -8,10 +13,20 @@ workers:
 # gateway's record of the prompts it sent. A request's head names its
 # conversation. A worker's KV usage is the `token_usage` it states.
 script:
-  # Three conversations start on `a`, the one worker not busy.
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
-      report_read: { worker: b, running: 1, waiting: 4 }
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # Three conversations start on `a`, the one worker not queueing. Each
+  # report raises its running count: the load limit's workers less its use,
+  # 2 - 3/128, holds once the engine has read both.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9765625
   - send:
       as: first
       count: 3
@@ -29,14 +44,15 @@ script:
               the cliff top to the bay, where a bus takes them back to the harbour. The
               group has twelve walkers, two of them new to long walks, and one dog. Plan
               the day hour by hour, and say where the group should rest.
-  # `a` is busy now and `b` idle. `a` uses 0.7 of its KV cache, `b` 0.1:
+  # `a` queues now and `b` does not. `a` uses 0.7 of its KV cache, `b` 0.1:
   # under the ceiling, affinity holds.
-  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.7 } }
-  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.1 } }
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.7 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0, token_usage: 0.1 } }
   - until:
-      report_read: { worker: a, running: 1, waiting: 4 }
-  - until:
-      report_read: { worker: b, running: 0, waiting: 0 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9453125
   - send:
       as: second
       count: 3
@@ -48,11 +64,13 @@ script:
           - *question
           - &answer { role: assistant, content: mock }
           - &next { role: user, content: "Which rest stop has shelter if it rains?" }
-  # `a` crosses the ceiling: affinity yields to load. The running count
-  # marks the new report.
-  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.9 } }
+  # `a` crosses the ceiling: affinity yields to load.
+  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000, token_usage: 0.9 } }
   - until:
-      report_read: { worker: a, running: 2, waiting: 4 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.9296875
   - send:
       as: third
       count: 3
@@ -62,10 +80,11 @@ script:
         messages: [*head, *question, *answer, *next, *answer, { role: user, content: "How long is the walk to the bay?" }]
 
 expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers: { of: first, status: 200, worker: { a: 3 } }
   # Least load alone would send these to `b`, and so would a stage of
   # weight 50 that ordered the workers by their KV usage.
   - answers: { of: second, status: 200, worker: { a: 3 } }
   # Affinity that held past the gate would send these to `a`.
   - answers: { of: third, status: 200, worker: { b: 3 } }
-  - received: { a: 6, b: 3 }
+  - received: { a: 7, b: 4 }
