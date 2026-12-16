@@ -915,10 +915,13 @@ impl Router {
     /// keys as one entry per line (blank and `#` lines skipped), through the
     /// gateway's readers and entry parsers. A value and a file for one key
     /// are refused as given twice: ranking them would honour a stale secret
-    /// in silence. A refusal names the keywords, or the file's setting and
-    /// its path, never a value. The control-plane entries join the auth
-    /// config the launcher built, or one with its defaults when it built
-    /// none.
+    /// in silence. The shared key alone may come beside its file when the
+    /// file holds it: a launcher that checked the key it read starts the
+    /// gateway with that key, and the file stays the reload's source; a file
+    /// that changed since is refused by its path. A refusal names the
+    /// keywords, or the file's setting and its path, never a value. The
+    /// control-plane entries join the auth config the launcher built, or one
+    /// with its defaults when it built none.
     fn read_key_files(
         api_key: Option<String>,
         api_key_file: Option<&str>,
@@ -934,12 +937,18 @@ impl Router {
         let given_twice =
             |value: &str, file: &str| format!("{value} and {file} are both given; give one source");
         let api_key = match (api_key, api_key_file) {
-            (Some(_), Some(_)) => return Err(given_twice("api_key", "api_key_file")),
-            (None, Some(path)) => Some(
-                API_KEY_FILE
+            (value, Some(path)) => {
+                let read = API_KEY_FILE
                     .value(std::path::Path::new(path))
-                    .map_err(|error| error.to_string())?,
-            ),
+                    .map_err(|error| error.to_string())?;
+                if value.is_some_and(|value| value != read) {
+                    return Err(format!(
+                        "api_key_file {path} no longer holds the api_key read from it; \
+                         check the file and start again"
+                    ));
+                }
+                Some(read)
+            }
             (value, None) => value,
         };
         let tenant_api_keys = match (tenant_api_keys.is_empty(), tenant_api_keys_file) {
@@ -3070,9 +3079,27 @@ mod tests {
         assert!(read.control_plane_auth.is_none());
     }
 
-    /// A value and a file for one key are refused as given twice; a file
-    /// the reader refuses, or a bad entry, is refused under the file's
-    /// setting and path; no refusal carries a key.
+    /// The shared key beside its file is taken when the file holds it.
+    #[test]
+    fn a_shared_key_beside_its_file_is_taken_when_the_file_holds_it() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let api_key = key_file(&dir, "api-key", "file-shared-key\n");
+        let read = Router::read_key_files(
+            Some("file-shared-key".to_string()),
+            Some(api_key.as_str()),
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .expect("the file holds the key");
+        assert_eq!(read.api_key.as_deref(), Some("file-shared-key"));
+    }
+
+    /// A value and a file for one key are refused as given twice (the
+    /// shared key, by its file's path, when they differ); a file the reader
+    /// refuses, or a bad entry, is refused under the file's setting and
+    /// path; no refusal carries a key.
     #[test]
     fn a_key_given_twice_or_a_bad_key_file_is_refused() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -3085,10 +3112,13 @@ mod tests {
             None,
             None,
         )
-        .expect_err("given twice");
+        .expect_err("the file holds another key");
         assert_eq!(
             err,
-            "api_key and api_key_file are both given; give one source"
+            format!(
+                "api_key_file {api_key} no longer holds the api_key read from it; \
+                 check the file and start again"
+            )
         );
         let err = Router::read_key_files(
             None,
