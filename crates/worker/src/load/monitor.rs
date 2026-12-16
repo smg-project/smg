@@ -2397,6 +2397,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut copied_pressure = 0;
+        let mut oldest_copied = received;
         let mut excluded = false;
         // A versioned writer must not count the same pushes twice. Keep
         // the previous decision across pruning so we can detect a change.
@@ -2437,11 +2438,19 @@ impl<G: Generation> WorkerMonitor<G> {
                         && !polled_row.is_placeholder
                         && sample.belongs_to(version)
                         && sample.pushed_sample_at.is_some_and(|at| {
-                            at.checked_add(PUSHED_ONE_WAY_MARGIN)
-                                .is_some_and(|end| end > pressure_cutoff)
+                            sample.last_pushed_at == Some(at)
+                                && at
+                                    .checked_add(PUSHED_ONE_WAY_MARGIN)
+                                    .is_some_and(|end| end > pressure_cutoff)
                         });
                     if keep_pressure {
                         copied_pressure += 1;
+                        // Dispatch credit and resident-token scoring must
+                        // use the same measurement as the request counts.
+                        polled_row.sampled_at = sample.pushed_sample_at;
+                        oldest_copied =
+                            oldest_copied.min(polled_row.sampled_at.unwrap_or(received));
+                        polled_row.num_resident_tokens = row.num_resident_tokens;
                         polled_row.num_running_reqs = row.num_running_reqs;
                         polled_row.num_waiting_reqs = row.num_waiting_reqs;
                         polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
@@ -2450,7 +2459,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         polled_row.active_token_usage = row.active_token_usage;
                     }
                     row.clone_from(polled_row);
-                    row.sampled_at = Some(received);
+                    row.sampled_at.get_or_insert(received);
                     // Replacing obsolete telemetry cannot erase a different
                     // width sampled after this poll started.
                     let racing = sample
@@ -2609,6 +2618,9 @@ impl<G: Generation> WorkerMonitor<G> {
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
+        }
+        if copied_pressure > 0 {
+            load.sampled_at = Some(load.sampled_at.unwrap_or(received).min(oldest_copied));
         }
         MergedPoll {
             pushed,

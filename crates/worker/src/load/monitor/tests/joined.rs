@@ -1151,42 +1151,52 @@ async fn a_poll_from_a_stopped_run_cannot_publish_before_or_after_restart() {
 }
 
 #[tokio::test]
-async fn rank_width_copied_pressure_is_not_a_second_writer_reading() {
-    let registry = Arc::new(WorkerRegistry::new());
-    let readings = Arc::new(CountedWriter::default());
-    let monitor = Arc::new(WorkerMonitor::new(
-        Arc::clone(&registry),
-        readings.clone(),
-        1,
-        false,
-        false,
-    ));
-    let w = overload_worker("http://writer-window:8000");
-    registry.register(Arc::clone(&w)).unwrap();
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    monitor.merge_poll(
-        &mut monitor.pushed_reports.lock(),
-        &mut [(
-            Arc::clone(&w),
-            Some(poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4)),
-        )],
-        (t, t),
-        Some((1, 1)),
-        &FxHashMap::default(),
-    );
-    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4).with_requests(1, 8), at(100));
-    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), at(1010));
-    let before = readings.0.load(Ordering::Relaxed);
-    let mut full = poll_with_slots(&[(0, 1000)], 1, 4);
-    full.loads[0].num_waiting_reqs = 8;
-    let mut engine = [(Arc::clone(&w), Some(full))];
-    monitor.merge_poll(
-        &mut monitor.pushed_reports.lock(),
-        &mut engine,
-        (at(1000), at(1005)),
-        Some((1, 1)),
-        &FxHashMap::default(),
-    );
-    assert_eq!(readings.0.load(Ordering::Relaxed), before);
+async fn rank_width_copied_pressure_only_revotes_for_a_new_veto() {
+    for crossing in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let readings = Arc::new(CountedWriter::default());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            readings.clone(),
+            1,
+            false,
+            false,
+        ));
+        let w = overload_worker("http://writer-window:8000");
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        monitor.merge_poll(
+            &mut monitor.pushed_reports.lock(),
+            &mut [(
+                Arc::clone(&w),
+                Some(poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4)),
+            )],
+            (t, t),
+            Some((1, 1)),
+            &FxHashMap::default(),
+        );
+        if crossing {
+            monitor.apply_pushed_load(&w, 1, &pushed(0).token_usage(0.0), at(100));
+            monitor.apply_pushed_load(&w, 0, &pushed(1).token_usage(0.9), at(1010));
+        } else {
+            monitor.apply_pushed_load(&w, 0, &rank_push(2, 4).with_requests(1, 8), at(100));
+            monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), at(1010));
+        }
+        let before = readings.0.load(Ordering::Relaxed);
+        let mut full = poll_with_slots(&[(0, 1000)], 1, 4);
+        full.loads[0].num_waiting_reqs = 8;
+        let mut engine = [(Arc::clone(&w), Some(full))];
+        monitor.merge_poll(
+            &mut monitor.pushed_reports.lock(),
+            &mut engine,
+            (at(1000), at(1005)),
+            Some((1, 1)),
+            &FxHashMap::default(),
+        );
+        assert_eq!(
+            readings.0.load(Ordering::Relaxed),
+            before + u64::from(crossing)
+        );
+    }
 }
