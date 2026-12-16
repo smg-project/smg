@@ -1103,6 +1103,19 @@ publish_plan() { # <version> <ref>: the plan for v<version> as read at <ref> (th
     say "$((n += 1)). gRPC Python packages (PyPI: smg-grpc-proto==${proto:-?}$(registry_mark "$marks" smg-grpc-proto PyPI), smg-grpc-servicer==${servicer:-?}$(registry_mark "$marks" smg-grpc-servicer PyPI); versions already on PyPI are skipped)"
     say "   gh workflow run release-grpc.yml --ref $tagname"
   fi
+  # A release line cut before the Go modules were removed still carries release-go.yml, and its plan keeps the Go items.
+  if git cat-file -e "$ref:.github/workflows/release-go.yml" 2>/dev/null; then
+    say "$((n += 1)). Go module tag (crates/grpc_client/go/v$version)"
+    say "   gh workflow run release-go.yml --ref $tagname -f version=$version"
+    # The bindings module resolves through its tag only where its go.mod declares the path it lives at; at an older ref the
+    # tag would name a go.mod that go get refuses, so the plan prints the item only where it holds.
+    if [ "$(git show "$ref:bindings/golang/go.mod" 2>/dev/null | sed -n 's/^module //p')" = github.com/smg-project/smg/bindings/golang ]; then
+      say "$((n += 1)). Go bindings module tag (bindings/golang/v$version at the release commit; by hand until release-go.yml pushes it)"
+      say "   git tag bindings/golang/v$version $tagname^{commit} && git push $REMOTE refs/tags/bindings/golang/v$version"
+    else
+      say "   (no Go bindings module tag: bindings/golang/go.mod at $ref does not declare github.com/smg-project/smg/bindings/golang, so a tag there would not resolve)"
+    fi
+  fi
   say "$((n += 1)). The GitHub release: release.sh notes $version > notes.md, then the gh release create line it prints."
   say ""
   say "Watch a dispatch: gh run list --workflow <file> --branch $tagname"
