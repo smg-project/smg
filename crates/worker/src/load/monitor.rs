@@ -1057,7 +1057,7 @@ impl PushedFile {
     /// Update the lower bound for admission without certifying pushed reports.
     fn refresh_rank_count(&mut self) {
         let (rows, pinned) = (self.report.loads.len(), self.pusher.dp_rank().is_some());
-        let (mut observed, mut common, mut all_ok, mut blocked) = (0, None, rows > 0, false);
+        let (mut observed, mut common, mut all_ok) = (0, None, rows > 0);
         let mut advertised = 0;
         for s in &self.samples {
             advertised = advertised.max(s.advertised_width());
@@ -1066,8 +1066,7 @@ impl PushedFile {
                 RowWidth::Verified { count, .. } => {
                     all_ok &= common.replace(count).is_none_or(|p| p == count);
                 }
-                RowWidth::Unknown(_) => all_ok = false,
-                RowWidth::Unverified(_) => (all_ok, blocked) = (false, true),
+                RowWidth::Unknown(_) | RowWidth::Unverified(_) => all_ok = false,
             }
         }
         let unanimous = all_ok && common == Some(rows);
@@ -1119,16 +1118,14 @@ impl PushedFile {
         let floor = w.coverage.floor().max(observed).max(polled_w.unwrap_or(0));
         let count = rows.max(if pinned { 1 } else { floor });
         self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
-        let ok = rows > 0
+        if unanimous
+            && !pinned
             && w.conflict.is_none()
-            && !blocked
             && (!different_members || w.polled_mask == 0)
             && rows == count
-            && common.map_or_else(
-                || polled_w.or_else(|| declared_dp_ranks(&self.pusher)) == Some(rows),
-                |_| unanimous && polled_w.is_none_or(|w| w == rows),
-            );
-        if ok && unanimous && !pinned && self.samples.iter().all(|s| s.pushed_sample_at.is_some()) {
+            && polled_w.is_none_or(|p| p == rows)
+            && self.samples.iter().all(|s| s.pushed_sample_at.is_some())
+        {
             self.width.confirmed_mask = rank_mask(&self.report);
             self.width.omitted_mask = 0;
         }
@@ -1262,7 +1259,8 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// A retired receipt left the live reading intact pending confirmation.
+    /// A retired or out-of-order push left the live reading intact.
+    /// Keep unpinned capacity partial until a fresh push or poll confirms it.
     rejected: bool,
     width: RowWidth,
 }
@@ -1761,23 +1759,23 @@ impl<G: Generation> WorkerMonitor<G> {
         let slot = report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
-        // A delayed cold report proves stream liveness, but cannot
-        // overwrite a newer measurement or vote to clear its veto.
-        let old_placeholder = record.dp_rank_count() == Some(0)
-            && slot.is_ok_and(|i| {
-                let sample = &file.samples[i];
-                sample.belongs_to(version)
-                    && report.loads[i]
-                        .sampled_at
-                        .max(sample.last_pushed_at)
-                        .is_some_and(|latest| sampled_at < latest)
-            });
-        let keep_live = old_placeholder
+        // Out-of-order pushes prove liveness but cannot replace a newer
+        // push or vote down its veto. A cold placeholder must also postdate
+        // a live poll row, whose timestamp is the poll's receipt time.
+        let superseded = slot.is_ok_and(|i| {
+            let sample = &file.samples[i];
+            let latest = if record.dp_rank_count() == Some(0) {
+                report.loads[i].sampled_at.max(sample.last_pushed_at)
+            } else {
+                sample.last_pushed_at
+            };
+            sample.belongs_to(version) && latest.is_some_and(|at| sampled_at < at)
+        });
+        let keep_live = superseded
             || retired
                 && slot.is_ok_and(|i| {
                     let sample = &file.samples[i];
                     sample.counts_for_verdict(version)
-                        && !report.loads[i].is_placeholder
                         && sample
                             .pushed_sample_at
                             .is_none_or(|at| !file.width.retired(dp_rank, at))
@@ -1797,24 +1795,42 @@ impl<G: Generation> WorkerMonitor<G> {
                 at
             }
         };
+        let pinned = worker.dp_rank().is_some();
+        let stated = record.dp_rank_count().map(|n| {
+            if pinned {
+                usize::from(n > 0)
+            } else {
+                n as usize
+            }
+        });
+        // Discarding an older measurement must not lose independent
+        // evidence about width sampled after a poll began.
+        if !retired {
+            let s = &mut file.samples[at];
+            if let Some(n) = stated.filter(|&n| n > 0) {
+                // A late smaller width must not redate the inherited floor.
+                if s.explicit_width
+                    .is_none_or(|(old, at)| (sampled_at, n) >= (at, old))
+                {
+                    s.explicit_width = Some((n, sampled_at));
+                }
+            }
+        }
         if keep_live {
             // The stream is alive, but this receipt cannot replace a
             // current row, redate it, or clear its overload veto.
             let sample = &mut file.samples[at];
             sample.rejected = true;
-            sample.width = RowWidth::Unverified(sample.width.pushed_floor());
+            let floor = sample.width.pushed_floor();
+            sample.width = RowWidth::Unverified(if retired {
+                floor
+            } else {
+                floor.max(stated.unwrap_or(0))
+            });
         } else if let Some(s) = file.samples.get_mut(at) {
-            let pinned = worker.dp_rank().is_some();
             let stale = retired
                 || file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
-            let stated = record.dp_rank_count().map(|n| {
-                if pinned {
-                    usize::from(n > 0)
-                } else {
-                    n as usize
-                }
-            });
             let prev = if pinned { 0 } else { s.width.pushed_floor() };
             // A shrink racing a contradictory poll cannot retire a wider
             // bound until its sample clears the same margin as a new set.
@@ -1838,14 +1854,6 @@ impl<G: Generation> WorkerMonitor<G> {
             if !stale && !racing_shrink {
                 s.advertised = stated.filter(|&n| n > 0).map(|n| (n, sampled_at));
             }
-            if let Some(n) = stated.filter(|&n| n > 0) {
-                // A late smaller width must not redate the inherited floor.
-                if s.explicit_width
-                    .is_none_or(|(old, at)| (sampled_at, n) >= (at, old))
-                {
-                    s.explicit_width = Some((n, sampled_at));
-                }
-            }
             let row = &mut report.loads[at];
             row.is_placeholder = stated == Some(0);
             s.date(row, (sampled_at, received_at), version, width);
@@ -1859,7 +1867,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            if retired || old_placeholder {
+            if retired || superseded {
                 classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
                 let reading = if worker.metadata().overload.is_enabled() {
@@ -2251,7 +2259,9 @@ impl<G: Generation> WorkerMonitor<G> {
             // Prefer a current poll row over an older membership's reading.
             let obsolete = !stale
                 && slot.is_some_and(|i| {
-                    (row.is_placeholder && !load.loads[i].is_placeholder)
+                    (row.is_placeholder
+                        && !load.loads[i].is_placeholder
+                        && sample.pushed_sample_at.is_none_or(|at| at < received))
                         || sample.pushed_sample_at.is_some_and(|at| {
                             anchor.retired(*rank, at)
                                 || (at < asked && (remapped || added & rank_bit(*rank) != 0))
