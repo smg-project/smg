@@ -67,6 +67,16 @@ pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
 /// The reference processor's default grid pinpoints, `[[336, 672], [672, 336],
 /// [672, 672], [1008, 336], [336, 1008]]` as `[height, width]`, here as
+/// Maximum batch pixel count written directly from `LlavaTransforms::table`
+/// for `bfloat16` (above this, converting the 768-entry stack table once in a
+/// vectorizable loop beats per-pixel scalar rounding).
+const DIRECT_BF16_MAX_PIXELS: usize = 64;
+
+/// Maximum batch pixel count written directly from `LlavaTransforms::table`
+/// for `float16`: at 256 pixels (768 channels) or fewer, per-pixel conversion
+/// does no more conversions than populating a 768-entry stack table.
+const DIRECT_F16_MAX_PIXELS: usize = 256;
+
 /// `(width, height)` in the same order: an image that fits several pinpoints
 /// with the same effective and wasted resolution takes the first of them.
 const DEFAULT_GRID_PINPOINTS: [(u32, u32); 5] =
@@ -634,12 +644,7 @@ impl LlavaProcessor {
                 return self.finish_wire(wire, dtype, shape, feature_token_counts, item_sizes);
             }
         }
-        let Some(writer) = WireWriter::of_table(&self.transforms.table, dtype) else {
-            return Err(TransformError::ShapeError(format!(
-                "unsupported LLaVA wire dtype {dtype}"
-            )));
-        };
-        self.write_wire_images_by_table(images, first, (w, h), &mut wire, image_bytes, &writer)?;
+        self.write_wire_images_by_table(images, first, (w, h), &mut wire, image_bytes, dtype)?;
         self.finish_wire(wire, dtype, shape, feature_token_counts, item_sizes)
     }
 
@@ -712,17 +717,17 @@ impl LlavaProcessor {
         Ok(())
     }
 
-    /// Writes each image's `[3, h, w]` planes into `wire` in one pass over its
-    /// RGB bytes through `writer`.
+    /// Writes each image's `[3, h, w]` planes directly from
+    /// `self.transforms.table` without building a converted `WireWriter` table.
     #[inline(never)]
-    fn write_wire_images_by_table(
+    fn write_wire_images_direct(
         &self,
         images: &[&DynamicImage],
         first: Cow<'_, DynamicImage>,
         (w, h): (u32, u32),
         wire: &mut [u8],
         image_bytes: usize,
-        writer: &WireWriter,
+        dtype: EncoderDtype,
     ) -> Result<(), TransformError> {
         let mut first = Some(first);
         let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
@@ -742,7 +747,73 @@ impl LlavaProcessor {
                 if let Some(slot) = slots.next() {
                     let (_, _, raw) = rgb_bytes(&prepared);
                     let (rgb, _) = raw.as_chunks::<3>();
-                    writer.write_planes(slot, rgb);
+                    if !WireWriter::write_planes_from_table(
+                        slot,
+                        rgb,
+                        &self.transforms.table,
+                        dtype,
+                    ) {
+                        return Err(TransformError::ShapeError(format!(
+                            "unsupported LLaVA wire dtype {dtype}"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes each image's `[3, h, w]` planes into `wire` in one pass over its
+    /// RGB bytes. `Float32` and small `bfloat16`/`float16` batches convert per
+    /// pixel directly from `self.transforms.table`; larger 16-bit batches
+    /// populate a 1,536-byte stack table once with no heap allocation.
+    #[inline(never)]
+    fn write_wire_images_by_table(
+        &self,
+        images: &[&DynamicImage],
+        first: Cow<'_, DynamicImage>,
+        (w, h): (u32, u32),
+        wire: &mut [u8],
+        image_bytes: usize,
+        dtype: EncoderDtype,
+    ) -> Result<(), TransformError> {
+        let total_pixels = images
+            .len()
+            .saturating_mul(w as usize)
+            .saturating_mul(h as usize);
+        let direct = match dtype {
+            EncoderDtype::Float32 => true,
+            EncoderDtype::BFloat16 => total_pixels <= DIRECT_BF16_MAX_PIXELS,
+            EncoderDtype::Float16 => total_pixels <= DIRECT_F16_MAX_PIXELS,
+            EncoderDtype::Uint8 => false,
+        };
+        if direct {
+            return self.write_wire_images_direct(images, first, (w, h), wire, image_bytes, dtype);
+        }
+        let Some(tables) = WireWriter::u16_table(&self.transforms.table, dtype) else {
+            return Err(TransformError::ShapeError(format!(
+                "unsupported LLaVA wire dtype {dtype}"
+            )));
+        };
+        let mut first = Some(first);
+        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+        for image in images {
+            let prepared = match first.take() {
+                Some(prepared) => prepared,
+                None => self.prepared_image(image)?,
+            };
+            let (pw, ph) = prepared.dimensions();
+            if (pw, ph) != (w, h) {
+                return Err(TransformError::InvalidShape {
+                    expected: format!("[3, {h}, {w}]"),
+                    actual: vec![3, ph as usize, pw as usize],
+                });
+            }
+            if image_bytes > 0 {
+                if let Some(slot) = slots.next() {
+                    let (_, _, raw) = rgb_bytes(&prepared);
+                    let (rgb, _) = raw.as_chunks::<3>();
+                    WireWriter::write_u16_planes(slot, rgb, &tables);
                 }
             }
         }

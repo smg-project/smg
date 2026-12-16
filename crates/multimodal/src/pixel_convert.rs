@@ -113,6 +113,18 @@ pub(crate) fn write_f32(
 /// image for the one-pass writers (the patch layout and the normalization
 /// together): the vector formula where it reproduces the tables, the tables
 /// otherwise. `None` for the `uint8` wire, which has nothing to convert.
+/// Converts one 256-entry `f32` channel table into little-endian `bfloat16`
+/// bytes, vectorized on x86-64 AVX2.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn write_bf16_table_channel(dst: &mut [[u8; 2]; 256], src: &[f32; 256]) {
+    for (d, &v) in dst.iter_mut().zip(src) {
+        *d = f32_to_bf16_bits(v).to_le_bytes();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
@@ -247,28 +259,72 @@ impl WireWriter {
         }
     }
 
+    /// Converts an `f32` channel `table` into a stack-resident little-endian
+    /// 16-bit wire table for `BFloat16` or `Float16`, avoiding heap
+    /// allocation. Returns `None` for any other dtype.
+    pub(crate) fn u16_table(
+        table: &[[f32; 256]; 3],
+        dtype: EncoderDtype,
+    ) -> Option<[[[u8; 2]; 256]; 3]> {
+        let mut out = [[[0u8; 2]; 256]; 3];
+        match dtype {
+            EncoderDtype::BFloat16 => {
+                for (dst_ch, src_ch) in out.iter_mut().zip(table) {
+                    write_bf16_table_channel(dst_ch, src_ch);
+                }
+            }
+            EncoderDtype::Float16 => {
+                for (dst_ch, src_ch) in out.iter_mut().zip(table) {
+                    for (d, &v) in dst_ch.iter_mut().zip(src_ch) {
+                        *d = f32_to_f16_bits(v).to_le_bytes();
+                    }
+                }
+            }
+            EncoderDtype::Float32 | EncoderDtype::Uint8 => return None,
+        }
+        Some(out)
+    }
+
     /// Writes all three channels of interleaved RGB `pixels` as three
-    /// contiguous planes into `dst` (`3 * pixels.len() * self.element_size()`
-    /// bytes) in a single pass over `pixels`, through the tables.
-    pub(crate) fn write_planes(&self, dst: &mut [u8], pixels: &[[u8; 3]]) {
-        let plane_bytes = pixels.len() * self.element_size();
+    /// contiguous 16-bit planes into `dst` through `tables`.
+    pub(crate) fn write_u16_planes(
+        dst: &mut [u8],
+        pixels: &[[u8; 3]],
+        tables: &[[[u8; 2]; 256]; 3],
+    ) {
+        let plane_bytes = pixels.len() * 2;
         debug_assert_eq!(dst.len(), 3 * plane_bytes);
         let (r_dst, rest) = dst.split_at_mut(plane_bytes);
         let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
-        match self {
-            Self::Half { tables, .. } => {
-                let [red, green, blue] = &**tables;
-                let (r_words, _) = r_dst.as_chunks_mut::<2>();
-                let (g_words, _) = g_dst.as_chunks_mut::<2>();
-                let (b_words, _) = b_dst.as_chunks_mut::<2>();
-                for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
-                    *r = red[usize::from(pixel[0])].to_le_bytes();
-                    *g = green[usize::from(pixel[1])].to_le_bytes();
-                    *b = blue[usize::from(pixel[2])].to_le_bytes();
-                }
-            }
-            Self::Single { tables, .. } => {
-                let [red, green, blue] = &**tables;
+        let [red, green, blue] = tables;
+        let (r_words, _) = r_dst.as_chunks_mut::<2>();
+        let (g_words, _) = g_dst.as_chunks_mut::<2>();
+        let (b_words, _) = b_dst.as_chunks_mut::<2>();
+        for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
+            *r = red[usize::from(pixel[0])];
+            *g = green[usize::from(pixel[1])];
+            *b = blue[usize::from(pixel[2])];
+        }
+    }
+
+    /// Writes all three channels of interleaved RGB `pixels` as three
+    /// contiguous planes into `dst` directly from an `f32` channel `table`,
+    /// converting each pixel into `dtype` without allocating or populating a
+    /// 768-entry wire table. Returns `false` for `uint8`.
+    pub(crate) fn write_planes_from_table(
+        dst: &mut [u8],
+        pixels: &[[u8; 3]],
+        table: &[[f32; 256]; 3],
+        dtype: EncoderDtype,
+    ) -> bool {
+        let plane_bytes = pixels.len() * dtype.element_size();
+        debug_assert_eq!(dst.len(), 3 * plane_bytes);
+        let [red, green, blue] = table;
+        let (r_dst, rest) = dst.split_at_mut(plane_bytes);
+        let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
+        match dtype {
+            EncoderDtype::Uint8 => return false,
+            EncoderDtype::Float32 => {
                 let (r_words, _) = r_dst.as_chunks_mut::<4>();
                 let (g_words, _) = g_dst.as_chunks_mut::<4>();
                 let (b_words, _) = b_dst.as_chunks_mut::<4>();
@@ -278,7 +334,28 @@ impl WireWriter {
                     *b = blue[usize::from(pixel[2])].to_le_bytes();
                 }
             }
+            EncoderDtype::BFloat16 => {
+                let (r_words, _) = r_dst.as_chunks_mut::<2>();
+                let (g_words, _) = g_dst.as_chunks_mut::<2>();
+                let (b_words, _) = b_dst.as_chunks_mut::<2>();
+                for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
+                    *r = f32_to_bf16_bits(red[usize::from(pixel[0])]).to_le_bytes();
+                    *g = f32_to_bf16_bits(green[usize::from(pixel[1])]).to_le_bytes();
+                    *b = f32_to_bf16_bits(blue[usize::from(pixel[2])]).to_le_bytes();
+                }
+            }
+            EncoderDtype::Float16 => {
+                let (r_words, _) = r_dst.as_chunks_mut::<2>();
+                let (g_words, _) = g_dst.as_chunks_mut::<2>();
+                let (b_words, _) = b_dst.as_chunks_mut::<2>();
+                for (((pixel, r), g), b) in pixels.iter().zip(r_words).zip(g_words).zip(b_words) {
+                    *r = f32_to_f16_bits(red[usize::from(pixel[0])]).to_le_bytes();
+                    *g = f32_to_f16_bits(green[usize::from(pixel[1])]).to_le_bytes();
+                    *b = f32_to_f16_bits(blue[usize::from(pixel[2])]).to_le_bytes();
+                }
+            }
         }
+        true
     }
 
     /// [`Self::new`] for a caller that wants [`Self::write_patches`] alone:
