@@ -836,32 +836,55 @@ pub(crate) mod tests {
         traits::{AppendedStep, DecodeStep, Decoder, Encoder, Encoding, SpecialTokens, Tokenizer},
     };
 
-    /// A delegating wrapper that forwards every `Encoder`, `Decoder`
-    /// (including `sequence_decoder`), and `Tokenizer` method while returning
-    /// itself from `as_any`, hiding the wrapped tokenizer from downcasts.
-    struct ForwardingTokenizer(Arc<dyn Tokenizer>);
+    /// A delegating wrapper that forwards every `Encoder`, `Decoder`, and
+    /// `Tokenizer` method while returning itself from `as_any`, hiding the
+    /// wrapped tokenizer from downcasts. Setting `forward_sequence_decoder` to
+    /// `false` returns `None` from `sequence_decoder` and
+    /// `incremental_decoder`, forcing `Sequence` and `StopSequenceDecoder`
+    /// onto the window step while still exercising `TokenTextTable`'s window
+    /// shortcuts.
+    pub(crate) struct ForwardingTokenizer {
+        inner: Arc<dyn Tokenizer>,
+        forward_sequence_decoder: bool,
+    }
+
+    impl ForwardingTokenizer {
+        fn forwarding(inner: Arc<dyn Tokenizer>) -> Arc<dyn Tokenizer> {
+            Arc::new(Self {
+                inner,
+                forward_sequence_decoder: true,
+            })
+        }
+
+        pub(crate) fn window_only(inner: Arc<dyn Tokenizer>) -> Arc<dyn Tokenizer> {
+            Arc::new(Self {
+                inner,
+                forward_sequence_decoder: false,
+            })
+        }
+    }
 
     impl Encoder for ForwardingTokenizer {
         fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
-            self.0.encode(input, add_special_tokens)
+            self.inner.encode(input, add_special_tokens)
         }
 
         fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
-            self.0.encode_batch(inputs, add_special_tokens)
+            self.inner.encode_batch(inputs, add_special_tokens)
         }
     }
 
     impl Decoder for ForwardingTokenizer {
         fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
-            self.0.decode(token_ids, skip_special_tokens)
+            self.inner.decode(token_ids, skip_special_tokens)
         }
 
         fn uses_byte_fallback(&self) -> bool {
-            self.0.uses_byte_fallback()
+            self.inner.uses_byte_fallback()
         }
 
         fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
-            self.0.token_bytes(token_id)
+            self.inner.token_bytes(token_id)
         }
 
         fn finish_decode(
@@ -871,7 +894,7 @@ pub(crate) mod tests {
             prefix_index: &mut usize,
             skip_special_tokens: bool,
         ) -> Result<DecodeStep> {
-            self.0
+            self.inner
                 .finish_decode(ids, prefix, prefix_index, skip_special_tokens)
         }
 
@@ -882,7 +905,7 @@ pub(crate) mod tests {
             prefix_index: &mut usize,
             skip_special_tokens: bool,
         ) -> Result<DecodeStep> {
-            self.0
+            self.inner
                 .finish_unseeded_decode(ids, prefix, prefix_index, skip_special_tokens)
         }
 
@@ -894,7 +917,7 @@ pub(crate) mod tests {
             prefix_index: &mut usize,
             skip_special_tokens: bool,
         ) -> Result<Option<String>> {
-            self.0
+            self.inner
                 .decode_step(token_id, ids, prefix, prefix_index, skip_special_tokens)
         }
 
@@ -906,7 +929,7 @@ pub(crate) mod tests {
             prefix_index: &mut usize,
             skip_special_tokens: bool,
         ) -> Result<Option<String>> {
-            self.0
+            self.inner
                 .decode_step_eager(token_id, ids, prefix, prefix_index, skip_special_tokens)
         }
 
@@ -919,7 +942,7 @@ pub(crate) mod tests {
             skip_special_tokens: bool,
             eager: bool,
         ) -> Result<DecodeStep> {
-            self.0.decode_step_reporting(
+            self.inner.decode_step_reporting(
                 token_id,
                 ids,
                 prefix,
@@ -939,7 +962,7 @@ pub(crate) mod tests {
             eager: bool,
             out: &mut String,
         ) -> Result<AppendedStep> {
-            self.0.decode_step_into(
+            self.inner.decode_step_into(
                 token_id,
                 ids,
                 prefix,
@@ -954,32 +977,40 @@ pub(crate) mod tests {
             &self,
             skip_special_tokens: bool,
         ) -> Option<Box<dyn IncrementalDecoder>> {
-            self.0.incremental_decoder(skip_special_tokens)
+            if self.forward_sequence_decoder {
+                self.inner.incremental_decoder(skip_special_tokens)
+            } else {
+                None
+            }
         }
 
         fn sequence_decoder(
             &self,
             skip_special_tokens: bool,
         ) -> Option<Box<dyn IncrementalDecoder>> {
-            self.0.sequence_decoder(skip_special_tokens)
+            if self.forward_sequence_decoder {
+                self.inner.sequence_decoder(skip_special_tokens)
+            } else {
+                None
+            }
         }
     }
 
     impl Tokenizer for ForwardingTokenizer {
         fn vocab_size(&self) -> usize {
-            self.0.vocab_size()
+            self.inner.vocab_size()
         }
 
         fn get_special_tokens(&self) -> &SpecialTokens {
-            self.0.get_special_tokens()
+            self.inner.get_special_tokens()
         }
 
         fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
-            self.0.token_to_id(token)
+            self.inner.token_to_id(token)
         }
 
         fn id_to_token(&self, id: TokenIdType) -> Option<String> {
-            self.0.id_to_token(id)
+            self.inner.id_to_token(id)
         }
 
         fn as_any(&self) -> &dyn std::any::Any {
@@ -1189,6 +1220,7 @@ pub(crate) mod tests {
             let vocabulary = tokenizer.get_vocab_size(true) as u32;
             let smg: Arc<dyn Tokenizer> =
                 Arc::new(HuggingFaceTokenizer::from_tokenizer(tokenizer.clone()));
+            let windowed = ForwardingTokenizer::window_only(Arc::clone(&smg));
             let mut state = 0x1234_5678_9ABC_DEF1u64;
             for round in 0..1_500 {
                 let ids = random_ids(&mut state, round % 13, vocabulary);
@@ -1211,18 +1243,21 @@ pub(crate) mod tests {
                             .unwrap_or_default()
                         })
                         .collect();
-                    let mut sequence = Sequence::new_with_options(Arc::clone(&smg), skip);
-                    let got: Vec<String> = ids
-                        .iter()
-                        .map(|&id| sequence.append_token(id).expect("step"))
-                        .collect();
-                    assert_eq!(got, want, "{name}: ids {ids:?} skip {skip}");
-                    let tail = sequence.finish().expect("finish");
-                    assert_eq!(
-                        got.concat() + &tail,
-                        tokenizer.decode(&ids, skip).expect("decode"),
-                        "{name}: ids {ids:?} skip {skip}: the stream and the end add up to the decode"
-                    );
+                    let want_full = tokenizer.decode(&ids, skip).expect("decode");
+                    for (road, tok) in [("direct", &smg), ("window", &windowed)] {
+                        let mut sequence = Sequence::new_with_options(Arc::clone(tok), skip);
+                        let got: Vec<String> = ids
+                            .iter()
+                            .map(|&id| sequence.append_token(id).expect("step"))
+                            .collect();
+                        assert_eq!(got, want, "{name} ({road}): ids {ids:?} skip {skip}");
+                        let tail = sequence.finish().expect("finish");
+                        assert_eq!(
+                            got.concat() + &tail,
+                            want_full,
+                            "{name} ({road}): ids {ids:?} skip {skip}: the stream and the end add up to the decode"
+                        );
+                    }
                 }
             }
         }
@@ -1555,7 +1590,7 @@ pub(crate) mod tests {
                 Arc::clone(&cached),
                 CacheConfig::default(),
             ));
-            let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+            let forwarded = ForwardingTokenizer::forwarding(Arc::clone(&smg));
 
             for &seed in seeds {
                 for &ids in sequences {
@@ -1719,7 +1754,7 @@ pub(crate) mod tests {
             Arc::clone(&cached),
             CacheConfig::default(),
         ));
-        let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+        let forwarded = ForwardingTokenizer::forwarding(Arc::clone(&smg));
         assert!(forwarded
             .as_any()
             .downcast_ref::<HuggingFaceTokenizer>()
@@ -1780,7 +1815,7 @@ pub(crate) mod tests {
             Arc::clone(&cached),
             CacheConfig::default(),
         ));
-        let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+        let forwarded = ForwardingTokenizer::forwarding(Arc::clone(&smg));
 
         for skip in [false, true] {
             for (wrap, tok) in [
@@ -2622,7 +2657,8 @@ pub(crate) mod tests {
             ("\u{2581}", true),
         ] {
             let hf = rich_wordpiece(prefix, cleanup);
-            let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+            let smg: Arc<dyn Tokenizer> =
+                Arc::new(HuggingFaceTokenizer::from_tokenizer(hf.clone()));
             let cached: Arc<dyn Tokenizer> = Arc::new(CachedTokenizer::new(
                 Arc::clone(&smg),
                 CacheConfig::default(),
@@ -2631,7 +2667,7 @@ pub(crate) mod tests {
                 Arc::clone(&cached),
                 CacheConfig::default(),
             ));
-            let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+            let forwarded = ForwardingTokenizer::forwarding(Arc::clone(&smg));
             assert!(smg.incremental_decoder(false).is_none());
             assert!(smg.sequence_decoder(false).is_some());
             assert!(cached.sequence_decoder(true).is_some());
@@ -2675,6 +2711,18 @@ pub(crate) mod tests {
                                 got_tail, want_tail,
                                 "{wrap} finish prefix={prefix:?} cleanup={cleanup} seed={seed:?} ids={ids:?} skip={skip}"
                             );
+                            if seed.is_empty() {
+                                let whole: String = got_steps
+                                    .iter()
+                                    .map(|(_, text)| text.as_str())
+                                    .collect::<String>()
+                                    + &got_tail;
+                                assert_eq!(
+                                    whole,
+                                    hf.decode(ids, skip).expect("hf decode"),
+                                    "{wrap} hf.decode prefix={prefix:?} cleanup={cleanup} ids={ids:?} skip={skip}"
+                                );
+                            }
 
                             // Reuse after `finish` without calling `clear` starts fresh.
                             let mut reused_steps = Vec::with_capacity(ids.len());
@@ -2759,7 +2807,7 @@ pub(crate) mod tests {
             Arc::clone(&cached),
             CacheConfig::default(),
         ));
-        let forwarded: Arc<dyn Tokenizer> = Arc::new(ForwardingTokenizer(Arc::clone(&smg)));
+        let forwarded = ForwardingTokenizer::forwarding(Arc::clone(&smg));
         assert!(forwarded
             .as_any()
             .downcast_ref::<HuggingFaceTokenizer>()
