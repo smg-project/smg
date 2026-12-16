@@ -546,6 +546,19 @@ pub trait LoadConsumer: Send + Sync {
     }
 }
 
+/// A partial merge can require a follow-up even when the next push
+/// no longer conflicts with the other rows on file.
+#[derive(Default)]
+enum Confirmation {
+    #[default]
+    Idle,
+    Required,
+    Waiting {
+        since: Instant,
+        oldest: Instant,
+    },
+}
+
 /// Only the registered worker can start a file, including while `Pending`.
 /// A replacement at the same URL starts its own file and queue entry.
 struct PushedFile {
@@ -561,9 +574,7 @@ struct PushedFile {
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
-    /// Time of the last deferral and the oldest sample it waited for.
-    /// A later advertisement alone cannot cancel a pending confirmation.
-    deferred_poll: Option<(Instant, Instant)>,
+    confirmation: Confirmation,
 }
 
 /// Static width for this endpoint. A frontend may serve only part of a vLLM cluster.
@@ -665,22 +676,29 @@ impl WidthAnchor {
             if w.mask != 0 || w.attested.is_some() || w.polled > 1 || w.complete {
                 self.note_floor(asked, received);
             }
-            if w.attested
-                .is_some_and(|n| self.coverage.observed.count_ones() as usize > n)
+            if let Some(limit) = w
+                .attested
+                .filter(|&n| self.coverage.observed.count_ones() as usize > n)
             {
                 // Retiring an omitted rank cannot validate a contradictory
                 // shrink. Restore only independent evidence, not push bounds.
                 self.coverage.expected = self.coverage.expected.max(previous.expected);
-                // A second contradiction can be the first with a known
-                // width. Preserve it before invalidating the advertisements.
-                if self.conflict.unwrap_or(0) == 0 {
-                    let advertised = samples
-                        .iter()
-                        .map(RankSample::advertised_width)
-                        .max()
-                        .unwrap_or(0);
-                    self.conflict = Some(advertised.max(self.polled.map_or(0, |(n, ..)| n)));
-                }
+                // A narrow poll cannot verify a shrink, but its limit
+                // still constrains sums of conflicting measurements.
+                let advertised = samples
+                    .iter()
+                    .map(RankSample::advertised_width)
+                    .max()
+                    .unwrap_or(0);
+                let known = advertised.max(self.polled.map_or(0, |(n, ..)| n));
+                let prior = self.conflict.filter(|&n| n > 0).unwrap_or(known);
+                self.conflict = Some(if prior > 0 {
+                    prior.min(limit)
+                } else if w.complete {
+                    limit
+                } else {
+                    0
+                });
                 load.dp_rank_count_unverified = true;
                 (self.polled, self.polled_mask) = (None, 0);
                 return self.bump(samples, asked, false);
@@ -924,7 +942,7 @@ impl PushedFile {
             samples: Vec::new(),
             series_held: false,
             queued: false,
-            deferred_poll: None,
+            confirmation: Confirmation::Idle,
         }
     }
 
@@ -1008,17 +1026,27 @@ impl PushedFile {
         if rows == 0 || oldest.saturating_duration_since(received) > PUSHED_ONE_WAY_MARGIN {
             return false;
         }
-        if let Some((since, previous)) = self.deferred_poll {
+        if let Confirmation::Waiting {
+            since,
+            oldest: previous,
+        } = self.confirmation
+        {
             // Groups observing the same batch share one decision for at
             // most a tick. A new receipt must advance the oldest sample.
             if latest_receipt <= since && now.saturating_duration_since(since) < interval {
                 return true;
             }
-            if oldest <= previous {
+            // Advancing by a millisecond per tick still leaves the
+            // sample further behind. Allow for one-way timing jitter.
+            let elapsed = now.saturating_duration_since(since);
+            if oldest <= previous
+                || oldest.saturating_duration_since(previous)
+                    < elapsed.saturating_sub(PUSHED_ONE_WAY_MARGIN)
+            {
                 return false;
             }
         }
-        self.deferred_poll = Some((now, oldest));
+        self.confirmation = Confirmation::Waiting { since: now, oldest };
         true
     }
 
@@ -1089,7 +1117,7 @@ impl PushedFile {
             );
         self.report.dp_rank_count_unverified = !ok;
         if ok {
-            self.deferred_poll = None;
+            self.confirmation = Confirmation::Idle;
         }
     }
 
@@ -1888,7 +1916,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // that can reconcile ranks outside the last complete listing.
         if mode == PollMode::Suppressed
             && file.report.dp_rank_count_unverified
-            && (file.deferred_poll.is_some()
+            && (!matches!(file.confirmation, Confirmation::Idle)
                 || excess_ids
                 || file.outside_polled_set()
                 || file.exceeds_conflict_width(observed)
@@ -2497,9 +2525,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                     if !load.loads.is_empty() {
                         self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
-                        if let Some(file) = file.as_deref_mut().filter(|_| load.lists_every_rank())
-                        {
-                            file.deferred_poll = None;
+                        if let Some(file) = file.as_deref_mut() {
+                            if load.lists_every_rank() {
+                                file.confirmation = Confirmation::Idle;
+                            } else if merged.pushed > 0 {
+                                file.confirmation = Confirmation::Required;
+                            }
                         }
                     }
                 }

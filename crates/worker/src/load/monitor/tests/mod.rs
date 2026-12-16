@@ -6834,7 +6834,7 @@ async fn rank_width_superseded_reading_cannot_borrow_the_remap_advertisement() {
         (asked, asked + PUSHED_ONE_WAY_MARGIN * 4),
         poll,
     );
-    monitor.apply_pushed_load(&w, 1, &record, asked + Duration::from_secs(1));
+    monitor.apply_pushed_load(&w, 1, &newer, asked + Duration::from_secs(1));
     monitor.flush_pushed();
     assert_eq!(w.max_running_requests(), Some(4));
     assert!(!published_report(&monitor, w.url()).lists_every_rank());
@@ -6850,39 +6850,45 @@ async fn rank_width_superseded_reading_cannot_borrow_the_remap_advertisement() {
 
 #[tokio::test]
 async fn rank_width_repeated_sample_cannot_defer_fallback_forever() {
-    let (registry, monitor) = build_monitor();
-    let w = grpc_worker("grpc://stuck-sample:9000", None);
-    registry.register(Arc::clone(&w)).unwrap();
-    let t = Instant::now();
-    let mut poll = poll_response(&[(0, 1000)], 1, false);
-    poll.loads[0].max_running_requests = 16;
-    polled_at(&monitor, &w, t, poll);
-    let mut record = pushed(1).dp_rank_count(2);
-    record.snapshot.max_running_requests = 4;
-    for i in 0..=1 {
-        let received = t + Duration::from_secs(i) + PUSHED_ONE_WAY_MARGIN * 3 / 2;
-        record.age = Duration::from_secs(i);
-        monitor.apply_pushed_load(&w, 0, &record, received);
-        record.age = Duration::ZERO;
-        monitor.apply_pushed_load(&w, 1, &record, received);
-        monitor.flush_pushed();
-        let mode =
-            monitor.poll_mode_for(&w, t + Duration::from_secs(i + 1), Duration::from_secs(10));
-        assert_eq!(
-            mode,
-            if i == 0 {
-                PollMode::Suppressed
+    for stalled in [true, false] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://stuck-sample:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let mut poll = poll_response(&[(0, 1000)], 1, false);
+        poll.loads[0].max_running_requests = 16;
+        polled_at(&monitor, &w, t, poll);
+        let mut record = pushed(1).dp_rank_count(2);
+        record.snapshot.max_running_requests = 4;
+        for i in 0..=1 {
+            let received = t + Duration::from_secs(i) + PUSHED_ONE_WAY_MARGIN * 3 / 2;
+            record.age = if stalled {
+                Duration::from_secs(i)
             } else {
-                PollMode::Fallback
-            }
-        );
+                Duration::from_millis(1000 + 999 * i)
+            };
+            monitor.apply_pushed_load(&w, 0, &record, received);
+            record.age = Duration::ZERO;
+            monitor.apply_pushed_load(&w, 1, &record, received);
+            monitor.flush_pushed();
+            let mode =
+                monitor.poll_mode_for(&w, t + Duration::from_secs(i + 1), Duration::from_secs(10));
+            assert_eq!(
+                mode,
+                if i == 0 {
+                    PollMode::Suppressed
+                } else {
+                    PollMode::Fallback
+                }
+            );
+        }
+        let mut confirmed = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+        for row in &mut confirmed.loads {
+            row.max_running_requests = 4;
+        }
+        polled_at(&monitor, &w, t + Duration::from_secs(2), confirmed);
+        assert_eq!(w.max_running_requests(), Some(8));
     }
-    let mut confirmed = poll_response(&[(0, 1000), (1, 1000)], 2, false);
-    for row in &mut confirmed.loads {
-        row.max_running_requests = 4;
-    }
-    polled_at(&monitor, &w, t + Duration::from_secs(2), confirmed);
-    assert_eq!(w.max_running_requests(), Some(8));
 }
 
 #[tokio::test]
@@ -6991,4 +6997,81 @@ async fn rank_width_advancing_samples_share_the_wait_across_groups() {
             Some(2)
         );
     }
+}
+
+#[tokio::test]
+async fn rank_width_narrow_fallback_excludes_a_pre_poll_push() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://narrow-fallback:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let mut poll = poll_response(&[(0, 1000)], 1, false);
+    poll.loads[0].max_running_requests = 4;
+    polled_at(&monitor, &w, t, poll.clone());
+    let mut record = pushed(1).dp_rank_count(1);
+    record.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &record, t + Duration::from_millis(30));
+    record.age = Duration::from_millis(10);
+    monitor.apply_pushed_load(&w, 0, &record, t + Duration::from_millis(35));
+    monitor.flush_pushed();
+    let asked = t + Duration::from_secs(1);
+    let mut late = pushed(1).dp_rank_count(2);
+    late.snapshot.max_running_requests = 4;
+    late.age = Duration::from_secs(2);
+    monitor.apply_pushed_load(&w, 1, &late, asked + Duration::from_millis(5));
+    polled_between(
+        &monitor,
+        &w,
+        (asked, asked + Duration::from_millis(10)),
+        poll,
+    );
+    monitor.apply_pushed_load(&w, 1, &late, asked + Duration::from_millis(15));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_rejected_mixed_listing_requires_confirmation() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://mixed-rejected:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let mut poll = poll_response(&[(0, 1000)], 1, false);
+    poll.loads[0].max_running_requests = 16;
+    polled_at(&monitor, &w, t, poll);
+    let asked = t + Duration::from_secs(1);
+    let mut full = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+    for row in &mut full.loads {
+        row.max_running_requests = 4;
+    }
+    let mut record = pushed(1).dp_rank_count(1);
+    record.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &record, asked + Duration::from_millis(5));
+    polled_between(
+        &monitor,
+        &w,
+        (asked, asked + Duration::from_millis(10)),
+        full.clone(),
+    );
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    monitor.apply_pushed_load(
+        &w,
+        0,
+        &record.dp_rank_count(2),
+        asked + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(16));
+    let now = asked + Duration::from_secs(2);
+    assert_eq!(
+        monitor.poll_mode_for(&w, now, Duration::from_secs(10)),
+        PollMode::Fallback
+    );
+    polled_at(&monitor, &w, now, full);
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(
+        monitor.poll_mode_for(&w, now, Duration::from_secs(10)),
+        PollMode::Suppressed
+    );
 }

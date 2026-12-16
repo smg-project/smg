@@ -29,9 +29,10 @@ use crate::{identity::basic::Worker, worker::WorkerLoadResponse};
 pub enum PollMode {
     /// No pushed record is on file, so the poll is the only source.
     Poll,
-    /// Poll when a pushing rank has gone a tick without reporting, or when
-    /// pushes cover the advertised width but conflict with earlier rank IDs.
-    /// In the latter case, keep polling until membership is reconciled.
+    /// Poll when a pushing rank misses a tick or the monitor needs to
+    /// confirm conflicting rank IDs, an out-of-order reading or a width
+    /// smaller than the set of rows on file. A deferred check resumes
+    /// when samples stop advancing or no longer agree.
     Fallback,
     /// Every pushing rank reported within the interval and no membership
     /// check is needed. The monitor skips the RPC.

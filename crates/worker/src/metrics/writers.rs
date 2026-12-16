@@ -597,7 +597,8 @@ pub fn describe_series() {
     describe_counter!(
         "smg_engine_load_polls_total",
         "Load-monitor ticks by worker and mode, including poll (no pushed record), \
-         fallback (pushes older than one tick or conflicting rank IDs awaiting confirmation), \
+         fallback (a missed tick, conflicting ranks, out-of-order readings, narrower widths \
+         or a pending confirmation), \
          skipped_fresh_push (fresh records with no need for a GetLoads RPC)"
     );
     describe_counter!(
