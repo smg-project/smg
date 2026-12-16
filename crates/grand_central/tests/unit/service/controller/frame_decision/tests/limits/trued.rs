@@ -327,7 +327,7 @@ fn turned(
     if let Some(older) = older {
         assert_eq!(queue.ticket, older, "an older leader's number is kept");
     }
-    let (charged, waiting) = stands(store);
+    let (spent_queued, waiting) = stands(store);
     if pushed {
         let next = store.apply(served_spec(&holding(2)));
         next.expect("above the first spec");
@@ -336,13 +336,18 @@ fn turned(
         say_given_up(store, &hand, lease);
     }
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
-    store.set_term(lead);
+    // A replica serves a later term only after it takes the lead.
+    if lead > charged {
+        assert!(taken(store, lead), "the log follows no term yet");
+    } else {
+        store.set_term(lead);
+    }
     let lease = leased_under(&bed, held_frame(3, 40, Some(queue.ticket)), GATEWAY, lead);
     let (at_turn, at_filing) = stands(store);
     say_ended(store, &hand, &good(&lease, tokens_in, tokens_out));
     let (spent, at_end) = stands(store);
     (
-        [charged, at_turn, spent],
+        [spent_queued, at_turn, spent],
         [ahead, waiting, at_filing, at_end],
     )
 }

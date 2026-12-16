@@ -76,13 +76,18 @@ enum Between {
     SweptBeforeTheLookup,
     SweptAndItsNumberFiledBySouth,
     SweptUnderALaterSpec,
+    Taken,
+    TakenBeforeTheLookup,
+    TakenAndSweptAfterTheLookup,
+    /// Its binding counts no tokens, so its step looks no ticket up.
+    TakenAndNotLookedUp,
 }
 
 /// Whether a request's ticket gives back at its turn under term 3 depends on the spec and term
 /// that charged the request, whatever leaves the file between its lookup and its filing.
 #[test]
 fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_between() {
-    let cases: [(&str, u64, Between, bool); 6] = [
+    let cases: [(&str, u64, Between, bool); 10] = [
         ("term 1's ticket still held", 1, Between::Nothing, false),
         (
             "term 1's ticket swept after the lookup",
@@ -114,6 +119,30 @@ fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_betwee
             Between::SweptUnderALaterSpec,
             false,
         ),
+        (
+            "term 1's ticket dropped at a take after the lookup",
+            1,
+            Between::Taken,
+            false,
+        ),
+        (
+            "term 1's ticket dropped at a take before the lookup",
+            1,
+            Between::TakenBeforeTheLookup,
+            false,
+        ),
+        (
+            "term 1's dropped ticket swept after the lookup",
+            1,
+            Between::TakenAndSweptAfterTheLookup,
+            false,
+        ),
+        (
+            "term 1's dropped ticket, its request not looked up",
+            1,
+            Between::TakenAndNotLookedUp,
+            false,
+        ),
     ];
     for (case, term, between, gives_back) in cases {
         let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -124,19 +153,28 @@ fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_betwee
             ..under(3, NORTH, 1)
         };
         let own = |id| tickets.own_under(id, NORTH, ADMISSION, MODEL, 1);
-        if matches!(between, Between::SweptBeforeTheLookup) {
-            // The lookup that found the ticket is this thread's last; a miss must forget it.
-            assert!(own(first).is_some(), "{case}");
-            tickets.sweep(&spec, later);
+        // The thread's last lookup is another request's.
+        assert_eq!(own(first + 1), None, "{case}");
+        match between {
+            Between::SweptBeforeTheLookup => {
+                // The lookup that found the ticket is this thread's last; a miss must forget it.
+                assert!(own(first).is_some(), "{case}");
+                tickets.sweep(&spec, later);
+                assert_eq!(own(first), None, "{case}");
+            }
+            Between::TakenBeforeTheLookup | Between::TakenAndSweptAfterTheLookup => {
+                assert!(tickets.lead_taken(&spec, led(3), now), "{case}");
+                assert!(own(first).is_some(), "{case}");
+            }
+            Between::TakenAndNotLookedUp => {
+                assert!(tickets.lead_taken(&spec, led(3), now), "{case}");
+            }
+            _ => assert!(own(first).is_some(), "{case}"),
         }
-        assert_eq!(
-            own(first).is_some(),
-            !matches!(between, Between::SweptBeforeTheLookup),
-            "{case}"
-        );
         let spec = match between {
-            Between::Nothing | Between::SweptBeforeTheLookup => spec,
-            Between::Swept | Between::SweptAndItsNumberFiledBySouth => {
+            Between::Swept
+            | Between::SweptAndItsNumberFiledBySouth
+            | Between::TakenAndSweptAfterTheLookup => {
                 tickets.sweep(&spec, later);
                 spec
             }
@@ -144,6 +182,11 @@ fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_betwee
                 tickets.sweep(&spec, later);
                 spec.later()
             }
+            Between::Taken => {
+                assert!(tickets.lead_taken(&spec, led(3), now), "{case}");
+                spec
+            }
+            _ => spec,
         };
         if matches!(between, Between::SweptAndItsNumberFiledBySouth) {
             let south = Asked {
@@ -191,10 +234,8 @@ fn a_ticket_of_an_earlier_lead_asked_again_is_not_charged_again() {
     assert!(tickets.lead_taken(&spec, led(3), now));
 
     assert_eq!(
-        tickets
-            .own_under(id, NORTH, ADMISSION, MODEL, 1)
-            .map(|(number, _)| number),
-        Some(spec.number())
+        tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
+        Some((spec.number(), led(1)))
     );
 }
 

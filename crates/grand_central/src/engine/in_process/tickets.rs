@@ -2593,13 +2593,27 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            // A dropped ticket's request files with the charge it paid, the end still owed and
-            // its starved turn. Its issue is this filing's, as every ticket's is: the orders read
-            // issue order as number order.
-            let (under, charged_cached, held_blocks, starved) = paid.take().map_or_else(
-                || (rooms.number(), 0, asked.held_blocks, false),
-                |paid| (paid.under, paid.cached, paid.held_blocks, paid.starved()),
-            );
+            // A dropped ticket's request files with the charge it paid, the term that charged it,
+            // the end still owed and its starved turn. Its issue is this filing's, as every
+            // ticket's is: the orders read issue order as number order.
+            let (under, filed_under, charged_cached, held_blocks, starved) =
+                paid.take().map_or_else(
+                    || {
+                        let under = rooms.number();
+                        let (gateway, stated) = (asked.gateway, asked.ticket);
+                        let word = found::filed_under(gateway, stated, under, asked.minted_under);
+                        (under, word, 0, asked.held_blocks, false)
+                    },
+                    |paid| {
+                        (
+                            paid.under,
+                            paid.filed_under,
+                            paid.cached,
+                            paid.held_blocks,
+                            paid.starved(),
+                        )
+                    },
+                );
             let held = file.held.entry(Arc::clone(&admission)).or_default();
             held.waiting += 1;
             held.orders
@@ -2617,8 +2631,6 @@ impl Tickets {
                 terms,
                 taken: AtomicBool::new(false),
             });
-            let filed_under =
-                found::filed_under(asked.gateway, asked.ticket, under, asked.minted_under);
             file.tickets.insert(
                 id,
                 Ticket {

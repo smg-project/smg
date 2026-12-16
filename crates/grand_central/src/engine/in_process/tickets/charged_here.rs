@@ -13,7 +13,7 @@ pub(super) struct Paid {
     /// The number of the spec whose limits charged the request ([`Ticket::under`]).
     pub(super) under: u64,
     /// The word of the ask that filed the ticket ([`Ticket::filed_under`]).
-    filed_under: u64,
+    pub(super) filed_under: u64,
     pub(super) cached: u32,
     pub(super) held_blocks: u16,
     /// When the ticket was issued: the wait its end counts runs from here.
