@@ -1,0 +1,28 @@
+shows: A canary of 50 percent decides the same exact share of twenty keys each time they are sent, and the binding's own profile decides the rest.
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  - send: { as: first, count: 20, headers: { x-conv: "key-${n}" } }
+  # The keys' hashes give the canary ten of the twenty.
+  - until:
+      metric: { name: smg_worker_selection_total, labels: { policy: next }, is: 10 }
+  - send: { as: again, count: 20, headers: { x-conv: "key-${n}" } }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 20 } }
+  - answers: { of: again, status: 200, worker: { a: 20 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 20
+  # A draw per request would split the repeat afresh.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 20
+  - metric:
+      name: smg_worker_selection_total
+      is: 40

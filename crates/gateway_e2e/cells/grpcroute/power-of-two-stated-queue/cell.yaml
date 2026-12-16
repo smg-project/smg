@@ -1,0 +1,27 @@
+shows: Under power-of-two over two gRPC workers the one whose pushed report states a queue serves none of twenty requests.
+
+workers:
+  - name: idle
+    wire: grpc
+  - name: busy
+    wire: grpc
+
+script:
+  # Five waiting prompts of 16,000 tokens: their 80,000 tokens outweigh the
+  # one-word prompts of the twenty, sent one after the other.
+  - state_load: { worker: busy, load: { num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - until:
+      report_read: { worker: idle, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: busy, waiting: 5 }
+  - send: { as: draws, count: 20 }
+
+expect:
+  # Two workers drawn two at a time: a picker that drew one worker twice,
+  # or read no pushed queue, would send `busy` a share.
+  - answers: { of: draws, status: 200, worker: { idle: 20 } }
+  - received: { idle: 20, busy: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: two }
+      is: 20

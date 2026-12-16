@@ -1,0 +1,11 @@
+# A power-of-two profile over two workers: every draw holds both, and the
+# least-load score takes the one whose pushed report gives the shorter wait.
+apiVersion: smg.policy/v1
+profiles:
+  two:
+    filter: [healthy]
+    score: [least-load]
+    pick: power-of-two
+bindings:
+  - match: { model: "*" }
+    profile: two

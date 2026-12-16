@@ -1,0 +1,13 @@
+# Prefix affinity read from the gateway's record of the prompts it sent,
+# beside least load.
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4, source: predictor }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

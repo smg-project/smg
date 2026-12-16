@@ -1,0 +1,37 @@
+shows: A shadow that picks the overloaded gRPC worker for half the requests sends it none, and its series counts each request once.
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  # Eight waiting requests put `b` at the default overload threshold.
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  # One after the other, so twin's turns alternate.
+  - send: { as: chats, count: 10 }
+
+expect:
+  - answers: { of: chats, status: 200, worker: { a: 10 } }
+  # `b` is twin's pick five times, and the live pick never.
+  - received: { a: 10, b: 0 }
+  # A shadow's pick is no selection.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: live }
+      is: 10
+  - metric:
+      name: smg_worker_selection_total
+      is: 10
+  # Over an even count, twin's turns meet `a` on every second request.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 5
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 5
