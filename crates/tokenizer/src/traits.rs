@@ -224,12 +224,16 @@ pub trait IncrementalDecoder: Send + Sync {
     /// any seed-held text if `finish_into` is called before any token is
     /// stepped; a decoder using the default may release what the seed left at
     /// `finish_into`, so a caller that may finish without stepping calls
-    /// `reset()`.
+    /// `reset()`. If seeding returns an error, the decoder is left reset (as
+    /// [`Self::reset`] leaves it) so no prompt text remains pending.
     fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
         let mut discard = String::new();
         for &id in ids {
             discard.clear();
-            self.step_into(id, &mut discard)?;
+            if let Err(err) = self.step_into(id, &mut discard) {
+                self.reset();
+                return Err(err);
+            }
         }
         Ok(())
     }

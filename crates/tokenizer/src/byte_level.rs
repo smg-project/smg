@@ -1142,7 +1142,10 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let mut discard = String::new();
         for &id in ids {
             discard.clear();
-            self.step_into(id, &mut discard)?;
+            if let Err(err) = self.step_into(id, &mut discard) {
+                self.reset();
+                return Err(err);
+            }
         }
         self.seed_fed = if self.pending.bytes.is_empty() {
             0
