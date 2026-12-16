@@ -646,6 +646,221 @@ fn write_kept_bf16_patches(
     Ok(())
 }
 
+/// Resizes `raw` on `weights` and writes its `PATCH_SIZE x PATCH_SIZE`
+/// normalized `bfloat16` patches straight into `runs`, without an intermediate
+/// float patch buffer: one AVX2 strip call per `PATCH_SIZE` output rows
+/// deinterleaves RGB floats, applies `(x / 255 - mean) / std` in exact `f32`
+/// order, rounds to `bfloat16` (ties to even), and stores each channel row as
+/// one 32-byte vector directly into the wire.
+///
+/// `#[inline(never)]`: keeps the resized `bfloat16` path out of
+/// [`NemotronOmniProcessor::preprocess_into_wire`], leaving `float32`,
+/// kept-grid, reference-layout, and non-AVX2 callers on the base code.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn write_resized_bf16_patches(
+    raw: &[u8],
+    weights: &TorchAaBicubicWeights,
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    planned_values: usize,
+) -> Result<(), TransformError> {
+    let mut short = false;
+    weights.resize_strips(raw, PATCH_SIZE, |strip: &[f32]| {
+        if !write_resized_bf16_strip(strip, cols, runs) {
+            short = true;
+        }
+    })?;
+    if short {
+        return Err(TransformError::ShapeError(format!(
+            "more Nemotron-H Omni patch values than the {planned_values} planned"
+        )));
+    }
+    Ok(())
+}
+
+/// Dispatches one `PATCH_SIZE`-row resized strip to the AVX2 direct-to-wire
+/// writer, or to the portable writer when compiled without runtime AVX2
+/// dispatch.
+#[cfg(target_arch = "x86_64")]
+#[multiversion::multiversion(targets("x86_64+avx2"))]
+fn write_resized_bf16_strip(
+    strip: &[f32],
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    crate::vision::rgb_runs::avx2::kernel_or_plain!(
+        write_resized_bf16_strip_avx2(strip, cols, runs),
+        write_resized_bf16_strip_scalar(strip, cols, runs)
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_resized_bf16_strip_scalar(
+    strip: &[f32],
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+    const ROW_BYTES: usize = PATCH_SIZE * 2;
+    let out_w = cols * PATCH_SIZE;
+    let (pixels, _) = strip.as_chunks::<3>();
+    if pixels.len() < PATCH_SIZE * out_w {
+        return false;
+    }
+    let mean = CLIP_MEAN.map(|m| m as f32);
+    let std = CLIP_STD.map(|s| s as f32);
+    for j in 0..cols {
+        let Some(run) = runs.next() else {
+            return false;
+        };
+        let Some((planes, _)) = run
+            .get_mut(..3 * PLANE_BYTES)
+            .map(|r| r.as_chunks_mut::<PLANE_BYTES>())
+        else {
+            return false;
+        };
+        for (c, plane) in planes.iter_mut().enumerate() {
+            for (dy, dst_row) in plane.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate() {
+                let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                let block = normalized_block(row, c, mean[c], std[c]);
+                for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(&block) {
+                    *dst = f32_to_bf16_bits(v).to_le_bytes();
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{__m256, __m256i};
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 enabled globally runs the plain path via kernel_or_plain!"
+    )
+)]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn deinterleave_8_rgb_avx2(half: &[[f32; 3]; 8]) -> [__m256; 3] {
+    use core::arch::x86_64::{_mm256_permute2f128_ps, _mm256_shuffle_ps};
+    let [v0, v1, v2]: [__m256; 3] = bytemuck::must_cast(*half);
+    let p0 = _mm256_permute2f128_ps::<0x30>(v0, v1);
+    let p1 = _mm256_permute2f128_ps::<0x21>(v0, v2);
+    let p2 = _mm256_permute2f128_ps::<0x30>(v1, v2);
+    let t0 = _mm256_shuffle_ps::<0b10_01_11_10>(p1, p2);
+    let t1 = _mm256_shuffle_ps::<0b01_00_10_01>(p0, p1);
+    [
+        _mm256_shuffle_ps::<0b10_00_11_00>(p0, t0),
+        _mm256_shuffle_ps::<0b11_01_10_00>(t1, t0),
+        _mm256_shuffle_ps::<0b11_00_11_01>(t1, p2),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 enabled globally runs the plain path via kernel_or_plain!"
+    )
+)]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn norm_to_bf16_u32_avx2(chans: [__m256; 3]) -> [__m256i; 3] {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_si256, _mm256_castps_si256, _mm256_div_ps, _mm256_set1_epi32,
+        _mm256_set1_ps, _mm256_srli_epi32, _mm256_sub_ps,
+    };
+    let inv_scale = _mm256_set1_ps(255.0);
+    let c7fff = _mm256_set1_epi32(0x7fff);
+    let ones = _mm256_set1_epi32(1);
+    let mean = CLIP_MEAN.map(|m| _mm256_set1_ps(m as f32));
+    let std = CLIP_STD.map(|s| _mm256_set1_ps(s as f32));
+    let s0 = _mm256_div_ps(chans[0], inv_scale);
+    let s1 = _mm256_div_ps(chans[1], inv_scale);
+    let s2 = _mm256_div_ps(chans[2], inv_scale);
+    let n0 = _mm256_div_ps(_mm256_sub_ps(s0, mean[0]), std[0]);
+    let n1 = _mm256_div_ps(_mm256_sub_ps(s1, mean[1]), std[1]);
+    let n2 = _mm256_div_ps(_mm256_sub_ps(s2, mean[2]), std[2]);
+    [n0, n1, n2].map(|n| {
+        let bits = _mm256_castps_si256(n);
+        let bias = _mm256_add_epi32(c7fff, _mm256_and_si256(_mm256_srli_epi32::<16>(bits), ones));
+        _mm256_srli_epi32::<16>(_mm256_add_epi32(bits, bias))
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 enabled globally runs the plain path via kernel_or_plain!"
+    )
+)]
+#[target_feature(enable = "avx2")]
+fn write_resized_bf16_strip_avx2(
+    strip: &[f32],
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    use core::arch::x86_64::{_mm256_packus_epi32, _mm256_permute4x64_epi64};
+
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+    const ROW_BYTES: usize = PATCH_SIZE * 2;
+    let out_w = cols * PATCH_SIZE;
+    let (pixels, _) = strip.as_chunks::<3>();
+    let Some(pixels) = pixels.get(..PATCH_SIZE * out_w) else {
+        return false;
+    };
+
+    for j in 0..cols {
+        let Some(run) = runs.next() else {
+            return false;
+        };
+        let Some([p_r, p_g, p_b]) = run
+            .get_mut(..3 * PLANE_BYTES)
+            .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
+        else {
+            return false;
+        };
+        let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
+        let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
+        let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
+        let col_off = j * PATCH_SIZE;
+        for (dy, ((dst_r, dst_g), dst_b)) in r_rows
+            .iter_mut()
+            .zip(g_rows.iter_mut())
+            .zip(b_rows.iter_mut())
+            .enumerate()
+        {
+            let row_start = dy * out_w + col_off;
+            let Some([h0, h1]) = pixels
+                .get(row_start..row_start + PATCH_SIZE)
+                .and_then(|r| r.as_chunks::<8>().0.first_chunk::<2>())
+            else {
+                return false;
+            };
+            let lo = norm_to_bf16_u32_avx2(deinterleave_8_rgb_avx2(h0));
+            let hi = norm_to_bf16_u32_avx2(deinterleave_8_rgb_avx2(h1));
+            *dst_r = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(
+                lo[0], hi[0],
+            )));
+            *dst_g = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(
+                lo[1], hi[1],
+            )));
+            *dst_b = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(
+                lo[2], hi[2],
+            )));
+        }
+    }
+    true
+}
+
 /// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
 #[derive(Debug, Clone)]
 pub struct NemotronOmniProcessor {
@@ -1538,6 +1753,11 @@ impl NemotronOmniProcessor {
                 None
             } else {
                 resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                #[cfg(target_arch = "x86_64")]
+                if dtype == EncoderDtype::BFloat16 && std::arch::is_x86_feature_detected!("avx2") {
+                    write_resized_bf16_patches(&raw, &resize, cols, &mut sink.runs, values)?;
+                    continue;
+                }
                 Some(&resize)
             };
             let sink = &mut sink;
@@ -3351,4 +3571,5 @@ mod tests {
             }
         });
     }
+
 }
