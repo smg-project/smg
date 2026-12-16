@@ -921,6 +921,50 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
     assert!(concatenating_too.raw_tool_call_arguments());
     assert!(concatenating_too.renders_without_tools());
 
+    // One that agrees prepares requests of both shapes by its answers,
+    // where the configuration alone answered none (no toggle): a request
+    // with tools is prepared for the switch both templates read. The
+    // content format still follows the template selected.
+    let switching_processor = format!("{{% if enable_thinking %}}<think>{{% endif %}}{processor}");
+    let switching_tool_use = ConfigChatTemplates {
+        default: None,
+        tool_use: Some(
+            "{% if enable_thinking %}<think>{% endif %}tool_use:\
+             {% if tools %}{{ tools | length }}{% endif %}"
+                .to_string(),
+        ),
+    };
+    let switching_alone = ChatTemplateState::from_checkpoint(
+        ConfigChatTemplates {
+            default: None,
+            tool_use: switching_tool_use.tool_use.clone(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(switching_alone.thinking_toggle(), ThinkingToggle::None);
+    let switching =
+        ChatTemplateState::from_checkpoint(switching_tool_use, Some(switching_processor.clone()))
+            .unwrap();
+    let processor_alone = ChatTemplateState::new(Some(switching_processor)).unwrap();
+    assert_ne!(processor_alone.thinking_toggle(), ThinkingToggle::None);
+    assert_eq!(
+        switching.thinking_toggle(),
+        processor_alone.thinking_toggle()
+    );
+    assert_eq!(
+        switching.thinking_key_name(),
+        processor_alone.thinking_key_name()
+    );
+    assert_eq!(
+        switching.content_format_for_tools(false),
+        ChatTemplateContentFormat::OpenAI
+    );
+    assert_eq!(
+        switching.content_format_for_tools(true),
+        ChatTemplateContentFormat::String
+    );
+
     // A processor template that disagrees with the default one on how a
     // request's thinking is prepared (here: a toggle the default has
     // none of) is not used: the render would not match the parse.
