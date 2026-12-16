@@ -51,6 +51,7 @@ from smg_grpc_servicer.sglang.rust import (
     serve_rust,
     servicer_impl_source,
 )
+from smg_grpc_servicer.sglang.rust_encode import refuse_a_frontend_receiver
 from smg_grpc_servicer.sglang.scheduler_launcher import (
     SchedulerStartError,
     launch_scheduler_process_only,
@@ -230,6 +231,8 @@ async def serve_grpc(
         if default_kv_events_config(server_args, exclude=beside) is not None:
             announce_kv_events_default("SGLang", KV_EVENTS_ENV, logger)
         prepare_model_metadata(server_args)
+        if getattr(server_args, "language_only", False):
+            refuse_a_frontend_receiver(server_args, "Python")
     except ServicerConfigError as error:
         # A knob the servicer cannot use: one named ERROR line and exit code
         # 2, before any scheduler or engine work, not a traceback.

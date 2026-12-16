@@ -6,6 +6,7 @@ manager whose scheduler socket records what it is sent."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -259,7 +260,9 @@ def test_the_receiver_is_released_once_the_request_is_on_the_scheduler_socket(
     assert held_at_send[0]
 
 
-def test_a_worker_with_no_encoder_refuses_the_request(manager, monkeypatch, servicer_mod, sglang):
+def test_a_worker_with_no_encoder_refuses_the_request(
+    manager, monkeypatch, servicer_mod, sglang, caplog
+):
     servicer = _servicer(servicer_mod, monkeypatch, _bridge(sglang, []), manager)
 
     async def scenario():
@@ -267,10 +270,12 @@ def test_a_worker_with_no_encoder_refuses_the_request(manager, monkeypatch, serv
         await task
         return context
 
-    context = asyncio.run(scenario())
+    with caplog.at_level(logging.WARNING, logger=servicer_mod.logger.name):
+        context = asyncio.run(scenario())
 
     assert context.aborted[0] == grpc.StatusCode.FAILED_PRECONDITION
     assert _generations(manager) == [] and manager.rid_to_state == {}
+    assert any("r0" in record.getMessage() for record in caplog.records)
 
 
 def test_a_failure_the_receiver_reports_reaches_the_scheduler_for_that_request(
@@ -310,6 +315,95 @@ def test_a_failure_the_scheduler_cannot_be_told_ends_the_request_with_the_receiv
         task, context = await _start(servicer, _request(servicer_mod, "r6"))
         sglang["receiver"].threads[-1].join(timeout=5)
         await asyncio.wait_for(task, timeout=5)
+        return context
+
+    context = asyncio.run(scenario())
+
+    assert context.aborted == (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image")
+    assert manager.rid_to_state == {}
+
+
+def test_a_stalled_scheduler_send_times_out_to_the_local_failure_fallback(
+    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
+):
+    error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
+    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
+    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
+    monkeypatch.setattr(servicer_mod, "ENCODE_FAILURE_SEND_TIMEOUT", 0.05, raising=False)
+    stalled = []
+
+    def send_pyobj(obj):
+        manager.sent.append(obj)
+        future = asyncio.get_running_loop().create_future()
+        if hasattr(obj, "error_msg"):
+            stalled.append(future)
+        else:
+            future.set_result(None)
+        return future
+
+    manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
+
+    async def scenario():
+        task, context = await _start(servicer, _request(servicer_mod, "r8"))
+        sglang["receiver"].threads[-1].join(timeout=5)
+        await asyncio.wait_for(task, timeout=1.0)
+        assert stalled and stalled[0].cancelled()
+        return context
+
+    context = asyncio.run(scenario())
+
+    assert context.aborted == (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image")
+    assert manager.rid_to_state == {}
+
+
+def test_cancelling_a_request_cancels_its_pending_encode_failure_forward(
+    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
+):
+    error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
+    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
+    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
+    monkeypatch.setattr(servicer_mod, "ENCODE_FAILURE_SEND_TIMEOUT", 60.0, raising=False)
+    stalled = []
+
+    def send_pyobj(obj):
+        manager.sent.append(obj)
+        future = asyncio.get_running_loop().create_future()
+        if hasattr(obj, "error_msg"):
+            stalled.append(future)
+        else:
+            future.set_result(None)
+        return future
+
+    manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
+
+    async def scenario():
+        task, _ = await _start(servicer, _request(servicer_mod, "r9"))
+        sglang["receiver"].threads[-1].join(timeout=5)
+        await _settle()
+        assert stalled and not stalled[0].done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await _settle()
+        assert stalled[0].cancelled()
+
+    asyncio.run(scenario())
+
+    assert manager.rid_to_state == {}
+
+
+def test_a_client_request_with_the_health_check_prefix_gets_the_local_failure_fallback(
+    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
+):
+    error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
+    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
+    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
+    _scheduler_socket(manager, refuse_notices=True)
+
+    async def scenario():
+        task, context = await _start(servicer, _request(servicer_mod, "HEALTH_CHECK-client"))
+        sglang["receiver"].threads[-1].join(timeout=5)
+        await asyncio.wait_for(task, timeout=1.0)
         return context
 
     context = asyncio.run(scenario())
@@ -383,9 +477,7 @@ def test_a_receiver_that_fails_to_start_frees_the_bootstrap_port(
     assert FakeBootstrapServer.instances[-1].closed and not bridge.started
 
 
-def test_a_language_only_launch_whose_frontend_is_the_receiver_does_not_start(
-    servicer_mod, sglang
-):
+def test_a_language_only_launch_whose_frontend_is_the_receiver_does_not_start(servicer_mod, sglang):
     args = SimpleNamespace(
         language_only=True,
         encoder_transfer_backend="zmq_to_tokenizer",
@@ -399,6 +491,32 @@ def test_a_language_only_launch_whose_frontend_is_the_receiver_does_not_start(
         servicer_mod.SGLangSchedulerServicer(request_manager, args, None, {}, {})
 
     assert not FakeBootstrapServer.instances
+
+
+def test_serve_grpc_refuses_a_frontend_receiver_before_launching_schedulers(
+    server_mod, monkeypatch, sglang
+):
+    monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "python")
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
+    monkeypatch.setattr(server_mod, "prepare_model_metadata", lambda _args: None)
+    launched = []
+    monkeypatch.setattr(server_mod, "publish", lambda *_a, **_kw: launched.append("publish"))
+    monkeypatch.setattr(
+        server_mod,
+        "_launch_scheduler_with_request_manager",
+        AsyncMock(side_effect=lambda **_kw: launched.append("launch")),
+    )
+    args = SimpleNamespace(
+        language_only=True,
+        encoder_transfer_backend="zmq_to_tokenizer",
+        disaggregation_mode="null",
+    )
+
+    with pytest.raises(SystemExit) as error:
+        asyncio.run(server_mod.serve_grpc(args))
+
+    assert error.value.code == 2
+    assert launched == []
 
 
 def test_a_failed_start_after_the_dispatch_exists_frees_the_bootstrap_port(server_mod, sglang):
