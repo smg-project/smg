@@ -1044,7 +1044,9 @@ impl PushedFile {
         };
         for sample in &mut self.samples {
             if sample.belongs_to(version) && (veto || !sample.verdict_excluded) {
-                sample.clear_counted = !veto;
+                if let Some(counted) = &mut sample.push_clear_counted {
+                    *counted = !veto;
+                }
             }
         }
     }
@@ -1345,8 +1347,9 @@ struct RankSample {
     /// A retired or out-of-order push left the live reading intact.
     /// Keep unpinned capacity partial until a fresh push or poll confirms it.
     rejected: bool,
-    /// This sample has already contributed to a versioned clear.
-    clear_counted: bool,
+    /// Whether this push's pressure contributed to a versioned clear.
+    /// None for polled pressure, independently of the capacity source.
+    push_clear_counted: Option<bool>,
     width: RowWidth,
 }
 
@@ -1396,7 +1399,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             rejected: false,
-            clear_counted: false,
+            push_clear_counted: None,
             width,
         }
     }
@@ -1417,7 +1420,7 @@ impl RankSample {
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
-        self.clear_counted = false;
+        self.push_clear_counted = Some(false);
         self.width = width;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -2315,7 +2318,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let replaces_member = previous & !width.mask != 0;
         // A swap can put a different engine behind the same surviving
         // ID. Only pressure newer than the reply crosses that boundary.
-        let pressure_cutoff = if replaces_member && width.mask & !previous != 0 {
+        // The union can hide a swap when a temporary listing already
+        // named the incoming member.
+        let swap = |mask: u64| mask & !width.mask != 0 && width.mask & !mask != 0;
+        let pressure_cutoff = if swap(anchor.confirmed_mask) || swap(anchor.polled_mask) {
             received
         } else {
             asked
@@ -2457,7 +2463,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         clear_floor,
                     );
                     if keep_pressure {
-                        next.clear_counted = sample.clear_counted;
+                        next.push_clear_counted = sample.push_clear_counted;
                     }
                     // Even a matching advertisement can corroborate a
                     // later remap before KV profiling completes.

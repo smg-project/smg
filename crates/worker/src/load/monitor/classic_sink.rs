@@ -123,9 +123,7 @@ impl<G: Generation> ClassicLoadSink<G> {
             if pushed == report.loads.len()
                 && file.is_some_and(|f| {
                     f.samples.iter().all(|s| {
-                        !s.counts_for_verdict(version)
-                            || s.clear_counted
-                            || s.pushed_sample_at.is_none()
+                        !s.counts_for_verdict(version) || s.push_clear_counted != Some(false)
                     })
                 })
                 && overload_vote(worker.metadata().overload, &reading) == Some(false)
