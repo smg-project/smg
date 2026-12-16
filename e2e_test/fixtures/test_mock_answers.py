@@ -204,28 +204,54 @@ def test_a_character_split_over_two_ids_rides_on_the_id_that_completes_it(
     assert ids == [0, 1, 2, 3, 4]
 
 
-def test_a_replacement_character_in_the_answer_leaves_a_split_character_whole(
+def test_the_pieces_cut_after_any_id_are_what_the_token_wire_shows_cut_there(
     monkeypatch, byte_model_dir
 ):
-    # The split é waits for the id that completes it. A decode that ends in
-    # U+FFFD is held whether the character is incomplete or in the text, as a
-    # streaming detokenizer holds it, so the literal one, its first byte
-    # already decoding to it, rides on its last id.
-    pieces, ids = _posted_pieces(monkeypatch, byte_model_dir, "caf\u00e9\ufffd")
-    assert pieces == ["c", "a", "f", "", "é", "", "", "\ufffd"]
-    assert ids == [0, 1, 2, 3, 4, 5, 6, 7]
+    # Cut inside the split é, the token wire drops the incomplete character
+    # at its end; the pieces before the cut hold none of it either.
+    pieces, ids = _posted_pieces(monkeypatch, byte_model_dir, "caf\u00e9caf\u00e9")
+    assert pieces == ["c", "a", "f", "", "é", "c", "a", "f", "", "é"]
+    assert ids == [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]
+    assert "".join(pieces[:4]) == "caf"
 
 
-def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(monkeypatch):
+@pytest.mark.parametrize("text", ["caf\u00e9\ufffd", "\ufffda"])
+def test_an_answer_holding_a_replacement_character_is_refused(monkeypatch, byte_model_dir, text):
+    # Its decode cannot tell a complete U+FFFD from a character not yet
+    # complete, so a cut answer's text wire and token wire could differ.
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(
+        answers_module, "get_model_spec", lambda model_id: {"model": byte_model_dir}
+    )
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(ValueError, match="it holds U\\+FFFD, .*; state this answer as pieces"):
+        answers.enqueue_with_logprobs(text)
+
+    assert answers.enqueued == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "decodes", "refused_at"),
+    [
+        # A Replace over ^a$: the first id alone decodes to X, both to af.
+        ("af", {(1,): "X", (1, 2): "af"}, "first 1 ids to 'X'"),
+        # A Replace over ^af$, as long as what it rewrites: a, then X, then afc.
+        ("afc", {(1,): "a", (1, 2): "X", (1, 2, 3): "afc"}, "first 2 ids to 'X'"),
+    ],
+)
+def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(
+    monkeypatch, text, decodes, refused_at
+):
     class Rewriting:
-        """A tokenizer whose decoder rewrites a lone ``a`` (a ``Replace``
-        over ``^a$``): its first id decodes to ``X``, both to ``af``."""
+        """A tokenizer whose decoder rewrites what the first ids decode to."""
 
         def encode(self, text, add_special_tokens):
-            return SimpleNamespace(ids=[1, 2])
+            return SimpleNamespace(ids=list(range(1, len(text) + 1)))
 
         def decode(self, ids, skip_special_tokens):
-            return {(1,): "X", (1, 2): "af"}[tuple(ids)]
+            return decodes[tuple(ids)]
 
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
     monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
@@ -234,10 +260,9 @@ def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(monkeypatch):
     answers = MockAnswers(workers=[worker])
 
     with pytest.raises(
-        ValueError,
-        match=re.escape("decodes its first 1 ids to 'X', where the text does not begin"),
+        ValueError, match=re.escape(f"decodes its {refused_at}, where the text does not begin")
     ):
-        answers.enqueue_with_logprobs("af")
+        answers.enqueue_with_logprobs(text)
 
     assert answers.enqueued == 0
 

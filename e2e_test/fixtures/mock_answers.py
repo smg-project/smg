@@ -92,42 +92,50 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     A piece is the text an id adds to the decode of the ids before it, as a
     streaming detokenizer emits it (``DecodeStream``, and the gateway's own):
     a sentencepiece token's leading space is its own, and a WordPiece
-    continuation joins the word before it. While the decode so far has not
-    grown or ends in U+FFFD (a character not yet complete, or one the text
-    holds), an id adds an empty piece and a later one carries the text; the
-    last id carries what is left. Refused when the text has no tokens, when
-    its ids do not decode back to it (a normalizer that rewrites it, a
-    character the vocabulary drops), since the text wire and the token wire
-    would answer differently, or when a decode so far is not where the text
-    begins (a decoder that rewrites text a later id joins).
+    continuation joins the word before it. A character split over several
+    ids rides on the id that completes it; the ids before add only the text
+    before the character (``DecodeStream`` holds that text back with it). The
+    pieces of the first ``k`` ids are so what the token wire shows for those
+    ids when the answer is cut there: their decode, an incomplete last
+    character dropped.
+
+    Refused, the text wire and the token wire answering differently, when
+    the text has no tokens, when its ids do not decode back to it (a
+    normalizer that rewrites it, a character the vocabulary drops), when a
+    decode so far is not where the text begins (a decoder that rewrites text
+    a later id joins), or when the text holds U+FFFD (the token wire shows
+    it, once complete, where its decode cannot tell it from a character not
+    yet complete).
     """
     tokenizer = _tokenizer(model_dir)
     ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
     if not ids:
         raise ValueError(f"{text!r}: no tokens to state a logprob for")
+    advice = "state this answer as pieces (enqueue([...], output_ids=[...], logprobs=[...]))"
+    if "\ufffd" in text:
+        raise ValueError(
+            f"{text!r}: it holds U+FFFD, which its decode cannot tell from a character "
+            f"not yet complete; {advice}"
+        )
     decoded: str = tokenizer.decode(ids, skip_special_tokens=False)
     if decoded != text:
         raise ValueError(
             f"{text!r}: the model's tokenizer decodes its ids to {decoded!r}, so the text "
-            "and token wires would answer differently; state this answer as pieces "
-            "(enqueue([...], output_ids=[...], logprobs=[...]))"
+            f"and token wires would answer differently; {advice}"
         )
     pieces: list[str] = []
     emitted = 0
     for end in range(1, len(ids) + 1):
         so_far: str = tokenizer.decode(ids[:end], skip_special_tokens=False)
-        settled = len(so_far) > emitted and not so_far.endswith("\ufffd")
-        if not settled and end < len(ids):
-            pieces.append("")
-            continue
-        if not text.startswith(so_far):
+        # A character not yet complete decodes to U+FFFD, which the text does not hold.
+        complete = so_far.rstrip("\ufffd")
+        if len(complete) < emitted or not text.startswith(complete):
             raise ValueError(
                 f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
-                "where the text does not begin; state this answer as pieces "
-                "(enqueue([...], output_ids=[...], logprobs=[...]))"
+                f"where the text does not begin; {advice}"
             )
-        pieces.append(so_far[emitted:])
-        emitted = len(so_far)
+        pieces.append(complete[emitted:])
+        emitted = len(complete)
     return ids, pieces
 
 
