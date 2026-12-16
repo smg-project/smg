@@ -600,6 +600,9 @@ impl PodSight {
         let mut seen = vec![phase];
         put_texts(&mut seen, &self.sockets);
         own.metadata.insert(format!("{POD_SEEN}{name}"), seen);
+        if !self.socket().is_empty() {
+            NameClaim::adopt(own, name, self.socket());
+        }
     }
 
     /// Sees the pod again. A sight with no socket keeps the one seen last.
@@ -723,13 +726,26 @@ impl NameClaim {
     }
 
     /// Records that `pods` at `socket` confirmed `member` last; with none, a pod the watch
-    /// does not follow there did, such as a namesake waiting for the name.
+    /// does not follow there did, such as a namesake waiting for the name. A pod answers
+    /// as one member at a socket, so this ends its other claims there.
     fn confirm(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
+        Self::drop_pods(own, &pods, &[socket.to_owned()]);
+        Self::store(own, member, socket, pods);
+    }
+
+    fn store(own: &mut NodeState, member: &str, socket: &str, pods: Vec<String>) {
         let key = format!("{NAME_OF}{member}");
         let texts: Vec<String> = std::iter::once(socket.to_owned()).chain(pods).collect();
         let mut bytes = Vec::new();
         put_texts(&mut bytes, &texts);
         own.metadata.insert(key, bytes);
+    }
+
+    /// Gives the pod `name` the claims no followed pod made at `socket`, its own now.
+    fn adopt(own: &mut NodeState, name: &str, socket: &str) {
+        for member in Self::unfollowed_at(own, &[socket.to_owned()]) {
+            Self::store(own, &member, socket, vec![name.to_owned()]);
+        }
     }
 
     /// Records the member a discovery's alias binds: the pods seen at its socket at the
@@ -766,16 +782,34 @@ impl NameClaim {
     /// Drops the claims of the pod `name` at `sockets` once it is gone, so a pod that
     /// takes its name starts with none there.
     fn release(own: &mut NodeState, name: &str, sockets: &[String]) {
-        let released: Vec<(String, Self)> = Self::each(own)
-            .filter(|(_, claim)| claim.holds(name, sockets))
+        Self::drop_pods(own, &[name.to_owned()], sockets);
+    }
+
+    /// Leaves the claims the pod `name` was only credited with at `socket`, as its watch
+    /// never saw it there, to no pod: the next pod followed there, or a namesake's end
+    /// there, takes them.
+    fn unfollow(own: &mut NodeState, name: &str, socket: &str) {
+        let guessed: Vec<String> = Self::each(own)
+            .filter(|(_, claim)| claim.holds(name, &[socket.to_owned()]))
+            .map(|(member, _)| member.to_owned())
+            .collect();
+        for member in guessed {
+            Self::store(own, &member, socket, Vec::new());
+        }
+    }
+
+    /// Drops `pods` from each claim at `sockets`; a claim left with none ends.
+    fn drop_pods(own: &mut NodeState, pods: &[String], sockets: &[String]) {
+        let held: Vec<(String, Self)> = Self::each(own)
+            .filter(|(_, claim)| pods.iter().any(|pod| claim.holds(pod, sockets)))
             .map(|(member, claim)| (member.to_owned(), claim))
             .collect();
-        for (member, mut claim) in released {
-            claim.pods.retain(|pod| pod != name);
+        for (member, mut claim) in held {
+            claim.pods.retain(|pod| !pods.contains(pod));
             if claim.pods.is_empty() {
                 Self::forget(own, &member);
             } else {
-                Self::confirm(own, &member, &claim.socket, claim.pods);
+                Self::store(own, &member, &claim.socket, claim.pods);
             }
         }
     }
@@ -988,13 +1022,13 @@ fn note_probe_address(
             own.metadata.remove(&format!("{POD_PROBE}{name}"));
             if !matches!(write, Write::Terminating { .. }) {
                 own.metadata.remove(&format!("{POD_SEEN}{name}"));
-                // One its watch never saw at a socket frees what its discovery's alias bound
-                // to its name, so the next pod of the name starts with none of it.
-                let mut released = ended.sockets.clone();
-                if released.iter().all(String::is_empty) {
-                    released.extend(held_address);
+                NameClaim::release(own, name, &ended.sockets);
+                if let Some(address) = held_address
+                    .as_ref()
+                    .filter(|_| ended.sockets.iter().all(String::is_empty))
+                {
+                    NameClaim::unfollow(own, name, address);
                 }
-                NameClaim::release(own, name, &released);
             }
         }
         Write::SeenTerminating { socket, .. } => {
