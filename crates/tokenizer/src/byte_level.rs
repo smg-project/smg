@@ -817,38 +817,59 @@ struct Withheld {
     seed_fed_lo: u32,
 }
 
+/// Outcome of checking [`Withheld`] for settled text.
+enum Settled<'a> {
+    /// Still incomplete or ending in U+FFFD; keep withholding.
+    Pending,
+    /// Settled and all of `pending.bytes` validated as UTF-8 in one pass.
+    Valid(&'a str),
+    /// Settled after an invalid sequence or a previously checked prefix; emit
+    /// through `String::from_utf8_lossy`.
+    Lossy,
+}
+
 impl Withheld {
-    /// Whether the lossy text of the bytes is [`settled`], read from the
-    /// bytes behind `checked` alone: the text of the bytes before them is
-    /// final, so the whole is converted once, at the step that emits it,
-    /// and not at every token of a run that stays withheld (a run of U+FFFD
-    /// tokens, or of bytes that never form a character).
+    /// Checks whether the lossy text of the bytes is [`settled`], reading only
+    /// the bytes behind `checked`. When `checked` started at zero and the whole
+    /// buffer validates as UTF-8 on the first pass, returns [`Settled::Valid`]
+    /// borrowing the validated `&str` so the caller skips `from_utf8_lossy`.
     #[inline(always)]
-    fn settled(&mut self) -> bool {
+    fn settled_str(&mut self) -> Settled<'_> {
         let mut rest = &self.bytes[self.checked..];
         loop {
             match std::str::from_utf8(rest) {
                 Ok(text) => {
                     #[cfg(test)]
                     count_validated(rest.len());
+                    let whole = rest.len() == self.bytes.len();
                     self.checked = self.bytes.len();
                     if !text.is_empty() {
                         self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
                     }
-                    return self.checked != 0 && !self.ends_replaced;
+                    if self.checked == 0 || self.ends_replaced {
+                        return Settled::Pending;
+                    }
+                    return if whole {
+                        Settled::Valid(text)
+                    } else {
+                        Settled::Lossy
+                    };
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
                     let Some(invalid) = error.error_len() else {
                         // The start of a character whose other bytes have
-                        // not come: it renders as U+FFFD until they do.
+                        // not come: it renders as U+FFFD until they do. Keep
+                        // `checked` at 0 for short valid prefixes (< 32 B) so
+                        // the completing token still validates the whole slice
+                        // once and takes `Settled::Valid`.
                         #[cfg(test)]
                         count_validated(rest.len());
-                        self.checked += valid;
-                        if valid != 0 {
+                        if valid != 0 && (self.checked != 0 || valid >= 32) {
+                            self.checked += valid;
                             self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
                         }
-                        return false;
+                        return Settled::Pending;
                     };
                     #[cfg(test)]
                     count_validated(valid + invalid);
@@ -858,6 +879,12 @@ impl Withheld {
                 }
             }
         }
+    }
+
+    /// Whether the lossy text of the bytes is [`settled`].
+    #[inline(always)]
+    fn settled(&mut self) -> bool {
+        !matches!(self.settled_str(), Settled::Pending)
     }
 
     /// Forgets the bytes with what was read of them.
@@ -1123,8 +1150,14 @@ fn withhold_into(
     out: &mut String,
 ) -> bool {
     pending.bytes.extend_from_slice(bytes);
-    if !pending.settled() {
-        return false;
+    match pending.settled_str() {
+        Settled::Pending => return false,
+        Settled::Valid(settled) => {
+            out.push_str(settled);
+            pending.clear();
+            return true;
+        }
+        Settled::Lossy => {}
     }
     #[cfg(test)]
     count_validated(pending.bytes.len());
