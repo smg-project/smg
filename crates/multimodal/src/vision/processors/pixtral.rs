@@ -64,6 +64,10 @@ thread_local! {
 /// [`WIRE_STRIP_SCRATCH`] without zeroing previously written bytes; falls back
 /// to a fresh buffer only if re-entered on the same thread.
 fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut [u8]) -> R) -> R {
+    debug_assert!(
+        need <= WIRE_STRIP_PIXELS,
+        "WIRE_STRIP_SCRATCH is capped at WIRE_STRIP_PIXELS ({WIRE_STRIP_PIXELS}), got {need}"
+    );
     let total = 3 * need;
     WIRE_STRIP_SCRATCH.with(|cell| {
         if let Ok(mut buf) = cell.try_borrow_mut() {
@@ -347,34 +351,46 @@ impl PixtralProcessor {
             channel_block: plane,
             ..self.norm
         };
+        // Prepare the first image before taking the wire so a large source
+        // conversion (e.g. grayscale -> RGB) and resize finish and drop before
+        // the output wire buffer is reserved.
+        let first = self.resized(images[0])?;
         let total_pixels = batch_size.saturating_mul(plane);
-        let wire = if total < APPEND_WIRE_MAX_BYTES {
+        let wire = if total < APPEND_WIRE_MAX_BYTES && plane <= WIRE_STRIP_PIXELS {
             let mut wire = buffer_pool::take_empty(total)
                 .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
             if total_pixels <= DIRECT_BF16_F32_MAX_PIXELS {
-                self.append_wire_images_direct(images, &norm, dtype, &mut wire)?;
+                self.append_wire_images_direct(first, &images[1..], &norm, dtype, &mut wire)?;
             } else if let Some(writer) = self.writer_for(dtype) {
-                self.append_wire_images_striped(images, writer, elem, &mut wire)?;
+                self.append_wire_images_striped(first, &images[1..], writer, elem, &mut wire)?;
             } else {
-                self.append_wire_images_direct(images, &norm, dtype, &mut wire)?;
+                self.append_wire_images_direct(first, &images[1..], &norm, dtype, &mut wire)?;
             }
             wire
         } else {
             let mut wire = buffer_pool::try_take(total)
                 .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
-            if dtype == EncoderDtype::BFloat16 && self.bf16_formula.is_some() {
-                if let Some(formula) = &self.bf16_formula {
-                    self.write_wire_images_bf16_formula(images, formula, image_bytes, &mut wire)?;
-                }
+            if let (EncoderDtype::BFloat16, Some(formula)) = (dtype, &self.bf16_formula) {
+                self.write_wire_images_bf16_formula(
+                    first,
+                    &images[1..],
+                    formula,
+                    image_bytes,
+                    &mut wire,
+                )?;
             } else if let Some(writer) = self.writer_for(dtype) {
                 self.write_wire_images_striped(
-                    images,
+                    (first, &images[1..]),
                     writer,
                     plane,
                     elem,
                     image_bytes,
                     &mut wire,
                 )?;
+            } else {
+                return Err(TransformError::ShapeError(format!(
+                    "unsupported Pixtral wire dtype {dtype}"
+                )));
             }
             wire
         };
@@ -411,17 +427,19 @@ impl PixtralProcessor {
     #[inline(never)]
     fn append_wire_images_direct(
         &self,
-        images: &[&DynamicImage],
+        first: Cow<'_, [u8]>,
+        rest: &[&DynamicImage],
         norm: &PixelNorm,
         dtype: EncoderDtype,
         wire: &mut Vec<u8>,
     ) -> Result<(), TransformError> {
         #[cfg(test)]
         tests::record_road(|v| v.direct += 1);
-        for image in images {
+        append_planes_direct(wire, first.as_chunks::<3>().0, norm, dtype);
+        drop(first);
+        for image in rest {
             let resized = self.resized(image)?;
-            let (pixels, _) = resized.as_chunks::<3>();
-            append_planes_direct(wire, pixels, norm, dtype);
+            append_planes_direct(wire, resized.as_chunks::<3>().0, norm, dtype);
         }
         Ok(())
     }
@@ -429,7 +447,8 @@ impl PixtralProcessor {
     #[inline(never)]
     fn append_wire_images_striped(
         &self,
-        images: &[&DynamicImage],
+        first: Cow<'_, [u8]>,
+        rest: &[&DynamicImage],
         writer: &WireWriter,
         elem: usize,
         wire: &mut Vec<u8>,
@@ -438,13 +457,18 @@ impl PixtralProcessor {
         tests::record_road(|v| v.striped += 1);
         let splitter = RgbSplitter::detect();
         let mut out = [0u8; 1024];
-        for image in images {
-            let resized = self.resized(image)?;
-            with_split_planes(&resized, splitter, |r, g, b| {
+        let mut append_one = |resized: &[u8]| {
+            with_split_planes(resized, splitter, |r, g, b| {
                 append_writer_plane(wire, r, writer, elem, 0, &mut out);
                 append_writer_plane(wire, g, writer, elem, 1, &mut out);
                 append_writer_plane(wire, b, writer, elem, 2, &mut out);
             });
+        };
+        append_one(&first);
+        drop(first);
+        for image in rest {
+            let resized = self.resized(image)?;
+            append_one(&resized);
         }
         Ok(())
     }
@@ -452,14 +476,20 @@ impl PixtralProcessor {
     #[inline(never)]
     fn write_wire_images_bf16_formula(
         &self,
-        images: &[&DynamicImage],
+        first: Cow<'_, [u8]>,
+        rest: &[&DynamicImage],
         formula: &PatchFormula,
         image_bytes: usize,
         wire: &mut [u8],
     ) -> Result<(), TransformError> {
         #[cfg(test)]
         tests::record_road(|v| v.striped += 1);
-        for (image, slot) in images.iter().zip(wire.chunks_exact_mut(image_bytes.max(1))) {
+        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+        if let Some(slot) = slots.next() {
+            formula.write_planes(slot, &first);
+        }
+        drop(first);
+        for (image, slot) in rest.iter().zip(slots) {
             let resized = self.resized(image)?;
             formula.write_planes(slot, &resized);
         }
@@ -469,7 +499,7 @@ impl PixtralProcessor {
     #[inline(never)]
     fn write_wire_images_striped(
         &self,
-        images: &[&DynamicImage],
+        (first, rest): (Cow<'_, [u8]>, &[&DynamicImage]),
         writer: &WireWriter,
         plane: usize,
         elem: usize,
@@ -482,10 +512,9 @@ impl PixtralProcessor {
         let need = plane.min(WIRE_STRIP_PIXELS);
         let plane_bytes = plane * elem;
         with_strip_scratch(need, |r_buf, g_buf, b_buf| {
-            for (image, slot) in images.iter().zip(wire.chunks_exact_mut(image_bytes.max(1))) {
-                let resized = self.resized(image)?;
-                let (r_dst, rest) = slot.split_at_mut(plane_bytes);
-                let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
+            let mut write_one = |resized: &[u8], slot: &mut [u8]| {
+                let (r_dst, rest_slot) = slot.split_at_mut(plane_bytes);
+                let (g_dst, b_dst) = rest_slot.split_at_mut(plane_bytes);
                 for (idx, chunk) in resized.chunks(need * 3).enumerate() {
                     let n = chunk.len() / 3;
                     splitter.split(chunk, &mut r_buf[..n], &mut g_buf[..n], &mut b_buf[..n]);
@@ -495,6 +524,15 @@ impl PixtralProcessor {
                     writer.write_run(&mut g_dst[off..off + bytes], &g_buf[..n], 1);
                     writer.write_run(&mut b_dst[off..off + bytes], &b_buf[..n], 2);
                 }
+            };
+            let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+            if let Some(slot) = slots.next() {
+                write_one(&first, slot);
+            }
+            drop(first);
+            for (image, slot) in rest.iter().zip(slots) {
+                let resized = self.resized(image)?;
+                write_one(&resized, slot);
             }
             Ok(())
         })
