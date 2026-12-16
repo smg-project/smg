@@ -724,8 +724,8 @@ def _grpc_health_check(host: str, port: int, timeout: float) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _find_available_ports(base_port: int, count: int) -> list[int]:
-    """Find *count* available ports starting near *base_port*.
+def _find_available_ports(base_port: int, count: int, reserved: int | None = None) -> list[int]:
+    """Find *count* available ports starting near *base_port*, never *reserved*.
 
     Uses socket bind test (no sglang dependency).  Ports are spaced with a
     small random offset to reduce collisions across concurrent launches.
@@ -733,7 +733,7 @@ def _find_available_ports(base_port: int, count: int) -> list[int]:
     ports: list[int] = []
     candidate = base_port
     while len(ports) < count:
-        if _is_port_available(candidate):
+        if candidate != reserved and _is_port_available(candidate):
             ports.append(candidate)
             candidate += random.randint(1, 5)
         else:
@@ -866,9 +866,10 @@ def _check_http_worker_keys(
     ``VLLM_API_KEY``, by the worker's own rule: vLLM takes the ``--api-key``
     list when one is given, even one with no usable entry, and reads
     ``VLLM_API_KEY`` only when none is; other backends read no such variable.
-    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves. The
-    gateway reads a key file only when it starts, after the workers, so a key
-    file is refused here: the key it holds cannot be compared.
+    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves. A
+    key file is not compared: the gateway alone reads it, when it starts and
+    on each rotation, and a second read here could see another key, or none
+    from a pipe.
     """
     worker_keys = getattr(args, "api_key", None)
     if isinstance(worker_keys, str):
@@ -876,11 +877,11 @@ def _check_http_worker_keys(
     if not worker_keys and args.backend == "vllm":
         worker_keys = [os.environ.get("VLLM_API_KEY")]
     worker_keys = [key for key in worker_keys or [] if key]
-    if worker_keys and (gateway_key_file is not None or gateway_key not in worker_keys):
+    if worker_keys and gateway_key_file is None and gateway_key not in worker_keys:
         parser.error(
             "the workers require an API key (--api-key or VLLM_API_KEY): give the gateway"
-            " one of them by --router-api-key or SMG_API_KEY; the gateway sends it to the"
-            " workers, and reads a key file only after they start, too late to check"
+            " one of them by --router-api-key, SMG_API_KEY or a key file; the gateway"
+            " sends its key to the workers"
         )
 
 
@@ -1220,7 +1221,10 @@ class ServeOrchestrator:
     # -- internal -----------------------------------------------------------
 
     def _launch_workers(self) -> None:
-        ports = _find_available_ports(self.args.worker_base_port, self.args.data_parallel_size)
+        # The gateway binds its port after the workers start: a probe finds it free.
+        ports = _find_available_ports(
+            self.args.worker_base_port, self.args.data_parallel_size, reserved=self.args.port
+        )
         if getattr(self.args, "connection_mode", "grpc") == "zmq":
             _reject_handshake_port_collisions(ports)
         host = self.args.worker_host

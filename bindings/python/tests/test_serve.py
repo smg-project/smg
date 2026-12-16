@@ -535,13 +535,13 @@ class TestParseServeArgs:
             # The gateway's own sources replace the borrowed worker key.
             (["--api-key", "a", "b"], {"SMG_API_KEY": "z"}, False),
             (["--api-key", "a", "b"], {"SMG_API_KEY": "b"}, True),
-            # The gateway reads a key file only after the workers start, too
-            # late to check; with no worker key there is nothing to check.
-            (["--api-key", "a", "--router-api-key-file", "/run/key"], {}, False),
-            (["--api-key", "a"], {"SMG_API_KEY_FILE": "/run/key"}, False),
-            (["--router-api-key-file", "/run/key"], {}, True),
-            # No worker key a client could present.
+            # A key file is the gateway's to read, so it is not compared.
+            (["--api-key", "a", "--router-api-key-file", "/run/key"], {}, True),
+            (["--api-key", "a"], {"SMG_API_KEY_FILE": "/run/key"}, True),
+            ([], {"VLLM_API_KEY": "w", "SMG_API_KEY_FILE": "/run/key"}, True),
+            # No key a client could present, the worker's or the gateway's own.
             (["--api-key", " a"], {}, False),
+            (["--api-key", "valid", "k\u00e4"], {"SMG_API_KEY": "k\u00e4"}, False),
         ],
     )
     def test_vllm_http_gateway_key_from_any_source(self, extra, env, accepted, monkeypatch):
@@ -562,6 +562,7 @@ class TestParseServeArgs:
     @pytest.mark.parametrize(
         "file_flags",
         [
+            ["--router-api-key-file"],
             ["--router-tenant-api-keys-file"],
             ["--router-control-plane-api-keys-file"],
             ["--router-history-backend", "redis", "--router-redis-url-file"],
@@ -620,11 +621,27 @@ class TestParseServeArgs:
         router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
         assert (router_args.api_key, router_args.api_key_file) == (api_key, api_key_file)
 
-    @pytest.mark.parametrize("worker_keys", [[" k1"], " k1", " ", ["k\n1", "k\u00e41"]])
-    def test_worker_keys_no_client_can_present_are_refused(self, worker_keys):
-        """Lending none of the worker's keys would start the gateway without authentication."""
-        args = argparse.Namespace(connection_mode="grpc", api_key=worker_keys)
-        with pytest.raises(ValueError, match="--api-key"):
+    @pytest.mark.parametrize(
+        ("given", "env"),
+        [
+            # The worker keys, none of which a client can send.
+            ({"api_key": [" k1"]}, {}),
+            ({"api_key": " k1"}, {}),
+            ({"api_key": " "}, {}),
+            ({"api_key": ["k\n1", "k\u00e41"]}, {}),
+            # The gateway's own key, from each of its sources.
+            ({"api_key": ["k\u00e4"], "router_api_key": "k\u00e4"}, {}),
+            ({"api_key": ["valid", "k\u00e4"]}, {"SMG_API_KEY": "k\u00e4"}),
+            ({"router_api_key": " g"}, {}),
+            ({}, {"SMG_API_KEY": " "}),
+        ],
+    )
+    def test_keys_no_client_can_present_are_refused(self, given, env, monkeypatch):
+        """Whatever its source, the gateway's key is one a client can send as a bearer token."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        args = argparse.Namespace(connection_mode="grpc", **given)
+        with pytest.raises(ValueError, match="Bearer"):
             RouterArgs.from_cli_args(args, use_router_prefix=True)
 
     @pytest.mark.parametrize("connection_mode", ["grpc", "http"])
@@ -2186,6 +2203,30 @@ class TestServeOrchestrator:
 
         assert len(orch.workers) == 1
         assert orch.workers[0][1] == 50051
+
+    @pytest.mark.parametrize(
+        ("worker_base_port", "data_parallel_size", "worker_ports"),
+        [
+            (8080, 1, [8081]),
+            (8079, 2, [8079, 8081]),
+            (31000, 2, [31000, 31001]),
+        ],
+    )
+    def test_launch_workers_leaves_the_gateway_port_free(
+        self, worker_base_port, data_parallel_size, worker_ports
+    ):
+        """The gateway binds its --port after the workers start, so no worker takes it."""
+        args = _make_args(
+            port=8080, worker_base_port=worker_base_port, data_parallel_size=data_parallel_size
+        )
+        orch = ServeOrchestrator("sglang", args, [])
+        with (
+            patch("smg.serve._is_port_available", return_value=True),
+            patch("smg.serve.random.randint", return_value=1),
+            patch.object(orch.launcher, "launch", return_value=MagicMock(pid=1)),
+        ):
+            orch._launch_workers()
+        assert [port for _, port in orch.workers] == worker_ports
 
     def test_launch_workers_passes_gpu_env(self):
         """_launch_workers passes CUDA_VISIBLE_DEVICES via gpu_env for each dp_rank."""

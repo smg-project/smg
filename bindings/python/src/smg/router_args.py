@@ -277,10 +277,14 @@ def _file_option(
     return value
 
 
+_PRESENTABLE_KEY_RULE = "nonempty printable ASCII with no surrounding spaces"
+
+
 def _presentable_key(key: str) -> bool:
     """Whether a client can send the key as ``Authorization: Bearer <key>``:
-    a header value is printable ASCII and loses its surrounding spaces."""
-    return key.isascii() and key.isprintable() and key == key.strip()
+    a header value is printable ASCII and loses its surrounding spaces, and
+    an empty one carries no key."""
+    return bool(key) and key.isascii() and key.isprintable() and key == key.strip()
 
 
 def _read_text(path: str, file_flag: str) -> str:
@@ -3600,10 +3604,10 @@ class RouterArgs:
         The gateway's own sources come first: its flag, else ``SMG_API_KEY``,
         else its key file; a value beside a file is refused. With none, the
         backend's ``--api-key`` (the worker's) lends its first key a client
-        can present, unless the fallback is disabled; keys with none such are
-        refused, as the gateway would otherwise start without authentication.
-        The file is not read here: the binding reads it, at start and on each
-        rotation.
+        can present, unless the fallback is disabled. A key that resolves as
+        a value is one a client can present, whatever its source, or it is
+        refused, as is a worker ``--api-key`` with no such key. The file is
+        not read here: the binding reads it, at start and on each rotation.
         """
         prefix = "router_" if use_router_prefix else ""
         cli_args_dict = vars(args)
@@ -3616,18 +3620,27 @@ class RouterArgs:
             if key is not None:
                 raise _given_twice(_API_KEY_SOURCES)
             return None, key_file
-        if key is None and not disable_arg_fallback:
-            worker_keys = cli_args_dict.get("api_key")
-            if isinstance(worker_keys, str):
-                worker_keys = [worker_keys]
-            worker_keys = [worker_key for worker_key in worker_keys or [] if worker_key]
-            key = next(filter(_presentable_key, worker_keys), None)
-            if worker_keys and key is None:
+        if key is not None:
+            if not _presentable_key(key):
+                flag = f"--{prefix.replace('_', '-')}api-key"
                 raise ValueError(
-                    "--api-key gives no key a client can send as 'Authorization: Bearer <key>'"
-                    " (printable ASCII, no surrounding spaces); give the gateway its own"
-                    " with --router-api-key or SMG_API_KEY"
+                    f"the gateway's API key ({flag} or {_API_KEY_SOURCES.env}) is not one a"
+                    f" client can send as 'Authorization: Bearer <key>': {_PRESENTABLE_KEY_RULE}"
                 )
+            return key, None
+        if disable_arg_fallback:
+            return None, None
+        worker_keys = cli_args_dict.get("api_key")
+        if isinstance(worker_keys, str):
+            worker_keys = [worker_keys]
+        worker_keys = [worker_key for worker_key in worker_keys or [] if worker_key]
+        key = next(filter(_presentable_key, worker_keys), None)
+        if worker_keys and key is None:
+            raise ValueError(
+                "--api-key gives no key a client can send as 'Authorization: Bearer <key>'"
+                f" ({_PRESENTABLE_KEY_RULE}); give the gateway its own with --router-api-key or"
+                " SMG_API_KEY"
+            )
         return key, None
 
     @classmethod
