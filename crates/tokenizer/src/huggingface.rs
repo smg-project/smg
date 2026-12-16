@@ -4733,6 +4733,7 @@ fn apply_deepseek_v4(
         deepseek_response_format(params, false),
     );
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    let drop_thinking = resolve_drop_thinking(msgs);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,
@@ -4770,9 +4771,10 @@ fn apply_deepseek_v4(
     };
     let encode_params = deepseek_v4::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(msgs),
+        drop_thinking,
         reasoning_effort,
     };
+    let msgs = owned.map_or(Cow::Borrowed(messages), Cow::Owned);
     deepseek_v4::render_messages(msgs, thinking_mode, &encode_params)
         .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
 }

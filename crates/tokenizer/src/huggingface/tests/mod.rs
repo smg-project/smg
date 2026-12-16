@@ -1519,7 +1519,7 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
     let render = |config: &serde_json::Value,
                   messages: &[serde_json::Value],
                   tools: Option<&[serde_json::Value]>,
-                  format: serde_json::Value,
+                  format: Option<serde_json::Value>,
                   thinking: Option<bool>|
      -> String {
         let temp = TempDir::new().unwrap();
@@ -1527,7 +1527,10 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
         fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
         let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-        let kwargs = HashMap::from([("response_format".to_string(), format)]);
+        let kwargs: HashMap<String, serde_json::Value> = format
+            .into_iter()
+            .map(|format| ("response_format".to_string(), format))
+            .collect();
         tokenizer
             .apply_chat_template(
                 messages,
@@ -1565,35 +1568,35 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
 
     // DeepSeek's API's prompts.
     assert_eq!(
-        render(&v41, &user, None, json_object.clone(), off),
+        render(&v41, &user, None, Some(json_object.clone()), off),
         format!(
             "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
             block(r#"{"type": "json_object"}"#)
         )
     );
     assert_eq!(
-        render(&v41, &user, None, json_schema.clone(), off),
+        render(&v41, &user, None, Some(json_schema.clone()), off),
         format!(
             "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
             block(schema)
         )
     );
     assert_eq!(
-        render(&v41, &system_user, None, json_schema.clone(), off),
+        render(&v41, &system_user, None, Some(json_schema.clone()), off),
         format!(
             "<｜begin▁of▁sentence｜><｜System｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
             block(schema)
         )
     );
     assert_eq!(
-        render(&v4, &user, None, json_schema.clone(), off),
+        render(&v4, &user, None, Some(json_schema.clone()), off),
         format!(
             "<｜begin▁of▁sentence｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
             block(schema)
         )
     );
     assert_eq!(
-        render(&v4, &system_user, None, json_schema.clone(), off),
+        render(&v4, &system_user, None, Some(json_schema.clone()), off),
         format!(
             "<｜begin▁of▁sentence｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
             block(schema)
@@ -1603,13 +1606,13 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
     // With thinking on, the block still ends the system message, after
     // V4.1's effort line.
     for config in [&v41, &v4] {
-        let text = render(config, &user, None, json_schema.clone(), None);
+        let text = render(config, &user, None, Some(json_schema.clone()), None);
         assert!(
             text.contains(&format!("{}<｜User｜>USR1 json", block(schema))),
             "{config}: {text}"
         );
     }
-    let text = render(&v41, &user, None, json_schema.clone(), None);
+    let text = render(&v41, &user, None, Some(json_schema.clone()), None);
     let effort_at = text.find("Reasoning Effort").expect("V4.1's effort line");
     let format_at = text.find("## Response Format:").expect("the format block");
     assert!(effort_at < format_at, "{text}");
@@ -1621,7 +1624,7 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
     ];
     for config in [&v41, &v4] {
-        let text = render(config, &user, Some(&tool), json_schema.clone(), off);
+        let text = render(config, &user, Some(&tool), Some(json_schema.clone()), off);
         let tools_at = text.find("get_weather").expect("the tools block");
         let format_at = text.find("## Response Format:").expect("the format block");
         assert!(tools_at < format_at, "{config}: {text}");
@@ -1635,7 +1638,13 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         json!({"role": "system", "content": "SYS2 json"}),
         json!({"role": "user", "content": "USR3 json"}),
     ];
-    let text = render(&v41, &later_system, Some(&tool), json_schema.clone(), off);
+    let text = render(
+        &v41,
+        &later_system,
+        Some(&tool),
+        Some(json_schema.clone()),
+        off,
+    );
     let system_at = text.find("<｜System｜>SYS2 json").expect("the system turn");
     let tools_at = text.find("get_weather").expect("the tools block");
     let format_at = text.find("## Response Format:").expect("the format block");
@@ -1645,26 +1654,35 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         "{text}"
     );
 
-    // Nothing is written for V4's JSON object, for V3.2, for a text format,
-    // for a `null` kwarg or for an empty schema, and no system message is
-    // added for one.
+    // Nothing is written for V4's JSON object or for V3.2.
     assert_eq!(
-        render(&v4, &user, None, json_object.clone(), off),
+        render(&v4, &user, None, Some(json_object.clone()), off),
         "<｜begin▁of▁sentence｜><｜User｜>USR1 json<｜Assistant｜></think>"
     );
-    let v32_text = render(&v32, &user, Some(&tool), json_schema.clone(), off);
+    let v32_text = render(&v32, &user, Some(&tool), Some(json_schema.clone()), off);
     assert!(v32_text.contains("get_weather"), "{v32_text}");
     assert!(!v32_text.contains("## Response Format"), "{v32_text}");
+
+    // A text format, a `null` kwarg and an empty schema render the prompt of
+    // the request without one, no system turn added: a conversation that
+    // opens with an assistant turn shows one on V4 too, which writes no
+    // system token.
     let empty_schema =
         json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {}}});
+    let assistant_first = [
+        json!({"role": "assistant", "content": "ANS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
     for config in [&v41, &v4] {
-        for format in [json!({"type": "text"}), json!(null), empty_schema.clone()] {
-            let text = render(config, &user, None, format.clone(), off);
-            assert!(
-                !text.contains("## Response Format"),
-                "{config} {format}: {text}"
-            );
-            assert!(!text.contains("<｜System｜>"), "{config} {format}: {text}");
+        for messages in [&user[..], &assistant_first[..]] {
+            let plain = render(config, messages, None, None, off);
+            for format in [json!({"type": "text"}), json!(null), empty_schema.clone()] {
+                assert_eq!(
+                    render(config, messages, None, Some(format.clone()), off),
+                    plain,
+                    "{config} {format}"
+                );
+            }
         }
     }
 }
