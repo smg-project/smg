@@ -1913,7 +1913,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     outcomes.push((worker, outcome));
                     continue;
                 };
-                if load.loads.is_empty() {
+                if load.current_ranks().next().is_none() {
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
                 }

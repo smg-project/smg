@@ -3410,17 +3410,20 @@ fn fleet_loads_tags_ranks_and_aggregates() {
     registry.register(make_worker("http://w:2", 1, 1)).unwrap();
     registry.register(make_worker("http://w:1", 1, 1)).unwrap();
 
+    let mut withdrawn = load_report(&[(0, 2, 0, 0.5), (1, 9, 8, 1.0)]);
+    withdrawn.loads[1].verdict_excluded = true;
     let snapshot = LoadSnapshot::from_loads_for_test(vec![
         (
             "http://w:1".to_string(),
             load_report(&[(0, 4, 1, 0.25), (1, 6, 3, 0.75)]),
         ),
-        ("http://w:2".to_string(), load_report(&[(0, 2, 0, 0.5)])),
+        ("http://w:2".to_string(), withdrawn),
     ]);
 
     let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
 
-    assert_eq!(body.dp_rank_count, 3);
+    // A withdrawn rank lists no row, so the answer reads as short of a rank.
+    assert_eq!(body.dp_rank_count, 4);
     assert_eq!(body.loads.len(), 3);
     assert_eq!(body.version, "smg-1.2.3");
     assert!(!body.timestamp.is_empty());

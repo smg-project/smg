@@ -521,8 +521,19 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
             } else {
                 assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
                 let snapshot = monitor.load_snapshot();
-                let report = snapshot.get(worker.url()).expect("a report on file");
-                let queued: i32 = report.current_ranks().map(|r| r.num_waiting_reqs).sum();
+                let report = snapshot.get(worker.url());
+                let listed = !answer.loads.is_empty();
+                assert_eq!(
+                    report.is_some(),
+                    listed,
+                    "{case}: a poll of no rank withdraws"
+                );
+                let queued: i32 = report.map_or(0, |report| {
+                    report
+                        .current_ranks()
+                        .map(|rank| rank.num_waiting_reqs)
+                        .sum()
+                });
                 assert!(*vetoed || queued < 8, "{case}: the omitted push counts");
             }
         }
