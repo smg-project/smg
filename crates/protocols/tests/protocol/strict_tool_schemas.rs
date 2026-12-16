@@ -1592,6 +1592,22 @@ fn strict_tool_local_references_follow_their_dialect() {
 }
 
 #[test]
+fn strict_tool_a_keyword_every_value_meets_narrows_no_negated_kind() {
+    for (exit, negated, refusal) in [
+        ("string", json!({"type": "string", "minLength": 0}), true),
+        ("string", json!({"type": "string", "minLength": 1}), false),
+        ("array", json!({"type": "array", "items": true}), true),
+        ("array", json!({"type": "array", "minItems": 0}), true),
+        ("array", json!({"type": "array", "minItems": 1}), false),
+    ] {
+        let next = json!({"anyOf": [{"$ref": "#"}, {"type": exit}], "not": negated});
+        let schema = json!({"type": "object", "required": ["next"],
+                            "properties": {"next": next}});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+}
+
+#[test]
 fn strict_tool_literal_exits_must_satisfy_every_constraint_on_the_value() {
     for (left, right, refusal) in [
         (json!({"const": "x"}), json!({"enum": ["y"]}), true),

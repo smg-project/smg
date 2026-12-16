@@ -536,15 +536,19 @@ fn reference_or_annotation(key: &str) -> bool {
     reference(key) || annotation(key)
 }
 
-/// The one member of an `allOf` beside which a schema asserts nothing, and
-/// which therefore means the same as the schema.
+/// The one member of a join beside which a schema asserts nothing, and which
+/// therefore means the same as the schema, whichever join holds it.
 fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
     let mut asserted = schema.iter().filter(|(key, _)| !annotation(key));
     match (asserted.next(), asserted.next()) {
-        (Some((key, Value::Array(list))), None) if key == "allOf" => match list.as_slice() {
-            [member] => Some(member),
-            _ => None,
-        },
+        (Some((key, Value::Array(list))), None)
+            if matches!(key.as_str(), "allOf" | "anyOf" | "oneOf") =>
+        {
+            match list.as_slice() {
+                [member] => Some(member),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -573,6 +577,8 @@ struct SchemaGraph<'a> {
     negations: HashMap<(*const LiteralBounds, KindBounds), (Rc<LiteralBounds>, ValueBounds)>,
     settled_misses: HashMap<(*const Value, Kinds), Option<Miss<'a>>>,
     unchecked: HashMap<*const Keywords, Kinds>,
+    /// The kinds a `not` among a schema's conjuncts may exclude in part.
+    negatable: HashMap<*const Value, Kinds>,
     literals: IndexMap<LiteralKey<'a>, &'a Value>,
     literal_ids: HashMap<*const Value, Literal>,
     targets: HashMap<*const str, Option<&'a Value>>,
@@ -1011,6 +1017,9 @@ impl<'a> SchemaGraph<'a> {
         }
         let bounds = schemas.iter().map(|&schema| self.named_bounds(schema));
         let bounds = bounds.collect::<WalkResult<Vec<_>>>()?;
+        for &schema in &schemas {
+            uncounted_scalars &= !self.negatable_kinds(schema);
+        }
         let combined = self.combine(Join::All, &bounds)?;
         let named = outer & combined.other.possible;
         let key = (places, outer & combined.kinds.possible, exclusions);
@@ -1066,7 +1075,7 @@ impl<'a> SchemaGraph<'a> {
         }
         let mut pending: Vec<_> = next.schemas.iter().rev().copied().collect();
         let (mut parts, mut lists) = (Vec::new(), Vec::new());
-        let mut held = HeldNames::default();
+        let (mut held, mut held_schemas) = (HeldNames::default(), Vec::new());
         while let Some(schema) = pending.pop() {
             self.spend(1)?;
             if !seen.insert(from_ref(schema)) {
@@ -1080,6 +1089,7 @@ impl<'a> SchemaGraph<'a> {
             pending.extend(targets.into_iter().flatten());
             let Some(part) = local else { continue };
             parts.push(part);
+            held_schemas.push(schema);
             if named == OBJECT {
                 self.hold_names(part, &mut held, &mut pending)?;
             }
@@ -1090,6 +1100,21 @@ impl<'a> SchemaGraph<'a> {
                 self.spend(list.len())?;
                 pending.extend(list);
             }
+        }
+        // No value holds a schema its own `not` names, and no branch equal to one is chosen.
+        let mut negated = HashSet::new();
+        for schema in parts.iter().filter_map(|&part| part.get("not")) {
+            let target = self.resolved(schema)?;
+            negated.insert(self.index_literal(target)?);
+        }
+        if !negated.is_empty() {
+            for schema in held_schemas {
+                if negated.contains(&self.index_literal(schema)?) {
+                    self.nodes[index].impossible = true;
+                    return Ok(());
+                }
+            }
+            forbidden.extend(negated);
         }
         let Some(lists) = self.record_forced_branches(&next, lists, &forbidden)? else {
             return Ok(());
@@ -1381,19 +1406,24 @@ impl<'a> SchemaGraph<'a> {
     /// positions can hold a clause than it asks.
     fn hold_forced_matches(&mut self, slots: &mut Positions<'a>) -> WalkResult<bool> {
         let mut slot_kinds = Vec::with_capacity(slots.entries.len());
-        let mut items = slots.kinds;
+        let (mut items, mut item_sizes) = (slots.kinds, (0, u64::MAX));
         for entry in &slots.entries {
             self.spend(1 + entry.items_starting_here.len() + entry.prefix.len())?;
             for &schema in &entry.items_starting_here {
                 items &= self.named_bounds(schema)?.kinds.possible;
+                item_sizes = overlap(item_sizes, self.array_sizes(schema)?);
             }
-            let mut kinds = items;
+            let (mut kinds, mut sizes) = (items, item_sizes);
             for &schema in &entry.prefix {
                 kinds &= self.named_bounds(schema)?.kinds.possible;
+                sizes = overlap(sizes, self.array_sizes(schema)?);
             }
-            slot_kinds.push(kinds);
+            if sizes.0 > sizes.1 {
+                kinds &= !ARRAY;
+            }
+            slot_kinds.push((kinds, sizes));
         }
-        if let Some(end) = slot_kinds.iter().position(|&kinds| kinds == 0) {
+        if let Some(end) = slot_kinds.iter().position(|&(kinds, _)| kinds == 0) {
             slots.maximum = slots.maximum.min(end as u64);
             if slots.minimum > slots.maximum {
                 return Ok(false);
@@ -1402,31 +1432,37 @@ impl<'a> SchemaGraph<'a> {
             slot_kinds.truncate(end);
         }
         let (_, room) = slots.tail();
-        let Some((&tail_kinds, prefix)) = slot_kinds.split_last() else {
+        let Some((&tail, prefix)) = slot_kinds.split_last() else {
             return Ok(true);
         };
-        // Prefix positions by kind, and how many of them each clause kind meets.
-        let mut by_kind: IndexMap<Kinds, u64> = IndexMap::new();
-        for &kinds in prefix {
-            *by_kind.entry(kinds).or_default() += 1;
+        // Prefix positions by kind and array size, and how many of them each
+        // clause meets: an array position holds a match only at a size both allow.
+        let mut by_kind: IndexMap<(Kinds, (u64, u64)), u64> = IndexMap::new();
+        for &slot in prefix {
+            *by_kind.entry(slot).or_default() += 1;
         }
-        let mut prefix_holders: HashMap<Kinds, u64> = HashMap::new();
+        let mut prefix_holders: HashMap<(Kinds, (u64, u64)), u64> = HashMap::new();
         let mut placed = Vec::new();
         for (min, max, schema) in std::mem::take(&mut slots.matches) {
             let bounds = self.named_bounds(schema)?.kinds;
-            let holds = |kinds: Kinds| kinds & bounds.possible != 0;
-            let in_tail = if holds(tail_kinds) { room } else { 0 };
+            let match_sizes = self.array_sizes(schema)?;
+            let holds = |(kinds, sizes): (Kinds, (u64, u64))| {
+                let shared = kinds & bounds.possible;
+                let (least, most) = overlap(sizes, match_sizes);
+                shared & !ARRAY != 0 || shared & ARRAY != 0 && least <= most
+            };
+            let in_tail = if holds(tail) { room } else { 0 };
             if in_tail > min {
                 placed.push((min, max, schema));
                 continue;
             }
-            let in_prefix = match prefix_holders.get(&bounds.possible) {
+            let in_prefix = match prefix_holders.get(&(bounds.possible, match_sizes)) {
                 Some(&count) => count,
                 None => {
                     self.spend(1 + by_kind.len())?;
-                    let held = by_kind.iter().filter(|&(&kinds, _)| holds(kinds));
+                    let held = by_kind.iter().filter(|&(&slot, _)| holds(slot));
                     let count = held.map(|(_, &count)| count).sum();
-                    prefix_holders.insert(bounds.possible, count);
+                    prefix_holders.insert((bounds.possible, match_sizes), count);
                     count
                 }
             };
@@ -1441,7 +1477,7 @@ impl<'a> SchemaGraph<'a> {
             }
             if in_tail > 0 {
                 slots.minimum = slots.maximum;
-            } else if let Some(last) = prefix.iter().rposition(|&kinds| holds(kinds)) {
+            } else if let Some(last) = prefix.iter().rposition(|&slot| holds(slot)) {
                 slots.minimum = slots.minimum.max(last as u64 + 1);
             }
             if exact {
@@ -1452,8 +1488,8 @@ impl<'a> SchemaGraph<'a> {
                 }
             } else {
                 self.spend(slot_kinds.len())?;
-                for (entry, &kinds) in slots.entries.iter_mut().zip(prefix) {
-                    if holds(kinds) {
+                for (entry, &slot) in slots.entries.iter_mut().zip(prefix) {
+                    if holds(slot) {
                         entry.prefix.push(schema);
                     }
                 }
@@ -1464,6 +1500,18 @@ impl<'a> SchemaGraph<'a> {
         }
         slots.matches = placed;
         Ok(true)
+    }
+
+    /// The array sizes a schema's own keywords allow.
+    fn array_sizes(&mut self, schema: &'a Value) -> WalkResult<(u64, u64)> {
+        let target = self.resolved(schema)?;
+        let (_, local) = self.reference_and_keywords(target)?;
+        Ok(local.map_or((0, u64::MAX), |part| {
+            (
+                limit(part, "minItems", 0),
+                limit(part, "maxItems", u64::MAX),
+            )
+        }))
     }
 
     fn at_position(
@@ -1888,7 +1936,7 @@ impl<'a> SchemaGraph<'a> {
             for keyword in self.dialect.dependency_keywords() {
                 let rules_by_name = part.get(*keyword).and_then(Value::as_object);
                 for (trigger, rule) in rules_by_name.into_iter().flatten() {
-                    self.spend(1)?;
+                    self.spend(1 + trigger.len() / BYTES_PER_STEP)?;
                     let id = self.property_id(trigger);
                     if let Value::Array(names) = rule {
                         self.spend(names.len())?;
@@ -1902,22 +1950,26 @@ impl<'a> SchemaGraph<'a> {
                             .entry(Property::Named(id))
                             .or_default()
                             .push(&NEVER);
-                    } else if let Some(rule) = self.resolved(rule)?.as_object() {
+                    } else {
                         // The trigger is present wherever its schema applies, so
-                        // the schema's own rule for it and its required names hold.
-                        let rule = self.dialect.local_keywords(rule);
-                        let own = rule.and_then(|rule| rule.get("properties")?.get(trigger));
-                        let names = rule.map_or(&[][..], |rule| list(rule, "required"));
+                        // what the schema asks of the trigger's value holds, and
+                        // so do its required names.
+                        let target = self.resolved(rule)?;
+                        let (_, Some(rule)) = self.reference_and_keywords(target)? else {
+                            continue;
+                        };
+                        let names = list(rule, "required");
                         self.spend(names.len())?;
                         if !names.is_empty() {
                             let active = object.dependencies.entry(id).or_default();
                             let names = names.iter().filter_map(Value::as_str);
                             active.extend(names.map(|name| self.property_id(name)));
                         }
-                        if let Some(own) = own {
-                            let field = Property::Named(id);
-                            object.fields.entry(field).or_default().push(own);
-                        }
+                        let field = Property::Named(id);
+                        let declared = rule.get("properties").and_then(|named| named.get(trigger));
+                        let mut own: Vec<_> = declared.into_iter().collect();
+                        self.apply_rules(&field, &mut own, &[rule])?;
+                        object.fields.entry(field).or_default().extend(own);
                     }
                 }
             }
@@ -2496,6 +2548,8 @@ impl<'a> SchemaGraph<'a> {
     /// schema on the way. Without such a cycle every path through the schema
     /// ends, so no value has to nest without end. It reads every schema that
     /// applies before it answers, so its cost does not depend on their order.
+    /// It reads each schema and edge once, so like parsing it costs time and
+    /// memory in proportion to the schema; only reference bytes spend work.
     fn closes_a_reference_cycle(&mut self) -> WalkResult<bool> {
         let root = self.root;
         let mut cycle = false;
@@ -2655,6 +2709,10 @@ impl<'a> SchemaGraph<'a> {
         Ok(self.bounds_of(schema))
     }
 
+    fn negatable_kinds(&self, schema: &Value) -> Kinds {
+        self.negatable.get(&from_ref(schema)).copied().unwrap_or(0)
+    }
+
     fn bounds_of(&self, schema: &Value) -> ValueBounds {
         self.named[&from_ref(schema)].clone()
     }
@@ -2682,6 +2740,22 @@ impl<'a> SchemaGraph<'a> {
             return Ok(KindBounds::exactly(if *accepted { ANY } else { 0 }).into());
         }
         let (targets, local) = self.reference_and_keywords(schema)?;
+        let mut negatable = targets
+            .iter()
+            .flatten()
+            .fold(0, |kinds, &target| kinds | self.negatable_kinds(target));
+        if let Some(map) = local {
+            let negated = map.get("not").map(|negated| self.bounds_of(negated).kinds);
+            negatable |= negated.map_or(0, |kinds| kinds.possible & !kinds.guaranteed);
+            for (_, members) in joins(map).filter(|(join, _)| matches!(join, Join::All)) {
+                negatable |= members
+                    .iter()
+                    .fold(0, |kinds, member| kinds | self.negatable_kinds(member));
+            }
+        }
+        if negatable != 0 {
+            self.negatable.insert(from_ref(schema), negatable);
+        }
         let bound = |target: Option<&Value>| target.map(|v| self.bounds_of(v)).unwrap_or_default();
         let mut all: Vec<_> = targets.into_iter().map(bound).collect();
         let Some(map) = local else {
@@ -2689,9 +2763,9 @@ impl<'a> SchemaGraph<'a> {
         };
         let mut kinds = type_bounds(map.get("type"), self.dialect);
         let mut checked = kinds.guaranteed;
-        for key in map.keys() {
-            kinds.guaranteed &= unaffected(key, false);
-            checked &= unaffected(key, true);
+        for (key, value) in map {
+            kinds.guaranteed &= unaffected(key, value, false);
+            checked &= unaffected(key, value, true);
         }
         let unknown = kinds.possible & !checked;
         if unknown != 0 {
@@ -3219,9 +3293,10 @@ impl<'a> SchemaGraph<'a> {
                 self.spend(branch.needs.len() + branch.optional.len())?;
                 let branch = &self.nodes[id];
                 let narrowed = self.held.get(&id).and_then(Option::as_ref);
-                let optional = (branch.optional.iter())
-                    .filter(|child| narrowed.is_none_or(|narrowed| narrowed.contains(*child)));
-                let children = branch.needs.iter().chain(optional).copied();
+                // A branch's own choices may narrow a required child as well.
+                let children = (branch.needs.iter().chain(&branch.optional))
+                    .filter(|child| narrowed.is_none_or(|narrowed| narrowed.contains(*child)))
+                    .copied();
                 held = Some(match held {
                     None => children.collect(),
                     Some(held) => children.filter(|id| held.contains(id)).collect(),
@@ -3399,9 +3474,10 @@ impl Matches {
 }
 
 /// Only assertions decided for the concrete value can guarantee a match.
-fn unaffected(key: &str, concrete: bool) -> Kinds {
+fn unaffected(key: &str, value: &Value, concrete: bool) -> Kinds {
     let unchecked = |kind: Kinds| if concrete { ANY } else { ANY & !kind };
     match key {
+        _ if holds_for_every_value(key, value) => ANY,
         "type" | "const" | "enum" | "not" | "allOf" | "anyOf" | "oneOf" => ANY,
         "properties" | "additionalProperties" | "patternProperties" => unchecked(OBJECT),
         "required" | "minProperties" | "maxProperties" | "dependentRequired" => unchecked(OBJECT),
@@ -3467,6 +3543,10 @@ fn list<'a>(part: &'a Keywords, key: &str) -> &'a [Value] {
 
 fn size_allowed(part: &Keywords, min: &str, max: &str, size: usize) -> bool {
     (limit(part, min, 0)..=limit(part, max, u64::MAX)).contains(&(size as u64))
+}
+
+fn overlap((least, most): (u64, u64), (floor, cap): (u64, u64)) -> (u64, u64) {
+    (least.max(floor), most.min(cap))
 }
 
 /// A whole number can also be written as 1.0.

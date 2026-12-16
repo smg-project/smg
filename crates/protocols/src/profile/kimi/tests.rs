@@ -292,6 +292,21 @@ fn relative_references_share_the_cost_of_resolving_the_same_path() {
     }
 }
 
+#[test]
+fn a_dependent_schema_costs_its_trigger_length_on_every_read() {
+    let spent = |trigger: &str| {
+        let branches: Vec<Value> = (0..20)
+            .map(|at| json!({"required": [format!("k{at}")]}))
+            .collect();
+        let schema = json!({"type": "object", "anyOf": branches, "dependentSchemas": {
+            (trigger): {"properties": {(trigger): {}, "other": {}}}}});
+        let mut graph = SchemaGraph::new(Resources::new(&schema));
+        graph.read(WORK_PER_REQUEST)
+    };
+    let long = "a".repeat(100 * BYTES_PER_STEP);
+    assert!(spent(&long) >= spent("a") + 20 * 100);
+}
+
 /// A reference costs its bytes, so a walk read again pays for it again.
 #[test]
 fn a_reference_costs_its_length() {
@@ -979,6 +994,13 @@ fn a_clause_holds_at_every_position_that_must_hold_it() {
             false,
         ),
         (
+            "the one prefix array whose size allows an empty array",
+            json!({"type": "array", "maxItems": 2,
+                   "prefixItems": [list_item, {"type": "array", "minItems": 1}],
+                   "contains": {"type": "array", "maxItems": 0}, "$defs": {"Loop": lists}}),
+            false,
+        ),
+        (
             "the one prefix position that can hold a nonempty array",
             json!({"type": "array", "maxItems": 2,
                    "prefixItems": [list_item, {"type": "null"}],
@@ -1465,6 +1487,25 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                   "properties": {"next": {}},
+                   "dependentSchemas": {"next": {"additionalProperties": {"$ref": "#"}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                   "properties": {"next": {}},
+                   "dependentSchemas": {"next": {"patternProperties": {"^next$": {"$ref": "#"}}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                   "properties": {"next": {}},
+                   "dependentSchemas": {"next": {"properties": {"next": {}},
+                                                 "additionalProperties": {"$ref": "#"}}}}),
+            false,
+        ),
+        (
             json!({"type": "object", "minProperties": 2, "maxProperties": 2,
                    "additionalProperties": false,
                    "properties": {"a": {}, "b": {}, "x": {"$ref": "#/$defs/Link"},
@@ -1705,6 +1746,16 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             false,
         ),
         (
+            json!({"type": "object", "required": ["xs"],
+                   "properties": {"xs": {"type": "array", "items": {"$ref": "#/$defs/Link"}}},
+                   "anyOf": [{"anyOf": [{"properties": {"xs": {"maxItems": 0}}},
+                                        {"properties": {"xs": {"items": false}}}]},
+                             {"anyOf": [{"properties": {"xs": {"maxItems": 0}}},
+                                        {"properties": {"xs": {"items": false}}}]}],
+                   "$defs": {"Link": link}}),
+            false,
+        ),
+        (
             json!({"type": "array", "oneOf": [true, {"minItems": 1}],
                    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
             false,
@@ -1724,6 +1775,41 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
                                                      {"type": "string", "minLength": 1},
                                                      {"allOf": [{"type": "string", "minLength": 1}]}]}}}),
             true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"oneOf": [{"$ref": "#"},
+                                                     {"type": "string", "minLength": 1},
+                                                     {"anyOf": [{"type": "string", "minLength": 1}]}]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"oneOf": [{"$ref": "#"},
+                                                     {"type": "string", "minLength": 1},
+                                                     {"oneOf": [{"type": "string", "minLength": 1}]}]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"anyOf": [{"$ref": "#"},
+                                                     {"type": "string", "minLength": 1}],
+                                           "not": {"type": "string", "minLength": 1}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"anyOf": [{"$ref": "#"},
+                                                     {"type": "string", "minLength": 1}],
+                                           "allOf": [{"not": {"type": "string", "minLength": 1}}]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"anyOf": [{"$ref": "#"},
+                                                     {"type": "string", "minLength": 1}],
+                                           "not": {"type": "string", "maxLength": 0}}}}),
+            false,
         ),
         (
             json!({"type": "object", "required": ["a"],
