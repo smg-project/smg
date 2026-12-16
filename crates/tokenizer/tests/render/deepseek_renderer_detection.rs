@@ -946,6 +946,47 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert_eq!(out.matches(r#""name": "ping""#).count(), 1, "{out}");
     }
 
+    /// Under V4 the request's tools ride on the leading system message ahead
+    /// of the tools it declares itself: those of every system message joined
+    /// into it, and a lone one's own alike. Before, the request's tools
+    /// replaced them, so a later system message's tools, which rendered on
+    /// that message before the join, were lost.
+    #[test]
+    fn v4_request_tools_go_ahead_of_the_system_messages_own() {
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let request_tools = [named_tool("ping")];
+        for messages in [
+            vec![
+                json!({"role": "system", "content": "A."}),
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "system", "content": "B.", "tools": [named_tool("own")]}),
+            ],
+            vec![
+                json!({"role": "system", "content": "A.", "tools": [named_tool("own")]}),
+                json!({"role": "user", "content": "hi"}),
+            ],
+        ] {
+            let out = v4
+                .apply_chat_template(
+                    &messages,
+                    ChatTemplateParams {
+                        add_generation_prompt: true,
+                        tools: Some(&request_tools),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            let ping = out.find(r#""name": "ping""#);
+            let own = out.find(r#""name": "own""#);
+            assert!(
+                matches!((ping, own), (Some(ping), Some(own)) if ping < own)
+                    && out.matches(r#""name": "own""#).count() == 1,
+                "{out}"
+            );
+        }
+    }
+
     /// Under V4 the system messages joined into one keep the response
     /// format the first of them declares: its block follows the joined
     /// text. Before, the joined message took the text and the tools alone

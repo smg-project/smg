@@ -4765,6 +4765,30 @@ fn attach_tools(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Valu
     }
 }
 
+/// [`attach_tools`] for the V4 conversation `normalize_v4_messages` hands
+/// over: the request's `tools` go ahead of the tools the first system
+/// message declares (those of every system message joined into it) rather
+/// than in their place, so the tools a later system message declared, which
+/// rendered on that message before the join, still render.
+fn attach_tools_ahead(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Value]) {
+    let first_role = messages
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(|r| r.as_str());
+    if first_role != Some("system") {
+        messages.insert(0, serde_json::json!({ "role": "system", "content": "" }));
+    }
+    if let Some(obj) = messages[0].as_object_mut() {
+        let mut combined = tools.to_vec();
+        if let Some(serde_json::Value::Array(own)) =
+            obj.get_mut("tools").map(serde_json::Value::take)
+        {
+            combined.extend(own);
+        }
+        obj.insert("tools".into(), serde_json::Value::Array(combined));
+    }
+}
+
 fn apply_deepseek_v32(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
@@ -4838,8 +4862,9 @@ fn apply_deepseek_v4(
 ) -> Result<String> {
     // The request reaches the encoder as DeepSeek's API hands it there: a
     // `developer` message is a system message, the request's tools ride on
-    // the first system message, and a JSON `response_format` is a system
-    // message of its own after the leading ones (`deepseek_api_request`).
+    // the first system message (ahead of the tools it declares itself), and
+    // a JSON `response_format` is a system message of its own after the
+    // leading ones (`deepseek_api_request`).
     // The conversation is borrowed unless the request changes it: a copy is
     // made only where DeepSeek's API would change its messages
     // (`normalize_v4_messages`), for the request's tools or for a response
@@ -4851,7 +4876,7 @@ fn apply_deepseek_v4(
     if let Some(tools) = params.tools.filter(|tools| !tools.is_empty()) {
         // In place: `to_mut` copies once when the conversation is still
         // borrowed and not at all when normalization already owns it.
-        attach_tools(msgs.to_mut(), tools);
+        attach_tools_ahead(msgs.to_mut(), tools);
     }
     if let Some(format) = deepseek_api_response_format(params) {
         let msgs = msgs.to_mut();
