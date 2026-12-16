@@ -1370,6 +1370,73 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let reply = answer("old", ELSEWHERE, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
     };
+    let alias_past_a_new_answer_counts_past_a_namesakes_end_there: Row = || {
+        let Some((state, members)) = old_then_new_at_pod(None) else {
+            return false;
+        };
+        members.pod_deleted("r1");
+        members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
+        let old = state.read()["old"].clone();
+        let pending = Probe::start(&old, &state.read(), "m");
+        members.namesake_ended("r1", vec![POD.into()]);
+        let reply = answer("old", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_past_a_new_answer_counts_past_a_namesake_taking_the_name_there: Row = || {
+        let Some((state, members)) = old_then_new_at_pod(None) else {
+            return false;
+        };
+        members.pod_deleted("r1");
+        members.pod_ready("r1", POD.into());
+        members.pod_took_name("r1", POD.into());
+        let old = state.read()["old"].clone();
+        let pending = Probe::start(&old, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("old", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_a_namesake_confirmed_ends_with_it_past_a_vacated_discoverys_answer: Row = || {
+        [false, true].into_iter().all(|r2_first| {
+            let (state, members, _) = watched_pod();
+            members.pod_ready("r2", POD.into());
+            members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
+            members.pod_not_ready_at("r2", Some("10.1.0.5:7100".into()));
+            let r1 = state.read()["r1"].clone();
+            let r2 = state.read()["r2"].clone();
+            if r2_first {
+                confirm(&state, &r2, "g", ELSEWHERE);
+                confirm(&state, &r1, "g", ELSEWHERE);
+            } else {
+                confirm(&state, &r1, "g", ELSEWHERE);
+                confirm(&state, &r2, "g", ELSEWHERE);
+            }
+            let target = restart_probe_of(&state, "g");
+            let pending = Probe::start(&target, &state.read(), "m");
+            members.namesake_ended("r1", vec![POD.into()]);
+            let late = answer("g", MOVED, NodeStatus::Alive);
+            GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+        })
+    };
+    let alias_answered_after_probed_pod_returns_mid_dial_ends_with_it: Row = || {
+        let (state, members, _) = watched_pod();
+        members.pod_ready("r2", POD.into());
+        members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
+        members.pod_not_ready_at("r2", Some("10.1.0.5:7100".into()));
+        let first = state.read()["r1"].clone();
+        confirm(&state, &first, "g", ELSEWHERE);
+        let second = state.read()["r2"].clone();
+        let probe = Probe::start(&second, &state.read(), "m");
+        members.pod_not_ready_at("r2", Some(POD.into()));
+        let reply = answer("g", ELSEWHERE, NodeStatus::Alive);
+        if GossipController::record_in_table(&state, "m", &probe, &reply).is_none() {
+            return false;
+        }
+        let target = restart_probe_of(&state, "g");
+        let pending = Probe::start(&target, &state.read(), "m");
+        members.pod_deleted("r2");
+        let late = answer("g", MOVED, NodeStatus::Alive);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
     let alias_at_a_socket_it_comes_back_to_ends_with_it: Row = || {
         let (state, members, _) = watched_pod();
         members.pod_not_ready_at("r1", Some(ANOTHER_POD.into()));
@@ -1830,6 +1897,22 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         (
             "an alias past a new pod's answer, at another namesake's end there",
             alias_past_a_new_answer_counts_past_another_namesakes_end_there,
+        ),
+        (
+            "an alias past a new pod's answer, at a namesake's end there",
+            alias_past_a_new_answer_counts_past_a_namesakes_end_there,
+        ),
+        (
+            "an alias past a new pod's answer, past a namesake taking the name there",
+            alias_past_a_new_answer_counts_past_a_namesake_taking_the_name_there,
+        ),
+        (
+            "an alias a waiting namesake confirmed, past a vacated discovery's answer there",
+            alias_a_namesake_confirmed_ends_with_it_past_a_vacated_discoverys_answer,
+        ),
+        (
+            "an alias answered after the probed pod returns mid-dial",
+            alias_answered_after_probed_pod_returns_mid_dial_ends_with_it,
         ),
         (
             "an alias at a socket the pod left, once it comes back there",

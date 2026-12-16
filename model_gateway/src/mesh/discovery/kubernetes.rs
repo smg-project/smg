@@ -122,6 +122,8 @@ struct WaitingPod {
     pod: Pod,
     /// The latest socket seen for this waiting pod's UID, kept across IP-less updates.
     socket: Option<SocketAddr>,
+    /// Claim mark when this waiting UID was first seen, bounding deferred adoption.
+    queued_at: u64,
 }
 
 struct WatchedPod {
@@ -132,6 +134,8 @@ struct WatchedPod {
     terminating: bool,
     /// The latest socket seen since its UID was first seen.
     socket: Option<SocketAddr>,
+    /// Claim mark from a waiting pod promoted before it had a socket, adopted at its first one.
+    takes_name_since: Option<u64>,
     /// The latest sight of each pod of this name waiting in another namespace, in the
     /// order they came.
     namesakes: Vec<WaitingPod>,
@@ -147,8 +151,22 @@ impl WatchedPod {
             listed: true,
             terminating: false,
             socket: None,
+            takes_name_since: None,
             namesakes: Vec::new(),
             unlisted_namesakes: Vec::new(),
+        }
+    }
+
+    /// Tells the mesh the pod took its name at `socket` if promoted before it had one.
+    fn take_name_at_first(
+        &mut self,
+        socket: Option<SocketAddr>,
+        name: &str,
+        members: &MemberTable,
+    ) {
+        if let (Some(at), Some(since)) = (socket, self.takes_name_since) {
+            self.takes_name_since = None;
+            members.pod_took_name_since(name, at.to_string(), since);
         }
     }
 
@@ -383,7 +401,7 @@ impl RouterPods {
                 return;
             }
             // Adopt verified provisional claims before recording a takeover or termination.
-            let adopt_at = same_waiting
+            let adopt = same_waiting
                 .filter(|seen| {
                     !deleted
                         && !at_this_gateway
@@ -391,7 +409,8 @@ impl RouterPods {
                             || seen.socket == socket
                             || (socket.is_none() && ending))
                 })
-                .and_then(|seen| socket.or(seen.socket));
+                .map(|seen| (socket.or(seen.socket), seen.queued_at));
+            let adopt_at = adopt.and_then(|(at, _)| at);
             // A pod that terminated while it waited ended then, so it takes the name as such,
             // unless it is now listed at this gateway's own socket.
             let ended_waiting = same_waiting.filter(|seen| {
@@ -400,8 +419,8 @@ impl RouterPods {
             if let Some(seen) = ended_waiting {
                 self.promote(name, seen.clone(), config, members, default_mesh_port);
             }
-            if let Some(at) = adopt_at {
-                members.pod_took_name(name, at.to_string());
+            if let Some((Some(at), since)) = adopt {
+                members.pod_took_name_since(name, at.to_string(), since);
             }
             if !deleted
                 && !at_this_gateway
@@ -418,6 +437,9 @@ impl RouterPods {
                 log_pod_change(name, members.pod_terminating(name, at));
             } else {
                 self.apply_router_event(event, config, members, default_mesh_port);
+                if let Some((None, since)) = adopt {
+                    self.took_name(name, Some(uid.as_str()), None, since, members);
+                }
             }
             match self.by_name.get_mut(name) {
                 Some(holder) => {
@@ -476,30 +498,30 @@ impl RouterPods {
                 namespace.as_deref().unwrap_or_default(),
                 holder.namespace.as_deref().unwrap_or_default()
             );
-            // The pod ends at a socket it leaves and where it starts to terminate, retaining
-            // its last known socket across IP-less updates for termination and final removal.
+            // The pod ends at a socket it leaves for another and where it starts to
+            // terminate, retaining its full last known socket across IP-less updates.
             let seen = holder.namesakes.iter().position(waits);
-            let (seen_at, current_at, was_ending) = seen.map_or((None, None, false), |at| {
-                let seen = &holder.namesakes[at];
-                (
-                    seen.socket,
-                    pod_socket(&seen.pod, name, config, default_mesh_port),
-                    seen.pod.metadata.deletion_timestamp.is_some(),
-                )
-            });
+            let (seen_at, was_ending, queued_at) = seen.map_or_else(
+                || (None, false, MemberTable::claim_mark()),
+                |at| {
+                    let seen = &holder.namesakes[at];
+                    (
+                        seen.socket,
+                        seen.pod.metadata.deletion_timestamp.is_some(),
+                        seen.queued_at,
+                    )
+                },
+            );
             let ending = pod.metadata.deletion_timestamp.is_some();
             let effective = socket.or(seen_at);
-            let left = if ending {
-                seen_at.filter(|&at| socket.is_some_and(|next| next != at))
-            } else {
-                current_at.filter(|&at| socket != Some(at))
-            };
+            let left = seen_at.filter(|&at| socket.is_some_and(|next| next != at));
             let ends_here = effective.filter(|&at| ending && (!was_ending || seen_at != Some(at)));
             holder.end_namesake_at(left, false, name, members);
             holder.end_namesake_at(ends_here, true, name, members);
             let waiting = WaitingPod {
                 pod: pod.clone(),
                 socket: effective,
+                queued_at,
             };
             match seen {
                 Some(at) => holder.namesakes[at] = waiting,
@@ -528,6 +550,9 @@ impl RouterPods {
                 // A socket first seen at the delete is reported too, so the end reaches it.
                 let unseen = socket.filter(|&at| held.is_none_or(|held| held.socket != Some(at)));
                 if let Some(socket) = unseen {
+                    if let Some(held) = self.by_name.get_mut(name) {
+                        held.take_name_at_first(Some(socket), name, members);
+                    }
                     log_pod_change(
                         name,
                         members.pod_terminating(name, Some(socket.to_string())),
@@ -552,10 +577,12 @@ impl RouterPods {
                 ending.uid.clone_from(uid);
                 ending.terminating = false;
                 ending.socket = None;
+                ending.takes_name_since = None;
             }
             // A socket first seen while it terminates is reported too, so its end reaches it.
             let moved = socket.is_some() && socket != ending.socket;
             ending.take_socket(socket, name, members);
+            ending.take_name_at_first(socket, name, members);
             ending.listed = true;
             if !std::mem::replace(&mut ending.terminating, true) || moved {
                 let socket = socket.map(|socket| socket.to_string());
@@ -572,8 +599,10 @@ impl RouterPods {
             .or_insert_with(|| WatchedPod::new(uid.clone(), namespace.clone()));
         if replaced {
             held.socket = None;
+            held.takes_name_since = None;
         }
         held.take_socket(socket, name, members);
+        held.take_name_at_first(socket, name, members);
         held.uid.clone_from(uid);
         held.listed = true;
         held.terminating = false;
@@ -636,6 +665,7 @@ impl RouterPods {
     ) {
         let pod = waiting.pod;
         let socket = waiting.socket;
+        let queued_at = waiting.queued_at;
         let at_this_gateway =
             socket.is_some_and(|socket| members.is_own_address(&socket.to_string()));
         let pod_uid = pod.metadata.uid.clone();
@@ -661,23 +691,29 @@ impl RouterPods {
             }
             _ => self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port),
         }
-        self.took_name(name, pod_uid.as_deref(), socket, members);
+        self.took_name(name, pod_uid.as_deref(), socket, queued_at, members);
     }
 
-    /// Tells the mesh that the waiting pod `uid` took `name` at `socket`, if it holds it now.
+    /// Tells the mesh that the waiting pod `uid` took `name` at `socket`, or remembers its
+    /// queue mark for its first socket if it has none yet.
     fn took_name(
-        &self,
+        &mut self,
         name: &str,
         uid: Option<&str>,
         socket: Option<SocketAddr>,
+        since: u64,
         members: &MemberTable,
     ) {
-        let holds = self
+        let Some(held) = self
             .by_name
-            .get(name)
-            .is_some_and(|held| uid == Some(held.uid.as_str()));
-        if let Some(socket) = socket.filter(|_| holds) {
-            members.pod_took_name(name, socket.to_string());
+            .get_mut(name)
+            .filter(|held| uid == Some(held.uid.as_str()))
+        else {
+            return;
+        };
+        match socket {
+            Some(socket) => members.pod_took_name_since(name, socket.to_string(), since),
+            None => held.takes_name_since = Some(since),
         }
     }
 
