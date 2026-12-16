@@ -823,11 +823,23 @@ impl Picker for CountFirst {
         kept: &mut [u32],
     ) -> Shortlist {
         let count = |row: u32| facts.in_flight(&candidates[row as usize]);
-        let Some(fewest) = kept.iter().map(|&row| count(row)).min() else {
+        let Some(&first) = kept.first() else {
             return Shortlist::all(0);
         };
+        let lead = count(first);
+        let (mut fewest, mut most, mut first_fewest) = (lead, lead, 0);
+        for (i, &row) in kept.iter().enumerate().skip(1) {
+            let n = count(row);
+            if n < fewest {
+                (fewest, first_fewest) = (n, i);
+            }
+            most = most.max(n);
+        }
+        if fewest == most {
+            return Shortlist::all(kept.len());
+        }
         let mut compared = 0usize;
-        for i in 0..kept.len() {
+        for i in first_fewest..kept.len() {
             if count(kept[i]) == fewest {
                 kept.swap(compared, i);
                 compared += 1;
@@ -838,12 +850,13 @@ impl Picker for CountFirst {
             .min(kept.len() - compared);
         let mut draw = Draw::new(facts.seed ^ ALTERNATES_STREAM);
         for slot in compared..compared + alternates {
-            let mut next = slot;
+            let (mut next, mut least) = (slot, count(kept[slot]));
             let mut tied = 1usize;
-            for i in slot + 1..kept.len() {
-                match count(kept[i]).cmp(&count(kept[next])) {
+            for (i, &row) in kept.iter().enumerate().skip(slot + 1) {
+                let n = count(row);
+                match n.cmp(&least) {
                     std::cmp::Ordering::Less => {
-                        next = i;
+                        (next, least) = (i, n);
                         tied = 1;
                     }
                     std::cmp::Ordering::Equal => {
@@ -874,7 +887,8 @@ impl Picker for CountFirst {
     ) {
         let count = |row: u32| facts.in_flight(&candidates[row as usize]);
         let mut draw = Draw::new(facts.seed);
-        if kept.windows(2).all(|pair| count(pair[0]) == count(pair[1])) {
+        let lead = kept.first().map_or(0, |&row| count(row));
+        if kept.iter().all(|&row| count(row) == lead) {
             return Best.pick(facts, candidates, kept, scores, band, out);
         }
         let mut taken = [usize::MAX; MAX_TARGETS];
