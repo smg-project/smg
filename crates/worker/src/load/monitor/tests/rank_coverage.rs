@@ -1133,3 +1133,25 @@ async fn rank_width_fallback_must_reconcile_a_conflict_inside_the_listing() {
     assert_eq!(w.max_running_requests(), Some(8));
     assert_eq!(mode(6), PollMode::Suppressed);
 }
+
+#[tokio::test]
+async fn rank_width_a_conflicting_old_listing_cannot_validate_a_splice() {
+    let (monitor, w) = rank_monitor("grpc://legacy-splice:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    listing.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, listing);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1));
+    }
+    monitor.flush_pushed();
+    let narrow = poll_response(&[(0, 0)], 1, false);
+    polled_at(&monitor, &w, at(2), narrow.clone());
+    let received = at(3) + Duration::from_millis(50);
+    monitor.apply_pushed_load(&w, 1, &pushed(1), received);
+    polled_between(&monitor, &w, (at(3), received), narrow);
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.loads.len(), 2);
+    assert_eq!(report.dp_rank_count, 3);
+}
