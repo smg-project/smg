@@ -77,10 +77,10 @@ const FORMULA_PLANES_MIN_PIXELS: usize = 16;
 const DIRECT_BF16_MAX_PIXELS: usize = 64;
 
 /// Maximum batch pixel count written directly from `LlavaTransforms::table`
-/// for `float16`: up to 320 pixels, per-pixel conversion beats building and
+/// for `float16`: up to 296 pixels, per-pixel conversion beats building and
 /// reading back a 768-entry stack table on both instruction count and wall
-/// time.
-const DIRECT_F16_MAX_PIXELS: usize = 320;
+/// time; from 297 pixels the packed table road is cheaper.
+const DIRECT_F16_MAX_PIXELS: usize = 296;
 
 #[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -4317,7 +4317,7 @@ mod tests {
             );
         }
         // Multi-image batches straddling the direct-vs-table pixel thresholds
-        // (`DIRECT_BF16_MAX_PIXELS = 64` and `DIRECT_F16_MAX_PIXELS = 256`).
+        // (`DIRECT_BF16_MAX_PIXELS` and `DIRECT_F16_MAX_PIXELS`).
         let px8 = lcg_rgb_image(8, 8, 54);
         assert_llava_wire_matches_float_tensor(
             &passthrough,
@@ -4943,7 +4943,7 @@ mod tests {
     /// multiples of 16 in `bfloat16` take the patch formula, non-formula
     /// `bfloat16` images of at least 16 pixels take the flat plane formula
     /// (never `write_u16_planes`), sub-16-pixel `bfloat16` and `float16` up to
-    /// 320 pixels take the direct table road, larger `float16` and no-formula
+    /// 296 pixels take the direct table road, larger `float16` and no-formula
     /// `bfloat16` take the packed `u16` table road, and `float32` takes direct.
     #[test]
     fn llava_wire_roads_pin_formula_planes_direct_and_u16_table() {
@@ -5015,13 +5015,13 @@ mod tests {
             assert_eq!(c.u16_table, 0, "{w}x{h} bf16: {c:?}");
         }
 
-        for (w, h) in [(1u32, 1u32), (65, 1), (256, 1), (257, 1), (17, 17)] {
+        for (w, h) in [(1u32, 1u32), (65, 1), (256, 1), (257, 1), (17, 17), (296, 1)] {
             let img = lcg_rgb_image(w, h, w * 17 + h);
             let c = run(&passthrough, &[&img], EncoderDtype::Float16);
             assert_eq!(c.direct, 1, "{w}x{h} f16: {c:?}");
             assert_eq!(c.u16_table, 0, "{w}x{h} f16: {c:?}");
         }
-        for (w, h) in [(512u32, 1u32), (336, 336), (337, 337)] {
+        for (w, h) in [(297u32, 1u32), (320, 1), (512, 1), (336, 336), (337, 337)] {
             let img = lcg_rgb_image(w, h, w * 19 + h);
             let c = run(&passthrough, &[&img], EncoderDtype::Float16);
             assert_eq!(c.u16_table, 1, "{w}x{h} f16: {c:?}");
