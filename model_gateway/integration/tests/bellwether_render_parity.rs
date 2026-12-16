@@ -1587,9 +1587,9 @@ struct Thinking {
 ///
 /// The switch on for a generation prompt with no think tag at all is no disagreement where it
 /// reads the request: Qwen3's templates open nothing with thinking on, and the model writes
-/// `<think>` itself. The tag rules apply only where the turn's text is found in the prompt, so
-/// that the generation prompt is known; a template that rewrites the turn is held to the first
-/// rule alone.
+/// `<think>` itself. The tag rules apply only where the generation prompt is known: the turn's
+/// text is found in the prompt, or the prompt has no think tag anywhere. A template that
+/// rewrites the turn and writes a tag is held to the first rule alone.
 fn thinking_switch(tok: &dyn Tokenizer, slug: &str, model: &str) -> Thinking {
     let asked: Vec<(String, Asked)> = thinking_requests(tok)
         .into_iter()
@@ -1815,12 +1815,18 @@ enum Think {
 }
 
 /// Where the generation prompt of `prompt`, the text after its one turn ([`THINKING_TURN`]),
-/// leaves the think block; `None` where the turn's text is not in the prompt (a template that
-/// rewrites it), so the generation prompt is not known. A system preamble that names `<think>`
-/// is not read.
+/// leaves the think block. Where the turn's text is not in the prompt (a template that rewrites
+/// it), the generation prompt is not known: `None`, unless the prompt has no think tag anywhere
+/// and so none after its turn. A system preamble that names `<think>` is not read.
 fn think_after_turn(prompt: &str) -> Option<Think> {
-    let at = prompt.rfind(THINKING_TURN)?;
-    let generation = &prompt[at + THINKING_TURN.len()..];
+    let generation = match prompt.rfind(THINKING_TURN) {
+        Some(at) => &prompt[at + THINKING_TURN.len()..],
+        // A prompt with no think tag anywhere has none after its turn, wherever that stands.
+        None if !prompt.contains("<think>") && !prompt.contains("</think>") => {
+            return Some(Think::Untagged)
+        }
+        None => return None,
+    };
     Some(
         match (generation.rfind("<think>"), generation.rfind("</think>")) {
             (Some(open), Some(close)) if open > close => Think::Open,
@@ -2996,6 +3002,31 @@ fn the_thinking_check_holds_each_prompt_to_the_gateway_s_thinking_switch() {
         "thinking switch enable_thinking (on by default)"
     );
     assert_eq!(checked.differences, Vec::new(), "{}", checked.lines);
+
+    // Where such a template writes no think tag anywhere, its generation prompt has none either:
+    // a template with no switch that opens `<think>` only for a request with tools is read as
+    // opening it, and its tagless tool-free prompts disagree with the switch that follows.
+    let (_dir, tools_only) = templated(
+        "{%- for m in messages -%}<U>{{ m.content | lower }}{%- endfor -%}\
+         {%- if add_generation_prompt -%}<A>{%- if tools -%}<think>{%- endif -%}{%- endif -%}",
+    )
+    .unwrap();
+    assert!(tools_only.prefill_opens_think_block());
+    let checked = thinking_switch(tools_only.as_ref(), "m", "org/m");
+    assert_eq!(checked.switch, "no thinking switch");
+    assert_eq!(
+        checked.differences.len(),
+        checked.asked.len(),
+        "{}",
+        checked.lines
+    );
+    assert!(
+        checked.differences.iter().all(|(_, why)| why
+            == "the gateway's thinking switch reads no request and is on, but the prompt leaves \
+                no <think> open"),
+        "{:?}",
+        checked.differences
+    );
 }
 
 /// Requests that render one prompt read the gateway's thinking switch alike, the key's own
