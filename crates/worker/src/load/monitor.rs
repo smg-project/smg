@@ -791,7 +791,7 @@ impl WidthAnchor {
             if full_listing {
                 // A partial poll may have observed two generations before
                 // any complete listing. Retiring the extra IDs dates that swap.
-                if departed && self.conflict.is_some() {
+                if departed && (self.conflict.is_some() || previous.expected > w.polled) {
                     self.retire_before(asked);
                 }
                 self.confirm_members(w.mask, asked);
@@ -1309,6 +1309,9 @@ struct RankSample {
     /// Monotonic high-water pushed sample instant, preserved across poll-laid
     /// rows so delayed older pushes stay caught by the out-of-order guard.
     last_pushed_at: Option<Instant>,
+    /// Verdict ordering starts over on a policy or term change. Width
+    /// history in last_pushed_at still spans those changes.
+    verdict_floor: Option<Instant>,
     /// Most recent positive width by sample time. The floor may still be
     /// higher until a profiled poll retires the older evidence.
     explicit_width: Option<(usize, Instant)>,
@@ -1326,6 +1329,53 @@ struct RankSample {
 }
 
 impl RankSample {
+    /// A late heartbeat can carry a newer count than a core-only row
+    /// inherited. Date each count separately without redating the row.
+    fn merge_counts(
+        &mut self,
+        row: &mut SchedulerLoadSnapshot,
+        fresh: &SchedulerLoadSnapshot,
+        fields: LoadTelemetry,
+        at: Instant,
+    ) {
+        let Some(current) = self.pushed_sample_at else {
+            return;
+        };
+        if fields.contains(LoadTelemetry::USED_TOKENS)
+            && row.kept.contains(LoadTelemetry::USED_TOKENS)
+            && self.used.is_none_or(|old| old < at)
+        {
+            row.num_used_tokens = fresh.num_used_tokens;
+            self.used = Some(at);
+            row.kept_used_tokens_age_ms = age_at(&mut self.used, true, current);
+        }
+        if fields.contains(LoadTelemetry::TOTAL_TOKENS)
+            && row.kept.contains(LoadTelemetry::TOTAL_TOKENS)
+            && self.total.is_none_or(|old| old < at)
+        {
+            row.max_total_num_tokens = fresh.max_total_num_tokens;
+            self.total = Some(at);
+            row.kept_total_tokens_age_ms = age_at(&mut self.total, true, current);
+        }
+    }
+
+    /// A poll can corroborate a retained push even after an older
+    /// receipt. Its own width and time must both match the new set.
+    fn corroborate(&mut self, target: usize, asked: Instant) {
+        if self.rejected
+            && self.width.pushed_floor() <= target
+            && self
+                .pushed_sample_at
+                .is_some_and(|at| at >= asked && self.advertised == Some((target, at)))
+        {
+            self.rejected = false;
+            self.width = RowWidth::Verified {
+                count: target,
+                pushed_floor: target,
+            };
+        }
+    }
+
     fn advertised_width(&self) -> usize {
         self.advertised.map_or(0, |(n, _)| n)
     }
@@ -1357,6 +1407,7 @@ impl RankSample {
             received: None,
             pushed_sample_at: None,
             last_pushed_at: self.last_pushed_at,
+            verdict_floor: self.verdict_floor.filter(|_| self.belongs_to(version)),
             explicit_width: None,
             advertised: if clear_floor { None } else { self.advertised },
             unpublished: false,
@@ -1375,6 +1426,7 @@ impl RankSample {
         version: Option<(u64, u64)>,
         width: RowWidth,
     ) {
+        self.verdict_floor = Some(at).max(self.verdict_floor.filter(|_| self.belongs_to(version)));
         self.version = version;
         self.received = Some(received);
         self.pushed_sample_at = Some(at);
@@ -1822,11 +1874,21 @@ impl<G: Generation> WorkerMonitor<G> {
         // again on behalf of a later sample of this generation.
         let superseded = slot.is_ok_and(|i| {
             let sample = &file.samples[i];
-            sample.belongs_to(version) && sample.pushed_sample_at.is_some_and(|at| sampled_at < at)
+            sample.belongs_to(version) && sample.verdict_floor.is_some_and(|at| sampled_at < at)
         });
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
-            Ok(at) if superseded => at,
+            Ok(at) if superseded => {
+                if !file.width.retired(dp_rank, sampled_at) {
+                    file.samples[at].merge_counts(
+                        &mut report.loads[at],
+                        &fresh,
+                        record.telemetry(),
+                        sampled_at,
+                    );
+                }
+                at
+            }
             Ok(at) => {
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
@@ -2261,7 +2323,9 @@ impl<G: Generation> WorkerMonitor<G> {
             && (width.complete || can_remap)
         {
             if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0
-                || (file.width.conflict.is_some() && omitted != 0)
+                || (omitted != 0
+                    && (file.width.conflict.is_some()
+                        || (!unresolved && file.width.coverage.expected > width.polled)))
             {
                 width.mask
             } else {
@@ -2285,6 +2349,9 @@ impl<G: Generation> WorkerMonitor<G> {
             let rank = &row.dp_rank;
             let (newer, leaving) = status(rank, sample);
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
+            if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
+                sample.corroborate(poll_target, asked);
+            }
             let pre_join = dated & rank_bit(*rank) != 0
                 && (sample.rejected || sample.pushed_sample_at.is_some_and(|at| at < asked));
             if !sample.keeps_rank(version, newer && !pre_join) {
