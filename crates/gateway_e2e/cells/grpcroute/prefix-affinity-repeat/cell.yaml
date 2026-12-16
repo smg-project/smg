@@ -42,9 +42,9 @@ script:
         model: mock-model
         max_tokens: 1
         messages: [{ role: user, content: "hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 hello tok w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115" }]
-  # Now `b` is the one worker not busy. Until `a` reports again, the load
-  # limit counts `first` on it, 3 in all: the mark is 4, and only both new
-  # reports together give 8.
+  # Now `b` is the one worker not busy. The limit reads reported running
+  # counts alone, so a send adds nothing: one stale report gives a total of
+  # 6, and only both new reports give 8.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
