@@ -448,7 +448,7 @@ fn register_checkpoint_contract(name: &str, tokenizer: &dyn Tokenizer) {
             model = %name,
             ?family,
             ?profile,
-            "the checkpoint's architecture gives the model its provider contract"
+            "the model's provider contract follows its checkpoint"
         );
     }
 }

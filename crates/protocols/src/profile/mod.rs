@@ -369,16 +369,16 @@ impl ProviderProfile {
     /// `config.json` when it registers the model's tokenizer and passes the
     /// profile of that family's contract (DeepSeek's for a V4 or V4.1
     /// checkpoint), or a profile that is no vendor contract for any other
-    /// checkpoint. Returns whether `model` now takes `profile` from its
-    /// checkpoint.
+    /// checkpoint and for a name whose tokenizer is gone. Returns whether the
+    /// record changed: recorded, replaced or cleared.
     ///
     /// The name ranks above the checkpoint, and so do the configured
     /// aliases: a served model id whose own name selects a vendor contract
     /// keeps it, as does one a vendor-named alias gave a contract
     /// ([`Self::register_model_aliases`]), and an alias's own name is never
-    /// recorded. Each registration decides for the name anew, so a name
-    /// whose checkpoint changes (its workers replaced by another model's)
-    /// follows the new one: a checkpoint without a contract clears the
+    /// recorded. Each call decides for the name anew, so a name whose
+    /// checkpoint changes (its workers replaced by another model's) follows
+    /// the new one, and a profile that is no vendor contract clears the
     /// earlier record. The aliases of the served model resolve to its new
     /// profile, as they do to a contract an alias gives it.
     pub fn register_checkpoint_contract(model: &str, profile: ProviderProfile) -> bool {
@@ -386,20 +386,20 @@ impl ProviderProfile {
             return false;
         }
         let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            map.get(model),
-            Some(Registered::Alias { .. } | Registered::Contract { .. })
-        ) {
-            return false;
-        }
-        let recorded = profile.is_vendor_contract();
-        let resolved = if recorded {
-            map.insert(model.to_string(), Registered::Checkpoint { profile });
-            profile
-        } else if map.remove(model).is_some() {
-            Self::from_model_segments(model)
-        } else {
-            return false;
+        let resolved = match map.get(model) {
+            Some(Registered::Alias { .. } | Registered::Contract { .. }) => return false,
+            Some(Registered::Checkpoint { profile: recorded }) if *recorded == profile => {
+                return false
+            }
+            Some(Registered::Checkpoint { .. }) | None if profile.is_vendor_contract() => {
+                map.insert(model.to_string(), Registered::Checkpoint { profile });
+                profile
+            }
+            Some(Registered::Checkpoint { .. }) => {
+                map.remove(model);
+                Self::from_model_segments(model)
+            }
+            None => return false,
         };
         for registered in map.values_mut() {
             if let Registered::Alias {
@@ -411,7 +411,7 @@ impl ProviderProfile {
                 }
             }
         }
-        recorded
+        true
     }
 
     /// Whether this is a vendor's contract (Kimi, MiniMax, z.ai, DeepSeek)
@@ -998,7 +998,7 @@ mod tests {
         assert!(served_under(ALIAS, |name| name == SERVED));
 
         // Registering the same checkpoint again changes nothing.
-        assert!(ProviderProfile::register_checkpoint_contract(
+        assert!(!ProviderProfile::register_checkpoint_contract(
             SERVED,
             ProviderProfile::DeepSeek
         ));
@@ -1008,8 +1008,8 @@ mod tests {
         );
 
         // Another checkpoint served under the name later clears the record,
-        // and the alias follows it back.
-        assert!(!ProviderProfile::register_checkpoint_contract(
+        // and the alias follows it back; clearing it again changes nothing.
+        assert!(ProviderProfile::register_checkpoint_contract(
             SERVED,
             ProviderProfile::Generic
         ));
@@ -1020,6 +1020,10 @@ mod tests {
                 "{model}"
             );
         }
+        assert!(!ProviderProfile::register_checkpoint_contract(
+            SERVED,
+            ProviderProfile::Generic
+        ));
     }
 
     #[test]
@@ -1061,7 +1065,10 @@ mod tests {
                 "{model}"
             );
             // Nor does a checkpoint without a contract clear it.
-            ProviderProfile::register_checkpoint_contract(model, ProviderProfile::Generic);
+            assert!(
+                !ProviderProfile::register_checkpoint_contract(model, ProviderProfile::Generic),
+                "{model}"
+            );
             assert_eq!(
                 ProviderProfile::for_model(model),
                 ProviderProfile::Minimax,
