@@ -13,6 +13,7 @@
 
 mod controller;
 mod gateway;
+mod membership;
 mod ports;
 mod run_folder;
 mod tokenizer;
@@ -258,6 +259,9 @@ impl Bed {
             match self.started_apart(&self.later[at], deadline).await {
                 Ok(mut started) => {
                     self.later.remove(at);
+                    for worker in &mut started.workers {
+                        worker.listed = false;
+                    }
                     self.workers.append(&mut started.workers);
                     self.programs.append(&mut started.programs);
                     return Ok(());
@@ -329,11 +333,10 @@ impl Bed {
         })
         .await;
         waited.unwrap_or_else(|_| {
-            let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
             bail!(
                 "the bed was not up within {} s: {url} not ready\n{}",
                 START_TIMEOUT.as_secs(),
-                logs.join("\n")
+                self.program_tails()
             )
         })
     }
@@ -377,6 +380,24 @@ impl Bed {
             }
         }
         Ok(())
+    }
+
+    /// Stops and reaps the named program, removing it from the bed's live list.
+    pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
+        let at = self
+            .programs
+            .iter()
+            .position(|program| program.name == name)
+            .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
+        let mut program = self.programs.remove(at);
+        let _ = program.child.start_kill();
+        let _ = program.child.wait().await;
+        Ok(())
+    }
+
+    pub(super) fn program_tails(&self) -> String {
+        let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
+        logs.join("\n")
     }
 
     /// Ends every program, the last started first, and waits for each to be gone.

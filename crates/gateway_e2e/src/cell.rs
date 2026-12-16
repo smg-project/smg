@@ -23,6 +23,7 @@
 mod axes;
 mod bound;
 mod expectations;
+mod membership;
 mod step;
 mod topology;
 mod worker;
@@ -496,6 +497,7 @@ impl Cell {
         if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
             return Err(not_supported_yet(word));
         }
+        let mut membership = membership::Tracker::new(self, &gateways)?;
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
             Ok(())
@@ -583,12 +585,17 @@ impl Cell {
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
                 Step::Wait(_) => {}
+                Step::Join(worker) => membership.join(worker, &known).with_context(at)?,
+                Step::Leave(worker) => membership.leave(worker, &known).with_context(at)?,
+                Step::Restart(process) => membership.restart(process, &known).with_context(at)?,
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());
                     return Err(not_supported_yet(&word)).with_context(at);
                 }
             }
+            membership.check_step(step).with_context(at)?;
         }
+        membership.finish()?;
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         // The read sends that no entry reads. An open request is read by
         // the script itself: it stands open, or the cell fails.

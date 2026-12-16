@@ -16,7 +16,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. Not supported yet. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
-| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Not supported yet. |
+| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step, for in-process HTTP workers. Unwritten, `at-start`. Under `controller` or over gRPC, `later` is not supported yet. |
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
@@ -38,7 +38,7 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `join`, `leave` or `restart`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
@@ -118,14 +118,24 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
+**`join`** starts a worker declared `joins: later` and registers it on the gateway via `POST /workers`, waiting until the gateway lists it as healthy: `join: b`.
+At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
+Refused under `controller` and over gRPC.
+
+**`leave`** removes a worker from the gateway via `DELETE /workers/{id}` and waits until the gateway no longer lists it: `leave: b`.
+The worker's process keeps running so its received count stays readable.
+A worker leaves once, and no later `until.report_read` may name it.
+Refused under `controller` and over gRPC.
+
+**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count: `restart: a`.
+If the worker is listed on the gateway, the step waits until the gateway lists it as healthy.
+Restarting a gateway or controller, or restarting under `controller` or over gRPC, is not supported yet.
+
 **These steps are not supported yet.**
 
 | Step | What it is |
 |---|---|
 | `mark` | A name: a point of the script that the expected answers read from or to. |
-| `join` | A worker declared `joins: later`, started and registered. |
-| `leave` | A worker taken off the gateway's list. Its process keeps running. |
-| `restart` | A process, by name, ended and started again on the same ports. |
 | `pause`, `resume` | A process, by name, stopped and let go on. |
 | `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |

@@ -1,0 +1,25 @@
+# Each worker's limit is the running window its load report states; band 0
+# times out in 1 ms so a request past the window fails at once.
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: load.max_running
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 1
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

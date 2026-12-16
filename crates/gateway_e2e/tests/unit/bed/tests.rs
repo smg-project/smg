@@ -27,6 +27,20 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 url: (*url).to_string(),
                 admin: String::new(),
                 listener: String::new(),
+                place: WorkerPlace {
+                    spec: cell::Worker {
+                        name: (*name).to_string(),
+                        args: Vec::new(),
+                        wire: None,
+                        role: None,
+                        ranks: None,
+                        provider: None,
+                        joins: None,
+                    },
+                    ports: (0, 0),
+                },
+                listed: true,
+                prior_received: 0,
             })
             .collect(),
         later: Vec::new(),

@@ -165,7 +165,7 @@ impl Bed {
 
 /// Whether the gateway's worker list names every one of `urls` as a healthy
 /// worker.
-fn all_healthy(list: &str, urls: &[String]) -> bool {
+pub(super) fn all_healthy(list: &str, urls: &[String]) -> bool {
     serde_json::from_str::<Value>(list).is_ok_and(|list| {
         urls.iter().all(|url| {
             rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)

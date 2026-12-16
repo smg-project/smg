@@ -17,6 +17,7 @@ use crate::{
     metrics::{self, Sample},
 };
 
+mod membership;
 mod open;
 mod send;
 mod state_load;
@@ -118,6 +119,15 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
                     .await
                     .with_context(at)?;
             }
+            Step::Join(worker) => membership::join(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Leave(worker) => membership::leave(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
+            Step::Restart(worker) => membership::restart(worker, bed, &mut open)
+                .await
+                .with_context(at)?,
             unbuilt => bail!("{}: `{}` is not supported yet", at(), unbuilt.word()),
         }
         bed.all_alive().with_context(at)?;

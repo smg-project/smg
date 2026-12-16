@@ -1,0 +1,36 @@
+shows: A worker that restarts on its ports drops its earlier stated load and running window and starts idle.
+
+workers:
+  - name: a
+    args: [--engine, realistic]
+
+script:
+  - send: { as: warm }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: a, load: { num_running_reqs: 2, max_running_requests: 2 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: full }
+  - restart: a
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: warm, status: 200, worker: { a: 1 } }
+  - answers:
+      of: full
+      status: 429
+      code: policy_hold_timeout
+      worker: { a: 0 }
+      headers:
+        retry-after: { min: 1, max: 5 }
+  - answers: { of: after, status: 200, worker: { a: 4 } }
+  - received: { a: 5 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${a}" }
+      is: 5

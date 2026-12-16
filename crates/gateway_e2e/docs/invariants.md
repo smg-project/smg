@@ -17,7 +17,7 @@ Once every request has ended, the gateway books no request on a worker and holds
 
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
-| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each worker that has counted a request of the gateway, read just before the page. |
+| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each listed worker that has counted a request of the gateway, read just before the page. A removed worker's series is retired on removal. |
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
 
 A worker counts a request only after the gateway booked it, so its row is on the page read next.
@@ -32,7 +32,7 @@ The gateway answers each request the script sent it once.
 `smg_http_responses_total{path,status_code}` counts each request once: by its status once the answer has gone out in full, or as 499 when the client cut it first.
 Its `path` is the route the request matched, such as `/v1/responses/{response_id}`, or `other`.
 So the rule sums the rows of every route and status, apart from the routes the harness reads itself.
-Those are `/workers` and `/readiness`, and a send on one of them is not counted either.
+Those are `/workers`, `/workers/{worker_id}` and `/readiness`, and a send on one of them is not counted either.
 A send that names a worker goes past the gateway and is not counted.
 The rows sum to the requests the script sent the gateway.
 A placed request, one held then placed, one refused and one shed each count once.

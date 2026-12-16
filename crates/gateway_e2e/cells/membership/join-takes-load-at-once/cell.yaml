@@ -1,0 +1,37 @@
+shows: A worker that joins under a load limit adds its capacity at once and serves the next requests with no warm-up.
+
+workers:
+  - name: a
+  - name: b
+    joins: later
+
+script:
+  - send: { as: warm }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: full }
+  - join: b
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: warm, status: 200, worker: { a: 1 } }
+  - answers:
+      of: full
+      status: 429
+      code: policy_hold_timeout
+      worker: { a: 0 }
+      headers:
+        retry-after: { min: 1, max: 5 }
+  - answers:
+      of: after
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  - received: { a: 3, b: 2 }
+  - metric:
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: gate }
+      is: 2
