@@ -6067,6 +6067,29 @@ impl ChatTemplateState {
         if let Some(default) = self.rendered_thinking_default() {
             self.thinking_toggle = default;
         }
+        self.prefill_opens_think_block |= self.rendered_prefill_opens_think_block();
+    }
+
+    /// Whether one bare user turn's generation prompt, as the template
+    /// renders it, leaves a `<think>` block open: the text after the turn,
+    /// read by the source walk's own text test. The walk misses MiniMax M2's
+    /// `<think>`, built by concatenation (`']~b]ai' ~ '\n' ~ '<think>' ~
+    /// '\n'`), and ERNIE 4.5 21B A3B Thinking's, written after its loop
+    /// outside any `add_generation_prompt` branch; their prompts open it all
+    /// the same. `false` where the turn does not render or its text is not in
+    /// the prompt.
+    fn rendered_prefill_opens_think_block(&self) -> bool {
+        let messages = [serde_json::json!({"role": "user", "content": "probe"})];
+        let params = ChatTemplateParams {
+            add_generation_prompt: true,
+            now: Some(render_instant()),
+            ..Default::default()
+        };
+        self.apply(&messages, params).ok().is_some_and(|prompt| {
+            prompt.rfind("probe").is_some_and(|at| {
+                ThinkDetector::think_block_open_after_text(&prompt[at + "probe".len()..], false)
+            })
+        })
     }
 }
 
