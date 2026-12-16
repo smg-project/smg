@@ -2139,16 +2139,66 @@ pub(crate) mod tests {
                 if ids == [7] {
                     assert_eq!(st_o, "\u{00E9}BYTE");
                 }
+
+                // 3. Seed both tables at every split `k` so every `OVERFLOW_*`
+                // branch of `seed_entry` (text with nothing pending, text while
+                // bytes are withheld, and overflow byte pieces) is exercised
+                // against the packed table.
+                for k in 0..=ids.len() {
+                    let (seed_ids, tail_ids) = ids.split_at(k);
+                    let mut d_o =
+                        ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                    let mut d_p =
+                        ByteLevelIncremental::new(Arc::clone(&packed), skip, UnknownId::Drop);
+                    d_o.seed(seed_ids).unwrap();
+                    d_p.seed(seed_ids).unwrap();
+                    assert_eq!(
+                        d_o.pending(),
+                        d_p.pending(),
+                        "seed pending skip={skip} ids={ids:?} k={k}"
+                    );
+                    assert_eq!(d_o.fed, d_p.fed);
+                    assert_eq!(d_o.reported, d_p.reported);
+
+                    let (mut o_out, mut p_out) = (String::new(), String::new());
+                    for &id in tail_ids {
+                        assert_eq!(
+                            d_o.step_into(id, &mut o_out).unwrap(),
+                            d_p.step_into(id, &mut p_out).unwrap(),
+                            "seeded step skip={skip} ids={ids:?} k={k} id={id}"
+                        );
+                        assert_eq!(
+                            o_out, p_out,
+                            "seeded out skip={skip} ids={ids:?} k={k} id={id}"
+                        );
+                    }
+                    assert_eq!(
+                        d_o.finish_into(&mut o_out).unwrap(),
+                        d_p.finish_into(&mut p_out).unwrap(),
+                        "seeded finish skip={skip} ids={ids:?} k={k}"
+                    );
+                    assert_eq!(o_out, p_out);
+
+                    // Immediate finish right after seeding releases nothing.
+                    let mut imm_o =
+                        ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                    imm_o.seed(seed_ids).unwrap();
+                    let mut imm_out = String::new();
+                    assert!(!imm_o.finish_into(&mut imm_out).unwrap());
+                    assert!(imm_out.is_empty());
+                }
             }
 
             // Whole overflow text (`id 5`, `id 9`, and kept `id 6`) with nothing
-            // pending validates 0 bytes and retains 0 pending capacity on both
-            // `step_into` and owned `step`.
+            // pending validates 0 bytes and retains 0 pending capacity on
+            // `step_into`, owned `step`, and `seed`.
             let overflow_text_ids: &[u32] = if skip { &[5, 9] } else { &[5, 6, 9] };
             for &id in overflow_text_ids {
                 let mut d_into =
                     ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
                 let mut d_own = ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                let mut d_seed =
+                    ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
                 let mut out = String::new();
                 let v0 = validated_bytes();
                 assert!(d_into.step_into(id, &mut out).unwrap());
@@ -2159,6 +2209,10 @@ pub(crate) mod tests {
                 assert_eq!(validated_bytes() - v1, 0, "step validated id={id}");
                 assert_eq!(d_own.pending.bytes.capacity(), 0, "step cap id={id}");
                 assert_eq!(owned, out);
+                let v2 = validated_bytes();
+                d_seed.seed(&[id]).unwrap();
+                assert_eq!(validated_bytes() - v2, 0, "seed validated id={id}");
+                assert_eq!(d_seed.pending.bytes.capacity(), 0, "seed cap id={id}");
             }
         }
     }
@@ -2895,12 +2949,66 @@ pub(crate) mod tests {
             assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
             assert_eq!(out, "");
 
-            // Fresh behavior after failed seed: stepping 0, 2, 3 emits "hié" with no leaked space.
+            // Repeat the failed seed and step directly without `finish_into`
+            // first: if `reject_unknown_seed` failed to reset, `[b' ', 0xC3]`
+            // would still be pending and `step(0)` would emit `" \u{FFFD}hi"`.
+            assert!(dec.seed(&[1, u32::MAX]).is_err());
             assert_eq!(dec.step(0).expect("step 0"), "hi");
             assert_eq!(dec.step(2).expect("step 2"), "");
             assert_eq!(dec.step(3).expect("step 3"), "\u{00E9}");
             assert!(!dec.finish_into(&mut out).expect("clean end"));
             assert_eq!(out, "");
+        }
+    }
+
+    /// A rejected step (`UnknownId::Reject`, both out-of-range and in-range
+    /// `ABSENT`) after `seed` does not count as a stepped token, so an
+    /// immediate `finish_into` still suppresses seed-held bytes and resets.
+    #[test]
+    fn rejected_step_after_seed_keeps_immediate_finish_suppressed() {
+        let mut b = ByteLevelTableBuilder::with_capacity(4);
+        b.push(b"hi", false); // 0
+        b.push(&[b' ', 0xC3], false); // 1: space + incomplete UTF-8 lead
+        b.push_absent(); // 2: in-range ABSENT
+        b.push(&[0xA9], false); // 3: continuation ('é')
+        let table = b.finish();
+
+        for skip in [false, true] {
+            for bad_id in [2u32, 99u32] {
+                // `step` returning `Err` must preserve suppression.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                assert!(dec.step(bad_id).is_err());
+                let mut out = String::new();
+                assert!(
+                    !dec.finish_into(&mut out).expect("finish after rejected step"),
+                    "rejected step({bad_id}) must not release prompt bytes (skip={skip}, got {out:?})"
+                );
+                assert_eq!(out, "");
+                assert_eq!(dec.step(0).expect("reuse after suppressed finish"), "hi");
+
+                // `step_into` returning `Err` must preserve suppression too.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                let mut out = String::new();
+                assert!(dec.step_into(bad_id, &mut out).is_err());
+                assert!(
+                    !dec.finish_into(&mut out)
+                        .expect("finish after rejected step_into"),
+                    "rejected step_into({bad_id}) must not release prompt bytes (skip={skip}, got {out:?})"
+                );
+                assert_eq!(out, "");
+
+                // A valid token after a rejected step still completes the seed's
+                // withheld character.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                assert!(dec.step(bad_id).is_err());
+                assert_eq!(dec.step(3).expect("step 3 after reject"), " \u{00E9}");
+            }
         }
     }
 
@@ -2990,6 +3098,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn seed_fed_fits_in_64_bytes_and_handles_u32_bound_without_wraparound() {
         assert_eq!(size_of::<ByteLevelIncremental>(), 64);
 
@@ -3038,8 +3147,8 @@ pub(crate) mod tests {
             .expect("finish after 2^32 steps"));
         assert_eq!(out, "\u{FFFD}");
 
-        // Seeding past u32::MAX with bytes withheld is rejected and resets the
-        // decoder so no prompt bytes can ever leak on an immediate `finish_into`.
+        // Seeding past u32::MAX is rejected and resets the decoder so no
+        // prompt bytes can ever leak on an immediate `finish_into`.
         let mut overflow = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
         overflow.seed(&[1]).expect("initial pending seed");
         overflow.fed = u32::MAX as usize;
