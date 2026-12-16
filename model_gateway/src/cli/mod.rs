@@ -28,6 +28,8 @@ use crate::{
     config::{
         bounds::CONTROLLER_ANSWER_WAIT_MS, validation::ConfigValidator, AccessLogField,
         ConfigError, GroupedDpSticky, PowerOfTwoLoadMetric, TurboJpegPolicy,
+        DEFAULT_CB_FAILURE_THRESHOLD, DEFAULT_CB_SUCCESS_THRESHOLD,
+        DEFAULT_CB_TIMEOUT_DURATION_SECS, DEFAULT_CB_WINDOW_DURATION_SECS,
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
@@ -1632,20 +1634,20 @@ struct ServingArgs {
     // ==================== Circuit Breaker ====================
     /// Number of failed requests before the circuit opens (a request's retries
     /// on a worker count once)
-    #[arg(long, default_value_t = 10, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_FAILURE_THRESHOLD, help_heading = "Circuit Breaker")]
     cb_failure_threshold: u32,
 
     /// Successes needed in half-open state to close
-    #[arg(long, default_value_t = 3, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_SUCCESS_THRESHOLD, help_heading = "Circuit Breaker")]
     cb_success_threshold: u32,
 
     /// Seconds before attempting to close open circuit
-    #[arg(long, default_value_t = 60, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_TIMEOUT_DURATION_SECS, help_heading = "Circuit Breaker")]
     cb_timeout_duration_secs: u64,
 
     /// While the circuit is closed, a failed request more than this many
     /// seconds after the last one starts the count anew (at least 1)
-    #[arg(long, default_value_t = 120, help_heading = "Circuit Breaker")]
+    #[arg(long, default_value_t = DEFAULT_CB_WINDOW_DURATION_SECS, help_heading = "Circuit Breaker")]
     cb_window_duration_secs: u64,
 
     /// Disable circuit breaker

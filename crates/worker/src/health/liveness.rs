@@ -2150,7 +2150,7 @@ mod tests {
                 .circuit_breaker_config(CircuitBreakerConfig::default())
                 .build(),
         );
-        for _ in 0..8 {
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
             w.record_circuit_breaker_outcome(false);
         }
         assert!(

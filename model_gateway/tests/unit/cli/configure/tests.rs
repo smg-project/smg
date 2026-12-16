@@ -1433,3 +1433,77 @@ fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
         ]
     );
 }
+
+/// Stock CLI breaker defaults match the worker crate, and explicit flags override them.
+#[test]
+fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
+    use std::time::Duration;
+
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig as WorkerBreaker;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let stock = router_config(&argv(&[
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "127.0.0.1:30100",
+    ]))
+    .expect("stock remote gateway parses");
+    assert_eq!(
+        stock.registration_settings().circuit_breaker,
+        WorkerBreaker::default(),
+        "stock CLI breaker settings must equal the worker crate default"
+    );
+    assert_eq!(
+        stock.registration_settings().circuit_breaker,
+        WorkerBreaker {
+            failure_threshold: 10,
+            success_threshold: 3,
+            timeout_duration: Duration::from_secs(60),
+            window_duration: Duration::from_secs(120),
+        }
+    );
+
+    let overridden = router_config(&argv(&[
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "127.0.0.1:30100",
+        "--cb-failure-threshold",
+        "7",
+        "--cb-success-threshold",
+        "4",
+        "--cb-timeout-duration-secs",
+        "45",
+        "--cb-window-duration-secs",
+        "90",
+    ]))
+    .expect("overridden breaker flags parse");
+    assert_eq!(
+        overridden.registration_settings().circuit_breaker,
+        WorkerBreaker {
+            failure_threshold: 7,
+            success_threshold: 4,
+            timeout_duration: Duration::from_secs(45),
+            window_duration: Duration::from_secs(90),
+        }
+    );
+
+    let disabled = router_config(&argv(&[
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "127.0.0.1:30100",
+        "--disable-circuit-breaker",
+    ]))
+    .expect("disabled breaker flag parses");
+    let registration = disabled.registration_settings();
+    assert!(!registration.circuit_breaker_enabled);
+    assert_eq!(registration.circuit_breaker.failure_threshold, u32::MAX);
+}

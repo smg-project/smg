@@ -87,6 +87,15 @@ impl PdPairingMode {
 /// an hour, since it alone covers the engine's init between HELLO and READY.
 pub const DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS: u64 = 3600;
 
+/// Default consecutive request failures before a worker's circuit breaker opens.
+pub const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 10;
+/// Default consecutive half-open successes needed to close a worker's circuit breaker.
+pub const DEFAULT_CB_SUCCESS_THRESHOLD: u32 = 3;
+/// Default seconds an open circuit breaker waits before attempting half-open.
+pub const DEFAULT_CB_TIMEOUT_DURATION_SECS: u64 = 60;
+/// Default seconds after which a closed circuit breaker starts a new failure streak.
+pub const DEFAULT_CB_WINDOW_DURATION_SECS: u64 = 120;
+
 /// Retry configuration for request handling
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {

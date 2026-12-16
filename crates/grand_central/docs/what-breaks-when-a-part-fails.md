@@ -22,7 +22,7 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 | A gateway's stream of decisions ends | On such a stream the gateway asks, and the controller answers. The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a worker that the controller chose in an answer the gateway never read is freed after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
 | A gateway's host goes silent: it loses power or its network, and closes nothing | Within 10 seconds the controller's ping goes unanswered, and it ends the gateway's session. From there the gateway counts as [stopped](#a-gateway-stops). | Nothing. |
-| A worker fails | After five failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
+| A worker fails | After ten failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 60 seconds. |
 | Every worker is filtered out | The decision tries again: first it also lets in overloaded workers, then also workers that seem unreachable or stuck. | To keep overloaded workers out, set `overload.shed_when_all_vetoed` on the *binding*, the spec's rule for those requests: a request with no other worker is then refused. |
 | The load reports stop | With `view.max_report_age_ms` set, each stage that reads a worker's load treats an older report as none ([Old reports](route-by-load.md#old-reports)); without it, a report counts at any age. | Set `view.max_report_age_ms`. |
 | The load reports stop, under an admission | An *admission* in `enforce` mode, a part of the spec that makes low-priority requests wait, keeps them waiting once no worker has the fresh report its load limit reads. | Alarm when `smg_policy_admission_load_limit_workers` reads 0 while `smg_policy_admission_load_limit_use_ratio` reads 1. Under a controller, alarm on the controller's series, not a gateway's; with no controller, on the gateway's own. |
@@ -274,17 +274,17 @@ The controller keeps a *circuit breaker* for each worker, a switch that repeated
 
 | Event | What happens |
 |---|---|
-| Five failures in a row, each within 60 seconds of the one before | The breaker opens for 30 seconds. |
-| After the 30 seconds | The breaker is on trial: every request passes. |
-| Two successes in a row while it is on trial | The breaker closes. |
+| Ten failures in a row, each within 120 seconds of the one before | The breaker opens for 60 seconds. |
+| After the 60 seconds | The breaker is on trial: every request passes. |
+| Three successes in a row while it is on trial | The breaker closes. |
 | One failure while it is on trial | It opens again. |
 
 - A failure is a status that the worker's retry settings list: 408, 500, 502, 503 or 504 by default.
 - A 429, a failed connect and a cancel record nothing.
 - The breaker counts the failed ends of the requests that the controller placed, and of those that a gateway decided by itself.
-- Of a gateway's own decisions it counts four failures in a row at most for one worker, on one connection of that gateway.
+- Of a gateway's own decisions it counts nine failures in a row at most for one worker, on one connection of that gateway.
 - That is one fewer than opens the breaker.
-- So at least one of the five must come from elsewhere: a request the controller placed, another gateway, or an earlier connection of that gateway.
+- So at least one of the ten must come from elsewhere: a request the controller placed, another gateway, or an earlier connection of that gateway.
 - A gateway's own failures are counted for each connection: one that connects again counts from nothing, and so can open a breaker by itself.
 - An open breaker keeps a worker out only under a filter that reads it, such as `healthy`.
 - Each gateway keeps a separate breaker of its own for each worker, set by its `--cb-failure-threshold` and `--cb-timeout-duration-secs` flags.

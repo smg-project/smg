@@ -11,6 +11,7 @@ use axum::body::Bytes;
 use http_body_util::StreamBody;
 use parking_lot::Mutex;
 use prost::Message as _;
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -1115,7 +1116,8 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
     );
     let mut session = open(bed.addr).await;
     session.welcomed(1).await;
-    for count in 1..=7 {
+    let sent = u64::from(CircuitBreakerConfig::DEFAULT.failure_threshold) + 2;
+    for count in 1..=sent {
         let failed = proto::Completed {
             status: 500,
             class: Class::ServerError.into(),
@@ -1123,7 +1125,7 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
         };
         session.send(frame(1, Some(Frame::Completed(failed)))).await;
     }
-    // A second Hello is refused by name: the seven before it were read in
+    // A second Hello is refused by name: the ends before it were read in
     // order and none ended the session.
     session.send(hello(GATEWAY)).await;
     assert_eq!(session.status().await.0, Code::FailedPrecondition);
@@ -1136,7 +1138,7 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
     let object = objects.object_of(served).expect("the worker's object");
     assert!(
         object.routing_state().can_execute,
-        "seven failed ends of one session open no breaker"
+        "failed ends of one session open no breaker"
     );
 }
 

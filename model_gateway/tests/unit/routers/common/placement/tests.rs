@@ -23,7 +23,10 @@ use smg_grand_central::{
 };
 use smg_worker::{
     connection::engine::EngineConnection,
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     identity::{
         basic::{BasicWorker, WorkerMetadata, WorkerType},
         error::WorkerResult,
@@ -3908,7 +3911,7 @@ fn a_session_key_still_leaves_an_owner_vetoed_for_another_reason() {
         match veto {
             "not ready" => owner.set_status(WorkerStatus::NotReady),
             "circuit open" => {
-                for _ in 0..5 {
+                for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
                     owner.record_circuit_breaker_outcome(false);
                 }
                 assert!(!owner.circuit_breaker_can_execute());

@@ -825,7 +825,7 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
 
     // Match the worker default used in `watcher::tests::opens`.
     let refused = ready().expect("the row's object");
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         refused.record_circuit_breaker_outcome(false);
     }
     assert_eq!(refused.circuit_breaker_state(), CircuitState::Open);

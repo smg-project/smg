@@ -95,6 +95,7 @@ use crate::{
     tenant::{RouteRequestMeta, TenantKey},
 };
 
+mod breaker_defaults;
 mod heard_cache_events;
 mod limit_count_only;
 mod limit_trued_up;

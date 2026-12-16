@@ -159,7 +159,7 @@ These alerts follow from what the series mean; set the thresholds for your fleet
 - A 429 of a hold or of a rate limit gets no such line: the admission series count it.
 - The controller warns once in a gateway's session when the failed requests that gateway decided by itself reach their cap for one worker.
   The warning names the gateway and the worker.
-- That cap is one failure fewer than the controller's own circuit breaker for the worker needs to open: four in a row by default.
+- That cap is one failure fewer than the controller's own circuit breaker for the worker needs to open: nine in a row by default.
 - Two gateways that give the controller the same name end each other's session in turn.
   Each then warns, at every reconnect, that another gateway uses its name, and shows the name as `gateway_id`.
 - A gateway that refuses a spec its controller pushed warns with the reason, and keeps the spec it ran before.

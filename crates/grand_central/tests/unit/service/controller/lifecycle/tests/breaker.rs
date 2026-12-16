@@ -1,4 +1,4 @@
-//! The default breaker opens after five consecutive failures. Gateway-owned IDs have no lease
+//! The default breaker opens after ten consecutive failures. Gateway-owned IDs have no lease
 //! on file. Per worker, a session can record consecutive failures under those IDs up to one
 //! short of the breaker's threshold. Another session can supply the last failure.
 
@@ -32,6 +32,13 @@ use crate::{
     tracking::lease::LeaseId,
     worker_host::{Members, Objects},
 };
+
+const OPEN: u32 = CircuitBreakerConfig::DEFAULT.failure_threshold;
+const OWN_CAP: u32 = OPEN - 1;
+const CLOSE: u32 = CircuitBreakerConfig::DEFAULT.success_threshold;
+const OPEN_ID: u64 = OPEN as u64;
+const OWN_CAP_ID: u64 = OWN_CAP as u64;
+const CLOSE_ID: u64 = CLOSE as u64;
 
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>, [WorkerId; 2]) {
     let store = Arc::new(MemoryStore::new());
@@ -78,25 +85,25 @@ fn ends(
 }
 
 #[test]
-fn five_failed_ends_in_a_row_open_the_served_workers_breaker() {
+fn ten_failed_ends_in_a_row_open_the_served_workers_breaker() {
     let (store, objects, [a, b]) = bed();
     let failed = |id| ends(&store, id, (a, a), (500, Class::ServerError));
-    (1..=4).for_each(failed);
-    assert!(passes(&objects, a), "four failures in a row");
-    ends(&store, 5, (a, a), (200, Class::Ok));
-    (6..=9).for_each(failed);
-    assert!(passes(&objects, a), "four failures behind a good end");
-    failed(10);
-    assert!(!passes(&objects, a), "the fifth failure in a row");
+    (1..OPEN_ID).for_each(failed);
+    assert!(passes(&objects, a), "{OWN_CAP} failures in a row");
+    ends(&store, OPEN_ID, (a, a), (200, Class::Ok));
+    (OPEN_ID + 1..2 * OPEN_ID).for_each(failed);
+    assert!(passes(&objects, a), "{OWN_CAP} failures behind a good end");
+    failed(2 * OPEN_ID);
+    assert!(!passes(&objects, a), "the {OPEN}th failure in a row");
     assert!(passes(&objects, b), "a worker that served none of them");
 }
 
 /// Failed connects and cancellations are neutral regardless of status, as is capacity pushback.
-/// After four failures, a miscount would open the breaker or reset the streak.
+/// One failure short of the threshold, a miscount would open the breaker or reset the streak.
 #[test]
 fn a_failed_connect_a_cancel_and_a_capacity_status_record_nothing() {
     let (store, objects, [a, _]) = bed();
-    (1..=4).for_each(|id| ends(&store, id, (a, a), (502, Class::ServerError)));
+    (1..OPEN_ID).for_each(|id| ends(&store, id, (a, a), (502, Class::ServerError)));
     let silent = [
         (502, Class::ConnectFailed),
         (200, Class::ConnectFailed),
@@ -105,14 +112,14 @@ fn a_failed_connect_a_cancel_and_a_capacity_status_record_nothing() {
         (0, Class::Cancelled),
         (429, Class::ClientError),
     ];
-    for (id, said) in (5..).zip(silent) {
+    for (id, said) in (OPEN_ID..).zip(silent) {
         ends(&store, id, (a, a), said);
         assert!(passes(&objects, a), "an end said {said:?} opens nothing");
     }
-    ends(&store, 11, (a, a), (504, Class::Timeout));
+    ends(&store, OPEN_ID + 20, (a, a), (504, Class::Timeout));
     assert!(
         !passes(&objects, a),
-        "the fifth failure: no end between started the row again"
+        "the {OPEN}th failure: no end between started the row again"
     );
 }
 
@@ -125,12 +132,16 @@ fn a_status_under_100_is_read_by_the_frames_class() {
     for ((worker, good), first) in workers.into_iter().zip(answered).zip([1, 101]) {
         let ended = |id, said| ends(&store, id, (worker, worker), said);
         // gRPC's UNAVAILABLE is 14: read as a status it is a success.
-        (first..first + 4).for_each(|id| ended(id, (14, Class::ServerError)));
-        ended(first + 4, good);
-        (first + 5..first + 9).for_each(|id| ended(id, (0, Class::Timeout)));
-        assert!(passes(&objects, worker), "four failures behind {good:?}");
-        ended(first + 9, (13, Class::ServerError));
-        assert!(!passes(&objects, worker), "five failures in a row");
+        (first..first + OWN_CAP_ID).for_each(|id| ended(id, (14, Class::ServerError)));
+        ended(first + OWN_CAP_ID, good);
+        (first + OPEN_ID..first + OPEN_ID + OWN_CAP_ID)
+            .for_each(|id| ended(id, (0, Class::Timeout)));
+        assert!(
+            passes(&objects, worker),
+            "{OWN_CAP} failures behind {good:?}"
+        );
+        ended(first + OPEN_ID + OWN_CAP_ID, (13, Class::ServerError));
+        assert!(!passes(&objects, worker), "{OPEN} failures in a row");
     }
 }
 
@@ -138,9 +149,9 @@ fn a_status_under_100_is_read_by_the_frames_class() {
 #[test]
 fn an_end_that_names_a_worker_its_lease_does_not_book_records_nothing() {
     let (store, objects, [a, b]) = bed();
-    (1..=5).for_each(|id| ends(&store, id, (a, b), (500, Class::ServerError)));
+    (1..=OPEN_ID).for_each(|id| ends(&store, id, (a, b), (500, Class::ServerError)));
     assert!(passes(&objects, a) && passes(&objects, b));
-    (6..=10).for_each(|id| ends(&store, id, (a, a), (500, Class::ServerError)));
+    (OPEN_ID + 1..=2 * OPEN_ID).for_each(|id| ends(&store, id, (a, a), (500, Class::ServerError)));
     assert!(!passes(&objects, a) && passes(&objects, b));
 }
 
@@ -148,7 +159,7 @@ fn an_end_that_names_a_worker_its_lease_does_not_book_records_nothing() {
 fn a_pairs_end_is_recorded_on_the_worker_of_the_side_it_names() {
     let (store, objects, [prefill, decode]) = bed();
     let (t0, hand) = (Instant::now(), Hand::new(A));
-    for id in 1..=5 {
+    for id in 1..=OPEN_ID {
         issued_pair(&store, (id, 1), (prefill, decode), LeaseState::ISSUED, t0);
         let sides = [
             (proto::Side::Decode, decode, 503, Class::ServerError),
@@ -171,7 +182,7 @@ fn a_pairs_end_is_recorded_on_the_worker_of_the_side_it_names() {
         assert_eq!(state(&store, A, id), None, "both sides of {id} ended");
     }
     assert!(passes(&objects, prefill), "the prefill's ends were good");
-    assert!(!passes(&objects, decode), "the decode's five ends failed");
+    assert!(!passes(&objects, decode), "the decode's {OPEN} ends failed");
 }
 
 /// While the other side lives, the file can answer replays. Only ending a live side counts.
@@ -191,15 +202,15 @@ fn a_pairs_side_that_ended_before_records_nothing_again() {
         class: Class::ServerError.into(),
         ..a_completed(1, decode)
     };
-    for _ in 0..5 {
+    for _ in 0..OPEN {
         completed(&store, &hand, &failed).expect("the frame reads");
     }
     assert!(state(&store, A, 1).is_some(), "the prefill side lives");
     assert!(passes(&objects, decode), "one request failed once");
-    (2..=4).for_each(|id| ends(&store, id, (decode, decode), (503, Class::ServerError)));
-    assert!(passes(&objects, decode), "four failures in a row");
-    ends(&store, 5, (decode, decode), (503, Class::ServerError));
-    assert!(!passes(&objects, decode), "the fifth failure in a row");
+    (2..OPEN_ID).for_each(|id| ends(&store, id, (decode, decode), (503, Class::ServerError)));
+    assert!(passes(&objects, decode), "{OWN_CAP} failures in a row");
+    ends(&store, OPEN_ID, (decode, decode), (503, Class::ServerError));
+    assert!(!passes(&objects, decode), "the {OPEN}th failure in a row");
     assert!(
         passes(&objects, prefill),
         "a worker that served none of them"
@@ -267,13 +278,17 @@ fn handed(hand: &Hand) -> bool {
 fn one_sessions_failed_ends_under_own_ids_stop_one_short_of_the_breaker() {
     let (store, objects, [a, b]) = bed();
     let told = OwnEnds::of(&store, &objects);
-    let failed = |served| (0..9).for_each(|_| told.single(served, (500, Class::ServerError)));
+    let failed =
+        |served| (0..OPEN + 4).for_each(|_| told.single(served, (500, Class::ServerError)));
     failed(a);
-    assert!(passes(&objects, a), "nine failed ends of one session");
+    assert!(
+        passes(&objects, a),
+        "failed ends of one session past the cap"
+    );
     ends(&store, 1, (a, a), (500, Class::ServerError));
     assert!(
         !passes(&objects, a),
-        "four were recorded: a failure under a lease is the fifth"
+        "{OWN_CAP} were recorded: a failure under a lease is the {OPEN}th"
     );
     assert!(passes(&objects, b), "a worker that served none of them");
 
@@ -282,12 +297,12 @@ fn one_sessions_failed_ends_under_own_ids_stop_one_short_of_the_breaker() {
     failed(b);
     assert!(
         passes(&objects, b),
-        "nine failed ends behind the session's good end"
+        "failed ends behind the session's good end"
     );
     ends(&store, 2, (b, b), (500, Class::ServerError));
     assert!(
         !passes(&objects, b),
-        "four were recorded behind the good end: a failure under a lease is the fifth"
+        "{OWN_CAP} were recorded behind the good end: a failure under a lease is the {OPEN}th"
     );
 }
 
@@ -298,24 +313,27 @@ fn the_count_of_failed_ends_under_own_ids_is_one_sessions() {
     let (store, objects, [a, b]) = bed();
     let (one, other) = (OwnEnds::of(&store, &objects), OwnEnds::of(&store, &objects));
     let failed = |told: &OwnEnds<'_>, served| told.single(served, (500, Class::ServerError));
-    (0..6).for_each(|_| failed(&one, a));
-    assert!(passes(&objects, a), "six failed ends of one session");
+    (0..OPEN + 1).for_each(|_| failed(&one, a));
+    assert!(
+        passes(&objects, a),
+        "failed ends of one session past the cap"
+    );
     failed(&other, a);
     assert!(
         !passes(&objects, a),
-        "another session's failed end is the fifth"
+        "another session's failed end is the {OPEN}th"
     );
 
-    (0..4).for_each(|_| failed(&one, b));
+    (0..OWN_CAP).for_each(|_| failed(&one, b));
     ends(&store, 1, (b, b), (200, Class::Ok));
-    (0..4).for_each(|_| failed(&one, b));
-    (2..=5).for_each(|id| ends(&store, id, (b, b), (500, Class::ServerError)));
+    (0..OWN_CAP).for_each(|_| failed(&one, b));
+    (2..=OWN_CAP_ID + 1).for_each(|id| ends(&store, id, (b, b), (500, Class::ServerError)));
     assert!(
         passes(&objects, b),
-        "four leased failures behind a leased good end: the session's four were not recorded"
+        "{OWN_CAP} leased failures behind a leased good end: the session's were not recorded"
     );
-    ends(&store, 6, (b, b), (500, Class::ServerError));
-    assert!(!passes(&objects, b), "the fifth leased failure in a row");
+    ends(&store, OWN_CAP_ID + 2, (b, b), (500, Class::ServerError));
+    assert!(!passes(&objects, b), "the {OPEN}th leased failure in a row");
 }
 
 /// Counts are per worker, but the warning is once per session across all workers.
@@ -324,21 +342,24 @@ fn the_first_failed_end_past_a_sessions_bound_is_named_once() {
     let (store, objects, [a, b]) = bed();
     let told = OwnEnds::of(&store, &objects);
     let failed = |served| told.says(proto::Side::Single, served, (500, Class::ServerError));
-    assert!((0..4).all(|_| failed(a).is_none()), "four are recorded");
+    assert!(
+        (0..OWN_CAP).all(|_| failed(a).is_none()),
+        "{OWN_CAP} are recorded"
+    );
     assert_eq!(failed(a), Some(a), "the first failed end past the bound");
     assert!(
-        (0..6).all(|_| failed(a).is_none() && failed(b).is_none()),
+        (0..OPEN + 1).all(|_| failed(a).is_none() && failed(b).is_none()),
         "named once a session"
     );
     assert!(passes(&objects, a) && passes(&objects, b));
     ends(&store, 1, (b, b), (500, Class::ServerError));
     assert!(
         !passes(&objects, b),
-        "four of the second worker's were recorded: a failure under a lease is the fifth"
+        "{OWN_CAP} of the second worker's were recorded: a failure under a lease is the {OPEN}th"
     );
 }
 
-/// In this trial one failure reopens the breaker and two successes close it. A gateway placing
+/// In this trial one failure reopens the breaker and three successes close it. A gateway placing
 /// its own request cannot decide the trial. Ignored failures leave its session allowance intact.
 #[test]
 fn an_end_under_an_own_id_moves_no_breaker_that_is_not_closed() {
@@ -348,7 +369,7 @@ fn an_end_under_an_own_id_moves_no_breaker_that_is_not_closed() {
     let told = OwnEnds::of(&store, &objects);
     for (worker, first) in [(a, 1), (b, 101)] {
         let failed = |id| ends(&store, id, (worker, worker), (500, Class::ServerError));
-        (first..first + 5).for_each(failed);
+        (first..first + OPEN_ID).for_each(failed);
         assert_eq!(breaker(worker), CircuitState::Open);
         told.single(worker, (200, Class::Ok));
         told.single(worker, (500, Class::ServerError));
@@ -363,37 +384,43 @@ fn an_end_under_an_own_id_moves_no_breaker_that_is_not_closed() {
         CircuitState::HalfOpen,
         "a failed end under an own id"
     );
-    ends(&store, 6, (a, a), (500, Class::ServerError));
+    ends(&store, OPEN_ID + 1, (a, a), (500, Class::ServerError));
     assert_eq!(
         breaker(a),
         CircuitState::Open,
         "a failed end under a lease opens it again"
     );
 
-    (0..2).for_each(|_| told.single(b, (200, Class::Ok)));
+    (0..CLOSE).for_each(|_| told.single(b, (200, Class::Ok)));
     assert_eq!(
         breaker(b),
         CircuitState::HalfOpen,
-        "two good ends under own ids"
+        "{CLOSE} good ends under own ids"
     );
-    (106..=107).for_each(|id| ends(&store, id, (b, b), (200, Class::Ok)));
+    (101 + OPEN_ID..101 + OPEN_ID + CLOSE_ID)
+        .for_each(|id| ends(&store, id, (b, b), (200, Class::Ok)));
     assert_eq!(
         breaker(b),
         CircuitState::Closed,
-        "two good ends under leases close it"
+        "{CLOSE} good ends under leases close it"
     );
 
-    (0..9).for_each(|_| told.single(b, (500, Class::ServerError)));
+    (0..OPEN + 4).for_each(|_| told.single(b, (500, Class::ServerError)));
     assert_eq!(
         breaker(b),
         CircuitState::Closed,
-        "nine failed ends of one session"
+        "failed ends of one session past the cap"
     );
-    ends(&store, 108, (b, b), (500, Class::ServerError));
+    ends(
+        &store,
+        101 + OPEN_ID + CLOSE_ID,
+        (b, b),
+        (500, Class::ServerError),
+    );
     assert_eq!(
         breaker(b),
         CircuitState::Open,
-        "its failed end at the open breaker was not counted: four were recorded"
+        "its failed end at the open breaker was not counted: {OWN_CAP} were recorded"
     );
 }
 
@@ -407,9 +434,9 @@ fn an_end_under_an_own_id_puts_no_open_breaker_on_trial() {
     let worker = <BasicWorkerBuilder>::new("http://own.fleet:8000")
         .circuit_breaker_config(settings)
         .build();
-    (0..5).for_each(|_| worker.record_outcome(500));
+    (0..OPEN).for_each(|_| worker.record_outcome(500));
     let stored = || worker.circuit_breaker.load().peek_state();
-    assert_eq!(stored(), CircuitState::Open, "five failures in a row");
+    assert_eq!(stored(), CircuitState::Open, "{OPEN} failures in a row");
     let (mut said, id) = (OwnFailed::default(), WorkerId(1));
     assert_eq!(said.record(&worker, id, 200), None);
     assert_eq!(said.record(&worker, id, 500), None);
@@ -460,7 +487,8 @@ fn the_bound_is_one_short_of_what_opens_the_workers_own_breaker() {
 fn a_worker_that_left_and_came_back_counts_from_nothing() {
     let (store, objects, [a, _]) = bed();
     let told = OwnEnds::of(&store, &objects);
-    let failed = |served| (0..9).for_each(|_| told.single(served, (500, Class::ServerError)));
+    let failed =
+        |served| (0..OPEN + 4).for_each(|_| told.single(served, (500, Class::ServerError)));
     failed(a);
     let row = objects.read_row(a).expect("the row");
     let left = objects.remove(&store, a, row.revision);
@@ -476,11 +504,14 @@ fn a_worker_that_left_and_came_back_counts_from_nothing() {
     assert_eq!(back, a, "the worker comes back under its id");
 
     failed(back);
-    assert!(passes(&objects, back), "nine failed ends of one session");
+    assert!(
+        passes(&objects, back),
+        "failed ends of one session past the cap"
+    );
     ends(&store, 1, (back, back), (500, Class::ServerError));
     assert!(
         !passes(&objects, back),
-        "four were recorded of its new life: a failure under a lease is the fifth"
+        "{OWN_CAP} were recorded of its new life: a failure under a lease is the {OPEN}th"
     );
 }
 
@@ -489,7 +520,8 @@ fn a_worker_that_left_and_came_back_counts_from_nothing() {
 fn the_count_holds_no_more_rows_than_the_holder_has_objects() {
     let (store, objects, [a, b]) = bed();
     let told = OwnEnds::of(&store, &objects);
-    let failed = |served| (0..9).for_each(|_| told.single(served, (500, Class::ServerError)));
+    let failed =
+        |served| (0..OPEN + 4).for_each(|_| told.single(served, (500, Class::ServerError)));
     let rows = || told.said.borrow().in_a_row.len();
     failed(a);
     failed(b);
@@ -522,7 +554,7 @@ fn the_count_holds_no_more_rows_than_the_holder_has_objects() {
     ends(&store, 1, (b, b), (500, Class::ServerError));
     assert!(
         !passes(&objects, b),
-        "its four stand: a failure under a lease is the fifth"
+        "its {OWN_CAP} stand: a failure under a lease is the {OPEN}th"
     );
 }
 
@@ -534,25 +566,25 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
     let streak = |worker: &BasicWorker| worker.circuit_breaker.load().consecutive_failures();
     let (first, second) = (worker(), worker());
     let (mut said, id) = (OwnFailed::default(), WorkerId(1));
-    let named: Vec<_> = (0..9)
+    let named: Vec<_> = (0..OPEN + 4)
         .filter_map(|_| said.record(&first, id, 500))
         .collect();
     assert_eq!(named, [id], "the bound is met");
-    assert_eq!(streak(&first), 4, "four were recorded");
+    assert_eq!(streak(&first), OWN_CAP, "{OWN_CAP} were recorded");
 
     assert_eq!(said.record(&second, id, 500), None);
     assert_eq!(said.record(&second, id, 200), None);
     assert_eq!(
         streak(&second),
         0,
-        "no failed end is recorded beside a breaker that holds the session's four"
+        "no failed end is recorded beside a breaker that holds the session's {OWN_CAP}"
     );
 
     second
         .circuit_breaker
         .store(first.circuit_breaker.load_full());
     assert_eq!(said.record(&second, id, 500), None);
-    assert_eq!(streak(&second), 4, "still past the session's bound");
+    assert_eq!(streak(&second), OWN_CAP, "still past the session's bound");
     second.record_outcome(500);
     assert_eq!(
         second.circuit_breaker_state(),
@@ -570,7 +602,7 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
 
     let (first, second) = (worker(), worker());
     let mut said = OwnFailed::default();
-    (0..4).for_each(|_| assert_eq!(said.record(&first, id, 500), None));
+    (0..OWN_CAP).for_each(|_| assert_eq!(said.record(&first, id, 500), None));
     let read = second.circuit_breaker.load_full();
     second
         .circuit_breaker
@@ -578,15 +610,15 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
     assert_eq!(said.record_on(&second, &read, id, 200), None);
     assert_eq!(
         streak(&second),
-        4,
-        "the good end was said of the breaker that went: the four stand"
+        OWN_CAP,
+        "the good end was said of the breaker that went: the {OWN_CAP} stand"
     );
     assert_eq!(
         said.record(&second, id, 500),
         Some(id),
         "and the session's row with them: its next failed end is past the bound"
     );
-    assert_eq!(streak(&second), 4);
+    assert_eq!(streak(&second), OWN_CAP);
     drop(read);
 
     let (first, second) = (worker(), worker());
@@ -602,11 +634,15 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
         "the failed end is recorded on the breaker it read"
     );
     drop(read);
-    let named: Vec<_> = (0..9)
+    let named: Vec<_> = (0..OPEN + 4)
         .filter_map(|_| said.record(&second, id, 500))
         .collect();
     assert_eq!(named, [id], "the bound is met on the breaker taken over");
-    assert_eq!(streak(&second), 4, "four of the session's, and no fifth");
+    assert_eq!(
+        streak(&second),
+        OWN_CAP,
+        "{OWN_CAP} of the session's, and no {OPEN}th"
+    );
     assert_eq!(second.circuit_breaker_state(), CircuitState::Closed);
 }
 
@@ -615,7 +651,7 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
 fn an_end_under_an_own_id_is_read_by_the_rules_of_a_leased_end() {
     let (store, objects, [a, b]) = bed();
     let told = OwnEnds::of(&store, &objects);
-    (0..4).for_each(|_| told.single(a, (502, Class::ServerError)));
+    (0..OWN_CAP).for_each(|_| told.single(a, (502, Class::ServerError)));
     let silent = [
         (502, Class::ConnectFailed),
         (200, Class::ConnectFailed),
@@ -631,20 +667,20 @@ fn an_end_under_an_own_id_is_read_by_the_rules_of_a_leased_end() {
     told.single(a, (504, Class::Timeout));
     assert!(
         passes(&objects, a),
-        "the session's fifth: no end between started its count again"
+        "the session's {OPEN}th: no end between started its count again"
     );
     ends(&store, 1, (a, a), (504, Class::Timeout));
     assert!(
         !passes(&objects, a),
-        "the fifth failure, under a lease: no end between started the row again"
+        "the {OPEN}th failure, under a lease: no end between started the row again"
     );
 
-    (0..4).for_each(|_| told.single(b, (14, Class::ServerError)));
+    (0..OWN_CAP).for_each(|_| told.single(b, (14, Class::ServerError)));
     told.single(b, (0, Class::Ok));
-    (0..4).for_each(|_| told.single(b, (0, Class::Timeout)));
-    assert!(passes(&objects, b), "four failures behind a good end");
+    (0..OWN_CAP).for_each(|_| told.single(b, (0, Class::Timeout)));
+    assert!(passes(&objects, b), "{OWN_CAP} failures behind a good end");
     ends(&store, 2, (b, b), (13, Class::ServerError));
-    assert!(!passes(&objects, b), "five failures in a row");
+    assert!(!passes(&objects, b), "{OPEN} failures in a row");
 }
 
 /// Ignore valid own-ID completions for missing objects or wrong roles without refusal.
@@ -658,7 +694,7 @@ fn an_end_under_an_own_id_is_held_to_its_workers_object_and_role() {
     let sessions = [OwnEnds::of(&store, &objects), OwnEnds::of(&store, &objects)];
     let failed = |side, served| {
         for told in &sessions {
-            (0..5).for_each(|_| told.ends(side, served, (500, Class::ServerError)));
+            (0..OPEN).for_each(|_| told.ends(side, served, (500, Class::ServerError)));
         }
     };
 
@@ -700,12 +736,16 @@ fn a_self_placed_pairs_two_ends_come_under_one_own_id() {
     let (prefill, decode) = (of("p", Role::Prefill), of("d", Role::Decode));
     let hand = Hand::new(A);
     let (mut one, mut other) = (OwnFailed::default(), OwnFailed::default());
-    for count in 1..=6 {
+    for count in 1..=OPEN_ID + 1 {
         assert!(
             passes(&objects, decode),
-            "{count} pairs: five of them one session's"
+            "{count} pairs: {OPEN} of them one session's"
         );
-        let said = if count < 6 { &mut one } else { &mut other };
+        let said = if count <= OPEN_ID {
+            &mut one
+        } else {
+            &mut other
+        };
         let sides = [
             (proto::Side::Decode, decode, 503, Class::ServerError),
             (proto::Side::Prefill, prefill, 200, Class::Ok),
@@ -828,7 +868,7 @@ fn the_ends_a_hosts_link_writes_open_the_served_workers_breaker() {
     let (store, objects, [a, b]) = bed();
     let hand = Hand::new(A);
     let (mut one, mut other) = (OwnFailed::default(), OwnFailed::default());
-    for count in 0..5 {
+    for count in 0..OPEN_ID {
         assert!(passes(&objects, a), "{count} failed ends in a row");
         let outcome = Outcome {
             side: Side::Single,
@@ -839,9 +879,13 @@ fn the_ends_a_hosts_link_writes_open_the_served_workers_breaker() {
         let proto::gateway_frame::Frame::Completed(frame) = said else {
             panic!("a completion");
         };
-        let session = if count < 4 { &mut one } else { &mut other };
+        let session = if count < OWN_CAP_ID {
+            &mut one
+        } else {
+            &mut other
+        };
         completed_here(&store, &hand, &objects, session, &frame).expect("the frame reads");
     }
-    assert!(!passes(&objects, a), "the fifth failed end in a row");
+    assert!(!passes(&objects, a), "the {OPEN}th failed end in a row");
     assert!(passes(&objects, b), "a worker the host named in none");
 }

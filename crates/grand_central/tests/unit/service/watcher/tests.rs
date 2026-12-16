@@ -9,7 +9,7 @@ use std::{
 };
 
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::Worker,
     load::inflight::WorkerLoadGuard,
     registry::{event::WorkerEvent as RegistryEvent, WorkerRegistry},
@@ -787,10 +787,10 @@ fn object_of(watcher: &Watcher<Members>, row: WorkerId) -> Arc<dyn Worker> {
     watcher.objects().object_of(row).expect("the row's object")
 }
 
-/// The default threshold for opening a closed breaker is five consecutive failures.
+/// Open a closed breaker with the default number of consecutive failures.
 fn opens(watcher: &Watcher<Members>, row: WorkerId) {
     let object = object_of(watcher, row);
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         object.record_circuit_breaker_outcome(false);
     }
     assert_eq!(object.circuit_breaker_state(), CircuitState::Open);

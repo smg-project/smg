@@ -17,7 +17,9 @@ pub use smg_service_discovery::{
 };
 // The worker's settings vocabulary lives in the worker crate.
 pub use smg_worker::settings::{
-    PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+    PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_CB_FAILURE_THRESHOLD,
+    DEFAULT_CB_SUCCESS_THRESHOLD, DEFAULT_CB_TIMEOUT_DURATION_SECS,
+    DEFAULT_CB_WINDOW_DURATION_SECS, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use smg_worker::{
     health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
@@ -1999,10 +2001,10 @@ pub struct CircuitBreakerConfig {
 impl Default for CircuitBreakerConfig {
     fn default() -> Self {
         Self {
-            failure_threshold: 10,
-            success_threshold: 3,
-            timeout_duration_secs: 60,
-            window_duration_secs: 120,
+            failure_threshold: DEFAULT_CB_FAILURE_THRESHOLD,
+            success_threshold: DEFAULT_CB_SUCCESS_THRESHOLD,
+            timeout_duration_secs: DEFAULT_CB_TIMEOUT_DURATION_SECS,
+            window_duration_secs: DEFAULT_CB_WINDOW_DURATION_SECS,
         }
     }
 }

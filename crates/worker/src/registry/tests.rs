@@ -8,7 +8,7 @@ use super::*;
 use crate::test_support::WorkerRegistry;
 use crate::{
     health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-    identity::basic::WorkerLoadGuard,
+    identity::basic::{BasicWorker, WorkerLoadGuard},
     metrics::{series as worker_series, series::WorkerSeriesRecorder},
     model_card::ModelCard,
     registry::event::WorkerConnected,
@@ -2075,7 +2075,7 @@ fn test_promotion_back_to_ready_closes_the_circuit_breaker() {
     assert!(registry
         .transition_status_if_revision(&worker_id, revision, WorkerStatus::NotReady)
         .is_some());
-    for _ in 0..8 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         worker.record_circuit_breaker_outcome(false);
     }
     assert!(!worker.circuit_breaker_can_execute());
@@ -2572,7 +2572,7 @@ fn test_replace_preserves_runtime_state_and_circuit_breaker() {
     first.increment_processed();
     let load_guard = WorkerLoadGuard::with_key(first.clone(), Some("sticky-key"));
 
-    for _ in 0..5 {
+    for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
         first.record_outcome(503);
     }
     assert_eq!(first.circuit_breaker_state(), CircuitState::Open);
@@ -5054,4 +5054,51 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
         serde_json::to_vec(&manual_https).unwrap(),
     ));
     assert!(registry.get_by_url("https://10.0.0.12:8443").is_some());
+}
+
+/// Mesh-imported workers take the shared default circuit breaker (10 / 3 / 60 s / 120 s),
+/// matching locally built workers on both the bare and spec import paths.
+#[test]
+fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
+    use crate::worker::WorkerSpec;
+
+    let registry = WorkerRegistry::new();
+    let expected = CircuitBreakerConfig {
+        failure_threshold: 10,
+        success_threshold: 3,
+        timeout_duration: std::time::Duration::from_secs(60),
+        window_duration: std::time::Duration::from_secs(120),
+    };
+    let spec = WorkerSpec::new("http://remote-spec:8080");
+    let spec_bytes = serde_json::to_vec(&spec).expect("spec encodes");
+
+    registry.on_remote_worker_state(&remote_state(
+        "peer-bare",
+        "http://remote-bare:8080",
+        true,
+        vec![],
+    ));
+    registry.on_remote_worker_state(&remote_state(
+        "peer-spec",
+        "http://remote-spec:8080",
+        true,
+        spec_bytes,
+    ));
+
+    let local = BasicWorkerBuilder::new("http://local:8080").build();
+    assert_eq!(local.circuit_breaker_config(), expected);
+
+    for url in ["http://remote-bare:8080", "http://remote-spec:8080"] {
+        let imported = registry.get_by_url(url).expect("imported worker");
+        let basic = imported
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("BasicWorker");
+        assert_eq!(
+            basic.circuit_breaker_config(),
+            local.circuit_breaker_config(),
+            "{url}"
+        );
+        assert_eq!(basic.circuit_breaker_config(), expected, "{url}");
+    }
 }

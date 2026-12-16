@@ -18,6 +18,7 @@ use smg_grand_central::{
     store::{GatewayId, MemoryStore, WorkerFacts},
     tracking::LeaseId,
 };
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -118,7 +119,7 @@ async fn reported(
 /// Two workers serve one model under a document that takes turns between
 /// the healthy ones. A gateway's session reports each request it sent: a
 /// server's error for the worker of the first decision, a good end for
-/// the other. Behind that worker's fifth failure in a row its breaker is
+/// the other. Behind that worker's tenth failure in a row its breaker is
 /// open, and no decision sends it a request.
 #[tokio::test]
 async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
@@ -194,9 +195,10 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             .into_inner();
 
         // The worker of the first decision fails each request it is sent,
-        // five in a row. The other worker's requests end well.
+        // up to the default failure threshold in a row. The other worker's
+        // requests end well.
         let (mut failing, mut failures, mut n) = (None, 0, 0_u32);
-        while failures < 5 {
+        while failures < CircuitBreakerConfig::DEFAULT.failure_threshold {
             let placed = decided(&requests, &mut answers, n).await;
             let placed = placed.expect("a decision");
             n += 1;
@@ -207,7 +209,7 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             told.expect("the session takes the reports");
         }
 
-        // Its breaker is open: no decision behind the fifth failure sends
+        // Its breaker is open: no decision behind the tenth failure sends
         // it a request.
         for n in n..n + 8 {
             let placed = decided(&requests, &mut answers, n).await;
