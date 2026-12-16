@@ -2128,16 +2128,32 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
-        let rows = self
+        let mut has_decode = false;
+        let mut decode_counted = true;
+        let mut rows: Box<[Candidate]> = self
             .fixed
             .iter()
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
                 all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
+                if row.role == Role::Decode {
+                    has_decode = true;
+                    decode_counted &= !row
+                        .load
+                        .as_ref()
+                        .is_some_and(LoadRow::lacks_active_kv_count);
+                }
                 row
             })
             .collect();
+        // Only positive coverage survives arbitrary per-request filters.
+        // Cache it once per snapshot, including for draws of just a few rows.
+        if has_decode && decode_counted {
+            for row in &mut rows {
+                row.decode_pool_counted = true;
+            }
+        }
         // The list's signal cells stand with its rows: one conversion a
         // snapshot makes both, under a spec a stage of which reads one.
         let mut cells = SignalCells::default();

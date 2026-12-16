@@ -55,6 +55,7 @@ fn candidate_row() -> Candidate {
         key: 25,
         engine: 27,
         pinned_attn_dp_width: 0,
+        decode_pool_counted: false,
     }
 }
 

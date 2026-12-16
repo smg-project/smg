@@ -389,6 +389,12 @@ pub struct LoadRow {
 }
 
 impl LoadRow {
+    /// An invalid pressure sample scores as missing and cannot veto
+    /// active-KV pricing for peers.
+    pub(crate) fn lacks_active_kv_count(&self) -> bool {
+        !self.active_kv_invalid && !self.active_kv_tokens_counted
+    }
+
     /// KV-cache usage as a ratio, `0.0` to `1.0`.
     pub fn kv_usage(&self) -> f32 {
         f32::from(self.kv_usage_permille) / 1000.0
@@ -838,7 +844,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 117 bytes, and the row is
+/// what every decision reads. Its fields take 118 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -986,6 +992,10 @@ pub struct Candidate {
     /// Attention-DP divisor for a rank-pinned decode worker (`0`/`1` when
     /// unpinned or plain DP), used when its load report is missing. Host-only.
     pub pinned_attn_dp_width: u16,
+    /// Set by snapshot conversion when every reporting decode peer has
+    /// counts. Filtering or expiring reports preserves that guarantee.
+    /// False for mixed pools and rows written individually.
+    pub(crate) decode_pool_counted: bool,
 }
 
 impl Candidate {

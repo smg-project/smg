@@ -1449,6 +1449,32 @@ fn decode_prices_active_kv_scales_dp_drain_and_isolates_invalid_or_ratio_only_ro
     assert_eq!(front_word, ScoreFront::Unsaid);
     assert!(front_scores[0] > front_scores[1], "{front_scores:?}");
 
+    // Filtering out the only ratio-only peer restores the floor.
+    ll.score_front(&facts, &mixed, &[0, 1], &[0, 1], &mut front_scores);
+    assert!(front_scores[1] > front_scores[0], "{front_scores:?}");
+
+    // A fully counted snapshot needs no off-front reads.
+    let mut covered = [
+        long_kv,
+        short_many,
+        decode_cand(2, 1, Some(decode_row(1, 1, 0, 1, 1)), 1),
+    ];
+    for row in &mut covered {
+        row.decode_pool_counted = true;
+    }
+    ll.score_front_with(
+        &facts,
+        &covered,
+        &kept(3),
+        &[0, 1],
+        &mut front_scores,
+        |c| {
+            assert_ne!(c.position, 2);
+            c.load.as_ref()
+        },
+    );
+    assert!(front_scores[1] > front_scores[0], "{front_scores:?}");
+
     // `active_kv_invalid` (NaN pressure) answers `ScoreFront::Whole` without disabling peers.
     let invalid = decode_cand(
         2,

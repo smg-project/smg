@@ -192,8 +192,7 @@ impl LeastLoad {
     ) -> bool {
         kept.iter().any(|&i| {
             let c = &candidates[i as usize];
-            c.role == Role::Decode
-                && load(c).is_some_and(|r| !r.active_kv_invalid && !r.active_kv_tokens_counted)
+            c.role == Role::Decode && load(c).is_some_and(LoadRow::lacks_active_kv_count)
         })
     }
 
@@ -374,7 +373,8 @@ impl LeastLoad {
                     let active_kv = c.role == Role::Decode
                         && report.active_kv_tokens_counted
                         && *decode_active_kv.get_or_insert_with(|| {
-                            !Self::any_decode_lacks_active_kv(candidates, kept, load)
+                            c.decode_pool_counted
+                                || !Self::any_decode_lacks_active_kv(candidates, kept, load)
                         });
                     let owed = self.owed_work(report, work, active_kv);
                     // Decode and aggregated (`Single`) `gen_throughput` grows with

@@ -494,6 +494,45 @@ fn a_draw_that_finds_the_claim_taken_counts_nothing() {
     assert_eq!(pool.conversions(), 1);
 }
 
+/// A new ratio-only report invalidates the previous snapshot's shortcut.
+#[test]
+fn decode_coverage_follows_the_load_snapshot() {
+    use smg_worker::{identity::builder::BasicWorkerBuilder, worker::WorkerType};
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|i| {
+            Arc::new(
+                <BasicWorkerBuilder>::new(url(i))
+                    .worker_type(WorkerType::Decode)
+                    .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    for (step, capacity) in [1_000, 0, 1_000].into_iter().enumerate() {
+        let at = Instant::now() + Duration::from_millis(step as u64);
+        let reports = [1_000, capacity]
+            .into_iter()
+            .enumerate()
+            .map(|(i, max)| {
+                let mut report = ranked_load(at, &[(0, Some(at))]);
+                report.loads[0].token_usage = Some(0.5);
+                report.loads[0].max_total_num_tokens = max;
+                (url(i), report)
+            })
+            .collect();
+        let loads = LoadSnapshot::from_loads_for_test(reports);
+        let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        assert!(written
+            .iter()
+            .all(|row| row.decode_pool_counted == (capacity > 0)));
+    }
+}
+
 /// `TokenSpeed` decode workers opt out of active-KV counting, and rank-pinned
 /// attention-DP decode workers record `pinned_attn_dp_width`.
 #[test]
