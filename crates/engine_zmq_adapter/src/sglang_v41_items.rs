@@ -36,7 +36,7 @@ impl PerImageItems {
         }
     }
 
-    /// Reject marked payloads missing required fields instead of sending them as one item.
+    /// True for batches with `vit_grid`, which require a per-image split and fail if incomplete.
     pub(crate) fn claims(payload: &sglang_proto::MultimodalInputs) -> bool {
         payload.model_specific_tensors.contains_key(MARKER)
     }

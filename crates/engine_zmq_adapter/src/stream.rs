@@ -197,7 +197,6 @@ impl ZmqGenerateStream {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<vllm::GenerateResponse, tonic::Status>>> {
-        // Poll the timer to register a wakeup even if the engine stays silent.
         match self.subs.poll_next(cx) {
             Poll::Pending => {}
             ready @ Poll::Ready(_) => {
@@ -210,6 +209,7 @@ impl ZmqGenerateStream {
         let Some(armed) = self.deadline.as_mut() else {
             return Poll::Pending;
         };
+        // Poll the timer to register a wakeup even if the engine stays silent.
         if armed.sleep.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
         }
