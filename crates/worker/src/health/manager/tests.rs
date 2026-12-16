@@ -3419,6 +3419,22 @@ fn fleet_loads_counts_each_report_at_its_stated_width() {
     }
 }
 
+/// Two reports whose stated widths add past `i32::MAX` keep the total at the ceiling, so the answer stays short of a rank.
+#[test]
+fn fleet_loads_saturates_the_total_width() {
+    let registry = WorkerRegistry::new();
+    let mut reports = Vec::new();
+    for (url, width) in [("http://w:1", i32::MAX), ("http://w:2", 1)] {
+        registry.register(make_worker(url, 1, 1)).unwrap();
+        let mut report = load_report(&[(0, 2, 0, 0.5)]);
+        report.dp_rank_count = width;
+        reports.push((url.to_string(), report));
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(reports);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+    assert_eq!((body.dp_rank_count, body.loads.len()), (i32::MAX, 2));
+}
+
 #[test]
 fn fleet_loads_tags_ranks_and_aggregates() {
     let registry = WorkerRegistry::new();

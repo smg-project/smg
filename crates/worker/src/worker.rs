@@ -2351,8 +2351,9 @@ impl WorkerLoadResponse {
     }
 
     /// The ranks whose counts are current. A rank a newer poll left out and
-    /// that has not pushed since is on file but in no load reading: no sum,
-    /// no busy test and no report served onward counts it.
+    /// that has not pushed since is on file but in no load reading: the
+    /// busy test, the report served onward and the load limits skip it. The
+    /// `total_*` sums here still add every row.
     pub fn current_ranks(&self) -> impl Iterator<Item = &SchedulerLoadSnapshot> {
         self.loads.iter().filter(|rank| !rank.verdict_excluded)
     }

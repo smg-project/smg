@@ -2199,7 +2199,7 @@ impl WorkerManager {
         WorkerLoadResponse {
             timestamp: Utc::now().to_rfc3339(),
             version: version.to_string(),
-            dp_rank_count: rank_count as i32,
+            dp_rank_count: i32::try_from(rank_count).unwrap_or(i32::MAX),
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
             sampled_at: None,
