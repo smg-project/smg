@@ -113,13 +113,14 @@ impl Entry {
     }
 
     fn overflow(flag: u8, side_index: usize) -> Self {
+        const MAX_OVERFLOW_INDEX: u64 = u64::MAX >> 8;
         debug_assert!(matches!(
             flag,
             OVERFLOW_BYTES | OVERFLOW_TEXT | OVERFLOW_SPECIAL_TEXT | OVERFLOW_SPECIAL_BYTES
         ));
-        let idx = u64::try_from(side_index).expect("byte-level overflow index fits u64");
+        let idx = side_index as u64;
         assert!(
-            idx <= (u64::MAX >> 8),
+            idx <= MAX_OVERFLOW_INDEX,
             "byte-level overflow list exceeds 56-bit index"
         );
         Self(u64::from(flag) | (idx << 8))
@@ -273,15 +274,6 @@ impl ByteLevelTableBuilder {
         }
     }
 
-    #[inline]
-    fn try_pack(&self, flag: u8, start: usize, end: usize) -> Option<Entry> {
-        #[cfg(test)]
-        if end > self.max_end || end.checked_sub(start)? > self.max_len {
-            return None;
-        }
-        Entry::try_new(flag, start, end)
-    }
-
     /// The next id decodes to `bytes`; `special` marks a token that
     /// `skip_special_tokens` strips. A token that is whole on its own goes to
     /// the text store, classified here once rather than on every step.
@@ -308,18 +300,34 @@ impl ByteLevelTableBuilder {
                 None,
             ),
         };
-        let end = start
-            .checked_add(bytes.len())
-            .expect("byte-level store length exceeds usize::MAX");
-        match text {
-            Some(text) => self.text.push_str(text),
-            None => self.bytes.extend_from_slice(bytes),
-        }
-        let entry = self.try_pack(flag, start, end).unwrap_or_else(|| {
-            let index = self.overflow.len();
-            self.overflow.push((start, end));
-            Entry::overflow(overflow_flag, index)
-        });
+        let end = match text {
+            Some(text) => {
+                self.text.push_str(text);
+                self.text.len()
+            }
+            None => {
+                self.bytes.extend_from_slice(bytes);
+                self.bytes.len()
+            }
+        };
+        let within_limits = {
+            #[cfg(test)]
+            {
+                end <= self.max_end && (end - start) <= self.max_len
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        let entry = within_limits
+            .then(|| Entry::try_new(flag, start, end))
+            .flatten()
+            .unwrap_or_else(|| {
+                let index = self.overflow.len();
+                self.overflow.push((start, end));
+                Entry::overflow(overflow_flag, index)
+            });
         self.entries.push(entry);
     }
 
@@ -1748,10 +1756,10 @@ pub(crate) mod tests {
         struct TableTok(Arc<ByteLevelTable>, SpecialTokens);
         impl Encoder for TableTok {
             fn encode(&self, _: &str, _: bool) -> Result<Encoding> {
-                unreachable!()
+                Err(anyhow!("unused in decode test"))
             }
             fn encode_batch(&self, _: &[&str], _: bool) -> Result<Vec<Encoding>> {
-                unreachable!()
+                Err(anyhow!("unused in decode test"))
             }
         }
         impl Decoder for TableTok {
