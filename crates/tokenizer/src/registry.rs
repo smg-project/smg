@@ -292,18 +292,24 @@ impl TokenizerRegistry {
     }
 
     /// Run `f` on the entry published under `name` (`None` when the name has
-    /// none) while holding that publication: no load publishes an entry
-    /// under the name, and no removal takes one from it, until `f` returns.
-    /// State a caller keeps of a name's entry, written from `f` after each
-    /// change to the name, ends as the name's last entry says, whatever
-    /// order those writes run in: each reads the entry current when it
-    /// writes. `f` must not load or remove a tokenizer.
+    /// none) while holding the name's slot, published or not: no load
+    /// publishes an entry under the name, and no removal takes one from it,
+    /// until `f` returns. State a caller keeps of a name's entry, written
+    /// from `f` after each change to the name, ends as the name's last entry
+    /// says, whatever order those writes run in: each reads the entry current
+    /// when it writes. `f` must not load or remove a tokenizer.
     pub fn with_entry_of<R>(&self, name: &str, f: impl FnOnce(Option<&TokenizerEntry>) -> R) -> R {
-        // The name first, then the entry: the order `get` nests in.
-        let published = self.name_to_id.get(name);
-        let entry = published
-            .as_ref()
-            .and_then(|id| self.tokenizers.get(id.as_str()));
+        use dashmap::mapref::entry::Entry;
+
+        // The slot is held for a vacant name too, so a registration under
+        // the name waits for `f` rather than landing between the miss and a
+        // write `f` makes from it. The name first, then the entry: the order
+        // `register` nests in.
+        let slot = self.name_to_id.entry(name.to_string());
+        let entry = match &slot {
+            Entry::Occupied(published) => self.tokenizers.get(published.get().as_str()),
+            Entry::Vacant(_) => None,
+        };
         f(entry.as_deref())
     }
 
@@ -472,6 +478,40 @@ mod tests {
         remover.join().unwrap();
         assert!(removed.load(Ordering::SeqCst));
         assert!(registry.with_entry_of("model1", |entry| entry.is_none()));
+    }
+
+    /// A registration under a name that has no entry waits for
+    /// `with_entry_of` to return too, so a write made from the miss cannot
+    /// land after the registration it missed.
+    #[test]
+    fn a_name_is_not_registered_while_its_absence_is_read() {
+        let registry = Arc::new(TokenizerRegistry::new());
+        let registered = Arc::new(AtomicBool::new(false));
+        let registrar = registry.with_entry_of("model1", |entry| {
+            assert!(entry.is_none());
+            let registrar = std::thread::spawn({
+                let (registry, registered) = (Arc::clone(&registry), Arc::clone(&registered));
+                move || {
+                    let id = TokenizerRegistry::generate_id();
+                    registry.register(
+                        &id,
+                        "model1",
+                        "path/to/model",
+                        Arc::new(MockTokenizer::default()),
+                    );
+                    registered.store(true, Ordering::SeqCst);
+                }
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(
+                !registered.load(Ordering::SeqCst),
+                "the registration waits for the read"
+            );
+            registrar
+        });
+        registrar.join().unwrap();
+        assert!(registered.load(Ordering::SeqCst));
+        assert!(registry.with_entry_of("model1", |entry| entry.is_some()));
     }
 
     #[tokio::test]
