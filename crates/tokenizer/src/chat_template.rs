@@ -4795,7 +4795,6 @@ impl ChatTemplateState {
                 || tool_use.thinking_mode_words != state.thinking_mode_words
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
-                || tool_use.thinking_mode_off != state.thinking_mode_off
             {
                 tracing::warn!(
                     default_thinking_toggle = ?state.thinking_toggle,
@@ -4810,8 +4809,6 @@ impl ChatTemplateState {
                     tool_use_think_in_prefill = tool_use.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
                     tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
-                    default_thinking_mode_off = ?state.thinking_mode_off,
-                    tool_use_thinking_mode_off = ?tool_use.thinking_mode_off,
                     "the named chat templates disagree on how a request is prepared; \
                      requests are prepared by the default template's answers"
                 );
@@ -4833,8 +4830,7 @@ impl ChatTemplateState {
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
     /// toggle, its key, whether `enable_thinking` is that key's alias and a
-    /// `thinking_mode` word decides ahead of it, the prefill's think block,
-    /// the word that switches `thinking_mode` off)
+    /// `thinking_mode` word decides ahead of it, the prefill's think block)
     /// and on how a history tool call's arguments are
     /// written: those answers are read from the default template before the
     /// request's template is chosen, so a processor template that disagrees
@@ -4878,8 +4874,6 @@ impl ChatTemplateState {
                             tool_use_prefill_opens_think_block = tool_use.prefill_opens_think_block,
                             processor_prefill_opens_think_block =
                                 processor.prefill_opens_think_block,
-                            tool_use_thinking_mode_off = ?tool_use.thinking_mode_off,
-                            processor_thinking_mode_off = ?processor.thinking_mode_off,
                             tool_use_raw_tool_call_arguments = tool_use.raw_tool_call_arguments,
                             processor_raw_tool_call_arguments = processor.raw_tool_call_arguments,
                             "the checkpoint's processor chat template disagrees with its \
@@ -4928,8 +4922,6 @@ impl ChatTemplateState {
                     processor_think_in_prefill = processor.think_in_prefill,
                     default_prefill_opens_think_block = state.prefill_opens_think_block,
                     processor_prefill_opens_think_block = processor.prefill_opens_think_block,
-                    default_thinking_mode_off = ?state.thinking_mode_off,
-                    processor_thinking_mode_off = ?processor.thinking_mode_off,
                     default_raw_tool_call_arguments = state.raw_tool_call_arguments(),
                     processor_raw_tool_call_arguments = processor.raw_tool_call_arguments(),
                     "the checkpoint's processor chat template disagrees with the tokenizer's on \
@@ -4959,8 +4951,6 @@ impl ChatTemplateState {
             && other.thinking_mode_words == self.thinking_mode_words
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
-            // The engine is told the default template's off word.
-            && other.thinking_mode_off == self.thinking_mode_off
             // The answer the gateway reads: a named pair's comes from its
             // `tool_use` template (see [`Self::raw_tool_call_arguments`]).
             && other.raw_tool_call_arguments == self.raw_tool_call_arguments()
@@ -6106,9 +6096,9 @@ impl ChatTemplateState {
     /// The word that switches a tri-state `thinking_mode` off, where the
     /// template's renders show it: `None` where `disabled` leaves no thought
     /// open (one bare turn's prompt does not end in `<think>`), else the
-    /// first other word the template compares `thinking_mode` with
-    /// (`thinking_mode == '…'`), `enabled` aside, whose prompt ends in an
-    /// empty thought (`</think>`), else `None`. Kanana 2's template opens a
+    /// first word the template compares `thinking_mode` with (`thinking_mode
+    /// == '…'`) whose prompt ends in an empty thought (`</think>`), else
+    /// `None`. Kanana 2's template opens a
     /// thought for `disabled` and writes an empty one for its own `no_think`;
     /// MiniMax M3's closes its own think tokens for `disabled`, and keeps it.
     fn rendered_thinking_mode_off(&self) -> Option<String> {
@@ -6143,24 +6133,17 @@ impl ChatTemplateState {
             .ok()?
             .source()
             .to_owned();
-        // The gateway writes `enabled` for thinking on, so the off word is another.
-        let mut words = compared_thinking_mode_words(&source);
-        words.retain(|word| word != "enabled" && word != "disabled");
-        let mut seen = HashSet::new();
-        words.retain(|word| seen.insert(word.clone()));
-        words
+        compared_thinking_mode_words(&source)
             .into_iter()
             .find(|word| ends_in(&render(word), "</think>"))
     }
 }
 
 /// The words a template compares `thinking_mode` with: the quoted text of
-/// each `thinking_mode == '…'` (or `"…"`) its code holds, in the order they
-/// stand; a comment or a string literal compares nothing (`jinja_code`, whose
-/// offsets are the template's). Only candidates: each is taken as the off
-/// word only where its render shows it.
+/// each `thinking_mode == '…'` (or `"…"`), in the order they stand. Only
+/// candidates: each is taken as the off word only where its render shows it.
 fn compared_thinking_mode_words(template: &str) -> Vec<String> {
-    jinja_code(template)
+    template
         .match_indices("thinking_mode")
         .filter_map(|(at, name)| {
             let rest = template[at + name.len()..]

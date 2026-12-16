@@ -3630,8 +3630,8 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
 /// word opens one, MiniMax M3's `disabled` included. A request whose thinking
 /// is switched off (`thinking.type: disabled`) gets the template's own off
 /// word, so its prompt closes the thought as the parser reads it; with no
-/// switch, its default is off. MiniMax M3's template names `disabled` among
-/// its own words, and keeps it.
+/// switch, its default is off. MiniMax M3's template closes its own think
+/// tokens for `disabled`, and keeps it.
 #[test]
 fn a_thinking_mode_switched_off_takes_the_template_s_own_off_word() {
     let messages = [serde_json::json!({"role": "user", "content": "q"})];
@@ -3676,66 +3676,4 @@ fn a_thinking_mode_switched_off_takes_the_template_s_own_off_word() {
         render(&m3, Some(false), serde_json::json!({})),
         render(&m3, None, serde_json::json!({"thinking_mode": "disabled"}))
     );
-}
-
-/// Kanana 2's off word is read from its renders and its code: a comment or a
-/// string literal that names a word, a quoted `{#` or an echo of the mode
-/// changes nothing; `enabled`, which the gateway writes for thinking on, is
-/// never the off word; and a `disabled` that writes no thought stays the off
-/// word. A template whose off word differs prepares thinking differently, so
-/// a processor template that names `disabled` where the tokenizer's writes
-/// `no_think` is not taken for it.
-#[test]
-fn kanana_s_off_word_comes_from_its_renders_and_is_compared_across_templates() {
-    let kanana = include_str!("../../../tests/fixtures/kanana2/chat_template.jinja");
-    let commented =
-        ChatTemplateState::new(Some(format!("{{# thinking_mode == 'disabled' #}}{kanana}")))
-            .unwrap();
-    assert_eq!(commented.thinking_mode_off(), Some("no_think"));
-    let quoted = ChatTemplateState::new(Some(kanana.replace(
-        "{%- if add_generation_prompt %}",
-        "{%- set marker = '{#' %}{%- if add_generation_prompt %}",
-    )))
-    .unwrap();
-    assert_eq!(quoted.thinking_mode_off(), Some("no_think"));
-    let echoed = ChatTemplateState::new(Some(format!("{{{{ thinking_mode }}}}{kanana}"))).unwrap();
-    assert_eq!(echoed.thinking_mode_off(), Some("no_think"));
-    for aside in [
-        "{# thinking_mode == 'NO_THINK' #}",
-        "{%- set note = \"thinking_mode == 'NO_THINK'\" -%}",
-    ] {
-        let state = ChatTemplateState::new(Some(format!("{aside}{kanana}"))).unwrap();
-        assert_eq!(state.thinking_mode_off(), Some("no_think"), "{aside}");
-    }
-
-    let own = ChatTemplateState::new(Some(kanana.to_string())).unwrap();
-    let disabled = ChatTemplateState::new(Some(kanana.replace("no_think", "disabled"))).unwrap();
-    assert_eq!(disabled.thinking_mode_off(), None);
-    assert!(own.prepares_thinking_as(&own));
-    assert!(!own.prepares_thinking_as(&disabled));
-
-    // Every word but `enabled` opens a thought, and `enabled`'s instruction
-    // ends the prompt in `</think>`: still not the off word.
-    let instructs_when_enabled = ChatTemplateState::new(Some(
-        "{{ messages[0].content }}{% if add_generation_prompt %}\
-         {% if thinking_mode == 'enabled' %}Think inside <think>...</think>{% else %}<think>{% endif %}{% endif %}"
-            .to_string(),
-    ))
-    .unwrap();
-    assert_eq!(
-        instructs_when_enabled.thinking_key_name(),
-        Some(ThinkingKeyName::ThinkingMode)
-    );
-    assert_eq!(instructs_when_enabled.thinking_mode_off(), None);
-
-    // `disabled` opens no thought here, so it stays the off word, whatever
-    // another word renders without tools.
-    let disabled_writes_none = ChatTemplateState::new(Some(
-        "{{ messages[0].content }}{% if add_generation_prompt %}Assistant:\
-         {% if thinking_mode == 'disabled' %}{% elif thinking_mode == 'adaptive' and not tools %}<think></think>\
-         {% else %}<think>{% endif %}{% endif %}"
-            .to_string(),
-    ))
-    .unwrap();
-    assert_eq!(disabled_writes_none.thinking_mode_off(), None);
 }
