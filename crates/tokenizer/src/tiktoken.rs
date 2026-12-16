@@ -2474,9 +2474,10 @@ mod tests {
             "[user]Hi"
         );
 
-        // A configuration that names only a `tool_use` template has none for
-        // a request without tools: `encoder` refuses the K2.5 checkpoint, and
-        // `template` a checkpoint of any architecture.
+        // A configuration that names only a `tool_use` template, with no
+        // processor template beside it, has none for a request without
+        // tools: `encoder` refuses the K2.5 checkpoint, and `template` a
+        // checkpoint of any architecture.
         let tool_use_only =
             r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools | length }}"}]}"#;
         for (model_config, choice) in [
@@ -2489,6 +2490,54 @@ mod tests {
             assert!(
                 err.to_string().contains("for a request without tools"),
                 "{choice}: {err}"
+            );
+        }
+    }
+
+    /// A configuration that names only a `tool_use` template takes the
+    /// processor's `chat_template.json` beside it as its default (see
+    /// `ChatTemplateState::from_checkpoint`): `encoder` keeps the Kimi-K2.5
+    /// checkpoint and `template` a checkpoint of any architecture, a request
+    /// without tools rendering through the processor's template and one with
+    /// tools through `tool_use`.
+    #[test]
+    fn a_tool_use_only_checkpoint_with_a_processor_template_keeps_either_choice() {
+        use crate::traits::{ChatRenderer, Tokenizer as _};
+        let k25 = r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#;
+        let tool_use_only = r#"{"chat_template": [{"name": "tool_use", "template": "tool_use:{{ tools | length }}"}]}"#;
+        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
+        let tools =
+            [serde_json::json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+        let with_tools = || ChatTemplateParams {
+            tools: Some(tools.as_slice()),
+            ..ChatTemplateParams::default()
+        };
+
+        for (model_config, choice) in [
+            (Some(k25), ChatRenderer::Encoder),
+            (None, ChatRenderer::Template),
+        ] {
+            let dir = write_minimal_tiktoken_dir(tool_use_only, model_config);
+            std::fs::write(
+                dir.path().join("chat_template.json"),
+                r#"{"chat_template": "processor:{{ messages[0]['content'] }}"}"#,
+            )
+            .unwrap();
+            let mut tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            tokenizer.select_chat_renderer(choice).unwrap();
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, ChatTemplateParams::default())
+                    .unwrap(),
+                "processor:Hi",
+                "{choice}"
+            );
+            assert_eq!(
+                tokenizer
+                    .apply_chat_template(&messages, with_tools())
+                    .unwrap(),
+                "tool_use:1",
+                "{choice}"
             );
         }
     }
