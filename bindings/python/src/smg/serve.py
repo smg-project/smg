@@ -68,6 +68,34 @@ def _release_of(version: str) -> tuple[int, int, int] | None:
     return int(major), int(minor), int(patch)
 
 
+_DEVICE_NORMALIZE_FLAGS = ("--mm-device-do-normalize", "--no-mm-device-do-normalize")
+
+
+def _device_normalize_flag(backend_args: list[str]) -> str | None:
+    """The flag that has a direct ZMQ vLLM engine normalize pixels on device exactly when
+    the gateway sends their raw bytes (``SMG_VLLM_ENCODER_INPUT_DTYPE=uint8``), not
+    normalized floats; ``None`` from an engine without it. The handshake does not report
+    the engine's choice, so the launcher owns it."""
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+    except ImportError:
+        return None
+    if not hasattr(EngineArgs, "mm_device_do_normalize"):
+        return None
+    wire_dtype = os.environ.get("SMG_VLLM_ENCODER_INPUT_DTYPE", "").strip().lower()
+    sends_raw_bytes = wire_dtype in ("uint8", "u8")
+    flag = _DEVICE_NORMALIZE_FLAGS[0] if sends_raw_bytes else _DEVICE_NORMALIZE_FLAGS[1]
+    for arg in backend_args:
+        if arg.split("=", 1)[0] in _DEVICE_NORMALIZE_FLAGS and arg != flag:
+            logger.warning(
+                "Dropping %s: the gateway sends %s pixels over ZMQ, so the engine runs with %s",
+                arg,
+                "raw" if sends_raw_bytes else "normalized",
+                flag,
+            )
+    return flag
+
+
 def _backend_arg_int(backend_args: list[str], flag: str, default: int) -> int:
     """Read an integer flag from raw backend args (``--flag N`` or ``--flag=N``).
 
@@ -460,16 +488,12 @@ class VllmWorkerLauncher(WorkerLauncher):
             "--data-parallel-address",
             "--data-parallel-rpc-port",
         ]
-        # The gateway writes float pixels on this wire; an engine normalizing on device
-        # (vLLM's default for Qwen3-VL from 0.35) would normalize them again and see
-        # black. The flag exists from 0.31.
-        release = _release_of(_installed_vllm_version())
-        has_device_flag = release is None or release >= (0, 31, 0)
-        if has_device_flag:
-            launcher_flags += ["--mm-device-do-normalize", "--no-mm-device-do-normalize"]
+        device_normalize_flag = _device_normalize_flag(backend_args)
+        if device_normalize_flag is not None:
+            launcher_flags += _DEVICE_NORMALIZE_FLAGS
         cmd.extend(self._filter_backend_args(backend_args, launcher_flags))
-        if has_device_flag:
-            cmd.append("--no-mm-device-do-normalize")
+        if device_normalize_flag is not None:
+            cmd.append(device_normalize_flag)
         return cmd
 
 
