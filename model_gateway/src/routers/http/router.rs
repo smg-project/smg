@@ -1666,8 +1666,8 @@ impl Router {
         // TODO: currently the sglang worker is using in-memory state management, so this implementation has to fan out to all workers.
         // Eventually, we need to have router to manage the chat history with a proper database, will update this implementation accordingly.
         // A background response lives on the HTTP worker that answered it: a
-        // regular worker, or the decode worker of a PD pair, whose router has
-        // no cancel of its own.
+        // regular or provider worker, or the decode worker of a PD pair. The
+        // provider and PD routers have no cancel, so this one asks theirs.
         let workers: Vec<_> = {
             let fleet = self.worker_registry.global_generation();
             [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
@@ -8736,7 +8736,7 @@ mod tests {
     /// client files the read as a decode fault, and the conversion answers
     /// it as the upstream's failure. No route hands the conversion a
     /// body-read fault today (the relay's own reads answer under their codes;
-    /// see `a_proxied_get_whose_body_is_cut_short_is_an_upstream_failure`):
+    /// see `a_body_cut_short_is_one_upstream_failure_on_every_buffered_route`):
     /// the case pins the arm for a caller that will.
     #[tokio::test]
     async fn a_body_cut_short_is_an_upstream_failure() {
