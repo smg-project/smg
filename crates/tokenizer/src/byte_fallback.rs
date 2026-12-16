@@ -818,7 +818,7 @@ pub(crate) mod tests {
         assert!(!one_short.overflow.is_empty());
 
         // `fit10` keeps `<|end\u{FFFD}` (8 bytes) inline (`SPECIAL_ODD`) while
-        // spilling `<|fffd\u{FFFD}|>` (12 bytes), exercising both `SPECIAL_ODD`
+        // spilling `<|fffd\u{FFFD}|>` (11 bytes), exercising both `SPECIAL_ODD`
         // and `SPECIAL_OVERFLOW` arms of `ends_in_replacement_overflow`.
         let fit10 = PieceTable::build_with_limits(&tok, u32::MAX as usize, 10).expect("fit10");
         assert_eq!(fit10.entry(special_fffd_end).flag(), SPECIAL_ODD);
