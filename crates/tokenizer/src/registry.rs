@@ -17,7 +17,10 @@
 //! - `remove_by_id(id)`: Removes by ID
 //! - `remove_if_id(name, id)`: Removes by name while the name maps to that ID
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use dashmap::DashMap;
 use rustc_hash::FxBuildHasher;
@@ -88,12 +91,21 @@ pub struct TokenizerEntry {
 /// - Per-key locking to prevent duplicate loading
 /// - Lookup by UUID (primary) or name (secondary index)
 pub struct TokenizerRegistry {
+    /// This registry's identity in the process ([`next_instance_id`]).
+    instance_id: u64,
     /// Storage for loaded tokenizers, keyed by UUID
     tokenizers: DashMap<String, TokenizerEntry, FxBuildHasher>,
     /// Secondary index: name -> UUID for lookup
     name_to_id: DashMap<String, String, FxBuildHasher>,
     /// Per-key locks to prevent duplicate loading
     loading_locks: DashMap<String, Arc<Mutex<()>>>,
+}
+
+/// A process-unique identity, for a [`TokenizerRegistry`] or another holder
+/// of a tokenizer (one a binding loads outside any registry).
+pub fn next_instance_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// RAII guard that removes the loading lock entry on drop.
@@ -127,10 +139,19 @@ impl TokenizerRegistry {
     /// Create a new empty registry
     pub fn new() -> Self {
         Self {
+            instance_id: next_instance_id(),
             tokenizers: DashMap::with_hasher(FxBuildHasher),
             name_to_id: DashMap::with_hasher(FxBuildHasher),
             loading_locks: DashMap::new(),
         }
+    }
+
+    /// This registry's identity in the process: no other registry, and no
+    /// other caller of [`next_instance_id`], has it. State kept outside the
+    /// registry on behalf of several holders (one registry per router a
+    /// process starts) tells them apart by it.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Generate a new UUID for a tokenizer

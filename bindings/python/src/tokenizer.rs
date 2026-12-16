@@ -37,6 +37,7 @@ use std::{
 use llm_tokenizer::{
     factory::{create_tokenizer_with_chat_template_blocking, is_likely_openai_model},
     hub::{download_tokenizer_from_hf, is_tokenizer_file},
+    registry::next_instance_id,
     traits::Tokenizer as TokenizerTrait,
     Encoding, HuggingFaceTokenizer, PromptEncoding, TiktokenTokenizer,
 };
@@ -979,11 +980,22 @@ fn openai_tokenizer(py: Python<'_>, name: &str) -> PyResult<Option<Arc<dyn Token
 #[pyclass(name = "Tokenizer", module = "smg.smg_rs", frozen)]
 pub struct PyTokenizer {
     inner: Arc<dyn TokenizerTrait>,
+    /// This tokenizer's identity as a holder of its model id's contract.
+    holder: u64,
     source: String,
     chat_template: Option<String>,
     hub: Option<(String, String)>,
     fingerprint: String,
     chat: Chat,
+}
+
+/// A dropped tokenizer lets go of its model id's contract, so the next holder's decides.
+impl Drop for PyTokenizer {
+    fn drop(&mut self) {
+        if let Some(model) = &self.chat.model {
+            ProviderProfile::register_checkpoint_contract(model, self.holder, None);
+        }
+    }
 }
 
 #[pymethods]
@@ -1059,17 +1071,21 @@ impl PyTokenizer {
         // The model id takes the contract of the checkpoint loaded under it,
         // as the gateway's registration of its tokenizer records it: a
         // DeepSeek V4 or V4.1 checkpoint renders under DeepSeek's whatever
-        // the id. The record is the process's, as the gateway's is: the last
+        // the id. The record is the process's, as the gateway's is, with this
+        // tokenizer as one holder of it until it is dropped: the first
         // tokenizer loaded under an id decides for it.
+        let holder = next_instance_id();
         if let Some(model) = &model {
             ProviderProfile::register_checkpoint_contract(
                 model,
-                checkpoint_contract(inner.checkpoint_family()),
+                holder,
+                Some(checkpoint_contract(inner.checkpoint_family())),
             );
         }
         let (architectures, model_type) = read_card(Path::new(&location));
         Ok(Self {
             inner,
+            holder,
             source: location,
             chat_template,
             hub,

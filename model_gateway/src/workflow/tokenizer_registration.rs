@@ -426,26 +426,28 @@ fn note_load_outcome(
     Ok(vocab_size)
 }
 
-/// Bring the provider contract recorded for `name` in line with the tokenizer registered under
-/// it now ([`checkpoint_contract`]), read while the registry holds the name's publication
-/// (`TokenizerRegistry::with_entry_of`): a load, replacement or removal of the name waits for the
-/// write. Every load, release and removal of a name calls this after its change, so the record
-/// ends as the name's last tokenizer says, whatever order the calls run in: a delayed call reads
-/// the tokenizer that replaced the one it was called for, and a name with none left clears what
-/// its checkpoint recorded. A name that selects a vendor contract of its own, and one a configured
-/// alias gave a contract, keep theirs ([`ProviderProfile::register_checkpoint_contract`]).
+/// Bring this registry's hold on the provider contract recorded for `name` in line with the
+/// tokenizer registered under it now ([`checkpoint_contract`]), read while the registry holds the
+/// name's publication (`TokenizerRegistry::with_entry_of`): a load, replacement or removal of the
+/// name waits for the write. Every load, release and removal of a name calls this after its
+/// change, so the hold ends as the name's last tokenizer says, whatever order the calls run in: a
+/// delayed call reads the tokenizer that replaced the one it was called for, and a name with none
+/// left lets go. Another router of the process that holds the name keeps it; the first holder's
+/// contract decides. A name that selects a vendor contract of its own, and one a configured alias
+/// gave a contract, keep theirs ([`ProviderProfile::register_checkpoint_contract`]).
 pub(crate) fn note_checkpoint_contract(registry: &TokenizerRegistry, name: &str) {
     let (changed, family) = registry.with_entry_of(name, |entry| {
         let family = entry.and_then(|entry| entry.tokenizer.checkpoint_family());
+        let contract = entry.map(|_| checkpoint_contract(family));
         let changed =
-            ProviderProfile::register_checkpoint_contract(name, checkpoint_contract(family));
+            ProviderProfile::register_checkpoint_contract(name, registry.instance_id(), contract);
         (changed, family)
     });
     if changed {
         info!(
             model = %name,
             ?family,
-            profile = ?checkpoint_contract(family),
+            profile = ?ProviderProfile::for_model(name),
             "the model's provider contract follows its checkpoint"
         );
     }

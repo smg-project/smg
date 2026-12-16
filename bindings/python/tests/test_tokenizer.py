@@ -31,6 +31,7 @@ so the suite needs no network. What it pins:
 from __future__ import annotations
 
 import copy
+import gc
 import http.server
 import inspect
 import json
@@ -976,6 +977,35 @@ def test_a_deepseek_v4_1_checkpoint_gives_an_opaque_model_id_its_contract(tmp_pa
     }
     text = tokenizer.render_chat(request)["text"]
     assert text.endswith("<｜User｜>q<｜Assistant｜></think>"), text
+
+
+V4_1_CONFIG = {"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}
+DISABLED_HIGH = {
+    "messages": [{"role": "user", "content": "q"}],
+    "thinking": {"type": "disabled"},
+    "reasoning_effort": "high",
+}
+
+
+def test_the_first_live_tokenizer_under_a_model_id_decides_its_contract(tmp_path: Path) -> None:
+    # An id unique to this test: the record is the process's. A V4.1
+    # checkpoint loaded first holds DeepSeek's contract for the id; a Llama
+    # checkpoint loaded under it later waits, and takes the id over once the
+    # first is collected.
+    model = "opaque-name-of-a-v4.1-and-a-llama-checkpoint"
+    first = Tokenizer(
+        write_checkpoint(tmp_path / "v4.1", chat_template=None, config=V4_1_CONFIG),
+        model=model,
+    )
+    second = Tokenizer(
+        write_checkpoint(tmp_path / "llama", config={"architectures": ["LlamaForCausalLM"]}),
+        model=model,
+    )
+    assert first.provider_profile == "deepseek"
+    assert first.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
+    del first
+    gc.collect()
+    assert second.provider_profile == "generic"
 
 
 # --- processes and threads -----------------------------------------------------

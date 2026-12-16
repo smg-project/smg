@@ -671,6 +671,62 @@ async fn a_late_outcome_leaves_the_record_of_the_names_current_tokenizer() {
     assert_eq!(ProviderProfile::for_model(NAME), ProviderProfile::Generic);
 }
 
+/// Two routers of one process (two registries) holding one name: the first
+/// holder's checkpoint decides the name's contract whatever the other holds
+/// (the other's is logged), and a release in one leaves the other's hold in
+/// place, handing the name to it.
+#[tokio::test]
+async fn the_first_of_two_routers_holding_a_name_decides_its_contract() {
+    use crate::{
+        endpoints::tokenize::remove_tokenizer, observability::logging::test_support::every_line,
+    };
+
+    // Names unique to this test: the profile table is process-wide.
+    const SAME: &str = "opaque-name-two-routers-serve-as-v4";
+    let (first, second) = (
+        app_context(WorkerRegistry::new()),
+        app_context(WorkerRegistry::new()),
+    );
+    let v4 = checkpoint_dir(&serde_json::json!({"architectures": ["DeepseekV4ForCausalLM"]}));
+    let llama = checkpoint_dir(&serde_json::json!({"architectures": ["LlamaForCausalLM"]}));
+
+    let one = registered(&first, request(SAME, v4.path())).await;
+    let two = registered(&second, request(SAME, v4.path())).await;
+    remove_tokenizer(&first, &one.id).await;
+    assert_eq!(
+        ProviderProfile::for_model(SAME),
+        ProviderProfile::DeepSeek,
+        "the other router still serves the checkpoint"
+    );
+    remove_tokenizer(&second, &two.id).await;
+    assert_eq!(ProviderProfile::for_model(SAME), ProviderProfile::Generic);
+
+    for (name, first_dir, second_dir, kept, handed) in [
+        (
+            "opaque-name-two-routers-serve-as-v4-then-llama",
+            &v4,
+            &llama,
+            ProviderProfile::DeepSeek,
+            ProviderProfile::Generic,
+        ),
+        (
+            "opaque-name-two-routers-serve-as-llama-then-v4",
+            &llama,
+            &v4,
+            ProviderProfile::Generic,
+            ProviderProfile::DeepSeek,
+        ),
+    ] {
+        let lines = every_line();
+        let one = registered(&first, request(name, first_dir.path())).await;
+        registered(&second, request(name, second_dir.path())).await;
+        assert_eq!(ProviderProfile::for_model(name), kept, "{name}");
+        assert!(lines.contain("the first holder's stands"), "{name}");
+        remove_tokenizer(&first, &one.id).await;
+        assert_eq!(ProviderProfile::for_model(name), handed, "{name}");
+    }
+}
+
 /// Any other checkpoint registered under an opaque name keeps the default
 /// profile: DeepSeek V3.2 (the contract was calibrated on V4 and V4.1),
 /// another architecture, and a tokenizer without a configuration.

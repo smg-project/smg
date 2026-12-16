@@ -62,11 +62,17 @@ enum Registered {
         vendor_names: Vec<Arc<str>>,
     },
     /// A served model whose own name selects no vendor contract and no
-    /// configured alias gives it one, and whose checkpoint carries one: the
-    /// profile ([`ProviderProfile::register_checkpoint_contract`]). No
-    /// vendor name stands behind it, so a version read from the name reads
-    /// the served name itself.
-    Checkpoint { profile: ProviderProfile },
+    /// configured alias gives it one, held by the tokenizers loaded under it
+    /// ([`ProviderProfile::register_checkpoint_contract`]): each holder (a
+    /// tokenizer registry, one per router a process starts) with the
+    /// contract its checkpoint carries, in arrival order. The first holder's
+    /// decides, resolved in `profile` (the name's own reading where that
+    /// checkpoint carries none). No vendor name stands behind it, so a
+    /// version read from the name reads the served name itself.
+    Checkpoint {
+        profile: ProviderProfile,
+        holders: Vec<(u64, ProviderProfile)>,
+    },
 }
 
 /// The registered names, recorded at startup from the configured model
@@ -187,7 +193,7 @@ impl ProviderProfile {
             .map(|registered| match registered {
                 Registered::Alias { profile, .. }
                 | Registered::Contract { profile, .. }
-                | Registered::Checkpoint { profile } => *profile,
+                | Registered::Checkpoint { profile, .. } => *profile,
             });
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
@@ -346,7 +352,7 @@ impl ProviderProfile {
                 Some(
                     Registered::Alias { profile, .. }
                     | Registered::Contract { profile, .. }
-                    | Registered::Checkpoint { profile },
+                    | Registered::Checkpoint { profile, .. },
                 ) => *profile,
                 None => Self::from_model_segments(canonical),
             };
@@ -364,43 +370,80 @@ impl ProviderProfile {
         }
     }
 
-    /// Record the contract the checkpoint served under `model` carries,
-    /// whatever the name: the gateway reads the checkpoint's family from its
-    /// `config.json` when it registers the model's tokenizer and passes the
-    /// profile of that family's contract (DeepSeek's for a V4 or V4.1
-    /// checkpoint), or a profile that is no vendor contract for any other
-    /// checkpoint and for a name whose tokenizer is gone. Returns whether the
-    /// record changed: recorded, replaced or cleared.
+    /// Record the contract the checkpoint `holder` serves under `model`
+    /// carries, whatever the name: the gateway reads the checkpoint's family
+    /// from its `config.json` and passes the profile of that family's
+    /// contract (DeepSeek's for a V4 or V4.1 checkpoint, the default for any
+    /// other), or `None` once `holder` holds no tokenizer under the name.
+    /// `holder` tells apart the tokenizer registries of a process that starts
+    /// several routers. Returns whether the contract the name reads changed.
     ///
     /// The name ranks above the checkpoint, and so do the configured
     /// aliases: a served model id whose own name selects a vendor contract
     /// keeps it, as does one a vendor-named alias gave a contract
     /// ([`Self::register_model_aliases`]), and an alias's own name is never
-    /// recorded. Each call decides for the name anew, so a name whose
-    /// checkpoint changes (its workers replaced by another model's) follows
-    /// the new one, and a profile that is no vendor contract clears the
-    /// earlier record. The aliases of the served model resolve to its new
-    /// profile, as they do to a contract an alias gives it.
-    pub fn register_checkpoint_contract(model: &str, profile: ProviderProfile) -> bool {
-        if Self::from_model_segments(model).is_vendor_contract() {
+    /// recorded. Among holders, the first to arrive decides, as among
+    /// aliases: a later holder whose checkpoint carries another contract is
+    /// logged and waits. A holder's call replaces its own contract, so a name
+    /// whose checkpoint changes under it follows the new one; `None` takes it
+    /// out, and the record goes with the last holder. The aliases of the
+    /// served model resolve to the name's new profile, as they do to a
+    /// contract an alias gives it.
+    pub fn register_checkpoint_contract(
+        model: &str,
+        holder: u64,
+        contract: Option<ProviderProfile>,
+    ) -> bool {
+        let own = Self::from_model_segments(model);
+        if own.is_vendor_contract() {
             return false;
         }
         let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
-        let resolved = match map.get(model) {
+        let mut holders = match map.get_mut(model) {
             Some(Registered::Alias { .. } | Registered::Contract { .. }) => return false,
-            Some(Registered::Checkpoint { profile: recorded }) if *recorded == profile => {
-                return false
-            }
-            Some(Registered::Checkpoint { .. }) | None if profile.is_vendor_contract() => {
-                map.insert(model.to_string(), Registered::Checkpoint { profile });
-                profile
-            }
-            Some(Registered::Checkpoint { .. }) => {
-                map.remove(model);
-                Self::from_model_segments(model)
-            }
-            None => return false,
+            Some(Registered::Checkpoint { holders, .. }) => std::mem::take(holders),
+            None => Vec::new(),
         };
+        let resolve = |holders: &[(u64, ProviderProfile)]| match holders.first() {
+            Some(&(_, first)) if first.is_vendor_contract() => first,
+            _ => own,
+        };
+        let before = resolve(&holders);
+        let place = holders.iter().position(|&(id, _)| id == holder);
+        let previous = place.map(|place| holders[place].1);
+        match (place, contract) {
+            (Some(place), Some(contract)) => holders[place].1 = contract,
+            (None, Some(contract)) => holders.push((holder, contract)),
+            (Some(place), None) => {
+                holders.remove(place);
+            }
+            (None, None) => {}
+        }
+        if let (Some(contract), Some(&(first, kept))) = (contract, holders.first()) {
+            if first != holder && kept != contract && previous != Some(contract) {
+                tracing::warn!(
+                    model,
+                    ?kept,
+                    ignored = ?contract,
+                    "a checkpoint served under a name another tokenizer registry holds carries another contract; the first holder's stands"
+                );
+            }
+        }
+        let resolved = resolve(&holders);
+        if holders.is_empty() {
+            map.remove(model);
+        } else {
+            map.insert(
+                model.to_string(),
+                Registered::Checkpoint {
+                    profile: resolved,
+                    holders,
+                },
+            );
+        }
+        if resolved == before {
+            return false;
+        }
         for registered in map.values_mut() {
             if let Registered::Alias {
                 served, profile, ..
@@ -974,6 +1017,7 @@ mod tests {
         // Names unique to this test: the table is process-wide.
         const SERVED: &str = "opaque-name-of-a-v4-checkpoint";
         const ALIAS: &str = "opaque-alias-of-a-v4-checkpoint";
+        const HOLDER: u64 = u64::MAX;
         ProviderProfile::register_model_aliases([(ALIAS, SERVED)]);
         for model in [SERVED, ALIAS] {
             assert_eq!(ProviderProfile::for_model(model), ProviderProfile::Generic);
@@ -981,7 +1025,8 @@ mod tests {
 
         assert!(ProviderProfile::register_checkpoint_contract(
             SERVED,
-            ProviderProfile::DeepSeek
+            HOLDER,
+            Some(ProviderProfile::DeepSeek)
         ));
         // The served name and its opaque alias both read the contract, so a
         // request keeps it before and after the alias is resolved.
@@ -1000,18 +1045,21 @@ mod tests {
         // Registering the same checkpoint again changes nothing.
         assert!(!ProviderProfile::register_checkpoint_contract(
             SERVED,
-            ProviderProfile::DeepSeek
+            HOLDER,
+            Some(ProviderProfile::DeepSeek)
         ));
         assert_eq!(
             ProviderProfile::for_model(SERVED),
             ProviderProfile::DeepSeek
         );
 
-        // Another checkpoint served under the name later clears the record,
-        // and the alias follows it back; clearing it again changes nothing.
+        // Another checkpoint served under the name later by the same holder
+        // takes the contract away, and the alias follows it back; the holder
+        // leaving then changes nothing the name reads.
         assert!(ProviderProfile::register_checkpoint_contract(
             SERVED,
-            ProviderProfile::Generic
+            HOLDER,
+            Some(ProviderProfile::Generic)
         ));
         for model in [SERVED, ALIAS] {
             assert_eq!(
@@ -1021,18 +1069,23 @@ mod tests {
             );
         }
         assert!(!ProviderProfile::register_checkpoint_contract(
-            SERVED,
-            ProviderProfile::Generic
+            SERVED, HOLDER, None
+        ));
+        // A holder that held nothing changes nothing.
+        assert!(!ProviderProfile::register_checkpoint_contract(
+            SERVED, HOLDER, None
         ));
     }
 
     #[test]
     fn a_name_or_a_configured_alias_ranks_above_the_checkpoint() {
         // Names unique to this test: the table is process-wide.
+        const HOLDER: u64 = u64::MAX;
         // A served name that selects a vendor contract of its own keeps it.
         assert!(!ProviderProfile::register_checkpoint_contract(
             "kimi-k3-name-over-a-deepseek-checkpoint",
-            ProviderProfile::DeepSeek
+            HOLDER,
+            Some(ProviderProfile::DeepSeek)
         ));
         assert_eq!(
             ProviderProfile::for_model("kimi-k3-name-over-a-deepseek-checkpoint"),
@@ -1056,7 +1109,11 @@ mod tests {
             "opaque-alias-over-a-checkpoint",
         ] {
             assert!(
-                !ProviderProfile::register_checkpoint_contract(model, ProviderProfile::DeepSeek),
+                !ProviderProfile::register_checkpoint_contract(
+                    model,
+                    HOLDER,
+                    Some(ProviderProfile::DeepSeek)
+                ),
                 "{model}"
             );
             assert_eq!(
@@ -1064,9 +1121,9 @@ mod tests {
                 ProviderProfile::Minimax,
                 "{model}"
             );
-            // Nor does a checkpoint without a contract clear it.
+            // Nor does a holder leaving clear it.
             assert!(
-                !ProviderProfile::register_checkpoint_contract(model, ProviderProfile::Generic),
+                !ProviderProfile::register_checkpoint_contract(model, HOLDER, None),
                 "{model}"
             );
             assert_eq!(
@@ -1080,7 +1137,8 @@ mod tests {
         // outranks it too.
         assert!(ProviderProfile::register_checkpoint_contract(
             "opaque-served-model-aliased-later",
-            ProviderProfile::DeepSeek
+            HOLDER,
+            Some(ProviderProfile::DeepSeek)
         ));
         ProviderProfile::register_model_aliases([(
             "kimi-k3-name-configured-later",
@@ -1090,6 +1148,47 @@ mod tests {
             ProviderProfile::for_model("opaque-served-model-aliased-later"),
             ProviderProfile::Kimi
         );
+    }
+
+    #[test]
+    fn the_first_holder_of_a_name_decides_its_contract() {
+        // Names unique to this test: the table is process-wide.
+        const SAME: &str = "opaque-name-two-holders-serve-as-v4";
+        const MIXED: &str = "opaque-name-two-holders-serve-as-v4-and-llama";
+        let (first, second) = (u64::MAX - 1, u64::MAX - 2);
+        let hold = |model, holder, contract| {
+            ProviderProfile::register_checkpoint_contract(model, holder, contract)
+        };
+
+        // Two holders of one checkpoint: the name keeps the contract until
+        // both are gone.
+        assert!(hold(SAME, first, Some(ProviderProfile::DeepSeek)));
+        assert!(!hold(SAME, second, Some(ProviderProfile::DeepSeek)));
+        assert!(!hold(SAME, first, None));
+        assert_eq!(ProviderProfile::for_model(SAME), ProviderProfile::DeepSeek);
+        assert!(hold(SAME, second, None));
+        assert_eq!(ProviderProfile::for_model(SAME), ProviderProfile::Generic);
+
+        // Two checkpoints under one name: the first holder's stands, in
+        // either order, and its leaving hands the name to the second's.
+        for (contracts, expected) in [
+            (
+                [ProviderProfile::DeepSeek, ProviderProfile::Generic],
+                [ProviderProfile::DeepSeek, ProviderProfile::Generic],
+            ),
+            (
+                [ProviderProfile::Generic, ProviderProfile::DeepSeek],
+                [ProviderProfile::Generic, ProviderProfile::DeepSeek],
+            ),
+        ] {
+            hold(MIXED, first, Some(contracts[0]));
+            assert!(!hold(MIXED, second, Some(contracts[1])));
+            assert_eq!(ProviderProfile::for_model(MIXED), expected[0]);
+            hold(MIXED, first, None);
+            assert_eq!(ProviderProfile::for_model(MIXED), expected[1]);
+            hold(MIXED, second, None);
+            assert_eq!(ProviderProfile::for_model(MIXED), ProviderProfile::Generic);
+        }
     }
 
     #[test]

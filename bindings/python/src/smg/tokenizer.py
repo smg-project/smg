@@ -26,7 +26,8 @@ id: that id selects the provider profile (DeepSeek, Kimi, MiniMax, GLM) whose
 request rewrites apply, and a DeepSeek V4 or V4.1 checkpoint (by its
 ``config.json``) gives the id DeepSeek's whatever the id, as the gateway's
 registration of the checkpoint's tokenizer does; like the gateway's, that
-record is the process's, so the last tokenizer loaded under an id decides it.
+record is the process's: the first live tokenizer loaded under an id decides
+it, and the next one takes over when it is garbage collected.
 It defaults to the Hub id of a Hub source or of a Hugging Face cache
 snapshot; for any other path, pass ``model=`` the id SMG serves the
 checkpoint as (or a vendor-named alias of it: the gateway's ``--model-alias``
