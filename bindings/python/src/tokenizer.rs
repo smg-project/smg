@@ -1005,14 +1005,17 @@ impl PyTokenizer {
     /// template file `chat_template` instead of the checkpoint's own when
     /// given. `model` is the model id chat requests render under; it
     /// defaults to the Hub id of a Hub source or of a Hugging Face cache
-    /// snapshot, and to none for any other path.
+    /// snapshot, and to none for any other path. `hold` makes it a holder
+    /// of the model id's contract at once; a restore passes false and calls
+    /// [`Self::hold_contract`] once the files it loaded are verified.
     #[new]
-    #[pyo3(signature = (source, chat_template=None, model=None))]
+    #[pyo3(signature = (source, chat_template=None, model=None, hold=true))]
     fn new(
         py: Python<'_>,
         source: &str,
         chat_template: Option<&str>,
         model: Option<String>,
+        hold: bool,
     ) -> PyResult<Self> {
         register_fork_hooks(py)?;
         let chat_template = chat_template.map(resolve_chat_template).transpose()?;
@@ -1068,24 +1071,10 @@ impl PyTokenizer {
                 caught(|| fingerprint(&location, chat_template.as_deref(), model.as_deref()))?;
             Ok::<_, Failure>((inner, fingerprint))
         })?;
-        // The model id takes the contract of the checkpoint loaded under it,
-        // as the gateway's registration of its tokenizer records it: a
-        // DeepSeek V4 or V4.1 checkpoint renders under DeepSeek's whatever
-        // the id. The record is the process's, as the gateway's is, with this
-        // tokenizer as one holder of it until it is dropped: the first
-        // tokenizer loaded under an id decides for it.
-        let holder = next_instance_id();
-        if let Some(model) = &model {
-            ProviderProfile::register_checkpoint_contract(
-                model,
-                holder,
-                Some(checkpoint_contract(inner.checkpoint_family())),
-            );
-        }
         let (architectures, model_type) = read_card(Path::new(&location));
-        Ok(Self {
+        let tokenizer = Self {
             inner,
-            holder,
+            holder: next_instance_id(),
             source: location,
             chat_template,
             hub,
@@ -1095,7 +1084,29 @@ impl PyTokenizer {
                 architectures,
                 model_type,
             },
-        })
+        };
+        if hold {
+            tokenizer.hold_contract();
+        }
+        Ok(tokenizer)
+    }
+
+    /// Make this tokenizer a holder of its model id's contract: the
+    /// checkpoint's, as the gateway's registration of its tokenizer records
+    /// it (a DeepSeek V4 or V4.1 checkpoint renders under DeepSeek's whatever
+    /// the id). The record is the process's, as the gateway's is, with this
+    /// tokenizer one holder of it until it is dropped: the first live
+    /// tokenizer loaded under an id decides for it. Holding again changes
+    /// nothing.
+    #[pyo3(name = "_hold_contract")]
+    fn hold_contract(&self) {
+        if let Some(model) = &self.chat.model {
+            ProviderProfile::register_checkpoint_contract(
+                model,
+                self.holder,
+                Some(checkpoint_contract(self.inner.checkpoint_family())),
+            );
+        }
     }
 
     /// The source the tokenizer was loaded from: the absolute path of a

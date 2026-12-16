@@ -69,6 +69,7 @@ the environment the process starts with.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import warnings
@@ -212,6 +213,13 @@ def _rendered(
     )
 
 
+# False while `_restore` loads a tokenizer: the loads it may refuse hold no
+# contract for their model id; the one it returns holds it once verified.
+_HOLDS_ON_LOAD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "smg_tokenizer_holds_on_load", default=True
+)
+
+
 def _restore(
     cls: type[Tokenizer],
     source: str,
@@ -224,7 +232,32 @@ def _restore(
     """Unpickle a tokenizer: load it again from the files it was loaded
     from, or, where the path it loaded is missing (another host), from a
     download of the Hub snapshot it was in; and refuse it when what loaded is
-    not what was pickled."""
+    not what was pickled. A load it refuses takes no part in the model id's
+    contract; the tokenizer it returns holds it once its files are
+    verified."""
+    loading = _HOLDS_ON_LOAD.set(False)
+    try:
+        tokenizer = _verified(
+            cls, source, chat_template, model, hub_snapshot, smg_build, fingerprint
+        )
+    finally:
+        _HOLDS_ON_LOAD.reset(loading)
+    tokenizer._inner._hold_contract()
+    return tokenizer
+
+
+def _verified(
+    cls: type[Tokenizer],
+    source: str,
+    chat_template: str | None,
+    model: str | None,
+    hub_snapshot: tuple[str, str] | None,
+    smg_build: str,
+    fingerprint: str,
+) -> Tokenizer:
+    """The tokenizer `_restore` returns: the one loaded from the pickled
+    files, or from the Hub snapshot they were in, refused when what loaded
+    is not what was pickled."""
     if smg_build != _Tokenizer.smg_build:
         raise RuntimeError(
             f"this tokenizer was pickled by smg {smg_build} and is unpickled by smg "
@@ -305,6 +338,7 @@ class Tokenizer:
             os.fspath(source),
             None if chat_template is None else os.fspath(chat_template),
             model,
+            _HOLDS_ON_LOAD.get(),
         )
         # Read once: they never change, and each read from Rust sorts them anew.
         special: dict[str, Any] = self._inner.special_tokens()

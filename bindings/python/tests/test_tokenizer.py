@@ -1063,6 +1063,53 @@ def test_a_restore_records_a_contract_only_behind_the_live_tokenizer(tmp_path: P
     renders_the_contract(restored)
 
 
+def test_a_refused_restore_holds_no_contract_while_its_exception_lives(tmp_path: Path) -> None:
+    # With no live tokenizer under the id, a restore refused for a Llama
+    # config is kept alive by its exception's traceback; it must hold no
+    # contract, so a retry that loads the right V4.1 files renders under
+    # DeepSeek's while that exception is still held. Both branches, as in the
+    # test above. Ids unique to this test: the record is the process's.
+    llama = {"architectures": ["LlamaForCausalLM"]}
+
+    def renders_the_contract(tokenizer: Tokenizer) -> None:
+        assert tokenizer.provider_profile == "deepseek"
+        assert tokenizer.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
+
+    def downloading(copy: Path) -> type[Tokenizer]:
+        class Downloaded(Tokenizer):
+            def __init__(self, source: str, **kwargs: Any) -> None:
+                super().__init__(copy, **kwargs)
+
+        return Downloaded
+
+    # The local files.
+    path = write_checkpoint(tmp_path / "local", chat_template=None, config=V4_1_CONFIG)
+    restore, arguments = Tokenizer(
+        path, model="opaque-name-of-a-v4.1-checkpoint-restored-again"
+    ).__reduce__()
+    gc.collect()
+    (path / "config.json").write_text(json.dumps(llama))
+    with pytest.raises(RuntimeError, match="changed since this tokenizer was pickled") as refused:
+        restore(*arguments)
+    (path / "config.json").write_text(json.dumps(V4_1_CONFIG))
+    renders_the_contract(restore(*arguments))
+    assert refused.tb is not None
+
+    # The Hub download.
+    snapshot = tmp_path / "models--test-org--opaque-v4.1-restored-again" / "snapshots" / "0a1b"
+    restore, arguments = Tokenizer(
+        write_checkpoint(snapshot, chat_template=None, config=V4_1_CONFIG)
+    ).__reduce__()
+    gc.collect()
+    snapshot.rename(tmp_path / "gone")
+    moved = write_checkpoint(tmp_path / "moved", chat_template=None, config=llama)
+    with pytest.raises(RuntimeError, match="whose files differ") as refused:
+        restore(downloading(moved), *arguments[1:])
+    copy = write_checkpoint(tmp_path / "copy", chat_template=None, config=V4_1_CONFIG)
+    renders_the_contract(restore(downloading(copy), *arguments[1:]))
+    assert refused.tb is not None
+
+
 # --- processes and threads -----------------------------------------------------
 
 
