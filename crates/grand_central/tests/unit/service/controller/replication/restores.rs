@@ -20,7 +20,7 @@ async fn a_queued_charge_survives_promotion_and_another_gateway_cannot_claim_the
                     tests::{frame, ready, taken_at, GATEWAY, MODEL},
                     DecisionCall, Part,
                 },
-                frame_decision::{decide, issue, FrameBuffers},
+                frame_decision::{decide, filing::issue, FrameBuffers},
                 wire::Checked,
             },
             proto::identity::Form,

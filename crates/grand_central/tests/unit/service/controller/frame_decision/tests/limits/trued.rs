@@ -21,7 +21,7 @@ use crate::{
     service::{
         controller::{
             decision_slots::tests::taken_under,
-            frame_decision::faulted,
+            frame_decision::filing::faulted,
             lifecycle::{
                 tests::{a_completed, a_released, completed},
                 OwnFailed,
