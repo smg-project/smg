@@ -5225,12 +5225,11 @@ impl NativeEncoder {
     /// ([`ShortPieceKey::at_folded`], [`ShortPieceTable::lookup_folded`]):
     /// one range test, and the count shifted out of the stored key in place
     /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
-    /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
-    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]; the chain,
-    /// cased block and sentencepiece walks keep the key read by
-    /// `ShortPieceKey::at` (in the loops of the chain and of a long
-    /// sentencepiece unit, `in_window`) and the masked compare, the forms
-    /// their loops were laid out around. It and
+    /// [`Self::tokenize_piece_at_by`]) call it, the uncased walk that asks
+    /// ahead reads its keys by [`ShortPieceKey::at_folded`], and the chain and
+    /// sentencepiece inline loops use [`ShortPieceKey::in_window`] with
+    /// [`ShortPieceTable::lookup_inline`] (also folded); the cased block walk
+    /// keeps [`ShortPieceKey::at`] and the masked compare. It and
     /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
     /// forms: written as one, the uncased block walk ran more instructions
     /// a token on short warm texts (counted).

@@ -194,17 +194,14 @@ impl ShortPieceKey {
         }
     }
 
-    /// [`Self::at`] by its sixteen-byte read alone: `None` also for a piece
-    /// with fewer than sixteen bytes of the text from its start on, which
-    /// [`Self::at`] reads on its own. For a probe compiled into a loop, which
-    /// keeps the one read there and asks [`Self::at`] off the loop.
+    /// [`Self::at_folded`] by its sixteen-byte read alone: `None` also for a
+    /// piece with fewer than sixteen bytes of the text from its start on,
+    /// which [`Self::at`] reads on its own. For a probe compiled into a loop,
+    /// which keeps the one read there and asks [`Self::at`] off the loop.
     #[inline(always)]
     pub(super) fn in_window(text: &[u8], start: usize, end: usize) -> Option<Self> {
-        let len = end.checked_sub(start)?;
-        if len == 0 || len > SHORT_PIECE_MAX_BYTES {
-            return None;
-        }
-        let window = text.get(start..)?.first_chunk::<16>()?;
+        let len = Self::len_between(start, end)?;
+        let window = Self::window(text, start)?;
         Some(Self::of_window(window, len))
     }
 
@@ -571,10 +568,10 @@ impl ShortPieceTable {
         }
     }
 
-    /// [`Self::lookup`] for a probe compiled into a loop, which keeps only
-    /// the answer of an entry with inline ids there: such a hit appends the
-    /// ids. `Err` for every other piece: with the vacancy of a miss, or with
-    /// `None` for an entry whose ids are in the spill, which
+    /// [`Self::lookup_folded`] for a probe compiled into a loop, which keeps
+    /// only the answer of an entry with inline ids there: such a hit appends
+    /// the ids. `Err` for every other piece: with the vacancy of a miss, or
+    /// with `None` for an entry whose ids are in the spill, which
     /// [`Self::lookup`] appends off the loop.
     #[inline(always)]
     pub(super) fn lookup_inline(
@@ -582,7 +579,7 @@ impl ShortPieceTable {
         key: ShortPieceKey,
         out: &mut Vec<u32>,
     ) -> Result<(), Option<Vacancy>> {
-        match self.probe(key) {
+        match self.probe_folded(key) {
             Ok(entry) if entry.append_inline(out) => Ok(()),
             Ok(_) => Err(None),
             Err(vacancy) => Err(Some(vacancy)),
