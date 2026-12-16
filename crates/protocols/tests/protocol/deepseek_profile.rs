@@ -266,6 +266,35 @@ fn a_template_kwarg_level_thinks_under_both_versions() {
 }
 
 #[test]
+fn a_kwarg_level_does_not_outrank_the_requests_own_effort() {
+    // The request's own effort is what the gateway renders in the
+    // `reasoning_effort` kwarg's place, so a kwarg level beside it has no say
+    // on the mode: a top-level `none` stays non-thinking mode. Before, the
+    // kwarg's level wrote `thinking: true` and the prompt thought at `high`.
+    for model in ["deepseek-v4.1-flash", "deepseek-v4-pro"] {
+        for kwarg in ["minimal", "low", "high"] {
+            for effort in [
+                json!({"reasoning_effort": "none"}),
+                json!({"thinking": {"effort": "none"}}),
+            ] {
+                let mut body = effort.clone();
+                body["model"] = json!(model);
+                body["chat_template_kwargs"] = json!({"reasoning_effort": kwarg});
+                let req = request(body);
+                assert!(req.validate().is_ok());
+                assert_eq!(
+                    req.chat_template_kwargs
+                        .as_ref()
+                        .and_then(|kwargs| kwargs.get("thinking")),
+                    Some(&json!(false)),
+                    "{model} {kwarg} {effort}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn deepseek_forwards_the_vendors_levels_to_an_upstream_renderer() {
     // An upstream that renders the prompt itself gets the vendor's levels,
     // which every upstream knows, in both top-level spellings; a template

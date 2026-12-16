@@ -27,8 +27,9 @@
 //! input alone, and `thinking.type` keeps the pair the vendor's API
 //! documents. The thinking toggle resolves as the library resolves it, and
 //! the effort spellings as the vendor's API documents them for both versions:
-//! `minimal` is `low`, `medium` and `xhigh` are `high`, and every level keeps
-//! thinking on (see `normalize_chat` and `alias_effort_for_upstream`;
+//! `minimal` is `low`, `medium` and `xhigh` are `high`, `ultra` is `max`, and
+//! every level keeps thinking on (see `normalize_chat` and
+//! `alias_effort_for_upstream`;
 //! <https://api-docs.deepseek.com/api/create-chat-completion/>).
 
 use serde_json::Value;
@@ -171,7 +172,10 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
 /// SMG template overrides stay explicit; public `thinking.type` then
 /// decides ahead of public effort, with thinking enabled by default. A
 /// template kwarg effort reads as the API reads the public one: `none` is
-/// non-thinking mode, every level (`minimal` included) thinks.
+/// non-thinking mode, every level (`minimal` included) thinks. It speaks only
+/// for a request that carries no effort of its own: the request's effort
+/// (`thinking.effort`, else the top-level field) is what the gateway renders
+/// in that kwarg's place.
 fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
     let kwargs = req.chat_template_kwargs.as_ref();
     kwargs
@@ -182,6 +186,9 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
                 .or_else(|| kwargs.get("enable_thinking").and_then(Value::as_bool))
         })
         .or_else(|| {
+            if req.effective_reasoning_effort().is_some() {
+                return None;
+            }
             kwargs
                 .and_then(|kwargs| kwargs.get("reasoning_effort").and_then(Value::as_str))
                 .and_then(|effort| match effort {

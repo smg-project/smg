@@ -26,6 +26,7 @@ mod replicas;
 mod bed;
 mod leader_killed;
 mod load;
+mod many_gateways;
 mod worker_churn;
 
 // Tokio polls the reply first when both it and the timer are ready.

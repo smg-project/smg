@@ -1,11 +1,12 @@
-//! What the HTTP routers forward for a reasoning effort the gateway's own
-//! renderer and the model vendor's API read differently.
+//! What the HTTP routers forward for a reasoning effort the model vendor's
+//! API reads through an alias.
 //!
-//! A DeepSeek V4.1 `medium` is a level of the checkpoint's chat template to
-//! the gateway's renderer and the vendor API's alias of `high`. An upstream
-//! the HTTP routers proxy to renders the prompt itself, so the top-level
-//! fields reach it with the vendor's reading, while a chat-template kwarg,
-//! the client's word to the upstream's template, goes out as sent.
+//! DeepSeek's API reads `minimal` as `low`, `medium` and `xhigh` as `high`
+//! and `ultra` as `max`. An upstream the HTTP routers proxy to renders the
+//! prompt itself, perhaps with the model's own encoder, which knows only the
+//! levels, so the top-level fields reach it as the level the vendor reads,
+//! while a chat-template kwarg, the client's word to the upstream's template,
+//! goes out as sent.
 
 use std::sync::Arc;
 
@@ -212,23 +213,40 @@ mod upstream_effort_alias_tests {
             vec![ModelCard::new(V41_MODEL).with_alias(V41_ALIAS)],
         );
 
-        for request in [
-            // A template kwarg `medium` is a level of V4.1's own table: it
-            // switches thinking on ahead of the typed toggle.
-            json!({
-                "messages": [{"role": "user", "content": "Hello"}],
-                "reasoning_effort": "medium",
-                "thinking": {"type": "disabled"},
-                "chat_template_kwargs": {"reasoning_effort": "medium"},
-                "stream": false
-            }),
+        for (request, thinking) in [
+            // A template kwarg `medium` is a level (the API's `high`): with no
+            // effort of the request's own, it switches thinking on ahead of
+            // the typed toggle.
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thinking": {"type": "disabled"},
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                    "stream": false
+                }),
+                true,
+            ),
+            // The request's own effort is rendered in the kwarg's place, so a
+            // kwarg level beside a top-level `none` has no say on the mode.
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {"reasoning_effort": "medium"},
+                    "stream": false
+                }),
+                false,
+            ),
             // `thinking.effort` takes the vendor's aliases as the top-level
             // field does.
-            json!({
-                "messages": [{"role": "user", "content": "Hello"}],
-                "thinking": {"effort": "xhigh"},
-                "stream": false
-            }),
+            (
+                json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "thinking": {"effort": "xhigh"},
+                    "stream": false
+                }),
+                true,
+            ),
         ] {
             let mut under_alias = request.clone();
             under_alias["model"] = json!(V41_ALIAS);
@@ -247,6 +265,11 @@ mod upstream_effort_alias_tests {
                     "{field}: {alias_body} vs {name_body}"
                 );
             }
+            assert_eq!(
+                alias_body["chat_template_kwargs"]["thinking"],
+                json!(thinking),
+                "{alias_body}"
+            );
         }
 
         ctx.shutdown().await;

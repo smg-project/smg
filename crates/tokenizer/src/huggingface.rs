@@ -585,7 +585,7 @@ impl DirectEncoders {
         &mut self,
         model: &ModelWrapper,
         listing: Option<&Listing>,
-        walk: Option<&[[u32; 3]]>,
+        walk: Option<Box<[[u32; 3]]>>,
     ) {
         if let Some(native) = &mut self.native {
             native.seed_vocabulary(model, listing, walk);
@@ -1694,8 +1694,7 @@ impl HuggingFaceTokenizer {
                 .and_then(|read| read.pairs.take());
         }
         let tokenizer = HfTokenizer::from(tokenizer);
-        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked.as_deref());
-        drop(walked);
+        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
         let renderer = glm
             .as_ref()
@@ -4641,9 +4640,9 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 ///
 /// `reasoning_effort` maps as DeepSeek's API maps it: `max` is the top level,
 /// `low` and its compatibility name `minimal` the bottom one (which renders
-/// no prefix), `high`, `medium`, `xhigh` and an absent value `high`, and any
-/// other value is refused (the engine instead reads `medium` as the bottom
-/// level and any other string as `high`). Which text a level renders is
+/// no prefix), `high`, `medium`, `xhigh` and an absent value `high`, `ultra`
+/// `max`, and any other value is refused (the engine instead reads `medium`
+/// as the bottom level and any other string as `high`). Which text a level renders is
 /// the table the engine's copy of the encoder carries for every V4
 /// checkpoint, whatever the checkpoint's own `encoding/encoding_dsv4.py`
 /// says: the engine never reads it, so neither does this renderer.
@@ -4669,8 +4668,8 @@ fn apply_deepseek_v4(
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
-    // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`.
-    // Any other value is refused, as the API refuses it.
+    // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,
+    // `ultra` -> `max`. Any other value is refused, as the API refuses it.
     let effort_kwarg = params
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"))

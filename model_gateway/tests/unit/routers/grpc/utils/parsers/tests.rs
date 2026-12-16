@@ -948,17 +948,51 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
     assert!(!armed_like_the_prompt(serde_json::json!({
         "chat_template_kwargs": {"thinking": false}, "reasoning_effort": "max"
     })));
-    for effort in [serde_json::json!(42), serde_json::json!("42")] {
-        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+    // An integer is refused wherever it arrives: the top-level field (the
+    // gateway makes the string "42" of a number there) and a template kwarg,
+    // which keeps its JSON number through the merge.
+    for fields in [
+        serde_json::json!({"reasoning_effort": 42}),
+        serde_json::json!({"reasoning_effort": "42"}),
+        serde_json::json!({"chat_template_kwargs": {"reasoning_effort": 42}}),
+    ] {
+        let mut body = serde_json::json!({
             "model": "served-under-an-opaque-name",
             "messages": [{"role": "user", "content": "q"}],
             "thinking": {"type": "disabled"},
-            "reasoning_effort": effort,
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let request: ChatCompletionRequest = serde_json::from_value(body).expect("chat request");
+        let err = process_chat_messages(&request, &tokenizer, None)
+            .err()
+            .unwrap_or_else(|| panic!("{fields}: an integer effort renders no prompt"));
+        assert!(
+            format!("{err:?}").contains("DeepSeek V4.1 reasoning_effort invalid"),
+            "{fields}: {err:?}"
+        );
+    }
+
+    // Under a DeepSeek name the profile writes the thinking decision into the
+    // kwargs: a kwarg level beside a top-level `none` leaves non-thinking mode
+    // on, and the parser unarmed, as the prompt renders.
+    for kwarg in ["minimal", "high"] {
+        let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "q"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"reasoning_effort": kwarg},
         }))
         .expect("chat request");
+        openai_protocol::validated::Normalizable::normalize(&mut request);
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        assert!(prompt.ends_with("</think>"), "{kwarg}: {prompt}");
         assert!(
-            process_chat_messages(&request, &tokenizer, None).is_err(),
-            "{effort}"
+            !chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            "{kwarg}"
         );
     }
     assert!(armed_like_the_prompt(serde_json::json!({})));
