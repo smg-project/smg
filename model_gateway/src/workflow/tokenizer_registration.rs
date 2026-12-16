@@ -360,16 +360,25 @@ async fn load_tokenizer(
                 );
 
             fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+                .await
+                .map_err(|worker_err| fallback_failure(&local_err, worker_err))?
         }
     };
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
+}
+
+/// The failure of a load that fell back to the workers: a worker's bundle
+/// the `--chat-renderer` choice refuses fails with the refusal alone, as a
+/// local refusal does, so the step does not retry it; any other failure
+/// names both attempts.
+fn fallback_failure(local_err: &anyhow::Error, worker_err: anyhow::Error) -> String {
+    if worker_err.is::<ChatRendererRefused>() {
+        return worker_err.to_string();
+    }
+    format!(
+        "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+    )
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
@@ -551,16 +560,19 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// Stops at the first bundle the `--chat-renderer` choice refuses and hands
+/// the refusal back typed: the model's other workers serve its checkpoint
+/// too, and no other fetch mends a configuration error.
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
-        return Err(format!(
+        return Err(anyhow::anyhow!(
             "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
         ));
     }
@@ -604,6 +616,7 @@ async fn fetch_tokenizer_from_worker(
         .await
         {
             Ok(tokenizer) => return Ok(tokenizer),
+            Err(refused) if refused.is::<ChatRendererRefused>() => return Err(refused),
             Err(e) => {
                 let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
                 if !load_warned {
@@ -616,7 +629,7 @@ async fn fetch_tokenizer_from_worker(
     }
 
     let first_failure = first_failure.unwrap_or_default();
-    Err(format!(
+    Err(anyhow::anyhow!(
         "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
     ))
 }
@@ -672,22 +685,23 @@ async fn fetch_bundle(worker: &dyn Worker) -> Result<StreamBundle, String> {
 }
 
 /// Unpack and parse on the blocking pool, as for local sources. Register any multimodal
-/// configuration under the tokenizer ID.
+/// configuration under the tokenizer ID. A refusal of the `--chat-renderer` choice comes
+/// back as the typed [`ChatRendererRefused`].
 async fn install_bundle(
     app_context: &AppContext,
     tokenizer_id: &str,
     model_id: &str,
     bundle: StreamBundle,
     chat_template_path: Option<&str>,
-) -> Result<Arc<dyn Tokenizer>, String> {
+) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let chat_template_path = chat_template_path.map(str::to_owned);
     let trust_remote_code = app_context.router_config.trust_remote_code;
     let (tokenizer, mm_config) = on_the_pool(move || {
         load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
     })
-    .await?;
-    let tokenizer = select_chat_renderer(tokenizer, app_context.router_config.chat_renderer)
-        .map_err(|e| e.to_string())?;
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let tokenizer = select_chat_renderer(tokenizer, app_context.router_config.chat_renderer)?;
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry

@@ -485,7 +485,8 @@ async fn a_failed_fetch_names_its_first_failure_alone() {
     let error = fetch_tokenizer_from_worker(&app_context(workers), "t", "m", None)
         .await
         .err()
-        .expect("no worker serves a tokenizer");
+        .expect("no worker serves a tokenizer")
+        .to_string();
     assert!(
         error.contains("from 2 ready or pending gRPC worker(s), first failure: "),
         "{error}"
@@ -666,6 +667,45 @@ async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
     // step's retry rule refuses to retry.
     assert!(error.is::<ChatRendererRefused>(), "{error:?}");
     assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
+}
+
+/// A worker's bundle that `--chat-renderer` refuses fails as a local
+/// refusal does: the install hands the refusal back typed, and the load's
+/// failure is the refusal's own message, which the step does not retry. A
+/// worker failure of another kind names both attempts and is retried.
+#[tokio::test]
+async fn a_refusal_of_a_workers_bundle_is_not_retried() {
+    let dir = test_support::tokenizer_dir();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let bundle = bundle_of([("tokenizer.json", tokenizer)]);
+    let app_context = app_context_for_tests(
+        RouterConfig::builder()
+            .round_robin_policy()
+            .chat_renderer(ChatRenderer::Encoder)
+            .build_unchecked(),
+        Arc::new(WorkerRegistry::new()),
+    );
+    let refused = install_bundle(&app_context, "t", "m", bundle, None)
+        .await
+        .err()
+        .expect("no encoder for the bundle's checkpoint");
+    assert!(refused.is::<ChatRendererRefused>(), "{refused:?}");
+
+    let step_failure = |message: String| WorkflowError::StepFailed {
+        step_id: StepId::new("load_tokenizer"),
+        message,
+    };
+    let local = anyhow::anyhow!("no tokenizer at the source");
+    let message = fallback_failure(&local, refused);
+    assert!(
+        message.starts_with(ChatRendererRefused::PREFIX),
+        "{message}"
+    );
+    assert!(!LoadTokenizerStep.is_retryable(&step_failure(message)));
+
+    let message = fallback_failure(&local, anyhow::anyhow!("get_tokenizer failed"));
+    assert!(message.contains("no tokenizer at the source"), "{message}");
+    assert!(LoadTokenizerStep.is_retryable(&step_failure(message)));
 }
 
 /// `--chat-renderer encoder` refuses a Kimi-K2.5 checkpoint without a chat
