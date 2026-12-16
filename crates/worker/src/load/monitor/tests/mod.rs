@@ -5747,34 +5747,36 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
 
     // 10. Contradictory profiled `[0, 1]/1` poll after verified 4/4 must keep
     // width floor 4 so a subsequent zero-capacity 2/2 poll stays unverified.
-    let w_contra = grpc_worker("grpc://contradictory-2of1:9000", None);
-    registry.register(Arc::clone(&w_contra)).unwrap();
-    let tc0 = Instant::now();
-    monitor.apply_pushed_load(&w_contra, 0, &pushed(1).dp_rank_count(4), tc0);
-    monitor.flush_pushed();
-    monitor.apply_polled_load(
-        w_contra.url(),
-        &poll_response(&[(0, 1000), (1, 1000), (2, 1000), (3, 1000)], 4, false),
-        tc0 + Duration::from_secs(1),
-    );
-    monitor.apply_polled_load(
-        w_contra.url(),
-        &poll_response(&[(0, 1000), (1, 1000)], 1, false),
-        tc0 + Duration::from_secs(2),
-    );
-    polled_at(
-        &monitor,
-        &w_contra,
-        tc0 + Duration::from_secs(3),
-        poll_response(&[(0, 0), (1, 0)], 2, false),
-    );
-    let contra_rep = published_report(&monitor, w_contra.url());
-    assert_eq!(contra_rep.dp_rank_count, 4);
-    assert_eq!(
-        contra_rep.verified_dp_rank_count(),
-        None,
-        "contradictory [0, 1]/1 poll must not erase verified width-4 floor"
-    );
+    for rank in [0, 2] {
+        let w_contra = grpc_worker(&format!("grpc://contradiction-{rank}:9000"), None);
+        registry.register(Arc::clone(&w_contra)).unwrap();
+        let tc0 = Instant::now();
+        monitor.apply_pushed_load(&w_contra, rank, &pushed(1).dp_rank_count(4), tc0);
+        monitor.flush_pushed();
+        monitor.apply_polled_load(
+            w_contra.url(),
+            &poll_response(&[(0, 1000), (1, 1000), (2, 1000), (3, 1000)], 4, false),
+            tc0 + Duration::from_secs(1),
+        );
+        monitor.apply_polled_load(
+            w_contra.url(),
+            &poll_response(&[(0, 1000), (1, 1000)], 1, false),
+            tc0 + Duration::from_secs(2),
+        );
+        polled_at(
+            &monitor,
+            &w_contra,
+            tc0 + Duration::from_secs(3),
+            poll_response(&[(0, 0), (1, 0)], 2, false),
+        );
+        let contra_rep = published_report(&monitor, w_contra.url());
+        assert_eq!(contra_rep.dp_rank_count, 4);
+        assert_eq!(
+            contra_rep.verified_dp_rank_count(),
+            None,
+            "contradictory [0, 1]/1 poll must not erase verified width-4 floor"
+        );
+    }
 
     // 11. Stale `Some(0)` placeholder within 20 ms after a 0/0 retraction
     // remains a placeholder (`1/2`, `!lists_every_rank()`).
@@ -5814,7 +5816,7 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
         &poll_response(&[(0, 1000), (1, 1000)], 2, false),
         tsh0 + Duration::from_secs(1),
     );
-    // Legacy rank-0 push racing the profiled 1/1 poll inherits Unknown(2).
+    // Legacy rank-0 push races the profiled 1/1 poll.
     let t_shrink_poll = tsh0 + Duration::from_secs(2);
     monitor.apply_pushed_load(
         &w_shrink,
@@ -6328,4 +6330,102 @@ async fn rank_width_verified_legacy_rows_do_not_force_fallback() {
         monitor.poll_mode_for(&w, at(5), Duration::from_secs(10)),
         PollMode::Suppressed
     );
+}
+
+#[tokio::test]
+async fn rank_width_delayed_retired_rank_cannot_grow_the_window() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://retired-rank:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_response(&[(2, 1000), (3, 1000)], 2, false),
+    );
+    let mut record = pushed(1).dp_rank_count(2);
+    record.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &record, at(1));
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    record.age = Duration::from_secs(3);
+    monitor.apply_pushed_load(&w, 2, &record, at(2));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    polled_at(
+        &monitor,
+        &w,
+        at(3),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+
+    // The delayed row can also be published by a poll instead of a flush.
+    record.age = Duration::from_secs(6);
+    monitor.apply_pushed_load(&w, 2, &record, at(5));
+    let mut poll = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+    for row in &mut poll.loads {
+        row.max_running_requests = 4;
+    }
+    polled_at(&monitor, &w, at(4), poll.clone());
+    let mixed = published_report(&monitor, w.url());
+    assert_eq!(mixed.loads.len(), 3);
+    assert!(!mixed.lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(8));
+    polled_at(&monitor, &w, at(6), poll);
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+
+    // A stale advertisement matching the union is no evidence of growth.
+    record.age = Duration::from_secs(8);
+    monitor.apply_pushed_load(&w, 2, &record.dp_rank_count(3), at(7));
+    monitor.flush_pushed();
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_legacy_scale_down_retires_only_polled_bounds() {
+    for explicit in [false, true] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://legacy-window:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let record = if explicit {
+            pushed(1).dp_rank_count(2)
+        } else {
+            pushed(1)
+        };
+        monitor.apply_pushed_load(&w, 0, &record, t);
+        monitor.flush_pushed();
+        let ranks = [(0, 1000), (1, 1000)];
+        for (i, n) in [(1, 2), (2, 1), (3, 1)] {
+            // A verified profiled poll supersedes push evidence. An
+            // unprofiled one cannot retire an independent push bound.
+            let mut poll = poll_response(&ranks[..n], n as i32, n == 1);
+            for row in &mut poll.loads {
+                row.max_running_requests = 4;
+                if explicit && n == 2 {
+                    row.max_total_num_tokens = 0;
+                }
+            }
+            polled_at(&monitor, &w, t + Duration::from_secs(i), poll);
+            let expected = if explicit || n == 2 { 8 } else { 4 };
+            assert_eq!(
+                w.max_running_requests(),
+                Some(expected),
+                "poll {i}, explicit={explicit}"
+            );
+        }
+    }
 }
