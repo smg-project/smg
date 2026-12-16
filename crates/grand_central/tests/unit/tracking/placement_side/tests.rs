@@ -1710,3 +1710,137 @@ fn a_shared_ends_time_to_a_first_token_stands_behind_a_siblings_failure() {
         (TransportClass::ServerError, 500, 1500)
     );
 }
+
+/// A live first token stated behind a sibling's failure keeps the failure status and advances the
+/// recorded end so `duration_micros` is no shorter than `ttft_micros`.
+#[test]
+fn a_failed_shared_end_advances_its_duration_to_a_later_first_token() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::tracking::{RequestEnd, SharedEnd};
+
+    let host = Host::of_singles();
+    let mut side = host.single();
+    side.sent();
+    let dispatched = Instant::now();
+    let worker = Arc::clone(&host.workers[0]);
+    let guard = WorkerLoadGuard::with_key(worker, None).keeping(Box::new(side));
+    let shared = SharedEnd::among(RequestEnd::of(&guard));
+    let (first, second) = (shared.reader(), shared.reader());
+    let end = first.take(true);
+    end.report(500, || true);
+    thread::sleep(Duration::from_millis(20));
+    second.state_ttft(dispatched.elapsed());
+    assert!(second.take(false).is_empty());
+    drop((end, guard));
+    let heard = one_end(&host);
+    assert_eq!(
+        (heard.class, heard.status),
+        (TransportClass::ServerError, 500)
+    );
+    assert!(
+        heard.ttft_micros >= 20_000,
+        "ttft {} < 20ms",
+        heard.ttft_micros
+    );
+    assert!(
+        heard.ttft_micros <= heard.duration_micros,
+        "ttft {} > duration {}",
+        heard.ttft_micros,
+        heard.duration_micros
+    );
+}
+
+/// `state_ttft_at` advances an already-recorded end only for a winning token read after it,
+/// leaving earlier reads at the failure instant and covering unreported drops as well.
+#[test]
+fn state_ttft_at_tracks_the_contributing_tokens_actual_read() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::tracking::{RequestEnd, SharedEnd};
+
+    let host = Host::of_singles();
+    let start = Instant::now();
+    let mut side = host.single();
+    side.sent();
+    let worker = Arc::clone(&host.workers[0]);
+    let guard = WorkerLoadGuard::with_key(worker, None).keeping(Box::new(side));
+    let shared = SharedEnd::among(RequestEnd::of(&guard));
+    let (first, second, third) = (shared.reader(), shared.reader(), shared.reader());
+    let end = first.take(true);
+    end.report(500, || true);
+    let after_report = Instant::now();
+    // A later winning read advances the end; a slower sibling read does not move it further.
+    second.state_ttft_at(
+        Duration::from_millis(50),
+        after_report + Duration::from_millis(50),
+    );
+    third.state_ttft_at(
+        Duration::from_millis(90),
+        after_report + Duration::from_millis(90),
+    );
+    assert!(second.take(false).is_empty());
+    assert!(third.take(false).is_empty());
+    drop((end, guard));
+    let heard = one_end(&host);
+    let cap = (after_report + Duration::from_millis(50))
+        .duration_since(start)
+        .as_micros();
+    assert_eq!(
+        (heard.class, heard.status, heard.ttft_micros),
+        (TransportClass::ServerError, 500, 50_000)
+    );
+    assert!(
+        heard.duration_micros >= 50_000 && u128::from(heard.duration_micros) <= cap,
+        "duration {} not in [50_000, {cap}]",
+        heard.duration_micros
+    );
+
+    // A token read before the failure leaves the failure timestamp untouched.
+    let start = Instant::now();
+    let mut side = host.single();
+    side.sent();
+    let worker = Arc::clone(&host.workers[0]);
+    let guard = WorkerLoadGuard::with_key(worker, None).keeping(Box::new(side));
+    let shared = SharedEnd::among(RequestEnd::of(&guard));
+    let (first, second) = (shared.reader(), shared.reader());
+    let end = first.take(true);
+    end.report(500, || true);
+    let after_report = Instant::now();
+    let earlier = start
+        .checked_sub(Duration::from_millis(10))
+        .unwrap_or(start);
+    second.state_ttft_at(Duration::from_micros(500), earlier);
+    assert!(second.take(false).is_empty());
+    drop((end, guard));
+    let heard = one_end(&host);
+    let report_cap = after_report.duration_since(start).as_micros();
+    assert_eq!(
+        (heard.class, heard.status, heard.ttft_micros),
+        (TransportClass::ServerError, 500, 500)
+    );
+    assert!(
+        u128::from(heard.duration_micros) <= report_cap,
+        "duration {} exceeded report span {report_cap}",
+        heard.duration_micros
+    );
+
+    // A dropped unreported side also advances its end to a later contributing read.
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    drop(side);
+    let later = Instant::now() + Duration::from_millis(30);
+    end.state_ttft_at(Duration::from_millis(30), later);
+    drop(end);
+    let heard = one_end(&host);
+    assert_eq!(
+        (heard.class, heard.ttft_micros),
+        (TransportClass::Cancelled, 30_000)
+    );
+    assert!(
+        heard.duration_micros >= 30_000,
+        "duration {} < 30_000",
+        heard.duration_micros
+    );
+}

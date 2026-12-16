@@ -999,10 +999,15 @@ fn pd_batch_refusal(
 /// unsent.
 // Out of line: a batch of a classic answer never comes here.
 #[inline(never)]
-fn batch_decode_sent(behind: &mut Option<DecodeBehindPrefill<'_>>, workers: &WorkerSelection) {
-    if let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) {
-        behind.guards.map_decode(|ahead| decode.sent(ahead));
-    }
+fn batch_decode_sent(
+    behind: &mut Option<DecodeBehindPrefill<'_>>,
+    workers: &WorkerSelection,
+) -> Option<Instant> {
+    let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) else {
+        return None;
+    };
+    behind.guards.map_decode(|ahead| decode.sent(ahead));
+    Some(Instant::now())
 }
 
 /// Dispatch one disaggregated request in its runtime's shape.
@@ -1670,6 +1675,7 @@ pub(super) async fn execute_batch_dispatch(
     // made ahead of it ([`batch_decode_sent`]). A classic answer's send
     // says nothing and asks nothing here: its sub-requests make their
     // refusals as before.
+    let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
         ExecutionPlanKind::Single => (
             requests.iter().map(|_| None).collect(),
@@ -1682,7 +1688,9 @@ pub(super) async fn execute_batch_dispatch(
             if let Some(load) = prefill_guard.as_ref() {
                 load.ahead_of_its_send(|| -> Result<(), Response> {
                     pd_batch_refusal(&requests, workers, language_model_reads_grids)?;
-                    batch_decode_sent(behind, workers);
+                    if let Some(sent_at) = batch_decode_sent(behind, workers) {
+                        decode_dispatched_at = sent_at;
+                    }
                     Ok(())
                 })?;
             }
@@ -1729,7 +1737,7 @@ pub(super) async fn execute_batch_dispatch(
                             &mut clients,
                             workers,
                             model,
-                            SubRequestLoad(load, count, dispatched_at),
+                            SubRequestLoad(load, count, decode_dispatched_at),
                             ledger,
                             None, // the room as minted: no sticky prefill rank
                             None, // no encode dispatch on this path
@@ -8524,7 +8532,7 @@ pub(crate) mod tests {
             document::{AppliedSpec, PolicySpec},
             engine::{Candidate, RequestFacts, Scorer, TieBand},
             stages::{Lifecycle, StageRegistry},
-            tracking::{EventSet, Lease, Outcome},
+            tracking::{EventSet, Lease, Outcome, TransportClass},
         };
         use smg_grpc_client::{
             vllm_proto::{
@@ -8551,7 +8559,7 @@ pub(crate) mod tests {
         };
 
         #[derive(Debug)]
-        struct HearsTtft(Arc<Mutex<Vec<u32>>>);
+        struct HearsTtft(Arc<Mutex<Vec<Outcome>>>);
 
         impl Scorer for HearsTtft {
             fn name(&self) -> &'static str {
@@ -8576,10 +8584,7 @@ pub(crate) mod tests {
             }
 
             fn on_completed(&self, _: &Lease, outcome: &Outcome) {
-                self.0
-                    .lock()
-                    .expect("the stage heard")
-                    .push(outcome.ttft_micros);
+                self.0.lock().expect("the stage heard").push(*outcome);
             }
         }
 
@@ -8707,6 +8712,7 @@ pub(crate) mod tests {
         let ExecutionResult::Batch { results } = &mut batch else {
             panic!("a batch");
         };
+        assert_eq!(results.len(), 2);
         for result in results {
             let ExecutionResult::PrefillDecode {
                 decode, pd_timing, ..
@@ -8718,14 +8724,25 @@ pub(crate) mod tests {
                 pd_timing.decode_sent >= before_call,
                 "per-RPC decode_sent clock stays independent of batch origin"
             );
-            while decode.next().await.is_some() {}
+            let mut saw_tokens = false;
+            while let Some(item) = decode.next().await {
+                let response = item.expect("decode stream yields no error");
+                saw_tokens |= response.carries_output_tokens();
+            }
+            assert!(saw_tokens, "each prompt produces output tokens");
         }
         drop((batch, guard));
         engine.abort();
-        let ttfts = heard.lock().expect("the stage heard").clone();
+        let outcomes = heard.lock().expect("the stage heard").clone();
         assert!(
-            matches!(ttfts[..], [ttft] if ttft >= 1_000_000),
-            "expected shared outcome TTFT from batch dispatch (>= 1s), heard {ttfts:?}"
+            matches!(
+                outcomes[..],
+                [outcome]
+                    if outcome.class == TransportClass::Ok
+                        && outcome.status == 200
+                        && outcome.ttft_micros >= 1_000_000
+            ),
+            "expected shared Ok 200 outcome with TTFT from batch dispatch (>= 1s), heard {outcomes:?}"
         );
     }
 

@@ -963,6 +963,141 @@ async fn a_held_decode_error_in_a_batch_does_not_erase_a_siblings_held_first_tok
     }
 }
 
+/// A sibling reading a live first token behind a held batch error preserves the failure status
+/// and keeps `duration_micros` at least as large as `ttft_micros`.
+#[tokio::test]
+async fn a_failed_batch_keeps_duration_at_or_past_a_siblings_later_live_first_token() {
+    use smg_grand_central::tracking::TransportClass;
+
+    use crate::routers::grpc::context::ExecutionResult;
+
+    for error_first in [false, true] {
+        let (heard, guard) = placed_hearing_outcomes();
+        let dispatched = Instant::now();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+        let (token_stream, _token_server) = scripted_stream(
+            vec![
+                chunk_of_ids(0, Vec::new()),
+                chunk(0, "ab"),
+                frame(&completed(0, 7, 1)),
+            ],
+            "0",
+        )
+        .await;
+        let mut token_stream =
+            token_stream.tracked_decode_side(Arc::clone(&worker), Some(dispatched));
+        assert_eq!(token_stream.first_response().await, FirstItem::Response);
+
+        let (err_stream, _err_server) = scripted_stream(Vec::new(), "13").await;
+        let mut err_stream = err_stream.tracked_decode_side(worker, Some(dispatched));
+        assert_eq!(err_stream.first_response().await, FirstItem::Failure);
+
+        let unit = |stream| ExecutionResult::Single {
+            stream,
+            dispatch_start: dispatched,
+        };
+        let results = if error_first {
+            vec![unit(err_stream), unit(token_stream)]
+        } else {
+            vec![unit(token_stream), unit(err_stream)]
+        };
+        let mut batch = ExecutionResult::Batch { results };
+        batch.report_through(RequestEnd::of(&guard));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let token_index = usize::from(error_first);
+        let ExecutionResult::Batch { results } = &mut batch else {
+            panic!("a batch");
+        };
+        let ExecutionResult::Single { stream, .. } = &mut results[token_index] else {
+            panic!("a single stream");
+        };
+        // Replay the held empty chunk, then read the live output token.
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+        assert!(matches!(stream.next().await, Some(Ok(_))));
+        drop((batch, guard));
+        let outcomes = heard.lock().expect("the stage heard").clone();
+        assert_eq!(outcomes.len(), 1, "error_first={error_first}");
+        let outcome = outcomes[0];
+        assert_eq!(
+            (outcome.class, outcome.status),
+            (TransportClass::ServerError, 500),
+            "error_first={error_first}"
+        );
+        assert!(
+            outcome.ttft_micros >= 20_000,
+            "error_first={error_first}: ttft {} < 20ms",
+            outcome.ttft_micros
+        );
+        assert!(
+            outcome.ttft_micros <= outcome.duration_micros,
+            "error_first={error_first}: ttft {} > duration {}",
+            outcome.ttft_micros,
+            outcome.duration_micros
+        );
+    }
+}
+
+/// Replaying a held token read before a batch error keeps the failure timestamp instead of
+/// stretching `duration_micros` to the later replay instant.
+#[tokio::test]
+async fn a_held_token_replayed_behind_a_held_batch_error_does_not_extend_duration() {
+    use smg_grand_central::tracking::TransportClass;
+
+    use crate::routers::grpc::context::ExecutionResult;
+
+    let before_send = Instant::now();
+    let (heard, guard) = placed_hearing_outcomes();
+    let dispatched = Instant::now();
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+    let (token_stream, _token_server) =
+        scripted_stream(vec![chunk(0, "ab"), frame(&completed(0, 7, 1))], "0").await;
+    let mut token_stream = token_stream.tracked_decode_side(Arc::clone(&worker), Some(dispatched));
+    assert_eq!(token_stream.first_response().await, FirstItem::Response);
+
+    let (err_stream, _err_server) = scripted_stream(Vec::new(), "13").await;
+    let mut err_stream = err_stream.tracked_decode_side(worker, Some(dispatched));
+    assert_eq!(err_stream.first_response().await, FirstItem::Failure);
+
+    let unit = |stream| ExecutionResult::Single {
+        stream,
+        dispatch_start: dispatched,
+    };
+    let mut batch = ExecutionResult::Batch {
+        results: vec![unit(err_stream), unit(token_stream)],
+    };
+    batch.report_through(RequestEnd::of(&guard));
+    let pre_install_max = Instant::now().duration_since(before_send);
+    tokio::time::sleep(pre_install_max + Duration::from_millis(20)).await;
+    let ExecutionResult::Batch { results } = &mut batch else {
+        panic!("a batch");
+    };
+    let ExecutionResult::Single { stream, .. } = &mut results[1] else {
+        panic!("a single stream");
+    };
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    drop((batch, guard));
+    let outcomes = heard.lock().expect("the stage heard").clone();
+    assert_eq!(outcomes.len(), 1);
+    let outcome = outcomes[0];
+    assert_eq!(
+        (outcome.class, outcome.status),
+        (TransportClass::ServerError, 500)
+    );
+    assert!(outcome.ttft_micros > 0);
+    assert!(
+        outcome.ttft_micros <= outcome.duration_micros,
+        "ttft {} > duration {}",
+        outcome.ttft_micros,
+        outcome.duration_micros
+    );
+    assert!(
+        u128::from(outcome.duration_micros) <= pre_install_max.as_micros(),
+        "duration {} stretched past pre-install span {}",
+        outcome.duration_micros,
+        pre_install_max.as_micros()
+    );
+}
+
 /// A stream tracked as a streaming generation's, booked at its dispatch.
 fn streaming(stream: ProtoStream, worker: Arc<dyn Worker>) -> ProtoStream {
     stream.tracked(worker, 0, true)

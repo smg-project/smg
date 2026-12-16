@@ -887,6 +887,16 @@ impl SideEnd {
     /// `u32::MAX`. The side's reported outcome carries it, and an unreported
     /// side ends with a cancel that does. A zero states none.
     pub(crate) fn state_ttft(&self, ttft: Duration) {
+        self.record_ttft(ttft, None);
+    }
+
+    /// [`Self::state_ttft`], stating `read_at` as the instant that token was
+    /// read ([`RequestEnd::state_ttft_at`](super::RequestEnd::state_ttft_at)).
+    pub(crate) fn state_ttft_at(&self, ttft: Duration, read_at: Instant) {
+        self.record_ttft(ttft, Some(read_at));
+    }
+
+    fn record_ttft(&self, ttft: Duration, read_at: Option<Instant>) {
         let Some(told) = &self.0 else {
             return;
         };
@@ -897,6 +907,19 @@ impl SideEnd {
         let mut told = told.lock();
         if told.ttft_micros == 0 || micros < told.ttft_micros {
             told.ttft_micros = micros;
+            if let Some(end) = &mut told.reported {
+                if end.outcome.is_some_and(|outcome| outcome.ttft_micros == 0) {
+                    let at = read_at.unwrap_or_else(Instant::now);
+                    if at > end.at {
+                        end.at = at;
+                    }
+                }
+            } else if let Some(dropped) = &mut told.dropped {
+                let at = read_at.unwrap_or_else(Instant::now);
+                if at > *dropped {
+                    *dropped = at;
+                }
+            }
         }
     }
 }

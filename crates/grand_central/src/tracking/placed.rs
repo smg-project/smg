@@ -12,7 +12,13 @@
 
 #[cfg(feature = "follower")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, fmt, ops::Deref, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    fmt,
+    ops::Deref,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
@@ -352,6 +358,14 @@ impl RequestEnd {
         self.0.state_ttft(ttft);
     }
 
+    /// Like [`Self::state_ttft`], stating `read_at` as the instant that
+    /// token was read: where an earlier report or drop already stamped the
+    /// side's end, a winning token advances that end to `read_at` if later.
+    #[inline]
+    pub fn state_ttft_at(&self, ttft: Duration, read_at: Instant) {
+        self.0.state_ttft_at(ttft, read_at);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -433,6 +447,12 @@ impl SharedEnd {
     /// is dropped.
     pub fn state_ttft(&self, ttft: Duration) {
         self.0.lock().ttft.state_ttft(ttft);
+    }
+
+    /// Like [`Self::state_ttft`], stating `read_at` as the instant that
+    /// token was read ([`RequestEnd::state_ttft_at`]).
+    pub fn state_ttft_at(&self, ttft: Duration, read_at: Instant) {
+        self.0.lock().ttft.state_ttft_at(ttft, read_at);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
