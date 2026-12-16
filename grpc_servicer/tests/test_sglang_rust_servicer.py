@@ -1369,7 +1369,7 @@ def test_a_language_only_launch_ends_its_warm_up_with_one_image_through_the_enco
 def test_the_sglang_launcher_reads_and_validates_the_prefill_step_warmup_knob(monkeypatch):
     """SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP is validated in prepare before
     any engine work and flows into WarmupInputs.prefill_only_step on a prefill
-    side (auto-detecting stand-in KV reclamation, with on/off overrides)."""
+    side (probe the sender by default, with on/off overrides)."""
     from smg_grpc_servicer.sglang import compat
     from smg_grpc_servicer.sglang import warmup as sglang_warmup
 
@@ -1391,13 +1391,11 @@ def test_the_sglang_launcher_reads_and_validates_the_prefill_step_warmup_knob(mo
     auto_launcher.prepare(prefill_args)
     assert auto_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is True
 
-    # Explicit off overrides auto-detected stand-in KV reclamation.
     monkeypatch.setenv(rust.PREFILL_STEP_ENV, "off")
     off_launcher = rust.SglangLauncher()
     off_launcher.prepare(prefill_args)
     assert off_launcher.warmup_inputs(prefill_args, facts).prefill_only_step is False
 
-    # Explicit on overrides absent/unconfirmed stand-in KV reclamation.
     monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: False)
     monkeypatch.setenv(rust.PREFILL_STEP_ENV, "on")
     opted_launcher = rust.SglangLauncher()

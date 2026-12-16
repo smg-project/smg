@@ -103,11 +103,11 @@ _MAX_MESSAGE_BYTES = 1024 * 1024 * 256
 
 
 def parse_prefill_step(text: str | None) -> str:
-    """The setting a value of :data:`PREFILL_STEP_ENV` stands for: unset, empty
-    or ``auto`` is :data:`DEFAULT_PREFILL_STEP` (auto-detect stand-in KV slot
-    reclamation); one of :data:`PREFILL_STEP_ON_VALUES` is ``"on"``; one of
-    :data:`~smg_grpc_servicer.warmup.OFF_VALUES` is ``"off"``. Anything else is
-    a ``ValueError`` naming the variable and the value."""
+    """Normalize the prefill override or raise ValueError for an unknown value.
+
+    Empty and unset values select ``auto``, which checks whether the stand-in
+    sender accepts an empty final KV chunk.
+    """
     raw = (text or "").strip().lower()
     if raw in ("", DEFAULT_PREFILL_STEP):
         return DEFAULT_PREFILL_STEP

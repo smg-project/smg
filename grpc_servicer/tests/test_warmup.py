@@ -1854,13 +1854,13 @@ def test_standin_probe_requires_a_confirmed_empty_final_chunk(monkeypatch):
         def should_send_kv_chunk(self, num_pages, last_chunk):
             return num_pages > 0
 
-    class ReclaimingSender:
+    class EmptyFinalChunkSender:
         def should_send_kv_chunk(self, num_pages, last_chunk):
             return num_pages > 0 or last_chunk
 
-    for sender in (object, CustomSender, OlderSender, BaseSender, ReclaimingSender):
+    for sender in (object, CustomSender, OlderSender, BaseSender, EmptyFinalChunkSender):
         monkeypatch.setitem(sys.modules, module, SimpleNamespace(FakeKVSender=sender))
-        assert compat.standin_kv_freed() is (sender is ReclaimingSender), sender
+        assert compat.standin_kv_freed() is (sender is EmptyFinalChunkSender), sender
 
 
 def test_unexpected_standin_probe_failure_logs_the_cause_and_keeps_the_small_plan(
@@ -1882,7 +1882,7 @@ def test_unexpected_standin_probe_failure_logs_the_cause_and_keeps_the_small_pla
     assert "RuntimeError: sender unavailable" in caplog.text
 
 
-def test_auto_selects_the_prefill_ladder_only_with_kv_reclamation(monkeypatch, caplog):
+def test_auto_checks_empty_final_chunk_support(monkeypatch, caplog):
     from smg_grpc_servicer.sglang import compat
 
     monkeypatch.setattr(sglang_warmup, "standin_kv_freed", lambda: True)
@@ -1895,7 +1895,6 @@ def test_auto_selects_the_prefill_ladder_only_with_kv_reclamation(monkeypatch, c
     )
     facts = {"is_generation": True, "max_context_length": 32768, "vocab_size": 151936}
 
-    # With reclaiming SGLang installed, default ``auto`` enables the full prefill ladder.
     caplog.set_level(logging.INFO, logger="smg_grpc_servicer.sglang.warmup")
     caplog.clear()
     auto_on_inputs = sglang_warmup.warmup_inputs(args, facts)
@@ -1915,7 +1914,6 @@ def test_auto_selects_the_prefill_ladder_only_with_kv_reclamation(monkeypatch, c
         assert {r.lone_leg_bootstrap for r in step.requests} == {"2.2.2.2"}
         assert set(r.data_parallel_rank for r in step.requests) == {0, 1}
 
-    # Explicit ``off`` forces the minimal single-request stand-in even on reclaiming SGLang.
     caplog.clear()
     forced_off = plan_warmup(sglang_warmup.warmup_inputs(args, facts, prefill_step="off"), "fast")
     assert [s.name for s in forced_off.steps] == ["prefill 8 tokens"]
