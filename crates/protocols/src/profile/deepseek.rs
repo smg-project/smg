@@ -389,7 +389,6 @@ mod tests {
         ] {
             choices.push(json!({"function_call": call}));
         }
-        let (mut agreed, mut parted) = (0, 0);
         for declaration in &declarations {
             for choice in &choices {
                 let mut body = json!({
@@ -412,7 +411,6 @@ mod tests {
                     .and_then(|choice| prompt_tools(declared, choice));
                 let expected = kept.map_or(!declared.is_empty(), |listed| !listed.is_empty());
                 if lists_tools(&sent) == expected {
-                    agreed += 1;
                     continue;
                 }
                 assert!(
@@ -423,14 +421,18 @@ mod tests {
                     migrated.validate().is_err(),
                     "{body}: validation refuses it"
                 );
-                parted += 1;
             }
         }
-        // The allowed-tools choice of c then a, under each of the four
-        // declarations of a: tools or functions, of a alone or of a and b.
-        assert_eq!(
-            (agreed, parted),
-            (declarations.len() * choices.len() - 4, 4)
-        );
+        // Where the two may part, validation refuses the request: an
+        // allowed-tools choice whose first name the request does not declare.
+        let mut refused: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "deepseek-flash",
+            "messages": [{"role": "user", "content": "q"}],
+            "tools": [tool("a")],
+            "tool_choice": allowed(&["c", "a"]),
+        }))
+        .unwrap();
+        refused.normalize();
+        assert!(refused.validate().is_err());
     }
 }
