@@ -2755,8 +2755,27 @@ fn hostile_shared_long_replacement_admission_is_bounded() {
     let mut def = definition();
     def["normalizer"]["precompiled_charsmap"] = json!(STANDARD.encode(raw));
     let lib = library(&def);
+
+    super::CHARS_NORM_BYTES.with(|bytes| bytes.set(0));
     let encoder =
         UnigramEncoder::from_tokenizer(&*lib).expect("loads without scanning 1 MiB * 1460");
+    let norm_bytes = super::CHARS_NORM_BYTES.with(Cell::get);
+    // Worst-case `chunk.len() + 1` bound across all 1,389 two-byte and 71
+    // three-byte punctuation candidates (ASCII is unmapped): 1,389 * 3 + 71 * 4 = 4,451.
+    // Exact short-circuiting reads on the `"\u{00e9}x..."` (`[0xC3, 0xA9, b'x']`)
+    // prefix: 1,325 lead-mismatch two-byte (1 B) + 63 second-byte-mismatch `0xC3`
+    // (2 B) + 1 `\u{00e9}` prefix match rejecting on byte 2 (3 B) + 71 punctuation
+    // lead-mismatch (1 B) = 1,525 bytes.
+    const MAX_BOUNDED_BYTES: usize = 1_389 * 3 + 71 * 4;
+    const EXACT_INSPECTED_BYTES: usize = 1_325 + 63 * 2 + 3 + 71;
+    assert!(
+        norm_bytes <= MAX_BOUNDED_BYTES,
+        "admission must inspect at most {MAX_BOUNDED_BYTES} replacement bytes, got {norm_bytes}"
+    );
+    assert_eq!(
+        norm_bytes, EXACT_INSPECTED_BYTES,
+        "unexpected replacement byte count during hostile shared-replacement admission"
+    );
     assert!(!encoder.admitted.keeps_two_byte(0xC3, 0xA9));
     assert!(!encoder.admitted.keeps_punct(0x80, 0x94));
 }

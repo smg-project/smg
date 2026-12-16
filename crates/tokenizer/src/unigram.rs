@@ -67,6 +67,11 @@ thread_local! {
     /// thread, used by tests to bound load-time trie work on hostile cyclic
     /// maps without depending on wall-clock timing.
     static CHARS_TRIE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Replacement bytes inspected by [`Charsmap::leaves_unchanged`] (and
+    /// [`Charsmap::transform`]) on the current thread, used by tests to bound
+    /// load-time equality checks on hostile shared long replacements without
+    /// depending on wall-clock timing.
+    static CHARS_NORM_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Second UTF-8 byte of a three-byte scalar value (`U+0800..=U+FFFF`).
@@ -445,6 +450,15 @@ impl Charsmap {
             return Ok(false);
         }
         let rest = &self.norm.as_bytes()[index..];
+        #[cfg(test)]
+        {
+            let inspected = rest
+                .iter()
+                .zip(want)
+                .position(|(a, b)| a != b)
+                .map_or_else(|| rest.len().min(want.len() + 1), |mismatch| mismatch + 1);
+            CHARS_NORM_BYTES.with(|bytes| bytes.set(bytes.get() + inspected));
+        }
         Ok(rest.starts_with(want) && rest.get(want.len()).is_none_or(|&b| b == 0))
     }
 
@@ -460,6 +474,8 @@ impl Charsmap {
         while index2 < norm_bytes.len() && norm_bytes[index2] != 0 {
             index2 += 1;
         }
+        let inspected = index2 - index + usize::from(index2 < norm_bytes.len());
+        CHARS_NORM_BYTES.with(|bytes| bytes.set(bytes.get() + inspected));
         self.norm
             .get(index..index2)
             .map(Some)
