@@ -1261,22 +1261,32 @@ async fn rank_width_a_mixed_poll_preserves_a_newer_engine_stall() {
 
 #[tokio::test]
 async fn rank_width_an_expansion_then_shrink_uses_the_survivors_polled_capacity() {
-    let (monitor, w) = rank_monitor("grpc://shrink-recovery:9000");
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
-    polled_at(&monitor, &w, t, full.clone());
-    let mut expanded = poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4);
-    expanded.dp_rank_count_unverified = true;
-    polled_at(&monitor, &w, at(1000), expanded);
-    assert_eq!(w.max_running_requests(), Some(12));
-    let mut row = pushed(1);
-    row.snapshot.max_running_requests = 4;
-    monitor.apply_pushed_load(&w, 0, &row, at(2010));
-    polled_between(&monitor, &w, (at(2000), at(2030)), full);
-    monitor.apply_pushed_load(&w, 0, &row, at(3000));
-    monitor.flush_pushed();
-    assert_eq!(w.max_running_requests(), Some(8));
+    for (legacy, on_file) in [(true, false), (false, false), (false, true)] {
+        let (monitor, w) = rank_monitor("grpc://shrink-recovery:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+        polled_at(&monitor, &w, t, full.clone());
+        let mut expanded = poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4);
+        expanded.dp_rank_count_unverified = legacy;
+        polled_at(&monitor, &w, at(1000), expanded);
+        assert_eq!(w.max_running_requests(), Some(12));
+        let mut row = pushed(1);
+        row.snapshot.max_running_requests = 4;
+        if on_file {
+            monitor.apply_pushed_load(&w, 2, &row, at(1200));
+            monitor.flush_pushed();
+        }
+        monitor.apply_pushed_load(&w, 0, &row, at(2010));
+        polled_between(&monitor, &w, (at(2000), at(2030)), full);
+        monitor.apply_pushed_load(&w, 0, &row, at(3000));
+        monitor.flush_pushed();
+        assert_eq!(
+            w.max_running_requests(),
+            Some(8),
+            "legacy={legacy} on_file={on_file}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1296,6 +1306,9 @@ async fn rank_width_a_join_keeps_pressure_newer_than_the_poll_reply() {
         full.loads[0].token_usage = 0.75;
         polled_between(&monitor, &w, (at(1000), at(1005)), full.clone());
         assert!(w.is_overloaded());
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.loads[1].num_running_reqs, 0);
+        assert_eq!(report.loads[1].num_waiting_reqs, waiting);
         assert_eq!(w.max_running_requests(), Some(8));
         polled_at(&monitor, &w, at(2000), full);
         assert!(!w.is_overloaded());

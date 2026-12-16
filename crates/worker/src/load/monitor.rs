@@ -2194,7 +2194,6 @@ impl<G: Generation> WorkerMonitor<G> {
             && !width.pinned
             && polled_verified.is_some()
             && (width.complete || can_remap)
-            && rank_mask(&file.report) & !width.mask == 0
         {
             if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0 {
                 width.mask
@@ -2242,12 +2241,16 @@ impl<G: Generation> WorkerMonitor<G> {
                                 .is_some_and(|end| end > received)
                         })
                     {
-                        row.max_running_requests = polled_row.max_running_requests;
-                        polled_row.clone_from(row);
-                    } else {
-                        row.clone_from(polled_row);
-                        row.sampled_at = Some(received);
+                        polled_row.num_waiting_reqs = row.num_waiting_reqs;
+                        polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
+                        polled_row.num_total_reqs = polled_row
+                            .num_running_reqs
+                            .saturating_add(row.num_waiting_reqs);
+                        polled_row.token_usage = row.token_usage;
+                        polled_row.active_token_usage = row.active_token_usage;
                     }
+                    row.clone_from(polled_row);
+                    row.sampled_at = Some(received);
                     // Replacing obsolete telemetry cannot erase a different
                     // width sampled after this poll started.
                     let racing = sample
