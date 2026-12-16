@@ -202,6 +202,42 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn legacy_tokenspeed_mixed_presence_marks_only_cold_rows() {
+        for (usage, expected) in [
+            ([Some(0.0), None], [false, true]),
+            ([Some(0.0), Some(0.0)], [false, false]),
+            ([None, None], [false, false]),
+        ] {
+            let report = openai_protocol::worker::WorkerLoadResponse::from(
+                tokenspeed_proto::GetLoadsResponse {
+                    dp_rank_count: 2,
+                    loads: usage
+                        .into_iter()
+                        .zip([0, 1])
+                        .map(
+                            |(active_token_usage, dp_rank)| tokenspeed_proto::SchedulerLoad {
+                                dp_rank,
+                                active_token_usage,
+                                ..Default::default()
+                            },
+                        )
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                report
+                    .loads
+                    .iter()
+                    .map(|row| row.is_placeholder)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(report.verified_dp_rank_count(), None);
+        }
+    }
+
     /// Each wire preserves the distinction between a placeholder and a legacy idle rank.
     #[test]
     fn every_engine_preserves_the_polled_placeholder_marker() {
