@@ -822,7 +822,7 @@ async fn the_chat_renderer_choice_refuses_to_switch_a_tiktoken_checkpoint() {
             "KimiK3ForConditionalGeneration",
             ChatRenderer::Encoder,
             ChatRenderer::Template,
-            "this tokenizer renders with its encoder only",
+            "Kimi-K3 and K3.1 render with their XTML encoder alone",
         ),
         (
             "DeepseekV3ForCausalLM",

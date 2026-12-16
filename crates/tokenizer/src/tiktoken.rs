@@ -2121,7 +2121,8 @@ impl TokenizerTrait for TiktokenTokenizer {
                  tools encoder; the template alone is not supported"
             }
             (ChatRenderer::Template, Renderer::KimiXtml(_)) => {
-                "chat renderer `template`: this tokenizer renders with its encoder only"
+                "chat renderer `template`: Kimi-K3 and K3.1 render with their XTML encoder alone; \
+                 the chat template is not supported"
             }
             (ChatRenderer::Encoder, Renderer::Jinja) => {
                 "chat renderer `encoder`: the tokenizer has no prompt encoder for this checkpoint \
@@ -2446,7 +2447,8 @@ mod tests {
                 "Kimi-K3" => (
                     ChatRenderer::Encoder,
                     ChatRenderer::Template,
-                    "chat renderer `template`: this tokenizer renders with its encoder only",
+                    "chat renderer `template`: Kimi-K3 and K3.1 render with their XTML encoder \
+                     alone; the chat template is not supported",
                 ),
                 _ => (
                     ChatRenderer::Template,
@@ -2491,15 +2493,29 @@ mod tests {
             assert_eq!(render(&tokenizer), rendered, "{checkpoint}");
         }
 
-        // A checkpoint that renders through the template but ships none
-        // (Pixtral-12B-2409's `tekken.json` stands alone) leaves `template`
-        // nothing to render with.
+        // A checkpoint that renders through the template but has none for a
+        // request without tools leaves `template` nothing to render with:
+        // one that ships no template (Pixtral-12B-2409's `tekken.json` stands
+        // alone), and one whose configuration names only a `tool_use`
+        // template.
         let bare = tekken::testing::dir_with(&tekken::testing::minimal());
         let mut tokenizer = TiktokenTokenizer::from_tekken_file_with_chat_template(
             &bare.path().join(tekken::FILE_NAME),
             None,
         )
         .unwrap();
+        let err = tokenizer
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no chat template for a request without tools"),
+            "{err}"
+        );
+        let tool_use_only =
+            r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools | length }}"}]}"#;
+        let dir = write_minimal_tiktoken_dir(tool_use_only, None);
+        let mut tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
         let err = tokenizer
             .select_chat_renderer(ChatRenderer::Template)
             .unwrap_err();
