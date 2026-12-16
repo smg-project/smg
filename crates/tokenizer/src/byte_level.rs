@@ -136,6 +136,7 @@ impl Entry {
         self.flag() == ABSENT
     }
 
+    #[cfg(test)]
     #[inline(always)]
     const fn is_overflow(self) -> bool {
         self.flag().wrapping_sub(BYTES) >= 4 && self.flag() != ABSENT
@@ -487,14 +488,22 @@ impl ByteLevelTable {
                 }
                 continue;
             };
-            if skip && entry.is_special() {
+            let flag = entry.flag();
+            if flag.wrapping_sub(TEXT) >= 2 {
+                if skip && entry.is_special() {
+                    continue;
+                }
+                if flag.wrapping_sub(BYTES) >= 4 {
+                    self.push_overflow(entry, &mut run, &mut text, &mut lossy);
+                    continue;
+                }
+                run.extend_from_slice(&self.bytes[entry.span()]);
                 continue;
             }
-            let span = self.span_of(entry);
-            if !entry.is_text() {
-                run.extend_from_slice(&self.bytes[span]);
+            if skip && flag == SPECIAL_TEXT {
                 continue;
             }
+            let span = entry.span();
             if !run.is_empty() {
                 lossy |= close_run(&mut run, &mut text);
             }
@@ -524,28 +533,55 @@ impl ByteLevelTable {
         (!entry.is_absent()).then_some(entry)
     }
 
-    /// The store range of `entry`, reading [`Self::overflow`] for oversized
-    /// entries and the inline packed span otherwise.
-    #[inline]
-    fn span_of(&self, entry: Entry) -> Range<usize> {
-        if entry.is_overflow() {
-            let (start, end) = self.overflow[entry.overflow_index()];
-            start..end
-        } else {
-            entry.span()
+    /// Reads an oversized entry's `(start, end)` span from [`Self::overflow`].
+    #[cold]
+    #[inline(never)]
+    fn overflow_span(&self, entry: Entry) -> Range<usize> {
+        let (start, end) = self.overflow[entry.overflow_index()];
+        start..end
+    }
+
+    /// Appends an oversized entry inside [`Self::concat`].
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&self, entry: Entry, run: &mut Vec<u8>, text: &mut String, lossy: &mut bool) {
+        let span = self.overflow_span(entry);
+        if !entry.is_text() {
+            run.extend_from_slice(&self.bytes[span]);
+            return;
         }
+        if !run.is_empty() {
+            *lossy |= close_run(run, text);
+        }
+        text.push_str(&self.text[span]);
+    }
+
+    /// Reads an oversized entry's raw bytes out of line so hot packed paths
+    /// carry no overflow-table indexing or spills.
+    #[cold]
+    #[inline(never)]
+    fn overflow_bytes(&self, entry: Entry) -> &[u8] {
+        let store = if entry.is_text() {
+            self.text.as_bytes()
+        } else {
+            self.bytes.as_slice()
+        };
+        &store[self.overflow_span(entry)]
     }
 
     /// The raw bytes of a packed [`Entry`], from whichever store its flag names,
     /// without the UTF-8 boundary checks of slicing `text`.
     #[inline]
     fn bytes_at(&self, entry: Entry) -> &[u8] {
-        let store = if entry.is_text() {
+        if entry.flag().wrapping_sub(BYTES) >= 4 {
+            return self.overflow_bytes(entry);
+        }
+        let store = if entry.flag().wrapping_sub(TEXT) < 2 {
             self.text.as_bytes()
         } else {
             self.bytes.as_slice()
         };
-        &store[self.span_of(entry)]
+        &store[entry.span()]
     }
 
     /// The bytes of `id` from whichever store holds them, and whether it is
@@ -564,7 +600,11 @@ impl ByteLevelTable {
     #[cfg(test)]
     fn entry(&self, id: TokenIdType) -> Option<(Piece<'_>, bool)> {
         let entry = self.locate(id)?;
-        let span = self.span_of(entry);
+        let span = if entry.is_overflow() {
+            self.overflow_span(entry)
+        } else {
+            entry.span()
+        };
         let piece = if entry.is_text() {
             Piece::Text(&self.text[span])
         } else {
@@ -910,7 +950,11 @@ impl ByteLevelIncremental {
             !entry.is_absent() && !(entry.is_special() && self.skip_special_tokens),
             "step_withheld expects an active token entry"
         );
-        let bytes = self.table.bytes_at(entry);
+        let bytes = if entry.flag() == BYTES {
+            &self.table.bytes[entry.span()]
+        } else {
+            self.table.bytes_at(entry)
+        };
         let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
         if emitted {
             self.fast_limit = active_limit(self.skip_special_tokens);
