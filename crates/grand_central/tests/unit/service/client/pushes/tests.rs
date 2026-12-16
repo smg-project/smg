@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod lost;
+mod redial;
 
 const WAIT: Duration = Duration::from_secs(5);
 /// A term at the floor of a peer's session.
