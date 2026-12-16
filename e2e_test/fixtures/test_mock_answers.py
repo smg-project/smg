@@ -207,12 +207,39 @@ def test_a_character_split_over_two_ids_rides_on_the_id_that_completes_it(
 def test_a_replacement_character_in_the_answer_leaves_a_split_character_whole(
     monkeypatch, byte_model_dir
 ):
-    # A literal U+FFFD is text of its own: the split é before it still waits
-    # for the id that completes it.
+    # The split é waits for the id that completes it. A decode that ends in
+    # U+FFFD is held whether the character is incomplete or in the text, as a
+    # streaming detokenizer holds it, so the literal one, its first byte
+    # already decoding to it, rides on its last id.
     pieces, ids = _posted_pieces(monkeypatch, byte_model_dir, "caf\u00e9\ufffd")
-    assert pieces[:5] == ["c", "a", "f", "", "é"]
-    assert "".join(pieces[5:]) == "\ufffd"
+    assert pieces == ["c", "a", "f", "", "é", "", "", "\ufffd"]
     assert ids == [0, 1, 2, 3, 4, 5, 6, 7]
+
+
+def test_an_answer_a_later_id_rewrites_the_decode_of_is_refused(monkeypatch):
+    class Rewriting:
+        """A tokenizer whose decoder rewrites a lone ``a`` (a ``Replace``
+        over ``^a$``): its first id decodes to ``X``, both to ``af``."""
+
+        def encode(self, text, add_special_tokens):
+            return SimpleNamespace(ids=[1, 2])
+
+        def decode(self, ids, skip_special_tokens):
+            return {(1,): "X", (1, 2): "af"}[tuple(ids)]
+
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: pytest.fail("nothing to post"))
+    monkeypatch.setattr(answers_module, "get_model_spec", lambda model_id: {"model": "unused"})
+    monkeypatch.setattr(answers_module, "_tokenizer", lambda model_dir: Rewriting())
+    worker = Worker(model_id="twin", engine="mock", port=1, gpu_ids=[], admin_port=2)
+    answers = MockAnswers(workers=[worker])
+
+    with pytest.raises(
+        ValueError,
+        match=re.escape("decodes its first 1 ids to 'X', where the text does not begin"),
+    ):
+        answers.enqueue_with_logprobs("af")
+
+    assert answers.enqueued == 0
 
 
 @pytest.mark.parametrize(

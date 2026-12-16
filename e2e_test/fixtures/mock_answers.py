@@ -89,15 +89,17 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     tokens (the encode the mock worker does for an answer stated as text), and
     one piece of the text per id, so a text wire carries one logprob per piece.
 
-    A piece is the text an id adds to the decode of the ids before it, as an
-    engine's streaming detokenizer emits it: a sentencepiece token's leading
-    space is its own, and a WordPiece continuation joins the word before it.
-    An id that leaves a character incomplete (the decode so far is not a
-    prefix of ``text``) adds an empty piece, and the id that completes the
-    character carries it. Refused when the text has no tokens, or its ids do
-    not decode back to it (a normalizer that rewrites it, a character the
-    vocabulary drops): the text wire and the token wire would answer
-    differently.
+    A piece is the text an id adds to the decode of the ids before it, as a
+    streaming detokenizer emits it (``DecodeStream``, and the gateway's own):
+    a sentencepiece token's leading space is its own, and a WordPiece
+    continuation joins the word before it. While the decode so far has not
+    grown or ends in U+FFFD (a character not yet complete, or one the text
+    holds), an id adds an empty piece and a later one carries the text; the
+    last id carries what is left. Refused when the text has no tokens, when
+    its ids do not decode back to it (a normalizer that rewrites it, a
+    character the vocabulary drops), since the text wire and the token wire
+    would answer differently, or when a decode so far is not where the text
+    begins (a decoder that rewrites text a later id joins).
     """
     tokenizer = _tokenizer(model_dir)
     ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
@@ -114,9 +116,16 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     emitted = 0
     for end in range(1, len(ids) + 1):
         so_far: str = tokenizer.decode(ids[:end], skip_special_tokens=False)
-        if len(so_far) < emitted or not text.startswith(so_far):
+        settled = len(so_far) > emitted and not so_far.endswith("\ufffd")
+        if not settled and end < len(ids):
             pieces.append("")
             continue
+        if not text.startswith(so_far):
+            raise ValueError(
+                f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
+                "where the text does not begin; state this answer as pieces "
+                "(enqueue([...], output_ids=[...], logprobs=[...]))"
+            )
         pieces.append(so_far[emitted:])
         emitted = len(so_far)
     return ids, pieces
