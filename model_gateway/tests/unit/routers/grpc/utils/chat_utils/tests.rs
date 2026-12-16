@@ -2204,6 +2204,7 @@ fn render_with(capabilities: RendererCapabilities, request: &ChatCompletionReque
 const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_alias: false,
     thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
@@ -2214,6 +2215,7 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
 const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
     enable_thinking_alias: false,
+    thinking_alias: false,
     thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,

@@ -895,7 +895,9 @@ struct RenderedKey {
     /// The default the text gives the boolean key, where the renders set a
     /// tri-state text answer aside.
     toggle: Option<ThinkingToggle>,
-    enable_thinking_alias: bool,
+    /// The other boolean, where it switches the template too and the key
+    /// wins where both are given (see `ChatTemplateState::alias`).
+    alias: Option<ThinkingKeyName>,
     thinking_mode_words: bool,
 }
 
@@ -4653,9 +4655,12 @@ pub struct ChatTemplateState {
     /// value moves the template's render, or the text matcher's answer where
     /// the renders do not say (see `rendered_thinking_key`).
     thinking_key_name: Option<ThinkingKeyName>,
-    /// Whether the template, keyed on `thinking`, switches on `enable_thinking`
-    /// where `thinking` is not given (DeepSeek-V4.1's), as its renders show.
-    enable_thinking_alias: bool,
+    /// The other boolean switch the template follows where its key is not
+    /// given, rendering the key's own on and off prompts, as its renders show:
+    /// `enable_thinking` beside a `thinking` key (DeepSeek-V4.1's), `thinking`
+    /// beside an `enable_thinking` key that wins over it
+    /// (`enable_thinking | default(thinking)`).
+    alias: Option<ThinkingKeyName>,
     /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
     /// its renders show.
@@ -4744,7 +4749,7 @@ impl ChatTemplateState {
             content_format,
             thinking_toggle,
             thinking_key_name,
-            enable_thinking_alias: false,
+            alias: None,
             thinking_mode_words: false,
             think_in_prefill,
             prefill_opens_think_block,
@@ -4776,7 +4781,7 @@ impl ChatTemplateState {
             if tool_use.content_format != state.content_format
                 || tool_use.thinking_toggle != state.thinking_toggle
                 || tool_use.thinking_key_name != state.thinking_key_name
-                || tool_use.enable_thinking_alias != state.enable_thinking_alias
+                || tool_use.alias != state.alias
                 || tool_use.thinking_mode_words != state.thinking_mode_words
                 || tool_use.think_in_prefill != state.think_in_prefill
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
@@ -4788,8 +4793,8 @@ impl ChatTemplateState {
                     tool_use_thinking_toggle = ?tool_use.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     tool_use_thinking_key_name = ?tool_use.thinking_key_name,
-                    default_enable_thinking_alias = state.enable_thinking_alias,
-                    tool_use_enable_thinking_alias = tool_use.enable_thinking_alias,
+                    default_switch_alias = ?state.alias,
+                    tool_use_switch_alias = ?tool_use.alias,
                     default_thinking_mode_words = state.thinking_mode_words,
                     tool_use_thinking_mode_words = tool_use.thinking_mode_words,
                     default_think_in_prefill = state.think_in_prefill,
@@ -4818,8 +4823,9 @@ impl ChatTemplateState {
     ///
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
-    /// toggle, its key, whether `enable_thinking` is that key's alias and a
-    /// `thinking_mode` word decides ahead of it, the prefill's think block)
+    /// toggle, its key, the other boolean it takes as that key's alias and
+    /// whether a `thinking_mode` word decides ahead of it, the prefill's think
+    /// block)
     /// and on how a history tool call's arguments are
     /// written: those answers are read from the default template before the
     /// request's template is chosen, so a processor template that disagrees
@@ -4849,8 +4855,8 @@ impl ChatTemplateState {
                     processor_thinking_toggle = ?processor.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
                     processor_thinking_key_name = ?processor.thinking_key_name,
-                    default_enable_thinking_alias = state.enable_thinking_alias,
-                    processor_enable_thinking_alias = processor.enable_thinking_alias,
+                    default_switch_alias = ?state.alias,
+                    processor_switch_alias = ?processor.alias,
                     default_thinking_mode_words = state.thinking_mode_words,
                     processor_thinking_mode_words = processor.thinking_mode_words,
                     default_think_in_prefill = state.think_in_prefill,
@@ -4879,10 +4885,9 @@ impl ChatTemplateState {
     fn prepares_thinking_as(&self, other: &Self) -> bool {
         other.thinking_toggle == self.thinking_toggle
             && other.thinking_key_name == self.thinking_key_name
-            // The gateway reads `enable_thinking` as the switch's alias, and a
-            // `thinking_mode` word ahead of it, by the default template's
-            // answers.
-            && other.enable_thinking_alias == self.enable_thinking_alias
+            // The gateway reads the switch's alias, and a `thinking_mode` word
+            // ahead of it, by the default template's answers.
+            && other.alias == self.alias
             && other.thinking_mode_words == self.thinking_mode_words
             && other.think_in_prefill == self.think_in_prefill
             && other.prefill_opens_think_block == self.prefill_opens_think_block
@@ -4902,7 +4907,7 @@ impl ChatTemplateState {
             content_format: ChatTemplateContentFormat::default(),
             thinking_toggle: ThinkingToggle::None,
             thinking_key_name: None,
-            enable_thinking_alias: false,
+            alias: None,
             thinking_mode_words: false,
             think_in_prefill: false,
             prefill_opens_think_block: false,
@@ -5308,7 +5313,7 @@ impl ChatTemplateState {
             content_format: self.content_format,
             thinking_toggle: self.thinking_toggle,
             thinking_key_name: self.thinking_key_name,
-            enable_thinking_alias: self.enable_thinking_alias,
+            alias: self.alias,
             thinking_mode_words: self.thinking_mode_words,
             think_in_prefill: self.think_in_prefill,
             prefill_opens_think_block: self.prefill_opens_think_block,
@@ -5715,7 +5720,15 @@ impl ChatTemplateState {
     /// where `thinking` is not given, and `thinking` where both are
     /// (DeepSeek-V4.1's).
     pub(crate) fn takes_enable_thinking_alias(&self) -> bool {
-        self.enable_thinking_alias
+        self.alias == Some(ThinkingKeyName::EnableThinking)
+    }
+
+    /// Whether the template takes `thinking` as the alias of the
+    /// `enable_thinking` switch it is keyed on: its render follows `thinking`
+    /// where `enable_thinking` is not given, and `enable_thinking` where both
+    /// are (`enable_thinking | default(thinking)`).
+    pub(crate) fn takes_thinking_alias(&self) -> bool {
+        self.alias == Some(ThinkingKeyName::Thinking)
     }
 
     /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
@@ -5727,7 +5740,7 @@ impl ChatTemplateState {
     /// The thinking switch a request's kwargs set, read as the gateway reads
     /// it under this template's answers: a `thinking_mode` of `"thinking"`
     /// or `"chat"` where the template takes those words, else the boolean
-    /// under its key, else `enable_thinking` where that is the key's alias.
+    /// under its key, else the boolean under the key's alias.
     /// `None` where the kwargs set none, or the key takes words.
     fn kwargs_switch(&self, kwargs: Option<&HashMap<String, serde_json::Value>>) -> Option<bool> {
         let kwargs = kwargs?;
@@ -5741,11 +5754,9 @@ impl ChatTemplateState {
             })
             .flatten();
         words.or_else(|| match self.thinking_key_name? {
-            ThinkingKeyName::Thinking => boolean("thinking").or_else(|| {
-                self.enable_thinking_alias
-                    .then(|| boolean("enable_thinking"))?
-            }),
-            ThinkingKeyName::EnableThinking => boolean("enable_thinking"),
+            key @ (ThinkingKeyName::Thinking | ThinkingKeyName::EnableThinking) => {
+                boolean(key.as_kwarg()).or_else(|| boolean(self.alias?.as_kwarg()))
+            }
             ThinkingKeyName::ReasoningEffort | ThinkingKeyName::ThinkingMode => None,
         })
     }
@@ -5888,8 +5899,12 @@ impl ChatTemplateState {
     ///
     /// - A boolean switches the template where its on and off renders
     ///   differ. One that alone switches it is the key; where both do, the
-    ///   key is the one whose value a render with both given follows, and
-    ///   `enable_thinking` is the alias of a `thinking` key.
+    ///   key is the one whose value a render with both given follows. The
+    ///   other is its alias, read where the key is not given, in either order
+    ///   (`enable_thinking` beside DeepSeek-V4.1's `thinking`, `thinking` beside
+    ///   the `enable_thinking` of `enable_thinking | default(thinking)`), where
+    ///   it renders the key's own on and off prompts: the gateway renders a
+    ///   request that sends the alias alone with the key set to its value.
     /// - A tri-state text answer (`thinking_mode`) stands where
     ///   `"enabled"` and `"disabled"` render apart, or no boolean switches;
     ///   otherwise the boolean is the key (DeepSeek-V4.1's templates refuse
@@ -5942,9 +5957,9 @@ impl ChatTemplateState {
                 return None;
             }
         }
-        let alias = enable_thinking.is_some();
-        let (key, (on, off)) = match (thinking, enable_thinking) {
+        let (key, alias, (on, off)) = match (thinking, enable_thinking) {
             (Some(by_thinking), Some(by_enable)) => {
+                let renders_alike = by_thinking == by_enable;
                 let both = |thinking: bool| {
                     render(&[
                         ("thinking", thinking.into()),
@@ -5955,17 +5970,25 @@ impl ChatTemplateState {
                 if on_off.as_ref() == Some(&by_thinking.0)
                     && off_on.as_ref() == Some(&by_thinking.1)
                 {
-                    (ThinkingKeyName::Thinking, by_thinking)
+                    (
+                        ThinkingKeyName::Thinking,
+                        renders_alike.then_some(ThinkingKeyName::EnableThinking),
+                        by_thinking,
+                    )
                 } else if on_off.as_ref() == Some(&by_enable.1)
                     && off_on.as_ref() == Some(&by_enable.0)
                 {
-                    (ThinkingKeyName::EnableThinking, by_enable)
+                    (
+                        ThinkingKeyName::EnableThinking,
+                        renders_alike.then_some(ThinkingKeyName::Thinking),
+                        by_enable,
+                    )
                 } else {
                     return None;
                 }
             }
-            (Some(by_thinking), None) => (ThinkingKeyName::Thinking, by_thinking),
-            (None, Some(by_enable)) => (ThinkingKeyName::EnableThinking, by_enable),
+            (Some(by_thinking), None) => (ThinkingKeyName::Thinking, None, by_thinking),
+            (None, Some(by_enable)) => (ThinkingKeyName::EnableThinking, None, by_enable),
             (None, None) => return None,
         };
         let name = key.as_kwarg();
@@ -5979,7 +6002,7 @@ impl ChatTemplateState {
                 ThinkingToggle::None => ThinkingToggle::DefaultOn,
                 toggle => toggle,
             }),
-            enable_thinking_alias: key == ThinkingKeyName::Thinking && alias,
+            alias,
             thinking_mode_words,
         })
     }
@@ -5991,14 +6014,14 @@ impl ChatTemplateState {
     /// see [`Self::rendered_thinking_key`]).
     fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
-        self.enable_thinking_alias = false;
+        self.alias = None;
         self.thinking_mode_words = false;
         if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
             self.thinking_key_name = Some(rendered.key);
             if let Some(toggle) = rendered.toggle {
                 self.thinking_toggle = toggle;
             }
-            self.enable_thinking_alias = rendered.enable_thinking_alias;
+            self.alias = rendered.alias;
             self.thinking_mode_words = rendered.thinking_mode_words;
         }
         if let Some(default) = self.rendered_thinking_default() {

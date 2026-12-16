@@ -356,6 +356,7 @@ fn v41_like() -> llm_tokenizer::MockTokenizer {
         .with_renderer_capabilities(llm_tokenizer::traits::RendererCapabilities {
             media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
             enable_thinking_alias: true,
+            thinking_alias: false,
             thinking_mode_words: false,
             native_assistant_continuation: true,
             raw_tool_call_arguments: true,
@@ -1240,6 +1241,73 @@ fn a_tool_use_template_renders_the_switch_the_parser_is_armed_from() {
         "{prompt}"
     );
     assert!(prompt.ends_with("<A></think>"), "{prompt}");
+}
+
+/// A template keyed on `enable_thinking` that follows `thinking` where its
+/// key is not given (`enable_thinking | default(thinking)`): a request that
+/// sends `thinking: false` alone renders no `<think>`, and the parser starts
+/// outside reasoning; `thinking: true`, `enable_thinking` and no switch keep
+/// the prompt and the parser together as well.
+#[test]
+fn a_thinking_alias_beside_an_enable_thinking_key_arms_the_parser_as_the_prompt_renders() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let template = "{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}\
+        {%- set thinking = thinking | default(true) -%}\
+        {%- if add_generation_prompt -%}<A>\
+        {%- if enable_thinking | default(thinking) -%}<think>{%- endif -%}{%- endif -%}";
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"q":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({ "chat_template": template }).to_string(),
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+
+    for (kwargs, opens) in [
+        (serde_json::json!({"thinking": false}), false),
+        (serde_json::json!({"thinking": true}), true),
+        (serde_json::json!({"enable_thinking": false}), false),
+        (
+            serde_json::json!({"thinking": true, "enable_thinking": false}),
+            false,
+        ),
+        (serde_json::json!({}), true),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+            "chat_template_kwargs": kwargs,
+        }))
+        .expect("chat request");
+        let processed = process_chat_messages(&request, &tokenizer, None).expect("render");
+        assert_eq!(
+            processed.text.ends_with("<A><think>"),
+            opens,
+            "{kwargs}: {}",
+            processed.text
+        );
+        assert_eq!(
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                processed.generation_prompt,
+                processed.continued_final_message,
+                &tokenizer,
+            ),
+            opens,
+            "{kwargs}: the parser starts {} reasoning, as the prompt {} <think>",
+            if opens { "in" } else { "outside" },
+            if opens { "opens" } else { "does not open" }
+        );
+    }
 }
 
 /// A K3 directory with a byte-complete stub vocabulary (every byte one

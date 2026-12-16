@@ -137,6 +137,10 @@ pub struct RendererCapabilities {
     pub media_handling: MediaHandling,
     /// The renderer reads `enable_thinking` as an alias of its thinking key.
     pub enable_thinking_alias: bool,
+    /// The renderer reads `thinking` as an alias of its `enable_thinking`
+    /// key: a template that follows `thinking` where `enable_thinking` is not
+    /// given (`enable_thinking | default(thinking)`).
+    pub thinking_alias: bool,
     /// The renderer takes a `thinking_mode` of `"thinking"` or `"chat"` ahead
     /// of its thinking key (DeepSeek-V4.1's chat templates).
     pub thinking_mode_words: bool,
