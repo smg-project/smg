@@ -882,7 +882,9 @@ impl Withheld {
                         // re-validate completed characters.
                         #[cfg(test)]
                         count_validated(rest.len());
-                        if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
+                        if valid != 0
+                            && (self.checked != 0 || valid >= REREAD_PREFIX || had_pending())
+                        {
                             self.checked += valid;
                             self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
                         }
@@ -1083,7 +1085,7 @@ impl ByteLevelIncremental {
             &mut self.pending,
             &mut self.reported,
             self.fed,
-            &self.fast_limit,
+            || self.fast_limit == 0,
             bytes,
             out,
         );
@@ -1173,12 +1175,12 @@ fn withhold_into(
     pending: &mut Withheld,
     reported: &mut bool,
     fed: usize,
-    fast_limit: &u8,
+    had_pending: impl FnOnce() -> bool,
     bytes: &[u8],
     out: &mut String,
 ) -> bool {
     pending.bytes.extend_from_slice(bytes);
-    match pending.settled_str(|| *fast_limit == 0) {
+    match pending.settled_str(had_pending) {
         Settled::Pending => return false,
         Settled::Valid(settled) => {
             out.push_str(settled);
