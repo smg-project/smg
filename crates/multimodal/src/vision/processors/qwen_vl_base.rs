@@ -2006,10 +2006,11 @@ impl QwenVLProcessorBase {
             )));
         }
         // Patch-14 temporal-2 bfloat16 planes (392 B, non-512 B stride) fuse
-        // both temporal copies in one pass; other patch sizes (including 512 B
-        // patch-16 planes, where dual writes hit L1D bank conflicts) and wire
-        // dtypes stay on the base band writer.
-        if patch_size == 14 && temporal_patch_size == 2 && writer.has_bf16_affine_twin() {
+        // both temporal copies in one pass up to
+        // `WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`; larger wires, other
+        // patch sizes (including 512 B patch-16 planes, where dual writes hit
+        // L1D bank conflicts), and other wire dtypes stay on the base writer.
+        if writer.uses_bf16_affine_twin(patch_size, temporal_patch_size, output.len()) {
             Self::patchify_image_rgb_wire_twin14(
                 raw,
                 width,
@@ -2062,6 +2063,8 @@ impl QwenVLProcessorBase {
         output: &mut [u8],
         writer: &WireWriter,
     ) {
+        #[cfg(test)]
+        twin14_probe::record();
         dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
             Self::patchify_image_rgb_wire_block_band::<SplitShortRows, true>(
                 raw,
@@ -3978,5 +3981,83 @@ mod layout_tests {
                 .unwrap()
                 .is_err());
         }
+    }
+
+    /// Pins [`WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`]: an image strictly
+    /// under the bound (`1344x1036`, `16,708,608 B`) takes the fused twin road,
+    /// while one strictly over it (`1568x896`, `16,859,136 B`) stays on the
+    /// streaming base road; both write bit-identical bytes into dirty (`0xA5`)
+    /// buffers.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
+        let p14 = QwenVLProcessorBase::new(QwenVLConfig {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            min_pixels: 1,
+            max_pixels: 16_777_216,
+            mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+            std: [0.268_629_54, 0.261_302_58, 0.275_777_11],
+            ..create_test_config()
+        });
+        let writer = WireWriter::new(&p14.transforms.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        assert_eq!(
+            writer.uses_bf16_affine_twin(14, 2, WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES),
+            has_twin
+        );
+        assert!(!writer.uses_bf16_affine_twin(
+            14,
+            2,
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES + 1
+        ));
+
+        for (w, h, expect_twin) in [
+            (1344usize, 1036usize, has_twin),
+            (1568usize, 896usize, false),
+        ] {
+            let image = hashed(w, h);
+            let (grid_h, grid_w) = (h / 14, w / 14);
+            let len = w * h * 12;
+            assert_eq!(
+                len <= WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+                w == 1344,
+                "{w}x{h} wire={len}"
+            );
+            let want = p14
+                .preprocess(&[&image])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(want.len(), len);
+            let before = twin14_probe::count();
+            let mut dirty = vec![0xA5u8; len];
+            p14.patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                .unwrap();
+            let calls = twin14_probe::count() - before;
+            assert_eq!(
+                calls,
+                usize::from(expect_twin),
+                "road mismatch for {w}x{h} (wire={len})"
+            );
+            assert_eq!(dirty, want, "bytes mismatch for {w}x{h}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod twin14_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn count() -> usize {
+        CALLS.with(Cell::get)
     }
 }

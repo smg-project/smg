@@ -673,6 +673,23 @@ fn write_image_wire(
     write_image_wire_in_bands(rgb, geometry, params, writer, band, tasks)
 }
 
+#[cfg(test)]
+mod twin14_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn count() -> usize {
+        CALLS.with(Cell::get)
+    }
+}
+
 /// [`write_image_wire`] in `tasks` bands, every band through the one split
 /// of whole sub-patches that [`splits_short_rows`] chooses here, once an
 /// image, from the config's patch.
@@ -684,7 +701,7 @@ fn write_image_wire_in_bands(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    if params.patch == 14 && params.temporal == 2 && writer.has_bf16_affine_twin() {
+    if writer.uses_bf16_affine_twin(params.patch, params.temporal, band.len()) {
         write_image_wire_in_bands_twin14(rgb, geometry, params, writer, band, tasks)
     } else if splits_short_rows(params.patch) {
         write_image_wire_in_bands_short_rows(rgb, geometry, params, writer, band, tasks)
@@ -705,6 +722,8 @@ fn write_image_wire_in_bands_twin14(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
+    #[cfg(test)]
+    twin14_probe::record();
     write_image_wire_in_bands_of::<true, _>(
         rgb,
         geometry,
@@ -2977,6 +2996,57 @@ mod tests {
                 .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
                 .unwrap()
                 .is_err());
+        }
+    }
+
+    /// Pins [`WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`]: an image strictly
+    /// under the bound (`1344x1036`, `16,708,608 B`) takes the fused twin road,
+    /// while one strictly over it (`1568x896`, `16,859,136 B`) stays on the
+    /// streaming base road; both write bit-identical bytes into dirty (`0xA5`)
+    /// buffers.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":16777216}"#,
+        )
+        .unwrap();
+        let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        assert_eq!(
+            writer.uses_bf16_affine_twin(14, 2, WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES),
+            has_twin
+        );
+        assert!(!writer.uses_bf16_affine_twin(
+            14,
+            2,
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES + 1
+        ));
+
+        for (w, h, expect_twin) in [(1344u32, 1036u32, has_twin), (1568u32, 896u32, false)] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w * 7 + h);
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            assert_eq!(
+                len <= WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+                w == 1344,
+                "{w}x{h} wire={len}"
+            );
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let mut baseline = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<true>(rgb, geometry, params, &writer, &mut baseline, 1)
+                .unwrap();
+            let before = twin14_probe::count();
+            let mut dirty = vec![0xA5u8; len];
+            write_image_wire_in_bands(rgb, geometry, params, &writer, &mut dirty, 1).unwrap();
+            let calls = twin14_probe::count() - before;
+            assert_eq!(
+                calls,
+                usize::from(expect_twin),
+                "road mismatch for {w}x{h} (wire={len})"
+            );
+            assert_eq!(dirty, baseline, "bytes mismatch for {w}x{h}");
         }
     }
 }

@@ -239,6 +239,20 @@ impl WireWriter {
         }
     }
 
+    /// Maximum per-image wire byte size for the fused patch-14 temporal-2
+    /// `bfloat16` twin writer (`16 MiB`).
+    ///
+    /// Core-pinned 9-pair wall-time sweeps on a 32 MiB/CCX L3 host
+    /// (`glm53_flash` and `qwen_vl`, 1..=48 MiB wires plus 4K) show the twin
+    /// writer winning by 6.8..12.7% through 32 MiB (still winning by >1%
+    /// beyond the copy control at 32 MiB: -9.49% / -10.47%) and losing its
+    /// win by 48 MiB (-1.23%, control +1.17%) and at 4K (+0.74..+4.8%) once
+    /// dual unaligned 392 B-strided write streams spill L3. Halving the
+    /// largest winning size (32 MiB) places the bound well inside the winning
+    /// side at 16 MiB so small and 1K images take the fused road while large
+    /// images stay on the streaming copy path.
+    pub(crate) const BF16_AFFINE_TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+
     /// Whether [`Self::write_run_twin`] takes the fused two-copy `bfloat16`
     /// affine vector writer instead of writing once and copying.
     #[inline]
@@ -264,6 +278,21 @@ impl WireWriter {
         {
             false
         }
+    }
+
+    /// Whether one image's wire (`patch`, `temporal`, `wire_bytes`) takes the
+    /// fused patch-14 temporal-2 `bfloat16` twin road.
+    #[inline]
+    pub(crate) fn uses_bf16_affine_twin(
+        &self,
+        patch: usize,
+        temporal: usize,
+        wire_bytes: usize,
+    ) -> bool {
+        patch == 14
+            && temporal == 2
+            && wire_bytes <= Self::BF16_AFFINE_TWIN_MAX_WIRE_BYTES
+            && self.has_bf16_affine_twin()
     }
 
     /// Writes one channel's run into two identical temporal destinations
