@@ -1507,8 +1507,9 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
 
 /// The DeepSeek V4 and V4.1 renderers write the request's response format
 /// (the gateway's `response_format` kwarg) as the encoder's
-/// `## Response Format:` block on the system message that carries the tools,
-/// after them. The prompts compared whole (thinking off) are DeepSeek's API's
+/// `## Response Format:` block after the tools on the system message that
+/// carries them, or, without tools, on a system message at the very start
+/// (V4 puts both there in any case). The prompts compared whole (thinking off) are DeepSeek's API's
 /// for these requests (deepseek-recipe 0.2.3, whose prompt token counts the
 /// live API matched); the other checks pin where the block goes.
 /// V4 writes nothing for a `json_object`, for which the API writes a sentence
