@@ -256,13 +256,62 @@ def resolve_server_args(server_args: Any) -> None:
         resolve_once()
 
 
-def declare_server_args(server_args: Any, source: str, **fields: Any) -> bool:
-    """Record resolved overrides on SGLang's sealed ``ServerArgs`` when installed."""
+_OVERRIDES_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.arg_groups",
+        "sglang.srt.arg_groups.overrides",
+    }
+)
+_RUNTIME_CONTEXT_MODULES = frozenset(
+    {
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.runtime_context",
+    }
+)
+
+
+def _is_published(server_args: Any) -> bool:
+    """Return whether ``server_args`` is already published in SGLang's runtime context."""
     try:
-        from sglang.srt.arg_groups.overrides import declare_resolution
-    except ImportError:
+        module = importlib.import_module("sglang.srt.runtime_context")
+    except ModuleNotFoundError as exc:
+        if exc.name in _RUNTIME_CONTEXT_MODULES:
+            return False
+        raise
+    get_context = getattr(module, "get_context", None)
+    if get_context is None:
         return False
-    declare_resolution(server_args, source, **fields)
+    try:
+        return get_context().server_args is server_args
+    except ValueError:
+        return False
+
+
+def declare_server_args(server_args: Any, source: str, **fields: Any) -> bool:
+    """Record resolved overrides on SGLang's sealed ``ServerArgs`` when installed.
+
+    Returns ``False`` when the override API is absent (older SGLang releases)
+    or ``server_args`` is already published; errors from an installed resolver
+    propagate.
+    """
+    try:
+        module = importlib.import_module("sglang.srt.arg_groups.overrides")
+    except ModuleNotFoundError as exc:
+        if exc.name in _OVERRIDES_MODULES:
+            return False
+        raise
+    declare_resolution = getattr(module, "declare_resolution", None)
+    if declare_resolution is None:
+        return False
+    try:
+        declare_resolution(server_args, source, **fields)
+    except ValueError:
+        if _is_published(server_args):
+            return False
+        raise
     return True
 
 

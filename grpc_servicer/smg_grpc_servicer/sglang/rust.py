@@ -854,14 +854,14 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
     )
 
 
-def _set_kv_events_config(server_args: Any, config: str) -> None:
+def _set_kv_events_config(server_args: Any, config: str) -> bool:
     try:
         server_args.kv_events_config = config
+        return True
     except AttributeError:
-        if not getattr(server_args, "_resolution_finished", False) or not declare_server_args(
-            server_args, "smg_grpc_servicer.sglang", kv_events_config=config
-        ):
-            raise
+        if not getattr(server_args, "_resolution_finished", False):
+            return False
+    return declare_server_args(server_args, "smg_grpc_servicer.sglang", kv_events_config=config)
 
 
 def default_kv_events_config(
@@ -878,9 +878,9 @@ def default_kv_events_config(
     scheduler (each publishes at the port after its predecessor's), clear of
     the gRPC port and of ``exclude``, applied to the server args before the
     facts and the schedulers are built from them. When ``skip_multinode`` is
-    set (the Rust servicer path), multi-node DP launches leave automatic
-    publishing off unless ``--kv-events-config`` is passed explicitly because
-    remote nodes cannot see a port probed on the leader."""
+    set, multi-node DP launches leave automatic publishing off unless
+    ``--kv-events-config`` is passed explicitly because remote nodes cannot
+    see a port probed on the leader."""
     resolved = resolved_server_args(server_args)
     given = getattr(resolved, "kv_events_config", None)
     if given is not None and given != "":
