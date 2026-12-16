@@ -1831,6 +1831,11 @@ pub struct SchedulerLoadSnapshot {
     /// `regular`, `prefill`, `decode`, or `encode`. Set alongside `worker`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_type: Option<String>,
+    /// The servicer filled this row before the rank reported its first snapshot.
+    /// A legacy response without a marker keeps its original row count.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub is_placeholder: bool,
     pub dp_rank: i32,
     pub num_running_reqs: i32,
     pub num_waiting_reqs: i32,
@@ -2260,7 +2265,7 @@ impl WorkerLoadResponse {
     /// `None` when rank coverage is unverified (`dp_rank_count_unverified`),
     /// `dp_rank_count` is non-positive, row count differs from `dp_rank_count`,
     /// the report is a nested-gateway fleet rollup (`!ranks_are_dp_ranks()`),
-    /// or any `dp_rank` is negative or duplicated.
+    /// any row is a placeholder, or any `dp_rank` is negative or duplicated.
     pub fn verified_dp_rank_count(&self) -> Option<u32> {
         if self.dp_rank_count_unverified
             || self.dp_rank_count <= 0
@@ -2270,7 +2275,12 @@ impl WorkerLoadResponse {
             return None;
         }
         let expected = usize::try_from(self.dp_rank_count).ok()?;
-        if self.loads.len() != expected || self.loads.iter().any(|load| load.dp_rank < 0) {
+        if self.loads.len() != expected
+            || self
+                .loads
+                .iter()
+                .any(|load| load.dp_rank < 0 || load.is_placeholder)
+        {
             return None;
         }
         let sorted_unique = self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank);

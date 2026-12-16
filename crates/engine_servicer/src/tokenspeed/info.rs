@@ -281,6 +281,7 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     ts::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -312,6 +313,7 @@ fn reported_entry(
 fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     ts::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,

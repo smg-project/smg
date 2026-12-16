@@ -313,6 +313,7 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     sg::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -334,6 +335,7 @@ fn reported_entry(
 fn unreported_entry(state: &State, dp_rank: i32, max_total_num_tokens: i32) -> sg::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     sg::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
         max_running_requests: state.rank_window(dp_rank),
         max_total_num_tokens,

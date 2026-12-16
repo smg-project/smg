@@ -3362,6 +3362,8 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     assert_eq!(answer.dp_rank_count, 2);
     let ranks: Vec<i32> = answer.loads.iter().map(|load| load.dp_rank).collect();
     assert_eq!(ranks, [0, 1], "rank 0 is listed before its first step");
+    assert!(answer.loads[0].is_placeholder);
+    assert!(!answer.loads[1].is_placeholder);
     // Pinned polls distinguish a reported rank from an unreported placeholder.
     let pinned_reported = h
         .client
