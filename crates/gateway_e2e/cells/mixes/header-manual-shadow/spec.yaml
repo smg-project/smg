@@ -1,0 +1,23 @@
+# A request carrying `x-pin: b` meets the binding that labels it with the
+# context only `b` serves, under a manual profile that places it there. A
+# round-robin shadow, twin, decides beside it and is only counted. Every other
+# request takes the round-robin profile live.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=32768]
+profiles:
+  by-rule:
+    filter: [healthy]
+    pick: manual
+  turns:
+    pick: round-robin
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: by-rule
+    shadow: twin
+  - match: { model: "*" }
+    profile: turns

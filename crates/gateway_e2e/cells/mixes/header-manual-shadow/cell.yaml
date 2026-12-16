@@ -1,0 +1,35 @@
+shows: A header binding to a manual profile places a burst on the labelled worker alone, and its round-robin shadow, held to the same label, agrees on every pick.
+
+workers:
+  # Each serves its own context length: the label the binding pins `x-pin` by.
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: pinned, count: 8, at_once: true, headers: { x-pin: b } }
+  - send: { as: unpinned, count: 4 }
+
+expect:
+  - answers:
+      of: pinned
+      status: 200
+      worker: { b: 8 }
+  - answers:
+      of: unpinned
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+  # The shadow's picks reach no worker.
+  - received: { a: 2, b: 10 }
+  # The shadow decides over the binding's labelled workers too, so its
+  # turns meet `b` alone. Over both workers, half would name `a`.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 8
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 0

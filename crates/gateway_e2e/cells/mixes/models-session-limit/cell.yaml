@@ -1,0 +1,77 @@
+shows: While one model's admission holds and refuses at its load limit, the other model's key keeps one worker, and the held model's keys enter no session table.
+
+workers:
+  # One decode pass every 250 ms: a request of 16 output tokens runs 4 seconds.
+  - name: code
+    args: [--model, code-model, --engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: chat-1
+  - name: chat-2
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - send:
+      as: running
+      open: true
+      headers: { x-session-id: code-1 }
+      body: { model: code-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # A session key does not pass the code model's hold: its binding has no
+  # sessions rule to read it.
+  - send:
+      as: queued
+      open: true
+      held: true
+      headers: { x-session-id: code-1 }
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - send:
+      as: refused
+      headers: { x-session-id: code-1 }
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # Round-robin alone would alternate the key's six.
+  - send: { as: kept, count: 6, headers: { x-session-id: talk-1 } }
+  - send: { as: turns, count: 4 }
+  # `running` runs 4 seconds: the gate still holds `queued` after the chats.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # The chat key alone is in the table: a code key there would read 2.
+  - until:
+      metric: { name: smg_manual_policy_cache_entries, is: 1 }
+  # `queued` is placed once `running` ends.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: refused
+      status: 429
+      code: policy_hold_full
+  - answers:
+      of: kept
+      status: 200
+      one_worker: true
+  - answers:
+      of: turns
+      status: 200
+      worker: { chat-1: 2, chat-2: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: full }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
