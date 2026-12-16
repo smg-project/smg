@@ -2158,34 +2158,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Project the same coverage as observe_poll before discarding
         // any push. An unprofiled listing can confirm a new member while
         // keeping a wider push floor, but not if historical IDs contradict it.
-        let omitted = rank_mask(&file.report) & !width.mask;
-        let mut projected = anchor.coverage;
-        projected.observe(
-            &width,
-            width.mask,
-            width.complete || (can_remap && omitted != 0),
-            true,
-        );
-        let confirming = !stale
-            && polled_verified.is_some_and(|n| projected.observed.count_ones() as usize <= n)
-            && (width.complete || can_remap || omitted == 0);
-        let remapped = confirming && anchor.confirmed_mask & !width.mask != 0;
-        let added = if confirming {
-            anchor.additions(width.mask)
-        } else {
-            0
-        };
-        let listed = load.loads.len();
-        let mut pushed = 0;
-        let mut excluded = false;
-        // A versioned writer must not count the same pushes twice. Keep
-        // the previous decision across pruning so we can detect a change.
-        let thresholds = file.pusher.metadata().overload;
-        let prior_verdict = (version.is_some() && !stale && thresholds.is_enabled())
-            .then(|| thresholds.is_overloaded(&file.for_verdict(&file.report, version)));
-        let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
-        file.retain_rows(|row, sample| {
-            let rank = &row.dp_rank;
+        let status = |rank: &i32, sample: &RankSample| {
             let (newer, leaving) = match host {
                 Some(host) => {
                     let leaves = host.leaving.contains(rank);
@@ -2197,22 +2170,73 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
+            let newer =
+                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked));
+            (newer, leaving)
+        };
+        let replaces_member = anchor.confirmed_mask & !width.mask != 0;
+        let obsolete_omission = |rank: i32, sample: &RankSample| {
+            sample
+                .pushed_sample_at
+                .is_some_and(|at| anchor.retired(rank, at) || (replaces_member && at < asked))
+                && sample.last_pushed_at.is_none_or(|at| at < asked)
+        };
+        let omitted = rank_mask(&file.report) & !width.mask;
+        let mut projected = anchor.coverage;
+        projected.observe(
+            &width,
+            width.mask,
+            width.complete || (can_remap && omitted != 0),
+            true,
+        );
+        let confirming = !stale
+            && polled_verified.is_some_and(|n| projected.observed.count_ones() as usize <= n)
+            && (width.complete || can_remap || omitted == 0);
+        // A racing omission can prevent the poll from confirming its
+        // own membership. Decide before replacing any listed readings.
+        let confirming = confirming
+            && (omitted == 0
+                || !file
+                    .report
+                    .loads
+                    .iter()
+                    .zip(&file.samples)
+                    .any(|(row, sample)| {
+                        if omitted & rank_bit(row.dp_rank) == 0
+                            || obsolete_omission(row.dp_rank, sample)
+                        {
+                            return false;
+                        }
+                        let (newer, leaving) = status(&row.dp_rank, sample);
+                        sample.keeps_rank(version, newer)
+                            || (!leaving && (sample.unpublished || !can_remap))
+                    }));
+        let remapped = confirming && replaces_member;
+        let added = if confirming {
+            anchor.additions(width.mask)
+        } else {
+            0
+        };
+        let listed = load.loads.len();
+        let mut pushed = 0;
+        let mut excluded = false;
+        // A versioned writer must not count the same pushes twice. Keep
+        // the previous decision across pruning so we can detect a change.
+        let thresholds = file.pusher.metadata().overload;
+        let prior_verdict = (version.is_some() && !stale && thresholds.is_enabled()).then(|| {
+            classic_sink::overload_vote(thresholds, &file.for_verdict(&file.report, version))
+        });
+        let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
+        file.retain_rows(|row, sample| {
+            let rank = &row.dp_rank;
+            let (newer, leaving) = status(rank, sample);
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             // A delayed receipt cannot add a retired rank back into a
             // verified listing. A newer push can still contradict the poll.
-            if slot.is_none()
-                && confirming
-                && sample
-                    .pushed_sample_at
-                    .is_some_and(|at| anchor.retired(*rank, at) || (remapped && at < asked))
-                && sample.last_pushed_at.is_none_or(|at| at < asked)
-            {
+            if slot.is_none() && confirming && obsolete_omission(*rank, sample) {
                 return false;
             }
-            // A receipt can race the poll even though the reading belongs
-            // to the old set. Prefer a current poll row when it has one.
-            let newer =
-                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked));
+            // Prefer a current poll row over an older membership's reading.
             let obsolete = !stale
                 && slot.is_some_and(|i| {
                     (row.is_placeholder && !load.loads[i].is_placeholder)
@@ -2330,7 +2354,8 @@ impl<G: Generation> WorkerMonitor<G> {
             (retired_voter || departed)
                 && pushed == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
-                    before != thresholds.is_overloaded(&file.for_verdict(load, version))
+                    before
+                        != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
                 })
         };
         file.refresh_rank_count();
