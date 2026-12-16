@@ -1,19 +1,13 @@
-//! A request that states no key of its place's sessions rule, under a
-//! profile whose place one pick of its picker decides: the rule places no
-//! such request, so the profile's own pick decides it where its maker says
-//! it states none.
+//! For one-pick profiles under a sessions rule, the shortcut needs an explicit answer of no key.
 
 use super::{
     no_key::{answered_to, decided_for, engine_of, placing, Says},
     *,
 };
 
-/// The decisions a case asks of one list. A draw over eight workers
-/// leaves one of them unpicked in 64 decisions once in about 640 runs,
-/// and in 256 once in about 1e14.
+/// With eight workers, about one run in 640 misses a worker in 64 draws, versus one in 1e14 at 256.
 const ROUNDS: u32 = 256;
 
-/// The four assignments a rule states.
 const ASSIGNMENTS: [Assignment; 4] = [
     Assignment::Delegate,
     Assignment::Random,
@@ -21,9 +15,7 @@ const ASSIGNMENTS: [Assignment; 4] = [
     Assignment::MinGroup,
 ];
 
-/// `preset`'s profile under the stock sessions rule with `assignment`, and
-/// the rule's word of what it places. A gateway's routing settings write
-/// such a rule for its sticky override, by `delegate` and `untold`.
+/// The gateway's sticky override uses `Delegate` and `Untold`.
 fn ruled(preset: &str, assignment: Assignment, rule_placed: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
@@ -37,12 +29,6 @@ fn ruled(preset: &str, assignment: Assignment, rule_placed: RulePlaced) -> Polic
     document
 }
 
-/// Under a sessions rule a request whose maker says it states no key is
-/// decided by one pick of its profile's own picker: the place of a worker
-/// of the list, with no request made and the maker asked once a decision.
-/// So under each assignment a rule states, and under either word of what
-/// the rule places. Round robin takes the list's turns in order, `random`
-/// draws every worker over a run, and `passthrough` takes the first.
 #[test]
 fn a_request_with_no_key_under_a_rule_is_its_profiles_one_pick_with_none_made() {
     for preset in ["round_robin", "random", "passthrough"] {
@@ -84,16 +70,8 @@ fn a_request_with_no_key_under_a_rule_is_its_profiles_one_pick_with_none_made() 
     }
 }
 
-/// The list's one rotation. Under round robin and a rule that leaves a
-/// new key to the profile (`delegate`), a request with no key and a
-/// request with a new key, in turn, take the list's workers in one order:
-/// each takes the list's next turn, as one policy's one counter hands
-/// them out in a gateway's own selection. The first is answered a place
-/// by one pick and the second is made and decided whole, and both turn
-/// the list's own counter. Held at 3 workers, at 8 and at 64: under the
-/// floor of a draw and over it. The order is held at every size ahead of
-/// the count of places by one pick: the order stands with every request
-/// decided whole too.
+/// As in gateway selection, both paths must share the list's round-robin counter under `Delegate`.
+/// Check order independently of shortcut use on both sides of the draw threshold.
 #[test]
 fn a_request_with_no_key_and_a_new_key_take_turns_of_one_rotation() {
     let sizes = [3_usize, 8, 64];
@@ -134,11 +112,7 @@ fn a_request_with_no_key_and_a_new_key_take_turns_of_one_rotation() {
     );
 }
 
-/// A request that states a key is its rule's, whatever its maker says of
-/// it: the maker that says so is asked once and its request is made, and
-/// each decision reads as the same key's does from a maker that does not
-/// say, on an engine of its own. The key's first request is placed by its
-/// profile and its next ones follow the pin.
+/// With `Delegate`, announcing a key must not change its initial placement or later pin.
 #[test]
 fn a_request_that_states_a_key_under_such_a_rule_stays_its_rules() {
     for preset in ["round_robin", "random"] {
@@ -169,10 +143,7 @@ fn a_request_that_states_a_key_under_such_a_rule_stays_its_rules() {
     }
 }
 
-/// A maker written before the word exists does not say whether its request
-/// states a key: its request may state one. It is made and decided whole,
-/// by its profile, as before: a pick the stages placed, with no session's
-/// verdict.
+/// A silent maker may supply a key.
 #[test]
 fn a_maker_that_does_not_say_is_made_and_decided_whole() {
     let engine = engine_of(&ruled(
@@ -191,9 +162,6 @@ fn a_maker_that_does_not_say_is_made_and_decided_whole() {
     }
 }
 
-/// Over a list no worker of which is ready the pick keeps nobody: each
-/// request is asked its word once, made once and left to the whole pass,
-/// which answers it as it answers a maker that does not say.
 #[test]
 fn a_list_with_nobody_ready_under_a_rule_takes_the_whole_pass() {
     let document = ruled("round_robin", Assignment::Delegate, RulePlaced::Untold);
@@ -213,9 +181,7 @@ fn a_list_with_nobody_ready_under_a_rule_takes_the_whole_pass() {
     );
 }
 
-/// What asks more of a request with no key keeps the maker unasked and
-/// the request made: a shadow beside the rule, and a profile whose stages
-/// ask more than one pick.
+/// A shadow or stages needing more than one pick require building even an unkeyed request.
 #[test]
 fn no_ruled_place_that_asks_more_asks_the_maker() {
     let delegate = Assignment::Delegate;
@@ -250,11 +216,7 @@ fn no_ruled_place_that_asks_more_asks_the_maker() {
     }
 }
 
-/// A request with no key is never its rule's: where a stage of the
-/// document takes a lease's words, the short road's pick is noted and
-/// takes its lease, one that states no session, and the stages hear its
-/// words as they hear the whole pass's. The document holds a second place
-/// whose picker takes a lease's words.
+/// Even a picker on another binding can require lease events. The unkeyed pick carries no session.
 #[test]
 fn a_request_with_no_key_under_a_rule_is_told_to_the_stages() {
     for rule_placed in [RulePlaced::Told, RulePlaced::Untold] {

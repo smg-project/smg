@@ -1,11 +1,5 @@
-//! mTLS (Mutual TLS) integration tests
-//!
-//! Tests for TLS and mTLS communication between router and workers.
-//! Covers:
-//! - Successful mTLS communication with client certificates
-//! - TLS failure without client certificate when required
-//! - TLS-only mode (server authentication only)
-//! - TLS failure without CA certificate
+//! Clients need the test CA to verify the worker. Only the mTLS worker also requires a
+//! client certificate, which it verifies against the same CA.
 
 use std::time::Duration;
 
@@ -20,7 +14,6 @@ use crate::common::{
     tls_mock_worker::{TlsMockWorker, TlsMockWorkerConfig},
 };
 
-// Ensure crypto provider is installed
 fn ensure_crypto_provider() {
     use std::sync::Once;
 
@@ -31,13 +24,11 @@ fn ensure_crypto_provider() {
     });
 }
 
-/// Helper to create a TLS-enabled reqwest client with client certificates
 fn create_mtls_client(
     test_certs: &TestCertificates,
 ) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
     ensure_crypto_provider();
 
-    // Read CA certificate
     let ca_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.ca_cert_path)?
         .filter_map(|r| r.ok())
         .collect();
@@ -47,15 +38,12 @@ fn create_mtls_client(
         root_store.add(cert)?;
     }
 
-    // Read client certificate
     let client_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.client_cert_path)?
         .filter_map(|r| r.ok())
         .collect();
 
-    // Read client key
     let client_key = PrivatePkcs8KeyDer::from_pem_file(&test_certs.client_key_path)?;
 
-    // Build client config with client certificate
     let client_config = ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_client_auth_cert(client_certs, client_key.into())
@@ -69,13 +57,11 @@ fn create_mtls_client(
     Ok(client)
 }
 
-/// Helper to create a TLS client without client certificates (for server-auth-only)
 fn create_tls_client(
     test_certs: &TestCertificates,
 ) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
     ensure_crypto_provider();
 
-    // Read CA certificate
     let ca_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.ca_cert_path)?
         .filter_map(|r| r.ok())
         .collect();
@@ -85,7 +71,6 @@ fn create_tls_client(
         root_store.add(cert)?;
     }
 
-    // Build client config without client certificate
     let client_config = ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
@@ -98,11 +83,9 @@ fn create_tls_client(
     Ok(client)
 }
 
-/// Helper to create a client without CA certificate (for failure test)
 fn create_client_without_ca() -> Result<reqwest::Client, Box<dyn std::error::Error>> {
     ensure_crypto_provider();
 
-    // Build client with empty root store (will fail to verify server)
     let root_store = RootCertStore::empty();
     let client_config = ClientConfig::builder()
         .with_root_certificates(root_store)
@@ -120,18 +103,10 @@ fn create_client_without_ca() -> Result<reqwest::Client, Box<dyn std::error::Err
 mod mtls_tests {
     use super::*;
 
-    /// Test successful mTLS communication between client and TLS worker
-    ///
-    /// This test verifies that:
-    /// 1. TLS mock worker starts with mTLS configuration
-    /// 2. Client with proper certificates can connect and communicate
-    /// 3. Requests succeed with proper authentication
     #[tokio::test]
     async fn test_mtls_successful_communication() {
-        // Generate test certificates
         let certs = TestCertificates::generate().expect("Failed to generate test certificates");
 
-        // Start mTLS-enabled mock worker
         let mut worker = TlsMockWorker::new(TlsMockWorkerConfig {
             port: 0, // Auto-assign port
             require_client_cert: true,
@@ -148,10 +123,8 @@ mod mtls_tests {
             .await
             .expect("Failed to start mTLS worker");
 
-        // Create client with full mTLS credentials
         let client = create_mtls_client(&certs).expect("Failed to create mTLS client");
 
-        // Test health endpoint
         let health_resp = client
             .get(format!("{worker_url}/health"))
             .send()
@@ -168,7 +141,6 @@ mod mtls_tests {
         assert_eq!(health_json["status"], "healthy");
         assert_eq!(health_json["tls_enabled"], true);
 
-        // Test generate endpoint
         let payload = json!({
             "text": "Test mTLS request",
             "stream": false
@@ -191,21 +163,13 @@ mod mtls_tests {
         assert!(gen_json["text"].as_str().is_some());
         assert_eq!(gen_json["meta_info"]["tls_verified"], true);
 
-        // Cleanup
         worker.stop().await;
     }
 
-    /// Test that mTLS worker rejects connections without client certificate
-    ///
-    /// This test verifies that:
-    /// 1. mTLS worker requires client certificate
-    /// 2. Connection without client cert fails
     #[tokio::test]
     async fn test_mtls_failure_without_client_cert() {
-        // Generate test certificates
         let certs = TestCertificates::generate().expect("Failed to generate test certificates");
 
-        // Start mTLS-enabled mock worker (requires client cert)
         let mut worker = TlsMockWorker::new(TlsMockWorkerConfig {
             port: 0,
             require_client_cert: true,
@@ -222,36 +186,25 @@ mod mtls_tests {
             .await
             .expect("Failed to start mTLS worker");
 
-        // Create client WITHOUT client certificate (only has CA for server verification)
         let client = create_tls_client(&certs).expect("Failed to create TLS-only client");
 
-        // Attempt to connect - should fail because no client cert provided
         let result = client.get(format!("{worker_url}/health")).send().await;
 
-        // Connection should fail or be rejected
         assert!(
             result.is_err(),
             "Connection should fail without client certificate"
         );
 
-        // Cleanup
         worker.stop().await;
     }
 
-    /// Test TLS-only mode (server authentication only, no client cert required)
-    ///
-    /// This test verifies that:
-    /// 1. TLS worker can operate without requiring client certificates
-    /// 2. Client can connect with just CA certificate for server verification
     #[tokio::test]
     async fn test_tls_server_auth_only() {
-        // Generate test certificates
         let certs = TestCertificates::generate().expect("Failed to generate test certificates");
 
-        // Start TLS-only mock worker (does NOT require client cert)
         let mut worker = TlsMockWorker::new(TlsMockWorkerConfig {
             port: 0,
-            require_client_cert: false, // TLS-only mode
+            require_client_cert: false,
             response_delay_ms: 0,
             fail_rate: 0.0,
         });
@@ -265,10 +218,8 @@ mod mtls_tests {
             .await
             .expect("Failed to start TLS worker");
 
-        // Create client with just CA cert for server verification (no client cert)
         let client = create_tls_client(&certs).expect("Failed to create TLS client");
 
-        // Test health endpoint - should succeed without client cert
         let health_resp = client
             .get(format!("{worker_url}/health"))
             .send()
@@ -284,7 +235,6 @@ mod mtls_tests {
         let health_json: serde_json::Value = health_resp.json().await.unwrap();
         assert_eq!(health_json["status"], "healthy");
 
-        // Test chat completions endpoint
         let payload = json!({
             "model": "mock-tls-model",
             "messages": [{"role": "user", "content": "Hello TLS"}]
@@ -303,21 +253,13 @@ mod mtls_tests {
             chat_resp.status()
         );
 
-        // Cleanup
         worker.stop().await;
     }
 
-    /// Test TLS failure when client doesn't have CA certificate
-    ///
-    /// This test verifies that:
-    /// 1. Client cannot verify server without proper CA certificate
-    /// 2. Connection fails due to certificate verification
     #[tokio::test]
     async fn test_tls_failure_without_ca_cert() {
-        // Generate test certificates
         let certs = TestCertificates::generate().expect("Failed to generate test certificates");
 
-        // Start TLS mock worker
         let mut worker = TlsMockWorker::new(TlsMockWorkerConfig {
             port: 0,
             require_client_cert: false,
@@ -330,25 +272,18 @@ mod mtls_tests {
             .await
             .expect("Failed to start TLS worker");
 
-        // Create client WITHOUT CA certificate
         let client = create_client_without_ca().expect("Failed to create client without CA");
 
-        // Attempt to connect - should fail because cannot verify server cert
         let result = client.get(format!("{worker_url}/health")).send().await;
 
-        // Connection should fail due to certificate verification
         assert!(
             result.is_err(),
             "Connection should fail without CA certificate for server verification"
         );
 
-        // Cleanup
         worker.stop().await;
     }
 
-    /// Test multiple concurrent mTLS requests
-    ///
-    /// This test verifies that mTLS connections work correctly under concurrent load
     #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn test_mtls_concurrent_requests() {
@@ -357,10 +292,8 @@ mod mtls_tests {
             Arc,
         };
 
-        // Generate test certificates
         let certs = TestCertificates::generate().expect("Failed to generate test certificates");
 
-        // Start mTLS-enabled mock worker
         let mut worker = TlsMockWorker::new(TlsMockWorkerConfig {
             port: 0,
             require_client_cert: true,
@@ -377,14 +310,12 @@ mod mtls_tests {
             .await
             .expect("Failed to start mTLS worker");
 
-        // Create mTLS client
         let client = Arc::new(create_mtls_client(&certs).expect("Failed to create mTLS client"));
         let success_count = Arc::new(AtomicUsize::new(0));
         let worker_url = Arc::new(worker_url);
 
         let mut handles = Vec::new();
 
-        // Spawn concurrent requests
         for i in 0..10 {
             let client_clone = Arc::clone(&client);
             let success_clone = Arc::clone(&success_count);
@@ -412,19 +343,16 @@ mod mtls_tests {
             handles.push(handle);
         }
 
-        // Wait for all requests to complete
         for handle in handles {
             handle.await.unwrap();
         }
 
-        // All requests should succeed
         assert_eq!(
             success_count.load(Ordering::SeqCst),
             10,
             "All concurrent mTLS requests should succeed"
         );
 
-        // Cleanup
         worker.stop().await;
     }
 }
@@ -433,12 +361,10 @@ mod mtls_tests {
 mod certificate_tests {
     use super::*;
 
-    /// Test that certificate generation works correctly
     #[test]
     fn test_certificate_generation() {
         let certs = TestCertificates::generate().expect("Failed to generate certificates");
 
-        // Verify all files exist and are not empty
         assert!(certs.ca_cert_path.exists());
         assert!(certs.ca_key_path.exists());
         assert!(certs.server_cert_path.exists());
@@ -446,7 +372,6 @@ mod certificate_tests {
         assert!(certs.client_cert_path.exists());
         assert!(certs.client_key_path.exists());
 
-        // Verify PEM format
         let ca_cert_content = std::fs::read_to_string(&certs.ca_cert_path).unwrap();
         assert!(ca_cert_content.contains("-----BEGIN CERTIFICATE-----"));
         assert!(ca_cert_content.contains("-----END CERTIFICATE-----"));
@@ -456,21 +381,18 @@ mod certificate_tests {
         assert!(server_key_content.contains("-----END PRIVATE KEY-----"));
     }
 
-    /// Test that generated certificates can be parsed by rustls
     #[test]
     fn test_certificate_parsing() {
         ensure_crypto_provider();
 
         let test_certs = TestCertificates::generate().expect("Failed to generate certificates");
 
-        // Verify CA certificate can be parsed by rustls
         let ca_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.ca_cert_path)
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
         assert!(!ca_certs.is_empty(), "CA certificate should be parseable");
 
-        // Verify client certificate can be parsed
         let client_certs: Vec<_> = CertificateDer::pem_file_iter(&test_certs.client_cert_path)
             .unwrap()
             .filter_map(|r| r.ok())
@@ -480,14 +402,12 @@ mod certificate_tests {
             "Client certificate should be parseable"
         );
 
-        // Verify client key can be parsed
         let keys: Vec<_> = PrivatePkcs8KeyDer::pem_file_iter(&test_certs.client_key_path)
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
         assert!(!keys.is_empty(), "Client key should be parseable");
 
-        // Verify we can build a complete client config
         let mut root_store = RootCertStore::empty();
         for cert in ca_certs {
             root_store

@@ -1,18 +1,12 @@
-//! The cases of a pair under hash rings with a bounded-load rule whose
-//! request states a route's rule: which workers each side's bound counts,
-//! and which the rule is asked of.
+//! A bounded ring must compute each side's bound over the workers the route accepts.
 
 use super::*;
 
-/// One state of
-/// [`a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes`]:
-/// the requests the three workers of one list hold, in the ring's order
-/// from the request's place, the one of them the route's rule refuses, and
-/// the one that side of the pair goes to.
+/// Request counts in one side's ring order from the key, then the optional refusal
+/// and expected pick as offsets in the same walk.
 type Ruled = ([usize; 3], Option<usize>, usize);
 
-/// The lent ring's order ([`ring_of`]), the two lists mixed: a prefill
-/// (`true`) or a decode, by its place in its list.
+/// Each entry pairs a side (`true` for prefill) with an index in that side's list.
 const ORDER: [(bool, usize); 6] = [
     (false, 1),
     (true, 2),
@@ -22,18 +16,14 @@ const ORDER: [(bool, usize); 6] = [
     (false, 2),
 ];
 
-/// The keys each state is asked under: their places start the ring's walk
-/// at more than one worker.
+/// The keys must start the walk at more than one worker.
 const KEYS: [&str; 6] = ["conv-1", "conv-2", "conv-3", "conv-4", "conv-5", "conv-6"];
 
-/// A fresh engine under the stock pair document of the preset `ring` on
-/// both sides.
 fn pairs_under(ring: &str) -> &'static InProcess {
     let document = PolicySpec::pair_presets(ring, ring);
     hosted(engine_of(&document.expect("the pair presets")))
 }
 
-/// A lent ring that names the six workers of `lists` in [`ORDER`].
 fn ring_of(lists: &Lists) -> Lent {
     let address = |&(prefill, at): &(bool, usize)| {
         let list = if prefill {
@@ -46,8 +36,7 @@ fn ring_of(lists: &Lists) -> Lent {
     Lent(ORDER.iter().map(address).collect())
 }
 
-/// The places of one list's three workers (the prefills' where `prefills`)
-/// in the order the walk of the ring reaches them from where `key` stands.
+/// List indices in the order the ring visits this side from `key`.
 fn along(ring: &Lent, key: &str, prefills: bool) -> [usize; 3] {
     let place = ring.head_position(Head::Text(key));
     let start = (place.expect("a lender of heads") % 6) as usize;
@@ -57,8 +46,7 @@ fn along(ring: &Lent, key: &str, prefills: bool) -> [usize; 3] {
     places.try_into().expect("three workers a list")
 }
 
-/// `lists` without the worker at `place` of one list (the prefills' where
-/// `prefills`): the same workers, published anew.
+/// Republish the remaining workers without changing their identities.
 fn without(lists: &Lists, prefills: bool, place: usize) -> Lists {
     let kept = |list: &Arc<[Arc<dyn Worker>]>, cut: bool| -> Arc<[Arc<dyn Worker>]> {
         let stay = list
@@ -77,11 +65,9 @@ fn without(lists: &Lists, prefills: bool, place: usize) -> Lists {
     }
 }
 
-/// A pair's bounded ring takes its bound over the workers the rule takes.
 #[test]
 fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
-    // In each ruled state the bound over the rule's two workers and the one over
-    // all three part on which worker takes the side.
+    // In each case with a refusal, counting all three workers would change the pick.
     const STATES: [Ruled; 4] = [
         ([0, 30, 0], Some(0), 2),
         ([24, 0, 60], Some(2), 1),
@@ -89,11 +75,8 @@ fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
         ([0, 30, 0], None, 0),
     ];
     let engine = pairs_under("prefix_hash");
-    // Where the two sides of a pair of `key` go in a state of one list
-    // (the prefills' where `prefills`): each as the steps of the ring's
-    // walk from the request's place to its worker, among its own list's
-    // workers. `alone` lists the rule's workers and states no rule. Each
-    // ask is made over workers of its own.
+    // Compare offsets in each side's original walk using fresh workers per call.
+    // With `alone`, omit any refused worker from the list and supply no rule.
     let asked = |key: &str, prefills: bool, (held, refused, _): Ruled, alone: bool| {
         let lists = Lists::of(3, 3);
         let ring = ring_of(&lists);
@@ -130,8 +113,7 @@ fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     for prefills in [true, false] {
         for key in KEYS {
             for (at, state) in STATES.into_iter().enumerate() {
-                // The state's list goes where the state says, and the
-                // other list, idle and whole, to its place's owner.
+                // The other side is idle and intact, so its first worker on the walk wins.
                 let takes = if prefills {
                     [Some(state.2), Some(0)]
                 } else {
@@ -160,7 +142,6 @@ fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     assert!(walks.len() > 1, "every key's walk starts at one worker");
 }
 
-/// A pair's rule is asked of both lists ahead under a bounded ring alone.
 #[test]
 fn a_pairs_bounded_ring_asks_a_routes_rule_of_both_lists_ahead() {
     let lists = Lists::of(3, 3);

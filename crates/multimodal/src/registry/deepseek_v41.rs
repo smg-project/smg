@@ -245,6 +245,32 @@ mod tests {
         assert!(!DeepseekV41VisionSpec.matches(&v4_metadata));
     }
 
+    /// The registry's first match: the 1214 id names the family, and a served
+    /// name no list holds is picked by the checkpoint's `model_type`.
+    #[test]
+    fn the_registry_picks_deepseek_v41_for_1214_and_for_any_served_name_of_its_checkpoint() {
+        let tokenizer = TestTokenizer::new(&[]);
+        let checkpoint = json!({"model_type": "deepseek_v41", "image_token_id": IMAGE_TOKEN_ID});
+        let neutral = json!({});
+        let registry = crate::registry::ModelRegistry::new();
+        for (model_id, config) in [
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", &neutral),
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", &checkpoint),
+            ("served-vision-model", &checkpoint),
+        ] {
+            let metadata = ModelMetadata {
+                model_id,
+                tokenizer: &tokenizer,
+                config,
+            };
+            assert_eq!(
+                registry.lookup(&metadata).map(|spec| spec.name()),
+                Some("deepseek_v41"),
+                "{model_id} {config}"
+            );
+        }
+    }
+
     #[test]
     fn prompt_replacements_expand_spans_without_a_pad() {
         let tokenizer = TestTokenizer::new(&[]);

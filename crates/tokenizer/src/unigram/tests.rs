@@ -5,7 +5,7 @@
 //! touches, the added tokens, the frame, and the configurations the encoder
 //! declines.
 
-use std::cell::Cell;
+use std::{cell::Cell, ops::RangeInclusive};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -86,13 +86,14 @@ const TEXTS: &[&str] = &[
 ];
 
 /// A precompiled character map of `entries` (a text and what it becomes) as
-/// a tokenizer file carries it: the size of the trie in bytes, the trie,
+/// a tokenizer file carries it (an entry may be any bytes, a part of a
+/// character too): the size of the trie in bytes, the trie,
 /// then the replacements, each ended by a zero byte. The trie is a double
 /// array laid out the plain way: the node of every prefix of an entry has a
 /// block of 256 units of its own, one for each byte that may follow it, and
 /// the first unit of the block holds the place of the replacement when the
 /// prefix is a whole entry.
-fn character_map(entries: &[(&str, &str)]) -> String {
+fn character_map<K: AsRef<[u8]>>(entries: &[(K, &str)]) -> String {
     const HAS_VALUE: u32 = 1 << 8;
     const VALUE: u32 = 1 << 31;
     let unit_of = |value: usize| u32::try_from(value).expect("a small character map");
@@ -100,8 +101,9 @@ fn character_map(entries: &[(&str, &str)]) -> String {
     // block `n + 1`.
     let mut prefixes: Vec<&[u8]> = vec![&[]];
     for (from, _) in entries {
+        let from = from.as_ref();
         for end in 1..=from.len() {
-            let prefix = &from.as_bytes()[..end];
+            let prefix = &from[..end];
             if !prefixes.contains(&prefix) {
                 prefixes.push(prefix);
             }
@@ -126,7 +128,7 @@ fn character_map(entries: &[(&str, &str)]) -> String {
         };
         let block = block_of(prefix);
         units[at] = unit_of(at ^ block) << 10 | byte;
-        if let Some((_, to)) = entries.iter().find(|(from, _)| from.as_bytes() == *prefix) {
+        if let Some((_, to)) = entries.iter().find(|(from, _)| from.as_ref() == *prefix) {
             units[at] |= HAS_VALUE;
             units[block] = VALUE | unit_of(replacements.len());
             replacements.extend_from_slice(to.as_bytes());
@@ -1003,4 +1005,957 @@ fn a_declined_tokenizer_encodes_in_the_library_as_before() {
     let encoding = ours.encode("abc bca", true).expect("the crate encodes");
     assert!(matches!(encoding, Encoding::Hf(_)));
     assert_eq!(encoding.token_ids(), library_ids(&library, "abc bca", true));
+}
+
+/// The ranges of the characters beyond ASCII that `UnigramEncoder::unit`
+/// takes alone.
+const ALONE: [RangeInclusive<u32>; 10] = [
+    super::CJK_PUNCTUATION_FIRST..=super::CJK_PUNCTUATION_LAST,
+    super::CJK_PUNCTUATION_MIDDLE_FIRST..=super::CJK_PUNCTUATION_MIDDLE_LAST,
+    super::CJK_PUNCTUATION_END_FIRST..=super::CJK_PUNCTUATION_END_LAST,
+    super::HIRAGANA_FIRST..=super::HIRAGANA_LAST,
+    super::KANA_FIRST..=super::KANA_LAST,
+    super::KATAKANA_EXTENSIONS_FIRST..=super::KATAKANA_EXTENSIONS_LAST,
+    super::IDEOGRAPHS_EXTENSION_A_FIRST..=super::IDEOGRAPHS_EXTENSION_A_LAST,
+    super::IDEOGRAPHS_FIRST..=super::IDEOGRAPHS_LAST,
+    super::COMPATIBILITY_IDEOGRAPHS_FIRST..=super::COMPATIBILITY_IDEOGRAPHS_LAST,
+    super::FULLWIDTH_FORMS_FIRST..=super::FULLWIDTH_FORMS_LAST,
+];
+
+/// Neighbors of every grapheme break class, two or more of each where the
+/// class has them: carriage return, line feed, controls, marks that extend
+/// a cluster (variation selectors, the ideographic ones, the CJK tone marks
+/// and the kana voicing marks among them), the zero width joiner, regional
+/// indicators, prepended marks, spacing marks, the Hangul jamo and
+/// syllables, pictographs and their modifiers, Indic consonants and the
+/// virama, letters, and the characters on each side of every range of
+/// `ALONE`.
+const NEIGHBORS: &[char] = &[
+    '\r',
+    '\n',
+    'a',
+    ' ',
+    '\u{1}',
+    '\u{85}',
+    '\u{2028}',
+    '\u{200b}',
+    '\u{300}',
+    '\u{301}',
+    '\u{fe00}',
+    '\u{fe0f}',
+    '\u{e0100}',
+    '\u{e01ef}',
+    '\u{302a}',
+    '\u{302f}',
+    '\u{3099}',
+    '\u{ff9e}',
+    '\u{200c}',
+    '\u{200d}',
+    '\u{1f1e6}',
+    '\u{1f1ff}',
+    '\u{600}',
+    '\u{110bd}',
+    '\u{903}',
+    '\u{e33}',
+    '\u{1100}',
+    '\u{a960}',
+    '\u{1160}',
+    '\u{d7b0}',
+    '\u{11a8}',
+    '\u{d7cb}',
+    '\u{ac00}',
+    '\u{ac01}',
+    '\u{a9}',
+    '\u{1f600}',
+    '\u{1f3fb}',
+    '\u{1f3ff}',
+    '\u{915}',
+    '\u{94d}',
+    '\u{e9}',
+    '\u{430}',
+    '\u{2ff}',
+    '\u{3000}',
+    '\u{3029}',
+    '\u{3030}',
+    '\u{3031}',
+    '\u{303c}',
+    '\u{303d}',
+    '\u{303e}',
+    '\u{303f}',
+    '\u{3040}',
+    '\u{33ff}',
+    '\u{3400}',
+    '\u{4dbf}',
+    '\u{4dc0}',
+    '\u{4dff}',
+    '\u{4e00}',
+    '\u{9fff}',
+    '\u{a000}',
+    '\u{f8ff}',
+    '\u{f900}',
+    '\u{faff}',
+    '\u{fb00}',
+    '\u{ff00}',
+    '\u{ff01}',
+    '\u{ff60}',
+    '\u{ff61}',
+    '\u{1ffff}',
+    '\u{20000}',
+    '\u{3ffff}',
+    '\u{40000}',
+    '\u{10ffff}',
+];
+
+/// A character map with an entry for every first byte beyond ASCII and for
+/// `a`, each a text of its own (`<e4>`, `<a>`): the library asks the map
+/// for a cluster of under six bytes whole, by its first entry, so its
+/// output names every such cluster that starts beyond ASCII or at `a`, and
+/// a cut the segmenter would not make shows.
+fn first_bytes_map() -> Value {
+    let entries: Vec<(Vec<u8>, String)> = (0xC2u8..=0xF4)
+        .map(|lead| (vec![lead], format!("<{lead:x}>")))
+        .chain([(b"a".to_vec(), "<a>".to_owned())])
+        .collect();
+    let entries: Vec<(&[u8], &str)> = entries
+        .iter()
+        .map(|(from, to)| (from.as_slice(), to.as_str()))
+        .collect();
+    json!(character_map(&entries))
+}
+
+/// The character maps a normalization is compared under: the map of
+/// [`first_bytes_map`]; entries of every answer for the characters of
+/// `ALONE` (removed, one character, several, ASCII, a mark) and for bytes
+/// of ASCII, a carriage return among them; two that remove or change a
+/// line feed, each with an entry for a carriage return and a line feed
+/// together; and no entry at all.
+fn compared_maps() -> Vec<(&'static str, Value)> {
+    let answers: &[(&str, &str)] = &[
+        ("\u{3001}", ""),
+        ("\u{4e00}", "\u{4e8c}\u{4e09}"),
+        ("\u{4e2d}", "ab"),
+        ("\u{9fff}", "\u{301}"),
+        ("\u{3000}", " "),
+        ("\u{f900}", "\u{8c48}"),
+        ("\u{ff21}", "A"),
+        ("\u{20000}", "\u{20001}\u{20001}"),
+        ("\u{600}", "y"),
+        ("\u{4e2d}\u{301}", "z"),
+        ("\u{301}", "w"),
+        ("\r", "x"),
+        ("\t", " "),
+    ];
+    let line_feed_removed: &[(&str, &str)] = &[("\n", ""), ("\r\n", "q")];
+    let line_feed_changed: &[(&str, &str)] = &[("\n", " \u{4e2d}"), ("\r\n", ""), ("\r", "x")];
+    let empty: &[(&str, &str)] = &[];
+    vec![
+        ("first bytes", first_bytes_map()),
+        ("answers", json!(character_map(answers))),
+        ("line feed removed", json!(character_map(line_feed_removed))),
+        ("line feed changed", json!(character_map(line_feed_changed))),
+        ("empty", json!(character_map(empty))),
+    ]
+}
+
+/// The direct encoder and the character map of `definition` with the
+/// precompiled map `charsmap`.
+fn with_map(charsmap: &Value) -> (UnigramEncoder, tokenizers::normalizers::Precompiled) {
+    let mut definition = definition();
+    definition["normalizer"]["precompiled_charsmap"] = charsmap.clone();
+    let library = library(&definition);
+    let encoder = UnigramEncoder::from_tokenizer(&*library).expect("the encoder takes the map");
+    let Some(tokenizers::normalizers::NormalizerWrapper::Precompiled(map)) =
+        library.get_normalizer()
+    else {
+        panic!("the normalizer is a precompiled map");
+    };
+    (encoder, map.clone())
+}
+
+/// Each code point of `characters` alone, doubled, after each neighbor and
+/// before each, and, for `between`, between each two neighbors (the
+/// `#[ignore]`d sweep runs that for the ends of the ranges): the encoder's
+/// normalized text equals the library's over the whole text, under `map`.
+fn compare_around(
+    encoder: &UnigramEncoder,
+    map: &tokenizers::normalizers::Precompiled,
+    characters: impl Iterator<Item = char>,
+    between: bool,
+) {
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut check = |text: &str| {
+        assert_eq!(
+            encoder.normalized(map, text, &mut out),
+            map.normalize_string(text),
+            "{text:?}"
+        );
+    };
+    for c in characters {
+        text.clear();
+        text.push(c);
+        check(&text);
+        text.push(c);
+        check(&text);
+        for &x in NEIGHBORS {
+            text.clear();
+            text.extend([x, c]);
+            check(&text);
+            text.clear();
+            text.extend([c, x]);
+            check(&text);
+            if between {
+                for &y in NEIGHBORS {
+                    text.clear();
+                    text.extend([x, c, y]);
+                    check(&text);
+                }
+            }
+        }
+    }
+}
+
+/// The characters on each side of each end of every range of `ALONE`, two
+/// on each side.
+fn range_ends() -> impl Iterator<Item = char> {
+    ALONE
+        .into_iter()
+        .flat_map(|range| [*range.start(), *range.end()])
+        .flat_map(|end| end - 2..=end + 2)
+        .filter_map(char::from_u32)
+}
+
+#[test]
+fn each_range_end_beside_each_neighbor_maps_as_the_library_does() {
+    // Each end of every range and the two characters on each side of it,
+    // alone, doubled and beside each neighbor on each side; then an
+    // ideograph, one with a mark after it, a carriage return and a
+    // fullwidth form after every count of bytes of ASCII from 0 to 66, so
+    // that they sit across the 16-, 32- and 64-byte places of a text. The
+    // sweep of every code point, and random texts, is
+    // `every_code_point_and_random_texts_map_as_the_library_does`.
+    for (name, charsmap) in compared_maps() {
+        let (encoder, map) = with_map(&charsmap);
+        compare_around(&encoder, &map, range_ends(), false);
+        let mut out = String::new();
+        for count in 0..=66 {
+            let text = format!(
+                "{}\u{4e2d}\u{4e2d}\u{301}\r\u{ff21}a\u{3001}",
+                "a".repeat(count)
+            );
+            assert_eq!(
+                encoder.normalized(&map, &text, &mut out),
+                map.normalize_string(&text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+/// What the library does with a code point just outside an end of a range
+/// of `ALONE`, between two bytes of ASCII.
+#[derive(Clone, Copy, Debug)]
+enum Out {
+    /// It joins the byte before it: taking it alone would change the
+    /// normalized text.
+    Extend,
+    /// It is cut from the byte on each side, as the characters of the
+    /// ranges are: leaving it out of the ranges gives up a gain and changes
+    /// no text.
+    Cut,
+}
+
+/// The code point before and after every range of `ALONE`, and what the
+/// library does with it.
+const OUTSIDE: &[(u32, Out)] = &[
+    (0x2FFF, Out::Cut),
+    (0x302A, Out::Extend),
+    (0x3030, Out::Cut),
+    (0x303D, Out::Cut),
+    (0x3040, Out::Cut),
+    (0x3097, Out::Cut),
+    (0x309A, Out::Extend),
+    (0x3100, Out::Cut),
+    (0x31EF, Out::Cut),
+    (0x3200, Out::Cut),
+    (0x33FF, Out::Cut),
+    (0x4DC0, Out::Cut),
+    (0x4DFF, Out::Cut),
+    (0xA000, Out::Cut),
+    (0xF8FF, Out::Cut),
+    (0xFB00, Out::Cut),
+    (0xFF00, Out::Cut),
+    (0xFF61, Out::Cut),
+];
+
+/// The property `UnigramEncoder::unit` states, for every code point of
+/// every range: the library cuts it from a byte of ASCII on each side and from a character
+/// of the ranges on each side. Under a map with an entry for `a` and for
+/// every first byte beyond ASCII, the library names each cluster of under
+/// six bytes by its first byte: `a c a` reads `<a>`, `c`'s first byte and
+/// `<a>`, three clusters; and U+0600 `c c` reads U+0600's first byte and
+/// `c`'s, for the prepended mark joins the character after it and the
+/// second `c` is a cluster of its own. Under the segmentation rules, the
+/// classes that pass both checks (Other, the Hangul syllables LV and LVT,
+/// and the extended pictographs) are cut from each other, for the rules
+/// that join two characters past their own pair need a joiner after the
+/// first: so the two texts show the cut from every character of the
+/// ranges. `OUTSIDE` names every code point just outside a range, and the
+/// test checks what it says the library does with each.
+#[test]
+fn every_character_of_the_ranges_is_cut_from_its_neighbors() {
+    let (_, map) = with_map(&first_bytes_map());
+    let name = |c: char| format!("<{:x}>", c.to_string().as_bytes()[0]);
+    let mut taken = 0;
+    for range in ALONE {
+        for code in range {
+            let c = char::from_u32(code).expect("the ranges hold scalar values");
+            assert!(
+                UnigramEncoder::unit(c.to_string().as_bytes(), 0),
+                "{c:?} is taken alone"
+            );
+            assert_eq!(
+                map.normalize_string(&format!("a{c}a")),
+                format!("<a>{}<a>", name(c)),
+                "{c:?} is cut from a byte of ASCII on each side"
+            );
+            assert_eq!(
+                map.normalize_string(&format!("\u{600}{c}{c}")),
+                format!("<d8>{}", name(c)),
+                "{c:?} is cut from itself"
+            );
+            taken += 1;
+        }
+    }
+    assert_eq!(taken, 28_451);
+    let mut outside: Vec<u32> = ALONE
+        .into_iter()
+        .flat_map(|range| [range.start() - 1, range.end() + 1])
+        .collect();
+    outside.sort_unstable();
+    outside.dedup();
+    let named: Vec<u32> = OUTSIDE.iter().map(|&(code, _)| code).collect();
+    assert_eq!(
+        named, outside,
+        "OUTSIDE names every code point beside a range"
+    );
+    for &(code, why) in OUTSIDE {
+        let c = char::from_u32(code).expect("a scalar value");
+        let bytes = c.to_string();
+        assert!(!UnigramEncoder::unit(bytes.as_bytes(), 0), "{c:?}");
+        let read = map.normalize_string(&format!("a{c}a"));
+        match why {
+            Out::Extend => assert_eq!(read, "<a><a>", "{c:?} joins the a before it"),
+            Out::Cut => assert_eq!(read, format!("<a>{}<a>", name(c)), "{c:?} is cut"),
+        }
+    }
+}
+
+#[test]
+fn a_stretch_is_cut_only_after_its_taken_prefix() {
+    // Two characters of the ranges (an ideograph, a fullwidth form whose
+    // first byte is 0xEF, a CJK mark) with a neighbor of each kind before,
+    // between and after them: none, ASCII, a carriage return, a letter
+    // beyond ASCII, a prepended mark, the joiner, one and two regional
+    // indicators, a Hangul L, a mark that extends, and U+FE0F, whose first
+    // byte is 0xEF and which is not of the ranges.
+    let around = [
+        "",
+        "a",
+        "\r",
+        "\u{e9}",
+        "\u{600}",
+        "\u{200d}",
+        "\u{1f1e6}",
+        "\u{1f1e6}\u{1f1e6}",
+        "\u{1100}",
+        "\u{301}",
+        "\u{fe0f}",
+    ];
+    let characters = ["\u{4e2d}", "\u{ff21}", "\u{3001}"];
+    let mut texts = Vec::new();
+    for before in around {
+        for first in characters {
+            for between in around {
+                for second in characters {
+                    for after in around {
+                        texts.push(format!("{before}{first}{between}{second}{after}"));
+                    }
+                }
+            }
+        }
+    }
+    // A run of 0 to 3 ideographs, then a character that ends the prefix:
+    // one the segmenter joins to the ideograph before it (an extending
+    // mark, the joiner, a variation selector, a kana voicing mark), one it
+    // cuts from it (a letter beyond ASCII), a prepended mark, a carriage
+    // return and a line feed in each order; then ideographs to the end.
+    let ends = [
+        "\u{301}", "\u{200d}", "\u{fe00}", "\u{3099}", "\u{e9}", "\u{600}", "\r\n", "\n\r", "\r",
+    ];
+    // Line feeds and carriage returns among ideographs and before and after
+    // each neighbor, and after one to three bytes of ASCII.
+    for x in NEIGHBORS {
+        for text in [
+            format!("\u{4e2d}\n{x}\u{6587}"),
+            format!("\u{4e2d}{x}\n\u{6587}"),
+            format!("\n{x}"),
+            format!("{x}\n"),
+            format!("\u{4e2d}\n\n{x}"),
+            format!("\u{4e2d}\r\n{x}"),
+            format!("\u{4e2d}\n\r{x}\u{6587}"),
+        ] {
+            texts.push(text);
+        }
+    }
+    for kept in 1..=3 {
+        texts.push(format!("\u{4e2d}{}\n\u{6587}\n", "a".repeat(kept)));
+        texts.push(format!("\u{4e2d}{}\r\n\u{6587}", "a".repeat(kept)));
+    }
+    for count in 0..=3 {
+        let run = "\u{4e2d}".repeat(count);
+        for end in ends {
+            texts.push(format!("{run}{end}"));
+            texts.push(format!("{run}{end}\u{6587}\u{5b57}"));
+            texts.push(format!("{run}a{end}\u{6587}"));
+        }
+    }
+    for (name, charsmap) in compared_maps() {
+        let (encoder, map) = with_map(&charsmap);
+        let mut out = String::new();
+        for text in &texts {
+            assert_eq!(
+                encoder.normalized(&map, text, &mut out),
+                map.normalize_string(text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_taken_prefix_ends_before_the_first_character_not_shown_alone() {
+    let ideographs = "\u{4e2d}".repeat(5);
+    let kana = "\u{304b}".repeat(20);
+    let cases: [(&str, usize); 24] = [
+        ("\u{4e2d}\u{6587}\u{5b57}", 9),
+        // The last ideograph joins the mark after it; the walk does not go
+        // on past the mark.
+        ("\u{4e2d}\u{6587}\u{5b57}\u{301}\u{4e2d}", 6),
+        ("\u{4e2d}\u{6587}\u{5b57}\u{e9}", 6),
+        ("\u{e9}\u{4e2d}\u{6587}", 0),
+        ("\u{4e2d}\u{e9}", 0),
+        ("a\u{4e2d}b", 5),
+        ("ab\u{301}", 1),
+        ("\u{4e2d}a\u{301}", 3),
+        // A carriage return is not taken, and ends the walk; a line feed
+        // is taken whatever follows it.
+        ("\u{4e2d}\r\n\u{6587}", 3),
+        ("\r\u{4e2d}", 0),
+        ("\n\u{4e2d}", 4),
+        ("\u{4e2d}\n\u{6587}\n\n\u{5b57}", 12),
+        ("\u{4e2d}\n\u{301}", 4),
+        ("\u{4e2d}\n\u{e9}", 4),
+        ("\n\r\n", 1),
+        // First bytes 0xE3, 0xE9 and 0xEF, and the code points beside them.
+        ("\u{3000}", 3),
+        ("\u{2fff}", 0),
+        ("\u{9fff}", 3),
+        ("\u{a000}", 0),
+        ("\u{ff21}\u{ff22}\u{ff23}", 9),
+        ("\u{fe0f}", 0),
+        ("\u{9580}\u{9fa0}", 6),
+        (&kana, 60),
+        (&ideographs, 15),
+    ];
+    for (text, taken) in cases {
+        assert_eq!(UnigramEncoder::taken(text.as_bytes()), taken, "{text:?}");
+    }
+    let joined = format!("{ideographs}\u{fe0f}{ideographs}");
+    assert_eq!(UnigramEncoder::taken(joined.as_bytes()), 12);
+}
+
+/// The byte-dispatched [`UnigramEncoder::unit`] used by both the scan and
+/// the prefix walk agrees with [`UnigramEncoder::alone`] and `ALONE` on
+/// every Unicode scalar value, and `taken` agrees with `unit` on each.
+#[test]
+fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
+    let mut buf = [0u8; 4];
+    let mut pair = String::with_capacity(8);
+    for code in 0..=0x10_FFFFu32 {
+        let Some(c) = char::from_u32(code) else {
+            continue;
+        };
+        let utf8 = c.encode_utf8(&mut buf).as_bytes();
+        let in_ranges = ALONE.iter().any(|range| range.contains(&code));
+        assert_eq!(UnigramEncoder::alone(code), in_ranges, "U+{code:04X}");
+        let expected = c.is_ascii() || in_ranges;
+        assert_eq!(UnigramEncoder::unit(utf8, 0), expected, "U+{code:04X}");
+        if !c.is_ascii() {
+            assert_eq!(
+                UnigramEncoder::taken(utf8),
+                if in_ranges { 3 } else { 0 },
+                "U+{code:04X}"
+            );
+            pair.clear();
+            pair.push('\u{4e2d}');
+            pair.push(c);
+            assert_eq!(
+                UnigramEncoder::taken(pair.as_bytes()),
+                if in_ranges { 6 } else { 0 },
+                "after ideograph: U+{code:04X}"
+            );
+        }
+    }
+}
+
+/// Every class of stopping character — alone after ASCII, after 0 and 1
+/// walk-taken CJK characters (both sides of `SPLIT_UNITS`), after an
+/// ideograph and an ASCII byte or line feed, and on a long stretch that
+/// triggers `reserve` on a split — normalizes as the library does under
+/// every map of `compared_maps`.
+#[test]
+fn stopping_classes_and_split_threshold_map_as_the_library_does() {
+    let stops = [
+        "\u{e9}",    // 0xC3 (Latin diacritic)
+        "\u{e01}",   // 0xE0 (Thai)
+        "\u{2014}",  // 0xE2 (em dash)
+        "\u{302a}",  // 0xE3 excluded (tone mark, Extend)
+        "\u{3030}",  // 0xE3 excluded (wavy dash, pictographic)
+        "\u{303d}",  // 0xE3 excluded (part alternation mark)
+        "\u{3099}",  // 0xE3 excluded (kana voicing mark)
+        "\u{4dc0}",  // 0xE4 excluded (Yijing hexagram)
+        "\u{d55c}",  // 0xED (Hangul)
+        "\u{e000}",  // 0xEE (PUA)
+        "\u{f8ff}",  // 0xEF excluded (PUA)
+        "\u{fe0f}",  // 0xEF excluded (VS16)
+        "\u{feff}",  // 0xEF excluded (BOM)
+        "\u{ff00}",  // 0xEF excluded (unassigned)
+        "\u{ff61}",  // 0xEF excluded (halfwidth punctuation)
+        "\u{ff71}",  // 0xEF excluded (halfwidth katakana)
+        "\u{ff9e}",  // 0xEF excluded (halfwidth voicing mark)
+        "\u{1f600}", // 0xF0 (emoji)
+        "\r",        // carriage return
+    ];
+    let mut texts = Vec::new();
+    for stop in stops {
+        // 0 walk-taken CJK before the stop: whole stretch to library.
+        texts.push(format!("abc{stop} "));
+        texts.push(format!("\u{4e2d}{stop} "));
+        texts.push(format!("a\u{4e2d}{stop} "));
+        // 1 walk-taken CJK before the stop (= SPLIT_UNITS): split prefix + rest.
+        texts.push(format!("\u{4e2d}\u{6587}{stop} "));
+        texts.push(format!("\u{4e2d}a{stop} "));
+        texts.push(format!("\u{4e2d}\n{stop} "));
+        texts.push(format!("a\u{4e2d}\u{6587}{stop}bc "));
+        // Two stretches in one text, separated by a copied ASCII run.
+        texts.push(format!("\u{4e2d}\u{6587} xyz abc{stop} "));
+        texts.push(format!("abc{stop} xyz \u{4e2d}\u{6587}"));
+        // Kept ASCII prefix before one CJK character and a stop (split keeps
+        // the ASCII byte whose right neighbor is in `unit`).
+        texts.push(format!("abc\u{4e2d}{stop}def"));
+        texts.push(format!("abc\u{4e2d}{stop}def").repeat(4));
+        // One and two kept ASCII bytes between stopping characters (stays in
+        // the tight stopped scan without splitting the stretch).
+        texts.push(format!("{stop}a{stop}b").repeat(8));
+        texts.push(format!("{stop}ab{stop}cd").repeat(8));
+    }
+    // Carriage-return + line-feed stretches between every pair of kinds.
+    for left in [
+        "abc",
+        "\u{4e2d}\u{6587}",
+        "\u{e9}",
+        "\u{d55c}",
+        "\u{1f600}",
+        "\u{ff71}",
+    ] {
+        for right in [
+            "abc",
+            "\u{4e2d}\u{6587}",
+            "\u{e9}",
+            "\u{d55c}",
+            "\u{1f600}",
+            "\u{ff71}",
+        ] {
+            texts.push(format!("{left}\r\n{right}\r\n{left}"));
+        }
+    }
+    // Long stretch that splits (exercises `out.reserve` on the split path),
+    // and stretches whose normal form expands past the input length.
+    texts.push(format!("\u{4e2d}\u{6587}{}", "\u{e9}\u{f1} ".repeat(700)));
+    texts.push(format!(
+        "prefix \u{4e2d}\u{6587}{}",
+        "\u{e9}\u{f1} ".repeat(700)
+    ));
+    for expanding in [
+        "\u{e33}", "\u{fdfa}", "\u{bd}", "\u{338f}", "\u{2026}", "\u{fb03}",
+    ] {
+        texts.push(format!("\u{4e2d}\u{6587}{}", expanding.repeat(40)));
+        texts.push(format!(
+            "\u{4e2d}\u{6587}{} xyz \u{4e2d}\u{6587}{}",
+            expanding.repeat(20),
+            expanding.repeat(20)
+        ));
+    }
+    // Stretch with no stopping character: walked whole.
+    texts.push("\u{4e2d}\u{6587}\n\u{304b}\u{306a}\n\u{ff21}\u{ff60}\u{3400}\u{f900}".to_owned());
+
+    let expanding_map: &[(&str, &str)] = &[
+        ("\u{e33}", "\u{e4d}\u{e32}"),
+        ("\u{fdfa}", "123456789012345678"),
+        ("\u{bd}", " 1/2"),
+        ("\u{338f}", "kg"),
+        ("\u{2026}", "..."),
+        ("\u{fb03}", "ffi"),
+    ];
+    let mut maps = compared_maps();
+    maps.push(("expanding", json!(character_map(expanding_map))));
+
+    for (name, charsmap) in maps {
+        let (encoder, map) = with_map(&charsmap);
+        let mut out = String::new();
+        for text in &texts {
+            assert_eq!(
+                encoder.normalized(&map, text, &mut out),
+                map.normalize_string(text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+/// Counts total bytes that `UnigramEncoder::taken` would walk across the
+/// non-copied stretches of `text` under `encoder`. When `count_leading_kept_lf`
+/// is false, a stretch starting with a single kept `\n` immediately before a
+/// stopping non-ASCII byte (the sole case where a kept-LF map has `units == 0`
+/// at the stop) is counted as 0 because `mapped` sends that stretch whole to
+/// the library rather than checking `bytes[at - 1] == b'\n'` when `units == 0`.
+fn expected_mapped_taken_bytes(
+    encoder: &UnigramEncoder,
+    text: &str,
+    count_leading_kept_lf: bool,
+) -> usize {
+    let bytes = text.as_bytes();
+    if bytes.iter().all(|&byte| encoder.keeps(byte)) {
+        return 0;
+    }
+    let mut done = 0;
+    let mut at = 0;
+    let mut total = 0;
+    let mut add_stretch = |stretch: &[u8]| {
+        let k = UnigramEncoder::taken(stretch);
+        if !count_leading_kept_lf
+            && k == 1
+            && stretch.len() >= 2
+            && stretch[0] == b'\n'
+            && encoder.keeps(b'\n')
+            && !UnigramEncoder::unit(stretch, 1)
+        {
+            return;
+        }
+        total += k;
+    };
+    while at < bytes.len() {
+        if !encoder.keeps(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let mut start = at;
+        while at < bytes.len() && encoder.keeps(bytes[at]) {
+            at += 1;
+        }
+        let mut end = at;
+        if start > 0 && (bytes[start - 1] >= 0x80 || bytes[start - 1] == b'\r') {
+            start += 1;
+        }
+        if end < bytes.len() && bytes[end] >= 0x80 {
+            end -= 1;
+        }
+        if start < end {
+            if done < start {
+                add_stretch(&bytes[done..start]);
+            }
+            done = end;
+        }
+    }
+    if done < bytes.len() {
+        add_stretch(&bytes[done..]);
+    }
+    total
+}
+
+/// Every class that splits on the prefix walk — CJK `unit`, unkept `\n`,
+/// kept `\n` after a counted character, unkept `\t` and ASCII controls,
+/// map-changed ASCII, and kept ASCII before a CJK character — passes the
+/// exact prefix to `map_taken` before a stopping character and normalizes
+/// identically to the library.
+#[test]
+fn line_feed_and_every_split_class_splits_before_a_stop() {
+    let unkept_ctrl: &[(&str, &str)] = &[
+        ("\n", " "),
+        ("\t", " "),
+        ("\x01", ""),
+        ("\r", " "),
+        ("z", "Z"),
+    ];
+    let (enc_unkept, map_unkept) = with_map(&json!(character_map(unkept_ctrl)));
+    let kept_lf: &[(&str, &str)] = &[("\t", " "), ("\x01", "")];
+    let (enc_kept_lf, map_kept_lf) = with_map(&json!(character_map(kept_lf)));
+
+    let cases: &[(&str, usize)] = &[
+        ("\n\u{e9}", 1),
+        ("\n\u{302a}", 1),
+        ("\n\n\n\n\u{302a}ab", 4),
+        ("\t\t\u{e9}", 1),
+        ("\t\u{61}\u{e9}", 1),
+        ("\t\r", 1),
+        ("\x01\x01\u{e9}", 1),
+        ("zz\u{e9}", 1),
+        ("z\r", 1),
+        ("z\u{e9}", 0),
+        ("\u{4e2d}\u{6587}\u{e9}", 3),
+        ("abc\u{4e2d}\u{e9}def", 1),
+        ("abc\u{4e2d}\u{302a}def", 1),
+    ];
+    let mut out = String::new();
+    for &(text, expected_taken) in cases {
+        super::TAKEN_BYTES.with(|count| count.set(0));
+        let got = enc_unkept.normalized(&map_unkept, text, &mut out);
+        let taken = super::TAKEN_BYTES.with(Cell::get);
+        assert_eq!(taken, expected_taken, "taken bytes for {text:?}");
+        assert_eq!(got, map_unkept.normalize_string(text), "{text:?}");
+    }
+
+    // Kept \n after a counted character splits (taken_end preserves \n); a
+    // lone kept \n before a stop still normalizes identically to the library.
+    for &(text, expected_taken) in &[
+        ("\u{4e2d}\n\u{e9}", 4),
+        ("\t\n\u{e9}", 2),
+        ("\n\u{e9}", 0),
+        ("abc\n\u{e9}", 0),
+        ("abc\n\u{302a}def", 0),
+    ] {
+        super::TAKEN_BYTES.with(|count| count.set(0));
+        let got = enc_kept_lf.normalized(&map_kept_lf, text, &mut out);
+        let taken = super::TAKEN_BYTES.with(Cell::get);
+        assert_eq!(taken, expected_taken, "kept-LF taken bytes for {text:?}");
+        assert_eq!(got, map_kept_lf.normalize_string(text), "kept-LF: {text:?}");
+    }
+}
+
+/// `UnigramEncoder::mapped` takes the prefix `UnigramEncoder::taken` names
+/// (with the kept-`\n` exception handled by `expected_mapped_taken_bytes`)
+/// and normalizes identically to the library on every ordered pair and
+/// triple of all nine byte/character classes (kept ASCII, `\n`, unkept `\t`,
+/// `\r`, CJK `unit`, and four non-ASCII stops: 2-byte, excluded `0xE3`,
+/// excluded `0xEF`, and 4-byte), with 0, 1, or 2 kept ASCII bytes between
+/// them (1,944 cases across both an unkept-LF map and a kept-LF map).
+#[test]
+fn mapped_matches_taken_on_every_pair_and_triple_of_classes() {
+    let classes = [
+        "a",         // kept ASCII
+        "\n",        // line feed
+        "\t",        // unkept ASCII control (!= \r, != \n)
+        "\r",        // carriage return
+        "\u{4e2d}",  // CJK unit (0xE4)
+        "\u{e9}",    // 2-byte stop (0xC3)
+        "\u{302a}",  // 3-byte excluded 0xE3 stop
+        "\u{ff71}",  // 3-byte excluded 0xEF stop (halfwidth katakana)
+        "\u{1f600}", // 4-byte stop (0xF0)
+    ];
+    let unkept_ctrl: &[(&str, &str)] = &[("\n", " "), ("\t", " "), ("\r", " ")];
+    let kept_lf: &[(&str, &str)] = &[("\t", " ")];
+    let encoders = [
+        (
+            "unkept-lf",
+            with_map(&json!(character_map(unkept_ctrl))),
+            true,
+        ),
+        ("kept-lf", with_map(&json!(character_map(kept_lf))), false),
+    ];
+
+    let mut out = String::new();
+    let mut text = String::new();
+    let mut cases = 0usize;
+    for (name, (enc, map), count_leading_kept_lf) in &encoders {
+        let mut check = |sample: &str| {
+            cases += 1;
+            super::TAKEN_BYTES.with(|count| count.set(0));
+            let got = enc.normalized(map, sample, &mut out);
+            let actual_taken = super::TAKEN_BYTES.with(Cell::get);
+            let expected_taken = expected_mapped_taken_bytes(enc, sample, *count_leading_kept_lf);
+            assert_eq!(
+                actual_taken, expected_taken,
+                "{name}: taken mismatch for {sample:?}"
+            );
+            assert_eq!(got, map.normalize_string(sample), "{name}: {sample:?}");
+        };
+        for &a in &classes {
+            for &b in &classes {
+                for sep in ["", "x", "xy"] {
+                    text.clear();
+                    text.push_str(a);
+                    text.push_str(sep);
+                    text.push_str(b);
+                    check(&text);
+                }
+                for &c in &classes {
+                    text.clear();
+                    text.push_str(a);
+                    text.push_str(b);
+                    text.push_str(c);
+                    check(&text);
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 1944);
+}
+
+#[test]
+fn every_short_text_of_neighbors_of_each_kind_maps_as_the_library_does() {
+    // Every text of up to four characters from a letter, a carriage return
+    // and a line feed, characters of the ranges, a mark that extends the
+    // cluster before it, a prepended mark, the joiner and a kana voicing
+    // mark: a pair the segmenter joins after a character of the ranges
+    // appears with each neighbor before it.
+    let letters = [
+        "a", "\r", "\n", "\u{4e2d}", "\u{3001}", "\u{ff21}", "\u{301}", "\u{600}", "\u{200d}",
+        "\u{3099}",
+    ];
+    let texts = texts_of(&letters, 4);
+    for (name, charsmap) in compared_maps() {
+        let (encoder, map) = with_map(&charsmap);
+        let mut out = String::new();
+        for text in &texts {
+            assert_eq!(
+                encoder.normalized(&map, text, &mut out),
+                map.normalize_string(text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+/// A random text of up to 12 characters drawn from the neighbors, the
+/// range ends, ASCII and any code point, by a fixed xorshift.
+fn random_text(state: &mut u64, ends: &[char], text: &mut String) {
+    let mut next = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    };
+    text.clear();
+    let len = next() % 12 + 1;
+    for _ in 0..len {
+        let pick = next();
+        let c = match pick % 4 {
+            0 => NEIGHBORS[(pick >> 8) as usize % NEIGHBORS.len()],
+            1 => ends[(pick >> 8) as usize % ends.len()],
+            2 => char::from((pick >> 8) as u8 & 0x7F),
+            _ => char::from_u32((pick >> 8) as u32 % 0x11_0000).unwrap_or('\u{4e00}'),
+        };
+        text.push(c);
+    }
+}
+
+/// The whole sweep: every code point alone, doubled and beside each
+/// neighbor, each end of the ranges between every two neighbors, and two
+/// million random texts, under each map of
+/// `compared_maps` and, where `UNIGRAM_CHARSMAP_FROM` names a tokenizer
+/// file, under its precompiled map too. Run it with:
+///
+/// ```text
+/// UNIGRAM_CHARSMAP_FROM=<tokenizer.json> cargo test -p llm-tokenizer --release --lib every_code_point_and_random -- --ignored
+/// ```
+#[test]
+#[ignore = "the whole sweep runs for minutes; its command is in the doc"]
+fn every_code_point_and_random_texts_map_as_the_library_does() {
+    let mut maps = compared_maps();
+    if let Some(path) = std::env::var_os("UNIGRAM_CHARSMAP_FROM") {
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(&path).expect("the tokenizer file reads"),
+        )
+        .expect("the tokenizer file is JSON");
+        maps.push((
+            "named file",
+            file["normalizer"]["precompiled_charsmap"].clone(),
+        ));
+    }
+    let ends: Vec<char> = range_ends().collect();
+    for (name, charsmap) in maps {
+        let (encoder, map) = with_map(&charsmap);
+        compare_around(
+            &encoder,
+            &map,
+            (0..=0x10_FFFF).filter_map(char::from_u32),
+            false,
+        );
+        compare_around(&encoder, &map, range_ends(), true);
+        let mut out = String::new();
+        let mut text = String::new();
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..2_000_000 {
+            random_text(&mut state, &ends, &mut text);
+            assert_eq!(
+                encoder.normalized(&map, &text, &mut out),
+                map.normalize_string(&text),
+                "{name}: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_characters_of_the_ranges_are_taken_alone() {
+    // A character at each end of every range is taken, and one beside each
+    // end is not, and neither is a neighbor outside the ranges; a byte of
+    // ASCII is taken.
+    let inside = [
+        '\u{3000}', '\u{3029}', '\u{3031}', '\u{303c}', '\u{303e}', '\u{303f}', '\u{3041}',
+        '\u{3096}', '\u{309b}', '\u{30ff}', '\u{31f0}', '\u{31ff}', '\u{3400}', '\u{4dbf}',
+        '\u{4e00}', '\u{9fff}', '\u{f900}', '\u{faff}', '\u{ff01}', '\u{ff60}', 'a', '\r', '\n',
+        '\u{7f}',
+    ];
+    let outside = [
+        '\u{20000}',
+        '\u{3ffff}',
+        '\u{2fff}',
+        '\u{2e80}',
+        '\u{302a}',
+        '\u{302f}',
+        '\u{3030}',
+        '\u{303d}',
+        '\u{3040}',
+        '\u{3097}',
+        '\u{3099}',
+        '\u{309a}',
+        '\u{3100}',
+        '\u{31ef}',
+        '\u{3200}',
+        '\u{33ff}',
+        '\u{4dc0}',
+        '\u{4dff}',
+        '\u{a000}',
+        '\u{f8ff}',
+        '\u{fb00}',
+        '\u{ff00}',
+        '\u{ff61}',
+        '\u{1ffff}',
+        '\u{40000}',
+        '\u{80}',
+        '\u{301}',
+        '\u{e9}',
+        '\u{1f600}',
+        '\u{ac00}',
+        '\u{10ffff}',
+    ];
+    let unit = |c: char| UnigramEncoder::unit(c.to_string().as_bytes(), 0);
+    for c in inside {
+        assert!(unit(c), "{c:?}");
+    }
+    for c in outside {
+        assert!(!unit(c), "{c:?}");
+    }
 }

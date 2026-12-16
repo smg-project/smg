@@ -142,8 +142,10 @@ const HOT_SIDE: u32 = 1 << HOT_SIDE_BITS;
 /// The window base of a table without the grid: past every 32-bit id, so
 /// that no pair reaches the window (the base is 64 bits for it).
 const NO_HOT_BASE: u64 = 1 << 32;
-/// The first merges of a list that [`MergeTable::merges_build_up`] reads
-/// before the walk is asked for: a list of fewer is not walked.
+/// The first merges of a byte-level list that [`MergeTable::merges_build_up`]
+/// reads before the walk is asked for, and the minimum merge count that starts
+/// the walk on the sentencepiece path (where nothing is sampled): a list of
+/// fewer merges is not walked on either path.
 pub(super) const WHOLE_SAMPLE: usize = 32;
 /// The merges of the sample that must build on bytes and on each other
 /// for the walk to start: a list in learned order builds nearly all of its
@@ -319,7 +321,7 @@ pub(super) struct MergeTable {
 pub(super) struct WholeTokens(Box<[u64]>);
 
 impl WholeTokens {
-    /// Whether `id` merges whole from its own bytes.
+    /// Whether `id` merges whole from its own leaves.
     #[inline]
     pub(super) fn holds(&self, id: u32) -> bool {
         self.0
@@ -895,17 +897,17 @@ impl MergeTable {
             .collect()
     }
 
-    /// The tokens of `0..tokens` whose own bytes merge to them whole under
+    /// The tokens of `0..tokens` whose own leaves merge to them whole under
     /// the table, as far as a walk of `merges` (the merges the table was made
     /// of, in rank order: the file's read of them) proves it: the
     /// vocabulary seed takes a proven token's id as its ids without merging
-    /// its bytes (`NativeEncoder::vocabulary_seed_proven`), and merges the
-    /// bytes of every token the walk does not prove. The set may miss tokens
+    /// its symbols (`NativeEncoder::vocabulary_seed_proven`), and merges the
+    /// symbols of every token the walk does not prove. The set may miss tokens
     /// that merge whole; it holds none that does not.
     ///
     /// The proof is the one [`Self::from_ranks`] runs. A merge `(a, b)` of
-    /// rank `r` proves its product when each half is a byte's token or was
-    /// proven at a rank under `r`, and no pair across the cut merges first.
+    /// rank `r` proves its product when each half is a leaf (see below) or
+    /// was proven at a rank under `r`, and no pair across the cut merges first.
     /// Within each half the merges run in rising rank (every merge of a
     /// proven token ranks over the merges that formed its halves, so the
     /// least pair the merge can take next ranks over the one it took), and
@@ -914,7 +916,7 @@ impl MergeTable {
     /// last (the higher rank; of one token formed on both sides, the right
     /// one, as the leftmost of a tie merges first) and checks that the pair
     /// across the cut before that step did not merge first, down to the two
-    /// halves' bytes.
+    /// halves' leaves.
     ///
     /// The table keeps a pair listed twice at its later rank, so a merge
     /// proves only at the rank the table holds its pair at.
@@ -926,19 +928,32 @@ impl MergeTable {
     /// order prove next to nothing). A stop keeps what the walk proved
     /// before it. Holds `tokens` ids of state while it runs; the answer is a
     /// bit per token.
+    ///
+    /// `leaves` are the tokens a piece starts from: the bytes' tokens on the
+    /// byte-level path ([`Self::byte_tokens`]), the characters' tokens on
+    /// the sentencepiece path (`CharSymbols::char_tokens`). A proven
+    /// token's halves, taken apart down to leaves, spell it (each product is
+    /// the vocabulary's entry for its halves' spellings joined), so on a
+    /// vocabulary with one spelling an id the leaves are the symbols the
+    /// merge of its spelling starts from.
     #[inline(never)]
-    pub(super) fn tokens_merged_whole(&self, merges: &[[u32; 3]], tokens: usize) -> WholeTokens {
-        // A token's state: unset, a byte's token, or two over the rank of
-        // the merge that proved it (zero for unset, so that the list is a
-        // zeroed allocation rather than a fill).
+    pub(super) fn tokens_merged_whole(
+        &self,
+        merges: &[[u32; 3]],
+        tokens: usize,
+        leaves: impl Iterator<Item = u32>,
+    ) -> WholeTokens {
+        // A token's state: unset, a leaf, or two over the rank of the merge
+        // that proved it (zero for unset, so that the list is a zeroed
+        // allocation rather than a fill).
         const UNSET: u32 = 0;
-        const BYTE: u32 = 1;
+        const LEAF: u32 = 1;
         #[cfg(test)]
         self.walks.fetch_add(1, super::Ordering::Relaxed);
         let mut formed = vec![UNSET; tokens];
-        for &id in &self.byte_ids {
+        for id in leaves {
             if let Some(state) = formed.get_mut(id as usize) {
-                *state = BYTE;
+                *state = LEAF;
             }
         }
         let mut whole = WholeTokens(vec![0; tokens.div_ceil(64)].into_boxed_slice());
@@ -953,7 +968,7 @@ impl MergeTable {
                 // Ranks stay under `MAX_RANKS`: they fit a rank.
                 let rank = at as u32;
                 at += 1;
-                // Each half formed (a byte, or proven at a lower rank: the
+                // Each half formed (a leaf, or proven at a lower rank: the
                 // walk runs in rank order), the product not formed yet, and
                 // the table holding the pair at this rank (a pair listed
                 // again it keeps at its later listing).
@@ -969,10 +984,10 @@ impl MergeTable {
                 }
                 let (mut x, mut y, mut of_x, mut of_y) = (a, b, of_a, of_b);
                 let proven_here = loop {
-                    if of_x == BYTE && of_y == BYTE {
+                    if of_x == LEAF && of_y == LEAF {
                         break true;
                     }
-                    if of_y == BYTE || (of_x != BYTE && of_x > of_y) {
+                    if of_y == LEAF || (of_x != LEAF && of_x > of_y) {
                         // The left half's last symbol formed last: before it,
                         // its right half stood beside `y`, and that pair must
                         // not merge first (an equal rank is the same pair, to
@@ -1048,6 +1063,11 @@ impl MergeTable {
             })
             .count();
         built >= WHOLE_SAMPLE_BUILT
+    }
+
+    /// The tokens of the bytes, the leaves of the byte-level walk.
+    pub(super) fn byte_tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        self.byte_ids.iter().copied()
     }
 
     /// Reads one word of every line of the table, the buckets first, then
@@ -1179,6 +1199,27 @@ impl MergeTable {
     /// symbol here, as under the byte merge.
     #[inline(never)]
     pub(super) fn merge_preformed(&self, piece: &[u8], ids: &mut Vec<u32>) -> bool {
+        // Every symbol takes at least one byte of the piece, so a piece of
+        // at most `SHORT_PIECE_SMALL` bytes fits a segment of that many
+        // symbols and never outgrows it.
+        if piece.len() <= SHORT_PIECE_SMALL {
+            self.merge_preformed_in::<SHORT_PIECE_SMALL, false>(piece, ids)
+        } else {
+            self.merge_preformed_in::<SHORT_PIECE_SYMBOLS, true>(piece, ids)
+        }
+    }
+
+    /// [`Self::merge_preformed`] over a segment of `N` symbols, out of line
+    /// so each segment size keeps its own stack frame and body: a segment
+    /// is read only below its count of symbols, so its size bounds what it
+    /// holds and nothing else, and `CAN_OVERFLOW` is `false` where the
+    /// piece's length fits `N`.
+    #[inline(never)]
+    fn merge_preformed_in<const N: usize, const CAN_OVERFLOW: bool>(
+        &self,
+        piece: &[u8],
+        ids: &mut Vec<u32>,
+    ) -> bool {
         debug_assert!(
             !self.lacks_a_token_for(piece),
             "a piece holding a byte the table has no token for is the model's"
@@ -1187,7 +1228,7 @@ impl MergeTable {
         if pre.is_empty() || !pre.pays_off(piece) {
             return false;
         }
-        let mut segment = [0u32; SHORT_PIECE_SYMBOLS];
+        let mut segment = [0u32; N];
         let mut n = 0usize;
         let mut overflow = false;
         let mut start = 0usize;
@@ -1232,7 +1273,13 @@ impl MergeTable {
             match pre.token_at(piece, i, len, cp) {
                 Some(id) => {
                     if prev != NO_CHAR && !pre.joinable(prev, cp) {
-                        self.merge_segment(&segment, n, overflow, &piece[start..i], ids);
+                        self.merge_segment::<CAN_OVERFLOW>(
+                            &segment,
+                            n,
+                            overflow,
+                            &piece[start..i],
+                            ids,
+                        );
                         n = 0;
                         overflow = false;
                         start = i;
@@ -1258,22 +1305,28 @@ impl MergeTable {
         if !any {
             return false;
         }
-        self.merge_segment(&segment, n, overflow, &piece[start..], ids);
+        self.merge_segment::<CAN_OVERFLOW>(&segment, n, overflow, &piece[start..], ids);
         true
     }
 
     /// One segment of [`Self::merge_preformed`]: its `n` symbols, or its
     /// `bytes` when it outgrew the arrays.
     #[inline(always)]
-    fn merge_segment(
+    fn merge_segment<const CAN_OVERFLOW: bool>(
         &self,
-        segment: &[u32; SHORT_PIECE_SYMBOLS],
+        segment: &[u32],
         n: usize,
         overflow: bool,
         bytes: &[u8],
         ids: &mut Vec<u32>,
     ) {
-        if overflow {
+        // Every symbol takes at least one byte, so a piece short enough for
+        // the short segment never outgrows it.
+        debug_assert!(
+            !overflow || CAN_OVERFLOW,
+            "a piece outgrew the short segment"
+        );
+        if CAN_OVERFLOW && overflow {
             self.merge_bytes(bytes, ids);
         } else if n == 1 {
             ids.push(segment[0]);
@@ -1394,13 +1447,8 @@ impl MergeTable {
 /// Appends `symbol` to a segment of [`MergeTable::merge_preformed`], or
 /// marks the segment as outgrown.
 #[inline(always)]
-fn push_symbol(
-    segment: &mut [u32; SHORT_PIECE_SYMBOLS],
-    n: &mut usize,
-    overflow: &mut bool,
-    symbol: u32,
-) {
-    if *n < SHORT_PIECE_SYMBOLS {
+fn push_symbol(segment: &mut [u32], n: &mut usize, overflow: &mut bool, symbol: u32) {
+    if *n < segment.len() {
         segment[*n] = symbol;
         *n += 1;
     } else {

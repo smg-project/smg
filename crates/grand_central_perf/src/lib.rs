@@ -52,4 +52,5 @@ pub mod cells;
 pub mod programs;
 pub mod report;
 pub mod run;
+pub mod scaling;
 pub mod table;
