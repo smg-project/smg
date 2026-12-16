@@ -373,6 +373,7 @@ async fn load_tokenizer(
 }
 
 /// [`tokenizer_shares`] rereads files to check for reuse, avoiding a second parse on a hit.
+/// A tokenizer is shared only within one `--chat-renderer` choice, which the load selects.
 /// With remote code disabled (`None`), the factory skips Python renderer discovery.
 async fn load_from_source(
     source: &str,
@@ -382,7 +383,10 @@ async fn load_from_source(
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
-        move || FilesRead::of(&source, chat_template.as_deref())
+        move || {
+            FilesRead::of(&source, chat_template.as_deref())
+                .map(|files| files.rendered_by(chat_renderer))
+        }
     };
     tokenizer_shares::shares(trust_remote_code)
         .load(read, || async move {

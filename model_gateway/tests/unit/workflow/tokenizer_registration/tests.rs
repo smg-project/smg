@@ -668,6 +668,51 @@ async fn the_chat_renderer_choice_reaches_the_loaded_tokenizer() {
     assert!(error.to_string().starts_with(ChatRendererRefused::PREFIX));
 }
 
+/// Loads of one checkpoint under two `--chat-renderer` choices hold two
+/// tokenizers while the first is still held, each rendering as its own
+/// choice says; a load under the first choice again shares the first.
+#[tokio::test]
+async fn loads_of_one_checkpoint_under_two_chat_renderer_choices_hold_two_tokenizers() {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
+    )
+    .unwrap();
+    let source = dir.path().to_str().unwrap();
+    let render = |tokenizer: &Arc<dyn Tokenizer>| {
+        tokenizer
+            .apply_chat_template(
+                &[serde_json::json!({"role": "user", "content": "q"})],
+                llm_tokenizer::chat_template::ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    let encoder = load_from_source(source, None, None, ChatRenderer::Auto)
+        .await
+        .unwrap();
+    let template = load_from_source(source, None, None, ChatRenderer::Template)
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&encoder, &template));
+    assert!(render(&encoder).contains("Reasoning Effort: 75"));
+    assert_eq!(render(&template), "[user]q");
+
+    let again = load_from_source(source, None, None, ChatRenderer::Auto)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&encoder, &again));
+}
+
 /// A load that panics on the pool unwinds the step's task, as it did when
 /// it ran there: it is not turned into a failed load the step retries.
 #[tokio::test]
