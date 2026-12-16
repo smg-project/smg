@@ -6098,9 +6098,9 @@ impl ChatTemplateState {
     /// open (one bare turn's prompt does not end in `<think>`), else the
     /// first word the template compares `thinking_mode` with (`thinking_mode
     /// == '…'`) whose prompt ends in an empty thought (`</think>`), else
-    /// `None`. Kanana 2's template opens a
-    /// thought for `disabled` and writes an empty one for its own `no_think`;
-    /// MiniMax M3's closes its own think tokens for `disabled`, and keeps it.
+    /// `None`. Kanana 2's template opens a thought for `disabled` and writes
+    /// an empty one for its own `no_think`; MiniMax M3's closes its own think
+    /// tokens for `disabled`, and keeps it.
     fn rendered_thinking_mode_off(&self) -> Option<String> {
         let messages = [serde_json::json!({"role": "user", "content": "probe"})];
         // One instant for every render, as in `rendered_thinking_default`.
