@@ -496,7 +496,12 @@ async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
     file.report.loads[0].is_placeholder = true;
     sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
     assert_eq!(writer.0.load(Ordering::Relaxed), writes);
+    // A measured replay has the same restriction. Only a new veto
+    // starts a new run of consecutive clears.
     file.report.loads[0].is_placeholder = false;
+    sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
+    assert_eq!(writer.0.load(Ordering::Relaxed), writes);
+    file.note_vote(writer.version(), Some(true));
     sink.judge_poll(&worker, &file.report, Some(file), &merged, writer.version());
     assert_eq!(writer.0.load(Ordering::Relaxed), writes + 1);
 }
