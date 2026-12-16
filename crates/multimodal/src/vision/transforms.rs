@@ -9301,7 +9301,8 @@ mod tests {
             let actual = resize_bicubic_torch_f32(&tensor, out_h, out_w);
             #[cfg(target_arch = "x86_64")]
             {
-                let expect_avx2 = std::arch::is_x86_feature_detected!("avx2")
+                let expect_avx2 = !cfg!(all(target_feature = "avx2", target_feature = "fma"))
+                    && std::arch::is_x86_feature_detected!("avx2")
                     && std::arch::is_x86_feature_detected!("fma");
                 assert_eq!(
                     cubic_avx2::take_took(),
@@ -9311,6 +9312,8 @@ mod tests {
                 let fallback =
                     cubic_avx2::with_hidden(|| resize_bicubic_torch_f32(&tensor, out_h, out_w));
                 assert!(!cubic_avx2::take_took(), "hidden road must not take avx2");
+                let (x_axis, y_axis) = (torch_cubic_axis(w, out_w), torch_cubic_axis(h, out_h));
+                let plain = torch_cubic_passes(&tensor, &x_axis, &y_axis);
                 assert_eq!(
                     actual
                         .iter()
@@ -9318,6 +9321,14 @@ mod tests {
                         .position(|(a, b)| a.to_bits() != b.to_bits()),
                     None,
                     "{w}x{h} -> {out_w}x{out_h}: avx2 differs from fallback"
+                );
+                assert_eq!(
+                    actual
+                        .iter()
+                        .zip(plain.iter())
+                        .position(|(a, b)| a.to_bits() != b.to_bits()),
+                    None,
+                    "{w}x{h} -> {out_w}x{out_h}: avx2 differs from plain"
                 );
             }
             assert_eq!(
