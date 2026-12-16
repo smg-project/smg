@@ -28,6 +28,9 @@
 //! little touches little, and a thread that encodes much pays the pages of
 //! one table, not of every table it grew through.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::run_fits;
 
 /// Longest piece the table keys: its bytes and length fit a `u128`.
@@ -321,6 +324,12 @@ pub(super) struct ShortPieceTable {
     len: usize,
     /// One less than the slot count, a power of two.
     mask: usize,
+    /// Calls of [`Self::probe_hashed`] (including via [`Self::probe`]).
+    #[cfg(test)]
+    probes: AtomicUsize,
+    /// Calls of [`Self::insert`] (the probing insert).
+    #[cfg(test)]
+    pub(super) probed_inserts: usize,
 }
 
 /// What [`ShortPieceTable::vacancy_state`] finds at a waiting piece's recorded
@@ -403,7 +412,24 @@ impl ShortPieceTable {
             spill: Vec::new(),
             len: 0,
             mask: slots - 1,
+            #[cfg(test)]
+            probes: AtomicUsize::new(0),
+            #[cfg(test)]
+            probed_inserts: 0,
         }
+    }
+
+    /// Calls of [`Self::probe_hashed`] observed since the last reset.
+    #[cfg(test)]
+    pub(super) fn probe_count(&self) -> usize {
+        self.probes.load(Ordering::Relaxed)
+    }
+
+    /// Resets the test-only probe counters.
+    #[cfg(test)]
+    pub(super) fn reset_probe_counts(&mut self) {
+        self.probes.store(0, Ordering::Relaxed);
+        self.probed_inserts = 0;
     }
 
     /// Slots the table can grow to before it moves.
@@ -573,6 +599,8 @@ impl ShortPieceTable {
     /// [`Self::probe`] from the key's precomputed hash ([`Self::hash_of`]).
     #[inline(always)]
     pub(super) fn probe_hashed(&self, key: ShortPieceKey, hash: u64) -> Result<&Entry, Vacancy> {
+        #[cfg(test)]
+        self.probes.fetch_add(1, Ordering::Relaxed);
         debug_assert_eq!(hash, Self::hash_of(key));
         let (mut slot, tag) = self.home(hash);
         loop {
@@ -745,6 +773,10 @@ impl ShortPieceTable {
     /// [`PROBE_SLOTS`](super::PROBE_SLOTS) taken slots, as [`Self::insert_at`]
     /// and [`Self::keep`] do.
     pub(super) fn insert(&mut self, key: ShortPieceKey, ids: &[u32], bound: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.probed_inserts += 1;
+        }
         if ids.is_empty() || ids.len() > MAX_IDS {
             return false;
         }
