@@ -5656,10 +5656,17 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
 
 /// Through the DeepSeek V4 encoder a chat request that ends with an
 /// assistant message ends with the generation header, as DeepSeek's API
-/// renders it, and reports it: with thinking on, the reasoning parser
-/// starts inside the thought the header opens. A request that sets
-/// `add_generation_prompt: false` keeps the message closed: no header, and
-/// the parser starts in content.
+/// renders it, and reports it. Two readings of the prompt follow it: the
+/// tokenizer's thinking switch (`chat_reasoning_starts_in_rendered_prefill`),
+/// and the DeepSeek V4 table that reads the response, which replays the
+/// prompt and decides where the reader starts wherever the replay leaves the
+/// thought open or closed (the gateway asks the switch only otherwise). With
+/// the header both start inside the thought in thinking mode, and in content
+/// with thinking off. Under `add_generation_prompt: false` the message stays
+/// closed and no header is reported: the switch says content, but the table
+/// starts inside the thought, as it starts every turn that a final
+/// end-of-sentence leaves unopened, so the reader the gateway serves with
+/// starts there.
 #[test]
 fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_generation_header() {
     let dir = tempfile::tempdir().unwrap();
@@ -5677,25 +5684,43 @@ fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_gene
     )
     .unwrap();
     let tok = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
-    for (add_generation_prompt, ending, header) in [
+    let table = symphony::formats::deepseek_v4();
+    // The request's own fields, the prompt's end, the reported header, the
+    // tokenizer's switch, and whether the table starts inside the thought.
+    for (fields, ending, header, switch, thought) in [
         (
-            json!(null),
+            json!({}),
             "Hello.<｜end▁of▁sentence｜><｜Assistant｜><think>",
             true,
+            true,
+            true,
         ),
-        (json!(false), "Hello.<｜end▁of▁sentence｜>", false),
+        (
+            json!({"thinking": {"type": "disabled"}}),
+            "Hello.<｜end▁of▁sentence｜><｜Assistant｜></think>",
+            true,
+            false,
+            false,
+        ),
+        (
+            json!({"add_generation_prompt": false}),
+            "Hello.<｜end▁of▁sentence｜>",
+            false,
+            false,
+            true,
+        ),
     ] {
         let mut body = json!({"model": "m", "messages": [
             {"role": "user", "content": "Hi"},
             {"role": "assistant", "content": "Hello."}
         ]});
-        if !add_generation_prompt.is_null() {
-            body["add_generation_prompt"] = add_generation_prompt;
+        for (key, value) in fields.as_object().unwrap() {
+            body[key] = value.clone();
         }
         let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
         let processed = process_chat_messages(&request, tok.as_ref(), None).unwrap();
         assert!(processed.text.ends_with(ending), "{:?}", processed.text);
-        assert_eq!(processed.generation_prompt, header);
+        assert_eq!(processed.generation_prompt, header, "{fields}");
         assert!(!processed.continued_final_message);
         assert_eq!(
             chat_reasoning_starts_in_rendered_prefill(
@@ -5704,8 +5729,13 @@ fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_gene
                 processed.continued_final_message,
                 tok.as_ref(),
             ),
-            header,
-            "the reasoning parser starts inside the thought exactly when the header opens one"
+            switch,
+            "the tokenizer's thinking switch for {fields}"
+        );
+        assert_eq!(
+            table.reasoning_open(&processed.text),
+            thought,
+            "where the DeepSeek V4 table starts the reader for {fields}"
         );
     }
 }

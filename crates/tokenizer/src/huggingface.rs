@@ -4735,13 +4735,17 @@ fn apply_deepseek_v4(
         add_default_bos_token: true,
         drop_thinking: resolve_drop_thinking(msgs),
         reasoning_effort,
-        // Read for the generation header after a final assistant message
-        // (and alone, with no message): DeepSeek's API writes it, the
-        // engine's encoder does not, and `false` keeps the engine's render.
-        add_generation_prompt: params.add_generation_prompt,
     };
-    deepseek_v4::render_messages(msgs, thinking_mode, &encode_params)
-        .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
+    // `add_generation_prompt` decides the generation header after a final
+    // assistant message (and alone, with no message): DeepSeek's API writes
+    // it, the engine's encoder does not, and `false` keeps the engine's render.
+    deepseek_v4::render_messages(
+        msgs,
+        thinking_mode,
+        &encode_params,
+        params.add_generation_prompt,
+    )
+    .map_err(|e| Error::msg(format!("DeepSeek V4 encode failed: {e}")))
 }
 
 // ---------------------------------------------------------------------------

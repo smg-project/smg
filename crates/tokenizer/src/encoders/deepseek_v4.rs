@@ -116,14 +116,6 @@ pub struct EncodeParams {
     pub add_default_bos_token: bool,
     pub drop_thinking: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// Whether the prompt ends with the generation header where the
-    /// checkpoint's script writes none: after a final assistant message,
-    /// and alone in an empty conversation (`true`, DeepSeek's API). The
-    /// header after a final user, developer or system message is written
-    /// either way, as the engines' encoders write it whatever the request
-    /// asks; `false` keeps a final assistant message closed with nothing
-    /// after it.
-    pub add_generation_prompt: bool,
 }
 impl Default for EncodeParams {
     fn default() -> Self {
@@ -131,7 +123,6 @@ impl Default for EncodeParams {
             add_default_bos_token: true,
             drop_thinking: true,
             reasoning_effort: None,
-            add_generation_prompt: true,
         }
     }
 }
@@ -474,6 +465,13 @@ fn opens_a_turn(turn: &Turn<'_>, next_role: Option<&str>, add_generation_prompt:
 ///
 /// The signature mirrors the Python `encode_messages` function;
 /// `context` is omitted because SMG always renders from scratch.
+///
+/// The prompt always ends as DeepSeek's API ends it: with the generation
+/// header, after a final assistant message too and alone in an empty
+/// conversation, unless the final assistant message is continued (`wo_eos`).
+/// A caller that wants a final assistant message closed with nothing after
+/// it, as the checkpoint's script renders it, renders through the tokenizer's
+/// `apply_chat_template` with `add_generation_prompt: false`.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "public API mirrors the documented Rust signature with a borrow"
@@ -483,7 +481,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages, thinking_mode, params)
+    render_messages(messages, thinking_mode, params, true)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -491,6 +489,13 @@ pub fn encode_messages(
 /// `marks`): the form the tokenizer wrapper encodes by segments, so that a
 /// control-token spelling typed in a message stays text. Request strings
 /// lose any mark a client wrote into them first.
+///
+/// `add_generation_prompt` is the request's flag. `true` ends the prompt
+/// as [`encode_messages`] does. `false` keeps the checkpoint's script's
+/// ending where the script writes no header: a final assistant message
+/// closed with nothing after it, and BOS alone for an empty conversation.
+/// The header after a final user, developer or system message is written
+/// either way, as the engines' encoders write it whatever the request asks.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "the same signature as `encode_messages`"
@@ -499,6 +504,7 @@ pub(crate) fn render_messages(
     messages: &[Value],
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
+    add_generation_prompt: bool,
 ) -> Result<String, DsEncodingError> {
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
@@ -526,7 +532,7 @@ pub(crate) fn render_messages(
         let last_user_idx = find_last_user_index(&full_messages);
         full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
     }
-    if full_messages.is_empty() && params.add_generation_prompt {
+    if full_messages.is_empty() && add_generation_prompt {
         // No message to follow: the effort prefix and the generation header
         // alone, as DeepSeek's API writes them (the script writes BOS alone).
         push_reasoning_effort(&mut prompt, thinking_mode, params.reasoning_effort);
@@ -539,7 +545,7 @@ pub(crate) fn render_messages(
             thinking_mode,
             effective_drop_thinking,
             params.reasoning_effort,
-            params.add_generation_prompt,
+            add_generation_prompt,
         )?);
     }
     Ok(prompt)
@@ -893,6 +899,12 @@ mod tests {
         encode_messages(messages, mode, &params).unwrap()
     }
 
+    /// The render the shim makes for a request that sets
+    /// `add_generation_prompt: false`.
+    fn render_closed(messages: &[Value], mode: ThinkingMode, params: EncodeParams) -> String {
+        marks::strip(&render_messages(messages, mode, &params, false).unwrap()).into_owned()
+    }
+
     /// Every assistant message opens with the assistant header, as DeepSeek's
     /// API writes it: first in the conversation and right after another
     /// assistant message too, where the checkpoint's script writes none
@@ -962,10 +974,7 @@ mod tests {
     #[test]
     fn a_final_assistant_message_is_followed_by_the_generation_header() {
         let msgs = [user("hi"), assistant("Hello")];
-        let closed = EncodeParams {
-            add_generation_prompt: false,
-            ..EncodeParams::default()
-        };
+        let params = EncodeParams::default();
         for (mode, think) in [
             (ThinkingMode::Thinking, THINKING_START_TOKEN),
             (ThinkingMode::Chat, THINKING_END_TOKEN),
@@ -979,17 +988,19 @@ mod tests {
             let history =
                 format!("{BOS_TOKEN}{USER_SP_TOKEN}hi{ASSISTANT_SP_TOKEN}{open}Hello{EOS_TOKEN}");
             assert_eq!(
-                render(&msgs, mode, EncodeParams::default()),
+                render(&msgs, mode, params),
                 format!("{history}{ASSISTANT_SP_TOKEN}{think}")
             );
-            assert_eq!(render(&msgs, mode, closed), history);
+            assert_eq!(render_closed(&msgs, mode, params), history);
         }
         let continued = [
             user("hi"),
             json!({ "role": "assistant", "content": "Sure,", "wo_eos": true }),
         ];
-        for params in [EncodeParams::default(), closed] {
-            let out = render(&continued, ThinkingMode::Chat, params);
+        for out in [
+            render(&continued, ThinkingMode::Chat, params),
+            render_closed(&continued, ThinkingMode::Chat, params),
+        ] {
             assert_eq!(
                 out,
                 format!(
@@ -1021,17 +1032,16 @@ mod tests {
             render(&none, ThinkingMode::Chat, high),
             format!("{BOS_TOKEN}{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}")
         );
-        let closed = EncodeParams {
-            add_generation_prompt: false,
-            ..high
-        };
-        assert_eq!(render(&none, ThinkingMode::Thinking, closed), BOS_TOKEN);
+        assert_eq!(
+            render_closed(&none, ThinkingMode::Thinking, high),
+            BOS_TOKEN
+        );
         for (last, text) in [
             (user("q"), format!("{USER_SP_TOKEN}q")),
             (json!({ "role": "system", "content": "S" }), "S".to_string()),
         ] {
             assert_eq!(
-                render(&[last], ThinkingMode::Chat, closed),
+                render_closed(&[last], ThinkingMode::Chat, high),
                 format!("{BOS_TOKEN}{text}{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}")
             );
         }
@@ -1043,12 +1053,8 @@ mod tests {
     #[test]
     fn the_headers_inside_the_conversation_do_not_follow_the_generation_prompt() {
         let msgs = [assistant("a1"), assistant("a2")];
-        let closed = EncodeParams {
-            add_generation_prompt: false,
-            ..EncodeParams::default()
-        };
         assert_eq!(
-            render(&msgs, ThinkingMode::Chat, closed),
+            render_closed(&msgs, ThinkingMode::Chat, EncodeParams::default()),
             format!(
                 "{BOS_TOKEN}{ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}a1{EOS_TOKEN}\
                  {ASSISTANT_SP_TOKEN}{THINKING_END_TOKEN}a2{EOS_TOKEN}"
