@@ -8057,7 +8057,11 @@ fn read_image_header(
         } else if transparency == TransparencyPolicy::CompositeOverWhite
             && !matches!(color, image::ColorType::Rgba8 | image::ColorType::Rgba16)
         {
-            // Other alpha layouts first expand to RGBA8 before compositing.
+            // Other alpha layouts are charged as if they expanded to RGBA8
+            // first. `La8` and `La16` do not (`composite_luma_a_over_white`), but
+            // keep the charge: its slack stands in for what `scratch` misses for
+            // them (pinned by
+            // `gray_alpha_and_keyed_16bit_gray_reservations_match_main`).
             pixel_bytes(width, height, 7)
         } else {
             pixel_bytes(width, height, 3)
