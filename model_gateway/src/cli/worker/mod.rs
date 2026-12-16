@@ -2,37 +2,54 @@
 
 mod controller;
 
-use std::{
-    io::{self, Write},
-    path::PathBuf,
-    process::ExitCode,
-    time::Duration,
-};
+use std::{collections::HashSet, process::ExitCode};
 
-use anyhow::{Context, Result};
 use clap::{
     builder::NonEmptyStringValueParser, error::ErrorKind, ArgAction, Args, CommandFactory, Parser,
-    Subcommand,
+    Subcommand, ValueEnum,
 };
-use tokio::{runtime::Builder, time::timeout};
-use tonic::metadata::AsciiMetadataValue;
-use url::Url;
+#[cfg(test)]
+pub(in crate::cli) use controller::write_event;
+use smg_worker::identity::basic::RuntimeType;
 
-use crate::cli::spec::{controller::Client, origin, read_ca, PrincipalParser};
+use crate::{
+    cli::spec::{controller::one_line, ControlArgs},
+    config::validate_worker_url,
+};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(super) enum Wire {
+    Grpc,
+    Http,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(super) enum WorkerRole {
+    Single,
+    Prefill,
+    Decode,
+    Encode,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(super) enum Toggle {
+    On,
+    Off,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub(super) enum RegisterMode {
+    Add,
+    Replace,
+    Upsert,
+}
 
 /// Register, patch, deregister or list workers on a Grand Central controller
 #[derive(Parser, Debug)]
 #[command(bin_name = "smg worker")]
 pub(super) struct Worker {
-    /// HTTP or HTTPS URL of the controller's control listener
-    #[arg(long, value_name = "URL")]
-    controller: String,
-    /// Operator name the controller accepts without verification
-    #[arg(long, value_name = "NAME", value_parser = PrincipalParser)]
-    principal: AsciiMetadataValue,
-    /// PEM root certificate for HTTPS (required, at most 1 MiB)
-    #[arg(long, value_name = "FILE")]
-    ca_cert: Option<PathBuf>,
+    #[command(flatten)]
+    control: ControlArgs,
     #[command(subcommand)]
     operation: Operation,
 }
@@ -49,33 +66,33 @@ pub(super) struct Target {
 
 #[derive(Args, Debug)]
 pub(super) struct RegisterArgs {
-    /// Worker URL (e.g. grpc://host:port or http://host:port)
+    /// Worker URL (http://, https:// or grpc://)
     #[arg(long, value_name = "URL", value_parser = NonEmptyStringValueParser::new())]
     pub(super) url: String,
     /// Wire protocol (required for --mode add)
-    #[arg(long, value_parser = ["grpc", "http"])]
-    pub(super) wire: Option<String>,
+    #[arg(long, value_enum)]
+    pub(super) wire: Option<Wire>,
     /// Worker role (required for --mode add)
-    #[arg(long, value_parser = ["single", "prefill", "decode", "encode"])]
-    pub(super) role: Option<String>,
+    #[arg(long, value_enum)]
+    pub(super) role: Option<WorkerRole>,
     /// Model ID served by the worker; repeat for multiple (required for --mode add)
     #[arg(long = "model", value_name = "MODEL", action = ArgAction::Append, value_parser = NonEmptyStringValueParser::new())]
     pub(super) models: Vec<String>,
-    /// Engine runtime name (e.g. sglang, vllm, trtllm; required for gRPC engines)
+    /// Engine runtime name (sglang, vllm, trtllm, mlx, tokenspeed; required for --wire grpc --mode add)
     #[arg(long, value_name = "NAME", value_parser = NonEmptyStringValueParser::new())]
     pub(super) runtime: Option<String>,
     /// Worker label as KEY=VALUE; repeat for multiple
     #[arg(long = "label", value_name = "KEY=VALUE", action = ArgAction::Append, value_parser = parse_label)]
     pub(super) labels: Vec<(String, String)>,
-    /// Controller health probes (`off` marks the worker ready immediately)
-    #[arg(long, value_parser = ["on", "off"], default_value = "on")]
-    pub(super) health_checks: String,
-    /// Subscribe to KV-cache events on this worker
-    #[arg(long, value_parser = ["on", "off"])]
-    pub(super) kv_events: Option<String>,
-    /// Registration mode
-    #[arg(long, value_parser = ["add", "replace", "upsert"], default_value = "add")]
-    pub(super) mode: String,
+    /// Controller health probes (`off` waits for readiness; unset on upsert/replace re-enables probes)
+    #[arg(long, value_enum, default_value = "on")]
+    pub(super) health_checks: Toggle,
+    /// Subscribe to KV-cache events on this gRPC worker
+    #[arg(long, value_enum)]
+    pub(super) kv_events: Option<Toggle>,
+    /// Registration mode (upsert and replace take labels and health checks whole from this call, and signals when --kv-events is set)
+    #[arg(long, value_enum, default_value = "add")]
+    pub(super) mode: RegisterMode,
 }
 
 #[derive(Subcommand, Debug)]
@@ -138,53 +155,108 @@ fn parse_label(raw: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
-impl Worker {
-    pub(super) fn run(self) -> ExitCode {
-        let Some(url) = origin(&self.controller) else {
-            usage_error(
+fn is_grpc_runtime(raw: &str) -> bool {
+    matches!(
+        raw.parse::<RuntimeType>(),
+        Ok(RuntimeType::Sglang
+            | RuntimeType::Vllm
+            | RuntimeType::Trtllm
+            | RuntimeType::Mlx
+            | RuntimeType::TokenSpeed)
+    )
+}
+
+fn check_unique_labels(labels: &[(String, String)]) -> Result<(), (ErrorKind, String)> {
+    let mut seen = HashSet::with_capacity(labels.len());
+    for (key, _) in labels {
+        if !seen.insert(key.as_str()) {
+            return Err((
                 ErrorKind::InvalidValue,
-                "--controller requires an HTTP or HTTPS origin without credentials, path, query or fragment",
-            )
-            .exit();
-        };
-        if (url.scheme() == "https") != self.ca_cert.is_some() {
-            usage_error(
-                ErrorKind::InvalidValue,
-                "HTTPS requires --ca-cert and HTTP does not accept it",
-            )
-            .exit();
-        }
-        if let Operation::Register(args) = &self.operation {
-            if args.mode == "add"
-                && (args.wire.is_none() || args.role.is_none() || args.models.is_empty())
-            {
-                usage_error(
-                    ErrorKind::MissingRequiredArgument,
-                    "--mode add requires --wire, --role and at least one --model",
-                )
-                .exit();
-            }
-        }
-        match self.execute(url) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                let _ = writeln!(io::stderr(), "error: {error:#}");
-                ExitCode::FAILURE
-            }
+                format!("duplicate --label key '{}'", one_line(key)),
+            ));
         }
     }
+    Ok(())
+}
 
-    fn execute(self, url: Url) -> Result<()> {
-        let ca = self.ca_cert.as_deref().map(read_ca).transpose()?;
-        let runtime = Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async {
-            let mut client = Client::new(&url, self.principal, ca)?;
-            timeout(
-                Duration::from_secs(30),
-                controller::send(&mut client, self.operation),
-            )
-            .await
-            .context("controller request timed out, check the worker list before retrying")?
-        })
+impl Operation {
+    fn validate(&self) -> Result<(), (ErrorKind, String)> {
+        match self {
+            Self::Register(args) => validate_register(args),
+            Self::Patch { labels, .. } => check_unique_labels(labels),
+            Self::Deregister { .. } | Self::List { .. } => Ok(()),
+        }
+    }
+}
+
+fn validate_register(args: &RegisterArgs) -> Result<(), (ErrorKind, String)> {
+    let invalid = |msg: &str| (ErrorKind::InvalidValue, msg.to_owned());
+    let missing = |msg: &str| (ErrorKind::MissingRequiredArgument, msg.to_owned());
+    if args.mode == RegisterMode::Add
+        && (args.wire.is_none() || args.role.is_none() || args.models.is_empty())
+    {
+        return Err(missing(
+            "--mode add requires --wire, --role and at least one --model",
+        ));
+    }
+    if let Err(error) = validate_worker_url(&args.url) {
+        return Err((
+            ErrorKind::InvalidValue,
+            format!("--url: {}", one_line(&error.to_string())),
+        ));
+    }
+    let scheme = args.url.split_once("://").map_or("", |(s, _)| s);
+    match (args.wire, scheme) {
+        (Some(Wire::Grpc), "grpc")
+        | (Some(Wire::Http), "http" | "https")
+        | (None, "http" | "https" | "grpc") => {}
+        (Some(Wire::Grpc), _) => {
+            return Err(invalid("--wire grpc requires a grpc:// worker --url"))
+        }
+        (Some(Wire::Http), _) => {
+            return Err(invalid(
+                "--wire http requires an http:// or https:// worker --url",
+            ))
+        }
+        (None, _) => {
+            return Err(invalid(
+                "--url requires an http://, https:// or grpc:// scheme",
+            ))
+        }
+    }
+    if args.wire == Some(Wire::Grpc) || scheme == "grpc" {
+        const GRPC_RUNTIMES: &str = "sglang, vllm, trtllm, mlx or tokenspeed";
+        match args.runtime.as_deref() {
+            None if args.mode == RegisterMode::Add => {
+                return Err(missing(&format!(
+                    "--wire grpc requires --runtime ({GRPC_RUNTIMES})"
+                )));
+            }
+            Some(runtime) if !is_grpc_runtime(runtime) => {
+                return Err(invalid(&format!(
+                    "--wire grpc requires a supported --runtime ({GRPC_RUNTIMES})"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if args.kv_events == Some(Toggle::On) && (args.wire == Some(Wire::Http) || scheme != "grpc") {
+        return Err(invalid(
+            "--kv-events on requires --wire grpc and a grpc:// worker --url",
+        ));
+    }
+    check_unique_labels(&args.labels)
+}
+
+impl Worker {
+    pub(super) fn run(self) -> ExitCode {
+        if let Err((kind, message)) = self.operation.validate() {
+            usage_error(kind, &message).exit();
+        }
+        self.control.run(
+            usage_error,
+            "controller request timed out, check the worker list before retrying",
+            async |client| controller::send(client, self.operation).await,
+        )
     }
 }

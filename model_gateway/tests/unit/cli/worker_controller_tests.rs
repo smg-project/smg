@@ -1,0 +1,137 @@
+use smg_grand_central::service::proto::{
+    worker_event::Event, HealthPolicy, Replaced, Snapshot, StatusChanged, WorkerEvent, WorkerRow,
+    WorkerStatus,
+};
+
+use super::*;
+
+fn row(id: u64, status: WorkerStatus) -> WorkerRow {
+    let mut row = WorkerRow::default();
+    row.id = id;
+    row.revision = 1;
+    row.status = status as i32;
+    row.wire = WireMode::Grpc as i32;
+    row.role = Role::Single as i32;
+    row.runtime = "sglang".to_owned();
+    row.models = vec!["m1".to_owned()];
+    row.url = "grpc://127.0.0.1:30001".to_owned();
+    row
+}
+
+fn event(inner: Event) -> WorkerEvent {
+    let mut event = WorkerEvent::default();
+    event.seq = 7;
+    event.membership_epoch = 2;
+    event.term = 3;
+    event.event = Some(inner);
+    event
+}
+
+#[test]
+fn wait_ready_fails_when_register_event_is_not_ready() {
+    let pending = row(0x2a, WorkerStatus::Pending);
+    let mut replaced = Replaced::default();
+    replaced.old = Some(row(0x11, WorkerStatus::Ready));
+    replaced.new = Some(pending.clone());
+    let cases = [
+        ("registered", event(Event::Registered(pending.clone()))),
+        ("relabelled", event(Event::Relabelled(pending.clone()))),
+        ("replaced", event(Event::Replaced(replaced))),
+    ];
+
+    for (prefix, reply) in cases {
+        let mut stderr = Vec::new();
+        let err = report_register(&mut stderr, &reply, true).expect_err("pending row must fail");
+        let printed = String::from_utf8(stderr).expect("utf8");
+        assert!(printed.starts_with(prefix), "{printed}");
+        assert!(printed.contains("status=pending"), "{printed}");
+        let message = format!("{err:#}");
+        assert!(message.contains("000000000000002a"), "{message}");
+        assert!(message.contains("status=pending"), "{message}");
+        assert!(message.contains("--mode upsert"), "{message}");
+    }
+
+    let mut ready_out = Vec::new();
+    report_register(
+        &mut ready_out,
+        &event(Event::Registered(row(0x2a, WorkerStatus::Ready))),
+        true,
+    )
+    .expect("ready row succeeds");
+    assert!(String::from_utf8(ready_out)
+        .expect("utf8")
+        .contains("status=ready"));
+
+    let mut unwaited_out = Vec::new();
+    report_register(&mut unwaited_out, &event(Event::Registered(pending)), false)
+        .expect("pending row succeeds when wait_ready is false");
+}
+
+#[test]
+fn truncated_snapshot_fails_with_empty_stdout() {
+    let mut snapshot = Snapshot::default();
+    snapshot.controller_id = "c1".to_owned();
+    snapshot.term = 4;
+    snapshot.generation = 2;
+    snapshot.workers = vec![row(1, WorkerStatus::Ready)];
+    snapshot.truncated = true;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let err = write_snapshot(&mut stdout, &mut stderr, &snapshot)
+        .expect_err("truncated snapshot must fail");
+    assert!(stdout.is_empty(), "partial list must not reach stdout");
+    let meta = String::from_utf8(stderr).expect("utf8");
+    assert!(meta.contains("workers=1 truncated=true"), "{meta}");
+    let message = format!("{err:#}");
+    assert!(message.contains("truncated"), "{message}");
+    assert!(message.contains("--model"), "{message}");
+
+    snapshot.truncated = false;
+    let mut full_out = Vec::new();
+    let mut full_err = Vec::new();
+    write_snapshot(&mut full_out, &mut full_err, &snapshot).expect("complete snapshot succeeds");
+    let rows = String::from_utf8(full_out).expect("utf8");
+    assert!(rows.contains("id=0000000000000001"), "{rows}");
+}
+
+#[test]
+fn unknown_status_and_role_numbers_print_as_raw_integers() {
+    assert_eq!(status_name(0), "unspecified");
+    assert_eq!(status_name(99), "99");
+    assert_eq!(status_name(-1), "-1");
+    assert_eq!(role_name(0), "unspecified");
+    assert_eq!(role_name(99), "99");
+    assert_eq!(role_name(-1), "-1");
+
+    let mut stderr = Vec::new();
+    let mut status = StatusChanged::default();
+    status.worker_id = 0x10;
+    status.old = 99;
+    status.new = 100;
+    write_event(&mut stderr, &event(Event::Status(status))).expect("format status");
+    let text = String::from_utf8(stderr).expect("utf8");
+    assert!(text.contains("old=99 new=100"), "{text}");
+}
+
+#[test]
+fn write_row_prints_health_checks_off_only_when_disabled() {
+    let mut disabled = row(1, WorkerStatus::Ready);
+    let mut policy = HealthPolicy::default();
+    policy.disabled = true;
+    disabled.health_policy = Some(policy);
+
+    let mut out = Vec::new();
+    write_row(&mut out, &disabled).expect("format row");
+    assert!(String::from_utf8(out)
+        .expect("utf8")
+        .contains("health_checks=off"));
+
+    let mut enabled = row(1, WorkerStatus::Pending);
+    enabled.health_policy = Some(HealthPolicy::default());
+    let mut out = Vec::new();
+    write_row(&mut out, &enabled).expect("format row");
+    assert!(!String::from_utf8(out)
+        .expect("utf8")
+        .contains("health_checks=off"));
+}

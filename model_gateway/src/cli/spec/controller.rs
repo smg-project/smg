@@ -12,7 +12,8 @@ use smg_grand_central::{
     service::{
         proto::{
             grand_central_client::GrandCentralClient, ApplyMode, ApplyRequest, ApplyResult,
-            GetPolicySpecRequest, RollbackRequest,
+            DeregisterWorkerRequest, GetPolicySpecRequest, PatchWorkerRequest,
+            RegisterWorkerRequest, RollbackRequest, Snapshot, SnapshotRequest, WorkerEvent,
         },
         protocol::PRINCIPAL_ENTRY,
     },
@@ -27,12 +28,12 @@ use url::Url;
 use crate::server::install_crypto_provider;
 
 pub(in crate::cli) struct Client {
-    pub(in crate::cli) rpc: GrandCentralClient<Channel>,
+    rpc: GrandCentralClient<Channel>,
     principal: AsciiMetadataValue,
 }
 
 impl Client {
-    pub(in crate::cli) fn new(
+    pub(super) fn new(
         url: &Url,
         principal: AsciiMetadataValue,
         ca: Option<RootCertStore>,
@@ -58,12 +59,44 @@ impl Client {
         })
     }
 
-    pub(in crate::cli) fn request<T>(&self, message: T) -> Request<T> {
+    fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         request
             .metadata_mut()
             .insert(PRINCIPAL_ENTRY, self.principal.clone());
         request
+    }
+
+    pub(in crate::cli) async fn register_worker(
+        &mut self,
+        request: RegisterWorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let call = self.request(request);
+        Ok(self.rpc.register_worker(call).await?.into_inner())
+    }
+
+    pub(in crate::cli) async fn patch_worker(
+        &mut self,
+        request: PatchWorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let call = self.request(request);
+        Ok(self.rpc.patch_worker(call).await?.into_inner())
+    }
+
+    pub(in crate::cli) async fn deregister_worker(
+        &mut self,
+        request: DeregisterWorkerRequest,
+    ) -> Result<WorkerEvent> {
+        let call = self.request(request);
+        Ok(self.rpc.deregister_worker(call).await?.into_inner())
+    }
+
+    pub(in crate::cli) async fn get_snapshot(
+        &mut self,
+        request: SnapshotRequest,
+    ) -> Result<Snapshot> {
+        let call = self.request(request);
+        Ok(self.rpc.get_snapshot(call).await?.into_inner())
     }
 
     pub(super) async fn get(&mut self) -> Result<()> {

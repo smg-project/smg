@@ -2818,6 +2818,36 @@ mod tests {
         );
         let regular = cli_args_from(&["--worker-urls", "http://user:s3cret@10.0.0.7:9"]);
         assert!(regular.node_lines(&prefill, &[]).is_empty());
+
+        use smg_grand_central::service::proto::{
+            worker_event::Event, Removed, WorkerEvent, WorkerRow,
+        };
+        let format_event = |inner| {
+            let mut event = WorkerEvent::default();
+            event.event = Some(inner);
+            let mut out = Vec::new();
+            worker::write_event(&mut out, &event).expect("format worker event");
+            String::from_utf8(out).expect("utf8")
+        };
+        for (raw, shown) in [
+            ("http://p1:1", "http://p1:1"),
+            ("http://p2:2/", "http://p2:2/"),
+            ("http://user:s3cret@10.0.0.7:9", "http://***@10.0.0.7:9"),
+            ("http://p2:2/v1?token=s3cret", "http://p2:2/v1"),
+            ("http://user:s3cret@10.0.0.7:port", "<unparsable address>"),
+        ] {
+            let mut row = WorkerRow::default();
+            row.url = raw.to_owned();
+            let mut rem = Removed::default();
+            rem.registration_key = raw.to_owned();
+            for text in [
+                format_event(Event::Registered(row)),
+                format_event(Event::Removed(rem)),
+            ] {
+                assert!(text.contains(&format!("url={shown}")), "{text}");
+                assert!(!text.contains("s3cret"), "{text}");
+            }
+        }
     }
 
     /// A flag whose value has a required shape is refused by name when the

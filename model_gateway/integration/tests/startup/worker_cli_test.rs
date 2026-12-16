@@ -30,13 +30,15 @@ fn config(name: &str) -> Config {
 
 async fn serve(
     config: Config,
-    spec_file: &Path,
+    spec_file: Option<&Path>,
     role: State,
     check: impl AsyncFnOnce(SocketAddr, SocketAddr) -> Result<()>,
 ) -> Result<()> {
     let mut controller = Controller::bind(config).await?;
     controller.identity_as_told("control")?;
-    controller.spec_file(spec_file).await?;
+    if let Some(spec_file) = spec_file {
+        controller.spec_file(spec_file).await?;
+    }
     let addresses = controller.addresses();
     let control = addresses.of(Scope::Control).context("control listener")?;
     let gateway = addresses.of(Scope::Gateway).context("gateway listener")?;
@@ -61,7 +63,7 @@ async fn leader(check: impl AsyncFnOnce(SocketAddr, SocketAddr) -> Result<()>) -
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("policy.yaml");
     fs::write(&file, POLICY)?;
-    serve(config("single"), &file, State::Leader, check).await
+    serve(config("single"), Some(&file), State::Leader, check).await
 }
 
 fn client(url: &str, principal: &str) -> Command {
@@ -139,14 +141,15 @@ async fn register_list_patch_and_deregister_round_trip() -> Result<()> {
         .await?;
         assert!(out.is_empty(), "{out:?}");
         assert!(added.starts_with("registered "), "{added}");
+        assert_eq!(field(&added, "revision")?, "1");
         for expected in [
-            "revision=1",
             "status=ready",
             "wire=grpc",
             "role=single",
             "runtime=sglang",
             "models=meta-llama/Llama-3.1-8B",
             "url=grpc://127.0.0.1:30001",
+            "health_checks=off",
             "kv_events=on",
             "labels=tier=gpu,tokenizer_path=/models/llama",
         ] {
@@ -161,6 +164,7 @@ async fn register_list_patch_and_deregister_round_trip() -> Result<()> {
         assert_eq!(rows.lines().count(), 1, "{rows}");
         assert!(rows.contains(&format!("id={id}")), "{rows}");
         assert!(rows.contains("status=ready"), "{rows}");
+        assert!(rows.contains("health_checks=off"), "{rows}");
         assert!(rows.contains("kv_events=on"), "{rows}");
 
         let (empty, meta) = worker(control, &["list", "--model", "other"], 0).await?;
@@ -190,7 +194,7 @@ async fn register_list_patch_and_deregister_round_trip() -> Result<()> {
         .await?;
         assert!(out.is_empty(), "{out:?}");
         assert!(patched.starts_with("relabelled "), "{patched}");
-        assert!(patched.contains("revision=2"), "{patched}");
+        assert_eq!(field(&patched, "revision")?, "2");
         assert!(patched.contains("labels=tier=canary,zone=a"), "{patched}");
         assert!(!patched.contains("tokenizer_path"), "{patched}");
 
@@ -221,8 +225,30 @@ async fn register_list_patch_and_deregister_round_trip() -> Result<()> {
         assert!(out.is_empty(), "{out:?}");
         assert!(upserted.starts_with("relabelled "), "{upserted}");
         assert_eq!(field(&upserted, "id")?, id);
-        assert!(upserted.contains("revision=3"), "{upserted}");
+        assert_eq!(field(&upserted, "revision")?, "3");
+        assert!(upserted.contains("health_checks=off"), "{upserted}");
         assert!(upserted.contains("labels=tier=prod"), "{upserted}");
+
+        // Omitting --health-checks off on upsert re-enables probes and drops the flag in output.
+        let (out, probed) = worker(
+            control,
+            &[
+                "register",
+                "--url",
+                "grpc://127.0.0.1:30001",
+                "--mode",
+                "upsert",
+                "--label",
+                "tier=prod",
+            ],
+            0,
+        )
+        .await?;
+        assert!(out.is_empty(), "{out:?}");
+        assert!(probed.starts_with("relabelled "), "{probed}");
+        assert_eq!(field(&probed, "id")?, id);
+        assert_eq!(field(&probed, "revision")?, "4");
+        assert!(!probed.contains("health_checks=off"), "{probed}");
 
         let (out, replaced) = worker(
             control,
@@ -243,8 +269,9 @@ async fn register_list_patch_and_deregister_round_trip() -> Result<()> {
         assert_eq!(field(&replaced, "old")?, id);
         let new_id = field(&replaced, "id")?.to_owned();
         assert_ne!(new_id, id);
-        assert!(replaced.contains("revision=1"), "{replaced}");
+        assert_eq!(field(&replaced, "revision")?, "1");
         assert!(replaced.contains("status=ready"), "{replaced}");
+        assert!(replaced.contains("health_checks=off"), "{replaced}");
 
         let (out, drained) = worker(
             control,
@@ -344,11 +371,15 @@ async fn worker_refusals_and_control_character_escaping() -> Result<()> {
             0,
         )
         .await?;
+        assert_eq!(field(&added, "status")?, "pending");
+        assert!(!added.contains("health_checks=off"), "{added:?}");
         assert!(added.contains(shown), "{added:?}");
         assert_eq!(added.lines().count(), 1, "{added:?}");
         assert!(!added.contains(['\r', '\x1b', '\u{2028}']), "{added:?}");
 
         let (rows, _) = worker(control, &["list"], 0).await?;
+        assert_eq!(field(&rows, "status")?, "pending");
+        assert!(!rows.contains("health_checks=off"), "{rows:?}");
         assert!(rows.contains(shown), "{rows:?}");
         assert_eq!(rows.lines().count(), 1, "{rows:?}");
         assert!(!rows.contains(['\r', '\x1b', '\u{2028}']), "{rows:?}");
@@ -412,37 +443,44 @@ async fn a_standby_refuses_worker_writes() -> Result<()> {
         cfg.election.lease = LeasePlace::File(dir.path().join("lease"));
         cfg
     };
-    serve(replica("first"), &file, State::Leader, async |_, _| {
-        serve(
-            replica("second"),
-            &file,
-            State::Follower,
-            async |control, _| {
-                let (_, error) = worker(
-                    control,
-                    &[
-                        "register",
-                        "--url",
-                        "grpc://127.0.0.1:30001",
-                        "--wire",
-                        "grpc",
-                        "--role",
-                        "single",
-                        "--model",
-                        "m1",
-                    ],
-                    1,
-                )
-                .await?;
-                assert!(error.contains("does not lead"), "{error}");
-                let (_, error) =
-                    worker(control, &["deregister", "--id", "1", "--revision", "1"], 1).await?;
-                assert!(error.contains("does not lead"), "{error}");
-                Ok(())
-            },
-        )
-        .await
-    })
+    serve(
+        replica("first"),
+        Some(&file),
+        State::Leader,
+        async |_, _| {
+            serve(
+                replica("second"),
+                Some(&file),
+                State::Follower,
+                async |control, _| {
+                    let (_, error) = worker(
+                        control,
+                        &[
+                            "register",
+                            "--url",
+                            "grpc://127.0.0.1:30001",
+                            "--wire",
+                            "grpc",
+                            "--role",
+                            "single",
+                            "--runtime",
+                            "sglang",
+                            "--model",
+                            "m1",
+                        ],
+                        1,
+                    )
+                    .await?;
+                    assert!(error.contains("does not lead"), "{error}");
+                    let (_, error) =
+                        worker(control, &["deregister", "--id", "1", "--revision", "1"], 1).await?;
+                    assert!(error.contains("does not lead"), "{error}");
+                    Ok(())
+                },
+            )
+            .await
+        },
+    )
     .await
 }
 
@@ -461,7 +499,7 @@ async fn worker_trusts_the_controllers_private_ca() -> Result<()> {
     for listener in &mut cfg.listeners {
         listener.tls = Some(tls.clone());
     }
-    serve(cfg, &file, State::Leader, async |control, _| {
+    serve(cfg, Some(&file), State::Leader, async |control, _| {
         let url = format!("https://{control}");
         let wrong = ["--ca-cert", other.ca_cert_str(), "list"];
         command(&url, "operator", &wrong, 1).await?;
@@ -590,4 +628,289 @@ async fn worker_rejects_bad_arguments_before_dialing() -> Result<()> {
     assert_worker_usage(&error, "--principal");
     assert!(!error.contains("op\nerator"), "{error:?}");
     Ok(())
+}
+
+#[tokio::test]
+async fn worker_rejects_missing_or_unsupported_grpc_runtime() -> Result<()> {
+    let url = "http://127.0.0.1:1";
+    for args in [
+        &[
+            "register",
+            "--url",
+            "grpc://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+        ][..],
+        &[
+            "register",
+            "--url",
+            "grpc://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--runtime",
+            "generic",
+            "--model",
+            "m1",
+        ],
+        &[
+            "register",
+            "--url",
+            "grpc://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--runtime",
+            "bogus",
+            "--model",
+            "m1",
+        ],
+        &[
+            "register",
+            "--url",
+            "grpc://127.0.0.1:30001",
+            "--mode",
+            "upsert",
+            "--runtime",
+            "bogus",
+        ],
+    ] {
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert_worker_usage(&error, "--runtime");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_rejects_invalid_or_wire_mismatched_urls() -> Result<()> {
+    let url = "http://127.0.0.1:1";
+    let (_, error) = command(
+        url,
+        "operator",
+        &[
+            "register",
+            "--url",
+            "grpcs://user:s3cret@worker:8443",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--runtime",
+            "sglang",
+            "--model",
+            "m1",
+        ],
+        2,
+    )
+    .await?;
+    assert_worker_usage(&error, "grpcs://");
+    assert!(!error.contains("s3cret"), "{error}");
+
+    for args in [
+        &[
+            "register",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--runtime",
+            "sglang",
+            "--model",
+            "m1",
+        ][..],
+        &[
+            "register",
+            "--url",
+            "https://127.0.0.1:30001",
+            "--wire",
+            "grpc",
+            "--role",
+            "single",
+            "--runtime",
+            "sglang",
+            "--model",
+            "m1",
+        ],
+        &[
+            "register",
+            "--url",
+            "grpc://127.0.0.1:30001",
+            "--wire",
+            "http",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+        ],
+        &["register", "--url", "ipc:///tmp/worker", "--mode", "upsert"],
+        &[
+            "register",
+            "--url",
+            "tcp://127.0.0.1:30001",
+            "--mode",
+            "replace",
+        ],
+        &[
+            "register",
+            "--url",
+            "HTTP://127.0.0.1:30001",
+            "--wire",
+            "http",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+        ],
+    ] {
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert_worker_usage(&error, "--url");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_rejects_kv_events_on_for_http_workers() -> Result<()> {
+    let url = "http://127.0.0.1:1";
+    for args in [
+        &[
+            "register",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--wire",
+            "http",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+            "--kv-events",
+            "on",
+        ][..],
+        &[
+            "register",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--mode",
+            "upsert",
+            "--kv-events",
+            "on",
+        ],
+        &[
+            "register",
+            "--url",
+            "https://127.0.0.1:30001",
+            "--mode",
+            "replace",
+            "--kv-events",
+            "on",
+        ],
+    ] {
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert_worker_usage(&error, "--kv-events");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_rejects_duplicate_label_keys() -> Result<()> {
+    let url = "http://127.0.0.1:1";
+    for args in [
+        &[
+            "register",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--wire",
+            "http",
+            "--role",
+            "single",
+            "--model",
+            "m1",
+            "--label",
+            "tier=gpu",
+            "--label",
+            "tier=canary",
+        ][..],
+        &[
+            "patch",
+            "--id",
+            "1",
+            "--revision",
+            "1",
+            "--label",
+            "k\n1=a",
+            "--label",
+            "k\n1=b",
+        ],
+    ] {
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert_worker_usage(&error, "duplicate --label key");
+        assert!(!error.contains("k\n1"), "{error:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_redacts_credentials_in_mutation_and_list_output() -> Result<()> {
+    leader(async |control, _| {
+        let (_, added) = worker(
+            control,
+            &[
+                "register",
+                "--url",
+                "http://user:s3cret@127.0.0.1:30004/v1?token=s3cret",
+                "--wire",
+                "http",
+                "--role",
+                "single",
+                "--model",
+                "m1",
+            ],
+            0,
+        )
+        .await?;
+        assert!(
+            added.contains("url=http://***@127.0.0.1:30004/v1"),
+            "{added}"
+        );
+        assert!(!added.contains("s3cret"), "{added}");
+
+        let (rows, _) = worker(control, &["list"], 0).await?;
+        assert!(rows.contains("url=http://127.0.0.1:30004/v1"), "{rows}");
+        assert!(!rows.contains("s3cret"), "{rows}");
+        assert!(!rows.contains("token="), "{rows}");
+
+        let id = field(&added, "id")?.to_owned();
+        let (_, removed) =
+            worker(control, &["deregister", "--id", &id, "--revision", "1"], 0).await?;
+        assert!(
+            removed.contains("url=http://***@127.0.0.1:30004/v1"),
+            "{removed}"
+        );
+        assert!(!removed.contains("s3cret"), "{removed}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sourceless_controller_serves_worker_list() -> Result<()> {
+    serve(
+        config("sourceless"),
+        None,
+        State::Leader,
+        async |control, _| {
+            let (rows, meta) = worker(control, &["list"], 0).await?;
+            assert!(rows.is_empty(), "{rows:?}");
+            assert!(meta.contains("workers=0"), "{meta}");
+            Ok(())
+        },
+    )
+    .await
 }

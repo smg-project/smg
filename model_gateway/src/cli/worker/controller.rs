@@ -1,22 +1,28 @@
 //! Worker membership and snapshot RPCs on the Grand Central control listener.
 
-use std::io::{self, Write};
+use std::{
+    borrow::Cow,
+    io::{self, Write},
+};
 
 use anyhow::{bail, Result};
 use smg_grand_central::service::proto::{
     register_worker_request::Mode, snapshot_request::Slice, worker_event::Event,
     DeregisterWorkerRequest, HealthPolicy, PatchWorkerRequest, RegisterWorkerRequest, Role,
-    Signals, SnapshotRequest, WireMode, WorkerEvent, WorkerRow, WorkerSpec, WorkerStatus,
+    Signals, Snapshot, SnapshotRequest, WireMode, WorkerEvent, WorkerRow, WorkerSpec, WorkerStatus,
 };
+use smg_worker::identity::endpoint::Endpoint;
 
-use super::{Operation, RegisterArgs};
+use super::{Operation, RegisterArgs, RegisterMode, Toggle, Wire, WorkerRole};
 use crate::cli::spec::controller::{one_line, Client};
 
 pub(super) async fn send(client: &mut Client, operation: Operation) -> Result<()> {
     match operation {
         Operation::Register(args) => {
-            let call = client.request(register_request(args));
-            write_event(&client.rpc.register_worker(call).await?.into_inner())
+            let request = register_request(args);
+            let wait_ready = request.wait_ready;
+            let event = client.register_worker(request).await?;
+            report_register(&mut io::stderr().lock(), &event, wait_ready)
         }
         Operation::Patch {
             target,
@@ -28,43 +34,55 @@ pub(super) async fn send(client: &mut Client, operation: Operation) -> Result<()
             request.revision = target.revision;
             request.labels = labels.into_iter().collect();
             request.remove_labels = remove_labels;
-            let call = client.request(request);
-            write_event(&client.rpc.patch_worker(call).await?.into_inner())
+            let event = client.patch_worker(request).await?;
+            write_event(&mut io::stderr().lock(), &event)?;
+            Ok(())
         }
         Operation::Deregister { target, drain } => {
             let mut request = DeregisterWorkerRequest::default();
             request.worker_id = target.id;
             request.revision = target.revision;
             request.drain = drain;
-            let call = client.request(request);
-            write_event(&client.rpc.deregister_worker(call).await?.into_inner())
+            let event = client.deregister_worker(request).await?;
+            write_event(&mut io::stderr().lock(), &event)?;
+            Ok(())
         }
-        Operation::List { models } => list(client, models).await,
+        Operation::List { models } => {
+            let mut request = SnapshotRequest::default();
+            // Ask only the worker slice so synced standbys and sourceless controllers serve it.
+            request.slices = vec![Slice::Workers as i32];
+            request.models = models;
+            let snapshot = client.get_snapshot(request).await?;
+            write_snapshot(
+                &mut io::stdout().lock(),
+                &mut io::stderr().lock(),
+                &snapshot,
+            )
+        }
     }
 }
 
 fn register_request(args: RegisterArgs) -> RegisterWorkerRequest {
     let mut spec = WorkerSpec::default();
     spec.url = args.url;
-    if let Some(wire) = args.wire.as_deref() {
-        spec.set_wire(if wire == "grpc" {
-            WireMode::Grpc
-        } else {
-            WireMode::Http
+    if let Some(wire) = args.wire {
+        spec.set_wire(match wire {
+            Wire::Grpc => WireMode::Grpc,
+            Wire::Http => WireMode::Http,
         });
     }
-    if let Some(role) = args.role.as_deref() {
+    if let Some(role) = args.role {
         spec.set_role(match role {
-            "single" => Role::Single,
-            "prefill" => Role::Prefill,
-            "decode" => Role::Decode,
-            _ => Role::Encode,
+            WorkerRole::Single => Role::Single,
+            WorkerRole::Prefill => Role::Prefill,
+            WorkerRole::Decode => Role::Decode,
+            WorkerRole::Encode => Role::Encode,
         });
     }
     spec.models = args.models;
     spec.runtime = args.runtime.unwrap_or_default();
     spec.labels = args.labels.into_iter().collect();
-    let probes_off = args.health_checks == "off";
+    let probes_off = args.health_checks == Toggle::Off;
     if probes_off {
         let mut policy = HealthPolicy::default();
         policy.disabled = true;
@@ -72,30 +90,24 @@ fn register_request(args: RegisterArgs) -> RegisterWorkerRequest {
     }
     if let Some(events) = args.kv_events {
         let mut signals = Signals::default();
-        signals.events = events == "on";
+        signals.events = events == Toggle::On;
         spec.signals = Some(signals);
     }
     let mut request = RegisterWorkerRequest::default();
     request.spec = Some(spec);
-    request.set_mode(match args.mode.as_str() {
-        "replace" => Mode::Replace,
-        "upsert" => Mode::Upsert,
-        _ => Mode::Add,
+    request.set_mode(match args.mode {
+        RegisterMode::Add => Mode::Add,
+        RegisterMode::Replace => Mode::Replace,
+        RegisterMode::Upsert => Mode::Upsert,
     });
     // Controller accepts wait_ready only when probes are off, returning post-connect status.
     request.wait_ready = probes_off;
     request
 }
 
-async fn list(client: &mut Client, models: Vec<String>) -> Result<()> {
-    let mut request = SnapshotRequest::default();
-    // Ask only the worker slice so synced standbys and sourceless controllers serve it.
-    request.slices = vec![Slice::Workers as i32];
-    request.models = models;
-    let call = client.request(request);
-    let snapshot = client.rpc.get_snapshot(call).await?.into_inner();
+fn write_snapshot(out: &mut impl Write, err: &mut impl Write, snapshot: &Snapshot) -> Result<()> {
     writeln!(
-        io::stderr().lock(),
+        err,
         "controller={} term={} generation={} workers={} truncated={}",
         one_line(&snapshot.controller_id),
         snapshot.term,
@@ -103,17 +115,41 @@ async fn list(client: &mut Client, models: Vec<String>) -> Result<()> {
         snapshot.workers.len(),
         snapshot.truncated,
     )?;
-    let mut out = io::stdout().lock();
+    if snapshot.truncated {
+        bail!(
+            "worker list was truncated at {} rows; narrow the query with --model",
+            snapshot.workers.len(),
+        );
+    }
     for row in &snapshot.workers {
-        write_row(&mut out, row)?;
+        write_row(out, row)?;
         out.write_all(b"\n")?;
     }
     out.flush()?;
     Ok(())
 }
 
-fn write_event(event: &WorkerEvent) -> Result<()> {
-    let mut err = io::stderr().lock();
+fn report_register(err: &mut impl Write, event: &WorkerEvent, wait_ready: bool) -> Result<()> {
+    let row = write_event(err, event)?;
+    if wait_ready {
+        let Some(row) = row else {
+            bail!("controller returned a registration event without a worker row");
+        };
+        if WorkerStatus::try_from(row.status) != Ok(WorkerStatus::Ready) {
+            bail!(
+                "worker {:016x} registered without readiness (status={}); retry the same command with --mode upsert",
+                row.id,
+                status_name(row.status),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::cli) fn write_event<'a>(
+    err: &mut impl Write,
+    event: &'a WorkerEvent,
+) -> Result<Option<&'a WorkerRow>> {
     let (seq, epoch, term) = (event.seq, event.membership_epoch, event.term);
     match event.event.as_ref() {
         Some(Event::Registered(row) | Event::Relabelled(row)) => {
@@ -123,8 +159,9 @@ fn write_event(event: &WorkerEvent) -> Result<()> {
                 "relabelled"
             };
             write!(err, "{label} ")?;
-            write_row(&mut err, row)?;
+            write_row(err, row)?;
             writeln!(err, " seq={seq} epoch={epoch} term={term}")?;
+            Ok(Some(row))
         }
         Some(Event::Replaced(replaced)) => {
             let old = replaced.old.as_ref().map_or(0, |row| row.id);
@@ -136,27 +173,37 @@ fn write_event(event: &WorkerEvent) -> Result<()> {
                 "replaced old={old:016x} state_carried={} ",
                 replaced.state_carried
             )?;
-            write_row(&mut err, new)?;
+            write_row(err, new)?;
             writeln!(err, " seq={seq} epoch={epoch} term={term}")?;
+            Ok(Some(new))
         }
-        Some(Event::Status(status)) => writeln!(
-            err,
-            "status id={:016x} old={} new={} seq={seq} epoch={epoch} term={term}",
-            status.worker_id,
-            status_name(status.old),
-            status_name(status.new),
-        )?,
-        Some(Event::Removed(removed)) => writeln!(
-            err,
-            "removed id={:016x} revision={} draining={} url={} seq={seq} epoch={epoch} term={term}",
-            removed.worker_id,
-            removed.revision,
-            removed.draining,
-            one_line(&removed.registration_key),
-        )?,
+        Some(Event::Status(status)) => {
+            writeln!(
+                err,
+                "status id={:016x} old={} new={} seq={seq} epoch={epoch} term={term}",
+                status.worker_id,
+                status_name(status.old),
+                status_name(status.new),
+            )?;
+            Ok(None)
+        }
+        Some(Event::Removed(removed)) => {
+            writeln!(
+                err,
+                "removed id={:016x} revision={} draining={} url={} seq={seq} epoch={epoch} term={term}",
+                removed.worker_id,
+                removed.revision,
+                removed.draining,
+                redacted_url(&removed.registration_key),
+            )?;
+            Ok(None)
+        }
         _ => bail!("controller returned an unexpected worker event"),
     }
-    Ok(())
+}
+
+fn redacted_url(url: &str) -> String {
+    one_line(&Endpoint::redacted_url(url))
 }
 
 fn write_row(out: &mut impl Write, row: &WorkerRow) -> io::Result<()> {
@@ -175,8 +222,15 @@ fn write_row(out: &mut impl Write, row: &WorkerRow) -> io::Result<()> {
         wire_name(row.wire),
         role_name(row.role),
         one_line(&row.runtime),
-        one_line(&row.url),
+        redacted_url(&row.url),
     )?;
+    if row
+        .health_policy
+        .as_ref()
+        .is_some_and(|policy| policy.disabled)
+    {
+        out.write_all(b" health_checks=off")?;
+    }
     if row.signals.as_ref().is_some_and(|signals| signals.events) {
         out.write_all(b" kv_events=on")?;
     }
@@ -193,24 +247,26 @@ fn write_row(out: &mut impl Write, row: &WorkerRow) -> io::Result<()> {
     Ok(())
 }
 
-fn status_name(raw: i32) -> &'static str {
+fn status_name(raw: i32) -> Cow<'static, str> {
     match WorkerStatus::try_from(raw) {
-        Ok(WorkerStatus::Pending) => "pending",
-        Ok(WorkerStatus::Ready) => "ready",
-        Ok(WorkerStatus::NotReady) => "not_ready",
-        Ok(WorkerStatus::Draining) => "draining",
-        Ok(WorkerStatus::Failed) => "failed",
-        _ => "unspecified",
+        Ok(WorkerStatus::Unspecified) => Cow::Borrowed("unspecified"),
+        Ok(WorkerStatus::Pending) => Cow::Borrowed("pending"),
+        Ok(WorkerStatus::Ready) => Cow::Borrowed("ready"),
+        Ok(WorkerStatus::NotReady) => Cow::Borrowed("not_ready"),
+        Ok(WorkerStatus::Draining) => Cow::Borrowed("draining"),
+        Ok(WorkerStatus::Failed) => Cow::Borrowed("failed"),
+        Ok(_) | Err(_) => Cow::Owned(raw.to_string()),
     }
 }
 
-fn role_name(raw: i32) -> &'static str {
+fn role_name(raw: i32) -> Cow<'static, str> {
     match Role::try_from(raw) {
-        Ok(Role::Single) => "single",
-        Ok(Role::Prefill) => "prefill",
-        Ok(Role::Decode) => "decode",
-        Ok(Role::Encode) => "encode",
-        _ => "unspecified",
+        Ok(Role::Unspecified) => Cow::Borrowed("unspecified"),
+        Ok(Role::Single) => Cow::Borrowed("single"),
+        Ok(Role::Prefill) => Cow::Borrowed("prefill"),
+        Ok(Role::Decode) => Cow::Borrowed("decode"),
+        Ok(Role::Encode) => Cow::Borrowed("encode"),
+        Ok(_) | Err(_) => Cow::Owned(raw.to_string()),
     }
 }
 
@@ -235,3 +291,7 @@ fn wire_name(bits: i32) -> String {
         .collect::<Vec<_>>()
         .join("+")
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/cli/worker_controller_tests.rs"]
+mod tests;
