@@ -587,7 +587,12 @@ impl ProbeState {
                     &tokenizer_registered,
                 );
                 full_pipeline |= capacity == EpdCapacity::Full && entry.ready;
-                text_pair |= capacity == EpdCapacity::TextOnly;
+                // Encoder health may change between the pair scan and the
+                // per-role counts. The captured full pair can still serve text.
+                text_pair |= capacity == EpdCapacity::TextOnly
+                    || (allow_text
+                        && capacity == EpdCapacity::Full
+                        && entry.reason == Some("no_healthy_encode_worker"));
                 Some(entry)
             })
             .collect();
@@ -992,6 +997,8 @@ fn epd_capacity(
     mode: PdPairingMode,
     shed: bool,
 ) -> EpdCapacity {
+    use std::collections::HashSet;
+
     use openai_protocol::worker::RuntimeType;
 
     use crate::{
@@ -1005,7 +1012,7 @@ fn epd_capacity(
         },
     };
 
-    let encoders: Vec<_> = workers
+    let mut encoders: Vec<_> = workers
         .pool(RoutingPool::GrpcEncode)
         .iter()
         .map(AsRef::as_ref)
@@ -1021,7 +1028,22 @@ fn epd_capacity(
         config.mode.get_prefill_policy(&config.policy),
         PolicyConfig::CacheAware { .. }
     );
-    let lift_decode = !shed && overload::all_vetoed(&pairs.decode_pool);
+    if config.engine_decides() && encoders.iter().any(|e| e.is_available()) {
+        encoders.retain(|e| e.is_available());
+    }
+    // Image placement applies encoder compatibility before overload. Cache
+    // the result once per worker, independent of how many pairs share it.
+    let served: HashSet<_> = pairs
+        .prefill
+        .iter()
+        .chain(pairs.decode_pool.iter())
+        .filter(|w| {
+            encoders
+                .iter()
+                .any(|e| prepared_input::compatible(*e, w.as_ref()))
+        })
+        .map(|w| w.url())
+        .collect();
     let lift_prefill = !shed && cache_aware;
     let bare = |w: &dyn Worker| {
         !w.metadata()
@@ -1030,9 +1052,6 @@ fn epd_capacity(
             .contains_key(prepared_input::CAPABILITY_LABEL)
     };
     let fits = |p: &dyn Worker, d: &dyn Worker| {
-        if !encoders.is_empty() {
-            return prepared_input::pd_pair_fits(p, d);
-        }
         let runtime = p.metadata().spec.runtime_type;
         let Some(protocol) = PdProtocol::for_runtime(runtime) else {
             return false;
@@ -1044,34 +1063,34 @@ fn epd_capacity(
                 || (runtime == RuntimeType::Sglang && prepared_input::pd_pair_fits(p, d)))
     };
 
-    // A whole-pair retry is possible only when ordinary placement found no
-    // open pair. Even an open pair that cannot dispatch prevents that retry.
-    let mut open = false;
-    for retry in [false, true] {
-        if retry && (open || shed || !(overload::all_vetoed(&pairs.prefill) || lift_decode)) {
-            break;
+    for capacity in [EpdCapacity::Full, EpdCapacity::TextOnly] {
+        let media = capacity == EpdCapacity::Full;
+        if media && served.is_empty() {
+            continue;
         }
-        for (p, partners) in pairs.prefill.iter().zip(&pairs.partners) {
-            if !admitted(p.as_ref(), lift_prefill || retry) {
-                continue;
+        let eligible = |w: &Arc<dyn Worker>| !media || served.contains(w.url());
+        let lift = |pool: &[Arc<dyn Worker>]| {
+            !shed && !pool.iter().any(|w| eligible(w) && w.is_available())
+        };
+        let lift_decode = lift(&pairs.decode_pool);
+        let mut open = false;
+        for retry in [false, true] {
+            // Even an open pair that cannot dispatch prevents a whole-pair retry.
+            if retry && (open || !(lift_decode || lift(&pairs.prefill))) {
+                break;
             }
-            // Only the prefill receives embeddings. Check its encoders once
-            // and use the shared pair contract for each decode.
-            let served = encoders.is_empty()
-                || encoders
+            for (p, partners) in pairs.prefill.iter().zip(&pairs.partners) {
+                if !eligible(p) || !admitted(p.as_ref(), lift_prefill || retry) {
+                    continue;
+                }
+                for d in partners
                     .iter()
-                    .any(|e| prepared_input::compatible(*e, p.as_ref()));
-            for d in partners
-                .iter()
-                .filter(|d| admitted(d.as_ref(), lift_decode || retry))
-            {
-                open = true;
-                if served && fits(p.as_ref(), d.as_ref()) {
-                    return if encoders.is_empty() {
-                        EpdCapacity::TextOnly
-                    } else {
-                        EpdCapacity::Full
-                    };
+                    .filter(|d| eligible(d) && admitted(d.as_ref(), lift_decode || retry))
+                {
+                    open = true;
+                    if fits(p.as_ref(), d.as_ref()) {
+                        return capacity;
+                    }
                 }
             }
         }

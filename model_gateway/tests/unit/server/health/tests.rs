@@ -849,6 +849,37 @@ async fn a_ready_encoder_without_media_processing_does_not_restore_image_service
     assert!(!state.readiness().models[0].ready);
 }
 
+/// A different revision cannot prevent the matching decode's overload
+/// fallback. Once it is the only pair left, it still serves text.
+#[tokio::test]
+async fn image_and_text_admit_different_revisions() {
+    use openai_protocol::worker::RuntimeType;
+
+    let registry = prepared_pool("mooncake");
+    for (port, role) in [(9512, WorkerType::Prefill), (9513, WorkerType::Decode)] {
+        let mut cap = test_capability(role, 1);
+        cap.model_revision = "other".into();
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .label(prepared_input::PAIRING_KEY_LABEL, "other")
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+    let state = probe_state();
+    let decode = registry.get_by_url(PREPARED_DECODE).unwrap();
+    decode.set_overloaded(true);
+    recompute(&state, &registry, &prepared_config());
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    decode.set_status(WorkerStatus::NotReady);
+    recompute(&state, &registry, &prepared_config());
+    assert!(state.readiness().workers_ready && state.readiness().text_only);
+}
+
 /// A missing encoder cannot make an incompatible or unavailable pair usable.
 #[tokio::test]
 async fn text_only_requires_an_admitted_pair_for_one_model() {
