@@ -353,8 +353,15 @@ impl TokenTextTable {
                     let kind = if special { Token::Special } else { Token::Text };
                     let (first_span, later_span) = append_pair(&mut text, &first_s, &later_s);
                     let packed_first = pack_first(first_span, &mut overflow, max_end);
-                    let packed_later =
-                        pack_later(kind, later_span, &later_s, &mut overflow, max_end, max_len);
+                    let packed_later = pack_later(
+                        kind,
+                        later_span,
+                        &later_s,
+                        packed_first.0 == u32::MAX,
+                        &mut overflow,
+                        max_end,
+                        max_len,
+                    );
                     first.push(packed_first);
                     later.push(packed_later);
                 }
@@ -385,16 +392,23 @@ impl TokenTextTable {
         self.text.get(start..end).unwrap_or_default()
     }
 
+    /// Reads a guaranteed-packed `first` slice directly without checking for
+    /// overflow (sound whenever `overflow` is empty or `later` is packed plain).
     #[inline(always)]
-    fn text_of(&self, (start, end): (u32, u32)) -> &str {
-        if start == u32::MAX {
-            return self.overflow_text(end as usize);
-        }
+    fn packed_text_of(&self, (start, end): (u32, u32)) -> &str {
         // The spans were cut at the ends of whole texts and of slices found
         // by `str::find`: character boundaries.
         self.text
             .get(start as usize..end as usize)
             .unwrap_or_default()
+    }
+
+    #[inline(always)]
+    fn text_of(&self, (start, end): (u32, u32)) -> &str {
+        if start == u32::MAX {
+            return self.overflow_text(end as usize);
+        }
+        self.packed_text_of((start, end))
     }
 
     /// Reads the slice of a non-overflow [`Later`] entry directly from its
@@ -458,6 +472,40 @@ impl TokenTextTable {
         skip_special_tokens: bool,
         out: &mut String,
     ) {
+        if !self.overflow.is_empty() {
+            self.render_into_with_overflow(ids, skip_special_tokens, out);
+            return;
+        }
+        let limit = kept_limit(skip_special_tokens);
+        let mut at_start = true;
+        for &id in ids {
+            let Some(index) = usize::try_from(id).ok() else {
+                continue;
+            };
+            let Some(entry) = self.later.get(index) else {
+                continue;
+            };
+            if entry.flag > limit {
+                continue;
+            }
+            let piece = if at_start {
+                self.packed_text_of(self.first[index])
+            } else {
+                self.packed_later_text(*entry)
+            };
+            out.push_str(piece);
+            at_start = false;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn render_into_with_overflow(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+        out: &mut String,
+    ) {
         let limit = kept_limit(skip_special_tokens);
         let mut at_start = true;
         for &id in ids {
@@ -472,10 +520,8 @@ impl TokenTextTable {
             }
             let piece = if at_start {
                 self.text_of(self.first[index])
-            } else if entry.flag.wrapping_sub(TEXT_ODD) < 4 {
-                self.packed_later_text(*entry)
             } else {
-                self.overflow_text(entry.start())
+                self.later_text(*entry)
             };
             out.push_str(piece);
             at_start = false;
@@ -495,10 +541,13 @@ impl TokenTextTable {
     ) -> Option<(&str, &str)> {
         let index = usize::try_from(id).ok()?;
         let entry = *self.later.get(index)?;
+        // `pack_later` forces any entry whose `first` spilled into overflow onto
+        // an `*_OVERFLOW` flag, so `TEXT_PLAIN` / `SPECIAL_PLAIN` guarantees
+        // both spans are packed inline.
         (entry.flag().wrapping_sub(TEXT_PLAIN) < active_limit(skip_special_tokens)).then(|| {
             (
                 self.packed_later_text(entry),
-                self.text_of(self.first[index]),
+                self.packed_text_of(self.first[index]),
             )
         })
     }
@@ -552,16 +601,19 @@ fn pack_first(
 }
 
 /// Packs a `later` span into [`Later`], spilling to `overflow` when its length
-/// exceeds `max_len` (24 bits) or `end` passes `max_end` (`u32::MAX`).
+/// exceeds `max_len` (24 bits), `end` passes `max_end` (`u32::MAX`), or its
+/// paired `first` span spilled (preserving the invariant that packed plain
+/// entries have both spans inline).
 fn pack_later(
     kind: Token,
     (start, end): (usize, usize),
     text: &str,
+    first_overflowed: bool,
     overflow: &mut Vec<(usize, usize)>,
     max_end: usize,
     max_len: usize,
 ) -> Later {
-    if end <= max_end && end.saturating_sub(start) <= max_len {
+    if !first_overflowed && end <= max_end && end.saturating_sub(start) <= max_len {
         if let Some(entry) = Later::try_new(kind, start, end, text) {
             return entry;
         }
@@ -620,7 +672,15 @@ impl MetaspaceStream {
             self.seed_held = false;
             return false;
         };
-        let piece = if self.seen_kept {
+        let piece = if self.table.overflow.is_empty() {
+            if self.seen_kept {
+                self.seed_held = false;
+                self.table.packed_later_text(self.table.later[index])
+            } else {
+                self.seen_kept = true;
+                self.table.packed_text_of(self.table.first[index])
+            }
+        } else if self.seen_kept {
             self.seed_held = false;
             self.table.later_text(self.table.later[index])
         } else {
