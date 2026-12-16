@@ -2318,8 +2318,8 @@ pub struct Admission {
     /// List up to six limits across `single`, `prefill`, `decode` and `encode`.
     /// Each role listed has at least one limit. The schema bounds each list
     /// separately. A worker is overloaded if any limit of its role closes.
-    /// An expired record or one lacking a required value closes the limit.
-    /// Withdrawal clears its marks and capacity. Only limits counting sends can hold requests.
+    /// An expired or withdrawn record, or one lacking a required value,
+    /// closes the limit. Only limits counting sends can hold requests.
     #[serde(
         default,
         deserialize_with = "by_role",

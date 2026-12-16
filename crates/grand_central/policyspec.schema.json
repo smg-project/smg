@@ -1665,7 +1665,7 @@
           "maxItems": 4
         },
         "load_limits": {
-          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nAn expired record or one lacking a required value closes the limit.\nWithdrawal clears its marks and capacity. Only limits counting sends can hold requests.",
+          "description": "List up to six limits across `single`, `prefill`, `decode` and `encode`.\nEach role listed has at least one limit. The schema bounds each list\nseparately. A worker is overloaded if any limit of its role closes.\nAn expired or withdrawn record, or one lacking a required value,\ncloses the limit. Only limits counting sends can hold requests.",
           "type": "object",
           "additionalProperties": {
             "type": "array",

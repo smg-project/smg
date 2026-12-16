@@ -51,7 +51,7 @@ For example, a `single` limit of 3 on `load.queued` steers requests away from wo
 Set `view.max_report_age_ms` to bound the age of the report.
 A failed HTTP poll keeps the last sample.
 If that sample exceeds the age bound, the worker fails the limit.
-Withdrawing the sample clears its overload marks and removes its contribution to queue capacity.
+A withdrawn sample adds no queue capacity, and the worker counts as overloaded until it reports again.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
