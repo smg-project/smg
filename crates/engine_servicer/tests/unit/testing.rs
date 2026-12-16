@@ -16,6 +16,10 @@ use engine_zmq_client::mock_engine::MOCK_DEADLINE;
 use smg_grpc_client::common_proto::KvEventBatch;
 use tokio::time::timeout;
 use tonic::Streaming;
+use tracing::{
+    subscriber::{DefaultGuard, NoSubscriber},
+    Dispatch,
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::{kv_events::KvEventRelay, ServicerConfig};
@@ -261,9 +265,7 @@ pub(crate) fn captured_logs() -> CapturedLogs {
 /// lives, whatever the process-wide filter keeps: for a test that asserts a
 /// line below WARN. A test on a current-thread runtime (`#[tokio::test]`)
 /// polls the tasks it spawns on its own thread, so their lines land here too.
-pub(crate) fn thread_logs(
-    level: tracing::Level,
-) -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+pub(crate) fn thread_logs(level: tracing::Level) -> (CapturedLogs, ThreadSubscriber) {
     let logs = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -271,7 +273,24 @@ pub(crate) fn thread_logs(
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    (logs, tracing::subscriber::set_default(subscriber))
+    // A second dispatcher stays registered beside this thread's: while one
+    // dispatcher alone is registered (no process-wide subscriber yet, as in
+    // a filtered run), tracing takes a callsite's interest from the default
+    // of the first thread to reach it, which may be a parallel test's with
+    // no subscriber, and the callsite would stay off here too.
+    let beside = Dispatch::new(NoSubscriber::default());
+    let subscribed = ThreadSubscriber {
+        _default: tracing::subscriber::set_default(subscriber),
+        _beside: beside,
+    };
+    (logs, subscribed)
+}
+
+/// [`thread_logs`]'s subscriber: this thread's default while it lives.
+#[must_use = "the subscriber is this thread's default only while the value lives"]
+pub(crate) struct ThreadSubscriber {
+    _default: DefaultGuard,
+    _beside: Dispatch,
 }
 
 #[derive(Clone)]

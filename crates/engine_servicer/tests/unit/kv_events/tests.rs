@@ -3321,12 +3321,50 @@ async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
     }
 }
 
+/// [`testing::thread_logs`] keeps a line that another thread, with no
+/// subscriber, reached first. Runs in a process of its own: a parallel test's
+/// live dispatcher (the process-wide capture's included) would stand in for
+/// the helper's second one and hide its loss.
+#[test]
+fn a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
+    const NAME: &str = "kv_events::tests::\
+                        a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_first";
+    const ALONE: &str = "SMG_ENGINE_SERVICER_THREAD_LOGS_ALONE";
+    const LINE: &str = "a line another thread met first";
+    fn say() {
+        tracing::info!("{LINE}");
+    }
+
+    if std::env::var_os(ALONE).is_none() {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::INFO);
+    std::thread::spawn(say)
+        .join()
+        .expect("the other thread ends");
+    say();
+    assert_eq!(logs.lines_containing(LINE).len(), 1);
+}
+
 /// The start replay's primed summary when page one brings `first` and
 /// `first + 1`, and page two, under the end marker, starts two past where
 /// page one stopped. Read at INFO on this thread, so the summary's level does not
 /// decide whether the line is seen.
 async fn primed_line_after_a_roll(first: u64) -> String {
-    let (logs, _guard) = testing::thread_logs(tracing::Level::INFO);
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::INFO);
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
