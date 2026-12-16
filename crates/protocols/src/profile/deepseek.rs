@@ -24,8 +24,9 @@
 //! config through the worker's sampling defaults, the engine's length
 //! default), bounds the budget by its own window, serves `n` choices and
 //! honours a value the client wrote; the gateway's window check reads the
-//! input alone, and `thinking.type` keeps the pair the vendor's API
-//! documents. The thinking toggle resolves as the library resolves it, and
+//! input alone. `thinking.type: adaptive` reads as `enabled` here too, as the
+//! vendor's API reads it (measured 2026-12-16). The thinking toggle resolves
+//! as the library resolves it, and
 //! the effort spellings as the vendor's API documents them for both versions:
 //! `minimal` is `low`, `medium` and `xhigh` are `high`, `ultra` is `max`, and
 //! every level keeps thinking on (see `normalize_chat` and
@@ -74,6 +75,14 @@ fn vendor_alias(effort: &str) -> Option<&'static str> {
 }
 
 pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    // The vendor's API reads `adaptive` as `enabled` (measured 2026-12-16 on
+    // both versions: each effort renders `enabled`'s prompt, and `none` keeps
+    // thinking on), so the request reads as `enabled` from here on.
+    if let Some(thinking) = req.thinking.as_mut() {
+        if thinking.r#type == Some(ThinkingType::Adaptive) {
+            thinking.r#type = Some(ThinkingType::Enabled);
+        }
+    }
     for effort in super::effort_fields(req) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
@@ -131,16 +140,6 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
                 ));
             }
         }
-    }
-    if req
-        .thinking
-        .as_ref()
-        .is_some_and(|thinking| thinking.r#type == Some(ThinkingType::Adaptive))
-    {
-        return Err(invalid(
-            "thinking_type_not_supported",
-            "thinking.type must be enabled or disabled for DeepSeek V4",
-        ));
     }
     // Both versions take the names alone, as the vendor's API does: it
     // refuses an integer (a 400 for a JSON number, a 422 for a digit string,
