@@ -1,7 +1,6 @@
 use std::{collections::HashMap, io::Read, path::Path};
 
 use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
-use llm_tokenizer::ChatRenderer;
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use smg_grand_central::document::operator::{Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use smg_mcp::McpConfig;
@@ -798,11 +797,6 @@ impl RouterConfigBuilder {
 
     pub fn trust_remote_code(mut self, trust: bool) -> Self {
         self.config.trust_remote_code = trust;
-        self
-    }
-
-    pub fn chat_renderer(mut self, renderer: ChatRenderer) -> Self {
-        self.config.chat_renderer = renderer;
         self
     }
 
