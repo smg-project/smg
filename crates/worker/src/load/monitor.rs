@@ -629,10 +629,23 @@ impl WidthAnchor {
 
     /// Invalidate pre-change samples. A verified merge covers every kept
     /// legacy row, since splicing an omitted rank revokes verification.
-    fn bump(&mut self, samples: &mut [RankSample], at: Instant, corroborated: bool) {
+    fn bump(
+        &mut self,
+        samples: &mut [RankSample],
+        at: Instant,
+        corroborated: bool,
+        listing: Option<(&PolledWidth, &[SchedulerLoadSnapshot])>,
+    ) {
         self.barrier = Some(self.barrier.map_or(at, |b| b.max(at)));
-        for s in samples {
-            s.advertised = s.advertised.filter(|&(_, sampled)| sampled >= at);
+        for (i, s) in samples.iter_mut().enumerate() {
+            // A partial poll can contradict the union while corroborating
+            // the advertised width of individual ranks in its listing.
+            s.advertised = s.advertised.filter(|&(n, sampled)| {
+                sampled >= at
+                    || listing.is_some_and(|(poll, rows)| {
+                        poll.attested == Some(n) && poll.mask & rank_bit(rows[i].dp_rank) != 0
+                    })
+            });
             let downgrade = match s.width {
                 RowWidth::Unknown(_) => !corroborated,
                 RowWidth::Verified { .. } | RowWidth::Unverified(_) => true,
@@ -649,7 +662,7 @@ impl WidthAnchor {
         w: &PolledWidth,
         load: &mut WorkerLoadResponse,
         (asked, received): (Instant, Instant),
-        samples: &mut [RankSample],
+        (samples, rows): (&mut [RankSample], &[SchedulerLoadSnapshot]),
         (departed, ranks, floor_before): (bool, u64, usize),
     ) {
         if w.retraction {
@@ -661,7 +674,7 @@ impl WidthAnchor {
             };
             (self.polled, self.polled_mask, self.floor_at) = (None, 0, None);
             self.conflict = None;
-            return self.bump(samples, asked, false);
+            return self.bump(samples, asked, false, None);
         }
         let previous = self.coverage;
         let full_listing = w.verified.is_some() && ranks == w.mask;
@@ -701,11 +714,14 @@ impl WidthAnchor {
                 });
                 load.dp_rank_count_unverified = true;
                 (self.polled, self.polled_mask) = (None, 0);
-                return self.bump(samples, asked, false);
+                return self.bump(samples, asked, false, Some((w, rows)));
             }
         }
         let swapped = (w.complete || full_listing) && w.mask != 0 && {
             let prev = std::mem::replace(&mut self.polled_mask, w.mask);
+            if full_listing && prev & !w.mask != 0 {
+                self.retire_before(asked);
+            }
             let remapped = prev != 0 && prev != w.mask;
             self.conflict.take().is_some() || remapped
         };
@@ -718,8 +734,10 @@ impl WidthAnchor {
             .coverage
             .floor()
             .max(if w.complete { 0 } else { floor_before });
-        let accepted = verified
-            .filter(|&v| w.pinned || ((w.complete || prev.is_none_or(|p| v >= p)) && v >= floor));
+        // Spliced pushes cannot complete the original poll's membership.
+        let accepted = verified.filter(|&v| {
+            w.pinned || (full_listing && (w.complete || prev.is_none_or(|p| v >= p)) && v >= floor)
+        });
         if let Some(v) = accepted {
             self.polled = Some((v, asked, received));
             self.polled_mask = w.mask;
@@ -731,7 +749,7 @@ impl WidthAnchor {
             }
         }
         if changed || prev.zip(verified).is_some_and(|(p, v)| p != v) {
-            self.bump(samples, asked, accepted.is_some());
+            self.bump(samples, asked, accepted.is_some(), None);
             // The poll can establish membership while a row spliced into
             // its answer was sampled before that membership took effect.
             load.dp_rank_count_unverified |= samples.iter().any(|s| {
@@ -1044,7 +1062,7 @@ impl PushedFile {
                 w.conflict = None;
                 // Keep overlapping polls eligible to reconcile membership.
                 // Earlier push readings cannot rejoin the new set.
-                w.bump(&mut [], at, false);
+                w.bump(&mut [], at, false, None);
                 w.retire_before(first);
                 w.coverage = RankCoverage {
                     expected: declared_dp_ranks(&self.pusher).unwrap_or(1).max(rows),
@@ -1905,7 +1923,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 &width,
                 load,
                 (asked, received),
-                &mut [],
+                (&mut [], &[]),
                 (false, width.mask, anchor.coverage.expected),
             );
         }
@@ -2172,8 +2190,13 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         } else {
             let ctx = (departed, ranks, floor_before);
-            file.width
-                .observe_poll(&width, load, (asked, received), &mut file.samples, ctx);
+            file.width.observe_poll(
+                &width,
+                load,
+                (asked, received),
+                (&mut file.samples, &file.report.loads),
+                ctx,
+            );
         }
         file.refresh_rank_count();
         let report = &file.report;

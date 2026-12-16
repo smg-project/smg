@@ -933,3 +933,78 @@ async fn rank_width_a_legacy_listing_must_reconcile_unlisted_pushes() {
     assert_eq!(w.max_running_requests(), Some(8));
     assert_eq!(mode(4), PollMode::Suppressed);
 }
+
+#[tokio::test]
+async fn rank_width_partial_attestation_preserves_matching_advertisements() {
+    let (monitor, w) = rank_monitor("grpc://partial-advertisement:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let record = rank_push(2, 4);
+    for rank in [2, 3, 0] {
+        monitor.apply_pushed_load(&w, rank, &record, t);
+    }
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(1), poll_response(&[(0, 0)], 2, false));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    monitor.apply_pushed_load(&w, 1, &record, at(2));
+    monitor.flush_pushed();
+    for i in [3, 4] {
+        polled_at(
+            &monitor,
+            &w,
+            at(i),
+            poll_response(&[(0, 0), (1, 0)], 2, false),
+        );
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.dp_rank_count, 2);
+        assert!(report.lists_every_rank());
+    }
+}
+
+#[tokio::test]
+async fn rank_width_an_extra_push_cannot_complete_the_original_poll_mask() {
+    let (monitor, w) = rank_monitor("grpc://partial-mask:9000");
+    let t = Instant::now();
+    let push = rank_push(2, 4);
+    let received = t + Duration::from_millis(30);
+    monitor.apply_pushed_load(&w, 1, &push, received);
+    polled_between(
+        &monitor,
+        &w,
+        (t, received),
+        poll_response(&[(0, 1000)], 2, false),
+    );
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.verified_dp_rank_count(), None);
+    monitor.apply_pushed_load(&w, 0, &push, received);
+    monitor.flush_pushed();
+    assert!(published_report(&monitor, w.url()).lists_every_rank());
+}
+
+#[tokio::test]
+async fn rank_width_a_pre_shrink_legacy_reading_cannot_raise_capacity() {
+    let (monitor, w) = rank_monitor("grpc://pre-shrink:9000");
+    let t = Instant::now();
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 2),
+    );
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 2), t + Duration::from_millis(100));
+    let asked = t + Duration::from_secs(1);
+    let received = asked + Duration::from_millis(10);
+    let mut late = pushed(1);
+    late.age = Duration::from_millis(100);
+    late.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 0, &late, received);
+    polled_between(
+        &monitor,
+        &w,
+        (asked, received),
+        poll_with_slots(&[(0, 1000)], 1, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(4));
+    let report = published_report(&monitor, w.url());
+    assert!(!report.lists_every_rank() || report.loads[0].max_running_requests == 4);
+}
