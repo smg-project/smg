@@ -1867,25 +1867,28 @@ async fn rank_width_dropping_one_floor_keeps_other_ranks_progress() {
 
 #[tokio::test(start_paused = true)]
 async fn rank_width_advancing_samples_catch_up_after_a_missed_beat() {
-    let (monitor, w) = rank_monitor("grpc://missed-beat:9000");
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
-    for i in 0..11 {
-        let ms = i * 1000 + 100;
-        if i % 3 != 2 {
-            let mut row = rank_push(2, 4);
-            row.age = Duration::from_millis(if i % 3 == 0 { 2280 } else { 1080 });
-            for rank in [0, 1] {
-                monitor.apply_pushed_load(&w, rank, &row, at(ms));
+    for repeat in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://missed-beat:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+        for i in 0..11 {
+            let ms = i * 1000 + 100;
+            if repeat || i % 3 != 2 {
+                let mut row = rank_push(2, 4);
+                row.age = Duration::from_millis([2280, 1080, 2081][(i % 3) as usize]);
+                for rank in [0, 1] {
+                    monitor.apply_pushed_load(&w, rank, &row, at(ms));
+                }
+                monitor.flush_pushed();
             }
-            monitor.flush_pushed();
+            if monitor.poll_mode_for(&w, at(ms + 10), Duration::from_secs(1)) == PollMode::Fallback
+            {
+                polled_at(&monitor, &w, at(ms + 10), poll_response(&[(0, 0)], 2, true));
+            }
         }
-        if monitor.poll_mode_for(&w, at(ms + 10), Duration::from_secs(1)) == PollMode::Fallback {
-            polled_at(&monitor, &w, at(ms + 10), poll_response(&[(0, 0)], 2, true));
-        }
+        assert_eq!(w.max_running_requests(), Some(8));
     }
-    assert_eq!(w.max_running_requests(), Some(8));
 }
 
 #[tokio::test(start_paused = true)]

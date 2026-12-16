@@ -117,6 +117,15 @@ async fn out_of_order_push_and_older_or_contradicting_poll_fail_closed() {
     let r = published_report(&monitor, w5.url());
     assert!(r.dp_rank_count_unverified);
     assert_eq!(r.verified_dp_rank_count(), None);
+    // Pruning rank 0 must not make pre-remap samples look like progress.
+    assert_eq!(
+        monitor.poll_mode_for(
+            &w5,
+            t_replace + Duration::from_millis(50),
+            Duration::from_secs(1)
+        ),
+        PollMode::Fallback
+    );
 }
 
 /// A legacy push inherits a positive width even if that width arrived out of order.

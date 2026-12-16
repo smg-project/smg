@@ -1379,28 +1379,44 @@ async fn rank_width_copied_pressure_cannot_backdate_the_placeholder_cutoff() {
 
 #[tokio::test]
 async fn rank_width_an_old_generation_cannot_end_a_pending_confirmation() {
-    let (monitor, w) = versioned_monitor();
-    let t = Instant::now();
-    let at = |ms| t + Duration::from_millis(ms);
-    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
-    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
-    versioned_poll(&monitor, &w, at(1000), poll_response(&[(0, 0)], 2, true));
-    for rank in [0, 1] {
-        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1200));
+    for pending in [false, true] {
+        let (monitor, w) = versioned_monitor();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+        if pending {
+            monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
+            versioned_poll(&monitor, &w, at(1000), poll_response(&[(0, 0)], 2, true));
+        } else {
+            versioned_poll(
+                &monitor,
+                &w,
+                t,
+                poll_response(&[(0, 1000), (1, 1000)], 2, true),
+            );
+        }
+        let expected = if pending {
+            PollMode::Fallback
+        } else {
+            PollMode::Suppressed
+        };
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &pushed(1), at(1200));
+        }
+        assert_eq!(mode(1210), expected);
+        let full = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+        let mut engine = [(Arc::clone(&w), Some(full.clone()))];
+        monitor.merge_poll(
+            &mut monitor.pushed_reports.lock(),
+            &mut engine,
+            (at(1100), at(1230)),
+            Some((1, 0)),
+            &FxHashMap::default(),
+        );
+        assert_eq!(mode(1240), expected);
+        versioned_poll(&monitor, &w, at(1300), full);
+        assert_eq!(mode(1400), PollMode::Suppressed);
     }
-    assert_eq!(mode(1210), PollMode::Fallback);
-    let full = poll_response(&[(0, 1000), (1, 1000)], 2, false);
-    let mut engine = [(Arc::clone(&w), Some(full.clone()))];
-    monitor.merge_poll(
-        &mut monitor.pushed_reports.lock(),
-        &mut engine,
-        (at(1100), at(1230)),
-        Some((1, 0)),
-        &FxHashMap::default(),
-    );
-    assert_eq!(mode(1240), PollMode::Fallback);
-    versioned_poll(&monitor, &w, at(1300), full);
-    assert_eq!(mode(1400), PollMode::Suppressed);
 }
 
 #[tokio::test]

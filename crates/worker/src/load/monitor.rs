@@ -584,6 +584,9 @@ struct PushedFile {
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
     confirmation: Confirmation,
+    /// Pruning a rank drops its reading, not its sample clock. Only
+    /// ranks with no live slot need an entry here.
+    pruned: FxHashMap<i32, Instant>,
 }
 
 /// Static width for this endpoint. A frontend may serve only part of a vLLM cluster.
@@ -1103,6 +1106,7 @@ impl PushedFile {
             series_held: false,
             queued: false,
             confirmation: Confirmation::default(),
+            pruned: FxHashMap::default(),
         }
     }
 
@@ -1387,6 +1391,9 @@ impl PushedFile {
                 }
                 kept += 1;
             } else {
+                if let Some(last) = own.last_pushed_at.max(own.delayed.map(|(_, _, at)| at)) {
+                    self.pruned.insert(row.dp_rank, last);
+                }
                 // The reports lock serializes these writes with pushes and
                 // polls. After pruning, eviction can no longer find this ID.
                 Metrics::remove_engine_rank_metrics(
@@ -2108,8 +2115,14 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             Err(at) => {
                 report.loads.insert(at, fresh);
-                // A row that is new on the file has had nothing stated.
-                file.samples.insert(at, RankSample::default());
+                // A returning rank needs a newer sample to defer a poll.
+                file.samples.insert(
+                    at,
+                    RankSample {
+                        last_pushed_at: file.pruned.remove(&dp_rank),
+                        ..Default::default()
+                    },
+                );
                 at
             }
         };
@@ -2329,11 +2342,9 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(progress) = &mut file.confirmation.progress {
                 progress.surplus = Duration::ZERO;
                 progress.deferred = false;
-                if mode == PollMode::Fallback {
-                    // Require progress since this silent tick, without
-                    // charging the next batch for the whole outage.
-                    progress.checked_at = progress.checked_at.max(now);
-                }
+                // Measure the next advance from the last failed check,
+                // including ticks that received out-of-order samples.
+                progress.checked_at = progress.checked_at.max(now);
             }
             return PollMode::Fallback;
         }
@@ -3258,16 +3269,15 @@ impl<G: Generation> WorkerMonitor<G> {
                             // A full legacy listing satisfies the one-shot
                             // follow-up without certifying a width. Preserve
                             // any active sample history across such replies.
-                            let complete = !merged.stale
-                                && listed_all
+                            let complete = listed_all
                                 && load.loads.len() == polled_rows
                                 && load.lists_every_rank();
-                            if complete {
+                            if complete && !merged.stale {
                                 file.confirmation.required = false;
                                 if load.verified_dp_rank_count().is_some() {
                                     file.confirmation.progress = None;
                                 }
-                            } else if merged.pushed > 0 || merged.replaced_push {
+                            } else if !complete && (merged.pushed > 0 || merged.replaced_push) {
                                 file.confirmation.required = true;
                             }
                         }
