@@ -210,6 +210,10 @@ pub trait EngineProtocol: Send + Sync + 'static {
     fn retains_kv_on_finish(_request: &Self::Request) -> bool {
         false
     }
+    /// Whether cancelling a request can leave an asynchronous KV receive in flight.
+    fn retains_kv_on_abort(_request: &Self::Request) -> bool {
+        false
+    }
     /// Whether load snapshots attached to terminal output batches still count
     /// requests finishing in that batch (pre-commit counts, such as TokenSpeed).
     /// Backends that publish post-commit counts (vLLM v1) or cached load tails

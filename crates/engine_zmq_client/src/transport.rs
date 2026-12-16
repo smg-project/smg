@@ -155,6 +155,9 @@ thread_local! {
     /// The startup states of engines this thread read: the work a unit test
     /// counts, with the harness running each test on a thread of its own.
     static STARTUP_STATES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pause the next send on a current-thread test runtime until the test releases it.
+    pub(crate) static SEND_GATE: std::cell::Cell<Option<std::sync::Arc<tokio::sync::Barrier>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The startup states this thread read so far.
@@ -562,6 +565,11 @@ pub async fn send_message(
         frame_count = message.len(),
         "sending ZMQ message"
     );
+    #[cfg(test)]
+    if let Some(gate) = SEND_GATE.take() {
+        gate.wait().await;
+        gate.wait().await;
+    }
     input_send.send(message).await?;
     Ok(())
 }

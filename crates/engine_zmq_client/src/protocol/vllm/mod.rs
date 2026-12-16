@@ -137,6 +137,18 @@ impl VllmLayout {
 /// transport and decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
 
+/// Read the connector's transfer direction without copying the sampling parameters.
+fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
+    request
+        .sampling_params
+        .as_ref()
+        .and_then(|params| params.extra_args.as_ref())
+        .and_then(|args| args.get("kv_transfer_params"))
+        .and_then(|params| params.get(key))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 impl EngineProtocol for VllmProtocol {
     type Request = EngineCoreRequest;
     type Output = EngineCoreOutput;
@@ -172,14 +184,11 @@ impl EngineProtocol for VllmProtocol {
     }
 
     fn retains_kv_on_finish(request: &Self::Request) -> bool {
-        request
-            .sampling_params
-            .as_ref()
-            .and_then(|params| params.extra_args.as_ref())
-            .and_then(|args| args.get("kv_transfer_params"))
-            .and_then(|params| params.get("do_remote_decode"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
+        transfer_flag(request, "do_remote_decode")
+    }
+
+    fn retains_kv_on_abort(request: &Self::Request) -> bool {
+        transfer_flag(request, "do_remote_prefill")
     }
 
     fn validate(request: &Self::Request) -> Result<()> {
