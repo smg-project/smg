@@ -374,9 +374,9 @@ impl Llama4VisionProcessor {
         }
     }
 
-    /// One image's tiles in output order, each channel of a tile handed to
-    /// `run` once as bytes: the canvas tiles, then the global view behind
-    /// more than one tile.
+    /// The image's RGB bytes at `plan.resized`, its own bytes where it already
+    /// has that size, and the `tile x tile` global view behind more than one
+    /// tile.
     #[inline(always)]
     fn resized_views<'a>(
         &self,
@@ -406,6 +406,9 @@ impl Llama4VisionProcessor {
         }
     }
 
+    /// One image's tiles in output order, each channel of a tile handed to
+    /// `run` once as bytes: the canvas tiles, then the global view behind
+    /// more than one tile.
     fn write_image(&self, image: &DynamicImage, plan: &Plan, mut run: impl FnMut(usize, &[u8])) {
         let tile = self.tile_size as usize;
         let (width, height) = plan.resized;
@@ -422,6 +425,11 @@ impl Llama4VisionProcessor {
         }
     }
 
+    /// Writes one image's canvas tiles (and global view behind more than one
+    /// tile) directly from interleaved RGB into `wire` through `writer`, a
+    /// reproducing stepped `bfloat16` patch writer from
+    /// [`StepsWriter::patch_writer`]. `wire` must be exactly
+    /// `plan.tiles() * 3 * block_bytes` bytes long.
     #[inline(never)]
     fn write_image_patches(
         &self,
