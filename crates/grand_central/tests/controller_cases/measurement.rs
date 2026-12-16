@@ -46,9 +46,11 @@ fn stated_worker(i: u32) -> WorkerFacts {
 }
 
 /// The Numbers table's resident rows: the controller serving idle, then with
-/// a thousand workers in its store. A measurement, run by name with
-/// `--ignored`; it prints and asserts only that the feed landed. It refuses
-/// to run after another measurement in the same process.
+/// a thousand workers in its store. The bytes a worker here include the
+/// replication ring's copy of each registration's event, since 1,000 is inside
+/// `WATCHED_EVENTS` (4,096). A measurement, run by name with `--ignored`; it
+/// prints and asserts only that the feed landed. It refuses to run after
+/// another measurement in the same process.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
@@ -69,6 +71,7 @@ async fn rss_idle_and_with_a_thousand_workers_in_the_store() {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         tokio::time::sleep(Duration::from_millis(200)).await;
         let idle = vm_rss_kib();
+        assert_ne!(idle, 0, "no VmRSS in /proc: Linux only");
         for i in 0..WORKERS {
             let change = holder.upsert(&store, stated_worker(i), Registrant::Control);
             change.expect("the store took the registration");

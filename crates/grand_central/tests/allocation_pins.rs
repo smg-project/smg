@@ -771,7 +771,7 @@ fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
     let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
     println!("RESULT metric=gc_live_lease_bytes value={a_lease} unit=bytes spread=0 total={held}");
     assert!(
-        (420..=520).contains(&a_lease),
+        (500..=520).contains(&a_lease),
         "a file holds {held} bytes for {LEASES} live leases, {a_lease} a lease"
     );
 }
@@ -780,6 +780,7 @@ fn a_file_holding_4096_live_leases_stays_within_its_byte_bound() {
 #[test]
 #[expect(clippy::print_stdout, reason = "the byte count is the test's report")]
 fn a_pinned_session_key_stays_within_its_byte_bound() {
+    // Midpoint of a 256-bucket FxHashMap's 113..=224 window: steady across core counts.
     const KEYS_A_SHARD: usize = 168;
     let engine = engine_of("manual");
     let view = fleet(8);
@@ -793,6 +794,7 @@ fn a_pinned_session_key_stays_within_its_byte_bound() {
     assert!(engine.sessions().is_empty(), "a keyless request pins none");
     let keys = engine.sessions().shards() * KEYS_A_SHARD;
     let mut lease = Lease::default();
+    let mut alternate = Target::default();
     let before = bytes_held();
     for index in 1..=keys as u64 {
         let mut request = facts(index);
@@ -800,19 +802,29 @@ fn a_pinned_session_key_stays_within_its_byte_bound() {
         let decision = engine.decide(&request, &pool, &view, &cx, &mut scratch);
         let pick = decision.pick().expect("a keyed request routes");
         let target = *pick.targets.first().expect("a pick names a target");
+        let dispatched = if index == keys as u64 {
+            let other = view
+                .iter()
+                .find(|row| row.id != target.id)
+                .expect("a second candidate");
+            alternate.position = other.position;
+            alternate.id = other.id;
+            alternate.dp_rank = other.dp_rank;
+            alternate
+        } else {
+            target
+        };
         lease.session = request.session();
         lease.session_verdict = pick.session_verdict;
         lease.issued_micros = request.now_micros;
-        engine.on_dispatched(&lease, &target, Side::Single, 0);
+        engine.on_dispatched(&lease, &dispatched, Side::Single, 0);
     }
     let held = bytes_held() - before;
     assert_eq!(engine.sessions().len(), keys, "each key stands pinned");
-    assert!(
-        engine
-            .sessions()
-            .pins(lease.session)
-            .is_some_and(|pins| pins[0] != WorkerId(0)),
-        "the dispatch pinned the key"
+    assert_eq!(
+        engine.sessions().pins(lease.session).map(|pins| pins[0]),
+        Some(alternate.id),
+        "the dispatch replaced the claim with its target"
     );
     let a_key = held / keys;
     println!(
