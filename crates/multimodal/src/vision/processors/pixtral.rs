@@ -40,13 +40,15 @@ use crate::{
     },
 };
 
-/// Minimum per-image pixel count for `bfloat16`/`float32` batches to use the
-/// vectorized road instead of per-pixel scalar conversion: below 16 pixels
-/// (one AVX2 step), direct scalar conversion avoids vector setup overhead.
+/// Maximum batch pixel count (`batch_size * height * width`) that the
+/// `< 256 KiB` append road writes per pixel (`append_planes_direct`) instead
+/// of splitting planes and converting them in vector runs: below one 16-pixel
+/// AVX2 step, direct scalar conversion avoids vector setup overhead.
 const DIRECT_BF16_F32_MAX_PIXELS: usize = 15;
 
 /// Wire byte threshold matching `buffer_pool`'s smallest pooled class (256 KiB):
-/// wires below this threshold are taken empty via `buffer_pool::take_empty` and
+/// wires below this threshold whose image planes fit inside
+/// [`WIRE_STRIP_PIXELS`] are taken empty via `buffer_pool::take_empty` and
 /// filled by appending each channel plane once, avoiding `try_take`'s zero-fill.
 const APPEND_WIRE_MAX_BYTES: usize = 256 * 1024;
 
@@ -54,9 +56,11 @@ const APPEND_WIRE_MAX_BYTES: usize = 256 * 1024;
 const WIRE_STRIP_PIXELS: usize = 8_192;
 
 thread_local! {
-    /// Reusable per-thread planar strip scratch (`3 * need` bytes, up to
-    /// `3 * WIRE_STRIP_PIXELS = 24 KiB`) so `write_wire_images_striped` and
-    /// large `float16` batches avoid zero-filling a 24 KiB stack array per call.
+    /// Reusable per-thread planar strip scratch, capped at
+    /// `3 * WIRE_STRIP_PIXELS` (24 KiB): used by `write_wire_images_striped`
+    /// and by `< 256 KiB` append planes between `STACK_SPLIT_MAX_PIXELS + 1`
+    /// and `WIRE_STRIP_PIXELS` pixels so calls avoid zero-filling a 24 KiB
+    /// stack array per request without retaining unbounded per-thread memory.
     static WIRE_STRIP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
