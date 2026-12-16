@@ -530,6 +530,10 @@ impl Decoder for CachedTokenizer {
     ) -> Option<Box<dyn IncrementalDecoder>> {
         self.inner.incremental_decoder(skip_special_tokens)
     }
+
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        self.inner.sequence_decoder(skip_special_tokens)
+    }
 }
 
 impl Tokenizer for CachedTokenizer {

@@ -4,8 +4,14 @@
 //! if labels empty both. Decode numbers require host places. Labels alone preserve numbering,
 //! but with places supplied, demand failures take precedence and numbering skips rejected decodes.
 
+use serde_json::json;
+use smg_worker::load::state::one_rank_load_reqs_only;
+
 use super::*;
-use crate::document::spec::{BindingSpec, Bounds, ProfileNames};
+use crate::{
+    document::spec::{BindingSpec, Bounds, ProfileNames},
+    engine::in_process::{made::Made, request::PlaceRequest},
+};
 
 /// No standing veto of the host on either list.
 const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
@@ -494,6 +500,55 @@ fn a_labelled_pair_whose_labelled_decodes_are_all_over_their_thresholds_is_shed_
     let decision = asked(&host, (MODEL, 0), Constraints::default(), [None, None]);
     let saturated = (ShedReason::Saturated, "not-overloaded");
     assert_eq!(shed_on(&decision), (saturated, Some(PairSide::Decode)));
+}
+
+/// A pair over one prefill and one decode whose queues are over their limits, decided as its
+/// gateway decides one behind a pick it gave up; `passed` says its controller admitted it.
+fn decided_behind_a_pick(passed: bool) -> Decision {
+    let mut document =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
+    let queued = json!([{ "limit": 4, "metrics": [{ "name": "load.queued" }] }]);
+    let written = json!({ "load_limits": { "prefill": queued, "decode": queued } });
+    let admission = serde_json::from_value(written).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.view.max_report_age_ms = Some(15_000);
+    let binding = &mut document.bindings[0];
+    binding.admission = Some("batch".to_owned());
+    let mut overload = binding.overload.take().unwrap_or_default();
+    overload.shed_when_all_vetoed = true;
+    binding.overload = Some(overload);
+    let host = Host::under((applied(document), Arc::default()), 1, 1);
+    let full = ["prefill", "decode"].map(|side| {
+        let load = one_rank_load_reqs_only(90, 0.1, 1_000.0);
+        (format!("grpc://{side}-0:9000"), load)
+    });
+    let classes = every(1, 1);
+    let Asks(request, lists, _) = host.asks(&classes, false);
+    let loads = LoadSnapshot::from_loads_for_test(full.into());
+    let asks = Asks(request, lists, Some(loads));
+    let stated = PlaceRequest {
+        asked_again: true,
+        passed,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists))
+    };
+    let made = Made::new(&host.engine, &stated, &[]);
+    let mut whole = None;
+    let own = host.engine.loaded();
+    let decided = own.decide_into(&asks, Some(&made), || None, Instant::now, &mut whole);
+    decided.expect("an answer");
+    whole.expect("the pair's answer").0.decision
+}
+
+#[test]
+fn a_pair_its_controller_admitted_is_placed_over_full_local_limits() {
+    let decision = decided_behind_a_pick(true);
+    assert!(decision.pick().is_some(), "placed: {decision:?}");
+}
+
+#[test]
+fn a_pair_its_controller_did_not_admit_is_shed_over_full_local_limits() {
+    let decision = decided_behind_a_pick(false);
+    assert_eq!(shed_of(&decision).0, ShedReason::Saturated);
 }
 
 /// With `power_of_two` and eight workers per side, draws here write some of the sixteen rows.
