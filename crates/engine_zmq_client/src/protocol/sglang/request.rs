@@ -16,6 +16,7 @@ use serde::{
 use crate::{
     codec::tensor::{TensorFields, WireArrayData},
     protocol::{
+        handshake::EngineCoreReadyResponse,
         positional::{drain_trailing, expect_tag, next_field},
         sglang::{multimodal::SglangWireMmInputs, sampling::SamplingParams},
     },
@@ -84,6 +85,141 @@ pub const GENERATE_WIRE_FIELDS: [&str; 45] = [
     "time_stats",
     "cache_salt",
 ];
+
+/// [`GENERATE_WIRE_FIELDS`] as SGLang 0.5.19 and 0.5.20 declare them: no
+/// `token_indices_to_pool`, so `cache_salt` is field 43.
+pub const GENERATE_WIRE_FIELDS_BEFORE_0_5_21: [&str; 44] = [
+    "rid",
+    "http_worker_ipc",
+    "input_text",
+    "input_ids",
+    "input_embeds",
+    "mm_inputs",
+    "token_type_ids",
+    "sampling_params",
+    "return_logprob",
+    "logprob_start_len",
+    "top_logprobs_num",
+    "token_ids_logprob",
+    "stream",
+    "return_sampling_mask",
+    "return_flat_raw_top_logprobs",
+    "return_hidden_states",
+    "return_routed_experts",
+    "routed_experts_start_len",
+    "return_indexer_topk",
+    "session_id",
+    "session_params",
+    "lora_id",
+    "custom_logit_processor",
+    "positional_embed_overrides",
+    "bootstrap_host",
+    "bootstrap_port",
+    "bootstrap_room",
+    "bootstrap_pair_key",
+    "decode_tp_size",
+    "routed_dp_rank",
+    "disagg_prefill_dp_rank",
+    "routing_key",
+    "require_reasoning",
+    "priority",
+    "extra_key",
+    "no_logs",
+    "return_bytes",
+    "return_entropy",
+    "need_wait_for_mm_inputs",
+    "num_items_assigned",
+    "encoder_urls",
+    "multi_item_delimiter_indices",
+    "time_stats",
+    "cache_salt",
+];
+
+/// The field order of [`TokenizedGenerateReqInput`] in the SGLang release a
+/// scheduler runs: the one its plugin's declared order opens with, else the
+/// one its reported version has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GenerateLayout {
+    /// SGLang 0.5.19 and 0.5.20: [`GENERATE_WIRE_FIELDS_BEFORE_0_5_21`].
+    Before0_5_21,
+    /// SGLang 0.5.21 and later: [`GENERATE_WIRE_FIELDS`]. A later release
+    /// that moves a field is refused by the order its plugin declares.
+    #[default]
+    From0_5_21,
+}
+
+impl GenerateLayout {
+    /// The layout of the release the plugin reports as `sglang-<version>`;
+    /// a suffix after the patch number (`.post1`, `rc1`) is ignored.
+    pub fn for_release(reported: &str) -> crate::error::Result<Self> {
+        match release_number(reported) {
+            Some(release) if release >= (0, 5, 21) => Ok(Self::From0_5_21),
+            Some(release) if release >= (0, 5, 19) => Ok(Self::Before0_5_21),
+            _ => Err(crate::error::Error::WireLayoutMismatch {
+                message: format!(
+                    "the engine reports `{reported}`; this client speaks SGLang 0.5.19 or later"
+                ),
+            }),
+        }
+    }
+
+    /// The layout of the scheduler behind a ready response: the one whose
+    /// slots open the order its plugin declares, else the one its reported
+    /// release has. A source build reports `0.0.0.dev0` or `unknown`, so the
+    /// declared order decides. One that declares an order fitting neither
+    /// layout is sent the current layout, and the handshake check names the
+    /// field that differs.
+    pub fn of(ready: &EngineCoreReadyResponse) -> crate::error::Result<Self> {
+        if let Some(layout) = Self::declared(&ready.positional_layouts) {
+            return Ok(layout);
+        }
+        match Self::for_release(&ready.vllm_version) {
+            Err(_)
+                if ready
+                    .positional_layouts
+                    .contains_key(TOKENIZED_GENERATE_REQ_INPUT_TAG) =>
+            {
+                Ok(Self::default())
+            }
+            placed => placed,
+        }
+    }
+
+    /// The layout whose slots open the generate request's field order the
+    /// plugin declared, if one does.
+    fn declared(layouts: &BTreeMap<String, Vec<String>>) -> Option<Self> {
+        let declared = layouts.get(TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
+        [Self::From0_5_21, Self::Before0_5_21]
+            .into_iter()
+            .find(|layout| {
+                declared
+                    .iter()
+                    .map(String::as_str)
+                    .take(layout.fields().len())
+                    .eq(layout.fields().iter().copied())
+            })
+    }
+
+    /// The slots this side fills, through `cache_salt`.
+    pub fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Before0_5_21 => &GENERATE_WIRE_FIELDS_BEFORE_0_5_21,
+            Self::From0_5_21 => &GENERATE_WIRE_FIELDS,
+        }
+    }
+}
+
+/// `(major, minor, patch)` of `sglang-<major>.<minor>.<patch><suffix>`.
+fn release_number(reported: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = reported.strip_prefix("sglang-")?.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?;
+    let digits = patch
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch.len());
+    Some((major, minor, patch[..digits].parse().ok()?))
+}
 
 /// The scheduler's field order of [`EncoderDispatchErrorReq`] (the tag not
 /// counted): its base `rid` / `http_worker_ipc`, then the error.
@@ -154,9 +290,9 @@ impl SglangRequestType {
 /// flag lands in its slot, then the encode dispatch's slots and the cache
 /// partition's. The encoder emits one of four forms: 14 elements (tag + 13
 /// fields) through `stream`, 34 when a later field is set, 42 with an encode
-/// dispatch, 46 with a cache partition; every field after the form
-/// keeps its `msgspec` default. Token ids go as a plain integer array; the
-/// plugin widens the scheduler's `array('q')` decode hook to accept it.
+/// dispatch, 46 with a cache partition (45 on SGLang 0.5.19 and 0.5.20);
+/// every field after the form keeps its `msgspec` default. Token ids go as a
+/// plain integer array; the plugin widens the scheduler's `array('q')` decode hook to accept it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
     /// Request id (the routing/registry key).
@@ -356,8 +492,20 @@ const THROUGH_REQUIRE_REASONING: usize = 34;
 /// an encode dispatch and no cache partition.
 const THROUGH_ENCODER_URLS: usize = 42;
 
+/// Encodes the form of SGLang 0.5.21 and later; `InLayout` encodes a
+/// scheduler's own.
 impl Serialize for TokenizedGenerateReqInput {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_in(serializer, GenerateLayout::From0_5_21)
+    }
+}
+
+impl TokenizedGenerateReqInput {
+    fn serialize_in<S: Serializer>(
+        &self,
+        serializer: S,
+        layout: GenerateLayout,
+    ) -> Result<S::Ok, S::Error> {
         const NIL: Option<()> = None;
         // The shortest of the four forms: through `stream` unless a later field
         // (`return_hidden_states`, `lora_id`, `custom_logit_processor`, the bootstrap triple,
@@ -366,7 +514,7 @@ impl Serialize for TokenizedGenerateReqInput {
         // the encode dispatch set its slots; through `cache_salt` when the
         // request has a cache partition.
         let len = if self.needs_cache_partition_slots() {
-            GENERATE_WIRE_FIELDS.len() + 1
+            layout.fields().len() + 1
         } else if self.needs_encode_slots() {
             THROUGH_ENCODER_URLS
         } else if self.needs_extended_form() {
@@ -434,9 +582,10 @@ impl Serialize for TokenizedGenerateReqInput {
                 tuple.serialize_element(&self.encoder_urls)?;
             }
             if self.needs_cache_partition_slots() {
-                // multi_item_delimiter_indices, token_indices_to_pool,
-                // time_stats at the scheduler's defaults, then cache_salt.
-                for _ in 0..3 {
+                // The slots after encoder_urls (multi_item_delimiter_indices,
+                // the layout's token_indices_to_pool, time_stats) at the
+                // scheduler's defaults, then cache_salt.
+                for _ in THROUGH_ENCODER_URLS..len - 1 {
                     tuple.serialize_element(&NIL)?;
                 }
                 tuple.serialize_element(&self.cache_salt)?;
@@ -494,6 +643,11 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                // The array of SGLang 0.5.19 or 0.5.20 through `cache_salt`
+                // (the release's whole request, and SMG's cache partition
+                // for it); every shorter form is the same on all releases.
+                let before_0_5_21 =
+                    seq.size_hint() == Some(GENERATE_WIRE_FIELDS_BEFORE_0_5_21.len() + 1);
                 expect_tag(&mut seq, TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
                 let rid = next_field(&mut seq, "rid")?;
                 let _http_worker_ipc: IgnoredAny = next_field(&mut seq, "http_worker_ipc")?;
@@ -543,9 +697,9 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                 let need_wait_for_mm_inputs = tail.next::<bool>()?;
                 let num_items_assigned = tail.next::<BTreeMap<u32, Vec<u32>>>()?;
                 let encoder_urls = tail.next::<Vec<String>>()?;
-                // multi_item_delimiter_indices, token_indices_to_pool,
-                // time_stats, then cache_salt.
-                tail.skip(3)?;
+                // multi_item_delimiter_indices, token_indices_to_pool
+                // (none before 0.5.21), time_stats, then cache_salt.
+                tail.skip(if before_0_5_21 { 2 } else { 3 })?;
                 let cache_salt = tail.next::<String>()?;
                 drain_trailing(&mut seq)?;
                 Ok(TokenizedGenerateReqInput {
@@ -838,6 +992,22 @@ impl Serialize for SglangRequest {
     }
 }
 
+/// A request as the scheduler it is sent to lays out its generate request.
+#[derive(Debug)]
+pub(crate) struct InLayout<'a> {
+    pub(crate) request: &'a SglangRequest,
+    pub(crate) layout: GenerateLayout,
+}
+
+impl Serialize for InLayout<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.request {
+            SglangRequest::Generate(request) => request.serialize_in(serializer, self.layout),
+            SglangRequest::Embed(request) => request.serialize(serializer),
+        }
+    }
+}
+
 /// A generation's tensors; an embedding request carries none on this wire.
 impl TensorFields for SglangRequest {
     fn for_each_tensor(&self, visit: &mut dyn FnMut(&WireArrayData)) {
@@ -858,6 +1028,55 @@ impl TensorFields for SglangRequest {
 /// the tests of this module and of the handshake check.
 #[cfg(test)]
 pub(crate) mod recorded {
+    /// SGLang 0.5.19 and 0.5.20 declare the same generate request.
+    pub(crate) const GENERATE_FIELDS_0_5_19: [&str; 44] = [
+        "rid",
+        "http_worker_ipc",
+        "input_text",
+        "input_ids",
+        "input_embeds",
+        "mm_inputs",
+        "token_type_ids",
+        "sampling_params",
+        "return_logprob",
+        "logprob_start_len",
+        "top_logprobs_num",
+        "token_ids_logprob",
+        "stream",
+        "return_sampling_mask",
+        "return_flat_raw_top_logprobs",
+        "return_hidden_states",
+        "return_routed_experts",
+        "routed_experts_start_len",
+        "return_indexer_topk",
+        "session_id",
+        "session_params",
+        "lora_id",
+        "custom_logit_processor",
+        "positional_embed_overrides",
+        "bootstrap_host",
+        "bootstrap_port",
+        "bootstrap_room",
+        "bootstrap_pair_key",
+        "decode_tp_size",
+        "routed_dp_rank",
+        "disagg_prefill_dp_rank",
+        "routing_key",
+        "require_reasoning",
+        "priority",
+        "extra_key",
+        "no_logs",
+        "return_bytes",
+        "return_entropy",
+        "need_wait_for_mm_inputs",
+        "num_items_assigned",
+        "encoder_urls",
+        "multi_item_delimiter_indices",
+        "time_stats",
+        "cache_salt",
+    ];
+    pub(crate) const GENERATE_FIELDS_0_5_20: [&str; 44] = GENERATE_FIELDS_0_5_19;
+
     /// SGLang 0.5.21 and 0.5.22 declare the same generate request.
     pub(crate) const GENERATE_FIELDS_0_5_21: [&str; 48] = [
         "rid",
@@ -910,6 +1129,78 @@ pub(crate) mod recorded {
         "sampling_logprobs_mode",
     ];
     pub(crate) const GENERATE_FIELDS_0_5_22: [&str; 48] = GENERATE_FIELDS_0_5_21;
+    /// SGLang 0.5.23 appended `lora_name`.
+    pub(crate) const GENERATE_FIELDS_0_5_23: [&str; 49] = [
+        "rid",
+        "http_worker_ipc",
+        "input_text",
+        "input_ids",
+        "input_embeds",
+        "mm_inputs",
+        "token_type_ids",
+        "sampling_params",
+        "return_logprob",
+        "logprob_start_len",
+        "top_logprobs_num",
+        "token_ids_logprob",
+        "stream",
+        "return_sampling_mask",
+        "return_flat_raw_top_logprobs",
+        "return_hidden_states",
+        "return_routed_experts",
+        "routed_experts_start_len",
+        "return_indexer_topk",
+        "session_id",
+        "session_params",
+        "lora_id",
+        "custom_logit_processor",
+        "positional_embed_overrides",
+        "bootstrap_host",
+        "bootstrap_port",
+        "bootstrap_room",
+        "bootstrap_pair_key",
+        "decode_tp_size",
+        "routed_dp_rank",
+        "disagg_prefill_dp_rank",
+        "routing_key",
+        "require_reasoning",
+        "priority",
+        "extra_key",
+        "no_logs",
+        "return_bytes",
+        "return_entropy",
+        "need_wait_for_mm_inputs",
+        "num_items_assigned",
+        "encoder_urls",
+        "multi_item_delimiter_indices",
+        "token_indices_to_pool",
+        "time_stats",
+        "cache_salt",
+        "kv_hints",
+        "pp_prefetch_ticketed",
+        "sampling_logprobs_mode",
+        "lora_name",
+    ];
+
+    /// SGLang 0.5.19 and 0.5.20's embedding request: 0.5.21 inserted
+    /// `token_indices_to_pool` before `time_stats`.
+    pub(crate) const EMBEDDING_FIELDS_0_5_19: [&str; 15] = [
+        "rid",
+        "http_worker_ipc",
+        "input_text",
+        "input_ids",
+        "mm_inputs",
+        "token_type_ids",
+        "sampling_params",
+        "lora_id",
+        "positional_embed_overrides",
+        "routed_dp_rank",
+        "priority",
+        "dimensions",
+        "return_pooled_hidden_states",
+        "multi_item_delimiter_indices",
+        "time_stats",
+    ];
 
     /// SGLang 0.5.21's embedding request.
     pub(crate) const EMBEDDING_FIELDS_0_5_21: [&str; 16] = [
@@ -1097,10 +1388,22 @@ mod tests {
         assert_eq!(GENERATE_WIRE_FIELDS.len(), 45);
         assert_eq!(EMBEDDING_WIRE_FIELDS[6], "sampling_params");
         assert_eq!(EMBEDDING_WIRE_FIELDS[11], "dimensions");
-        for release in [&GENERATE_FIELDS_0_5_21[..], &GENERATE_FIELDS_0_5_22[..]] {
+        for release in [
+            &GENERATE_FIELDS_0_5_21[..],
+            &GENERATE_FIELDS_0_5_22[..],
+            &GENERATE_FIELDS_0_5_23[..],
+        ] {
             assert!(release.starts_with(&GENERATE_WIRE_FIELDS));
         }
-        for release in [&EMBEDDING_FIELDS_0_5_21[..], &EMBEDDING_FIELDS_0_5_22[..]] {
+        for release in [&GENERATE_FIELDS_0_5_19[..], &GENERATE_FIELDS_0_5_20[..]] {
+            assert!(release.starts_with(&GENERATE_WIRE_FIELDS_BEFORE_0_5_21));
+        }
+        assert!(GENERATE_WIRE_FIELDS_BEFORE_0_5_21[..42] == GENERATE_WIRE_FIELDS[..42]);
+        for release in [
+            &EMBEDDING_FIELDS_0_5_19[..],
+            &EMBEDDING_FIELDS_0_5_21[..],
+            &EMBEDDING_FIELDS_0_5_22[..],
+        ] {
             assert!(release.starts_with(&EMBEDDING_WIRE_FIELDS));
         }
     }
@@ -1494,6 +1797,29 @@ mod tests {
         assert_eq!(encode_msgpack(&request).unwrap(), hex(PLUGIN_TEST_PAYLOAD));
     }
 
+    /// The same request as SGLang 0.5.19 and 0.5.20 lay it out (no
+    /// `token_indices_to_pool`), pinned with the plugin's test of those
+    /// releases; read back, `cache_salt` comes from the release's slot.
+    #[test]
+    fn the_cache_partition_before_0_5_21_is_pinned_and_reads_back() {
+        const PLUGIN_TEST_PAYLOAD: &str = "dc002db9546f6b656e697a656447656e6572617465526571496e707574a673616c746564c0c093010203c0c0c0dc001acc80c0c0c0cb3ff0000000000000cb3ff0000000000000ffcb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c2ff00c0c2c2c2c2c200c2c0c0c0c0c0c0c0c0c0c0c0c0c0c2c0a56b65792d61c2c2c2c0c0c0c0c0a673616c742d61";
+        let request = TokenizedGenerateReqInput {
+            rid: "salted".into(),
+            input_ids: vec![1, 2, 3],
+            extra_key: Some("key-a".into()),
+            cache_salt: Some("salt-a".into()),
+            ..Default::default()
+        };
+        let encoded = encode_msgpack(&InLayout {
+            request: &SglangRequest::Generate(request.clone()),
+            layout: GenerateLayout::Before0_5_21,
+        })
+        .unwrap();
+        assert_eq!(encoded, hex(PLUGIN_TEST_PAYLOAD));
+        let back: TokenizedGenerateReqInput = decode_msgpack(&encoded).unwrap();
+        assert_eq!(back, request);
+    }
+
     /// The failure notice is the scheduler's own `EncoderDispatchErrorReq`,
     /// byte for byte what `msgspec` writes for it (the pinned bytes come from
     /// the engine's struct definition: tag, rid, `http_worker_ipc` nil, the
@@ -1806,6 +2132,7 @@ mod tests {
             &SglangRequest::Generate(request),
             &SglangLayout {
                 tensor_aux_frames: true,
+                ..SglangLayout::default()
             },
         )
         .unwrap();

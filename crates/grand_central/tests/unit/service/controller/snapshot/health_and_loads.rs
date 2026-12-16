@@ -1,17 +1,8 @@
-//! The health slice and the loads slice: what each tells of a worker, and which workers both name.
+//! Health and load slices follow worker row order, model filters and limits on both read paths.
 
 use super::*;
 
-/// The health slice tells what a decision reads of each worker object at
-/// the take, in the contract's bits. It tells the gateways whose veto
-/// stands on the worker at the take: a veto past its instant is not
-/// counted. The rows come in the worker rows' order. The slices that are
-/// not asked stay empty.
-///
-/// No probe of these workers failed, so `probe_failures` reads zero.
-/// `reporting_ok` reads zero: it is not told. Each status was dated ahead
-/// of the take, so each `since_ms` reads the two seconds the take stands
-/// behind `now`, and no less.
+/// Count only gateway vetoes in force at the take. `reporting_ok` is zero here because it is unset.
 #[test]
 fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
     let store = Arc::new(MemoryStore::new());
@@ -66,12 +57,8 @@ fn the_health_slice_tells_what_a_decision_reads_of_each_worker() {
     assert!(answer.workers.is_empty() && answer.loads.is_empty() && !answer.truncated);
 }
 
-/// A health row's `since_ms` is how long the worker's status has stood at
-/// this replica, at least: the time since the holder dated that status,
-/// behind its move. A longer time than the field holds reads its largest
-/// value. A status that moved and is not dated yet reads zero, never the
-/// time of the status it left. The tell behind the move starts the time
-/// anew.
+/// `since_ms` is a lower bound at this replica. The holder dates the status after it changes.
+/// Until then the new status has age zero. Long ages saturate at `u32::MAX`.
 #[test]
 fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
     let store = Arc::new(MemoryStore::new());
@@ -99,7 +86,6 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
         health: true,
         ..ROWS
     };
-    // The row's bits and its time, at a take at `now`.
     let told = |now: Instant| {
         let answer = taken(
             &asked,
@@ -116,15 +102,13 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
         };
         (health.health, health.since_ms)
     };
-    // What the write between two instants adds to a time read behind the
-    // second, at most.
+    // Allow for the write duration and rounding to whole milliseconds.
     let within = |from: Instant, to: Instant| {
         let took = to.saturating_duration_since(from).as_millis();
         u32::try_from(took).expect("a brief write") + 1
     };
     let healthy = proto::HealthFlag::Healthy as u32;
 
-    // Dated behind the connect signal's move: no later than `connected`.
     let (bits, stood) = told(connected + Duration::from_secs(5));
     assert_eq!(bits, healthy);
     let most = 5_000 + within(connects, connected);
@@ -132,7 +116,6 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
     let (_, stood) = told(connected + Duration::from_secs(60 * 24 * 3_600));
     assert_eq!(stood, u32::MAX, "sixty days");
 
-    // A probe's verdict moves the object, and nothing is dated yet.
     let revision = object.revision();
     let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
     let ProbeAnswer::Moved { old, new } = verdict else {
@@ -140,7 +123,6 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
     };
     assert_eq!(told(Instant::now() + Duration::from_secs(5)), (0, 0));
 
-    // The tell behind it dates the status the object stands in.
     let tells = Instant::now();
     let told_store = objects.tell_status(&store, &id, revision, (old, new), &|| true);
     assert!(told_store.stands().is_some(), "the store took the status");
@@ -151,12 +133,7 @@ fn a_health_row_tells_how_long_its_workers_status_stood_at_least() {
     assert!((1_000..=most).contains(&stood), "{stood} of {most}");
 }
 
-/// A health row never tells one status's bits with the time another
-/// stood. The holder reads the status the time is of, and the row's bits
-/// are read behind it, as a decision reads them. A move of the object
-/// between the two reads leaves the row its bits and no time. The moves
-/// are a probe's verdict either way, a verdict between two statuses that
-/// state the same bits, and a drain.
+/// Read the dated status before the bits and check it again afterwards.
 #[test]
 fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -175,8 +152,6 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let id = objects.object(row).expect("the row's object");
     let registry = objects.registry().as_ref();
     let revision = registry.get(&id).expect("it stands").revision();
-    // One probe, judged with no word to the holder yet: the object's move,
-    // the status it left and the one it took, where the probe moved it.
     let probe = |passed: bool| {
         let launched = registry.get(&id).expect("it stands").status();
         match HealthSink::probe_outcome(registry, &id, passed, revision, launched) {
@@ -185,15 +160,11 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
             stale @ ProbeAnswer::Stale => panic!("the registry judges the probe: {stale:?}"),
         }
     };
-    // The tell behind a verdict dates the status the object stands in.
     let tell = |moved: Option<(ObjectStatus, ObjectStatus)>| {
         let moved = moved.expect("the probe moved the object");
         let told = objects.tell_status(&store, &id, revision, moved, &|| true);
         assert!(told.stands().is_some(), "the store took the status");
     };
-    // The bits and the time of the row a take a minute on tells, where
-    // `moves` moves the object between the holder's read of its status and
-    // the read of the bits.
     let torn = |moves: &dyn Fn()| {
         let read = objects.read_object(row, |object, dated| {
             moves();
@@ -208,17 +179,13 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let draining = proto::HealthFlag::Draining as u32;
     let moved = Cell::new(None);
 
-    // Ready at the holder's read, and not ready at the read of the bits.
     let fails = || moved.set(probe(false));
     assert_eq!(torn(&fails), (0, 0), "a ready worker's minute");
     tell(moved.take());
-    // Not ready at the holder's read, and ready at the read of the bits.
     let passes = || moved.set(probe(true));
     assert_eq!(torn(&passes), (healthy, 0), "a minute out of rotation");
     tell(moved.take());
-    // Not ready at the holder's read, and failed at the read of the bits.
-    // The two statuses state the same bits: the status read again behind
-    // the bits tells the move.
+    // NotReady and Failed have the same health bits here. Rechecking status detects the change.
     tell(probe(false));
     let stood = (probe(false), probe(false));
     assert_eq!(
@@ -230,7 +197,6 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     let failed = Some((ObjectStatus::NotReady, ObjectStatus::Failed));
     assert_eq!(moved.get(), failed, "the third failed probe");
     tell(moved.take());
-    // Failed at the holder's read, and drained at the read of the bits.
     let drains = || {
         let drained = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Draining));
         let written = registry.apply_if_revision(&id, revision, drained);
@@ -239,11 +205,7 @@ fn a_health_row_tells_no_time_where_its_worker_moved_between_the_two_reads() {
     assert_eq!(torn(&drains), (draining, 0), "a minute before the drain");
 }
 
-/// The time a status has stood is told beside the bits that status states
-/// alone. Bits read inside a move that went there and back are another
-/// status's. The status read again behind them is the dated one, and the
-/// bits still tell no time with it: by the ready bit, and by the draining
-/// bit.
+/// Even if the dated status returns, the sampled ready and draining bits must agree with it.
 #[test]
 fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
     let store = Arc::new(MemoryStore::new());
@@ -263,14 +225,11 @@ fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
     let registry = objects.registry().as_ref();
     let object = registry.get(&id).expect("it stands");
     let revision = object.revision();
-    // The bits a decision reads of the object now.
     let bits = || records::object_stated(object.as_ref()).0;
-    // Whether the time of `status` is told beside `health`.
     let told = |status: ObjectStatus, health| stands(object.as_ref(), status, health);
     assert!(told(ObjectStatus::Ready, bits()), "a ready worker at rest");
 
-    // A probe's verdict moves the ready object, its bits are read, and a
-    // tell under a term that ended takes the move back.
+    // The holder rolls back the probe's change when its term check fails after the bits are read.
     let verdict = HealthSink::probe_outcome(registry, &id, false, revision, object.status());
     let ProbeAnswer::Moved { old, new } = verdict else {
         panic!("one failed probe of one moves a ready worker: {verdict:?}");
@@ -289,8 +248,6 @@ fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
     );
     assert!(told(ObjectStatus::Ready, bits()), "at rest again");
 
-    // Another writer drains a not ready object and puts it back: the two
-    // statuses differ in the draining bit alone.
     let write = |status: ObjectStatus| {
         let lays = |_: &Arc<dyn Worker>| ((), Some(status));
         let written = registry.apply_if_revision(&id, revision, lays);
@@ -311,10 +268,7 @@ fn a_time_is_not_told_beside_the_bits_of_a_move_that_went_there_and_back() {
     );
 }
 
-/// A health row's `probe_failures` is the count the worker's next health
-/// verdict stands on. It is the failed probes in a row its object counts,
-/// as the registry's state machine steps them for the health adapter. A
-/// verdict the count brought sets it to zero, and so does a passed probe.
+/// For Ready and NotReady, a pass or a failure that changes status resets consecutive failures.
 #[test]
 fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
     let store = Arc::new(MemoryStore::new());
@@ -333,8 +287,6 @@ fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
     let id = objects.object(row).expect("the row's object");
     let registry = objects.registry().as_ref();
     let object = registry.get(&id).expect("it stands");
-    // One probe, judged by the registry's own state machine as the health
-    // adapter hands it on.
     let probe = |passed: bool| {
         HealthSink::probe_outcome(registry, &id, passed, object.revision(), object.status())
     };
@@ -345,7 +297,6 @@ fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
         health: true,
         ..ROWS
     };
-    // The row's bits and its count, at a take.
     let told = || {
         let answer = taken(
             &asked,
@@ -368,8 +319,6 @@ fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
         assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
         assert_eq!(told(), (healthy, failed), "under the threshold of three");
     }
-    // The third failed probe brings the verdict, and the count starts
-    // again toward the next one.
     assert!(matches!(probe(false), ProbeAnswer::Moved { .. }));
     assert_eq!(told(), (0, 0), "the verdict the count brought");
     assert!(matches!(probe(false), ProbeAnswer::Stood(_)));
@@ -378,10 +327,8 @@ fn a_health_row_tells_the_failed_probes_its_next_verdict_stands_on() {
     assert_eq!(told(), (healthy, 0), "a passed probe");
 }
 
-/// The loads slice tells each worker's report as a decision's record
-/// states it, aged at the take: one sample a worker under no rank, the
-/// ranks of its report summed. A worker the load monitor holds no report
-/// of has no sample.
+/// Each included worker's report yields one rankless sample, summed across ranks and aged
+/// from the oldest sample. A worker without a report contributes none.
 #[test]
 fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
     let store = Arc::new(MemoryStore::new());
@@ -432,10 +379,6 @@ fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
     assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);
 }
 
-/// The health and the loads name the workers the worker rows name: the
-/// models asked, the rows' order and the limit a slice, by either road of
-/// the read. A limit that leaves a worker out is said, and no limit names
-/// every worker of the model.
 #[test]
 fn the_health_and_the_loads_name_the_workers_the_rows_name() {
     let store = Arc::new(MemoryStore::new());
@@ -473,8 +416,7 @@ fn the_health_and_the_loads_name_the_workers_the_rows_name() {
     }
 }
 
-/// A row whose worker object left since the rows were read is in neither
-/// slice. The worker rows are the read's, and still name it.
+/// The checkpoint retains the worker row. Health and load require a live object.
 #[test]
 fn a_row_whose_object_left_since_the_read_is_in_neither_slice() {
     let store = Arc::new(MemoryStore::new());
@@ -506,18 +448,12 @@ fn a_row_whose_object_left_since_the_read_is_in_neither_slice() {
     assert!(!answer.truncated);
 }
 
-/// One page's bytes bound a worker's parts together. Two worker rows that
-/// fill a page to within a health row's bytes are both told where the rows
-/// are asked alone. Asked with their health and their loads, the second
-/// worker's parts pass the page: it is cut from every slice at once, and
-/// the mark says so. The answer of the three slices stays under the frame
-/// a stock client reads.
+/// Keep each worker's requested slices together. The reply must fit the stock client's frame.
 #[test]
 fn a_pages_bytes_cut_every_slice_at_one_worker() {
     const FRAME: usize = 4 * 1024 * 1024;
 
-    // Every take reads at an instant ahead of each row's admission, so a
-    // row tells no age and weighs the same at each take.
+    // Use a pre-admission timestamp to keep ages zero and encoded row sizes fixed.
     let at = Instant::now();
     let wide = |n: usize, len: usize| format!("grpc://{n}.{}:8000", "u".repeat(len));
     // What one such row weighs in an answer, ready: its address three times.
