@@ -63,6 +63,10 @@ thread_local! {
     /// [`UnigramEncoder::taken`], apart from a stretch that opens with a kept
     /// line feed right before a stopping character.
     static TAKEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Double-array unit reads executed by [`Charsmap::unit`] on the current
+    /// thread, used by tests to bound load-time trie work on hostile cyclic
+    /// maps without depending on wall-clock timing.
+    static CHARS_TRIE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Second UTF-8 byte of a three-byte scalar value (`U+0800..=U+FFFF`).
@@ -300,9 +304,10 @@ pub(crate) enum UnigramLoadError {
     /// The tokenizer configuration falls outside the direct Unigram subset;
     /// callers fall back to the library pipeline.
     Declined(Declined),
-    /// The `precompiled_charsmap` is corrupt on an ASCII key or header/trie
-    /// walk read at load. Callers fail at load rather than falling back and
-    /// deferring a panic into request handling.
+    /// The `precompiled_charsmap` is corrupt on its header or on a lookup read
+    /// at load for ASCII (`0x00..=0x7F`, including `\r`, and the sole
+    /// multi-character ASCII grapheme `\r\n`). Callers fail at load rather than
+    /// falling back and deferring a panic into request handling.
     CorruptCharsmap(String),
 }
 
@@ -373,6 +378,8 @@ impl Charsmap {
 
     /// Reads double-array unit `pos`, or `None` when `pos` is out of bounds.
     fn unit(&self, pos: usize) -> Option<usize> {
+        #[cfg(test)]
+        CHARS_TRIE_STEPS.with(|steps| steps.set(steps.get() + 1));
         if pos >= self.trie_len {
             return None;
         }
@@ -618,17 +625,20 @@ impl UnigramEncoder {
         AddedTokens::build(&tokens)
     }
 
-    /// Which bytes of ASCII the character map leaves as they are: the map
-    /// is asked for each. A carriage return is never one: with a line feed
-    /// after it, it is one cluster.
+    /// Which bytes of ASCII the character map leaves as they are: the map is
+    /// asked for every single ASCII byte (including `\r`) and for `"\r\n"`, the
+    /// sole multi-character ASCII grapheme cluster. A carriage return is never
+    /// kept: with a line feed after it, it is one cluster.
     fn kept(map: &Charsmap) -> Result<[bool; 128], String> {
         let mut kept = [false; 128];
         for (byte, slot) in (0u8..).zip(kept.iter_mut()) {
             let c = char::from(byte);
             let mut buffer = [0; 4];
             let text: &str = c.encode_utf8(&mut buffer);
-            *slot = c != '\r' && map.transform(text)?.is_none_or(|to| to == text);
+            let unchanged = map.transform(text)?.is_none_or(|to| to == text);
+            *slot = c != '\r' && unchanged;
         }
+        let _ = map.transform("\r\n")?;
         Ok(kept)
     }
 
