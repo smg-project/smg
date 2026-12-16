@@ -353,7 +353,7 @@ pub async fn run(
     for cell in &cells {
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
-        cell.cell.check().with_context(of)?;
+        cell.check().with_context(of)?;
     }
     // Each named cell's run folder is made, or taken as the harness's own,
     // here, ahead of every cell: two names are one where the file system of

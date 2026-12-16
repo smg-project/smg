@@ -645,7 +645,11 @@ async fn a_spec_step_file_linking_into_the_run_folder_is_refused() {
     fs::create_dir_all(&dir).unwrap();
     let out = root.path().join("out");
     fs::create_dir_all(&out).unwrap();
-    fs::write(out.join("target.yaml"), b"apiVersion: smg.policy/v1\n").unwrap();
+    fs::write(
+        out.join("target.yaml"),
+        b"apiVersion: smg.policy/v1\n# replacement\n",
+    )
+    .unwrap();
     let cell_yaml = "
 shows: A linked spec.
 workers: [{ name: only }]

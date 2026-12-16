@@ -161,7 +161,7 @@ impl Bed {
             dir.display(),
             cell.name
         );
-        cell.cell.check()?;
+        cell.check()?;
         Self::start_checked(cell, programs, dir, client).await
     }
 
@@ -385,6 +385,8 @@ impl Bed {
         Ok(())
     }
 
+    /// Atomically replaces the run folder's `spec.yaml` with the loaded spec
+    /// named `name`.
     pub(crate) fn replace_spec(&self, name: &str) -> Result<()> {
         let bytes = self
             .specs

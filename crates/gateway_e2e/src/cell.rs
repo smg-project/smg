@@ -241,6 +241,8 @@ impl Loaded {
         self.dir.join(SPEC_FILE)
     }
 
+    /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
+    /// each other file named by a `spec` step.
     pub fn files(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
         for name in self.specs.keys() {
@@ -251,18 +253,25 @@ impl Loaded {
         paths
     }
 
-    pub fn final_spec(&self) -> &[u8] {
-        self.cell
-            .script
-            .iter()
-            .rev()
-            .find_map(|step| match step {
-                Step::Spec(change) if !change.refused => {
-                    self.specs.get(&change.file).map(Vec::as_slice)
-                }
-                _ => None,
-            })
-            .unwrap_or(&self.spec_text)
+    /// The policy spec in force after the script ends: the last accepted `spec`
+    /// step's bytes, or `spec.yaml` when none ran. `None` when that step's file
+    /// is missing from [`Self::specs`].
+    pub fn final_spec(&self) -> Option<&[u8]> {
+        let last = self.cell.script.iter().rev().find_map(|step| match step {
+            Step::Spec(change) if !change.refused => Some(change.file.as_str()),
+            _ => None,
+        });
+        match last {
+            Some(file) => self.specs.get(file).map(Vec::as_slice),
+            None => Some(&self.spec_text),
+        }
+    }
+
+    /// Checks the cell and that every `spec` step names a loaded file whose
+    /// bytes differ from the spec in force.
+    pub fn check(&self) -> Result<()> {
+        self.cell.check()?;
+        spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
     }
 }
 

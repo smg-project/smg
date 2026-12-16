@@ -18,7 +18,7 @@ Once every request has ended, the gateway books no request on a worker and holds
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
 | `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each worker that has counted a request of the gateway, read just before the page. |
-| `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
+| `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding in the cell's last applied spec names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
 
 A worker counts a request only after the gateway booked it, so its row is on the page read next.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.

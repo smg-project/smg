@@ -1823,10 +1823,10 @@ expect:
     assert!(missing.contains("bad.yaml"), "{missing}");
 
     fs::write(dir.join("bad.yaml"), b"broken\n").unwrap();
-    let loaded = load(root.path(), &dir).unwrap();
+    let mut loaded = load(root.path(), &dir).unwrap();
     assert_eq!(loaded.specs["spec-2.yaml"], b"second\n");
     assert_eq!(loaded.specs["bad.yaml"], b"broken\n");
-    assert_eq!(loaded.final_spec(), b"second\n");
+    assert_eq!(loaded.final_spec(), Some(b"second\n".as_slice()));
     assert_eq!(
         loaded.files(),
         vec![
@@ -1836,4 +1836,49 @@ expect:
             dir.join("spec-2.yaml"),
         ]
     );
+    loaded.specs.remove("spec-2.yaml");
+    assert_eq!(loaded.final_spec(), None);
+}
+
+#[test]
+fn load_refuses_a_spec_step_that_repeats_the_spec_in_force() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/repeat");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"first\n").unwrap();
+    fs::write(dir.join("spec-2.yaml"), b"second\n").unwrap();
+    fs::write(dir.join("bad.yaml"), b"broken\n").unwrap();
+    let write_script = |steps: &str| {
+        let cell_yaml = format!(
+            "shows: Repeated spec.\nworkers: [{{ name: a }}]\nscript:\n  - send: {{ as: one }}\n\
+             {steps}expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    for (steps, step_no, file) in [
+        ("  - spec: { file: spec.yaml }\n", "step 2", "spec.yaml"),
+        (
+            "  - spec: { file: bad.yaml, refused: true }\n  - spec: { file: spec.yaml }\n",
+            "step 3",
+            "spec.yaml",
+        ),
+        (
+            "  - spec: { file: spec-2.yaml }\n  - spec: { file: spec-2.yaml }\n",
+            "step 3",
+            "spec-2.yaml",
+        ),
+    ] {
+        write_script(steps);
+        let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+        assert!(
+            error.contains(step_no) && error.contains(file) && error.contains("spec in force"),
+            "{steps}: {error}"
+        );
+    }
+
+    // Returning to `spec.yaml` after an accepted edit changes the spec in force.
+    write_script("  - spec: { file: spec-2.yaml }\n  - spec: { file: spec.yaml }\n");
+    let loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs[SPEC_FILE], b"first\n");
 }

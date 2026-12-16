@@ -1541,3 +1541,75 @@ async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
         bed.stop().await;
     }
 }
+
+#[tokio::test]
+async fn a_missing_replacement_spec_leaves_run_folders_untouched_and_starts_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let first = cell_in(&cells.join("first"), "first spec\n");
+    let changed_dir = cells.join("changed");
+    fs::create_dir_all(&changed_dir).unwrap();
+    let cell_file = "
+shows: A cell with a spec step.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(changed_dir.join(cell::CELL_FILE), cell_file).unwrap();
+    fs::write(changed_dir.join(SPEC_FILE), "first spec\n").unwrap();
+    fs::write(changed_dir.join("spec-2.yaml"), "second spec\n").unwrap();
+    let mut changed = cell::load(&cells, &changed_dir).unwrap();
+    let cell::Step::Spec(spec) = &mut changed.cell.script[1] else {
+        panic!("the second step is a spec change");
+    };
+    spec.file = "missing.yaml".to_string();
+
+    let fresh_bed = root.path().join("bed-run");
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&changed, &stand_ins(), &fresh_bed, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert!(
+        format!("{refused:#}").contains("missing.yaml"),
+        "{refused:#}"
+    );
+    assert!(!fresh_bed.exists());
+
+    let loaded = vec![first, changed];
+    let out = root.path().join("run");
+    let mut previous = Vec::new();
+    for cell in &loaded {
+        let dir = out.join(&cell.name);
+        own_run_folder(&dir).unwrap();
+        for file in ["seen.json", SPEC_FILE, "gateway.log", "worker-only.log"] {
+            let path = dir.join(file);
+            let text = format!("old {file} of {}", cell.name);
+            fs::write(&path, &text).unwrap();
+            previous.push((path, text));
+        }
+    }
+    let settings = suite::Settings {
+        programs: stand_ins(),
+        out: out.clone(),
+        jobs: 1,
+    };
+    let refused = suite::run(loaded.clone(), &[], settings.clone()).await;
+    for (path, text) in &previous {
+        assert_eq!(
+            fs::read_to_string(path).ok().as_ref(),
+            Some(text),
+            "{}",
+            path.display()
+        );
+    }
+    let err = format!("{:#}", refused.unwrap_err());
+    assert!(err.contains("missing.yaml"), "{err}");
+
+    let ran = suite::run(loaded, &["first".to_string()], settings)
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].name, "first");
+}

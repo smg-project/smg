@@ -59,9 +59,13 @@ impl Coverage {
             .map(|&kind| (kind.to_string(), Vec::new()))
             .collect();
         for cell in cells {
-            let spec = read_spec(cell)
-                .with_context(|| format!("the {SPEC_FILE} of the cell {}", cell.name))?;
-            for path in paths(&schema, Walk::Value(&spec)) {
+            let mut seen = BTreeSet::new();
+            for (file, bytes) in accepted_specs(cell)? {
+                let spec = read_spec(bytes)
+                    .with_context(|| format!("the {file} of the cell {}", cell.name))?;
+                seen.extend(paths(&schema, Walk::Value(&spec)));
+            }
+            for path in seen {
                 cells_by_path
                     .entry(path)
                     .or_default()
@@ -147,8 +151,27 @@ impl Coverage {
     }
 }
 
-fn read_spec(cell: &Loaded) -> Result<Value> {
-    let yaml = serde_yaml::Deserializer::from_slice(&cell.spec_text);
+fn accepted_specs(cell: &Loaded) -> Result<Vec<(&str, &[u8])>> {
+    let mut files = vec![(SPEC_FILE, cell.spec_text.as_slice())];
+    let mut seen = BTreeSet::from([SPEC_FILE]);
+    for step in &cell.cell.script {
+        let Step::Spec(change) = step else { continue };
+        if change.refused || !seen.insert(change.file.as_str()) {
+            continue;
+        }
+        let bytes = cell.specs.get(&change.file).with_context(|| {
+            format!(
+                "the `{}` of the cell {} was not loaded",
+                change.file, cell.name
+            )
+        })?;
+        files.push((change.file.as_str(), bytes.as_slice()));
+    }
+    Ok(files)
+}
+
+fn read_spec(bytes: &[u8]) -> Result<Value> {
+    let yaml = serde_yaml::Deserializer::from_slice(bytes);
     let mut left = SPEC_BUILT_BYTES;
     Ok(SpecValue(&mut left).deserialize(yaml)?)
 }

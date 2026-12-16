@@ -12,7 +12,9 @@ use crate::files;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpecChange {
+    /// A plain file name in the cell's folder, other than `cell.yaml`, read at load.
     pub file: String,
+    /// Whether the new spec is to be refused, and the old one kept.
     #[serde(default)]
     pub refused: bool,
 }
@@ -33,6 +35,8 @@ impl SpecChange {
     }
 }
 
+/// Reads every file named by a `spec` step of `cell` from `dir`, refusing any
+/// step whose bytes already match the spec in force.
 pub(super) fn read_specs(
     dir: &Path,
     cell: &Cell,
@@ -55,5 +59,39 @@ pub(super) fn read_specs(
         };
         specs.insert(change.file.clone(), bytes);
     }
+    check_loaded(cell, spec_text, &specs)?;
     Ok(specs)
+}
+
+/// Checks that every `spec` step's file is in `specs` and differs from the spec
+/// in force at that point in the script.
+pub(super) fn check_loaded(
+    cell: &Cell,
+    spec_text: &[u8],
+    specs: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    let mut in_force = spec_text;
+    for (index, step) in cell.script.iter().enumerate() {
+        let Step::Spec(change) = step else {
+            continue;
+        };
+        let bytes = specs.get(&change.file).with_context(|| {
+            format!(
+                "step {} of the script: the cell loaded no spec file `{}`",
+                index + 1,
+                change.file
+            )
+        })?;
+        ensure!(
+            bytes.as_slice() != in_force,
+            "step {} of the script: `{}` is the spec in force: the gateway neither applies nor \
+             refuses it",
+            index + 1,
+            change.file
+        );
+        if !change.refused {
+            in_force = bytes.as_slice();
+        }
+    }
+    Ok(())
 }

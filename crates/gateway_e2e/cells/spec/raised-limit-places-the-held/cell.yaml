@@ -11,7 +11,10 @@ script:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
   - state_load: { worker: a, load: { num_running_reqs: 2 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
   - send: { as: held, count: 2, open: true, held: true }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
