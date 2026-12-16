@@ -576,20 +576,20 @@ impl ProbeState {
                     &tokenizer_registered,
                 );
                 if router_config.is_sglang_epd() {
-                    let has_encoder = workers
+                    // A stalled encoder can still report Ready. Apply the same
+                    // admission rule as the full pipeline before falling back.
+                    let encoder_available = workers
+                        .pool(RoutingPool::GrpcEncode)
                         .iter()
-                        .any(|w| *w.worker_type() == WorkerType::Encode);
-                    if entry.ready && has_encoder {
-                        full_pipeline = true;
-                    } else if entry.ready || entry.reason == Some("no_healthy_encode_worker") {
-                        // Keep the model's encoder failure visible even when the
-                        // gateway can keep serving its plain-text requests.
-                        if text_pair_ready(&workers, pairing, shed) {
-                            text_pair = true;
-                        } else if entry.ready {
-                            entry.ready = false;
-                            entry.reason = Some("no_compatible_epd_pipeline");
-                        }
+                        .any(|w| admitted(w.as_ref(), shed));
+                    if encoder_available {
+                        full_pipeline |= entry.ready;
+                    } else if text_pair_ready(&workers, pairing, shed) {
+                        // Preserve the model's encoder diagnostics on an outage.
+                        text_pair = true;
+                    } else if entry.ready {
+                        entry.ready = false;
+                        entry.reason = Some("no_compatible_epd_pipeline");
                     }
                 }
                 Some(entry)
@@ -983,6 +983,7 @@ pub(crate) fn start_probe_listener_with_handle(
     ))
 }
 
+/// Apply the configured overload fallback to an otherwise available worker.
 fn admitted(worker: &dyn Worker, shed: bool) -> bool {
     worker.is_available() || (!shed && overload::vetoed_by_overload_alone(worker))
 }

@@ -801,6 +801,32 @@ async fn prepared_epd_reports_text_only_during_an_encoder_outage() {
     );
 }
 
+/// A failed load poll can mark an encoder unreachable before its status
+/// changes. Overload takes it out of service only when shedding is enabled.
+#[tokio::test]
+async fn text_only_follows_encoder_admission_before_health_changes() {
+    use smg_worker::runtime::StallReason;
+
+    let registry = prepared_pool("mooncake");
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    let state = probe_state();
+    let check = |text_only| {
+        assert!(encoder.is_healthy());
+        recompute(&state, &registry, &prepared_config());
+        assert_eq!(state.readiness_response().status(), StatusCode::OK);
+        assert_eq!(state.readiness().text_only, text_only);
+    };
+    encoder.set_stall(Some(StallReason::Unreachable));
+    check(true);
+    encoder.set_stall(None);
+    check(false);
+    encoder.set_overloaded(true);
+    registry.set_overload_shed(true);
+    check(true);
+    registry.set_overload_shed(false);
+    check(false);
+}
+
 /// A missing encoder cannot make an incompatible or unavailable pair usable.
 #[tokio::test]
 async fn text_only_requires_an_admitted_pair_for_one_model() {
