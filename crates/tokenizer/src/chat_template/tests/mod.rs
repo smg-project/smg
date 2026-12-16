@@ -3714,12 +3714,18 @@ fn kanana_s_off_word_comes_from_its_renders_and_is_compared_across_templates() {
     assert!(own.prepares_thinking_as(&own));
     assert!(!own.prepares_thinking_as(&disabled));
 
+    // Every word but `enabled` opens a thought, and `enabled`'s instruction
+    // ends the prompt in `</think>`: still not the off word.
     let instructs_when_enabled = ChatTemplateState::new(Some(
-        "{{ messages[0].content }}{% if thinking_mode == 'enabled' %}Think inside <think>...</think>{% endif %}\
-         {% if add_generation_prompt %}\n{% endif %}"
+        "{{ messages[0].content }}{% if add_generation_prompt %}\
+         {% if thinking_mode == 'enabled' %}Think inside <think>...</think>{% else %}<think>{% endif %}{% endif %}"
             .to_string(),
     ))
     .unwrap();
+    assert_eq!(
+        instructs_when_enabled.thinking_key_name(),
+        Some(ThinkingKeyName::ThinkingMode)
+    );
     assert_eq!(instructs_when_enabled.thinking_mode_off(), None);
 
     // `disabled` opens no thought here, so it stays the off word, whatever
