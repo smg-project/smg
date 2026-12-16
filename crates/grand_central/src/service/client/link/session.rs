@@ -843,8 +843,9 @@ impl Shared {
     /// the key's pin from here on ([`Pins::sent`]). An end takes its side
     /// out of the table where a session's queue takes the report: one that
     /// waits in the line stays listed, so the next session's controller
-    /// holds the side when its end comes. `single` marks a single's end
-    /// whose lease is not in the table.
+    /// holds the side when its end comes. `single` says the caller knows
+    /// `frame` ends a single's lease, which the table may not hold (a late
+    /// answer's).
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
