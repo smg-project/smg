@@ -169,9 +169,12 @@ pub fn detect_thinking_toggle(template: &str) -> (ThinkingToggle, Option<Thinkin
 }
 
 /// The boolean thinking switch the template's text names, and its default:
-/// `enable_thinking` where the template mentions it, else a `thinking`
-/// variable it reads; none where it names neither, or reads neither from its
-/// context (`reads`, see [`ContextNames`]).
+/// `enable_thinking` where the template mentions it and reads it from its
+/// context (`reads`, see [`ContextNames`]), else `thinking` where
+/// `mentions_thinking_variable` finds it and the template reads it from its
+/// context; none otherwise. `set enable_thinking = thinking | default(true)`
+/// has none: it binds `enable_thinking`, and the text matcher does not see
+/// its `thinking`.
 fn boolean_thinking_switch(
     template: &str,
     reads: &dyn Fn(&str) -> bool,
