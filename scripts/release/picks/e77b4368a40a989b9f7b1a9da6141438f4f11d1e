@@ -1,0 +1,1 @@
+ci(e2e): run the vLLM lanes and build the default engine image on vLLM 0.35.0 (#12514)
