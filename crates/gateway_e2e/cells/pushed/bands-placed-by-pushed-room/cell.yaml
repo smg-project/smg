@@ -20,8 +20,12 @@ script:
   - send: { as: ahead, open: true, prompt_tokens: 16 }
   - until:
       report_read: { worker: a, running: 1 }
+  # Counted and full, 1 - 1; with no worker counted the use alone reads 1.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
   - send: { as: low, open: true, held: true, prompt_tokens: 16 }
   - until:
       metric:
@@ -64,6 +68,9 @@ script:
         labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
         is: 4
       within_ms: 15000
+  # The stream pushed the release: a polled record does not count here.
+  - until:
+      report_read: { worker: a, running: 0 }
 
 expect:
   - answers: { of: prime, status: 200 }

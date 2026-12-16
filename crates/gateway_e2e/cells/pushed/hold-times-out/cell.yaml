@@ -15,8 +15,12 @@ script:
   - state_load: { worker: a, load: { num_running_reqs: 1 } }
   - until:
       report_read: { worker: a, running: 1 }
+  # Counted and full, 1 - 1; with no worker counted the use alone reads 1.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
   - send: { as: behind }
 
 expect:

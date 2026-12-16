@@ -1,7 +1,0 @@
-# Every request goes to one of two workers in turn, among those the
-# overload verdict leaves open.
-apiVersion: smg.policy/v1
-profiles:
-  default:
-    filter: [has-capacity]
-    pick: round-robin
