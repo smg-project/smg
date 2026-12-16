@@ -2555,6 +2555,22 @@ mod tests {
             assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
             tokenizer.select_chat_renderer(ChatRenderer::Auto).unwrap();
         }
+
+        // Kimi-K3's XTML encoder writes the prompt without the template, and
+        // K3 and K3.1 ship none: `encoder` keeps a K3 checkpoint without one,
+        // and `template` is refused for it as for one with a template.
+        let k3 = r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#;
+        let dir = write_minimal_tiktoken_dir("{}", Some(k3));
+        let mut tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(matches!(tokenizer.renderer, Renderer::KimiXtml(_)));
+        tokenizer
+            .select_chat_renderer(ChatRenderer::Encoder)
+            .unwrap();
+        let err = tokenizer
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap_err();
+        assert!(err.to_string().contains("Kimi-K3 and K3.1"), "{err}");
+        assert!(matches!(tokenizer.renderer, Renderer::KimiXtml(_)));
     }
 
     /// The tiktoken loader reads a configuration's named templates the same
