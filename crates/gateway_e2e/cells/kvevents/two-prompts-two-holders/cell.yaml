@@ -28,6 +28,9 @@ script:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
   - until:
       metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 10 }
+  # The gateway reads who the index speaks for once a second: past it, the
+  # repeats count both holders.
+  - wait: { ms: 1200 }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
   - until:
