@@ -36,11 +36,13 @@
 //! The prompt lists only the tools a `tool_choice` lets the model call, as the
 //! vendor's API renders it (see `prompt_tools`).
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::{
-    chat::{ChatCompletionRequest, ThinkingType},
-    common::{invalid, Tool, ToolChoice, ToolChoiceValue},
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent, ThinkingType},
+    common::{invalid, FunctionCall, FunctionChoice, Tool, ToolChoice, ToolChoiceValue},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -99,6 +101,89 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
     }
+    open_with_a_system_message_for_tools(req);
+}
+
+/// The vendor's API writes the tool list on a system message at the start of
+/// the conversation, and puts an empty one there first when another role
+/// opens it (its request conversion, deepseek-recipe 0.2.3:
+/// `render_conversation` for V4.1). V4.1's encoder writes the tools on the
+/// first system message wherever it stands, so a V4.1 request whose prompt
+/// lists tools (`lists_tools`) and whose first message is not a system
+/// message gets that empty message here; a system message further on keeps
+/// its place, without the tools. Measured on deepseek-flash (2026-12-15): a
+/// user, a system and a user message with one tool, thinking off, count 267
+/// prompt tokens, as this prompt does; with the tools on the second message
+/// the prompt counts 266. A request whose prompt lists no tool, under
+/// `tool_choice: none` among others, is left as sent: the API puts no
+/// message there for tools.
+///
+/// A V4 request keeps its messages: V4's renderer already opens such a
+/// conversation with the same empty message, so its prompt would not change
+/// (none of the 38,394 grid requests the rule would change, measured
+/// 2026-12-16), a body forwarded to a worker would carry the message for
+/// nothing, and the API places a V4 system message that follows the first
+/// turn by moving it to the front instead. The version is read from the
+/// model name (`is_v41`).
+fn open_with_a_system_message_for_tools(req: &mut ChatCompletionRequest) {
+    let opens_with_another_role = req
+        .messages
+        .first()
+        .is_some_and(|message| !matches!(message, ChatMessage::System { .. }));
+    if opens_with_another_role && is_v41(&req.model) && lists_tools(req) {
+        req.messages.insert(
+            0,
+            ChatMessage::System {
+                content: MessageContent::default(),
+                name: None,
+                ext: Default::default(),
+            },
+        );
+    }
+}
+
+/// Whether the request's prompt lists tools: the tools `prompt_tools` keeps of
+/// those the request declares under its choice, every declared tool where it
+/// narrows nothing. The request is read as `normalize` leaves it, since it
+/// migrates the deprecated fields after the profile's rewrites: `functions`
+/// stand for absent `tools`, `function_call` for an absent `tool_choice`, and
+/// a request with neither choice lists its tools (`auto`).
+#[expect(
+    deprecated,
+    reason = "the deprecated fields read as their migration after the profile's rewrites reads them"
+)]
+fn lists_tools(req: &ChatCompletionRequest) -> bool {
+    let declared: Cow<'_, [Tool]> = match (&req.tools, &req.functions) {
+        (Some(tools), _) => Cow::Borrowed(tools),
+        (None, Some(functions)) => functions
+            .iter()
+            .map(|function| Tool {
+                tool_type: "function".to_string(),
+                function: function.clone(),
+            })
+            .collect(),
+        (None, None) => return false,
+    };
+    if declared.is_empty() {
+        return false;
+    }
+    let migrated;
+    let choice = match (&req.tool_choice, &req.function_call) {
+        (Some(choice), _) => choice,
+        (None, Some(call)) => {
+            migrated = match call {
+                FunctionCall::None => ToolChoice::Value(ToolChoiceValue::None),
+                FunctionCall::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
+                FunctionCall::Function { name } => ToolChoice::Function {
+                    tool_type: "function".to_string(),
+                    function: FunctionChoice { name: name.clone() },
+                },
+            };
+            &migrated
+        }
+        (None, None) => return true,
+    };
+    prompt_tools(&declared, choice).is_none_or(|listed| !listed.is_empty())
 }
 
 /// The vendor's reading of the effort for a request the gateway forwards to
@@ -218,4 +303,22 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
         })
         .or_else(|| req.thinking_toggle())
         .unwrap_or_else(|| req.effective_reasoning_effort() != Some("none"))
+}
+
+/// Whether `model` is served as DeepSeek V4.1, read from its name the way
+/// the other profiles read a version (through the names that carry the
+/// contract, so an opaque alias of a V4.1 model is V4.1): a `/`-separated
+/// segment that is `deepseek-flash`, the name the vendor's API serves
+/// V4.1-Flash-1214 under, or a V4.1 checkpoint name. Conservative: any other
+/// DeepSeek name, V4's among them, and a model served under the names of
+/// both versions read as not V4.1.
+fn is_v41(model: &str) -> bool {
+    super::served_under(model, |name| {
+        name.split('/').any(|segment| {
+            segment.eq_ignore_ascii_case("deepseek-flash")
+                || V41_MODELS
+                    .iter()
+                    .any(|v41| segment.eq_ignore_ascii_case(v41))
+        })
+    })
 }

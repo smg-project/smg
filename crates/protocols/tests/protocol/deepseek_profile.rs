@@ -670,3 +670,175 @@ fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
         );
     }
 }
+
+/// DeepSeek's API writes the tool list on a system message at the start of
+/// the conversation, and puts an empty one there first when another role
+/// opens it (deepseek-recipe 0.2.3; measured on deepseek-flash 2026-12-15: a
+/// user, a system and a user message with one tool count the prompt tokens of
+/// the tools written on that empty message). A V4.1 request whose prompt
+/// lists its tools gains that message under every choice that lists one (a
+/// named choice and an allowed-tools choice included), whatever role opens
+/// the conversation; a system message further on keeps its place.
+/// Normalizing again adds no second one.
+#[test]
+fn deepseek_v41_opens_a_conversation_with_a_system_message_for_its_tools() {
+    let tools = json!([{"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+    let user = |text: &str| json!({"role": "user", "content": text});
+    let system = json!({"role": "system", "content": "S"});
+    let openers = [
+        user("a"),
+        json!({"role": "assistant", "content": "a"}),
+        json!({"role": "developer", "content": "a"}),
+    ];
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    ] {
+        for choice in [
+            None,
+            Some(json!("auto")),
+            Some(json!("required")),
+            Some(json!({"type": "function", "function": {"name": "get_weather"}})),
+            Some(json!({"type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "get_weather"}]})),
+        ] {
+            for opener in &openers {
+                let mut body = json!({
+                    "model": model,
+                    "tools": tools,
+                    "messages": [opener, system, user("b")],
+                });
+                if let Some(choice) = &choice {
+                    body["tool_choice"] = choice.clone();
+                }
+                let mut req = request(body.clone());
+                assert!(req.validate().is_ok(), "{body}");
+                let expected =
+                    json!([{"role": "system", "content": ""}, opener, system, user("b")]);
+                assert_eq!(
+                    serde_json::to_value(&req.messages).unwrap(),
+                    expected,
+                    "{body}: an empty system message opens the conversation"
+                );
+                req.normalize();
+                assert_eq!(
+                    serde_json::to_value(&req.messages).unwrap(),
+                    expected,
+                    "{body}: normalizing again adds no second one"
+                );
+            }
+        }
+    }
+}
+
+/// The message is V4.1's, and its tools' alone: a conversation a system
+/// message opens, a request with no tool or an empty list, one under
+/// `tool_choice: none` (the API lists no tool then) and one whose
+/// allowed-tools choice allows none keep their messages, and a request with
+/// no message is still refused. V4, whose renderer opens such a conversation
+/// with the same message itself, DeepSeek V3.x and other models keep theirs
+/// whatever the request holds.
+#[test]
+fn a_conversation_whose_prompt_lists_no_tools_keeps_its_messages() {
+    let tools = json!([{"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]);
+    let user_then_system = json!([
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": "S"},
+    ]);
+    let as_sent = |model: &str, extra: &Value| {
+        let mut body = extra.clone();
+        body["model"] = json!(model);
+        let req = request(body.clone());
+        assert_eq!(
+            serde_json::to_value(&req.messages).unwrap(),
+            body["messages"],
+            "{body}: the messages as sent"
+        );
+    };
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        for extra in [
+            json!({"tools": tools, "messages": [
+                {"role": "system", "content": "S"},
+                {"role": "user", "content": "a"},
+                {"role": "system", "content": "T"},
+            ]}),
+            json!({"tools": tools, "tool_choice": "none", "messages": user_then_system}),
+            json!({"tools": tools, "messages": user_then_system,
+                "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": []}}),
+            json!({"messages": user_then_system}),
+            json!({"tools": [], "messages": user_then_system}),
+        ] {
+            as_sent(model, &extra);
+        }
+        let empty = request(json!({"model": model, "tools": tools, "messages": []}));
+        assert!(empty.messages.is_empty(), "{model}");
+        assert!(empty.validate().is_err(), "{model}: no message is refused");
+    }
+    for model in [
+        "deepseek-v4-pro",
+        "deepseek-ai/DeepSeek-V4-Flash",
+        "deepseek-ai/DeepSeek-V3.2",
+        "m",
+    ] {
+        as_sent(
+            model,
+            &json!({"tools": tools, "messages": user_then_system}),
+        );
+    }
+}
+
+/// The profile runs before `normalize` migrates the deprecated fields, and
+/// reads them as the migration will: `functions` as the tools, and
+/// `function_call` as the choice where `tool_choice` is absent. One
+/// normalization gives the shape DeepSeek's API gives the migrated request,
+/// and a second changes nothing.
+#[test]
+fn deepseek_v41_reads_the_deprecated_function_fields_as_their_migration_does() {
+    let weather = json!({"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}});
+    let tools = json!([{"type": "function", "function": weather}]);
+    let messages = json!([
+        {"role": "user", "content": "a"},
+        {"role": "system", "content": "S"},
+    ]);
+    let empty_system = json!({"role": "system", "content": ""});
+    let opened = json!([empty_system, messages[0], messages[1]]);
+    for (extra, expected) in [
+        (json!({"functions": [weather]}), &opened),
+        (
+            json!({"functions": [weather], "function_call": {"name": "get_weather"}}),
+            &opened,
+        ),
+        (
+            json!({"functions": [weather], "function_call": "auto"}),
+            &opened,
+        ),
+        (json!({"tools": tools, "function_call": "auto"}), &opened),
+        (
+            json!({"functions": [weather], "function_call": "none"}),
+            &messages,
+        ),
+        (json!({"tools": tools, "function_call": "none"}), &messages),
+    ] {
+        let mut body = extra.clone();
+        body["model"] = json!("deepseek-flash");
+        body["messages"] = messages.clone();
+        let mut req = request(body);
+        assert!(req.validate().is_ok(), "{extra}");
+        assert_eq!(
+            &serde_json::to_value(&req.messages).unwrap(),
+            expected,
+            "{extra}: the API's shape after one normalization"
+        );
+        let once = serde_json::to_value(&req).unwrap();
+        req.normalize();
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            once,
+            "{extra}: a second normalization changes nothing"
+        );
+    }
+}

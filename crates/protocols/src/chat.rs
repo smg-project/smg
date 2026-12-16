@@ -1280,7 +1280,7 @@ impl Normalizable for ChatCompletionRequest {
         // Migrate deprecated functions → tools
         #[expect(
             deprecated,
-            reason = "the one read of functions: its migration to tools"
+            reason = "the migration of the deprecated functions to tools"
         )]
         if self.tools.is_none() && self.functions.is_some() {
             tracing::warn!("functions is deprecated, use tools instead");
@@ -1299,7 +1299,7 @@ impl Normalizable for ChatCompletionRequest {
         // Migrate deprecated function_call → tool_choice
         #[expect(
             deprecated,
-            reason = "the one read of function_call: its migration to tool_choice"
+            reason = "the migration of the deprecated function_call to tool_choice"
         )]
         if self.tool_choice.is_none() && self.function_call.is_some() {
             tracing::warn!("function_call is deprecated, use tool_choice instead");
