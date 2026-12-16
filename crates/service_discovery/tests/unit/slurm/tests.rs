@@ -625,12 +625,20 @@ fn modes_without_worker_pools_cannot_use_slurm_discovery() {
 
 // ---- The commands, against scripts standing in for them. ----
 
+/// Written by a child process: a write descriptor of this process could live
+/// on in another test's fork, and a file open for writing cannot be run.
 #[cfg(unix)]
 fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let written = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$2" > "$1""#, "sh"])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success(), "could not write {}", path.display());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
