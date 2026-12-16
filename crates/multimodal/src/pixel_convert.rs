@@ -4109,4 +4109,126 @@ mod tests {
         assert!(uneven_writer.patch_writer().is_none());
         assert!(StepsWriter::new(&half_steps(), EncoderDtype::Uint8).is_none());
     }
+
+    /// Twin `bfloat16` affine writer writes both temporal copies bit-for-bit
+    /// equal to `write_run` across every length `0..=67`, patch-14 (`196`),
+    /// patch-16 (`256`), `392`, `512`, and `8192`, at unaligned output offsets
+    /// with `0xA5` guard canaries on both destinations, across dispatched FMA,
+    /// AVX2-without-FMA, scalar, `Float16`, `Float32`, table-only, and
+    /// `ThreeOp` fallback roads.
+    #[test]
+    fn bf16_affine_twin_writes_both_copies_across_lengths_offsets_and_roads() {
+        let norm = PixelNorm {
+            channel_block: 196,
+            ..three_channel_norm()
+        };
+        let bf16 = WireWriter::new(&norm, EncoderDtype::BFloat16).unwrap();
+        let f16 = WireWriter::new(&norm, EncoderDtype::Float16).unwrap();
+        let f32w = WireWriter::new(&norm, EncoderDtype::Float32).unwrap();
+        let table_only = WireWriter::of_table(&norm.table_f32(), EncoderDtype::BFloat16).unwrap();
+        assert!(!f16.has_bf16_affine_twin());
+        assert!(!f32w.has_bf16_affine_twin());
+        assert!(!table_only.has_bf16_affine_twin());
+
+        let lengths: Vec<usize> = (0..=67).chain([196, 256, 392, 512, 8192]).collect();
+        for len in &lengths {
+            let src: Vec<u8> = (0..*len).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+            for (tag, writer) in [
+                ("bf16", &bf16),
+                ("f16", &f16),
+                ("f32", &f32w),
+                ("table", &table_only),
+            ] {
+                let bytes = len * writer.element_size();
+                for ch in 0..3 {
+                    let mut expected = vec![0x5Au8; bytes];
+                    writer.write_run(&mut expected, &src, ch);
+                    for off in 0..4 {
+                        let mut g0 = vec![0xA5u8; off + bytes + 16];
+                        let mut g1 = vec![0xA5u8; off + bytes + 16];
+                        writer.write_run_twin(
+                            &mut g0[off..off + bytes],
+                            &mut g1[off..off + bytes],
+                            &src,
+                            ch,
+                        );
+                        assert!(g0[..off].iter().all(|&b| b == 0xA5), "{tag} g0 pre");
+                        assert!(
+                            g0[off + bytes..].iter().all(|&b| b == 0xA5),
+                            "{tag} g0 post"
+                        );
+                        assert!(g1[..off].iter().all(|&b| b == 0xA5), "{tag} g1 pre");
+                        assert!(
+                            g1[off + bytes..].iter().all(|&b| b == 0xA5),
+                            "{tag} g1 post"
+                        );
+                        assert_eq!(
+                            &g0[off..off + bytes],
+                            expected.as_slice(),
+                            "{tag} dst0 len={len} ch={ch}"
+                        );
+                        assert_eq!(
+                            &g1[off..off + bytes],
+                            expected.as_slice(),
+                            "{tag} dst1 len={len} ch={ch}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if vector::detected() {
+            assert!(bf16.has_bf16_affine_twin());
+            let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+            let recip = norm.divisor.map(|d| 1.0 / d);
+            let slope = recip.map(|r| norm.scale * r);
+            let intercept: [f32; 3] = std::array::from_fn(|c| -norm.offset[c] * recip[c]);
+            for len in [0, 1, 4, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 196, 256] {
+                let src: Vec<u8> = (0..len).map(|i| ((i * 53 + 7) % 256) as u8).collect();
+                for ch in 0..3 {
+                    let expected: Vec<u8> = src
+                        .iter()
+                        .flat_map(|&v| tables[ch][usize::from(v)].to_le_bytes())
+                        .collect();
+                    let (mut n0, mut n1) = (vec![0xA5u8; len * 2], vec![0xA5u8; len * 2]);
+                    vector::write_bf16_affine_twin_nofma_for_test(
+                        &mut n0,
+                        &mut n1,
+                        &src,
+                        slope[ch],
+                        intercept[ch],
+                    );
+                    assert_eq!(n0, expected, "nofma dst0 len={len} ch={ch}");
+                    assert_eq!(n1, expected, "nofma dst1 len={len} ch={ch}");
+                    let (mut s0, mut s1) = (vec![0xA5u8; len * 2], vec![0xA5u8; len * 2]);
+                    vector::write_bf16_affine_twin_scalar(
+                        &mut s0,
+                        &mut s1,
+                        &src,
+                        slope[ch],
+                        intercept[ch],
+                    );
+                    assert_eq!(s0, expected, "scalar dst0 len={len} ch={ch}");
+                    assert_eq!(s1, expected, "scalar dst1 len={len} ch={ch}");
+                }
+            }
+            // ThreeOp norm must stay off the affine twin road and still match.
+            let three_op_norm = PixelNorm {
+                scale: 1.0,
+                offset: [127.9; 3],
+                divisor: [109.0; 3],
+                channel_block: 196,
+            };
+            let three_op_writer = WireWriter::new(&three_op_norm, EncoderDtype::BFloat16).unwrap();
+            assert!(!three_op_writer.has_bf16_affine_twin());
+            let src: Vec<u8> = (0..196).map(|i| ((i * 29 + 3) % 256) as u8).collect();
+            let mut expected = vec![0xA5u8; 392];
+            three_op_writer.write_run(&mut expected, &src, 1);
+            let (mut d0, mut d1) = (vec![0xA5u8; 392], vec![0xA5u8; 392]);
+            three_op_writer.write_run_twin(&mut d0, &mut d1, &src, 1);
+            assert_eq!(d0, expected);
+            assert_eq!(d1, expected);
+        }
+    }
 }

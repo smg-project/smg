@@ -2924,4 +2924,59 @@ mod tests {
         assert!(processor.calculate_num_tokens(560, 560).is_ok());
         assert!(processor.image_input_elements(560, 560).is_some());
     }
+
+    /// Patch-14 temporal-2 bfloat16 twin wire matches the base band writer and
+    /// two-pass float output into dirty (`0xA5`) buffers across boundary patch
+    /// sizes (`13, 14, 15, 16`), temporal counts (`1, 2, 3`), partial-edge
+    /// strips (`1x1`, `1x45`, `45x1`, `29x27`), multi-band tasks, all four wire
+    /// dtypes, and zero-row / zero-column refusals.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_matches_reference_across_dirty_buffers_and_boundaries() {
+        for (patch, temporal) in [(13, 2), (14, 1), (14, 2), (14, 3), (15, 2), (16, 2)] {
+            let cfg_direct = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":false,"patch_size":{patch},"merge_size":2,"temporal_patch_size":{temporal},"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let direct =
+                Glm53FlashProcessor::from_config_for(&cfg_direct, Modality::Image).unwrap();
+            let (w, h) = (4 * patch as u32, 4 * patch as u32);
+            let image = crate::test_support::lcg_rgb_image(w, h, (patch * 13 + temporal) as u32);
+            let label = format!("patch={patch} t={temporal} {w}x{h}");
+            assert_the_one_pass_wire_is_the_written_bytes(&direct, &[&image], &label);
+            let (params, geometry) = direct.image_geometry(w, h).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let writer = WireWriter::new(&direct.pixels.norm, EncoderDtype::BFloat16).unwrap();
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let mut baseline = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<false>(rgb, geometry, params, &writer, &mut baseline, 1)
+                .unwrap();
+            for tasks in [1, 2, 4] {
+                let mut dirty = vec![0xA5u8; len];
+                write_image_wire_in_bands(rgb, geometry, params, &writer, &mut dirty, tasks)
+                    .unwrap();
+                assert_eq!(dirty, baseline, "dirty {label} tasks={tasks}");
+            }
+            let cfg_resize = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":true,"patch_size":{patch},"merge_size":2,"temporal_patch_size":{temporal},"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let resized =
+                Glm53FlashProcessor::from_config_for(&cfg_resize, Modality::Image).unwrap();
+            for (sw, sh) in [(1u32, 1u32), (1, 45), (45, 1), (29, 27)] {
+                let strip = crate::test_support::lcg_rgb_image(sw, sh, sw * 31 + sh);
+                let slabel = format!("resize patch={patch} t={temporal} {sw}x{sh}");
+                assert_the_one_pass_wire_is_the_written_bytes(&resized, &[&strip], &slabel);
+            }
+        }
+        let default_proc = Glm53FlashProcessor::new();
+        for (w, h) in [(0u32, 0u32), (0, 28), (28, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            assert!(default_proc.preprocess(&[&empty]).is_err());
+            assert!(default_proc
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .is_err());
+        }
+    }
 }

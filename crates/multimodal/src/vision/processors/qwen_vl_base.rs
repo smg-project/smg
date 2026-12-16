@@ -3896,4 +3896,87 @@ mod layout_tests {
             }
         }
     }
+
+    /// Patch-14 temporal-2 bfloat16 twin wire matches two-pass float output
+    /// into dirty (`0xA5`) buffers, across boundary patch sizes (`13, 14, 15,
+    /// 16`), temporal counts (`1, 2, 3`), wire dtypes, strip/tiny/mixed
+    /// batches, and zero-row / zero-column refusals.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_matches_reference_across_dirty_buffers_and_boundaries() {
+        for (patch, temporal) in [(13, 2), (14, 1), (14, 2), (14, 3), (15, 2), (16, 2)] {
+            let processor = QwenVLProcessorBase::new(QwenVLConfig {
+                patch_size: patch,
+                merge_size: 2,
+                temporal_patch_size: temporal,
+                min_pixels: 1,
+                mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+                std: [0.268_629_54, 0.261_302_58, 0.275_777_11],
+                ..create_test_config()
+            });
+            let (grid_h, grid_w) = (2, 4);
+            let (width, height) = (grid_w * patch, grid_h * patch);
+            let image = hashed(width, height);
+            let expected_floats = processor.preprocess(&[&image]).unwrap();
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let want = expected_floats.encoder_input.write_as(dtype);
+                let got = processor
+                    .preprocess_wire(&[&image], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap();
+                assert_eq!(
+                    got, want,
+                    "patch={patch} temporal={temporal} dtype={dtype:?}"
+                );
+                let writer = WireWriter::new(&processor.transforms.norm, dtype).unwrap();
+                let mut dirty = vec![0xA5u8; want.len()];
+                processor
+                    .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                    .unwrap();
+                assert_eq!(
+                    dirty, want,
+                    "dirty buffer patch={patch} temporal={temporal} dtype={dtype:?}"
+                );
+            }
+            assert!(processor
+                .preprocess_wire(&[&image], EncoderDtype::Uint8)
+                .is_none());
+        }
+        // Strips (1xN, Nx1, 1x1), mixed-size batch, and zero-sided refusals.
+        let p14 = QwenVLProcessorBase::new(QwenVLConfig {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            ..create_test_config()
+        });
+        let imgs = [hashed(1, 1), hashed(1, 45), hashed(45, 1), hashed(29, 43)];
+        let refs: Vec<&DynamicImage> = imgs.iter().collect();
+        let two_pass = p14
+            .preprocess(&refs)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let one_pass = p14
+            .preprocess_wire(&refs, EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert_eq!(one_pass, two_pass, "mixed strip batch");
+        for (w, h) in [(0u32, 0u32), (0, 28), (28, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            assert!(p14.preprocess(&[&empty]).is_err());
+            assert!(p14
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .is_err());
+        }
+    }
 }
