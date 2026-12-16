@@ -1422,6 +1422,19 @@ fn finite_schemas_are_served_on_the_work_they_need() {
                    "$defs": {"Loop": endless_list}}),
         ),
         (
+            "a forced double negation whose properties no annotation evaluates",
+            json!({"type": "object", "unevaluatedProperties": false,
+                   "anyOf": [false, {"not": {"not": {"properties": {"next": {"$ref": "#/$defs/Loop"}}}}}],
+                   "$defs": {"Loop": endless_list}}),
+        ),
+        (
+            "a forced double negation of a reference no annotation evaluates",
+            json!({"type": "object", "unevaluatedProperties": false,
+                   "anyOf": [false, {"not": {"not": {"$ref": "#/$defs/Named"}}}],
+                   "$defs": {"Loop": endless_list,
+                             "Named": {"properties": {"next": {"$ref": "#/$defs/Loop"}}}}}),
+        ),
+        (
             "a double negation whose items no annotation evaluates",
             json!({"type": "array", "unevaluatedItems": false,
                    "not": {"not": {"prefixItems": [{"$ref": "#/$defs/Loop"}]}},
@@ -1568,12 +1581,25 @@ fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
             json!({"minProperties": 1, "dependentSchemas": {"y": empty_x}}),
             true,
         ),
+        (
+            json!({"allOf": [{"patternProperties": {"^z+$": true},
+                              "additionalProperties": {"maxItems": 0}}]}),
+            false,
+        ),
     ] {
         let schema = held_x(rules);
         let mut graph = read(&schema);
         assert!(!graph.stopped, "{schema}");
         assert_eq!(graph.has_endless_schema(), endless, "{schema}");
     }
+    let mut held = held_x(json!({"propertyNames": false}));
+    let defs = held
+        .as_object_mut()
+        .and_then(|schema| schema.remove("$defs"));
+    let boxed = json!({"type": "object", "properties": {"box": held}, "$defs": defs});
+    let mut graph = read(&boxed);
+    assert!(!graph.stopped, "{boxed}");
+    assert!(!graph.has_endless_schema(), "{boxed}");
 }
 
 /// Each finite alone, two such tools outgrow the request's work together.
@@ -2257,6 +2283,11 @@ fn a_literal_list_of_names_is_read_once_in_its_own_resource() {
         ),
         (json!({"allOf": long_first}), 0),
         (json!({"allOf": long_last}), 0),
+        (
+            json!({"allOf": vec![json!({"propertyNames": {"const": "x"}}); 256],
+                   "anyOf": vec![json!({}); 80]}),
+            0,
+        ),
     ];
     for (row, (rules, least_work)) in rows.into_iter().enumerate() {
         let mut left = WORK_PER_REQUEST;

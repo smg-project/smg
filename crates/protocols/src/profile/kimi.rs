@@ -570,10 +570,15 @@ fn twice_negated(negation: &Value) -> Option<&Value> {
     inner.as_object()?.keys().all(plain).then_some(inner)
 }
 
+fn reads_annotations(schema: &Keywords) -> bool {
+    schema.contains_key("unevaluatedProperties") || schema.contains_key("unevaluatedItems")
+}
+
 /// The one member of a join, or the schema a `not` of a `not` negates,
 /// beside which a schema asserts nothing, and which therefore means the same
-/// as the schema.
-fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
+/// as the schema. A negation drops the annotations an `unevaluated*` keyword
+/// reads, so where one may read them only a schema that makes none unwraps.
+fn sole_conjunct(schema: &Keywords, annotations_read: bool) -> Option<&Value> {
     let mut asserted = schema.iter().filter(|(key, _)| !annotation(key));
     match (asserted.next(), asserted.next()) {
         (Some((key, Value::Array(list))), None)
@@ -585,12 +590,13 @@ fn sole_conjunct(schema: &Keywords) -> Option<&Value> {
             }
         }
         // A negation with its own `$id` would move the base of what it negates.
-        (Some((key, Value::Object(negation))), None)
+        (Some((key, outer @ Value::Object(negation))), None)
             if key == "not" && !negation.contains_key("$id") =>
         {
             let mut asserted = negation.iter().filter(|(key, _)| !annotation(key));
             match (asserted.next(), asserted.next()) {
-                (Some((key, negated)), None) if key == "not" => Some(negated),
+                (Some((key, negated)), None) if key == "not" && !annotations_read => Some(negated),
+                (Some((key, _)), None) if key == "not" => twice_negated(outer),
                 _ => None,
             }
         }
@@ -669,6 +675,9 @@ struct Resources<'a> {
     anchors: IndexMap<&'a str, Option<&'a Value>>,
     schema_objects: HashSet<*const Value>,
     embedded: HashSet<*const Value>,
+    /// Whether an `unevaluatedProperties` or `unevaluatedItems` may read
+    /// the annotations of a schema here.
+    annotations_read: bool,
 }
 
 impl<'a> Resources<'a> {
@@ -691,12 +700,14 @@ impl<'a> Resources<'a> {
             };
             if !std::ptr::eq(value, root) && dialect.resource_id(schema).is_some() {
                 for nested in values_in(value) {
-                    if nested.is_object() {
+                    if let Value::Object(nested_schema) = nested {
+                        resources.annotations_read |= reads_annotations(nested_schema);
                         resources.embedded.insert(from_ref(nested));
                     }
                 }
                 continue;
             }
+            resources.annotations_read |= reads_annotations(schema);
             resources.schema_objects.insert(from_ref(value));
             let anchor = |keyword: &str, read: bool| schema.get(keyword).filter(|_| read);
             let anchors = [
@@ -2401,9 +2412,8 @@ impl<'a> SchemaGraph<'a> {
             {
                 continue;
             }
-            // A pattern the walk cannot read may narrow what the name must hold.
             if !self.apply_rules(&name, &mut schemas, rules)?
-                && self.unread_pattern_may_narrow(id, rules)?
+                && self.unread_rule_may_narrow(id, rules)?
             {
                 self.nodes[owner].unsettled_miss = true;
             }
@@ -2482,15 +2492,16 @@ impl<'a> SchemaGraph<'a> {
         for &rule in &object.rules {
             lists.extend(self.listed_names(rule)?);
         }
-        self.spend(sort_cost(lists.len()))?;
-        lists.sort_unstable_by_key(|names| names.len());
-        let listed: Option<IndexSet<&'a str>> = match lists.split_first() {
-            Some((first, others)) => {
-                self.spend(first.len() * lists.len())?;
+        self.spend(lists.len())?;
+        let shortest = (0..lists.len()).min_by_key(|&at| lists[at].len());
+        let listed: Option<IndexSet<&'a str>> = match shortest {
+            Some(at) => {
+                let first = lists.swap_remove(at);
+                self.spend(first.len() * (lists.len() + 1))?;
                 let names = first.iter().copied();
                 Some(
                     names
-                        .filter(|name| others.iter().all(|list| list.contains(name)))
+                        .filter(|name| lists.iter().all(|list| list.contains(name)))
                         .collect(),
                 )
             }
@@ -2850,15 +2861,27 @@ impl<'a> SchemaGraph<'a> {
         Ok(largest)
     }
 
-    /// Whether a pattern the walk cannot read gives a required name a schema
-    /// that may rule out a child of its value.
-    fn unread_pattern_may_narrow(&mut self, id: usize, rules: &[&'a Keywords]) -> WalkResult<bool> {
+    /// Whether a rule the walk cannot read may forbid a required name or rule
+    /// out a child of its value: a `propertyNames` that lists no such name, or
+    /// a pattern whose schema, or the fallback of a name it misses, narrows.
+    fn unread_rule_may_narrow(&mut self, id: usize, rules: &[&'a Keywords]) -> WalkResult<bool> {
         let name = self.property_names[id];
-        for rule in rules {
+        for &rule in rules {
+            if limits_names(rule, self.dialect)
+                && !self
+                    .listed_names(rule)?
+                    .is_some_and(|names| names.contains(name))
+            {
+                return Ok(true);
+            }
+            let declared = rule.get("properties").and_then(|named| named.get(name));
+            let fallback_narrows = declared.is_none()
+                && additional(rule)
+                    .is_some_and(|schema| !only_raises_a_length(schema, self.dialect));
             for (pattern, schema) in patterns(rule).into_iter().flatten() {
                 self.spend(1 + (pattern.len() + name.len()) / BYTES_PER_STEP)?;
-                if literal_pattern(pattern).is_none() && !only_raises_a_length(schema, self.dialect)
-                {
+                let narrows = fallback_narrows || !only_raises_a_length(schema, self.dialect);
+                if literal_pattern(pattern).is_none() && narrows {
                     return Ok(true);
                 }
             }
@@ -3053,7 +3076,9 @@ impl<'a> SchemaGraph<'a> {
                 {
                     target
                 }
-                [] => match local.and_then(sole_conjunct) {
+                [] => match local
+                    .and_then(|map| sole_conjunct(map, self.resources.annotations_read))
+                {
                     Some(member) => member,
                     None => break at,
                 },
