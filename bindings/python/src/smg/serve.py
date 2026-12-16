@@ -12,6 +12,7 @@ import errno
 import logging
 import os
 import random
+import re
 import signal
 import socket
 import subprocess
@@ -46,6 +47,25 @@ def _bracket_if_ipv6(host: str) -> str:
 def _zmq_ipc_url(port: int) -> str:
     """Per-worker ipc:// URL. The port keeps it unique across DP-free workers."""
     return f"ipc://{_ZMQ_SOCKET_DIR}/engine-{port}"
+
+
+def _installed_vllm_version() -> str:
+    """The version the installed vLLM reports, empty when it cannot be imported."""
+    try:
+        from vllm.version import __version__
+    except ImportError:
+        return ""
+    return __version__
+
+
+def _release_of(version: str) -> tuple[int, int, int] | None:
+    """The ``(major, minor, patch)`` a version string starts with; ``None`` for a
+    development or unreadable one."""
+    release = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if release is None:
+        return None
+    major, minor, patch = release.groups()
+    return int(major), int(minor), int(patch)
 
 
 def _backend_arg_int(backend_args: list[str], flag: str, default: int) -> int:
@@ -353,14 +373,9 @@ class VllmWorkerLauncher(WorkerLauncher):
             except ValueError:
                 followed = False
             if not followed:
-                import re
-
-                try:
-                    from vllm.version import __version__ as version
-                except ImportError:
-                    version = ""
-                release = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
-                if release is None or tuple(map(int, release.groups())) > (0, 34, 0):
+                version = _installed_vllm_version()
+                release = _release_of(version)
+                if release is None or release > (0, 34, 0):
                     raise ValueError(
                         f"VLLM_MAX_STOP_TOKEN_IDS={cap!r} is not followed by the gateway's ZMQ "
                         f"connection, which holds vLLM {version or '(release unknown)'} to the "
@@ -437,19 +452,24 @@ class VllmWorkerLauncher(WorkerLauncher):
             "--data-parallel-rpc-port",
             str(rpc_port),
         ]
-        cmd.extend(
-            self._filter_backend_args(
-                backend_args,
-                [
-                    "--model",
-                    "--headless",
-                    "--data-parallel-size",
-                    "--data-parallel-size-local",
-                    "--data-parallel-address",
-                    "--data-parallel-rpc-port",
-                ],
-            )
-        )
+        launcher_flags = [
+            "--model",
+            "--headless",
+            "--data-parallel-size",
+            "--data-parallel-size-local",
+            "--data-parallel-address",
+            "--data-parallel-rpc-port",
+        ]
+        # The gateway writes float pixels on this wire; an engine normalizing on device
+        # (vLLM's default for Qwen3-VL from 0.35) would normalize them again and see
+        # black. The flag exists from 0.31.
+        release = _release_of(_installed_vllm_version())
+        has_device_flag = release is None or release >= (0, 31, 0)
+        if has_device_flag:
+            launcher_flags += ["--mm-device-do-normalize", "--no-mm-device-do-normalize"]
+        cmd.extend(self._filter_backend_args(backend_args, launcher_flags))
+        if has_device_flag:
+            cmd.append("--no-mm-device-do-normalize")
         return cmd
 
 
