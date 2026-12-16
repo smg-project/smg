@@ -87,9 +87,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         merged: &MergedPoll,
         version: Option<(u64, u64)>,
     ) {
-        let rejudge = version.is_none() && merged.dropped_from_verdict;
         let pushed = merged.pushed + merged.copied_pressure;
-        if pushed == report.loads.len() && !rejudge {
+        if pushed == report.loads.len() && !merged.dropped_from_verdict {
             return;
         }
         let reading = match file {

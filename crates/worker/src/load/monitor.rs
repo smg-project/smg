@@ -2192,8 +2192,30 @@ impl<G: Generation> WorkerMonitor<G> {
         // A departure dates every survivor. A pure expansion only dates
         // new members. Use the same cutoff as confirm_members before
         // a racing push can displace the poll's admission capacity.
+        let status = |rank: &i32, sample: &RankSample| match host {
+            Some(host) => {
+                let leaves = host.leaving.contains(rank);
+                let newer = host.newer.as_ref().map_or_else(
+                    || !leaves && sample.received.is_some_and(|at| at >= asked),
+                    |set| set.contains(rank),
+                );
+                (newer, leaves)
+            }
+            None => (local.newer.contains(rank), local.leaving.contains(rank)),
+        };
         let omitted = rank_mask(&file.report) & !width.mask;
+        // The conflict cutoff applies only if the old ranks actually
+        // leave. A racing omitted push can keep the conflict alive.
+        let unresolved = omitted != 0
+            && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
+                if omitted & rank_bit(row.dp_rank) == 0 {
+                    return false;
+                }
+                let (newer, leaving) = status(&row.dp_rank, s);
+                s.keeps_rank(version, newer) || (!leaving && (s.unpublished || !can_remap))
+            });
         let dated = if !stale
+            && !unresolved
             && !width.pinned
             && polled_verified.is_some()
             && (width.complete || can_remap)
@@ -2211,22 +2233,17 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut copied_pressure = 0;
+        let mut oldest_copied = received;
+        let thresholds = file.pusher.metadata().overload;
+        let prior_veto = version.is_some()
+            && thresholds.is_enabled()
+            && thresholds.is_overloaded(&file.for_verdict(&file.report, version));
         let mut excluded = false;
         let mut dropped_legacy_floor = false;
         let poll_target = usize::try_from(load.dp_rank_count).unwrap_or(0);
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
-            let (newer, leaving) = match host {
-                Some(host) => {
-                    let leaves = host.leaving.contains(rank);
-                    let newer = host.newer.as_ref().map_or_else(
-                        || !leaves && sample.received.is_some_and(|at| at >= asked),
-                        |set| set.contains(rank),
-                    );
-                    (newer, leaves)
-                }
-                None => (local.newer.contains(rank), local.leaving.contains(rank)),
-            };
+            let (newer, leaving) = status(rank, sample);
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             let pre_join = dated & rank_bit(*rank) != 0
                 && sample.pushed_sample_at.is_some_and(|at| at < asked);
@@ -2242,11 +2259,19 @@ impl<G: Generation> WorkerMonitor<G> {
                         && !polled_row.is_placeholder
                         && sample.belongs_to(version)
                         && sample.pushed_sample_at.is_some_and(|at| {
-                            at.checked_add(PUSHED_ONE_WAY_MARGIN)
-                                .is_some_and(|end| end > asked)
+                            sample.last_pushed_at == Some(at)
+                                && at
+                                    .checked_add(PUSHED_ONE_WAY_MARGIN)
+                                    .is_some_and(|end| end > asked)
                         })
                     {
                         copied_pressure += 1;
+                        // Dispatch credit and resident-token scoring must
+                        // use the same measurement as the request counts.
+                        polled_row.sampled_at = sample.pushed_sample_at;
+                        oldest_copied =
+                            oldest_copied.min(polled_row.sampled_at.unwrap_or(received));
+                        polled_row.num_resident_tokens = row.num_resident_tokens;
                         polled_row.num_running_reqs = row.num_running_reqs;
                         polled_row.num_waiting_reqs = row.num_waiting_reqs;
                         polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
@@ -2255,7 +2280,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         polled_row.active_token_usage = row.active_token_usage;
                     }
                     row.clone_from(polled_row);
-                    row.sampled_at = Some(received);
+                    row.sampled_at.get_or_insert(received);
                     // Replacing obsolete telemetry cannot erase a different
                     // width sampled after this poll started.
                     let racing = sample
@@ -2386,10 +2411,22 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        if copied_pressure > 0 {
+            load.sampled_at = Some(load.sampled_at.unwrap_or(received).min(oldest_copied));
+        }
+        let dropped = excluded || departed;
+        // A smaller set can cross a pressure threshold without a new
+        // push. Only a new veto may replay a versioned pressure vote.
+        let rejudge = dropped
+            && (version.is_none()
+                || (departed
+                    && !prior_veto
+                    && thresholds.is_enabled()
+                    && thresholds.is_overloaded(&file.for_verdict(load, version))));
         MergedPoll {
             pushed,
             copied_pressure,
-            dropped_from_verdict: excluded || departed,
+            dropped_from_verdict: rejudge,
         }
     }
 
