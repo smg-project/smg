@@ -610,8 +610,9 @@ pub fn messages_reasoning_starts_in_prefill(
 /// (`enabled`/`adaptive` on, `disabled` off, absent → the template's default),
 /// and `generation_prompt` and `continued_final_message` are the rendered
 /// prompt's (a trailing assistant message with text and no tool call is
-/// continued where the template can; one left closed gets no generation
-/// header and opens no `<think>`). `output_config.effort` is the
+/// continued where the template can; one left closed opens no `<think>`
+/// unless the renderer writes a generation header after it, as DeepSeek
+/// V4.1's does). `output_config.effort` is the
 /// `reasoning_effort` the template renders, as a Chat request's effective
 /// effort is. The tests ask through `messages_reasoning_starts_in_prefill`,
 /// which derives the profile first.

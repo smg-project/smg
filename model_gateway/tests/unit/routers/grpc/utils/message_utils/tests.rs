@@ -2308,40 +2308,50 @@ async fn messages_v41_explicit_thinking_outranks_effort_on_every_release() {
     }
 }
 
-/// A final assistant turn left closed (no text to continue) ends the V4.1
-/// prompt after its end token: no `<think>` is open, whatever the mode.
+/// A final assistant turn left closed (no text to continue) ends with its
+/// end token, and the V4.1 prompt then takes the generation header, as
+/// DeepSeek's API writes one after every conversation it does not continue:
+/// the parser arms where that header opens the think block.
 #[tokio::test]
-async fn messages_v41_closed_final_assistant_turn_does_not_arm() {
+async fn messages_v41_closed_final_assistant_turn_takes_the_generation_header() {
     use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
     let (_dir, tokenizer) = v41_messages_stub(None);
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
     let enabled = json!({"type":"enabled","budget_tokens":1024});
-    for controls in [
-        json!({"thinking":enabled,"output_config":{"effort":"none"}}),
-        json!({"thinking":enabled}),
-        json!({}),
+    for (controls, thinks) in [
+        (
+            json!({"thinking":enabled,"output_config":{"effort":"none"}}),
+            true,
+        ),
+        (json!({"thinking":enabled}), true),
+        (json!({}), true),
+        (json!({"thinking":{"type":"disabled"}}), false),
     ] {
         let mut request = thinking_messages_request(controls.clone());
         request
             .messages
             .push(serde_json::from_value(json!({"role":"assistant", "content":[]})).unwrap());
         let rendered = render_and_count_thinking_messages(&request, Arc::clone(&tokenizer)).await;
+        let ending = if thinks {
+            "<think></think><｜end▁of▁sentence｜><｜Assistant｜><think>"
+        } else {
+            "</think><｜end▁of▁sentence｜><｜Assistant｜></think>"
+        };
         assert!(
-            rendered
-                .text
-                .ends_with("<think></think><｜end▁of▁sentence｜>"),
+            rendered.text.ends_with(ending),
             "{controls}: {:?}",
             rendered.text
         );
         assert!(!rendered.continued_final_message);
-        assert!(!rendered.generation_prompt, "{controls}");
-        assert!(
-            !messages_reasoning_starts_in_prefill(
+        assert!(rendered.generation_prompt, "{controls}");
+        assert_eq!(
+            messages_reasoning_starts_in_prefill(
                 &request,
                 rendered.generation_prompt,
                 rendered.continued_final_message,
                 tokenizer.as_ref(),
             ),
+            thinks,
             "{controls}"
         );
     }
@@ -2360,6 +2370,53 @@ fn messages_thinking_repair_keeps_chat_v41_native_effort_precedence() {
         .unwrap();
         let rendered = chat_utils::process_chat_messages(&request, &tokenizer, None).unwrap();
         assert_eq!(rendered.text.ends_with("<｜Assistant｜><think>"), enabled);
+    }
+}
+
+/// A V4.1 chat request that ends on an assistant message takes the
+/// generation header DeepSeek's API writes there, and the gateway reports it
+/// and arms the parser on the think block it opens; asked for no generation
+/// prompt, the prompt keeps the checkpoint script's ending and nothing arms.
+#[test]
+fn a_v41_chat_request_that_ends_on_an_assistant_message_takes_the_generation_header() {
+    use crate::routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill;
+    let (_dir, tokenizer) = v41_messages_stub(None);
+    for (add_generation_prompt, ending) in [
+        (None, "Paris<｜end▁of▁sentence｜><｜Assistant｜><think>"),
+        (Some(false), "Paris<｜end▁of▁sentence｜>"),
+    ] {
+        let mut body = json!({
+            "model":"sample-deployment",
+            "messages":[{"role":"user","content":"Capital of France?"},
+                {"role":"assistant","content":"Paris"}],
+        });
+        if let Some(flag) = add_generation_prompt {
+            body["add_generation_prompt"] = json!(flag);
+        }
+        let request: openai_protocol::chat::ChatCompletionRequest =
+            serde_json::from_value(body).unwrap();
+        let rendered = chat_utils::process_chat_messages(&request, &tokenizer, None).unwrap();
+        assert!(
+            rendered.text.ends_with(ending),
+            "{add_generation_prompt:?}: {:?}",
+            rendered.text
+        );
+        let header = add_generation_prompt.is_none();
+        assert_eq!(
+            rendered.generation_prompt, header,
+            "{add_generation_prompt:?}"
+        );
+        assert!(!rendered.continued_final_message);
+        assert_eq!(
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                rendered.generation_prompt,
+                rendered.continued_final_message,
+                &tokenizer,
+            ),
+            header,
+            "{add_generation_prompt:?}"
+        );
     }
 }
 
