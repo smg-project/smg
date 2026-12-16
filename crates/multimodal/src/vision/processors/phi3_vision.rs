@@ -292,11 +292,14 @@ impl Phi3VisionProcessor {
         let (padded, white) = {
             let img = if transposed {
                 // Transpose (PIL's Image.TRANSPOSE): the pixel at (x, y) goes
-                // to (y, x). An RGB8 image in one pass, any other through the
-                // flip and the quarter turn that make the same image.
+                // to (y, x). RGB8 and L8 transpose in one blocked pass; any
+                // other layout goes through flip + quarter turn.
                 Cow::Owned(match image {
                     DynamicImage::ImageRgb8(rgb) => {
                         DynamicImage::ImageRgb8(transforms::transpose_rgb(rgb))
+                    }
+                    DynamicImage::ImageLuma8(grey) => {
+                        DynamicImage::ImageLuma8(transforms::transpose_luma(grey))
                     }
                     other => other.fliph().rotate270(),
                 })
@@ -313,9 +316,13 @@ impl Phi3VisionProcessor {
             // by the downscale factor, in its fixed point, two passes. Its
             // rows are written straight into the canvas padded to whole tiles
             // high.
-            self.padding_336(new_w, new_h, |rows| {
+            let padded = self.padding_336(new_w, new_h, |rows| {
                 transforms::resize_bilinear_pil_pooled_into(&img, new_w, new_h, rows);
-            })
+            });
+            if let Cow::Owned(DynamicImage::ImageLuma8(grey)) = img {
+                buffer_pool::recycle(grey.into_raw());
+            }
+            padded
         };
 
         // Transpose back if needed (transpose is self-inverse). The image has
@@ -448,9 +455,10 @@ impl Phi3VisionProcessor {
         slot_len: usize,
         values: &mut Vec<f32>,
     ) -> ((usize, usize), usize) {
-        // 1. Convert to RGB
+        // 1. Keep RGB8 and L8 borrowed (L8 resizes in one channel and spreads
+        //    to RGB on the resized canvas); convert any other layout to RGB8.
         let image = match image {
-            DynamicImage::ImageRgb8(_) => Cow::Borrowed(image),
+            DynamicImage::ImageRgb8(_) | DynamicImage::ImageLuma8(_) => Cow::Borrowed(image),
             other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
         };
 
@@ -529,7 +537,7 @@ impl Phi3VisionProcessor {
         slot: &mut [u8],
     ) -> ((usize, usize), usize) {
         let image = match image {
-            DynamicImage::ImageRgb8(_) => Cow::Borrowed(image),
+            DynamicImage::ImageRgb8(_) | DynamicImage::ImageLuma8(_) => Cow::Borrowed(image),
             other => Cow::Owned(DynamicImage::ImageRgb8(other.to_rgb8())),
         };
         let HdImage {
