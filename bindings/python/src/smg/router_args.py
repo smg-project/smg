@@ -238,12 +238,18 @@ _REDIS_URL_SOURCES = _SecretSources(
 )
 
 
-def _given_twice(sources: _SecretSources) -> ValueError:
+def _prefixed_flag(flag: str, prefix: str) -> str:
+    """``flag`` as the parser that adds ``prefix`` spells it."""
+    return f"--{prefix.replace('_', '-')}{flag.removeprefix('--')}"
+
+
+def _given_twice(sources: _SecretSources, prefix: str = "") -> ValueError:
     """The refusal for a value and a file given for one secret: ranking them
     would honour a stale secret in silence."""
+    flag, file_flag = (_prefixed_flag(name, prefix) for name in (sources.flag, sources.file_flag))
     return ValueError(
-        f"{sources.what} is given twice, by {sources.flag} (or {sources.env}) and by"
-        f" {sources.file_flag} (or {sources.file_env}); give one source"
+        f"{sources.what} is given twice, by {flag} (or {sources.env}) and by"
+        f" {file_flag} (or {sources.file_env}); give one source"
     )
 
 
@@ -3636,11 +3642,11 @@ class RouterArgs:
         key_file = _file_option(cli_args_dict, prefix, disable_arg_fallback, _API_KEY_SOURCES)
         if key_file is not None:
             if key is not None:
-                raise _given_twice(_API_KEY_SOURCES)
+                raise _given_twice(_API_KEY_SOURCES, prefix)
             return None, key_file
         if key is not None:
             if not _presentable_key(key):
-                flag = f"--{prefix.replace('_', '-')}api-key"
+                flag = _prefixed_flag(_API_KEY_SOURCES.flag, prefix)
                 raise ValueError(
                     f"the gateway's API key ({flag} or {_API_KEY_SOURCES.env}) is not one a"
                     f" client can send as 'Authorization: Bearer <key>': {_PRESENTABLE_KEY_RULE}"
@@ -3814,7 +3820,7 @@ class RouterArgs:
             if url_file is None or backend != sources.backend:
                 continue
             if args_dict.get(name) is not None:
-                raise _given_twice(sources)
+                raise _given_twice(sources, prefix)
             args_dict[name] = _read_secret_file(url_file, sources.file_flag)
 
         # Parse per-tenant data-plane API keys: the flag's entries, else the
@@ -3826,7 +3832,7 @@ class RouterArgs:
         tenant_file = file_option(_TENANT_API_KEYS_SOURCES)
         if tenant_file is not None:
             if tenant_entries:
-                raise _given_twice(_TENANT_API_KEYS_SOURCES)
+                raise _given_twice(_TENANT_API_KEYS_SOURCES, prefix)
             args_dict["tenant_api_keys_file"] = tenant_file
         args_dict["tenant_api_keys"] = cls._parse_tenant_api_keys(tenant_entries)
 
@@ -3838,7 +3844,7 @@ class RouterArgs:
         control_plane_file = file_option(_CONTROL_PLANE_API_KEYS_SOURCES)
         if control_plane_file is not None:
             if control_plane_entries:
-                raise _given_twice(_CONTROL_PLANE_API_KEYS_SOURCES)
+                raise _given_twice(_CONTROL_PLANE_API_KEYS_SOURCES, prefix)
             args_dict["control_plane_api_keys_file"] = control_plane_file
         args_dict["control_plane_api_keys"] = cls._parse_control_plane_api_keys(
             control_plane_entries

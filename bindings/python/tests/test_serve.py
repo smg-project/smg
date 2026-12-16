@@ -622,6 +622,36 @@ class TestParseServeArgs:
         assert (router_args.api_key, router_args.api_key_file) == (api_key, api_key_file)
 
     @pytest.mark.parametrize(
+        ("given", "env", "named"),
+        [
+            (
+                {"api_key": ["k1"], "router_api_key": "g", "router_api_key_file": "/run/key"},
+                {},
+                "by --router-api-key (or SMG_API_KEY) and by --router-api-key-file",
+            ),
+            (
+                {"router_api_key": "g"},
+                {"SMG_API_KEY_FILE": "/run/key"},
+                "by --router-api-key (or SMG_API_KEY) and by --router-api-key-file",
+            ),
+            (
+                {"router_tenant_api_key": ["t:k"], "router_tenant_api_keys_file": "/run/t"},
+                {},
+                "by --router-tenant-api-key (or SMG_TENANT_API_KEYS) and by"
+                " --router-tenant-api-keys-file",
+            ),
+        ],
+    )
+    def test_key_given_twice_names_the_flags_serve_takes(self, given, env, named, monkeypatch):
+        """A key given twice is refused by serve's --router-* names, not the worker's --api-key."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        args = argparse.Namespace(connection_mode="http", **given)
+        with pytest.raises(ValueError, match="given twice") as refusal:
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+        assert named in str(refusal.value)
+
+    @pytest.mark.parametrize(
         ("given", "env"),
         [
             # The worker keys, none of which a client can send.
