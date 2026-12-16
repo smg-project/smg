@@ -954,6 +954,44 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert!(out.contains("unchecked.\n\nB.\n\nC.<｜User｜>hi"), "{out}");
     }
 
+    /// Under V4 a user turn that carries a task takes no user turn after it,
+    /// as the encoder's own merge keeps it apart: the later turn opens the
+    /// assistant's turn. A task on the later turn is no boundary, as the
+    /// encoder merges that turn into the one before it and drops its task.
+    /// Before, the normalization merged the later turn into the task-bearing
+    /// one, whose task token then ended the prompt instead of the header.
+    #[test]
+    fn v4_a_user_turn_with_a_task_takes_no_later_user_turn() {
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let render = |messages: &[serde_json::Value]| {
+            v4.apply_chat_template(
+                messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let out = render(&[
+            json!({"role": "user", "content": "A.", "task": "query"}),
+            json!({"role": "user", "content": "B."}),
+        ]);
+        assert!(
+            out.ends_with("<｜User｜>A.<｜User｜>B.<｜Assistant｜><think>"),
+            "{out}"
+        );
+        let out = render(&[
+            json!({"role": "user", "content": "A."}),
+            json!({"role": "user", "content": "B.", "task": "query"}),
+        ]);
+        assert!(
+            out.ends_with("<｜User｜>A.\n\nB.<｜Assistant｜><think>"),
+            "{out}"
+        );
+    }
+
     /// A function tool named `name`.
     fn named_tool(name: &str) -> serde_json::Value {
         json!({"type": "function", "function": {"name": name, "description": "d", "parameters": {}}})

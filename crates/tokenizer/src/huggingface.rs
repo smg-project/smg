@@ -4577,6 +4577,13 @@ fn system_message_is_empty(message: &serde_json::Value) -> bool {
         && message.get("response_format").is_none()
 }
 
+/// Whether a message carries no `task`: a user turn the V4 encoder's own
+/// merge folds the next user turn into (a task-bearing one stands apart, its
+/// task closing its turn), as the encoder's `merge_tool_messages` reads it.
+fn has_no_task(message: &serde_json::Value) -> bool {
+    message.get("task").is_none_or(serde_json::Value::is_null)
+}
+
 /// Whether a message carries a non-empty `content_blocks` list, text the
 /// V4.1 encoder reads where the message has no content of its own.
 fn has_content_blocks(message: &serde_json::Value) -> bool {
@@ -4610,7 +4617,8 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// one message, since this encoder joins system messages with nothing), the
 /// tools they declare kept with them, and the first response format one
 /// declares; user turns that end up adjacent merge, joined by a blank line
-/// (an empty one adding nothing, and no line after an empty one). A message
+/// (an empty one adding nothing, and no line after an empty one), except
+/// into one that carries a task, which the encoder keeps apart. A message
 /// whose content is not text (content parts, or content blocks with no text
 /// beside them) is kept as it is, unmerged, its tools with it, an empty list
 /// of parts dropped as an empty text is.
@@ -4618,7 +4626,7 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
     let mut changes = false;
     let mut seen_other = false;
     let mut systems = 0_usize;
-    let mut previous_is_user = false;
+    let mut previous_takes_a_user = false;
     for message in messages {
         let role = ApiRole::of(message);
         if role.is_system() {
@@ -4630,8 +4638,8 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
         } else {
             seen_other = true;
             let is_user = role == ApiRole::User;
-            changes |= is_user && previous_is_user;
-            previous_is_user = is_user;
+            changes |= is_user && previous_takes_a_user;
+            previous_takes_a_user = is_user && has_no_task(message);
         }
     }
     if !changes {
@@ -4690,7 +4698,7 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
             ApiRole::User => {
                 let merged = match (rest.last_mut(), message.get("content")) {
                     (Some(previous), Some(serde_json::Value::String(text)))
-                        if ApiRole::of(previous) == ApiRole::User =>
+                        if ApiRole::of(previous) == ApiRole::User && has_no_task(previous) =>
                     {
                         match previous.get_mut("content") {
                             Some(serde_json::Value::String(previous_text)) => {
