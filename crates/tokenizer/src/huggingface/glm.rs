@@ -386,6 +386,16 @@ mod tests {
             Checkpoint::Text.media_handling(&template(content_beside_calls, "true"), &none),
             TemplateText
         );
+        // A template that writes a history call's arguments as text is handed
+        // them as text, as the gateway hands them over.
+        let concatenates = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                            {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+        let concatenating = template(concatenates, "true");
+        assert!(concatenating.raw_tool_call_arguments());
+        assert_eq!(
+            Checkpoint::Text.media_handling(&concatenating, &none),
+            TemplateText
+        );
         // A tool result that answers no call in the history keeps its media too.
         let answered_only = ChatTemplateState::new(Some(
             REMINDERS
