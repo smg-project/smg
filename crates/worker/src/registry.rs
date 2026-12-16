@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use self::overload_edge::{CountedModels, EdgeHeld};
 pub use self::snapshot::{
-    InferencePoolCounts, RoutingPool, RoutingSnapshot, ServedAs, ServedCards,
+    CardHolder, InferencePoolCounts, RoutingPool, RoutingSnapshot, ServedAs, ServedCards,
 };
 use crate::{
     connection::engine::EngineConnector,

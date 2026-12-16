@@ -14,7 +14,7 @@ use openai_protocol::{
     messages::ListModelsQuery, models::ListModelsResponse, worker::ProviderType,
 };
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_external_router::ExternalRouterSpec;
 use smg_worker::{
     health::overload::STAGE_SELECTION,
@@ -61,12 +61,24 @@ struct InventoryRead {
     read: OnceCell<ModelsRead>,
 }
 
-/// What a read of workers' model lists found.
-struct ModelsRead {
+/// What a read of one worker's model list found.
+struct WorkerModelsRead {
     /// The ids read, also those of a worker that keeps no card, as it serves any model.
     found: FxHashSet<String>,
+    /// Whether this worker gave all of its cards.
+    complete: bool,
+}
+
+/// What a read of workers' model lists found.
+struct ModelsRead {
+    /// Each id read, with the positions in `InventoryRead::workers` of the workers that reported it.
+    reporters: FxHashMap<String, Vec<usize>>,
     /// Whether each worker gave all of its cards.
     complete: bool,
+}
+
+fn worker_key(worker: &Arc<dyn Worker>) -> *const () {
+    Arc::as_ptr(worker).cast::<()>()
 }
 
 impl OpenAiInventoryRefresh {
@@ -107,9 +119,23 @@ impl<'a> WorkerSelector<'a> {
         let router = smg_external_router::known::OPENAI;
         let workers_now = || {
             let mut workers = self.external_model_workers(Some(&router));
-            workers.sort_unstable_by_key(|worker| Arc::as_ptr(worker).cast::<()>());
+            workers.sort_unstable_by_key(worker_key);
             workers
         };
+        let confirmed_by_current =
+            |read: &ModelsRead, read_workers: &[Arc<dyn Worker>], current: &[Arc<dyn Worker>]| {
+                read.reporters.get(model_id).is_some_and(|positions| {
+                    positions.iter().any(|&at| {
+                        let reporter = &read_workers[at];
+                        current
+                            .binary_search_by_key(&worker_key(reporter), worker_key)
+                            .is_ok_and(|idx| {
+                                Arc::ptr_eq(&current[idx], reporter)
+                                    && current[idx].supports_model(model_id)
+                            })
+                    })
+                })
+            };
         // A lazy refresh sets model cards without changing the model index,
         // so a card counts on the healthy workers selection takes for the model.
         let has_model = || {
@@ -147,14 +173,12 @@ impl<'a> WorkerSelector<'a> {
                     .get_or_init(|| self.refresh_external_models(&refresh.workers, None, deadline))
                     .await;
                 workers = workers_now();
-                if has_model() {
+                if has_model() || confirmed_by_current(read, &refresh.workers, &workers) {
                     return Ok(());
                 }
-                // The ids read count only while every worker read is still a healthy member.
+                // A miss requires the whole worker set to have stayed stable across the read.
                 if same_workers(&refresh.workers, &workers) {
-                    return if read.found.contains(model_id) {
-                        Ok(())
-                    } else if read.complete {
+                    return if read.complete {
                         Err(error::model_not_found(model_id))
                     } else {
                         Err(unavailable())
@@ -218,7 +242,8 @@ impl<'a> WorkerSelector<'a> {
 
         let external_workers = self.external_model_workers(req.router.as_ref());
         let deadline = Instant::now() + MODEL_REFRESH_TIMEOUT;
-        self.refresh_external_models(&external_workers, req.headers, deadline)
+        let _ = self
+            .refresh_workers(&external_workers, req.headers, deadline)
             .await;
 
         self.find_best_worker(req).ok_or_else(|| {
@@ -310,6 +335,26 @@ impl<'a> WorkerSelector<'a> {
     /// Each worker uses its own configured key when the caller sends none.
     /// Each read ends by `deadline`, so a slow worker holds no request past
     /// it, and keeps what it read by then.
+    async fn refresh_workers(
+        &self,
+        external_workers: &[Arc<dyn Worker>],
+        headers: Option<&HeaderMap>,
+        deadline: Instant,
+    ) -> Vec<WorkerModelsRead> {
+        if external_workers.is_empty() {
+            return Vec::new();
+        }
+        tracing::debug!(
+            "Refreshing models for {} external workers",
+            external_workers.len()
+        );
+        join_all(external_workers.iter().map(|worker| {
+            refresh_worker_models(self.registry, worker, headers, sleep_until(deadline))
+        }))
+        .await
+    }
+
+    /// Aggregate per-worker reads into a reporter index for prewarm.
     async fn refresh_external_models(
         &self,
         external_workers: &[Arc<dyn Worker>],
@@ -317,23 +362,18 @@ impl<'a> WorkerSelector<'a> {
         deadline: Instant,
     ) -> ModelsRead {
         let mut read = ModelsRead {
-            found: FxHashSet::default(),
+            reporters: FxHashMap::default(),
             complete: true,
         };
-        if external_workers.is_empty() {
-            return read;
-        }
-
-        tracing::debug!(
-            "Refreshing models for {} external workers",
-            external_workers.len()
-        );
-        let reads = join_all(external_workers.iter().map(|worker| {
-            refresh_worker_models(self.registry, worker, headers, sleep_until(deadline))
-        }))
-        .await;
-        for worker_read in reads {
-            read.found.extend(worker_read.found);
+        for (at, worker_read) in self
+            .refresh_workers(external_workers, headers, deadline)
+            .await
+            .into_iter()
+            .enumerate()
+        {
+            for id in worker_read.found {
+                read.reporters.entry(id).or_default().push(at);
+            }
             read.complete &= worker_read.complete;
         }
         read
@@ -352,10 +392,10 @@ async fn refresh_worker_models(
     worker: &Arc<dyn Worker>,
     headers: Option<&HeaderMap>,
     until: impl Future<Output = ()>,
-) -> ModelsRead {
+) -> WorkerModelsRead {
     let mut until = std::pin::pin!(until);
     let Ok(client) = try_http_client(worker.as_ref()) else {
-        return ModelsRead {
+        return WorkerModelsRead {
             found: FxHashSet::default(),
             complete: false,
         };
@@ -426,7 +466,7 @@ async fn refresh_worker_models(
             }
         }
     };
-    let read = ModelsRead {
+    let read = WorkerModelsRead {
         found,
         complete: read_every_page && parsed_every_card,
     };
@@ -988,6 +1028,179 @@ mod tests {
             found.map_err(|response| response.status()),
             Err(StatusCode::NOT_FOUND)
         );
+    }
+
+    /// Unrelated OpenAI workers joining during a partial wildcard read must not turn a confirmed
+    /// model into a 503 while the reporting wildcard stays healthy and registered.
+    #[tokio::test]
+    async fn prewarm_accepts_a_confirmed_wildcard_model_despite_unrelated_worker_churn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{
+            http::{StatusCode, Uri},
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let peers = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let app = Router::new()
+            .route(
+                "/anthropic/v1/models",
+                get({
+                    let registry = Arc::clone(&registry);
+                    let peers = Arc::clone(&peers);
+                    move |uri: Uri| {
+                        let registry = Arc::clone(&registry);
+                        let peers = Arc::clone(&peers);
+                        async move {
+                            let second = uri
+                                .query()
+                                .is_some_and(|q| q.split('&').any(|p| p == "after_id=claude-a"));
+                            if second {
+                                let n = peers.fetch_add(1, Ordering::Relaxed) + 1;
+                                registry.register_or_replace(provider_worker(
+                                    &format!("http://{addr}/peer-{n}"),
+                                    "openai",
+                                    &format!("peer-model-{n}"),
+                                ));
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "first_id": "claude-a",
+                                "last_id": "claude-a",
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/{peer}/v1/models",
+                get(|| async { Json(serde_json::json!({"data": []})) }),
+            );
+        #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let wildcard: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}/anthropic"))
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(Arc::clone(&wildcard));
+
+        let selector = WorkerSelector::new(&registry);
+        let found = selector
+            .discover_openai_model("claude-a", &OpenAiInventoryRefresh::default())
+            .await;
+        assert!(found.is_ok(), "confirmed by healthy wildcard despite churn");
+        assert_eq!(peers.load(Ordering::Relaxed), 1);
+        assert!(wildcard.supports_model("claude-z"));
+
+        let unread = selector
+            .discover_openai_model("claude-b", &OpenAiInventoryRefresh::default())
+            .await;
+        assert_eq!(
+            unread.map_err(|response| response.status()),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        server.abort();
+    }
+
+    /// Prewarm must not confirm a model from a read when a concurrent refresh has replaced that
+    /// reporter's cards with a set that no longer serves the model.
+    #[tokio::test]
+    async fn prewarm_rejects_a_model_a_concurrent_refresh_dropped_from_its_reporter() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{http::StatusCode, routing::get, Json, Router};
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let a_calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let worker_a: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}/a"))
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let worker_b: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://{addr}/b"))
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(Arc::clone(&worker_a));
+        registry.register_or_replace(Arc::clone(&worker_b));
+
+        let app = Router::new()
+            .route(
+                "/a/v1/models",
+                get({
+                    let a_calls = Arc::clone(&a_calls);
+                    move || {
+                        let a_calls = Arc::clone(&a_calls);
+                        async move {
+                            let id = if a_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                                "model-a"
+                            } else {
+                                "model-b"
+                            };
+                            Json(serde_json::json!({"data": [{"id": id}]}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/b/v1/models",
+                get({
+                    let registry = Arc::clone(&registry);
+                    let worker_a = Arc::clone(&worker_a);
+                    let worker_b_url = worker_b.url().to_owned();
+                    move || {
+                        let registry = Arc::clone(&registry);
+                        let worker_a = Arc::clone(&worker_a);
+                        let worker_b_url = worker_b_url.clone();
+                        async move {
+                            while worker_a.models().is_empty() {
+                                tokio::task::yield_now().await;
+                            }
+                            assert!(
+                                registry.refresh_models(&worker_a, vec![ModelCard::new("model-b")])
+                            );
+                            assert!(registry.remove_by_url(&worker_b_url).is_some());
+                            Json(serde_json::json!({"data": []}))
+                        }
+                    }
+                }),
+            );
+        #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let found = WorkerSelector::new(&registry)
+            .discover_openai_model("model-a", &OpenAiInventoryRefresh::default())
+            .await;
+        assert_eq!(
+            found.map_err(|response| response.status()),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(a_calls.load(Ordering::Relaxed), 2);
+        server.abort();
     }
 
     /// What one pick reads of the workers does not grow with the fleet.

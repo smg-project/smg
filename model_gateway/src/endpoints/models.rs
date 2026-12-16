@@ -324,10 +324,10 @@ fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) ->
         Some(model) => {
             let generation = registry.model_generation(&model);
             let live = generation.as_ref().map(|generation| generation.routing());
-            // The model's published card while a self-hosted worker holds it as it is, so the
-            // alias answers as the model does; else the live index's.
-            let card = match (live, served.card(&model)) {
-                (Some(live), Some(published)) if live.holds_self_hosted(published) => {
+            // The model's published card while the self-hosted worker it came from still stands
+            // in the live index at the same card generation; else the live index's.
+            let card = match (live, served.card_with_holder(&model)) {
+                (Some(live), Some((published, holder))) if live.holds_self_hosted(holder) => {
                     Some(Cow::Borrowed(published))
                 }
                 (live, _) => live
@@ -374,8 +374,15 @@ fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<Model
         match answer(registry, served, &alias.id) {
             Answer::Alias {
                 model,
-                card: Some(_),
-            } if *model == *id => aliases.push(alias.clone()),
+                card: Some(card),
+            } if *model == *id => aliases.push(match card {
+                Cow::Borrowed(_) => alias.clone(),
+                Cow::Owned(card) => ModelCard {
+                    id: alias.id.clone(),
+                    aliases: Vec::new(),
+                    ..card
+                },
+            }),
             Answer::Model(card) => cards.extend(card.map(Cow::into_owned)),
             Answer::Alias { .. } => {}
         }

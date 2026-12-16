@@ -1021,37 +1021,147 @@ async fn every_listed_card_is_the_card_its_id_retrieves() {
     }
 }
 
-/// A list read from a fleet captured before a replacement made a model id another model's alias
-/// still lists that id, with the card retrieval answers it with, not the captured fleet's.
+/// A list read from a fleet captured before a replacement made a model id or contested alias
+/// resolve to another card still lists that name with the card retrieval answers it with, not
+/// the captured fleet's stale card.
 #[tokio::test]
 async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() {
-    let registry = registry_with(vec![
-        ModelCard::new("x").with_context_length(4_096),
-        ModelCard::new("b").with_context_length(32_768),
-    ]);
-    let captured = registry.global_generation();
-    registry.register_or_replace(Arc::new(
-        BasicWorkerBuilder::new("http://internal.invalid:8000")
-            .worker_type(WorkerType::Regular)
-            .models(vec![ModelCard::new("b")
+    for (case, captured_cards, wanted) in [
+        (
+            "canonical shadowed alias",
+            vec![
+                ModelCard::new("x").with_context_length(4_096),
+                ModelCard::new("b")
+                    .with_alias("x")
+                    .with_context_length(32_768),
+            ],
+            vec![("b", Some(32_768)), ("x", Some(4_096))],
+        ),
+        (
+            "contested alias handoff",
+            vec![
+                ModelCard::new("a")
+                    .with_alias("x")
+                    .with_context_length(4_096),
+                ModelCard::new("b")
+                    .with_alias("x")
+                    .with_context_length(32_768),
+            ],
+            vec![("a", Some(4_096)), ("b", Some(32_768)), ("x", Some(4_096))],
+        ),
+    ] {
+        let registry = registry_with(captured_cards);
+        let captured = registry.global_generation();
+        registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new("http://internal.invalid:8000")
+                .worker_type(WorkerType::Regular)
+                .models(vec![ModelCard::new("b")
+                    .with_alias("x")
+                    .with_context_length(4_096)])
+                .health_config(no_health_check())
+                .build(),
+        ));
+
+        let mut messages = HeaderMap::new();
+        messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let found = json_of(retrieve_model_with(&registry, &messages, "x", rid()).await).await;
+        assert_eq!(found["id"], "b", "{case}");
+        assert_eq!(found["max_input_tokens"], 4_096, "{case}");
+        let listed: Vec<(String, Option<u32>)> = listed_cards(&registry, captured.routing())
+            .into_iter()
+            .map(|card| (card.id, card.context_length))
+            .collect();
+        let wanted: Vec<(String, Option<u32>)> = wanted
+            .into_iter()
+            .map(|(id, limit)| (id.to_owned(), limit))
+            .collect();
+        assert_eq!(listed, wanted, "{case}");
+    }
+}
+
+/// Replacing an aliased model in a batch or via in-place refresh never makes listing advertise a
+/// stale context limit that disagrees with retrieval.
+#[tokio::test]
+async fn a_batch_or_refresh_replacing_an_aliased_model_lists_the_limit_it_retrieves() {
+    let mut messages = HeaderMap::new();
+    messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let page = Default::default();
+
+    let registry = WorkerRegistry::new();
+    register_worker(
+        &registry,
+        "http://first.invalid:8000",
+        vec![ModelCard::new("m")
+            .with_alias("x")
+            .with_context_length(32_768)],
+    );
+    let (retrieved, listed) = registry.batch_membership(2, || {
+        register_worker(
+            &registry,
+            "http://second.invalid:8000",
+            vec![ModelCard::new("m")
                 .with_alias("x")
-                .with_context_length(4_096)])
+                .with_context_length(4_096)],
+        );
+        assert!(registry
+            .remove_by_url("http://first.invalid:8000")
+            .is_some());
+        (
+            retrieve_model_with(&registry, &messages, "x", rid())
+                .now_or_never()
+                .expect("retrieve without waiting"),
+            registry_models_response(&registry, ModelShape::Anthropic, &page, rid())
+                .now_or_never()
+                .expect("list without waiting"),
+        )
+    });
+    let retrieved = json_of(retrieved).await;
+    let listed = json_of(listed).await;
+    let listed_x = listed["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|entry| entry["id"] == "x")
+        .expect("x listed");
+    assert_eq!(retrieved["max_input_tokens"], 4_096);
+    assert_eq!(listed_x["max_input_tokens"], 4_096);
+
+    let refreshed = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://refresh.invalid:8000")
+            .models(vec![ModelCard::new("m")
+                .with_alias("x")
+                .with_context_length(32_768)])
             .health_config(no_health_check())
             .build(),
+    );
+    refreshed.register(Arc::clone(&worker)).expect("register");
+    let captured = refreshed.global_generation();
+    assert!(refreshed.refresh_models(
+        &worker,
+        vec![ModelCard::new("m")
+            .with_alias("x")
+            .with_context_length(4_096)]
     ));
-
-    let found = retrieve_model_with(&registry, &HeaderMap::new(), "x", rid()).await;
-    assert_eq!(json_of(found).await["id"], "b");
-    let listed: Vec<(String, Option<u32>)> = listed_cards(&registry, captured.routing())
+    let from_captured: Vec<(String, Option<u32>)> = listed_cards(&refreshed, captured.routing())
         .into_iter()
         .map(|card| (card.id, card.context_length))
         .collect();
     assert_eq!(
-        listed,
+        from_captured,
         [
-            ("b".to_owned(), Some(32_768)),
-            ("x".to_owned(), Some(4_096))
+            ("m".to_owned(), Some(32_768)),
+            ("x".to_owned(), Some(4_096)),
         ]
+    );
+    let from_current: Vec<(String, Option<u32>)> =
+        listed_cards(&refreshed, refreshed.global_generation().routing())
+            .into_iter()
+            .map(|card| (card.id, card.context_length))
+            .collect();
+    assert_eq!(
+        from_current,
+        [("m".to_owned(), Some(4_096)), ("x".to_owned(), Some(4_096)),]
     );
 }
 
@@ -1060,12 +1170,35 @@ async fn an_id_a_replacement_makes_an_alias_is_listed_from_the_captured_fleet() 
 #[tokio::test]
 async fn an_alias_retrieves_the_card_its_model_retrieves() {
     let registry = WorkerRegistry::new();
-    for at in 1..=16 {
+    for at in 1..=16u32 {
         register_worker(
             &registry,
             &format!("http://local-{at}.invalid:8000"),
             vec![ModelCard::new("m").with_context_length(1_024 * at)],
         );
+    }
+    let first_indexed = registry
+        .model_generation("m")
+        .expect("model")
+        .routing()
+        .self_hosted_card("m")
+        .expect("card")
+        .context_length;
+    let mut next = 17u32;
+    while registry
+        .global_generation()
+        .routing()
+        .served_cards()
+        .card("m")
+        .and_then(|card| card.context_length)
+        == first_indexed
+    {
+        register_worker(
+            &registry,
+            &format!("http://local-{next}.invalid:8000"),
+            vec![ModelCard::new("m").with_context_length(1_024 * next)],
+        );
+        next += 1;
     }
     registry.register(external_worker(serde_json::json!({
         "url": "https://api.openai.com",
@@ -1073,10 +1206,51 @@ async fn an_alias_retrieves_the_card_its_model_retrieves() {
         "models": [{"id": "m", "aliases": ["x"]}],
     })));
 
-    let headers = HeaderMap::new();
+    // The Messages shape shows each card's context length, which the replicas' cards differ by.
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     let model = json_of(retrieve_model_with(&registry, &headers, "m", rid()).await).await;
     let alias = json_of(retrieve_model_with(&registry, &headers, "x", rid()).await).await;
+    let limit = model["max_input_tokens"]
+        .as_u64()
+        .expect("non-null max_input_tokens");
+    assert_ne!(Some(limit), first_indexed.map(u64::from));
     assert_eq!(alias, model);
+}
+
+/// Alias lookup and listing do not scan replicas even when every replica has a distinct context
+/// limit.
+#[tokio::test]
+async fn an_alias_lookup_reads_no_replica_when_limits_differ() {
+    async fn reads_of_lookup_and_list(fleet: u16) -> usize {
+        let registry = WorkerRegistry::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        for port in 20000..20000 + fleet {
+            let inner = BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .models(vec![ModelCard::new("m")
+                    .with_alias("alias")
+                    .with_context_length(u32::from(port))])
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(inner, Arc::clone(&reads)))
+                .expect("register");
+        }
+        reads.store(0, Ordering::Relaxed);
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+        let model = json_of(retrieve_model_with(&registry, &headers, "m", rid()).await).await;
+        let alias = json_of(retrieve_model_with(&registry, &headers, "alias", rid()).await).await;
+        assert_eq!(alias, model);
+        let listed =
+            registry_models_response(&registry, ModelShape::Anthropic, &Default::default(), rid())
+                .await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        reads.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(reads_of_lookup_and_list(8).await, 0);
+    assert_eq!(reads_of_lookup_and_list(512).await, 0);
 }
 
 /// An alias the registry dropped when a model took its name stays dropped once that model goes.

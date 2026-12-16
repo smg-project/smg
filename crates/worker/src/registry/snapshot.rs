@@ -1,6 +1,6 @@
 //! Static routing pools and adapter counts for one membership generation.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
@@ -19,6 +19,39 @@ type Wire = (RuntimeType, ConnectionMode);
 
 /// A pool's workers by base URL: each engine's ranks.
 type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
+
+fn worker_key(worker: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(worker).cast::<()>() as usize
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HolderKey {
+    worker: usize,
+    generation: u64,
+}
+
+impl HolderKey {
+    const STALE: Self = Self {
+        worker: 0,
+        generation: u64::MAX,
+    };
+
+    fn of(worker: &Arc<dyn Worker>, generation: u64) -> Self {
+        Self {
+            worker: worker_key(worker),
+            generation,
+        }
+    }
+}
+
+/// Identity and card generation of the self-hosted worker that supplied a
+/// published card, tied to the [`ServedCards`] it was read from so that
+/// worker's handle stays live while this token is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardHolder<'a> {
+    key: HolderKey,
+    _fleet: PhantomData<&'a ServedCards>,
+}
 
 /// Whether `worker` shows a model `pick` takes: one of its cards, or its
 /// primary model, under which a request that names no model is placed even
@@ -145,6 +178,8 @@ pub struct RoutingSnapshot {
     several_models: bool,
     /// The positions of the self-hosted members with a card.
     carded_self_hosted: Box<[usize]>,
+    /// The position of each self-hosted member, keyed by handle identity.
+    self_hosted_at: FxHashMap<usize, usize>,
     fleet: FleetLookups,
 }
 
@@ -184,12 +219,20 @@ impl RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
-        for worker in members.iter() {
+        let mut carded_self_hosted = Vec::new();
+        let mut self_hosted_at = FxHashMap::default();
+        for (at, worker) in members.iter().enumerate() {
             let spec = &worker.metadata().spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
             let wire = Self::wire_of(worker.as_ref());
             let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
             let external = spec.runtime_type == RuntimeType::External;
+            if !external {
+                self_hosted_at.insert(worker_key(worker), at);
+                if worker.any_model(&mut |_| true) {
+                    carded_self_hosted.push(at);
+                }
+            }
             for pool in pool
                 .into_iter()
                 .chain(external.then_some(RoutingPool::External))
@@ -245,15 +288,6 @@ impl RoutingSnapshot {
                 *first.get_or_insert_with(|| model_id.to_owned()) != model_id
             })
         });
-        let carded_self_hosted = members
-            .iter()
-            .enumerate()
-            .filter(|(_, worker)| {
-                worker.metadata().spec.runtime_type != RuntimeType::External
-                    && worker.any_model(&mut |_| true)
-            })
-            .map(|(at, _)| at)
-            .collect();
         Self {
             members,
             pools,
@@ -263,7 +297,8 @@ impl RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
-            carded_self_hosted,
+            carded_self_hosted: carded_self_hosted.into_boxed_slice(),
+            self_hosted_at,
             fleet,
         }
     }
@@ -325,26 +360,30 @@ impl RoutingSnapshot {
     /// one. It reads only the self-hosted members with a card.
     pub fn self_hosted_card(&self, model_id: &str) -> Option<ModelCard> {
         let mut card = None;
-        self.any_self_hosted_card(&mut |candidate| {
-            let hit = candidate.id == model_id;
-            if hit {
-                card = Some(candidate.clone());
-            }
-            hit
-        });
-        card
-    }
-
-    /// Whether a self-hosted member holds `card` as it is.
-    pub fn holds_self_hosted(&self, card: &ModelCard) -> bool {
-        self.any_self_hosted_card(&mut |candidate| candidate == card)
-    }
-
-    fn any_self_hosted_card(&self, hit: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
         self.carded_self_hosted
             .iter()
             .filter_map(|&at| self.members.get(at))
-            .any(|worker| worker.any_model(&mut *hit))
+            .any(|worker| {
+                worker.any_model(&mut |candidate| {
+                    let hit = candidate.id == model_id;
+                    if hit {
+                        card = Some(candidate.clone());
+                    }
+                    hit
+                })
+            });
+        card
+    }
+
+    /// Whether the self-hosted worker that supplied `holder` is still a member
+    /// of this generation at the same card generation.
+    pub fn holds_self_hosted(&self, holder: CardHolder<'_>) -> bool {
+        holder.key.generation & 1 == 0
+            && self
+                .self_hosted_at
+                .get(&holder.key.worker)
+                .and_then(|&at| self.members.get(at))
+                .is_some_and(|worker| worker.models_generation() == holder.key.generation)
     }
 
     /// The members that serve `model_id`, in member order: those with a card
@@ -556,6 +595,8 @@ struct Server {
 pub struct ServedCards {
     /// Sorted by id.
     cards: Box<[ModelCard]>,
+    /// The self-hosted worker and card generation each card in `cards` came from.
+    holders: Box<[HolderKey]>,
     /// Each id's position in `cards`.
     by_id: FxHashMap<String, usize>,
     /// Each alias as a card of its own, with the id of the card that
@@ -583,19 +624,27 @@ impl ServedCards {
                     card
                 }));
             } else {
+                let start = cards.len();
+                let before = worker.models_generation();
+                let holder = HolderKey::of(worker, before);
                 worker.any_model(&mut |card| {
-                    cards.push(card.clone());
+                    cards.push((card.clone(), holder));
                     false
                 });
+                if before & 1 != 0 || worker.models_generation() != before {
+                    for (_, entry_holder) in &mut cards[start..] {
+                        *entry_holder = HolderKey::STALE;
+                    }
+                }
             }
         }
-        cards.sort_by(|a, b| a.id.cmp(&b.id));
-        cards.dedup();
+        cards.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+        cards.dedup_by(|(a, _), (b, _)| a == b);
         // Every card's aliases, before the duplicates of an id go: two
         // members may give one id different aliases.
         let mut declared: Vec<(String, String)> = cards
             .iter()
-            .flat_map(|card| {
+            .flat_map(|(card, _)| {
                 card.aliases
                     .iter()
                     .map(|alias| (card.id.clone(), alias.clone()))
@@ -603,7 +652,8 @@ impl ServedCards {
             .collect();
         declared.sort_unstable();
         declared.dedup();
-        cards.dedup_by(|a, b| a.id == b.id);
+        cards.dedup_by(|(a, _), (b, _)| a.id == b.id);
+        let (mut cards, holders): (Vec<ModelCard>, Vec<HolderKey>) = cards.into_iter().unzip();
         // An alias's card is the one its id answers with.
         let mut declared = declared.into_iter().peekable();
         let mut aliases = Vec::<(String, ModelCard)>::new();
@@ -630,6 +680,7 @@ impl ServedCards {
             .collect();
         Self {
             cards: cards.into_boxed_slice(),
+            holders: holders.into_boxed_slice(),
             by_id,
             aliases: aliases.into_boxed_slice(),
             external: external.into_boxed_slice(),
@@ -649,6 +700,18 @@ impl ServedCards {
     /// The card of `id`, not of an alias.
     pub fn card(&self, id: &str) -> Option<&ModelCard> {
         self.by_id.get(id).and_then(|&at| self.cards.get(at))
+    }
+
+    /// The card of `id` and the identity of the self-hosted worker it came from.
+    pub fn card_with_holder(&self, id: &str) -> Option<(&ModelCard, CardHolder<'_>)> {
+        let &at = self.by_id.get(id)?;
+        Some((
+            self.cards.get(at)?,
+            CardHolder {
+                key: *self.holders.get(at)?,
+                _fleet: PhantomData,
+            },
+        ))
     }
 
     /// Each alias's card, sorted by alias, with the id of the card that
@@ -1064,5 +1127,43 @@ mod tests {
             let reaching = fleet.external_reaching(|provider| provider == Some(&together));
             assert_eq!(reaching.count(), members / 2);
         }
+    }
+
+    #[test]
+    fn holds_self_hosted_tracks_worker_identity_and_card_generation() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a:1")
+                .model(ModelCard::new("m").with_context_length(32_768))
+                .build(),
+        );
+        registry.register(Arc::clone(&worker)).expect("register");
+        let before = registry.global_generation();
+        let (_, holder_before) = before.served_cards().card_with_holder("m").expect("card");
+        assert!(registry
+            .model_generation("m")
+            .expect("model")
+            .holds_self_hosted(holder_before));
+
+        assert!(registry.refresh_models(
+            &worker,
+            vec![ModelCard::new("m").with_context_length(4_096)]
+        ));
+        let live = registry.model_generation("m").expect("model");
+        assert!(!live.holds_self_hosted(holder_before));
+        let after = registry.global_generation();
+        let (_, holder_after) = after.served_cards().card_with_holder("m").expect("card");
+        assert!(live.holds_self_hosted(holder_after));
+
+        let replacement: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://a:1")
+                .model(ModelCard::new("m").with_context_length(4_096))
+                .build(),
+        );
+        registry.register_or_replace(replacement);
+        assert!(!registry
+            .model_generation("m")
+            .expect("model")
+            .holds_self_hosted(holder_after));
     }
 }

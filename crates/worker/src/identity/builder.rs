@@ -496,7 +496,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// enters a registry ([`Worker::publish_series`]). A worker that is built
     /// and never enters leaves the series of its address as they stood.
     pub fn build(mut self) -> BasicWorker {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
 
         use tokio::sync::OnceCell;
 
@@ -610,6 +610,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
+            models_generation: Arc::new(AtomicU64::new(0)),
             http_client,
             http_request_base_url: self.http_request_base_url,
             status_tables: StatusTables::of(&resilience),
