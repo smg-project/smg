@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import ipaddress
 import logging
 import os
@@ -260,6 +261,26 @@ def _value_from_environment(
         if value is not None:
             args_dict[name] = value.strip() if strip else value
             return
+
+
+def _file_option(
+    cli_args_dict: dict, prefix: str, disable_arg_fallback: bool, sources: _SecretSources
+) -> str | None:
+    """The path of a secret's file: its prefixed flag, else the backend's
+    unprefixed one (unless the fallback is disabled), else its variable."""
+    name = sources.file_flag.lstrip("-").replace("-", "_")
+    value = cli_args_dict.get(f"{prefix}{name}")
+    if value is None and not disable_arg_fallback:
+        value = cli_args_dict.get(name) or None
+    if value is None:
+        value = os.environ.get(sources.file_env)
+    return value
+
+
+def _presentable_key(key: str) -> bool:
+    """Whether a client can send the key as ``Authorization: Bearer <key>``:
+    a header value is printable ASCII and loses its surrounding spaces."""
+    return key.isascii() and key.isprintable() and key == key.strip()
 
 
 def _read_text(path: str, file_flag: str) -> str:
@@ -3571,6 +3592,45 @@ class RouterArgs:
         )
 
     @classmethod
+    def shared_api_key(
+        cls, args: argparse.Namespace, use_router_prefix: bool = False
+    ) -> tuple[str | None, str | None]:
+        """The gateway's shared key and its key file's path, at most one set.
+
+        The gateway's own sources come first: its flag, else ``SMG_API_KEY``,
+        else its key file; a value beside a file is refused. With none, the
+        backend's ``--api-key`` (the worker's) lends its first key a client
+        can present, unless the fallback is disabled; keys with none such are
+        refused, as the gateway would otherwise start without authentication.
+        The file is not read here: the binding reads it, at start and on each
+        rotation.
+        """
+        prefix = "router_" if use_router_prefix else ""
+        cli_args_dict = vars(args)
+        disable_arg_fallback = bool(cli_args_dict.get(f"{prefix}disable_arg_fallback", False))
+        key = cli_args_dict.get(f"{prefix}api_key")
+        if key is None and (env_key := os.environ.get(_API_KEY_SOURCES.env)) is not None:
+            key = env_key.strip()
+        key_file = _file_option(cli_args_dict, prefix, disable_arg_fallback, _API_KEY_SOURCES)
+        if key_file is not None:
+            if key is not None:
+                raise _given_twice(_API_KEY_SOURCES)
+            return None, key_file
+        if key is None and not disable_arg_fallback:
+            worker_keys = cli_args_dict.get("api_key")
+            if isinstance(worker_keys, str):
+                worker_keys = [worker_keys]
+            worker_keys = [worker_key for worker_key in worker_keys or [] if worker_key]
+            key = next(filter(_presentable_key, worker_keys), None)
+            if worker_keys and key is None:
+                raise ValueError(
+                    "--api-key gives no key a client can send as 'Authorization: Bearer <key>'"
+                    " (printable ASCII, no surrounding spaces); give the gateway its own"
+                    " with --router-api-key or SMG_API_KEY"
+                )
+        return key, None
+
+    @classmethod
     def from_cli_args(cls, args: argparse.Namespace, use_router_prefix: bool = False) -> RouterArgs:
         """
         Create RouterArgs instance from parsed command line arguments.
@@ -3585,6 +3645,8 @@ class RouterArgs:
         disable_arg_fallback = bool(cli_args_dict.get(f"{prefix}disable_arg_fallback", False))
 
         for attr in dataclasses.fields(cls):
+            if attr.name == "api_key":
+                continue  # resolved below, by shared_api_key
             # Auto strip prefix from args.
             # Prefer the prefixed version (e.g. --router-model-path) when
             # explicitly set, but fall back to the unprefixed version
@@ -3599,14 +3661,6 @@ class RouterArgs:
                 and cli_args_dict[attr.name] not in (None, "")
             ):
                 value = cli_args_dict[attr.name]
-                # A backend option may take several values (vLLM's --api-key
-                # does) where the gateway field holds one; the backend accepts
-                # any of them, so the gateway takes the first usable one (an
-                # empty entry is no key to the backend either).
-                if isinstance(value, list) and "list[" not in str(attr.type):
-                    value = next((v for v in value if v not in (None, "")), None)
-                    if value is None:
-                        continue
                 # A backend may use its own parser names. Only shared formats can
                 # supply an implicit gateway selector in the combined launcher.
                 if (
@@ -3708,28 +3762,15 @@ class RouterArgs:
         # either together with a file is refused rather than ranked, as the
         # Rust CLI refuses it. A store URL file is read for the selected
         # history backend alone, as its flag is.
-        def file_option(sources: _SecretSources) -> str | None:
-            name = sources.file_flag.lstrip("-").replace("-", "_")
-            value = cli_args_dict.get(f"{prefix}{name}")
-            if value is None and not disable_arg_fallback:
-                value = cli_args_dict.get(name) or None
-            if value is None:
-                value = os.environ.get(sources.file_env)
-            return value
+        file_option = functools.partial(_file_option, cli_args_dict, prefix, disable_arg_fallback)
 
         if args_dict.get("oracle_password") is None:
             # Not a parser default either: --help would print it.
             _value_from_environment(args_dict, "oracle_password", "ATP_PASSWORD")
 
-        if args_dict.get("api_key") is None:
-            _value_from_environment(args_dict, "api_key", _API_KEY_SOURCES.env, strip=True)
-        # A key file is the binding's to read: its path goes alone, and a key
-        # given beside it is refused here, by the flags' names.
-        api_key_file = file_option(_API_KEY_SOURCES)
-        if api_key_file is not None:
-            if args_dict.get("api_key") is not None:
-                raise _given_twice(_API_KEY_SOURCES)
-            args_dict["api_key_file"] = api_key_file
+        args_dict["api_key"], args_dict["api_key_file"] = cls.shared_api_key(
+            args, use_router_prefix
+        )
 
         backend = args_dict.get("history_backend", cls.history_backend)
         for name, sources, older_env in (

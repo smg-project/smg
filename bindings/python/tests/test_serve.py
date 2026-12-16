@@ -7,6 +7,7 @@ and the backend registry (BACKEND_ARG_ADDERS, BACKEND_CHOICES, DEFAULT_BACKEND).
 
 import argparse
 import importlib
+import os
 import signal
 import subprocess
 import sys
@@ -38,7 +39,6 @@ from smg.serve import (
     add_serve_args,
     parse_serve_args,
 )
-
 
 
 @pytest.fixture(autouse=True)
@@ -259,6 +259,16 @@ class TestAddVllmFrontendArgs:
             parser = argparse.ArgumentParser()
             _add_vllm_frontend_args(parser)
         assert parser.parse_args([]) == argparse.Namespace()
+
+    def test_installed_vllm_without_frontend_args_warns(self, caplog):
+        """A vLLM that moved FrontendArgs again is named, not left to "unrecognized arguments"."""
+        fake = self._fake_vllm_modules("common")
+        del fake["vllm.entrypoints.common.cli_args"]
+        with patch.dict(sys.modules), caplog.at_level("WARNING", logger="smg.serve"):
+            self._without_real_vllm()
+            sys.modules.update(fake)
+            _add_vllm_frontend_args(argparse.ArgumentParser())
+        assert "vllm.entrypoints.common.cli_args" in caplog.text
 
     def test_fault_inside_frontend_module_propagates(self):
         """A dependency missing inside an installed frontend module is not "absent"."""
@@ -522,6 +532,16 @@ class TestParseServeArgs:
             # An explicit --api-key list wins over VLLM_API_KEY, as in vLLM; one
             # with no usable entry leaves the worker without keys.
             (["--api-key", ""], {"VLLM_API_KEY": "w"}, True),
+            # The gateway's own sources replace the borrowed worker key.
+            (["--api-key", "a", "b"], {"SMG_API_KEY": "z"}, False),
+            (["--api-key", "a", "b"], {"SMG_API_KEY": "b"}, True),
+            # The gateway reads a key file only after the workers start, too
+            # late to check; with no worker key there is nothing to check.
+            (["--api-key", "a", "--router-api-key-file", "/run/key"], {}, False),
+            (["--api-key", "a"], {"SMG_API_KEY_FILE": "/run/key"}, False),
+            (["--router-api-key-file", "/run/key"], {}, True),
+            # No worker key a client could present.
+            (["--api-key", " a"], {}, False),
         ],
     )
     def test_vllm_http_gateway_key_from_any_source(self, extra, env, accepted, monkeypatch):
@@ -539,22 +559,32 @@ class TestParseServeArgs:
                 with pytest.raises(SystemExit):
                     parse_serve_args(argv)
 
-    def test_vllm_http_gateway_key_from_file(self, tmp_path):
-        """A gateway key file is checked as it reads now, and stays the gateway's source."""
-        key_file = tmp_path / "key"
+    @pytest.mark.parametrize(
+        "file_flags",
+        [
+            ["--router-tenant-api-keys-file"],
+            ["--router-control-plane-api-keys-file"],
+            ["--router-history-backend", "redis", "--router-redis-url-file"],
+            ["--router-history-backend", "postgres", "--router-postgres-db-url-file"],
+        ],
+    )
+    def test_http_parsing_reads_no_secret_file(self, file_flags):
+        """The gateway reads its secret files once, when it starts: a pipe still holds them after parsing."""
+        read_end, write_end = os.pipe()
+        os.write(write_end, b"a\n")
+        os.close(write_end)
+        secret_file = f"/dev/fd/{read_end}"
         argv = ["--backend", "vllm", "--connection-mode", "http", "--model", "/tmp/model"]
-        argv += ["--router-disable-arg-fallback", "--router-api-key-file", str(key_file)]
-        argv += ["--api-key", "a"]
-        with (
-            patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
-            patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
-        ):
-            key_file.write_text("a\n")
-            _, args, _ = parse_serve_args(argv)
-            assert args.router_api_key_file == str(key_file)
-            key_file.write_text("z\n")
-            with pytest.raises(SystemExit):
+        argv += ["--api-key", "a", *file_flags, secret_file]
+        try:
+            with (
+                patch("smg.serve._import_backend_args", side_effect=self._mock_model_arg),
+                patch("smg.serve._add_vllm_frontend_args", side_effect=self._mock_api_key_arg),
+            ):
                 parse_serve_args(argv)
+            assert os.read(read_end, 16) == b"a\n"
+        finally:
+            os.close(read_end)
 
     def test_sglang_http_ignores_vllm_api_key(self, monkeypatch):
         """VLLM_API_KEY is vLLM's; an SGLang worker does not read it."""
@@ -567,10 +597,53 @@ class TestParseServeArgs:
         with patch("smg.serve._import_backend_args", side_effect=_mock_sglang_args):
             parse_serve_args(argv)
 
-    def test_vllm_http_gateway_takes_first_usable_worker_key(self):
-        """An empty worker key entry is skipped, not taken as the gateway's key."""
-        args = argparse.Namespace(connection_mode="http", api_key=[None, "", "k2"])
-        assert RouterArgs.from_cli_args(args, use_router_prefix=True).api_key == "k2"
+    @pytest.mark.parametrize(
+        ("given", "env", "api_key", "api_key_file"),
+        [
+            # The worker keys lend the first one a client could present.
+            ({"api_key": [None, "", "k2"]}, {}, "k2", None),
+            ({"api_key": [" k1", "k1 ", "k2"]}, {}, "k2", None),
+            ({"api_key": ["k\n1", "k\u00e41", "k2"]}, {}, "k2", None),
+            ({"api_key": "k1"}, {}, "k1", None),
+            # Any source of the gateway's own replaces the borrowed key.
+            ({"api_key": ["k1"], "router_api_key": "g"}, {}, "g", None),
+            ({"api_key": ["k1"]}, {"SMG_API_KEY": "e"}, "e", None),
+            ({"api_key": ["k1"], "router_api_key_file": "/run/key"}, {}, None, "/run/key"),
+            ({"api_key": ["k1"]}, {"SMG_API_KEY_FILE": "/run/key"}, None, "/run/key"),
+        ],
+    )
+    def test_gateway_key_source(self, given, env, api_key, api_key_file, monkeypatch):
+        """The gateway's key: its own source first, else the first worker key a client can present."""
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        args = argparse.Namespace(connection_mode="http", **given)
+        router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
+        assert (router_args.api_key, router_args.api_key_file) == (api_key, api_key_file)
+
+    @pytest.mark.parametrize("worker_keys", [[" k1"], " k1", " ", ["k\n1", "k\u00e41"]])
+    def test_worker_keys_no_client_can_present_are_refused(self, worker_keys):
+        """Lending none of the worker's keys would start the gateway without authentication."""
+        args = argparse.Namespace(connection_mode="grpc", api_key=worker_keys)
+        with pytest.raises(ValueError, match="--api-key"):
+            RouterArgs.from_cli_args(args, use_router_prefix=True)
+
+    @pytest.mark.parametrize("connection_mode", ["grpc", "http"])
+    def test_sglang_unpresentable_worker_key_stops_serve(self, connection_mode, capsys):
+        """In every mode, the refusal comes before the workers launch."""
+
+        def _mock_sglang_args(backend, parser):
+            parser.add_argument("--model-path", type=str)
+            parser.add_argument("--api-key", type=str)
+
+        argv = ["--backend", "sglang", "--connection-mode", connection_mode]
+        argv += ["--model-path", "/tmp/model", "--api-key", " "]
+        with (
+            patch("smg.serve._import_backend_args", side_effect=_mock_sglang_args),
+            pytest.raises(SystemExit) as exc_info,
+        ):
+            parse_serve_args(argv)
+        assert exc_info.value.code == 2
+        assert "--api-key" in capsys.readouterr().err
 
     @staticmethod
     def _mock_model_arg(backend, parser):
@@ -600,21 +673,23 @@ class TestParseServeArgs:
             return parse_serve_args([*argv, *extra])
 
     @pytest.mark.parametrize(
-        "extra",
+        ("extra", "hint"),
         [
-            ["--ssl-keyfile", "/tmp/x.pem"],
-            ["--ssl-certfile", "/tmp/x.pem"],
-            ["--uds", "/tmp/s"],
-            ["--grpc-mode"],
+            (["--ssl-keyfile", "/tmp/x.pem"], "--router-tls-cert-path"),
+            (["--ssl-certfile", "/tmp/x.pem"], "--router-tls-cert-path"),
+            (["--uds", "/tmp/s"], "drop --uds"),
+            (["--grpc-mode"], "--connection-mode grpc"),
         ],
     )
-    def test_http_worker_off_tcp_address_is_rejected(self, extra, capsys):
+    def test_http_worker_off_tcp_address_is_rejected(self, extra, hint, capsys):
         """The launcher probes and routes HTTP workers over plain http on TCP."""
         flag = extra[0]
         with pytest.raises(SystemExit) as exc_info:
             self._parse_vllm_http(extra)
         assert exc_info.value.code == 2
-        assert flag in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert flag in err
+        assert hint in err
 
     @pytest.mark.parametrize("flag", ["--grpc-mode", "--smg-grpc-mode"])
     def test_sglang_http_worker_in_grpc_mode_is_rejected(self, flag, capsys):

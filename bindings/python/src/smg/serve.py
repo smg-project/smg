@@ -21,7 +21,7 @@ import time
 from abc import ABC, abstractmethod
 
 from smg.launch_router import launch_router
-from smg.router_args import RouterArgs, _policy_name, _read_secret_file
+from smg.router_args import RouterArgs, _policy_name
 
 logger = logging.getLogger("smg.serve")
 
@@ -794,15 +794,19 @@ def _add_vllm_args(parser: argparse.ArgumentParser) -> None:
 
 
 # Worker server options that move the server off the plain-http TCP address
-# the launcher probes and routes to.
+# the launcher probes and routes to, each with what to use instead.
+_TLS_AT_THE_GATEWAY = (
+    "for TLS, terminate it at the gateway with --router-tls-cert-path/--router-tls-key-path"
+)
+# SGLang's --grpc-mode (and its newer --smg-grpc-mode) starts the gRPC
+# servicer in place of the HTTP server; the gRPC launcher passes it itself.
+_GRPC_WORKERS = "for gRPC workers, use --connection-mode grpc"
 _HTTP_WORKER_UNREACHABLE_OPTIONS = (
-    ("--ssl-keyfile", "ssl_keyfile"),
-    ("--ssl-certfile", "ssl_certfile"),
-    ("--uds", "uds"),
-    # SGLang's --grpc-mode (and its newer --smg-grpc-mode) starts the gRPC
-    # servicer in place of the HTTP server.
-    ("--grpc-mode", "grpc_mode"),
-    ("--smg-grpc-mode", "smg_grpc_mode"),
+    ("--ssl-keyfile", "ssl_keyfile", _TLS_AT_THE_GATEWAY),
+    ("--ssl-certfile", "ssl_certfile", _TLS_AT_THE_GATEWAY),
+    ("--uds", "uds", "drop --uds; the worker listens on TCP"),
+    ("--grpc-mode", "grpc_mode", _GRPC_WORKERS),
+    ("--smg-grpc-mode", "smg_grpc_mode", _GRPC_WORKERS),
 )
 
 
@@ -813,11 +817,13 @@ def _add_vllm_frontend_args(parser: argparse.ArgumentParser) -> None:
     (0.33+), ``entrypoints.launchers`` (0.31, 0.32), ``entrypoints.openai``
     (older). Use the first module that defines it.
     """
-    for module_name in (
+    candidates = (
         "vllm.entrypoints.common.cli_args",
         "vllm.entrypoints.launchers.cli_args",
         "vllm.entrypoints.openai.cli_args",
-    ):
+    )
+    vllm_installed = False
+    for module_name in candidates:
         try:
             module = importlib.import_module(module_name)
         except ModuleNotFoundError as error:
@@ -826,14 +832,28 @@ def _add_vllm_frontend_args(parser: argparse.ArgumentParser) -> None:
             missing = error.name or ""
             if missing != module_name and not module_name.startswith(f"{missing}."):
                 raise
+            vllm_installed = vllm_installed or missing != "vllm"
             continue
+        vllm_installed = True
         frontend_args_cls = getattr(module, "FrontendArgs", None)
         if frontend_args_cls is not None:
             frontend_args_cls.add_cli_args(parser)
             return
+    # An absent vLLM is reported by _add_vllm_args. An installed one that moved
+    # the class again would otherwise refuse its frontend flags without a word.
+    if vllm_installed:
+        logger.warning(
+            "vLLM's FrontendArgs is in none of %s; its frontend flags are not accepted",
+            ", ".join(candidates),
+        )
 
 
-def _check_http_worker_keys(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+def _check_http_worker_keys(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    gateway_key: str | None,
+    gateway_key_file: str | None,
+) -> None:
     """Refuse a gateway key the HTTP workers would reject, or none at all.
 
     The gateway sends its own key to the workers. When the worker requires
@@ -842,15 +862,13 @@ def _check_http_worker_keys(parser: argparse.ArgumentParser, args: argparse.Name
     the worker's ``/v1/models`` at registration gets 401 too, and the model
     registers as unknown (``crates/worker/src/workflow/metadata.rs``).
 
-    Both sides are resolved from every source: the worker's from ``--api-key``
-    (empty entries dropped) else ``VLLM_API_KEY``; the gateway's as
-    ``RouterArgs`` resolves it (flag, fallback, ``SMG_API_KEY``, key file).
-
-    The worker side follows the worker's own rule: vLLM takes the ``--api-key``
+    The worker's keys come from ``--api-key`` (empty entries dropped) else
+    ``VLLM_API_KEY``, by the worker's own rule: vLLM takes the ``--api-key``
     list when one is given, even one with no usable entry, and reads
     ``VLLM_API_KEY`` only when none is; other backends read no such variable.
-    The key file stays the gateway's source (it reloads it on rotation); this
-    checks the key it holds now.
+    The gateway's key is the one ``RouterArgs.shared_api_key`` resolves. The
+    gateway reads a key file only when it starts, after the workers, so a key
+    file is refused here: the key it holds cannot be compared.
     """
     worker_keys = getattr(args, "api_key", None)
     if isinstance(worker_keys, str):
@@ -858,20 +876,11 @@ def _check_http_worker_keys(parser: argparse.ArgumentParser, args: argparse.Name
     if not worker_keys and args.backend == "vllm":
         worker_keys = [os.environ.get("VLLM_API_KEY")]
     worker_keys = [key for key in worker_keys or [] if key]
-    if not worker_keys:
-        return
-    try:
-        router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
-        gateway_key = router_args.api_key
-        if gateway_key is None and router_args.api_key_file is not None:
-            gateway_key = _read_secret_file(router_args.api_key_file, "--router-api-key-file")
-    except ValueError as error:
-        parser.error(str(error))
-    if gateway_key is None or gateway_key not in worker_keys:
+    if worker_keys and (gateway_key_file is not None or gateway_key not in worker_keys):
         parser.error(
             "the workers require an API key (--api-key or VLLM_API_KEY): give the gateway"
-            " one of them (--router-api-key, SMG_API_KEY or its key file); the gateway"
-            " sends it to the workers"
+            " one of them by --router-api-key or SMG_API_KEY; the gateway sends it to the"
+            " workers, and reads a key file only after they start, too late to check"
         )
 
 
@@ -1146,23 +1155,31 @@ def parse_serve_args(
     else:
         args = parser.parse_args(argv)
 
+    # The gateway's key resolves here in every mode, so a refusal comes before
+    # any worker launches.
+    try:
+        gateway_key, gateway_key_file = RouterArgs.shared_api_key(args, use_router_prefix=True)
+    except ValueError as error:
+        parser.error(str(error))
+
     # The launcher reaches HTTP workers over plain http on TCP
     # (--worker-host/--worker-base-port) for the health check and the worker
     # URL. A worker option that moves its server off that address would leave
     # it unreachable, or be dropped from the command without notice.
     if serve_router_args.connection_mode == "http":
         unreachable = [
-            flag
-            for flag, dest in _HTTP_WORKER_UNREACHABLE_OPTIONS
+            (flag, hint)
+            for flag, dest, hint in _HTTP_WORKER_UNREACHABLE_OPTIONS
             if getattr(args, dest, None) not in (None, "", False)
         ]
         if unreachable:
+            flags = ", ".join(flag for flag, _ in unreachable)
+            hints = "; ".join(dict.fromkeys(hint for _, hint in unreachable))
             parser.error(
-                f"{', '.join(unreachable)}: smg serve reaches HTTP workers over plain http"
-                " on TCP at --worker-host/--worker-base-port; for TLS, terminate it at the gateway"
-                " with --router-tls-cert-path/--router-tls-key-path"
+                f"{flags}: smg serve reaches HTTP workers over plain http on TCP at"
+                f" --worker-host/--worker-base-port; {hints}"
             )
-        _check_http_worker_keys(parser, args)
+        _check_http_worker_keys(parser, args, gateway_key, gateway_key_file)
 
     return backend, args, backend_args
 
