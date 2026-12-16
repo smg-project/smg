@@ -948,6 +948,54 @@ class TestVllmWorkerLauncher:
         else:
             assert launcher.gpu_env(args, 0, env).get("VLLM_MAX_STOP_TOKEN_IDS") == cap
 
+    @pytest.mark.parametrize(
+        ("engine_has_flag", "wire_dtype", "operator_args", "passed", "warned"),
+        [
+            (True, None, [], "--no-mm-device-do-normalize", False),
+            (True, "float32", [], "--no-mm-device-do-normalize", False),
+            (True, "uint8", [], "--mm-device-do-normalize", False),
+            (True, " U8 ", [], "--mm-device-do-normalize", False),
+            (True, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
+            (True, None, ["--mm-device-do-normalize"], "--no-mm-device-do-normalize", True),
+            (True, "uint8", ["--no-mm-device-do-normalize"], "--mm-device-do-normalize", True),
+            (False, None, [], None, False),
+            (False, None, ["--no-mm-device-do-normalize"], "--no-mm-device-do-normalize", False),
+            (False, "float32", [], None, False),
+            (False, "uint8", [], ValueError, False),
+            (False, "u8", ["--mm-device-do-normalize"], ValueError, False),
+            (None, None, [], None, False),
+            (None, "uint8", [], ValueError, False),
+        ],
+    )
+    def test_a_zmq_engine_normalizes_pixels_on_device_exactly_when_the_gateway_sends_raw_bytes(
+        self, monkeypatch, caplog, engine_has_flag, wire_dtype, operator_args, passed, warned
+    ):
+        """`engine_has_flag` None: vLLM cannot be imported. ValueError: the launch is refused."""
+        import logging
+        import sys
+        import types
+
+        fields = {"mm_device_do_normalize": None} if engine_has_flag else {}
+        engine_args = types.SimpleNamespace(EngineArgs=type("EngineArgs", (), fields))
+        monkeypatch.setitem(
+            sys.modules, "vllm.engine.arg_utils", None if engine_has_flag is None else engine_args
+        )
+        if wire_dtype is None:
+            monkeypatch.delenv("SMG_VLLM_ENCODER_INPUT_DTYPE", raising=False)
+        else:
+            monkeypatch.setenv("SMG_VLLM_ENCODER_INPUT_DTYPE", wire_dtype)
+        args = argparse.Namespace(model="/tmp/model", connection_mode="zmq")
+        backend_args = [*operator_args, "--max-model-len", "2048"]
+        if passed is ValueError:
+            with pytest.raises(ValueError, match="SMG_VLLM_ENCODER_INPUT_DTYPE"):
+                VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+            return
+        with caplog.at_level(logging.WARNING, logger="smg.serve"):
+            cmd = VllmWorkerLauncher().build_command(args, backend_args, "127.0.0.1", 31000)
+        assert [arg for arg in cmd if "device-do-normalize" in arg] == ([passed] if passed else [])
+        assert cmd[cmd.index("--max-model-len") + 1] == "2048"
+        assert ("Dropping" in caplog.text) == warned
+
     def test_build_zmq_command_defaults_to_single_engine(self):
         launcher = VllmWorkerLauncher()
         args = argparse.Namespace(model="/tmp/model", connection_mode="zmq")
