@@ -1,7 +1,7 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -560,9 +560,6 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
-/// Stops at the first bundle the `--chat-renderer` choice refuses and hands
-/// the refusal back typed: the model's other workers serve its checkpoint
-/// too, and no other fetch mends a configuration error.
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
     tokenizer_id: &str,
@@ -577,57 +574,103 @@ async fn fetch_tokenizer_from_worker(
         ));
     }
 
+    first_installed(
+        model_id,
+        workers,
+        |worker| {
+            format!(
+                "worker {} (runtime: {})",
+                worker.redacted_url(),
+                worker.metadata().spec.runtime_type
+            )
+        },
+        |worker| async move {
+            info!(
+                "Fetching tokenizer from worker: {} (runtime: {})",
+                worker.redacted_url(),
+                worker.metadata().spec.runtime_type
+            );
+            let bundle = fetch_bundle(worker.as_ref())
+                .await
+                .map_err(WorkerFailure::Fetch)?;
+            install_bundle(
+                app_context,
+                tokenizer_id,
+                model_id,
+                bundle,
+                chat_template_path,
+            )
+            .await
+            .map_err(WorkerFailure::Install)
+        },
+    )
+    .await
+}
+
+/// Why a worker handed over no tokenizer: its bundle was not fetched (the
+/// message names the worker), or it did not install.
+enum WorkerFailure {
+    Fetch(String),
+    Install(anyhow::Error),
+}
+
+/// The tokenizer of the first of `workers` whose bundle installs, each tried
+/// in turn by `install` and named by `name` in the failures. A bundle the
+/// `--chat-renderer` choice refuses does not stop the others: a worker
+/// exports the files it holds, so another's bundle may carry what this one's
+/// lacks (a chat template, under `template`). When every worker's bundle is
+/// refused, the first refusal is the error, typed, so the step does not
+/// retry it; otherwise the first failure, which the step retries, as a
+/// retry may reach a worker that failed for another reason.
+async fn first_installed<W, F, Fut>(
+    model_id: &str,
+    workers: Vec<W>,
+    name: impl Fn(&W) -> String,
+    mut install: F,
+) -> anyhow::Result<Arc<dyn Tokenizer>>
+where
+    F: FnMut(W) -> Fut,
+    Fut: Future<Output = Result<Arc<dyn Tokenizer>, WorkerFailure>>,
+{
+    let worker_count = workers.len();
     // A failed job retains its error. Keep just the first failure to bound its size.
     // For bundle installation errors, warn only on the first per fetch for the same reason.
     let mut first_failure: Option<String> = None;
+    let mut refused: Option<anyhow::Error> = None;
+    let mut every_one_refused = true;
     let mut load_warned = false;
-    let mut keep_first = |failure: String| {
+    for worker in workers {
+        let named = name(&worker);
+        let failure = match install(worker).await {
+            Ok(tokenizer) => return Ok(tokenizer),
+            Err(WorkerFailure::Fetch(failure)) => {
+                every_one_refused = false;
+                failure
+            }
+            Err(WorkerFailure::Install(error)) => {
+                let failure = format!("{named} {error}");
+                if !load_warned {
+                    load_warned = true;
+                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
+                }
+                if !error.is::<ChatRendererRefused>() {
+                    every_one_refused = false;
+                } else if refused.is_none() {
+                    refused = Some(error);
+                }
+                failure
+            }
+        };
         if first_failure.is_none() {
             first_failure = Some(failure);
         } else {
             debug!("Tokenizer fetch for model '{model_id}' failed on a further worker: {failure}");
         }
-    };
-    let worker_count = workers.len();
-
-    for worker in workers {
-        let runtime = worker.metadata().spec.runtime_type;
-        info!(
-            "Fetching tokenizer from worker: {} (runtime: {})",
-            worker.redacted_url(),
-            runtime
-        );
-
-        let bundle = match fetch_bundle(worker.as_ref()).await {
-            Ok(bundle) => bundle,
-            Err(failure) => {
-                keep_first(failure);
-                continue;
-            }
-        };
-
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok(tokenizer),
-            Err(refused) if refused.is::<ChatRendererRefused>() => return Err(refused),
-            Err(e) => {
-                let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
-                    load_warned = true;
-                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
-                }
-                keep_first(failure);
-            }
-        };
     }
 
+    if let Some(refused) = refused.filter(|_| every_one_refused) {
+        return Err(refused);
+    }
     let first_failure = first_failure.unwrap_or_default();
     Err(anyhow::anyhow!(
         "Failed to fetch tokenizer for model '{model_id}' from {worker_count} ready or pending gRPC worker(s), first failure: {first_failure}"
