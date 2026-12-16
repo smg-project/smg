@@ -5858,18 +5858,26 @@ impl ChatTemplateState {
     /// object fails to render and the string renders, so a template that
     /// takes the object (`tojson`, indexing, an `is string` branch) and one
     /// that renders neither keep the parsed form the gateway hands every
-    /// template today. The call is rendered with each content its turn may
-    /// reach the template with, in turn ([`call_contents`]), and the first
-    /// under which either form renders decides: a call without content first,
-    /// as the gateway hands a tool-call-only turn. A template that refuses
-    /// that shape answers by the next, and one that renders it keeps its
-    /// answer, so a template that writes the two forms in two branches never
-    /// has a call without content written in the other branch's form.
+    /// template today.
+    ///
+    /// The call is rendered with each content its turn may reach the template
+    /// with, in turn ([`call_contents`]), a call without content first, as
+    /// the gateway hands a tool-call-only turn. The first content whose
+    /// branch writes the arguments decides: one form renders and the other
+    /// does not, or both render to different text. A content the template
+    /// refuses, or whose branch writes both forms alike (it never writes the
+    /// arguments, or writes either form as it comes), leaves the answer to
+    /// the next. So a template that writes the two forms in two branches
+    /// never has a call without content written in the other branch's form,
+    /// and one that writes the arguments only beside text answers by that
+    /// branch. One instant serves every render, so a template that writes
+    /// the time renders both forms alike where it writes no arguments.
     fn writes_tool_call_arguments_as_text(&self) -> bool {
         if self.env.is_none() {
             return false;
         }
-        let renders = |content: &serde_json::Value, arguments: serde_json::Value| {
+        let now = render_instant();
+        let render = |content: &serde_json::Value, arguments: serde_json::Value| {
             let messages = [
                 serde_json::json!({"role": "user", "content": "probe"}),
                 serde_json::json!({
@@ -5883,13 +5891,20 @@ impl ChatTemplateState {
                 }),
                 serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "probe"}),
             ];
-            self.apply(&messages, ChatTemplateParams::default()).is_ok()
+            let params = ChatTemplateParams {
+                now: Some(now),
+                ..Default::default()
+            };
+            self.apply(&messages, params).ok()
         };
         for content in call_contents(self.content_format, "probe") {
-            let text = renders(&content, serde_json::json!("{\"probe\": 1}"));
-            let object = renders(&content, serde_json::json!({"probe": 1}));
-            if text || object {
-                return text && !object;
+            match (
+                render(&content, serde_json::json!("{\"probe\": 1}")),
+                render(&content, serde_json::json!({"probe": 1})),
+            ) {
+                (None, None) => {}
+                (Some(text), Some(object)) if text == object => {}
+                (text, object) => return text.is_some() && object.is_none(),
             }
         }
         false

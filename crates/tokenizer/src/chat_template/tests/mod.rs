@@ -131,6 +131,41 @@ fn a_call_without_content_decides_the_arguments_of_a_template_with_a_branch_per_
     }
 }
 
+/// A call turn whose branch writes both argument forms alike leaves the
+/// answer to the next shape: a branch that writes no arguments, or takes
+/// either form as it comes (an `is string` test). A template that writes
+/// the arguments only beside text, and concatenates them there, takes them
+/// as text; one whose every branch writes both forms alike keeps the object.
+#[test]
+fn a_call_turn_that_writes_both_argument_forms_alike_leaves_the_answer_to_the_next() {
+    let concatenates =
+        "{% for c in m.tool_calls %}{{ 'args=' + c.function.arguments }}{% endfor %}";
+    let as_it_comes = "{% for c in m.tool_calls %}{% if c.function.arguments is string %}\
+                       {{ c.function.arguments }}{% else %}{{ c.function.arguments | tojson }}\
+                       {% endif %}{% endfor %}";
+    let template = "{% for m in messages %}{% if m.tool_calls %}\
+                    {% if m.content %}BESIDE_TEXT{% else %}WITHOUT_CONTENT{% endif %}\
+                    {% else %}BODY{% endif %}{% endfor %}";
+    for body in [
+        "{{ m.content }}",
+        "{% for part in m.content %}{{ part.text }}{% endfor %}",
+    ] {
+        for (beside_text, without_content, raw) in [
+            (concatenates, "", true),
+            (concatenates, as_it_comes, true),
+            (as_it_comes, "", false),
+            ("", "", false),
+        ] {
+            let template = template
+                .replace("BESIDE_TEXT", beside_text)
+                .replace("WITHOUT_CONTENT", without_content)
+                .replace("BODY", body);
+            let state = ChatTemplateState::new(Some(template.clone())).unwrap();
+            assert_eq!(state.raw_tool_call_arguments(), raw, "{template}");
+        }
+    }
+}
+
 /// A render without a template says what the model lacks and that no request
 /// can supply it: a render call carries no template of its own. The failure is
 /// not the template's refusal, so a caller does not read it as its input's.
