@@ -1654,6 +1654,18 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         "{text}"
     );
 
+    // Without tools, V4.1's block goes on a system message at the very
+    // start, an empty one put first, even where the conversation holds a
+    // system message further on: DeepSeek's API's prompt.
+    assert_eq!(
+        render(&v41, &later_system, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜System｜>SYS2 json\
+             <｜User｜>USR3 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
     // Nothing is written for V4's JSON object or for V3.2.
     assert_eq!(
         render(&v4, &user, None, Some(json_object.clone()), off),

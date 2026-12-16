@@ -749,31 +749,42 @@ pub(crate) fn render_messages(
     // as a system turn only once its marks (in a key or a value) are stripped
     // stands ahead of it. The request's response format goes on the same
     // message, as the message's own `response_format`, which the turn writes
-    // after the tools (DeepSeek's API writes it there); system turns survive
-    // the thinking drop, so it stays with them.
+    // after the tools (DeepSeek's API writes it there); without tools it goes
+    // on a system message at the very start, an empty one put first when the
+    // conversation does not open with one (DeepSeek's API's rule). System
+    // turns survive the thinking drop, so it stays with them.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
     let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
-    if request_tools.is_some() || request_response_format.is_some() {
-        let carrier_index = match messages.iter().position(|m| text(m, "role") == "system") {
-            Some(index) => {
-                carrier_rank = marks::without_marks(&messages[..index])
-                    .iter()
-                    .filter(|m| text(m, "role") == "system")
-                    .count();
-                index
-            }
-            None => {
-                messages.insert(0, json!({ "role": "system", "content": "" }));
-                0
-            }
-        };
-        if let (Some(format), Some(carrier)) = (
-            request_response_format,
-            messages[carrier_index].as_object_mut(),
-        ) {
-            carrier.insert("response_format".into(), format);
+    let carrier_index = if request_tools.is_some() {
+        Some(
+            match messages.iter().position(|m| text(m, "role") == "system") {
+                Some(index) => {
+                    carrier_rank = marks::without_marks(&messages[..index])
+                        .iter()
+                        .filter(|m| text(m, "role") == "system")
+                        .count();
+                    index
+                }
+                None => {
+                    messages.insert(0, json!({ "role": "system", "content": "" }));
+                    0
+                }
+            },
+        )
+    } else if request_response_format.is_some() {
+        if messages.first().is_none_or(|m| text(m, "role") != "system") {
+            messages.insert(0, json!({ "role": "system", "content": "" }));
         }
+        Some(0)
+    } else {
+        None
+    };
+    if let (Some(format), Some(carrier)) = (
+        request_response_format,
+        carrier_index.and_then(|index| messages[index].as_object_mut()),
+    ) {
+        carrier.insert("response_format".into(), format);
     }
     let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a

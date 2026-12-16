@@ -427,7 +427,7 @@ pub fn encode_messages(
 /// lose any mark a client wrote into them first.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
-    reason = "the same signature as `encode_messages`"
+    reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
     messages: Cow<'_, [Value]>,
