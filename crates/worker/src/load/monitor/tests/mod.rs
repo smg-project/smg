@@ -4832,6 +4832,7 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
     );
 }
 
+/// Publish a poll that started at `asked`, including any racing pushes.
 fn polled_at(
     monitor: &WorkerMonitor,
     worker: &Arc<dyn Worker>,
@@ -4849,6 +4850,7 @@ fn polled_at(
     ));
 }
 
+/// Create a ready worker with an optional declared rank count.
 fn grpc_worker(url: &str, dp_size: Option<usize>) -> Arc<dyn Worker> {
     let mut builder = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
@@ -4863,6 +4865,7 @@ fn grpc_worker(url: &str, dp_size: Option<usize>) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
+/// Read the report exposed to routing after a poll or a push flush.
 fn published_report(monitor: &WorkerMonitor, url: &str) -> WorkerLoadResponse {
     monitor
         .load_state
@@ -4872,6 +4875,7 @@ fn published_report(monitor: &WorkerMonitor, url: &str) -> WorkerLoadResponse {
         .clone()
 }
 
+/// Build a poll from rank IDs, token capacities and the wire width.
 fn poll_response(ranks: &[(i32, i32)], dp_rank_count: i32, unverified: bool) -> WorkerLoadResponse {
     WorkerLoadResponse {
         loads: ranks
@@ -5799,8 +5803,7 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
     assert_eq!(stale_ph_rep.verified_dp_rank_count(), None);
 
     // 12. Legacy push racing a profiled 1/1 shrink after verified 2/2 must
-    // retire its pre-poll inherited floor so scale-down verifies cleanly,
-    // while a post-poll explicit Some(2) + legacy push still blocks shrink.
+    // retire its pre-poll inherited floor so scale-down verifies cleanly.
     let w_shrink = grpc_worker("grpc://legacy-racing-shrink:9000", None);
     registry.register(Arc::clone(&w_shrink)).unwrap();
     let tsh0 = Instant::now();
@@ -5843,4 +5846,132 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
         Some(1),
         "subsequent legacy pushes must remain verified 1/1 after authoritative shrink"
     );
+}
+
+/// An omitted legacy row sampled before a membership change needs a new reading.
+#[tokio::test]
+async fn rank_width_rejects_omitted_legacy_rows_across_a_swap() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://legacy-swap:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    monitor.apply_polled_load(
+        w.url(),
+        &poll_response(&[(0, 1000), (1, 1000)], 2, false),
+        t,
+    );
+    let asked = t + Duration::from_secs(1);
+    monitor.apply_pushed_load(&w, 1, &pushed(1), asked + PUSHED_ONE_WAY_MARGIN / 2);
+    polled_at(&monitor, &w, asked, poll_response(&[(0, 1000)], 1, true));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), asked + Duration::from_secs(1));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        None
+    );
+}
+
+/// Both an attested contradiction and an untrusted fallback can imply two ranks.
+#[tokio::test]
+async fn rank_width_fresh_pushes_retire_a_union_floor() {
+    for unverified in [true, false] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://union-floor:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        monitor.apply_pushed_load(&w, 1, &pushed(0).dp_rank_count(0), t);
+        monitor.flush_pushed();
+        let asked = t + Duration::from_secs(1);
+        monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0)], 1, unverified), asked);
+        for (delay, expected) in [(1, None), (3, Some(1))] {
+            monitor.apply_pushed_load(
+                &w,
+                1,
+                &pushed(1).dp_rank_count(1),
+                asked + PUSHED_ONE_WAY_MARGIN * delay,
+            );
+            monitor.flush_pushed();
+            assert_eq!(
+                published_report(&monitor, w.url()).verified_dp_rank_count(),
+                expected,
+                "unverified={unverified}, delay={delay}"
+            );
+        }
+    }
+}
+
+/// A legacy push inherits a positive width even if that width arrived out of order.
+#[tokio::test]
+async fn rank_width_keeps_explicit_evidence_after_poll_start() {
+    for reordered in [false, true] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://racing-width:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let asked = Instant::now();
+        let at = |ms| asked + Duration::from_millis(ms) + PUSHED_ONE_WAY_MARGIN;
+        if reordered {
+            monitor.apply_pushed_load(&w, 0, &pushed(0).dp_rank_count(0), at(40));
+        }
+        let explicit = PushedRecord {
+            age: Duration::from_millis(20),
+            ..pushed(1).dp_rank_count(2)
+        };
+        monitor.apply_pushed_load(&w, 0, &explicit, at(50));
+        monitor.apply_pushed_load(&w, 0, &pushed(1), at(60));
+        polled_at(&monitor, &w, asked, poll_response(&[(0, 1000)], 1, false));
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.dp_rank_count, 2, "reordered={reordered}");
+        assert_eq!(report.verified_dp_rank_count(), None);
+    }
+}
+
+/// An idle poll-only rank remains unresolved across identical fallback polls.
+#[tokio::test]
+async fn rank_width_repeated_fallback_waits_for_poll_only_activity() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://poll-only-placeholder:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    monitor.apply_pushed_load(&w, 0, &pushed(0).dp_rank_count(0), t);
+    monitor.flush_pushed();
+    let mut poll = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    poll.loads[0].num_running_reqs = 1;
+    for i in 1..=3 {
+        poll.loads[1].num_running_reqs = i32::from(i == 3);
+        polled_at(&monitor, &w, t + Duration::from_secs(i), poll.clone());
+        assert_eq!(
+            published_report(&monitor, w.url()).lists_every_rank(),
+            i == 3,
+            "poll {i}"
+        );
+    }
+}
+
+/// Legacy servicers can shrink a profiled set without certifying its width.
+#[tokio::test]
+async fn rank_width_profiled_legacy_polls_shrink_before_and_after_pushes() {
+    for pushing in [false, true] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://legacy-scale-down:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        if pushing {
+            for rank in 0..4 {
+                monitor.apply_pushed_load(&w, rank, &pushed(1), t);
+            }
+            monitor.flush_pushed();
+        }
+        let rows = [(0, 1000), (1, 1000), (2, 1000), (3, 1000)];
+        for (i, width) in [(1, 4), (2, 2)] {
+            let mut poll = poll_response(&rows[..width], width as i32, true);
+            for row in &mut poll.loads {
+                row.num_running_reqs = 1;
+            }
+            polled_at(&monitor, &w, t + Duration::from_secs(i), poll);
+            let report = published_report(&monitor, w.url());
+            assert_eq!(report.dp_rank_count, width as i32, "pushing={pushing}");
+            assert!(report.lists_every_rank());
+            assert_eq!(report.verified_dp_rank_count(), None);
+        }
+    }
 }
