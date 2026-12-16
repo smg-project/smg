@@ -5594,6 +5594,12 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     )
 }
 
+/// Whether [`resize_bicubic_torch_aa_squared`] serves a `w` x `h` RGB image at
+/// `out` x `out`.
+pub(crate) fn squared_resize_serves(w: u32, h: u32, out: u32) -> bool {
+    cfg!(target_arch = "x86_64") && w != h && w.max(h) != out && out != 0 && w.min(h) != 0
+}
+
 /// [`expand_to_square`] of an RGB image followed by [`resize_bicubic_torch_aa`]
 /// to `out` x `out`, with the square never built. The width pass reads a row
 /// alone, so the padding above and below a wide image is one resampled row of
@@ -5607,11 +5613,11 @@ pub(crate) fn resize_bicubic_torch_aa_squared(
     background: Rgb<u8>,
     out: u32,
 ) -> Option<RgbImage> {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-    let (side, size) = (w.max(h), out as usize);
-    if !cfg!(target_arch = "x86_64") || w == h || side == size || size == 0 || w.min(h) == 0 {
+    if !squared_resize_serves(rgb.width(), rgb.height(), out) {
         return None;
     }
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (side, size) = (w.max(h), out as usize);
     // Both axes go from `side` to `out`: one kernel serves the two passes.
     let kernel = &FixedKernel::new(
         side,
@@ -9002,6 +9008,55 @@ mod tests {
                 );
             } else {
                 assert!(squared.is_none(), "{w}x{h}");
+            }
+        }
+    }
+
+    /// [`squared_resize_serves`] matches [`resize_bicubic_torch_aa_squared`]'s
+    /// `Option` outcome on zero-sized, square, wide, tall, and
+    /// longer-side-equal-to-`out` inputs across both x86-64 and portable
+    /// targets.
+    #[test]
+    fn squared_resize_serves_matches_squared_resize_outcome() {
+        // Pin every clause of `squared_resize_serves` individually so dropping
+        // any single condition fails even when `resize_bicubic_torch_aa_squared`
+        // shares the same predicate.
+        assert!(
+            !squared_resize_serves(4, 4, 8),
+            "square image is not served"
+        );
+        assert!(
+            !squared_resize_serves(8, 4, 8),
+            "wide image whose longer side equals out is not served"
+        );
+        assert!(
+            !squared_resize_serves(4, 8, 8),
+            "tall image whose longer side equals out is not served"
+        );
+        assert!(!squared_resize_serves(0, 4, 8), "zero width is not served");
+        assert!(!squared_resize_serves(4, 0, 8), "zero height is not served");
+        assert!(!squared_resize_serves(4, 8, 0), "zero out is not served");
+        assert_eq!(
+            squared_resize_serves(4, 6, 8),
+            cfg!(target_arch = "x86_64"),
+            "tall non-square positive image is served on x86-64 only"
+        );
+        assert_eq!(
+            squared_resize_serves(6, 4, 8),
+            cfg!(target_arch = "x86_64"),
+            "wide non-square positive image is served on x86-64 only"
+        );
+
+        let background = Rgb([122, 116, 104]);
+        let dims = [0u32, 1, 2, 3, 4, 7, 8];
+        for &w in &dims {
+            for &h in &dims {
+                let rgb = RgbImage::new(w, h);
+                for &out in &dims {
+                    let served = squared_resize_serves(w, h, out);
+                    let actual = resize_bicubic_torch_aa_squared(&rgb, background, out).is_some();
+                    assert_eq!(actual, served, "{w}x{h} -> {out}x{out}");
+                }
             }
         }
     }

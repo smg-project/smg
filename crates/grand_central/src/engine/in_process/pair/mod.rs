@@ -1384,16 +1384,35 @@ impl<'a> PairLists<'a> {
             // copied again ([`PoolRecords::write_kept`]). The held
             // prefill's one row and a decode's rows that are written over
             // below stand for no later decision.
+            //
+            // A list written whole says its key for its side's turn
+            // ([`PoolRecords::say_whole_side`]), under a document that turns
+            // a set.
+            let turns = spec.engine().turns_a_set();
             let (prefills, prefill_facts) = match held {
                 Some(held) => held_prefill(prefill_records, workers, &live, held, prefills.taken()),
-                None => prefill_records.write_kept(workers, &live, prefills),
+                None => {
+                    let written = prefill_records.write_kept(workers, &live, prefills);
+                    if turns {
+                        let scratch = &mut buffers.scratch;
+                        prefill_records.say_whole_side(PairSide::Prefill, written.0, scratch);
+                    }
+                    written
+                }
             };
             let counted = held
                 .filter(|_| cx.counted_on_decode)
                 .and_then(|held| held.pair);
             let (decodes, decode_facts) = match counted {
                 Some(_) => decode_records.write(decode_workers, &decode_live, decodes.taken()),
-                None => decode_records.write_kept(decode_workers, &decode_live, decodes),
+                None => {
+                    let written = decode_records.write_kept(decode_workers, &decode_live, decodes);
+                    if turns {
+                        let scratch = &mut buffers.scratch;
+                        decode_records.say_whole_side(PairSide::Decode, written.0, scratch);
+                    }
+                    written
+                }
             };
             // A host that counts the request on its first decode
             // ([`Constraints::counted_on_decode`]) is answered over that
@@ -1764,6 +1783,7 @@ impl<'a> PairLists<'a> {
         // copied out of the thread's cell twice.
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {
+                buffers.scratch.no_whole_sides();
                 decide(&mut buffers, room);
                 // The word that a decision's picks take no turn of a list
                 // is this decision's alone ([`Turnless`]), and goes back
