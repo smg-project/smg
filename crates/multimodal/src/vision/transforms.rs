@@ -13330,8 +13330,9 @@ mod tests {
         out
     }
 
-    /// Direct parity of the height pass (`HeightPass::rows`, exercising
-    /// `avx2::v_band` on AVX2 hosts: `v_row_const::<WHOLE, 1..=4>`,
+    /// Direct parity of the height pass (`HeightPass::new()` and, when AVX2 is
+    /// detected, explicit `HeightPass::Avx2` so AVX-512 hosts still test
+    /// `avx2::v_band`: `v_band_narrow`, `v_row_const::<WHOLE, 1..=4>`,
     /// `v_two_rows_4tap_same`, `v_row_general::<WHOLE>`, and `v_row_tail`)
     /// against the `i64` reference across every filter, quantization, tap count
     /// from 1 through 160+ (upscales, 1:1, downscales 1.01:1 to 40:1, odd and
@@ -13339,7 +13340,11 @@ mod tests {
     /// 1..=65 and 1025 bytes, 1/3/4 channels, whole and split bands.
     #[test]
     fn height_pass_equals_the_i64_reference_across_every_shape_and_band() {
-        let pass = HeightPass::new();
+        let mut passes = vec![HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
         let pattern = |len: usize, seed: usize| -> Vec<u8> {
             (0..len)
                 .map(|i| ((i.wrapping_mul(37).wrapping_add(seed * 13 + 7)) ^ (i >> 3)) as u8)
@@ -13382,12 +13387,14 @@ mod tests {
                     for &row_len in &widths {
                         let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
                         let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
-                        let mut got = vec![0xA5_u8; out_h * row_len];
-                        pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
-                        assert_eq!(
-                            got, expected,
-                            "whole band mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
-                        );
+                        for &pass in &passes {
+                            let mut got = vec![0xA5_u8; out_h * row_len];
+                            pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                            assert_eq!(
+                                got, expected,
+                                "whole band mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                            );
+                        }
                     }
                 }
             }
@@ -13413,12 +13420,14 @@ mod tests {
                             let expected = reference_v_band_i64(
                                 src_band, first_row, &kernel, row_len, y0, band_rows,
                             );
-                            let mut got = vec![0x5A_u8; band_rows * row_len];
-                            pass.rows(src_band, first_row, &kernel, row_len, y0, &mut got);
-                            assert_eq!(
-                                got, expected,
-                                "split band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
-                            );
+                            for &pass in &passes {
+                                let mut got = vec![0x5A_u8; band_rows * row_len];
+                                pass.rows(src_band, first_row, &kernel, row_len, y0, &mut got);
+                                assert_eq!(
+                                    got, expected,
+                                    "split band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                                );
+                            }
                             y0 += band_rows;
                         }
                     }
@@ -13456,10 +13465,15 @@ mod tests {
 
     /// Every narrow row length from 1 to 70 bytes matches the `i64` reference
     /// across tap-pair counts 1, 2, 3, 4, 5, 6, and 8, whole and split taps,
-    /// one row, many rows, and a one-row band.
+    /// one row, many rows, and a one-row band, exercising both host dispatch
+    /// and explicit `HeightPass::Avx2` when AVX2 is detected.
     #[test]
     fn height_pass_narrow_rows_1_to_70_bytes_equal_the_i64_reference() {
-        let pass = HeightPass::new();
+        let mut passes = vec![HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
         let pattern = |len: usize, seed: usize| -> Vec<u8> {
             (0..len)
                 .map(|i| ((i.wrapping_mul(41).wrapping_add(seed * 19 + 3)) ^ (i >> 2)) as u8)
@@ -13483,33 +13497,75 @@ mod tests {
                 for row_len in 1..=70_usize {
                     let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
                     let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
-                    let mut got = vec![0xA5_u8; out_h * row_len];
-                    pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
-                    assert_eq!(
-                        got, expected,
-                        "narrow mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
-                    );
-                    // One-row band at a non-zero output row (`y0 > 0`, `first_row > 0`).
-                    if out_h > 1 {
-                        let y0 = out_h / 2;
-                        let (first_row, n) = kernel.bounds[y0];
-                        let sub = &src[first_row * row_len..(first_row + n) * row_len];
-                        let expected_one =
-                            reference_v_band_i64(sub, first_row, &kernel, row_len, y0, 1);
-                        let mut got_one = vec![0x5A_u8; row_len];
-                        pass.rows(sub, first_row, &kernel, row_len, y0, &mut got_one);
+                    for &pass in &passes {
+                        let mut got = vec![0xA5_u8; out_h * row_len];
+                        pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
                         assert_eq!(
-                            got_one, expected_one,
-                            "1-row band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                            got, expected,
+                            "narrow mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
                         );
+                        // One-row band at a non-zero output row (`y0 > 0`, `first_row > 0`).
+                        if out_h > 1 {
+                            let y0 = out_h / 2;
+                            let (first_row, n) = kernel.bounds[y0];
+                            let sub = &src[first_row * row_len..(first_row + n) * row_len];
+                            let expected_one =
+                                reference_v_band_i64(sub, first_row, &kernel, row_len, y0, 1);
+                            let mut got_one = vec![0x5A_u8; row_len];
+                            pass.rows(sub, first_row, &kernel, row_len, y0, &mut got_one);
+                            assert_eq!(
+                                got_one, expected_one,
+                                "1-row band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                            );
+                        }
                     }
                 }
             }
         }
     }
 
-    /// Pool reuse after a 4K frame (stale non-zero pooled bytes) and concurrent
-    /// 8- and 32-thread execution of the height pass produce identical bytes.
+    /// Zero-height / zero-tap windows (such as 22x0 -> 22x1 RGB through the
+    /// Pillow resize entries and `HeightPass::Avx2` directly) overwrite every
+    /// destination byte with `kernel.clip8(kernel.half())`, leaving no stale
+    /// marker bytes behind.
+    #[test]
+    fn height_pass_zero_tap_window_writes_every_byte_like_reference() {
+        let empty = DynamicImage::new_rgb8(22, 0);
+        let mut out = vec![0xA5_u8; 22 * 3];
+        resize_bilinear_pil_pooled_into(&empty, 22, 1, &mut out);
+        assert_eq!(out, vec![0_u8; 66]);
+        assert_eq!(
+            resize_bilinear_pil(&empty, 22, 1).into_bytes(),
+            vec![0_u8; 66]
+        );
+        assert_eq!(
+            resize_bicubic_pil(&empty, 22, 1).into_bytes(),
+            vec![0_u8; 66]
+        );
+        assert_eq!(
+            resize_lanczos_pil(&empty, 22, 1).into_bytes(),
+            vec![0_u8; 66]
+        );
+
+        let mut passes = vec![HeightPass::Portable, HeightPass::new()];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            passes.push(HeightPass::Avx2);
+        }
+        for quant in [KernelQuantization::Pillow, KernelQuantization::TorchUint8] {
+            let kernel = FixedKernel::new(0, 1, PilResizeFilter::Bilinear, quant);
+            let want = vec![kernel.clip8(kernel.half()); 66];
+            for &pass in &passes {
+                let mut dst = vec![0xA5_u8; 66];
+                pass.rows(&[], 0, &kernel, 66, 0, &mut dst);
+                assert_eq!(dst, want, "zero-tap mismatch quant={quant:?}");
+            }
+        }
+    }
+
+    /// Isolated pool reuse with a dirty (`0xA5`-filled) kept buffer of the
+    /// target's size class verifies address reuse and full-buffer overwrite
+    /// across every height-pass road, alongside 8- and 32-thread concurrency.
     #[test]
     fn height_pass_reuses_pooled_4k_buffer_and_matches_under_8_and_32_threads() {
         let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
@@ -13517,11 +13573,71 @@ mod tests {
                 .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)).wrapping_add(seed)) as u8)
                 .collect()
         };
-        // Warm and dirty the pool with a 4K resize, then run smaller resizes
-        // across every height-pass road (DIFF=0 upscale, P=2, P=4, P>=5).
-        let big = make_rgb(3840, 2160, 1);
-        let big_out = resize_bicubic_torch_aa_rgb(&big, 3840, 2160, 1024, 576).expect("4k");
-        buffer_pool::recycle(big_out.into_raw());
+        // Seed an isolated pool with a dirty buffer of the target class, then
+        // run `Buffers::Pooled` vertical resizes across every road (`DIFF=0`,
+        // `P=2`, `P=4`, `P>=5`, narrow `32..63` B, and zero-tap `22x0->22x1`),
+        // asserting both pointer reuse and exact equality with the i64 ref.
+        static MINE: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let pooled_cases: &[(usize, usize, usize, PilResizeFilter, KernelQuantization)] = &[
+            (
+                64,
+                16,
+                64,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            ), // DIFF=0
+            (
+                65,
+                64,
+                32,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            ), // P=4
+            (
+                65,
+                100,
+                32,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::Pillow,
+            ), // P>=5 split
+            (
+                16,
+                40,
+                20,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::Pillow,
+            ), // 48B narrow
+            (
+                22,
+                0,
+                1,
+                PilResizeFilter::Bilinear,
+                KernelQuantization::Pillow,
+            ), // 0 taps
+        ];
+        buffer_pool::with_pool(&MINE, || {
+            for &(w, in_h, out_h, filter, quant) in pooled_cases {
+                let len = w * out_h * 3;
+                let mut dirty = Buffers::Pooled.output(len);
+                dirty.fill(0xA5);
+                let addr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                let src = make_rgb(w, in_h, w ^ in_h ^ out_h);
+                let expected = reference_v_band_i64(&src, 0, &kernel, w * 3, 0, out_h);
+                let got = pil_resample_vertical::<3>(&src, out_h, w, &kernel, Buffers::Pooled);
+                assert_eq!(
+                    got.as_ptr(),
+                    addr,
+                    "pooled output did not reuse dirty buffer for {w}x{in_h}->{out_h}"
+                );
+                assert_eq!(
+                    got, expected,
+                    "pooled output mismatch for {w}x{in_h}->{out_h}"
+                );
+                buffer_pool::recycle(got);
+            }
+        });
 
         let cases: &[(u32, u32, u32, u32)] = &[
             (16, 16, 64, 64),    // upscale (DIFF=0)
