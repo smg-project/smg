@@ -598,14 +598,15 @@ fn messages(req: &ChatCompletionRequest) -> Value {
 }
 
 /// DeepSeek V4's API puts the system messages first: their texts go to the
-/// start as one system message, joined by a blank line, and the user
-/// messages that then meet become one, their texts joined by a blank line
-/// (deepseek-recipe's V4 `normalize_messages`). Before, each system message
-/// stayed where it was sent, and the V4 encoder glued it to the turn before
-/// it. V4.1's API keeps each system message in place, and DeepSeek V3.x and
-/// other models are not this profile's.
+/// start as one system message, joined by a blank line. Then adjacent user
+/// messages become one, their texts joined by a blank line, whether a moved
+/// system message stood between them or not (deepseek-recipe's V4
+/// `normalize_messages`). Before, each system message stayed where it was
+/// sent, and the V4 encoder glued it to the turn before it. V4.1's API keeps
+/// each system message in place, and DeepSeek V3.x and other models are not
+/// this profile's.
 #[test]
-fn a_v4_request_has_its_system_messages_first_and_the_users_they_parted_joined() {
+fn a_v4_request_has_its_system_messages_first_and_adjacent_user_messages_joined() {
     let sent = json!([
         {"role": "system", "content": "Be brief."},
         {"role": "user", "content": "Hi"},
@@ -614,6 +615,7 @@ fn a_v4_request_has_its_system_messages_first_and_the_users_they_parted_joined()
         {"role": "assistant", "content": "Il pleut."},
         {"role": "system", "content": "Use Celsius."},
         {"role": "user", "content": "Tomorrow?"},
+        {"role": "user", "content": "In Paris."},
     ]);
     for model in [
         "deepseek-v4-pro",
@@ -628,7 +630,7 @@ fn a_v4_request_has_its_system_messages_first_and_the_users_they_parted_joined()
                 {"role": "system", "content": "Be brief.\n\nAnswer in French.\n\nUse Celsius."},
                 {"role": "user", "content": "Hi\n\nWeather?"},
                 {"role": "assistant", "content": "Il pleut."},
-                {"role": "user", "content": "Tomorrow?"},
+                {"role": "user", "content": "Tomorrow?\n\nIn Paris."},
             ]),
             "{model}"
         );
@@ -702,18 +704,26 @@ fn a_v4_request_with_a_system_message_of_parts_keeps_its_order() {
     );
 }
 
-/// A V4 request keeps its order where the move would leave the assistant
-/// message last, which the V4 encoder follows with no header for the answer
-/// (the system message that ends the request opens it). A user turn after
-/// the assistant's, or an empty system message at the end, leaves the
-/// system message free to move.
+/// A V4 request keeps its order where the move would leave an assistant
+/// message last or right before another assistant message: the V4 encoder
+/// writes no assistant header after an assistant message (the system
+/// message between them opens the turn), where the API writes one. A user
+/// turn after the assistant's, or an empty system message that stays
+/// between them or at the end, leaves the system message free to move.
 #[test]
-fn a_v4_request_keeps_its_order_where_the_move_would_end_it_on_an_assistant_turn() {
+fn a_v4_request_keeps_its_order_where_the_move_would_leave_an_assistant_turn_without_its_header() {
     for sent in [
         json!([
             {"role": "user", "content": "Hi"},
             {"role": "assistant", "content": "Hello"},
             {"role": "system", "content": "Answer in French."},
+        ]),
+        json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "system", "content": "Answer in French."},
+            {"role": "assistant", "content": "Bonjour"},
+            {"role": "user", "content": "Weather?"},
         ]),
         json!([
             {"role": "system", "content": "Be brief."},
@@ -755,9 +765,136 @@ fn a_v4_request_keeps_its_order_where_the_move_would_end_it_on_an_assistant_turn
                 {"role": "system", "content": ""},
             ]),
         ),
+        (
+            json!([
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "system", "content": ""},
+                {"role": "system", "content": "Answer in French."},
+                {"role": "assistant", "content": "Bonjour"},
+                {"role": "user", "content": "Weather?"},
+            ]),
+            json!([
+                {"role": "system", "content": "Answer in French."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "system", "content": ""},
+                {"role": "assistant", "content": "Bonjour"},
+                {"role": "user", "content": "Weather?"},
+            ]),
+        ),
     ] {
         let req = request(json!({"model": "deepseek-v4-pro", "messages": sent}));
         assert_eq!(messages(&req), moved, "{sent}");
+    }
+}
+
+/// A request that continues its final assistant message keeps its order
+/// where the move would put that message right after another assistant
+/// message: the gateway writes the continued text after the header the
+/// conversation ends with, and the V4 encoder writes none after an
+/// assistant message, so the text would follow the end token. Before the
+/// move, the system message opens that header. With a user turn before the
+/// continued message, the system message moves.
+#[test]
+fn a_v4_request_continuing_an_assistant_message_after_a_system_message_keeps_its_order() {
+    let continued = |messages: Value| {
+        request(json!({
+            "model": "deepseek-v4-pro",
+            "continue_final_message": true,
+            "messages": messages,
+        }))
+    };
+    let sent = json!([
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello"},
+        {"role": "system", "content": "Answer in French."},
+        {"role": "assistant", "content": "Bon"},
+    ]);
+    let req = continued(sent.clone());
+    assert_eq!(messages(&req), sent);
+    assert!(req.continues_final_assistant());
+
+    let req = continued(json!([
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello"},
+        {"role": "system", "content": "Answer in French."},
+        {"role": "user", "content": "Weather?"},
+        {"role": "assistant", "content": "Il"},
+    ]));
+    assert_eq!(
+        messages(&req),
+        json!([
+            {"role": "system", "content": "Answer in French."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "Il"},
+        ])
+    );
+    assert!(req.continues_final_assistant());
+}
+
+/// A merged message keeps a name only when every message merged into it
+/// carries it, or none does: the vendor's API reads no name, but an
+/// upstream the request is forwarded to may, and a merged message must not
+/// hand one participant another's words. The merge itself goes as for
+/// unnamed messages, as the API joins adjacent user messages whatever
+/// their names.
+#[test]
+fn a_merged_v4_message_keeps_a_name_only_when_every_merged_message_carries_it() {
+    let named = |role: &str, content: &str, name: &str| json!({"role": role, "content": content, "name": name});
+    let user = |content: &str| json!({"role": "user", "content": content});
+    let french = json!({"role": "system", "content": "Answer in French."});
+    for (sent, normalized) in [
+        (
+            json!([named("user", "", "Alice"), named("user", "Hello", "Bob")]),
+            json!([user("Hello")]),
+        ),
+        (
+            json!([named("user", "Hi", "Alice"), user("Hello")]),
+            json!([user("Hi\n\nHello")]),
+        ),
+        (
+            json!([
+                named("user", "Hi", "Alice"),
+                named("user", "Hello", "Alice")
+            ]),
+            json!([named("user", "Hi\n\nHello", "Alice")]),
+        ),
+        (
+            json!([
+                named("user", "Hi", "Alice"),
+                french,
+                named("user", "Hello", "Bob")
+            ]),
+            json!([french, user("Hi\n\nHello")]),
+        ),
+        (
+            json!([
+                named("system", "Be brief.", "ops"),
+                user("Hi"),
+                named("system", "Answer in French.", "policy"),
+            ]),
+            json!([
+                {"role": "system", "content": "Be brief.\n\nAnswer in French."},
+                user("Hi"),
+            ]),
+        ),
+        (
+            json!([
+                named("system", "Be brief.", "ops"),
+                user("Hi"),
+                named("system", "Answer in French.", "ops"),
+            ]),
+            json!([
+                named("system", "Be brief.\n\nAnswer in French.", "ops"),
+                user("Hi")
+            ]),
+        ),
+    ] {
+        let req = request(json!({"model": "deepseek-v4-pro", "messages": sent}));
+        assert_eq!(messages(&req), normalized, "{sent}");
     }
 }
 

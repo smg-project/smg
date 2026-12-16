@@ -224,10 +224,10 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
 
 /// V4's system messages go first, as the vendor's API renders a V4 request:
 /// the system messages with text leave their places for one system message
-/// at the start, their texts in order and joined by a blank line, and the
-/// user messages that then meet become one, their non-empty texts joined by
-/// a blank line (deepseek-recipe's V4 `normalize_messages`, the vendor's own
-/// request conversion). deepseek-v4-pro counts `[system "SYS1 json", user
+/// at the start, their texts in order and joined by a blank line. Then
+/// adjacent user messages of text become one, their non-empty texts joined
+/// by a blank line (deepseek-recipe's V4 `normalize_messages`, the vendor's
+/// own request conversion). deepseek-v4-pro counts `[system "SYS1 json", user
 /// "USR2 json", system "SYS3 json", user "USR4 json"]` as 22 prompt tokens,
 /// as this render does (21 with the messages in place), and `[user "USER1
 /// json", user ""]` as 7, the count of one user message, where the
@@ -238,25 +238,38 @@ fn thinking_enabled(req: &ChatCompletionRequest) -> bool {
 /// one's text, where the API writes all the system text and then the tool
 /// list. V4.1's API keeps each system message where it stands.
 ///
-/// An empty system message stays where it stands. A request keeps its
-/// order:
+/// A merged message keeps a name only when every message merged into it
+/// carries that name, or none does. The vendor's API and the V4 encoder
+/// read no name, but an upstream the request is forwarded to may: under one
+/// participant's name, a merged message would hand that participant
+/// another's words. An empty system message stays where it stands. A
+/// request keeps its order:
 /// - when a system message is a list of parts: the rule moves texts, and
 ///   such a message may carry media;
 /// - when a tool message follows a system message: the system message
 ///   stands among the results of a call, which the vendor's API refuses, as
 ///   validation does here, and moving it would let the request through;
-/// - when it ends with system messages after an assistant message: moved,
-///   they would leave that assistant message last, and the V4 encoder opens
-///   the assistant turn after a trailing system message but not after an
-///   assistant one, so the prompt would end without the header the answer
-///   follows.
+/// - when moving its system messages would leave an assistant message last
+///   or right before another assistant message. The vendor's API writes the
+///   assistant header before every assistant message and at the end of the
+///   prompt. The V4 encoder writes none right after an assistant message,
+///   where a system message opens the turn instead. Moved, the prompt would
+///   lose the header that the next assistant message, a continued final
+///   message or the answer follows. This holds until the encoder writes
+///   those headers.
 fn hoist_v4_system_messages(req: &mut ChatCompletionRequest) {
-    if !reorders(&req.messages) || !is_v4(&req.model) {
-        return;
+    if reorders(&req.messages) && is_v4(&req.model) {
+        req.messages = hoist(std::mem::take(&mut req.messages));
     }
+}
+
+/// `messages` with the system messages with text first, as one, and
+/// adjacent user messages of text joined, whatever the request: `reorders`
+/// says first whether it takes the rewrite.
+fn hoist(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut system: Option<ChatMessage> = None;
-    let mut messages = Vec::with_capacity(req.messages.len());
-    for message in std::mem::take(&mut req.messages) {
+    let mut kept = Vec::with_capacity(messages.len());
+    for message in messages {
         match message {
             ChatMessage::System {
                 content: MessageContent::Text(text),
@@ -265,10 +278,12 @@ fn hoist_v4_system_messages(req: &mut ChatCompletionRequest) {
             } if !text.is_empty() => {
                 if let Some(ChatMessage::System {
                     content: MessageContent::Text(joined),
+                    name: joined_name,
                     ..
                 }) = &mut system
                 {
                     append_paragraph(joined, &text);
+                    keep_shared_name(joined_name, name);
                 } else {
                     system = Some(ChatMessage::System {
                         content: MessageContent::Text(text),
@@ -281,59 +296,72 @@ fn hoist_v4_system_messages(req: &mut ChatCompletionRequest) {
                 content: MessageContent::Text(text),
                 name,
                 ext,
-            } => match messages.last_mut() {
+            } => match kept.last_mut() {
                 Some(ChatMessage::User {
                     content: MessageContent::Text(previous),
+                    name: previous_name,
                     ..
-                }) => append_paragraph(previous, &text),
-                _ => messages.push(ChatMessage::User {
+                }) => {
+                    append_paragraph(previous, &text);
+                    keep_shared_name(previous_name, name);
+                }
+                _ => kept.push(ChatMessage::User {
                     content: MessageContent::Text(text),
                     name,
                     ext,
                 }),
             },
-            message => messages.push(message),
+            message => kept.push(message),
         }
     }
     if let Some(system) = system {
-        messages.insert(0, system);
+        kept.insert(0, system);
     }
-    req.messages = messages;
+    kept
 }
 
 /// Whether `hoist_v4_system_messages` changes `messages`, read without
 /// changing them: a system message with text stands after the first
-/// message, or two user messages of text meet once the system messages have
-/// moved. Never for a request it keeps in its order.
+/// message, or two user messages of text are adjacent once the system
+/// messages have moved. False for a request it keeps in its order; for any
+/// other, true exactly when `hoist` changes the messages.
 fn reorders(messages: &[ChatMessage]) -> bool {
     let mut changes = false;
-    // Of the messages that stay: whether the last one is a user message of
-    // text, and whether a system message that moves has come since it.
-    let mut after_user = false;
+    // The last message that stays, and whether a system message that moves
+    // has come since it.
+    let mut previous: Option<&ChatMessage> = None;
     let mut after_moved = false;
     for (index, message) in messages.iter().enumerate() {
-        if moves(message) {
-            changes |= index > 0;
-            after_moved = true;
-            continue;
-        }
-        let user = is_text_user(message);
         match message {
+            ChatMessage::System {
+                content: MessageContent::Text(text),
+                ..
+            } if !text.is_empty() => {
+                changes |= index > 0;
+                after_moved = true;
+                continue;
+            }
             ChatMessage::System {
                 content: MessageContent::Parts(_),
                 ..
             } => return false,
             ChatMessage::Tool { .. } if after_moved => return false,
-            _ => changes |= user && after_user,
+            ChatMessage::Assistant { .. } if after_moved && previous.is_some_and(is_assistant) => {
+                return false;
+            }
+            _ => changes |= is_text_user(message) && previous.is_some_and(is_text_user),
         }
-        after_user = user;
+        previous = Some(message);
         after_moved = false;
     }
-    changes && !leaves_an_assistant_message_last(messages)
+    changes && !(after_moved && previous.is_some_and(is_assistant))
 }
 
-/// A user message of text: one that joins the user message of text before
-/// it once nothing but moved system messages stood between them.
+fn is_assistant(message: &ChatMessage) -> bool {
+    matches!(message, ChatMessage::Assistant { .. })
+}
+
+/// A user message of text: the kind adjacent ones join.
 fn is_text_user(message: &ChatMessage) -> bool {
     matches!(
         message,
@@ -344,27 +372,12 @@ fn is_text_user(message: &ChatMessage) -> bool {
     )
 }
 
-/// Whether moving the system messages would leave an assistant message
-/// last: the request ends with a system message with text, and the last
-/// message that stays in place is the assistant's.
-fn leaves_an_assistant_message_last(messages: &[ChatMessage]) -> bool {
-    messages.last().is_some_and(moves)
-        && messages
-            .iter()
-            .rev()
-            .find(|message| !moves(message))
-            .is_some_and(|message| matches!(message, ChatMessage::Assistant { .. }))
-}
-
-/// A system message with text: one that moves to the start.
-fn moves(message: &ChatMessage) -> bool {
-    matches!(
-        message,
-        ChatMessage::System {
-            content: MessageContent::Text(text),
-            ..
-        } if !text.is_empty()
-    )
+/// The name of a merged message after `name`'s message joins it: the name
+/// they share, else none.
+fn keep_shared_name(merged: &mut Option<String>, name: Option<String>) {
+    if *merged != name {
+        *merged = None;
+    }
 }
 
 /// `text` after `joined`, a blank line between them when both have text.
