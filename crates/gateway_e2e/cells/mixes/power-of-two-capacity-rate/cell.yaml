@@ -1,4 +1,4 @@
-shows: Under has-capacity, power-of-two and a shared rate limit, the full worker gets no request, the better kept worker takes each passed one, and the refusals count the budget exactly.
+shows: Under has-capacity, power-of-two and a shared rate limit, the full worker gets no request, the better kept worker takes each passed one before and after a load turn, and the refusals count the budget exactly.
 
 workers:
   - name: a
@@ -6,55 +6,70 @@ workers:
   - name: c
 
 script:
+  # Until the load limit counts the workers: see the README (#11676).
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
   # A queue of one million tokens for `a` and two million for `c`, so `a`
   # keeps the better score. `b`'s eight waiting reach the default overload
-  # threshold, so has-capacity drops it while the requests run.
+  # threshold, so has-capacity drops it.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
-  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 3, num_waiting_uncached_tokens: 2000000 } }
+  # Placement reads the engine's stored copy of the reports, and the engine
+  # sets this gauge just before it stores them. So each phase waits for two
+  # queue sums over 3 * 64 in turn that place it alike: the second proves
+  # the first stored. Only the dropped worker's queue moves between them.
   - until:
-      report_read: { worker: a, running: 0, waiting: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0625 }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 11 } }
   - until:
-      report_read: { worker: b, running: 0, waiting: 8 }
-  - until:
-      report_read: { worker: c, running: 0, waiting: 2 }
-  # Eight at once: five fit the budget of the minute.
-  - send: { as: burst, count: 8, at_once: true }
-  # `b` drops under the threshold; the budget is spent, so it still gets none.
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.078125 }
+  - send: { as: burst, count: 5, at_once: true }
+  # The turn: `a` goes over the threshold and `b` empties, with two of the
+  # seven left in the budget.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 15 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
-      report_read: { worker: b, running: 0, waiting: 0 }
-  - send: { as: after, count: 2 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.09375 }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 18 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.109375 }
+  - send: { as: after, count: 4 }
 
 expect:
   - answers:
-      of: burst
-      status: { 200: 5, 429: 3 }
-  - answers:
-      of: burst
-      only: 429
-      status: 429
-      code: policy_rate_limit_exceeded
+      of: prime
+      status: 200
   # A draw over the whole list would pair `b` with `c` a third of the time.
   - answers:
       of: burst
-      only: 200
       status: 200
       worker: { a: 5 }
   - answers:
       of: after
+      status: { 200: 2, 429: 2 }
+  - answers:
+      of: after
+      only: 429
       status: 429
       code: policy_rate_limit_exceeded
-  - received: { a: 5, b: 0, c: 0 }
+  # On the reports before the turn, these would go to `a`.
+  - answers:
+      of: after
+      only: 200
+      status: 200
+      worker: { b: 2 }
+  - received: { a: 6, b: 3, c: 1 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: rpm, result: passed }
-      is: 5
+      is: 7
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: rpm, result: refused, amount: requests }
-      is: 5
+      is: 2
   - metric:
       name: smg_worker_selection_total
       labels: { policy: two }
-      is: 5
+      is: 7

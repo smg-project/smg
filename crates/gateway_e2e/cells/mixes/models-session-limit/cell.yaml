@@ -22,10 +22,12 @@ script:
       open: true
       headers: { x-session-id: code-1 }
       body: { model: code-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  # A report of `running` at work brings the ratio to 2. One read before it
+  # ran would clear the send and let `queued` through.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
-  # A session key does not pass the code model's hold: its binding has no
-  # sessions rule to read it.
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
+  # The code model's binding has no sessions rule, so `running`'s key
+  # entered no table; with one code worker, `queued` is held either way.
   - send:
       as: queued
       open: true
@@ -44,12 +46,16 @@ script:
   # `running` runs 4 seconds: the gate still holds `queued` after the chats.
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # `queued` is placed once `running` ends: every request but `refused`
+  # is answered.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 13
   # The chat key alone is in the table: a code key there would read 2.
   - until:
       metric: { name: smg_manual_policy_cache_entries, is: 1 }
-  # `queued` is placed once `running` ends.
-  - until:
-      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
 
 expect:
   - answers:
@@ -67,6 +73,7 @@ expect:
       of: turns
       status: 200
       worker: { chat-1: 2, chat-2: 2 }
+      in_turn: true
   - metric:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: full }

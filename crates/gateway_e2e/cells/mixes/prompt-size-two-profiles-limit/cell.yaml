@@ -7,7 +7,7 @@ workers:
 
 script:
   # Until the load limit counts the worker: see the README (#11676).
-  # Each large prompt is 128 bytes, 32 tokens.
+  # Each large prompt is 129 bytes, 32 tokens.
   - send:
       as: prime
       headers: { x-smg-priority: bulk }
@@ -20,8 +20,10 @@ script:
       as: running
       open: true
       body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: "large prompt large prompt large prompt large prompt large prompt large prompt large prompt large prompt large prompt large prompt" }] }
+  # A report of `running` at work brings the ratio to 2. One read before it
+  # ran would clear the send and let `queued` through.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 2 }
   - send:
       as: queued
       open: true
@@ -39,8 +41,15 @@ script:
   # `running` runs 4 seconds: the gate still held `queued` while the small ones passed.
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # `queued` is placed once `running` ends: every request but `refused`
+  # is answered, and the long profile placed three.
   - until:
-      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 7
+  - until:
+      metric: { name: smg_worker_selection_total, labels: { policy: long }, is: 3 }
 
 expect:
   - answers:

@@ -1,4 +1,4 @@
-shows: A header binding to a manual profile places a burst on the labelled worker alone, and its round-robin shadow, held to the same label, agrees on every pick.
+shows: A header binding's label places a burst on the labelled worker alone, and the binding's round-robin shadow, held to the same label, agrees on every pick.
 
 workers:
   # Each serves its own context length: the label the binding pins `x-pin` by.
