@@ -1093,11 +1093,11 @@ impl PyTokenizer {
 
     /// Make this tokenizer a holder of its model id's contract: the
     /// checkpoint's, as the gateway's registration of its tokenizer records
-    /// it (a DeepSeek V4 or V4.1 checkpoint renders under DeepSeek's whatever
-    /// the id). The record is the process's, as the gateway's is, with this
-    /// tokenizer one holder of it until it is dropped: the first live
-    /// tokenizer loaded under an id decides for it. Holding again changes
-    /// nothing.
+    /// it (a DeepSeek V4 or V4.1 checkpoint renders under DeepSeek's unless
+    /// the id selects a vendor's profile itself). The record is the
+    /// process's, as the gateway's is, with this tokenizer one holder of it
+    /// until it is dropped: the first live tokenizer loaded under an id
+    /// decides for it. Holding again changes nothing.
     #[pyo3(name = "_hold_contract")]
     fn hold_contract(&self) {
         if let Some(model) = &self.chat.model {
