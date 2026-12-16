@@ -1,11 +1,12 @@
-//! What the HTTP routers forward for a reasoning effort the gateway's own
-//! renderer and the model vendor's API read differently.
+//! What the HTTP routers forward for a reasoning effort the model vendor's
+//! API reads through an alias.
 //!
-//! A DeepSeek V4.1 `medium` is a level of the checkpoint's chat template to
-//! the gateway's renderer and the vendor API's alias of `high`. An upstream
-//! the HTTP routers proxy to renders the prompt itself, so the top-level
-//! fields reach it with the vendor's reading, while a chat-template kwarg,
-//! the client's word to the upstream's template, goes out as sent.
+//! DeepSeek's API reads `minimal` as `low`, `medium` and `xhigh` as `high`
+//! and `ultra` as `max`. An upstream the HTTP routers proxy to renders the
+//! prompt itself, perhaps with the model's own encoder, which knows only the
+//! levels, so the top-level fields reach it as the level the vendor reads,
+//! while a chat-template kwarg, the client's word to the upstream's template,
+//! goes out as sent.
 
 use std::sync::Arc;
 
