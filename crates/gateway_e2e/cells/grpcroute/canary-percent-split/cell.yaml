@@ -10,19 +10,27 @@ script:
   - until:
       metric: { name: smg_worker_selection_total, labels: { policy: next }, is: 10 }
   - send: { as: again, count: 20, headers: { x-conv: "key-${n}" } }
+  # One key of each side, repeated: a replay that swapped every key's side
+  # would keep the totals. `key-2` is the canary's, `key-0` the binding's.
+  - send: { as: canary-key, count: 5, headers: { x-conv: key-2 } }
+  - until:
+      metric: { name: smg_worker_selection_total, labels: { policy: next }, is: 25 }
+  - send: { as: stable-key, count: 5, headers: { x-conv: key-0 } }
 
 expect:
   - answers: { of: first, status: 200, worker: { a: 20 } }
   - answers: { of: again, status: 200, worker: { a: 20 } }
+  - answers: { of: canary-key, status: 200, worker: { a: 5 } }
+  - answers: { of: stable-key, status: 200, worker: { a: 5 } }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: next }
-      is: 20
+      is: 25
   # A draw per request would split the repeat afresh.
   - metric:
       name: smg_worker_selection_total
       labels: { policy: stable }
-      is: 20
+      is: 25
   - metric:
       name: smg_worker_selection_total
-      is: 40
+      is: 50
