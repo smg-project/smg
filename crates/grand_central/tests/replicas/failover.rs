@@ -788,7 +788,6 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
 
         // The promoted standby reads each engine's load itself, from the
         // engine's stream: no other controller is left to, and none polls.
-        let before: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
         let reading = Instant::now();
         loop {
             let (_, page) = net::http_get(standby.admin, "/metrics")
@@ -809,8 +808,12 @@ async fn a_killed_leaders_standby_answers_each_routing_key_on_its_worker() {
             );
             tokio::time::sleep(PACE).await;
         }
-        let after: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
-        assert_eq!(after, before, "a promoted standby polls no gRPC engine");
+        let polled: Vec<usize> = engines.iter().map(|engine| polls(*engine)).collect();
+        assert_eq!(
+            polled,
+            vec![0; engines.len()],
+            "no controller polls a gRPC engine"
+        );
 
         // The watch opened at the standby ended once that standby's sync
         // with its killed leader had lapsed: a standby cut off from its

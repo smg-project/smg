@@ -445,25 +445,21 @@ async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_
     let idle = through_the_door(&mut door, idle_engine)
         .await
         .expect("the door takes the idle worker");
-    // The store holds an engine's report once its stream has brought two
-    // records: the first is applied before the second is counted.
+    // Both engines' pushed loads are published: the filled one runs its
+    // requests and the idle one none.
     let deadline = Instant::now() + BOUND;
     loop {
         let scrape = tokio::task::block_in_place(|| ok_body(&started.admin, "/metrics"))
             .expect("it renders its metrics");
-        let records = |engine| {
-            let disposition = ["disposition=\"load_only\""];
-            of_worker(&scrape, "smg_kv_event_batches_total", engine, &disposition)
-        };
-        if [filled_engine, idle_engine]
-            .into_iter()
-            .all(|engine| records(engine).is_some_and(|count| count >= 2.0))
+        let running = |engine| of_worker(&scrape, "smg_engine_running_requests", engine, &[]);
+        if running(filled_engine).is_some_and(|count| count > 0.0)
+            && running(idle_engine) == Some(0.0)
         {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "both engines did not push two load records within the bound: {scrape}"
+            "both engines' pushed loads were not published within the bound: {scrape}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

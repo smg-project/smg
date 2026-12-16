@@ -31,8 +31,8 @@ use crate::{
 /// What a case waits for a probe's verdict or a load read.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// A controller bound with the made-up protocol's connector, which polls a
-/// worker's load every second.
+/// A controller bound with the made-up protocol's connector, its load
+/// monitor ticking every second.
 async fn dialing_with_lines() -> Result<Controller, Error> {
     let mut configuration = config();
     configuration.load_poll_interval = Duration::from_secs(1);
@@ -79,12 +79,11 @@ async fn until<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
 }
 
 /// A worker's row with no verdict is probed through the host's client: the
-/// worker answers `ok`, and its row is ready. The load monitor reads the
-/// worker's load through the same client, and publishes the numbers the
-/// worker said. The worker heard its health and its load asked, and no
-/// line of another protocol.
+/// worker answers `ok`, and its row is ready. Its load would come only on
+/// the stream this client refuses, so over probes that span two load ticks
+/// the worker is never asked its load, and no load is published.
 #[tokio::test]
-async fn a_controller_probes_a_worker_and_reads_its_load_through_a_hosts_client() {
+async fn a_controller_probes_a_worker_through_a_hosts_client_and_never_asks_its_load() {
     let told = Told::of("m", 3, 5);
     let served = worker::serve(Arc::clone(&told)).await;
     let (address, _worker) = served.expect("a worker of the made-up protocol");
@@ -103,21 +102,19 @@ async fn a_controller_probes_a_worker_and_reads_its_load_through_a_hosts_client(
             (row.status == WorkerStatus::Ready).then_some(())
         })
         .await;
-        let load = until("the monitor publishes the worker's load", || {
-            let reports = loads.borrow();
-            let (report, _) = reports.report(&key)?;
-            let rank = report.loads.first()?;
-            Some((rank.num_running_reqs, rank.num_waiting_reqs))
+        // Probes a quarter second apart: nine span two ticks of the monitor.
+        until("the worker is probed nine times", || {
+            (told.asked("health") >= 9).then_some(())
         })
         .await;
+        let published = loads.borrow().report(&key).is_some();
         stop.send(()).expect("the serve is listening for the stop");
-        load
+        published
     };
-    let (served, load) = tokio::join!(serve, reads);
+    let (served, published) = tokio::join!(serve, reads);
     served.expect("a clean stop");
-    assert_eq!(load, (3, 5), "the load the worker said");
-    let (health, loads) = (told.asked("health"), told.asked("load"));
-    assert!(health >= 1 && loads >= 1, "asked: {health} and {loads}");
+    assert!(!published, "a load the worker never pushed");
+    assert_eq!(told.asked("load"), 0, "the worker's load asked");
     assert_eq!(told.asked_no_word(), 0, "a line of another protocol");
 }
 

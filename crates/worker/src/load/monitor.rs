@@ -823,18 +823,29 @@ impl PushedFile {
 
     /// The rank count a report of `rows` rows publishes at least, from the
     /// pushes on file: the widest positive `dp_rank_count` a rank on file
-    /// last pushed and, while an unpinned rank still has a placeholder
-    /// row, one more than `rows` so the report reads as partial. That
-    /// count is no width: a single-rank worker whose engine has not reported
-    /// yet publishes `1/2`.
+    /// last pushed and, while an unpinned rank still has a placeholder row
+    /// or rows the current set has not named, one more than `rows` so the
+    /// report reads as partial. That count is no width: a single-rank
+    /// worker whose engine has not reported yet publishes `1/2`.
     fn pushed_dp_ranks(&self, rows: usize) -> usize {
         let advertised = self.advertised_pushed_dp_ranks();
-        if self.pusher.dp_rank().is_none() && self.report.loads.iter().any(|row| row.is_placeholder)
-        {
+        let partial = self.report.loads.iter().any(|row| row.is_placeholder) || self.mixes_sets();
+        if self.pusher.dp_rank().is_none() && partial {
             advertised.max(rows.saturating_add(1))
         } else {
             advertised
         }
+    }
+
+    /// Whether the current set has named some rows but not all: the others
+    /// are an earlier set's, kept until this set is whole.
+    fn mixes_sets(&self) -> bool {
+        let named = self
+            .samples
+            .iter()
+            .filter(|sample| sample.set == self.set)
+            .count();
+        named > 0 && named < self.samples.len()
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -9230,26 +9241,36 @@ mod native_loads_tests {
         }
     }
 
-    /// A row leaves once the pushes of a new stream or width name a whole set without it.
+    /// A row leaves once the pushes of a new stream or width name a whole
+    /// set without it; until then a report that mixes two sets is partial.
     #[tokio::test]
     async fn a_whole_set_of_pushed_ranks_retires_the_rows_outside_it() {
         let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
         let at = Instant::now();
-        // (ranks pushed, their width, new stream, ranks pushed then at `width`, ranks left)
-        let cases: [(&[i32], Option<u32>, bool, &[i32], u32, &[i32]); 11] = [
-            (&[2, 3], Some(2), true, &[0, 1], 2, &[0, 1]),
-            (&[2, 3], Some(0), false, &[0, 1], 2, &[0, 1]),
-            (&[2, 3], None, false, &[0, 1], 2, &[0, 1]),
-            (&[0, 1, 2, 3], Some(4), false, &[0, 1], 2, &[0, 1]),
-            (&[1, 2], Some(2), true, &[2, 3], 2, &[2, 3]),
-            (&[2, 3], Some(2), true, &[0, 1, 2, 3], 4, &[0, 1, 2, 3]),
-            (&[0, 1], Some(2), true, &[1, 0], 2, &[0, 1]),
-            (&[0, 1, 2, 3], Some(4), false, &[0], 2, &[0, 1, 2, 3]),
-            (&[2, 3], Some(2), true, &[1], 2, &[1, 2, 3]),
-            (&[2, 3], Some(2), true, &[1, 2], 2, &[1, 2]),
-            (&[2, 3], Some(2), false, &[0], 2, &[0, 2, 3]),
+        // (ranks pushed, their width, new stream, ranks pushed then at `width`,
+        // ranks left, whether the report lists every rank)
+        let cases: [(&[i32], Option<u32>, bool, &[i32], u32, &[i32], bool); 11] = [
+            (&[2, 3], Some(2), true, &[0, 1], 2, &[0, 1], true),
+            (&[2, 3], Some(0), false, &[0, 1], 2, &[0, 1], true),
+            (&[2, 3], None, false, &[0, 1], 2, &[0, 1], true),
+            (&[0, 1, 2, 3], Some(4), false, &[0, 1], 2, &[0, 1], true),
+            (&[1, 2], Some(2), true, &[2, 3], 2, &[2, 3], true),
+            (
+                &[2, 3],
+                Some(2),
+                true,
+                &[0, 1, 2, 3],
+                4,
+                &[0, 1, 2, 3],
+                true,
+            ),
+            (&[0, 1], Some(2), true, &[1, 0], 2, &[0, 1], true),
+            (&[0, 1, 2, 3], Some(4), false, &[0], 2, &[0, 1, 2, 3], false),
+            (&[2, 3], Some(2), true, &[1], 2, &[1, 2, 3], false),
+            (&[2, 3], Some(2), true, &[1, 2], 2, &[1, 2], true),
+            (&[2, 3], Some(2), false, &[0], 2, &[0, 2, 3], true),
         ];
-        for (case, (before, old_width, reopened, after, width, left)) in
+        for (case, (before, old_width, reopened, after, width, left, whole)) in
             cases.into_iter().enumerate()
         {
             let w = reg_worker(&reg, &format!("grpc://remap-{case}.invalid:50051"), |b| {
@@ -9271,7 +9292,8 @@ mod native_loads_tests {
             let ranks: Vec<i32> = report.loads.iter().map(|row| row.dp_rank).collect();
             assert_eq!(ranks, left, "case {case}");
             let published = usize::try_from(report.dp_rank_count).unwrap();
-            assert_eq!(published, left.len(), "case {case}");
+            assert_eq!(published, left.len() + usize::from(!whole), "case {case}");
+            assert_eq!(report.lists_every_rank(), whole, "case {case}");
             for rank in before.iter().filter(|rank| !left.contains(rank)) {
                 assert!(!mon.has_receipt(w.url(), *rank), "case {case}: rank {rank}");
             }
