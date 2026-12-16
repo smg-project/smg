@@ -13295,6 +13295,265 @@ mod tests {
         }
     }
 
+    /// Independent `i64` reference for one band of the vertical resample: exact
+    /// fixed-point multiply-accumulate `(half + sum(src * tap)) >> precision`
+    /// clamped to `0..=255` for every output row and column byte.
+    fn reference_v_band_i64(
+        src: &[u8],
+        first_row: usize,
+        kernel: &FixedKernel,
+        row_len: usize,
+        y0: usize,
+        out_rows: usize,
+    ) -> Vec<u8> {
+        let half = i64::from(kernel.half());
+        let shift = kernel.precision;
+        let mut out = vec![0_u8; out_rows * row_len];
+        for i in 0..out_rows {
+            let (start, n) = kernel.bounds[y0 + i];
+            let start = start - first_row;
+            let taps = &kernel.taps[y0 + i];
+            let dst = &mut out[i * row_len..(i + 1) * row_len];
+            for col in 0..row_len {
+                let mut sum = half;
+                for (k, &tap) in taps.iter().take(n).enumerate() {
+                    sum += i64::from(src[(start + k) * row_len + col]) * i64::from(tap);
+                }
+                dst[col] = (sum >> shift).clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// Direct parity of the height pass (`HeightPass::rows`, exercising
+    /// `avx2::v_band` on AVX2 hosts: `v_row_const::<WHOLE, 1..=4>`,
+    /// `v_two_rows_4tap_same`, `v_row_general::<WHOLE>`, and `v_row_tail`)
+    /// against the `i64` reference across every filter, quantization, tap count
+    /// from 1 through 160+ (upscales, 1:1, downscales 1.01:1 to 40:1, odd and
+    /// even tap counts, threshold `n = 8` vs `n = 9`), heights 1..=257, widths
+    /// 1..=65 and 1025 bytes, 1/3/4 channels, whole and split bands.
+    #[test]
+    fn height_pass_equals_the_i64_reference_across_every_shape_and_band() {
+        let pass = HeightPass::new();
+        let pattern = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(37).wrapping_add(seed * 13 + 7)) ^ (i >> 3)) as u8)
+                .collect()
+        };
+
+        // 1. Every filter x quantization x tap count (1..=40+ ratio) x border widths.
+        let filters = [
+            PilResizeFilter::Bilinear,
+            PilResizeFilter::Bicubic,
+            PilResizeFilter::Lanczos,
+        ];
+        let quants = [KernelQuantization::Pillow, KernelQuantization::TorchUint8];
+        let height_pairs: &[(usize, usize)] = &[
+            (1, 1),     // 1 tap
+            (2, 5),     // upscale (DIFF=0 same-4-row pairs)
+            (4, 16),    // strong upscale (many DIFF=0 pairs)
+            (17, 33),   // upscale non-multiple height
+            (32, 32),   // 1:1
+            (33, 31),   // slight downscale (1.06:1)
+            (45, 32),   // ~1.4:1 (5-6 taps)
+            (64, 32),   // 2:1 (7-8 taps: P=4, just under general threshold)
+            (73, 32),   // 2.28:1 (9-10 taps: P=5, just over general threshold)
+            (100, 32),  // 3.1:1 (odd/even general pairs)
+            (160, 20),  // 8:1
+            (320, 16),  // 20:1
+            (400, 10),  // 40:1 (up to 160+ taps)
+            (257, 131), // tall odd height
+            (5, 1),     // out_h = 1
+            (5, 2),     // out_h = 2
+            (7, 3),     // out_h = 3
+            (9, 4),     // out_h = 4
+            (11, 5),    // out_h = 5
+        ];
+        let widths = [1_usize, 2, 31, 32, 33, 63, 64, 65];
+        for &quant in &quants {
+            for &filter in &filters {
+                for &(in_h, out_h) in height_pairs {
+                    let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                    for &row_len in &widths {
+                        let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
+                        let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
+                        let mut got = vec![0xA5_u8; out_h * row_len];
+                        pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                        assert_eq!(
+                            got, expected,
+                            "whole band mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Split bands (`first_row > 0`, `y0 > 0`) and wide rows (1025 bytes) across 1, 3, 4 channels.
+        for &quant in &quants {
+            for &filter in &filters {
+                for &(in_h, out_h) in &[(13, 33), (64, 32), (73, 32), (240, 19)] {
+                    let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                    for row_len in [32_usize, 33, 65, 1025] {
+                        let src = pattern(in_h * row_len, in_h + row_len);
+                        let mut y0 = 0;
+                        let step = (out_h / 3).max(1);
+                        while y0 < out_h {
+                            let band_rows = step.min(out_h - y0);
+                            let first_row = kernel.bounds[y0].0;
+                            let last_row = (y0..y0 + band_rows)
+                                .map(|y| kernel.bounds[y].0 + kernel.bounds[y].1)
+                                .max()
+                                .unwrap();
+                            let src_band = &src[first_row * row_len..last_row * row_len];
+                            let expected = reference_v_band_i64(
+                                src_band, first_row, &kernel, row_len, y0, band_rows,
+                            );
+                            let mut got = vec![0x5A_u8; band_rows * row_len];
+                            pass.rows(src_band, first_row, &kernel, row_len, y0, &mut got);
+                            assert_eq!(
+                                got, expected,
+                                "split band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                            );
+                            y0 += band_rows;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Full vertical-only resamples for 1, 3, and 4 channels against the i64 reference.
+        for &(in_h, out_h) in &[(8, 17), (64, 32), (75, 31)] {
+            let kernel = FixedKernel::new(
+                in_h,
+                out_h,
+                PilResizeFilter::Bicubic,
+                KernelQuantization::TorchUint8,
+            );
+            for w in [1_usize, 11, 22, 65] {
+                let s1 = pattern(in_h * w, w + 1);
+                assert_eq!(
+                    pil_resample_vertical::<1>(&s1, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s1, 0, &kernel, w, 0, out_h)
+                );
+                let s3 = pattern(in_h * w * 3, w + 3);
+                assert_eq!(
+                    pil_resample_vertical::<3>(&s3, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s3, 0, &kernel, w * 3, 0, out_h)
+                );
+                let s4 = pattern(in_h * w * 4, w + 4);
+                assert_eq!(
+                    pil_resample_vertical::<4>(&s4, out_h, w, &kernel, Buffers::Fresh),
+                    reference_v_band_i64(&s4, 0, &kernel, w * 4, 0, out_h)
+                );
+            }
+        }
+    }
+
+    /// Every narrow row length from 1 to 70 bytes matches the `i64` reference
+    /// across tap-pair counts 1, 2, 3, 4, 5, 6, and 8, whole and split taps,
+    /// one row, many rows, and a one-row band.
+    #[test]
+    fn height_pass_narrow_rows_1_to_70_bytes_equal_the_i64_reference() {
+        let pass = HeightPass::new();
+        let pattern = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(41).wrapping_add(seed * 19 + 3)) ^ (i >> 2)) as u8)
+                .collect()
+        };
+        // Shapes hitting P = 1, 2, 3, 4, 5, 6, 8 (many rows) plus out_h = 1.
+        let shapes: &[(usize, usize, PilResizeFilter)] = &[
+            (16, 32, PilResizeFilter::Bilinear), // P=1
+            (16, 32, PilResizeFilter::Bicubic),  // P=2 (DIFF=0 same-4-row pairs)
+            (30, 20, PilResizeFilter::Bicubic),  // P=3
+            (40, 20, PilResizeFilter::Bicubic),  // P=4
+            (50, 20, PilResizeFilter::Bicubic),  // P=5
+            (60, 20, PilResizeFilter::Bicubic),  // P=6
+            (80, 20, PilResizeFilter::Bicubic),  // P=8
+            (8, 1, PilResizeFilter::Bicubic),    // 1 row (P=4)
+            (12, 1, PilResizeFilter::Bicubic),   // 1 row (P=6)
+        ];
+        for quant in [KernelQuantization::TorchUint8, KernelQuantization::Pillow] {
+            for &(in_h, out_h, filter) in shapes {
+                let kernel = FixedKernel::new(in_h, out_h, filter, quant);
+                for row_len in 1..=70_usize {
+                    let src = pattern(in_h * row_len, in_h ^ out_h ^ row_len);
+                    let expected = reference_v_band_i64(&src, 0, &kernel, row_len, 0, out_h);
+                    let mut got = vec![0xA5_u8; out_h * row_len];
+                    pass.rows(&src, 0, &kernel, row_len, 0, &mut got);
+                    assert_eq!(
+                        got, expected,
+                        "narrow mismatch {filter:?} {quant:?} {in_h}->{out_h} row_len={row_len}"
+                    );
+                    // One-row band at a non-zero output row (`y0 > 0`, `first_row > 0`).
+                    if out_h > 1 {
+                        let y0 = out_h / 2;
+                        let (first_row, n) = kernel.bounds[y0];
+                        let sub = &src[first_row * row_len..(first_row + n) * row_len];
+                        let expected_one =
+                            reference_v_band_i64(sub, first_row, &kernel, row_len, y0, 1);
+                        let mut got_one = vec![0x5A_u8; row_len];
+                        pass.rows(sub, first_row, &kernel, row_len, y0, &mut got_one);
+                        assert_eq!(
+                            got_one, expected_one,
+                            "1-row band mismatch {filter:?} {quant:?} {in_h}->{out_h} y0={y0} row_len={row_len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pool reuse after a 4K frame (stale non-zero pooled bytes) and concurrent
+    /// 8- and 32-thread execution of the height pass produce identical bytes.
+    #[test]
+    fn height_pass_reuses_pooled_4k_buffer_and_matches_under_8_and_32_threads() {
+        let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
+            (0..w * h * 3)
+                .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)).wrapping_add(seed)) as u8)
+                .collect()
+        };
+        // Warm and dirty the pool with a 4K resize, then run smaller resizes
+        // across every height-pass road (DIFF=0 upscale, P=2, P=4, P>=5).
+        let big = make_rgb(3840, 2160, 1);
+        let big_out = resize_bicubic_torch_aa_rgb(&big, 3840, 2160, 1024, 576).expect("4k");
+        buffer_pool::recycle(big_out.into_raw());
+
+        let cases: &[(u32, u32, u32, u32)] = &[
+            (16, 16, 64, 64),    // upscale (DIFF=0)
+            (96, 108, 96, 112),  // height-only near-1:1 (P=2)
+            (65, 64, 65, 32),    // height-only 2:1 (P=4)
+            (65, 100, 65, 32),   // height-only 3.1:1 (P>=5 general)
+            (129, 257, 129, 31), // height-only 8.3:1 (P>=16 general)
+        ];
+        let expected: Vec<Vec<u8>> = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, &(iw, ih, ow, oh))| {
+                let raw = make_rgb(iw as usize, ih as usize, idx + 7);
+                resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                    .expect("expected")
+                    .into_raw()
+            })
+            .collect();
+
+        for threads in [8_usize, 32] {
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let expected = &expected;
+                    s.spawn(move || {
+                        let idx = t % cases.len();
+                        let (iw, ih, ow, oh) = cases[idx];
+                        let raw = make_rgb(iw as usize, ih as usize, idx + 7);
+                        let got = resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                            .expect("threaded")
+                            .into_raw();
+                        assert_eq!(got, expected[idx], "thread {t} mismatch on case {idx}");
+                    });
+                }
+            });
+        }
+    }
+
     /// A pooled pass's output under the pool's smallest class is a kept
     /// buffer of the lowest class: handed back, it is the buffer the next
     /// output of that length takes.
