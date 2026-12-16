@@ -297,7 +297,13 @@ impl TokenizerRegistry {
     /// until `f` returns. State a caller keeps of a name's entry, written
     /// from `f` after each change to the name, ends as the name's last entry
     /// says, whatever order those writes run in: each reads the entry current
-    /// when it writes. `f` must not load or remove a tokenizer.
+    /// when it writes.
+    ///
+    /// `f` must not call back into the registry by name at all (`get`,
+    /// `get_by_name`, `contains`, `load`, a removal or another
+    /// `with_entry_of`): the name's shard stays write-locked until `f`
+    /// returns and dashmap's locks are not reentrant, so such a call on this
+    /// name, or on one sharing its shard, deadlocks.
     pub fn with_entry_of<R>(&self, name: &str, f: impl FnOnce(Option<&TokenizerEntry>) -> R) -> R {
         use dashmap::mapref::entry::Entry;
 
@@ -431,7 +437,7 @@ mod tests {
     use std::{
         future::Future,
         sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
             Arc,
         },
         task::{Context, Waker},
@@ -443,11 +449,12 @@ mod tests {
 
     use crate::{mock::MockTokenizer, traits::Tokenizer, LoadError, TokenizerRegistry};
 
-    /// A removal of the name waits for `with_entry_of` to return, and a
-    /// read after it finds the name's last entry, none once it is removed.
+    /// While `with_entry_of` runs, the name's slot is write-locked, so a
+    /// removal (which takes that lock) cannot take the entry; after it
+    /// returns, the removal goes through and a read finds none.
     #[test]
     fn a_name_is_not_removed_while_its_entry_is_read() {
-        let registry = Arc::new(TokenizerRegistry::new());
+        let registry = TokenizerRegistry::new();
         let id = TokenizerRegistry::generate_id();
         assert_eq!(
             registry.register(
@@ -458,59 +465,40 @@ mod tests {
             ),
             Some(id.clone())
         );
-        let removed = Arc::new(AtomicBool::new(false));
-        let remover = registry.with_entry_of("model1", |entry| {
+        registry.with_entry_of("model1", |entry| {
             assert_eq!(entry.map(|entry| entry.id.as_str()), Some(id.as_str()));
-            let remover = std::thread::spawn({
-                let (registry, removed) = (Arc::clone(&registry), Arc::clone(&removed));
-                move || {
-                    registry.remove("model1");
-                    removed.store(true, Ordering::SeqCst);
-                }
-            });
-            std::thread::sleep(Duration::from_millis(50));
             assert!(
-                !removed.load(Ordering::SeqCst),
-                "the removal waits for the read"
+                matches!(registry.name_to_id.try_get_mut("model1"), TryResult::Locked),
+                "the name's slot is held through the read"
             );
-            remover
         });
-        remover.join().unwrap();
-        assert!(removed.load(Ordering::SeqCst));
+        assert!(registry.remove("model1").is_some());
         assert!(registry.with_entry_of("model1", |entry| entry.is_none()));
     }
 
-    /// A registration under a name that has no entry waits for
-    /// `with_entry_of` to return too, so a write made from the miss cannot
-    /// land after the registration it missed.
+    /// A name that has no entry has its slot held too, so a registration
+    /// under it cannot land between the miss and a write made from it; after
+    /// `with_entry_of` returns, the registration goes through.
     #[test]
     fn a_name_is_not_registered_while_its_absence_is_read() {
-        let registry = Arc::new(TokenizerRegistry::new());
-        let registered = Arc::new(AtomicBool::new(false));
-        let registrar = registry.with_entry_of("model1", |entry| {
+        let registry = TokenizerRegistry::new();
+        registry.with_entry_of("model1", |entry| {
             assert!(entry.is_none());
-            let registrar = std::thread::spawn({
-                let (registry, registered) = (Arc::clone(&registry), Arc::clone(&registered));
-                move || {
-                    let id = TokenizerRegistry::generate_id();
-                    registry.register(
-                        &id,
-                        "model1",
-                        "path/to/model",
-                        Arc::new(MockTokenizer::default()),
-                    );
-                    registered.store(true, Ordering::SeqCst);
-                }
-            });
-            std::thread::sleep(Duration::from_millis(50));
             assert!(
-                !registered.load(Ordering::SeqCst),
-                "the registration waits for the read"
+                matches!(registry.name_to_id.try_get_mut("model1"), TryResult::Locked),
+                "the vacant name's slot is held through the read"
             );
-            registrar
         });
-        registrar.join().unwrap();
-        assert!(registered.load(Ordering::SeqCst));
+        let id = TokenizerRegistry::generate_id();
+        assert_eq!(
+            registry.register(
+                &id,
+                "model1",
+                "path/to/model",
+                Arc::new(MockTokenizer::default())
+            ),
+            Some(id.clone())
+        );
         assert!(registry.with_entry_of("model1", |entry| entry.is_some()));
     }
 
