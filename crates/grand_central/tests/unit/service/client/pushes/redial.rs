@@ -30,6 +30,8 @@ async fn a_session_dialed_again_costs_no_generation_and_another_spec_goes_in_for
         taken(5),
         "the new session's answer"
     );
+    peer.end_session().await;
+    assert_eq!(next_hello(&mut peer).await.generation, 5);
     push(&peer, 6, RANDOM.as_bytes(), "yaml");
     assert_eq!(answered(&mut peer, &mut reading).await, taken(6));
     assert_eq!(runs(&engine), in_force, "the redial spent no generation");
