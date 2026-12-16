@@ -1725,3 +1725,211 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
         }
     }
 }
+
+#[test]
+fn answers_accepts_attempts_and_refuses_unbounded_or_shared_request_ids() {
+    let with_attempts = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    let cell = parse(&with_attempts).unwrap();
+    let Expectation::Answers(answers) = &cell.expect[0].expectation else {
+        panic!("the first expectation is of answers");
+    };
+    assert_eq!(answers.attempts, Some(Bound::exactly(1)));
+
+    let zero_attempts = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 0",
+    );
+    assert!(parse(&zero_attempts).is_ok());
+
+    let unbounded = edited(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: { min: 0 }",
+    );
+    assert_eq!(
+        refusal(&unbounded),
+        "entry 1 of the expected answers: `attempts` holds of every count"
+    );
+
+    let shared = edited(
+        r#"headers: { x-key: "key-${n}" }"#,
+        r#"headers: { x-key: "key-${n}", x-request-id: fixed }"#,
+    )
+    .replace(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    assert!(
+        refusal(&shared).contains("sends one literal `x-request-id`"),
+        "{}",
+        refusal(&shared)
+    );
+
+    let distinct = edited(
+        r#"headers: { x-key: "key-${n}" }"#,
+        r#"headers: { x-key: "key-${n}", x-request-id: "req-${n}" }"#,
+    )
+    .replace(
+        "took_ms: { max: 500 }",
+        "took_ms: { max: 500 }\n      attempts: 1",
+    );
+    assert!(parse(&distinct).is_ok());
+}
+
+#[test]
+fn answers_attempts_refuses_duplicate_x_request_id_across_sends() {
+    for (name, yaml) in [
+        (
+            "two literal sends",
+            "
+shows: Duplicate x-request-id across sends.
+workers: [{ name: a }]
+script:
+  - send: { as: first, headers: { x-request-id: fixed } }
+  - send: { as: second, headers: { x-request-id: fixed } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+        (
+            "two templated sends",
+            r#"
+shows: Duplicate templated x-request-id across sends.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 2, headers: { x-request-id: "req-${n}" } }
+  - send: { as: second, count: 2, headers: { x-request-id: "req-${n}" } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+        (
+            "templated collides with literal",
+            r#"
+shows: Templated x-request-id collides with literal in another send.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 2, headers: { x-request-id: "req-${n}" } }
+  - send: { as: second, headers: { x-request-id: req-1 } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("x-request-id"), "{name}: {msg}");
+    }
+}
+
+#[test]
+fn answers_attempts_on_grpc_refuses_shared_or_empty_body_rid() {
+    for (name, yaml) in [
+        (
+            "single send shared literal rid",
+            "
+shows: gRPC shared rid in one send.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+",
+        ),
+        (
+            "cross-send shared rid",
+            "
+shows: gRPC shared rid across sends.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: first
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+  - send:
+      as: second
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+        (
+            "empty body rid on grpc",
+            r#"
+shows: gRPC empty rid.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      path: /generate
+      body: { model: mock-model, rid: "", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+        (
+            "rid collides with x-request-id across sends on grpc",
+            "
+shows: gRPC rid collides with another send x-request-id.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: first
+      path: /generate
+      body: { model: mock-model, rid: talk-1, text: hello }
+  - send:
+      as: second
+      headers: { x-request-id: talk-1 }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+",
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("body.rid"), "{name}: {msg}");
+    }
+
+    // Distinct gRPC body.rid values and HTTP shared body.rid with unique x-request-id stay valid.
+    parse(
+        r#"
+shows: gRPC distinct rids.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 2
+      path: /generate
+      body: { model: mock-model, rid: "talk-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+    )
+    .unwrap();
+    parse(
+        "
+shows: HTTP shared rid still has unique x-request-id.
+workers: [{ name: a }]
+script:
+  - send:
+      as: plain
+      count: 2
+      body: { model: mock-model, rid: talk-1, messages: [{ role: user, content: hello }] }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+",
+    )
+    .unwrap();
+}

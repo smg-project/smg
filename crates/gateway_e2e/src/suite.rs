@@ -23,6 +23,7 @@ use crate::{
     files::{self, new_folder},
     http, invariants,
     script::{self, Seen},
+    trace,
 };
 
 /// How long one cell may take, from the start of its bed to its last check.
@@ -427,18 +428,39 @@ async fn findings(
     bed::own_run_folder(dir)?;
     files::make_way(&dir.join(SEEN_FILE))?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
-    let seen = script::run(&cell.cell, &mut bed, client).await;
-    let findings = match seen.and_then(|seen| write_seen(dir, &seen).map(|()| seen)) {
-        Ok(seen) => {
-            let fill = |text: &str| script::fill(text, None, &bed);
-            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
-            findings.extend(invariants::check(cell, &seen, &bed, client).await);
-            Ok(findings)
-        }
-        Err(error) => Err(error),
-    };
+    let findings = run_on_bed(cell, &mut bed, dir, client).await;
     bed.stop().await;
     findings
+}
+
+/// Runs `cell`'s script and checks on an already started `bed`, writing `seen.json`
+/// even when the script fails.
+async fn run_on_bed(
+    cell: &Loaded,
+    bed: &mut Bed,
+    dir: &Path,
+    client: &Client,
+) -> Result<Vec<String>> {
+    let (mut seen, ran) = script::run_to_end(&cell.cell, bed, client).await;
+    match ran {
+        Ok(()) => {
+            let fill = |text: &str| script::fill(text, None, bed);
+            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+            let (invariant_findings, at_rest) =
+                invariants::check_with_page(cell, &seen, bed, client).await;
+            findings.extend(invariant_findings);
+            let page = at_rest.as_deref().unwrap_or(&seen.metrics);
+            let (trace, trace_findings) =
+                trace::check(cell, &seen.receipts, bed, client, page).await;
+            seen.trace = trace;
+            findings.extend(trace_findings);
+            write_seen(dir, &seen).map(|()| findings)
+        }
+        Err(error) => {
+            let _ = write_seen(dir, &seen);
+            Err(error)
+        }
+    }
 }
 
 /// Writes what the run saw into the cell's run folder, for a reader of a

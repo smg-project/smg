@@ -41,6 +41,17 @@ The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding`, `a
 The `smg_policy_admission_requests_total` family counts only the requests of a held band.
 So it cannot sum to every request, and this rule does not read it.
 
+## Decisions under a controller
+
+A cell that declares `controller` expects its controller, not the gateway's own engine, to decide every request unless the cell explicitly expects `smg_policy_placed_without_controller_total`.
+After the gateway comes to rest, the harness checks three signals on the gateway:
+
+- `smg_policy_placed_without_controller_total` must be zero across every `reason`.
+- `smg_policy_sheds_total` on the gateway's own page must be zero (refusals decided by the controller count on the controller's page alone).
+- When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on the gateway must not hold a local decision for any request sent to the gateway.
+
+The summary is written into `trace` in `seen.json`.
+
 ## No rule reads a worker's peak
 
 A load limit under an `enforce` scheduler holds a request only while no worker has room.

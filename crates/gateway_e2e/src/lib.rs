@@ -34,6 +34,8 @@ mod files;
 pub mod http;
 pub mod invariants;
 pub mod metrics;
+pub mod receipts;
 pub mod script;
 pub mod suite;
+pub mod trace;
 mod written;

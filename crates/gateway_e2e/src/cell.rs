@@ -643,6 +643,14 @@ impl Cell {
                         "{}: `took_ms` holds of every time",
                         at()
                     );
+                    ensure!(
+                        !answers.attempts.is_some_and(|bound| bound.holds_of_all()),
+                        "{}: `attempts` holds of every count",
+                        at()
+                    );
+                    if answers.attempts.is_some() {
+                        self.check_attempts_ids(of, &at)?;
+                    }
                     for (name, rule) in &answers.headers {
                         ensure!(
                             HeaderName::from_bytes(name.as_bytes()).is_ok(),
@@ -714,6 +722,188 @@ impl Cell {
         }
         Ok(())
     }
+
+    fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
+        let has_grpc = self.workers.iter().any(Worker::speaks_grpc);
+        let mut ids = Vec::new();
+        for step in &self.script {
+            let Step::Send(send) = step else {
+                continue;
+            };
+            for (name, value) in &send.headers {
+                if name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+                    ids.push(IdTemplate {
+                        send: &send.name,
+                        template: value,
+                        count: send.count,
+                        kind: "`x-request-id`",
+                    });
+                }
+            }
+            if has_grpc {
+                if let Some(rid) = send.body.as_ref().and_then(|body| body.get("rid")) {
+                    match rid {
+                        Value::Null => {}
+                        Value::String(text) if text.is_empty() => {
+                            ensure!(
+                                send.name != of,
+                                "{}: the send `{of}` carries an empty `body.rid`, and gRPC \
+                                 requests carry `body.rid` instead of `x-request-id`, so \
+                                 `attempts` cannot match its receipts",
+                                at()
+                            );
+                        }
+                        Value::String(text) => ids.push(IdTemplate {
+                            send: &send.name,
+                            template: text,
+                            count: send.count,
+                            kind: "gRPC `body.rid`",
+                        }),
+                        _ => {
+                            ensure!(
+                                send.name != of,
+                                "{}: the send `{of}` carries a non-string `body.rid`, and gRPC \
+                                 requests carry `body.rid` instead of `x-request-id`, so \
+                                 `attempts` cannot match its receipts",
+                                at()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (i, left) in ids.iter().enumerate() {
+            if left.send == of
+                && left.count > 1
+                && !placeholders(left.template).contains(&REQUEST_NUMBER)
+            {
+                let note = if left.kind == "gRPC `body.rid`" {
+                    " (gRPC requests carry `body.rid` instead of `x-request-id`)"
+                } else {
+                    ""
+                };
+                bail!(
+                    "{}: the send `{of}` sends one literal {} on every request, so `attempts` \
+                     cannot tell its requests apart{note}",
+                    at(),
+                    left.kind
+                );
+            }
+            for right in &ids[i + 1..] {
+                if left.send != of && right.send != of {
+                    continue;
+                }
+                if left.send == right.send {
+                    if left.kind != right.kind && left.template != right.template {
+                        if let Some(shared) = cross_index_collision(left, right) {
+                            bail!(
+                                "{}: the send `{of}` reuses `{shared}` across {} and {}, so \
+                                 `attempts` cannot tell its requests apart",
+                                at(),
+                                left.kind,
+                                right.kind
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if let Some(shared) = templates_collide(left, right) {
+                    let (own, other) = if left.send == of {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    bail!(
+                        "{}: the send `{of}` shares `{shared}` ({}) with send `{}` ({}), so \
+                         `attempts` cannot tell their requests apart",
+                        at(),
+                        own.kind,
+                        other.send,
+                        other.kind
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct IdTemplate<'a> {
+    send: &'a str,
+    template: &'a str,
+    count: u32,
+    kind: &'static str,
+}
+
+const MAX_EXPAND_CHECK: u32 = 4096;
+
+fn fill_number(template: &str, number: u32) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, behind)) = after.split_once('}') else {
+            break;
+        };
+        out.push_str(before);
+        if name == REQUEST_NUMBER {
+            out.push_str(&number.to_string());
+        } else {
+            out.push_str("${");
+            out.push_str(name);
+            out.push('}');
+        }
+        rest = behind;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn matches_template(literal: &str, template: &str, count: u32) -> Option<u32> {
+    if !placeholders(template).contains(&REQUEST_NUMBER) {
+        return (literal == template).then_some(0);
+    }
+    let (prefix, _) = template.split_once("${n}")?;
+    let after = literal.strip_prefix(prefix)?;
+    let max_digits = after.bytes().take_while(u8::is_ascii_digit).count().min(10);
+    (1..=max_digits).find_map(|len| {
+        let n = after[..len].parse::<u32>().ok()?;
+        (n < count && fill_number(template, n) == literal).then_some(n)
+    })
+}
+
+fn templates_collide(left: &IdTemplate<'_>, right: &IdTemplate<'_>) -> Option<String> {
+    if left.template == right.template {
+        return Some(fill_number(left.template, 0));
+    }
+    let left_has_n = placeholders(left.template).contains(&REQUEST_NUMBER);
+    let right_has_n = placeholders(right.template).contains(&REQUEST_NUMBER);
+    match (left_has_n, right_has_n) {
+        (false, false) => None,
+        (false, true) => matches_template(left.template, right.template, right.count)
+            .map(|_| left.template.to_string()),
+        (true, false) => matches_template(right.template, left.template, left.count)
+            .map(|_| right.template.to_string()),
+        (true, true) => (0..left.count.min(MAX_EXPAND_CHECK))
+            .find_map(|n| {
+                let candidate = fill_number(left.template, n);
+                matches_template(&candidate, right.template, right.count).map(|_| candidate)
+            })
+            .or_else(|| {
+                (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                    let candidate = fill_number(right.template, n);
+                    matches_template(&candidate, left.template, left.count).map(|_| candidate)
+                })
+            }),
+    }
+}
+
+fn cross_index_collision(left: &IdTemplate<'_>, right: &IdTemplate<'_>) -> Option<String> {
+    (0..left.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+        let candidate = fill_number(left.template, n);
+        matches_template(&candidate, right.template, right.count)
+            .filter(|m| *m != n)
+            .map(|_| candidate)
+    })
 }
 
 /// Calls `read` with every text of a JSON value, at any depth.

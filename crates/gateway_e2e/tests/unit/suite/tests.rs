@@ -634,3 +634,194 @@ fn a_passing_run_leaves_a_replacement_run_folder_alone() {
     let error = format!("{:#}", closed.unwrap_err());
     assert!(error.contains("the run folder was replaced"), "{error}");
 }
+
+#[tokio::test]
+async fn when_a_script_fails_open_requests_are_drained_and_seen_is_still_written() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    // First request (closed) gets 200; second request (open) blocks until client disconnects.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway_url = format!("http://{}", listener.local_addr().unwrap());
+    let (closed_tx, closed_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Request 1: closed send `first`.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+        drop(stream);
+
+        // Request 2: open send `held`; wait until the harness aborts and closes the socket.
+        let (mut open_stream, _) = listener.accept().unwrap();
+        let _ = open_stream.read(&mut buf);
+        loop {
+            match open_stream.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let metrics_url = writing(|_| {
+        let body = "smg_policy_admission_requests_total{admission=\"gate\",band=\"0\",result=\"held\"} 0\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": "e2e-1-first"
+            }],
+            "next": 1
+        })
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway_url;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "fail/seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: A script that fails mid-run with an open request.
+workers: [{ name: a }]
+script:
+  - send: { as: first }
+  - send: { as: held, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, is: 99 }
+      within_ms: 100
+expect:
+  - answers: { of: first, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+
+    let client = http::client().unwrap();
+    let failed = run_on_bed(&loaded, &mut bed, &dir, &client)
+        .await
+        .unwrap_err();
+    assert!(format!("{failed:#}").contains("step 3"), "{failed:#}");
+
+    // The open request was drained and closed before `run_on_bed` returned.
+    closed_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open request connection closed when script failed");
+
+    // `seen.json` was still written with step 1's answer and per-id receipts.
+    let seen_text = fs::read_to_string(dir.join(SEEN_FILE)).expect("seen.json written on failure");
+    let seen: Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen["answers"]["first"][0]["status"], 200);
+    assert_eq!(seen["answers"]["first"][0]["id"], "e2e-1-first");
+    assert_eq!(seen["receipts"]["sent"].as_array().unwrap().len(), 2);
+    assert_eq!(seen["receipts"]["by_id"]["e2e-1-first"][0]["worker"], "a");
+}
+
+#[tokio::test]
+async fn controller_cell_fails_when_gateway_places_a_request_without_its_controller() {
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    let gateway = serving(|_| json!({ "ok": true }));
+    let metrics_url = writing(|_| {
+        let body = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n\
+smg_worker_selection_total{policy=\"default\"} 1\n\
+smg_policy_placed_without_controller_total{reason=\"late\"} 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": "e2e-1-burst"
+            }],
+            "next": 1
+        })
+    });
+
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "controller/local-fallback".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: A controller cell whose gateway fell back locally.
+controller: { replicas: [lead] }
+workers: [{ name: a }]
+script:
+  - send: { as: burst }
+expect:
+  - answers: { of: burst, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+
+    let client = http::client().unwrap();
+    let findings = run_on_bed(&loaded, &mut bed, &dir, &client).await.unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("smg_policy_placed_without_controller_total")
+            && findings[0].contains("late=1"),
+        "{findings:?}"
+    );
+    let seen: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(SEEN_FILE)).unwrap()).unwrap();
+    assert_eq!(seen["trace"]["without_controller"]["late"], 1);
+}

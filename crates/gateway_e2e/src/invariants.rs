@@ -41,13 +41,28 @@ const POLL: Duration = Duration::from_millis(50);
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
+    check_with_page(cell, seen, bed, client).await.0
+}
+
+/// Runs the invariants and also returns the settled at-rest metrics page.
+pub(crate) async fn check_with_page(
+    cell: &Loaded,
+    seen: &Seen,
+    bed: &Bed,
+    client: &Client,
+) -> (Vec<String>, Option<Vec<Sample>>) {
     let spec = match serde_yaml::from_slice::<Value>(&cell.spec_text) {
         Ok(spec) => spec,
-        Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
+        Err(error) => {
+            return (
+                vec![format!("the rules could not read the cell's spec: {error}")],
+                None,
+            )
+        }
     };
     let holds: Vec<Series> = holding(&spec).collect();
     let sent = sent_to_gateway(&cell.cell);
-    settle(
+    let (findings, last) = settle(
         sleep(REST_WITHIN),
         || at_rest(seen, bed, client),
         |(booked, page): &(Vec<Series>, Vec<Sample>)| {
@@ -57,7 +72,8 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
             findings
         },
     )
-    .await
+    .await;
+    (findings, last.map(|(_, page)| page))
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
@@ -66,22 +82,26 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
-) -> Vec<String> {
-    let mut last = None;
+) -> (Vec<String>, Option<T>) {
+    let mut last: Option<(Vec<String>, T)> = None;
     let reads = async {
         loop {
-            let findings = match read().await {
-                Ok(page) => rules(&page),
+            let page = match read().await {
+                Ok(page) => page,
                 Err(error) => {
-                    return vec![format!(
-                        "the rules could not read the gateway at rest: {error:#}"
-                    )]
+                    return (
+                        vec![format!(
+                            "the rules could not read the gateway at rest: {error:#}"
+                        )],
+                        None,
+                    )
                 }
             };
+            let findings = rules(&page);
             if findings.is_empty() {
-                return findings;
+                return (findings, Some(page));
             }
-            last = Some(findings);
+            last = Some((findings, page));
             sleep(POLL).await;
         }
     };
@@ -91,12 +111,18 @@ async fn settle<T, F: Future<Output = Result<T>>>(
         findings = reads => Some(findings),
     };
     settled.unwrap_or_else(|| {
-        last.unwrap_or_else(|| {
-            vec![format!(
-                "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
-                 count or the metrics page did not answer"
-            )]
-        })
+        last.map_or_else(
+            || {
+                (
+                    vec![format!(
+                        "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
+                         count or the metrics page did not answer"
+                    )],
+                    None,
+                )
+            },
+            |(findings, page)| (findings, Some(page)),
+        )
     })
 }
 

@@ -17,7 +17,12 @@ use tokio::{
 use super::{
     beside_open, fill, held_so_far, open::held_open, page_beside, Answer, Seen, CHAT, POLL,
 };
-use crate::{bed::Bed, cell::SendStep, http};
+use crate::{
+    bed::Bed,
+    cell::SendStep,
+    http,
+    receipts::{Receipts, REQUEST_ID_HEADER},
+};
 
 /// The model every mock worker serves.
 const MODEL: &str = "mock-model";
@@ -45,7 +50,7 @@ pub(super) async fn run<'a>(
     held: &mut Option<(f64, u64)>,
     seen: &mut Seen,
 ) -> Result<()> {
-    let requests = requests(send, bed, client)?;
+    let requests = requests(send, bed, client, &mut seen.receipts)?;
     // What the workers this send's requests go to have counted
     // so far: the worker a send names, or all of them together.
     // A read send to the gateway is held against no count, and
@@ -61,7 +66,7 @@ pub(super) async fn run<'a>(
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {
-        for (number, request) in requests.into_iter().enumerate() {
+        for (number, (_, request)) in requests.into_iter().enumerate() {
             open.spawn(held_open(send.name.clone(), number, request));
         }
         // The requests are on their way: each is counted when it
@@ -83,7 +88,17 @@ pub(super) async fn run<'a>(
         } else {
             in_turn(requests).await
         };
-        for answer in &mut answers {
+        for (number, answer) in answers.iter_mut().enumerate() {
+            if send.to.is_none() && answer.came() {
+                if let Some(echoed) = answer.headers.get(REQUEST_ID_HEADER) {
+                    if echoed != &answer.id {
+                        if let Ok(number) = u32::try_from(number) {
+                            seen.receipts.rebind(&send.name, number, echoed);
+                        }
+                        answer.id = echoed.clone();
+                    }
+                }
+            }
             answer.worker = served_by(answer, send, bed);
         }
         seen.answers.insert(send.name.clone(), answers);
@@ -178,8 +193,13 @@ fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
     })
 }
 
-/// The requests of one send, ready to leave.
-fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
+/// The requests of one send, each paired with its request ID, ready to leave.
+fn requests(
+    send: &SendStep,
+    bed: &Bed,
+    client: &Client,
+    receipts: &mut Receipts,
+) -> Result<Vec<(String, RequestBuilder)>> {
     let target = match &send.to {
         Some(worker) => bed.worker(worker)?.url.as_str(),
         None => bed.gateway(send.via.clone().flatten().as_deref())?,
@@ -191,20 +211,41 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         .headers
         .keys()
         .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
+    let explicit_id = send
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+        .map(|(_, value)| value.as_str());
     let requests = (0..send.count)
         .map(|number| {
             let body = match &send.body {
                 Some(body) => filled(body, number, bed),
                 None => chat(send.prompt_tokens),
             };
+            let rid = body.get("rid").and_then(Value::as_str);
+            let filled_id = explicit_id.map(|value| fill(value, Some(number), bed));
+            let id = receipts.issue(
+                &send.name,
+                number,
+                send.to.as_deref(),
+                send.open,
+                filled_id.as_deref(),
+                rid,
+            );
             let request = if typed {
                 client.post(&url).body(body.to_string())
             } else {
                 http::with_json(client.post(&url), &body)
             };
-            send.headers.iter().fold(request, |request, (name, value)| {
+            let request = send.headers.iter().fold(request, |request, (name, value)| {
                 request.header(name, fill(value, Some(number), bed))
-            })
+            });
+            let request = if filled_id.is_none() {
+                request.header(REQUEST_ID_HEADER, &id)
+            } else {
+                request
+            };
+            (id, request)
         })
         .collect();
     Ok(requests)
@@ -239,20 +280,20 @@ fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
 
 /// Sends the requests one after another, each when the one before it was
 /// answered.
-async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn in_turn(requests: Vec<(String, RequestBuilder)>) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
-    for request in requests {
-        answers.push(answer(request).await);
+    for (id, request) in requests {
+        answers.push(answer(id, request).await);
     }
     answers
 }
 
 /// Sends the requests together. The answers stand in the requests' order.
-async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn together(requests: Vec<(String, RequestBuilder)>) -> Vec<Answer> {
     let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
     let mut sent = JoinSet::new();
-    for (index, request) in requests.into_iter().enumerate() {
-        sent.spawn(async move { (index, answer(request).await) });
+    for (index, (id, request)) in requests.into_iter().enumerate() {
+        sent.spawn(async move { (index, answer(id, request).await) });
     }
     while let Some(joined) = sent.join_next().await {
         if let Ok((index, answer)) = joined {
@@ -265,7 +306,7 @@ async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
 }
 
 /// Sends one request and reads its answer to the end.
-async fn answer(request: RequestBuilder) -> Answer {
+async fn answer(id: String, request: RequestBuilder) -> Answer {
     let start = Instant::now();
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
@@ -283,12 +324,16 @@ async fn answer(request: RequestBuilder) -> Answer {
     };
     let mut answer = match read.await {
         Ok((status, headers, body)) => Answer {
+            id,
             status,
             headers,
             body,
             ..Answer::default()
         },
-        Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
+        Err(error) => Answer {
+            id,
+            ..Answer::none(format!("{:#}", anyhow::Error::from(error)))
+        },
     };
     answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     answer

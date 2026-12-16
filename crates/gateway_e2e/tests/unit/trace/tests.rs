@@ -1,0 +1,226 @@
+use super::*;
+use crate::{bed::tests::writing, cell, http, metrics, receipts::Receipts};
+
+#[test]
+fn trace_reads_controller_and_local_fallback_counts_from_metrics() {
+    let page = metrics::parse(
+        r#"
+smg_worker_selection_total{policy="controller",connection_mode="http"} 8
+smg_worker_selection_total{policy="default",connection_mode="http"} 2
+smg_policy_placed_without_controller_total{reason="late"} 1
+smg_policy_placed_without_controller_total{reason="no-session"} 1
+smg_policy_sheds_total{reason="flow-limit",name="admission"} 1
+"#,
+    );
+    let trace = Trace::from_metrics(&page);
+    assert_eq!(trace.by_controller, 8);
+    assert_eq!(trace.placed_locally(), 2);
+    assert_eq!(trace.shed_locally(), 1);
+    assert_eq!(trace.without_controller["late"], 1);
+    assert_eq!(trace.without_controller["no-session"], 1);
+    assert_eq!(trace.local_sheds["flow-limit/admission"], 1);
+
+    let findings = check_controller(&trace, false);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("placed 2 request(s) without its controller")
+            && findings[0].contains("late=1")
+            && findings[0].contains("no-session=1"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("refused 1 request(s) without its controller")
+            && findings[1].contains("flow-limit/admission=1"),
+        "{findings:?}"
+    );
+
+    // Explicitly allowing local placement suppresses the default findings.
+    assert!(check_controller(&trace, true).is_empty());
+}
+
+#[test]
+fn controller_only_decisions_produce_no_findings() {
+    let page = metrics::parse(
+        r#"
+smg_worker_selection_total{policy="controller",connection_mode="grpc"} 10
+"#,
+    );
+    let trace = Trace::from_metrics(&page);
+    assert_eq!(trace.by_controller, 10);
+    assert_eq!(trace.placed_locally(), 0);
+    assert_eq!(trace.shed_locally(), 0);
+    assert!(check_controller(&trace, false).is_empty());
+}
+
+#[test]
+fn explain_local_decision_fails_controller_check() {
+    let mut trace = Trace::default();
+    trace
+        .explained
+        .insert("e2e-1-burst".to_string(), Origin::Controller);
+    assert!(check_controller(&trace, false).is_empty());
+
+    trace
+        .explained
+        .insert("e2e-2-burst".to_string(), Origin::Gateway);
+    let findings = check_controller(&trace, false);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("1 local decision(s)") && findings[0].contains("`e2e-2-burst`"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn spec_explain_sample_and_local_fallback_expectation_detection() {
+    assert_eq!(spec_explain_sample(b"apiVersion: smg.policy/v1\n"), None);
+    assert_eq!(spec_explain_sample(b"explain: { sample: 0 }\n"), None);
+    assert_eq!(spec_explain_sample(b"explain: { sample: 1 }\n"), Some(1));
+    assert_eq!(spec_explain_sample(b"explain: { sample: 4 }\n"), Some(4));
+
+    let expect_none = cell::parse(
+        "
+shows: A cell.
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_policy_placed_without_controller_total, is: 0 }
+",
+    )
+    .unwrap();
+    assert!(!expects_local_placement(&expect_none.expect));
+
+    let expect_local = cell::parse(
+        "
+shows: A cell.
+workers: [{ name: a }]
+script: [{ send: { as: one } }]
+expect:
+  - answers: { of: one, status: 200 }
+  - metric: { name: smg_policy_placed_without_controller_total, min: 1 }
+",
+    )
+    .unwrap();
+    assert!(expects_local_placement(&expect_local.expect));
+}
+
+#[tokio::test]
+async fn explain_requests_classifies_gateway_and_controller_origins() {
+    let gateway = writing(|number| match number {
+        0 => {
+            let body = r#"{"outcome":"pick"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        _ => {
+            let body = r#"{"error":"No decision of that request id is in the ring","code":"DECISION_NOT_KEPT"}"#;
+            format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+    });
+    let mut receipts = Receipts::default();
+    let local_id = receipts.issue("burst", 0, None, false, Some("req/with/slash"), None);
+    let remote_id = receipts.issue("burst", 1, None, false, None, None);
+    // Direct sends to a worker are skipped.
+    receipts.issue("direct", 0, Some("a"), false, None, None);
+
+    let client = http::client().unwrap();
+    let explained = explain_requests(&gateway, &client, &receipts, true, 1)
+        .await
+        .unwrap();
+    assert_eq!(explained.get(&local_id), Some(&Origin::Gateway));
+    assert_eq!(explained.get(&remote_id), Some(&Origin::Controller));
+    assert_eq!(explained.len(), 2);
+}
+
+#[tokio::test]
+async fn explain_requests_checks_rid_when_gateway_ring_keys_body_rid() {
+    let gateway = writing(|number| match number {
+        // First lookup by `x-request-id` misses; second lookup by `rid` hits.
+        0 => {
+            let body = r#"{"error":"No decision of that request id is in the ring","code":"DECISION_NOT_KEPT"}"#;
+            format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        _ => {
+            let body = r#"{"outcome":"pick"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+    });
+    let mut receipts = Receipts::default();
+    let id = receipts.issue("burst", 0, None, false, None, Some("rid-local"));
+    let client = http::client().unwrap();
+    let explained = explain_requests(&gateway, &client, &receipts, true, 1)
+        .await
+        .unwrap();
+    assert_eq!(explained.get(&id), Some(&Origin::Gateway));
+}
+
+#[tokio::test]
+async fn explain_requests_fails_on_explain_sample_off_and_grand_central_off() {
+    let client = http::client().unwrap();
+    for code in ["EXPLAIN_SAMPLE_OFF", "GRAND_CENTRAL_OFF"] {
+        let body = format!(r#"{{"error":"explain disabled","code":"{code}"}}"#);
+        let gateway = writing(move |_| {
+            format!(
+                "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let mut receipts = Receipts::default();
+        receipts.issue("burst", 0, None, false, None, None);
+        let err = explain_requests(&gateway, &client, &receipts, true, 1)
+            .await
+            .expect_err(code);
+        assert!(format!("{err:#}").contains(code), "{code}: {err:#}");
+    }
+}
+
+#[tokio::test]
+async fn explain_requests_skips_empty_rid_and_refuses_dot_segment_ids() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen_hits = Arc::clone(&hits);
+    let gateway = writing(move |_| {
+        seen_hits.fetch_add(1, Ordering::SeqCst);
+        let body = r#"{"error":"No decision of that request id is in the ring","code":"DECISION_NOT_KEPT"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut receipts = Receipts::default();
+    receipts.issue("burst", 0, None, false, None, Some(""));
+    let client = http::client().unwrap();
+    explain_requests(&gateway, &client, &receipts, true, 1)
+        .await
+        .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    for bad in ["", ".", ".."] {
+        assert!(
+            explain_url("http://127.0.0.1:8000", bad).is_err(),
+            "expected error for `{bad}`"
+        );
+    }
+}

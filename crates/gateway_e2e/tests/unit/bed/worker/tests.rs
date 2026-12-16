@@ -84,3 +84,66 @@ fn a_grpc_worker_opens_its_grpc_port_alone_and_is_named_by_it() {
     );
     assert_eq!(scheme(&worker), "grpc");
 }
+
+#[tokio::test]
+async fn collect_receipts_reads_every_live_worker_and_reports_the_first_failure() {
+    use serde_json::json;
+
+    use crate::{
+        bed::tests::{hanging_up, serving, with_admin},
+        http,
+        receipts::Receipts,
+    };
+
+    let mut bed = bed_of(&[
+        ("a", "http://127.0.0.1:7001"),
+        ("b", "http://127.0.0.1:7002"),
+    ]);
+    let mut receipts = Receipts::default();
+    let id_a = receipts.issue("burst", 0, None, false, None, None);
+    let id_b = receipts.issue("burst", 1, None, false, None, None);
+    let id_a_copy = id_a.clone();
+    let id_b_copy = id_b.clone();
+    let admin_a = serving(move |_| {
+        json!({
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 100,
+                "worker": "http:7001",
+                "role": null,
+                "request_id": "",
+                "x_request_id": id_a_copy,
+            }],
+            "next": 1
+        })
+    });
+    let admin_b = serving(move |_| {
+        json!({
+            "records": [{
+                "seq": 1,
+                "arrived_unix_ns": 200,
+                "worker": "http:7002",
+                "role": null,
+                "request_id": "",
+                "x_request_id": id_b_copy,
+            }],
+            "next": 1
+        })
+    });
+    with_admin(&mut bed, "a", &admin_a, "http:7001");
+    with_admin(&mut bed, "b", &admin_b, "http:7002");
+    let client = http::client().unwrap();
+
+    let (records, status) = bed.collect_receipts(&client).await;
+    status.unwrap();
+    receipts.ingest(records);
+    assert_eq!(receipts.workers_of(&id_a), ["a"]);
+    assert_eq!(receipts.workers_of(&id_b), ["b"]);
+
+    with_admin(&mut bed, "b", &hanging_up(""), "http:7002");
+    let (records, status) = bed.collect_receipts(&client).await;
+    assert!(status.is_err());
+    receipts.ingest(records);
+    assert_eq!(receipts.workers_of(&id_a), ["a"]);
+    assert_eq!(receipts.attempts(&id_b), 0);
+}

@@ -5,11 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{broken, tally};
 use crate::{
     cell::{Answers, Bound, HeaderRule, Statuses},
+    receipts::Receipts,
     script::Answer,
 };
 
 /// One send's answers against what the cell expects of them.
-pub(super) fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>) {
+pub(super) fn answers(
+    want: &Answers,
+    got: &[Answer],
+    receipts: &Receipts,
+    findings: &mut Vec<String>,
+) {
     let of = want.of.as_str();
     // The rules below read the answers that came: a request that got none
     // is a finding of its own.
@@ -76,6 +82,24 @@ pub(super) fn answers(want: &Answers, got: &[Answer], findings: &mut Vec<String>
             &format!("did not take {bound} ms"),
             |answer| answer.came() && !bound.holds(answer.took_ms),
         ));
+    }
+    if let Some(bound) = &want.attempts {
+        let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
+            answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
+        });
+        if let Some((index, first)) = breaking.next() {
+            let workers = receipts.workers_of(&first.id);
+            findings.push(format!(
+                "`{of}`: {} of {} answers did not reach a worker {bound} time(s); the first is \
+                 answer {} (id `{}`, received {} time(s) by {:?})",
+                breaking.count() + 1,
+                got.len(),
+                index + 1,
+                first.id,
+                workers.len(),
+                workers
+            ));
+        }
     }
 }
 

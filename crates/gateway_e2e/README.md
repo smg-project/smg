@@ -56,9 +56,9 @@ A gateway that took one would shut its worker list to the harness.
 The harness follows no redirect: a cell reads the answer of the program it asked.
 
 The suite checks every selected cell before creating any cell's run folder or replacing files from an earlier run.
-A cell's run folder holds each program's log, the spec the gateway ran, and `seen.json` with every answer the cell read.
-A run writes `seen.json` once its script has ended and the write succeeds.
-A cell that failed before then leaves the spec's copy and the logs its programs had written.
+A cell's run folder holds each program's log, the spec the gateway ran, and `seen.json` with every answer, per-request receipt, and decision-origin trace the run read.
+A run drains open requests and writes `seen.json` once its script ends, even when a script step fails.
+A cell whose bed never came up leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
 
 The harness runs on Unix only.

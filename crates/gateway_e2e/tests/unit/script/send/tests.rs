@@ -40,10 +40,11 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     let client = http::client().unwrap();
     let send = |text: &str| -> SendStep { serde_yaml::from_str(text).unwrap() };
     let built = |text: &str| -> Vec<reqwest::Request> {
-        requests(&send(text), &bed, &client)
+        let mut receipts = Receipts::default();
+        requests(&send(text), &bed, &client, &mut receipts)
             .unwrap()
             .into_iter()
-            .map(|request| request.build().unwrap())
+            .map(|(_, request)| request.build().unwrap())
             .collect()
     };
     let burst = built("{ as: burst, count: 3, headers: { x-key: \"key-${n}\" } }");
@@ -65,7 +66,13 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     );
     let body = direct[0].body().and_then(|body| body.as_bytes()).unwrap();
     assert_eq!(body, br#"{"prompt":"0"}"#);
-    assert!(requests(&send("{ as: lost, to: gone }"), &bed, &client).is_err());
+    assert!(requests(
+        &send("{ as: lost, to: gone }"),
+        &bed,
+        &client,
+        &mut Receipts::default()
+    )
+    .is_err());
 }
 
 /// A send that names its own content type, in any case, sends that value
@@ -77,8 +84,9 @@ fn a_send_that_names_its_content_type_sends_that_one_alone() {
     for name in ["content-type", "Content-Type", "CONTENT-TYPE"] {
         let text = format!("{{ as: plain, headers: {{ {name}: text/plain }} }}");
         let send: SendStep = serde_yaml::from_str(&text).unwrap();
-        let built = requests(&send, &bed, &client).unwrap();
-        let request = built.into_iter().next().unwrap().build().unwrap();
+        let built = requests(&send, &bed, &client, &mut Receipts::default()).unwrap();
+        let (_, request) = built.into_iter().next().unwrap();
+        let request = request.build().unwrap();
         let kinds: Vec<_> = request.headers().get_all(CONTENT_TYPE).iter().collect();
         assert_eq!(kinds, ["text/plain"], "{name}");
     }
@@ -109,14 +117,20 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_
     // A server that ends every connection with no answer.
     let address = hanging_up("");
     let client = http::client().unwrap();
-    let lost = || client.post(format!("{address}/v1/chat/completions"));
-    let answers = together(vec![lost(), lost(), lost()]).await;
+    let lost = |id: &str| {
+        (
+            id.to_string(),
+            client.post(format!("{address}/v1/chat/completions")),
+        )
+    };
+    let answers = together(vec![lost("r1"), lost("r2"), lost("r3")]).await;
     assert_eq!(answers.len(), 3);
-    for answer in &answers {
+    for (index, answer) in answers.iter().enumerate() {
+        assert_eq!(answer.id, format!("r{}", index + 1));
         assert_eq!(answer.status, 0, "{answer:?}");
         assert!(answer.in_short().starts_with("no answer ("), "{answer:?}");
     }
-    assert_eq!(in_turn(vec![lost()]).await.len(), 1);
+    assert_eq!(in_turn(vec![lost("r4")]).await.len(), 1);
 }
 
 #[tokio::test]
@@ -220,4 +234,48 @@ async fn an_open_request_that_failed_fails_its_step_on_the_read_that_reaches_the
         format!("{refused:#}"),
         "`backlog`: open request 1 ended with status 500 Internal Server Error"
     );
+}
+
+#[test]
+fn every_request_carries_a_unique_request_id_unless_the_send_states_one() {
+    use std::collections::BTreeSet;
+
+    let bed = bed();
+    let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let send: SendStep = serde_yaml::from_str("{ as: burst, count: 3 }").unwrap();
+    let built: Vec<_> = requests(&send, &bed, &client, &mut receipts)
+        .unwrap()
+        .into_iter()
+        .map(|(id, request)| (id, request.build().unwrap()))
+        .collect();
+    let ids: BTreeSet<String> = built
+        .iter()
+        .map(|(id, request)| {
+            let header = request
+                .headers()
+                .get(REQUEST_ID_HEADER)
+                .expect("every request carries an x-request-id")
+                .to_str()
+                .unwrap();
+            assert_eq!(header, id);
+            header.to_string()
+        })
+        .collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+
+    for name in ["x-request-id", "X-Request-Id", "X-REQUEST-ID"] {
+        let text = format!("{{ as: named, headers: {{ {name}: custom-id }} }}");
+        let send: SendStep = serde_yaml::from_str(&text).unwrap();
+        let built = requests(&send, &bed, &client, &mut receipts).unwrap();
+        let (id, request) = built.into_iter().next().unwrap();
+        let request = request.build().unwrap();
+        let values: Vec<_> = request
+            .headers()
+            .get_all(REQUEST_ID_HEADER)
+            .iter()
+            .collect();
+        assert_eq!(id, "custom-id", "{name}");
+        assert_eq!(values, ["custom-id"], "{name}");
+    }
 }
