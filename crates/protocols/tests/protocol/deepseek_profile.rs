@@ -216,6 +216,134 @@ fn deepseek_required_allowed_tools_validate_in_either_thinking_mode() {
     }
 }
 
+/// The codes validation refuses a request with; empty when it passes.
+fn refusal_codes(req: &ChatCompletionRequest) -> Vec<String> {
+    req.validate().err().map_or_else(Vec::new, |errors| {
+        errors
+            .field_errors()
+            .values()
+            .flat_map(|errors| errors.iter().map(|error| error.code.to_string()))
+            .collect()
+    })
+}
+
+/// DeepSeek's API reads a forced tool choice (`required` or a named function)
+/// on a request that declares no tools as `auto`: `[user "q"]` with either
+/// counts 5 prompt tokens on deepseek-flash and deepseek-v4-pro, the count of
+/// the prompt without the choice (measured 2026-12-15 and 2026-12-16). Such a
+/// request validates and normalizes to the request without the choice, in
+/// either thinking mode, with no tool list or an empty one. Before, it was
+/// refused with `tool_choice_requires_tools`.
+#[test]
+fn deepseek_reads_a_forced_choice_without_tools_as_auto_as_its_api_does() {
+    for model in [
+        "deepseek-flash",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4-Pro",
+    ] {
+        for choice in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "get_time"}}),
+        ] {
+            for extra in [
+                json!({}),
+                json!({"thinking": {"type": "disabled"}}),
+                json!({"tools": []}),
+                json!({"functions": []}),
+            ] {
+                let mut without = extra;
+                without["model"] = json!(model);
+                let mut with = without.clone();
+                with["tool_choice"] = choice.clone();
+                let req = request(with.clone());
+                assert_eq!(refusal_codes(&req), Vec::<String>::new(), "{with}");
+                assert_eq!(
+                    serde_json::to_value(&req).unwrap(),
+                    serde_json::to_value(request(without)).unwrap(),
+                    "{with} normalizes to the request without its choice"
+                );
+            }
+        }
+    }
+}
+
+/// Only the DeepSeek V4 family's profile drops a forced choice over no tools:
+/// a generic model and DeepSeek V3.2 still refuse it.
+#[test]
+fn other_models_still_refuse_a_forced_choice_without_tools() {
+    for model in ["m", "deepseek-ai/DeepSeek-V3.2"] {
+        for choice in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "get_time"}}),
+        ] {
+            let req = request(json!({"model": model, "tool_choice": choice}));
+            assert_eq!(
+                refusal_codes(&req),
+                ["tool_choice_requires_tools"],
+                "{model} {choice}"
+            );
+        }
+    }
+}
+
+/// A DeepSeek request keeps every other tool choice as sent. A forced choice
+/// stays over tools declared in `tools` or in the deprecated `functions`.
+/// `none` and `auto` stay without tools. An allowed-tools choice, which
+/// DeepSeek's API does not have (it refuses one with a 422), is still refused
+/// without tools.
+#[test]
+fn deepseek_keeps_every_other_tool_choice_as_sent() {
+    let get_time = json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
+    for model in ["deepseek-flash", "deepseek-v4-pro"] {
+        for choice in [
+            json!("required"),
+            json!({"type": "function", "function": {"name": "get_time"}}),
+        ] {
+            for declared in [
+                json!({"tools": [{"type": "function", "function": get_time}]}),
+                json!({"functions": [get_time]}),
+            ] {
+                let mut body = declared;
+                body["model"] = json!(model);
+                body["tool_choice"] = choice.clone();
+                let req = request(body.clone());
+                assert_eq!(refusal_codes(&req), Vec::<String>::new(), "{body}");
+                assert_eq!(
+                    serde_json::to_value(&req.tool_choice).unwrap(),
+                    choice,
+                    "{body} keeps its choice"
+                );
+            }
+        }
+        for choice in ["none", "auto"] {
+            let req = request(json!({"model": model, "tool_choice": choice}));
+            assert_eq!(
+                refusal_codes(&req),
+                Vec::<String>::new(),
+                "{model} {choice}"
+            );
+            assert_eq!(
+                serde_json::to_value(&req.tool_choice).unwrap(),
+                json!(choice),
+                "{model} keeps {choice}"
+            );
+        }
+        for mode in ["required", "auto"] {
+            let allowed = json!({"mode": mode, "tools": [{"type": "function",
+                "function": {"name": "get_time"}}]});
+            let req = request(json!({"model": model,
+                "tool_choice": {"type": "allowed_tools", "allowed_tools": allowed}}));
+            assert_eq!(
+                refusal_codes(&req),
+                ["tool_choice_requires_tools"],
+                "{model} allowed tools in {mode} mode"
+            );
+        }
+    }
+}
+
 #[test]
 fn deepseek_rejects_ambiguous_template_thinking_overrides() {
     for kwargs in [

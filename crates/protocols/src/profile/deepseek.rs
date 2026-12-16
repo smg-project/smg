@@ -37,7 +37,7 @@ use serde_json::Value;
 
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
-    common::invalid,
+    common::{invalid, ToolChoice, ToolChoiceValue},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -88,6 +88,7 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
             *effort = level.into();
         }
     }
+    drop_forced_choice_without_tools(req);
     // Native V4 and V4.1 renderers have different defaults and effort
     // precedence. Resolve the provider contract once and pass the same
     // highest-priority toggle to rendering, parser arming and validation.
@@ -95,6 +96,46 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     let kwargs = req.chat_template_kwargs.get_or_insert_default();
     if kwargs.get("thinking").is_none_or(Value::is_null) {
         kwargs.insert("thinking".into(), Value::Bool(enabled));
+    }
+}
+
+/// DeepSeek's API reads a forced `tool_choice` (`required` or a named
+/// function) as `auto` on a request that declares no tools: there is no tool
+/// to call, and it renders the prompt without the choice. The choice is
+/// dropped here, so the request validates and renders that prompt. With
+/// `required`, `[user "q"]` counts 5 prompt tokens on deepseek-flash and
+/// deepseek-v4-pro, the count of the prompt without it (measured 2026-12-15).
+/// With a named function it counts 5 too, and 31 on deepseek-flash with
+/// thinking on, again the count without the choice (measured 2026-12-16).
+/// The vendor's own request conversion resolves a choice over no tools to
+/// `auto` (deepseek-recipe 0.2.3, `convert_tools`).
+///
+/// An empty `tools` list declares none: `required` beside one counts 5 on
+/// deepseek-flash as well. The deprecated `functions` do declare tools,
+/// because the request takes them as its `tools` after the profile's
+/// rewrites. `none` and `auto` stay as sent. So does an allowed-tools choice,
+/// which core validation refuses without tools: the API has no such choice
+/// and refuses one (a 422 on deepseek-flash, measured 2026-12-16). Under
+/// every other profile, core validation refuses a forced choice without
+/// tools (`tool_choice_requires_tools`).
+fn drop_forced_choice_without_tools(req: &mut ChatCompletionRequest) {
+    if !matches!(
+        req.tool_choice,
+        Some(ToolChoice::Value(ToolChoiceValue::Required) | ToolChoice::Function { .. })
+    ) {
+        return;
+    }
+    #[expect(
+        deprecated,
+        reason = "the request takes `functions` as its `tools` after the profile's rewrites"
+    )]
+    let functions = req.functions.as_deref();
+    let declares_tools = match req.tools.as_deref() {
+        Some(tools) => !tools.is_empty(),
+        None => functions.is_some_and(|functions| !functions.is_empty()),
+    };
+    if !declares_tools {
+        req.tool_choice = None;
     }
 }
 
