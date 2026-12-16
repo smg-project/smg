@@ -5,7 +5,8 @@ workers:
   - name: b
 
 script:
-  # Wait for initial reports so the background ring warm-up has run.
+  # A worker's registration starts the ring's fill before the bed sees the
+  # worker ready. No cell can read the ring: these reads only add time.
   - until:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
