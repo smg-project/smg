@@ -3680,4 +3680,66 @@ pub(crate) mod tests {
             "prefix cycle validated {work} bytes for {input_bytes} input bytes (bound {bound})"
         );
     }
+
+    /// An invalid byte followed by a short valid prefix (`< REREAD_PREFIX`) and
+    /// an incomplete UTF-8 lead byte in the very first withheld token already
+    /// leaves `checked > 0`, so `Settled::Valid` is unreachable and `checked`
+    /// must advance past the valid prefix immediately instead of re-validating
+    /// it on the completing step.
+    #[test]
+    fn invalid_byte_before_split_prefix_advances_checked_on_first_token() {
+        let mut cases: Vec<(&str, Vec<u8>, usize, String)> = Vec::new();
+        for prefix_len in [30usize, 31, 32] {
+            let mut tok = Vec::with_capacity(1 + prefix_len + 1);
+            tok.push(0xFF);
+            tok.resize(1 + prefix_len, b'a');
+            tok.push(0xC3);
+            let want = format!("\u{FFFD}{}\u{00E9}", "a".repeat(prefix_len));
+            cases.push(("invalid first", tok, 1 + prefix_len, want));
+        }
+        // Invalid byte in the middle: 15 ASCII + 0xFF + 15 ASCII + 0xC3.
+        let mut mid = vec![b'a'; 15];
+        mid.push(0xFF);
+        mid.extend(std::iter::repeat_n(b'b', 15));
+        mid.push(0xC3);
+        let want_mid = format!("{}\u{FFFD}{}\u{00E9}", "a".repeat(15), "b".repeat(15));
+        cases.push(("invalid middle", mid, 31, want_mid));
+
+        let mut b = ByteLevelTableBuilder::with_capacity(cases.len() + 1);
+        for (_, tok, _, _) in &cases {
+            b.push(tok, false);
+        }
+        let cont_id = cases.len() as u32;
+        b.push(&[0xA9], false);
+        let table = b.finish();
+
+        for (idx, (label, tok, expect_checked, want)) in cases.iter().enumerate() {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(
+                !dec.step_into(idx as u32, &mut out).expect("withhold"),
+                "{label} checked={expect_checked}"
+            );
+            assert_eq!(
+                dec.pending.checked, *expect_checked,
+                "{label}: first token must advance checked past valid prefix after invalid byte"
+            );
+            let before = validated_bytes();
+            assert!(
+                dec.step_into(cont_id, &mut out).expect("settle"),
+                "{label} checked={expect_checked}"
+            );
+            let work = validated_bytes() - before;
+            // Completing step reads only the 2-byte suffix (`[0xC3, 0xA9]`)
+            // plus one `from_utf8_lossy` pass over all `tok.len() + 1` bytes
+            // (e.g. `2 + 34 = 36` rather than `33 + 34 = 67` for 31-byte prefix).
+            let expect_work = (2 + tok.len() + 1) as u64;
+            assert_eq!(out, *want, "{label} checked={expect_checked}");
+            assert_eq!(
+                work, expect_work,
+                "{label} checked={expect_checked}: expected {expect_work} validated bytes on completion, got {work}"
+            );
+            assert!(dec.pending().is_empty());
+        }
+    }
 }
