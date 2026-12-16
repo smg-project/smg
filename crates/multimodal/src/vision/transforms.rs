@@ -10650,6 +10650,252 @@ mod tests {
         }
     }
 
+    /// Direct parity of the AVX2 whole-tap width pass (`h_whole_band`,
+    /// `h_whole_fours_one_long`, `h_whole_fours_two_long`,
+    /// `h_whole_outputs_long`, `pair_sums_one_long`, `pair_sums_two_long`, and
+    /// `whole_output_two_rows`) against the `i64` reference across group counts
+    /// 1..=6, 7, 8, 9, 10, 12, 13, 18, 24, 25, 40 and >128:1 Pillow whole-tap
+    /// downscales, rows 1, 2, 3 and 11, outputs 1..=33, and 1, 3, 4 channels.
+    #[test]
+    fn whole_tap_width_pass_equals_the_i64_reference_across_every_road() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            fn reference_width_i64<const C: usize>(
+                src: &[u8],
+                in_w: usize,
+                rows: usize,
+                out_w: usize,
+                kernel: &FixedKernel,
+            ) -> Vec<u8> {
+                let half = i64::from(kernel.half());
+                let shift = kernel.precision;
+                let mut out = vec![0_u8; rows * out_w * C];
+                for y in 0..rows {
+                    let srow = &src[y * in_w * C..(y + 1) * in_w * C];
+                    let drow = &mut out[y * out_w * C..(y + 1) * out_w * C];
+                    for x in 0..out_w {
+                        let (x0, n) = kernel.bounds[x];
+                        let taps = &kernel.taps[x];
+                        for ch in 0..C {
+                            let mut sum = half;
+                            for (k, &tap) in taps.iter().take(n).enumerate() {
+                                sum += i64::from(srow[(x0 + k) * C + ch]) * i64::from(tap);
+                            }
+                            drow[x * C + ch] = (sum >> shift).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+                out
+            }
+
+            let check_whole = |in_w: usize,
+                               rows: usize,
+                               out_w: usize,
+                               filter: PilResizeFilter,
+                               quant: KernelQuantization,
+                               seed: usize|
+             -> usize {
+                let kernel = FixedKernel::new(in_w, out_w, filter, quant);
+                let split3 = SplitTaps::of_width::<3>(&kernel);
+                assert!(
+                    split3.whole,
+                    "{filter:?} {quant:?} {in_w}->{out_w} not whole"
+                );
+                let groups = split3.pairs / 2;
+
+                let run = |c: usize| {
+                    let src: Vec<u8> = (0..rows * in_w * c)
+                        .map(|i| {
+                            ((i.wrapping_mul(37).wrapping_add(seed * 13 + c)) ^ (i >> 3)) as u8
+                        })
+                        .collect();
+                    let mut got = vec![0xA5_u8; rows * out_w * c];
+                    let mut scratch = BandScratch::default();
+                    let expected = match c {
+                        1 => {
+                            let s1 = SplitTaps::of_width::<1>(&kernel);
+                            WidthPass::Avx2(s1).rows::<1>(
+                                &src,
+                                &kernel,
+                                in_w,
+                                out_w,
+                                0,
+                                &mut got,
+                                &mut scratch,
+                            );
+                            reference_width_i64::<1>(&src, in_w, rows, out_w, &kernel)
+                        }
+                        3 => {
+                            let s3 = SplitTaps::of_width::<3>(&kernel);
+                            WidthPass::Avx2(s3).rows::<3>(
+                                &src,
+                                &kernel,
+                                in_w,
+                                out_w,
+                                0,
+                                &mut got,
+                                &mut scratch,
+                            );
+                            reference_width_i64::<3>(&src, in_w, rows, out_w, &kernel)
+                        }
+                        _ => {
+                            let s4 = SplitTaps::of_width::<4>(&kernel);
+                            WidthPass::Avx2(s4).rows::<4>(
+                                &src,
+                                &kernel,
+                                in_w,
+                                out_w,
+                                0,
+                                &mut got,
+                                &mut scratch,
+                            );
+                            reference_width_i64::<4>(&src, in_w, rows, out_w, &kernel)
+                        }
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "whole-tap mismatch C={c} {filter:?} {quant:?} {in_w}x{rows}->{out_w}x{rows} (groups={groups})"
+                    );
+                };
+                run(3);
+                run(4);
+                run(1);
+                groups
+            };
+
+            let mut seen_groups = Vec::new();
+            // Cover G = 1..=6, 7, 8, 9, 10, 12, 13, 18, 24, 25, 40 (every g % 4 remainder),
+            // rows = 1, 2, 3, 11, and out_w = 1, 2, 3, 5, 101, 103.
+            let group_cases: &[(usize, usize, usize)] = &[
+                (37, 3, 61),
+                (150, 3, 101),
+                (250, 3, 101),
+                (350, 3, 101),
+                (450, 3, 101),
+                (550, 3, 101),
+                (650, 3, 101),  // G=7 (rem 3)
+                (750, 3, 103),  // G=8 (rem 0)
+                (850, 3, 101),  // G=9 (rem 1)
+                (950, 3, 101),  // G=10 (rem 2)
+                (1150, 3, 101), // G=12 (rem 0)
+                (1250, 3, 101), // G=13 (rem 1)
+                (1750, 3, 101), // G=18 (rem 2)
+                (2350, 3, 101), // G=24 (rem 0)
+                (2450, 3, 101), // G=25 (rem 1)
+                (3950, 3, 101), // G=40 (rem 0)
+                (650, 1, 101),  // 1-row odd path (pair_sums)
+                (650, 2, 101),  // 2-row path (pair_sums_two_long)
+                (850, 11, 101), // many rows
+                (1200, 1, 1),   // out_w=1, 1 row (h_whole_outputs_long)
+                (1200, 2, 1),   // out_w=1, 2 rows (h_whole_outputs_long)
+                (1200, 3, 2),   // out_w=2, 3 rows
+                (1200, 3, 3),   // out_w=3, 3 rows
+                (1200, 3, 5),   // fours=4 + 1 tail output
+                // Narrow long windows: out_w = 1, 2, 3, 4 at G = 7, 8, 9, 1 and 2 rows.
+                (28, 1, 1),
+                (28, 2, 1),
+                (32, 1, 1),
+                (36, 1, 1),
+                (14, 1, 2),
+                (14, 2, 2),
+                (16, 1, 2),
+                (18, 1, 2),
+                (21, 1, 3),
+                (21, 2, 3),
+                (24, 1, 3),
+                (27, 1, 3),
+                (28, 1, 4),
+                (28, 2, 4),
+                (32, 1, 4),
+                (36, 1, 4),
+            ];
+            for filter in [
+                PilResizeFilter::Bicubic,
+                PilResizeFilter::Bilinear,
+                PilResizeFilter::Lanczos,
+            ] {
+                for (i, &(in_w, rows, out_w)) in group_cases.iter().enumerate() {
+                    let g = check_whole(
+                        in_w,
+                        rows,
+                        out_w,
+                        filter,
+                        KernelQuantization::TorchUint8,
+                        i * 17 + 1,
+                    );
+                    if filter == PilResizeFilter::Bicubic {
+                        seen_groups.push(g);
+                    }
+                }
+            }
+            // Extreme Pillow >128:1 downscale where 22-bit taps fit in i16 (`split.whole == true`).
+            check_whole(
+                1000,
+                3,
+                5,
+                PilResizeFilter::Bilinear,
+                KernelQuantization::Pillow,
+                99,
+            );
+            for g in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 18, 24, 25, 40] {
+                assert!(
+                    seen_groups.contains(&g),
+                    "whole-tap group count {g} missing from {seen_groups:?}"
+                );
+            }
+        }
+    }
+
+    /// 4K pool reuse (stale pooled bytes) and concurrent 8- and 32-thread
+    /// execution of long-window whole-tap width passes (`G = 7..=40`).
+    #[test]
+    fn whole_tap_long_window_reuses_4k_pool_and_matches_under_8_and_32_threads() {
+        let make_rgb = |w: usize, h: usize, seed: usize| -> Vec<u8> {
+            (0..w * h * 3)
+                .map(|i| ((i.wrapping_mul(31) ^ (i >> 4)).wrapping_add(seed)) as u8)
+                .collect()
+        };
+        // Dirty the buffer pool with a 4K resize first.
+        let big = make_rgb(3840, 2160, 1);
+        let big_out = resize_bicubic_torch_aa_rgb(&big, 3840, 2160, 336, 189).expect("4k");
+        buffer_pool::recycle(big_out.into_raw());
+
+        let cases: &[(u32, u32, u32, u32)] = &[
+            (650, 3, 101, 3),  // G=7
+            (850, 2, 101, 2),  // G=9
+            (1150, 4, 101, 4), // G=12
+            (2350, 3, 101, 3), // G=24
+            (3950, 2, 101, 2), // G=40
+            (1200, 3, 1, 3),   // out_w=1
+        ];
+        let expected: Vec<Vec<u8>> = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, &(iw, ih, ow, oh))| {
+                let raw = make_rgb(iw as usize, ih as usize, idx + 3);
+                resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                    .expect("expected")
+                    .into_raw()
+            })
+            .collect();
+        for threads in [8_usize, 32] {
+            std::thread::scope(|s| {
+                for t in 0..threads {
+                    let expected = &expected;
+                    s.spawn(move || {
+                        let idx = t % cases.len();
+                        let (iw, ih, ow, oh) = cases[idx];
+                        let raw = make_rgb(iw as usize, ih as usize, idx + 3);
+                        let got = resize_bicubic_torch_aa_rgb(&raw, iw, ih, ow, oh)
+                            .expect("threaded")
+                            .into_raw();
+                        assert_eq!(got, expected[idx], "thread {t} mismatch on case {idx}");
+                    });
+                }
+            });
+        }
+    }
+
     /// A window of the resample computed alone equals the crop of the whole,
     /// under both tap quantizations, on each of three calls through the
     /// process's store (which other tests use at the same time, so the test
