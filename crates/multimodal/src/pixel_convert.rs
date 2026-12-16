@@ -1325,7 +1325,12 @@ mod avx2 {
         write_bf16_affine_body!(dst, src, slope, intercept, mul_add_op);
     }
 
-    /// Direct entry to the AVX2-without-FMA affine run path for tests.
+    /// Entry to the AVX2-without-FMA affine run path for tests. In a build
+    /// that has AVX2 on for the whole crate (`-C target-feature=+avx2`), only
+    /// the default clone is compiled and `kernel_or_plain!` takes the scalar
+    /// writer, as the shipped entries do in such a build; the kernel is reached
+    /// where AVX2 is detected at run time. Calling it directly in the former
+    /// build would need an `unsafe` call, which this module does not make.
     #[cfg(test)]
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_bf16_affine_nofma_for_test(
@@ -1446,7 +1451,9 @@ mod avx2 {
         write_bf16_patches_body!(dst, rgb, layout, pad, slope, intercept, mul_add_op);
     }
 
-    /// Direct entry to the AVX2-without-FMA affine patch path for tests.
+    /// Entry to the AVX2-without-FMA affine patch path for tests; in a build
+    /// with AVX2 on for the whole crate it takes the scalar writer, like
+    /// [`write_bf16_affine_nofma_for_test`].
     #[cfg(test)]
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_bf16_patches_nofma_for_test(
