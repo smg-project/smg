@@ -587,7 +587,8 @@ impl RouterPods {
                 ended.terminating = true;
                 ended.socket = socket;
                 self.by_name.insert(name.to_owned(), ended);
-                members.pod_seen_terminating(name, socket.map(|socket| socket.to_string()));
+                let socket = socket.map(|socket| socket.to_string());
+                log_pod_change(name, members.pod_seen_terminating(name, socket));
             }
             _ => self.apply_router_event(&Event::Apply(pod), config, members, default_mesh_port),
         }

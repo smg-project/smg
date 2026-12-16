@@ -1392,6 +1392,49 @@ fn a_terminating_pod_taking_the_name_ends_at_its_socket_again_only_when_removed(
     assert_ne!(probe_report(&state), before, "its removal");
 }
 
+/// A waiting pod that terminated takes the name with its live member, which ends then
+/// whichever of the two a relist lists first.
+#[test]
+fn a_terminating_pod_taking_the_name_ends_its_live_member_in_either_list_order() {
+    use Event::{Apply, Init, InitApply};
+
+    for holder_listed_first in [false, true] {
+        let (config, blue, green) = router_namesakes();
+        let mut blue_here = blue.clone();
+        blue_here.metadata.uid = Some("uid-blue-here".into());
+        blue_here.status.as_mut().expect("pod status").pod_ip = Some("10.9.0.9".into());
+        let state = table_with_this_gateway_at("10.9.0.9:7100");
+        let table = members(&state);
+        let mut routers = RouterPods::default();
+        for event in [Apply(blue), Apply(green.clone())] {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let member = NodeState {
+            name: "r1".into(),
+            address: GREEN_SOCKET.into(),
+            status: NodeStatus::Alive as i32,
+            version: 9,
+            ..NodeState::default()
+        };
+        state.write().insert(member.name.clone(), member);
+        let (first, second) = (InitApply(blue_here), InitApply(terminating(green)));
+        let relist = if holder_listed_first {
+            [Init, first, second]
+        } else {
+            [Init, second, first]
+        };
+        for event in relist {
+            routers.apply_router_event(&event, &config, &table, 7000);
+        }
+        let held = state.read()["r1"].clone();
+        assert_eq!(
+            (status_of(&held), held.address.as_str()),
+            (NodeStatus::Down, GREEN_SOCKET),
+            "the holder listed first: {holder_listed_first}"
+        );
+    }
+}
+
 const GREEN_SOCKET: &str = "10.1.0.2:7100";
 
 /// Writes this gateway's report of a peer's probe at `address`, as gossip would.

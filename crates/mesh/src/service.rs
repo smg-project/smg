@@ -1419,7 +1419,8 @@ pub(crate) enum Write<'a> {
         socket: Option<String>,
     },
     /// A watch's pod `name`, terminating at `socket`, that took the name after it ended
-    /// there while it waited for it: it ends nothing, but its removal ends it there.
+    /// there while it waited for it: it ends the live member under the name alone, and
+    /// its removal ends it there.
     SeenTerminating {
         name: &'a str,
         socket: Option<String>,
@@ -1559,7 +1560,16 @@ fn ruled(
             let held = held.filter(|held| is_discovered(held) && sockets.contains(&held.address));
             pod_ended(own, held?, write)?
         }
-        Write::SeenTerminating { .. } => return None,
+        // It ended at its socket while it waited, but the live member under the name it
+        // takes is its own now.
+        Write::SeenTerminating { .. } => {
+            let held = held.filter(|held| is_confirmed(held))?;
+            NodeState {
+                status: NodeStatus::Down as i32,
+                version: held.version.saturating_add(1),
+                ..held.clone()
+            }
+        }
         Write::Leave => {
             let own = own?;
             return Some(NodeState {
@@ -1737,8 +1747,8 @@ impl MemberTable {
 
     /// Follows the pod `name`, terminating at `socket`, that took the name after it ended
     /// there while it waited for it, so its removal or replacement ends it there again.
-    pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) {
-        self.write(Write::SeenTerminating { name, socket });
+    pub fn pod_seen_terminating(&self, name: &str, socket: Option<String>) -> Option<Written> {
+        self.write(Write::SeenTerminating { name, socket })
     }
 
     /// Writes the pod `name` gone, where the rule lets it.
