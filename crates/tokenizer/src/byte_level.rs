@@ -2786,4 +2786,32 @@ pub(crate) mod tests {
             assert_eq!(tail, " \u{FFFD}");
         }
     }
+
+    /// When `ByteLevelIncremental::seed` rejects an unknown id mid-seed, it
+    /// resets the decoder so `finish_into` emits no pending prompt bytes and
+    /// subsequent steps run as a fresh stream.
+    #[test]
+    fn failed_seed_resets_byte_level_incremental_for_finish_and_reuse() {
+        let mut b = ByteLevelTableBuilder::with_capacity(4);
+        b.push(b"hi", false); // 0
+        b.push(&[b' ', 0xC3], false); // 1: space + incomplete 2-byte lead
+        b.push(&[0xC3], false); // 2
+        b.push(&[0xA9], false); // 3
+        let table = b.finish();
+
+        for skip in [false, true] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+            assert!(dec.seed(&[1, u32::MAX]).is_err());
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
+            assert_eq!(out, "");
+
+            // Fresh behavior after failed seed: stepping 0, 2, 3 emits "hié" with no leaked space.
+            assert_eq!(dec.step(0).expect("step 0"), "hi");
+            assert_eq!(dec.step(2).expect("step 2"), "");
+            assert_eq!(dec.step(3).expect("step 3"), "\u{00E9}");
+            assert!(!dec.finish_into(&mut out).expect("clean end"));
+            assert_eq!(out, "");
+        }
+    }
 }

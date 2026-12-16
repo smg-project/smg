@@ -1934,10 +1934,12 @@ pub(crate) mod tests {
             99,
             u32::MAX,
         ];
-        let total_random: usize = std::env::var("SEED_ORACLE_SEEDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(15_000);
+        // `SEED_ORACLE_SEEDS` opts into a longer run (it must be a count).
+        let total_random: usize = std::env::var("SEED_ORACLE_SEEDS").map_or(15_000, |seeds| {
+            seeds
+                .parse()
+                .unwrap_or_else(|e| panic!("SEED_ORACLE_SEEDS={seeds}: not a count: {e}"))
+        });
         let per_vocab = total_random.div_ceil(schemes.len());
 
         let mut rng = 0x5EED_7A11_2026_1215u64;
@@ -2018,5 +2020,329 @@ pub(crate) mod tests {
                 check_seed(&seed, skip, round < 200);
             }
         }
+    }
+
+    /// A standalone Metaspace vocabulary carrying an oversized plain token, an
+    /// oversized U+FFFD-ending token, an oversized special token, and tokens
+    /// past the store-offset bound keeps `TokenTextTable` via `overflow` spans:
+    /// direct `MetaspaceStream`, `Sequence`, `StopSequenceDecoder`, `render`,
+    /// `step_texts`, `ends_in_replacement`, and `skips` match `window_stream`
+    /// (seeded and unseeded, kept and skipped specials).
+    #[test]
+    fn oversized_entries_keep_token_text_table_and_match_window_decoder() {
+        use std::any::Any;
+
+        use crate::{
+            stop::{StopSequenceConfig, StopSequenceDecoder},
+            traits::SpecialTokens,
+        };
+
+        struct OverMsTok {
+            inner: Arc<HuggingFaceTokenizer>,
+            table: Arc<TokenTextTable>,
+        }
+        impl Encoder for OverMsTok {
+            fn encode(&self, input: &str, add_special: bool) -> Result<Encoding> {
+                self.inner.encode(input, add_special)
+            }
+            fn encode_batch(&self, inputs: &[&str], add_special: bool) -> Result<Vec<Encoding>> {
+                self.inner.encode_batch(inputs, add_special)
+            }
+        }
+        impl Decoder for OverMsTok {
+            fn decode(&self, ids: &[TokenIdType], skip: bool) -> Result<String> {
+                Ok(self.table.render(ids, skip))
+            }
+            fn sequence_decoder(&self, skip: bool) -> Option<Box<dyn IncrementalDecoder>> {
+                Some(Box::new(MetaspaceStream::new(
+                    Arc::clone(&self.table),
+                    skip,
+                )))
+            }
+        }
+        impl Tokenizer for OverMsTok {
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                self.inner.get_special_tokens()
+            }
+            fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+                self.inner.token_to_id(token)
+            }
+            fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+                self.inner.id_to_token(id)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        let m = '\u{2581}';
+        let pieces: Vec<String> = vec![
+            "<pad>".into(),                   // 0: packed special
+            format!("{m}hi"),                 // 1: packed plain text
+            format!("{m}OVER_PLAIN_TOKEN"),   // 2: len-overflow plain text
+            format!("{m}OVER_FFFD_\u{FFFD}"), // 3: len-overflow U+FFFD text
+            format!("{m}<|OVER_SPEC|>"),      // 4: len-overflow special text
+            format!("{m}tail_store"),         // 5: store-offset-overflow plain text
+            format!("{m}x\u{FFFD}"),          // 6: store-offset-overflow U+FFFD text
+        ];
+        let model = Unigram::from(
+            pieces
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.clone(), -(i as f64) - 1.0))
+                .collect(),
+            Some(0),
+            false,
+        )
+        .expect("unigram");
+        let mut hf = HfTokenizer::new(model);
+        hf.with_decoder(Some(Metaspace::new(m, PrependScheme::Always, true)));
+        hf.add_special_tokens([
+            AddedToken::from("<pad>", true),
+            AddedToken::from(format!("{m}<|OVER_SPEC|>"), true),
+        ])
+        .expect("specials");
+
+        // Tight limits (max_end=24, max_len=8) spill ids 2..=6 into `overflow`.
+        let table = TokenTextTable::build_with_limits(&hf, 24, 8).expect("table");
+        assert!(
+            table.overflow.len() >= 5,
+            "overflow={}",
+            table.overflow.len()
+        );
+        for id in [2usize, 3, 4, 5, 6] {
+            assert!(
+                table.later[id].flag().wrapping_sub(TEXT_PLAIN) >= 2,
+                "overflow id {id} must never pass fast compare"
+            );
+        }
+        assert!(table.skips(4, true));
+        assert!(!table.skips(4, false));
+        assert!(table.ends_in_replacement(3, true));
+        assert!(table.ends_in_replacement(6, true));
+        assert!(!table.ends_in_replacement(2, true));
+        assert!(table.step_texts(2, false).is_none());
+        assert_eq!(table.step_texts(1, false), Some((" hi", "hi")));
+
+        let inner = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        let wrapped: Arc<dyn Tokenizer> = Arc::new(OverMsTok {
+            inner: Arc::clone(&inner),
+            table: Arc::clone(&table),
+        });
+
+        let cases: &[(&[u32], &[u32])] = &[
+            (&[], &[1, 2, 4, 5, 1]),
+            (&[], &[2, 3, 4, 5]),
+            (&[], &[4, 2, 3, 6, 1]),
+            (&[1, 2], &[4, 3, 5]),
+            (&[1, 3], &[4, 5, 2]),
+            (&[4, 6], &[2, 5]),
+            (&[2], &[3, 3, 1]),
+        ];
+        for skip in [false, true] {
+            for &(seed, ids) in cases {
+                let mut full_ids = seed.to_vec();
+                full_ids.extend_from_slice(ids);
+                assert_eq!(
+                    table.render(&full_ids, skip),
+                    inner.decode(&full_ids, skip).expect("ref decode"),
+                    "render skip={skip} full={full_ids:?}"
+                );
+
+                let (want_steps, want_tail) = window_stream(&*inner, seed, ids, skip);
+
+                // 1. Direct MetaspaceStream (`step_into` + owned `step`).
+                let mut d_into = MetaspaceStream::new(Arc::clone(&table), skip);
+                let mut d_own = MetaspaceStream::new(Arc::clone(&table), skip);
+                if !seed.is_empty() {
+                    d_into.seed(seed).expect("seed into");
+                    d_own.seed(seed).expect("seed own");
+                }
+                let mut got_steps = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let mut out = String::new();
+                    let appended = d_into.step_into(id, &mut out).expect("step_into");
+                    let own = d_own.step(id).expect("owned step");
+                    assert_eq!(own, out, "owned vs step_into skip={skip}");
+                    got_steps.push((appended, out));
+                }
+                let mut tail_into = String::new();
+                d_into.finish_into(&mut tail_into).expect("finish_into");
+                assert_eq!(
+                    got_steps, want_steps,
+                    "direct skip={skip} seed={seed:?} ids={ids:?}"
+                );
+                assert_eq!(
+                    tail_into, want_tail,
+                    "direct tail skip={skip} seed={seed:?} ids={ids:?}"
+                );
+
+                // 2. Sequence.
+                let mut seq = if seed.is_empty() {
+                    Sequence::new_with_options(Arc::clone(&wrapped), skip)
+                } else {
+                    Sequence::with_tokens_and_options(Arc::clone(&wrapped), seed.to_vec(), skip)
+                };
+                let mut seq_steps = Vec::with_capacity(ids.len());
+                for &id in ids {
+                    let mut out = String::new();
+                    let appended = seq.append_token_into(id, &mut out).expect("seq step");
+                    seq_steps.push((appended, out));
+                }
+                let seq_tail = seq.finish().expect("seq finish");
+                assert_eq!(
+                    seq_steps, want_steps,
+                    "seq skip={skip} seed={seed:?} ids={ids:?}"
+                );
+                assert_eq!(
+                    seq_tail, want_tail,
+                    "seq tail skip={skip} seed={seed:?} ids={ids:?}"
+                );
+
+                // 3. StopSequenceDecoder (unseeded).
+                if seed.is_empty() {
+                    let mut stop = StopSequenceDecoder::new(
+                        Arc::clone(&wrapped),
+                        StopSequenceConfig::default(),
+                        skip,
+                    );
+                    let mut sout = String::new();
+                    for &id in ids {
+                        stop.process_token_into(id, &mut sout).expect("stop step");
+                    }
+                    stop.flush_into(&mut sout);
+                    assert_eq!(
+                        sout,
+                        table.render(ids, skip),
+                        "stop skip={skip} ids={ids:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A standalone Metaspace WordLevel vocabulary with an unused 16 MiB entry
+    /// keeps `TokenTextTable` and `MetaspaceStream`: streaming `a` followed by
+    /// repeated U+FFFD-ending tokens retains zero window ids (linear holds
+    /// instead of quadratic window renders), and the 16 MiB token itself
+    /// decodes and streams cleanly.
+    #[test]
+    fn a_16_mib_unused_token_keeps_metaspace_table_and_linear_fffd_holds() {
+        let big_len = 16 * 1024 * 1024;
+        let big_tok = format!("\u{2581}{}", "x".repeat(big_len));
+        let definition = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [{
+                "id": 3,
+                "content": "<|eos|>",
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }],
+            "model": {
+                "type": "WordLevel",
+                "unk_token": "<unk>",
+                "vocab": {
+                    "<unk>": 0,
+                    "\u{2581}a": 1,
+                    "\u{2581}\u{FFFD}": 2,
+                    "<|eos|>": 3,
+                    big_tok: 4
+                }
+            },
+            "decoder": {
+                "type": "Metaspace",
+                "replacement": "\u{2581}",
+                "prepend_scheme": "always",
+                "split": true
+            }
+        });
+        let hf = HfTokenizer::from_bytes(serde_json::to_vec(&definition).expect("json"))
+            .expect("wordlevel metaspace");
+        let table = TokenTextTable::build(&hf).expect("16 MiB entry must keep TokenTextTable");
+        assert_eq!(table.overflow.len(), 1);
+        assert_eq!(table.later[4].flag(), TEXT_OVERFLOW);
+
+        let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
+        assert!(smg.sequence_decoder(true).is_some());
+
+        // Stream `a` then 200 repeated U+FFFD tokens then `a`: window stays empty (linear).
+        let mut seq = Sequence::new_with_options(Arc::clone(&smg), true);
+        let mut out = String::new();
+        assert!(seq.append_token_into(1, &mut out).expect("first a"));
+        assert_eq!(out, "a");
+        assert!(seq.token_ids().is_empty());
+        for _ in 0..200 {
+            assert!(!seq.append_token_into(2, &mut out).expect("hold fffd"));
+            assert!(seq.token_ids().is_empty(), "direct stream holds no window");
+        }
+        assert!(seq.append_token_into(1, &mut out).expect("settle a"));
+        let mut want = String::from("a");
+        for _ in 0..200 {
+            want.push_str(" \u{FFFD}");
+        }
+        want.push_str(" a");
+        assert_eq!(out, want);
+        assert_eq!(seq.finish().expect("finish"), "");
+
+        // The 16 MiB token itself streams and decodes intact.
+        let mut seq_big = Sequence::new_with_options(Arc::clone(&smg), true);
+        let mut big_out = String::new();
+        assert!(seq_big
+            .append_token_into(4, &mut big_out)
+            .expect("big token"));
+        assert_eq!(big_out.len(), big_len);
+        assert!(big_out.bytes().all(|b| b == b'x'));
+    }
+
+    /// Default [`IncrementalDecoder::seed`] resets the decoder when stepping an
+    /// id returns an error, so an immediate `finish_into` emits nothing and
+    /// subsequent steps behave as a fresh stream.
+    #[test]
+    fn default_incremental_decoder_seed_resets_on_error() {
+        struct FailDecoder {
+            held: String,
+        }
+        impl IncrementalDecoder for FailDecoder {
+            fn step(&mut self, token_id: TokenIdType) -> Result<String> {
+                match token_id {
+                    1 => {
+                        self.held.push('p');
+                        Ok(String::new())
+                    }
+                    2 => {
+                        let mut out = std::mem::take(&mut self.held);
+                        out.push('!');
+                        Ok(out)
+                    }
+                    _ => anyhow::bail!("bad token {token_id}"),
+                }
+            }
+            fn finish_into(&mut self, out: &mut String) -> Result<bool> {
+                if self.held.is_empty() {
+                    return Ok(false);
+                }
+                out.push_str(&self.held);
+                self.held.clear();
+                Ok(true)
+            }
+            fn reset(&mut self) {
+                self.held.clear();
+            }
+        }
+
+        let mut dec = FailDecoder {
+            held: String::new(),
+        };
+        assert!(dec.seed(&[1, 99]).is_err());
+        let mut out = String::new();
+        assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
+        assert_eq!(out, "");
+        assert_eq!(dec.step(2).expect("fresh step"), "!");
     }
 }

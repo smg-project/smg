@@ -3233,6 +3233,18 @@ mod tests {
             assert!(!dec.step_into(4, &mut out).expect("step_into 4"));
             assert!(dec.finish_into(&mut out).expect("finish after step_into"));
             assert_eq!(out, "\u{00E9}\u{FFFD}");
+
+            // A failed `seed` (`[5, u32::MAX]`) resets pending bytes so
+            // `finish_into` emits nothing and later steps match a fresh stream.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            assert!(dec.seed(&[5, u32::MAX]).is_err());
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
+            assert_eq!(out, "");
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
         }
     }
 
