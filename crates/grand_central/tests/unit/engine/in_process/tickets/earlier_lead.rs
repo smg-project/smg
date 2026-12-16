@@ -651,7 +651,6 @@ enum Counted {
 
 /// A request whose turn came starved before a take is never put out, however its end was counted
 /// and however it is answered again; it keeps its charge, and filed again it takes an ordinary turn.
-#[cfg(feature = "controller")]
 #[test]
 fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
     let ages = BandTerms {
