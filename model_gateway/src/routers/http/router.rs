@@ -1667,10 +1667,13 @@ impl Router {
     ) -> Response {
         // TODO: currently the sglang worker is using in-memory state management, so this implementation has to fan out to all workers.
         // Eventually, we need to have router to manage the chat history with a proper database, will update this implementation accordingly.
-        let mut workers = self.worker_registry.get_all();
-        if let Some(pool) = scope {
-            workers.retain(|worker| pool.accepts(worker.as_ref()));
-        }
+        let fleet = self.worker_registry.global_generation();
+        let workers: Vec<_> = fleet
+            .pool(RoutingPool::HttpRegular)
+            .iter()
+            .filter(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
+            .cloned()
+            .collect();
         if workers.is_empty() {
             return match scope {
                 Some(pool) => {
@@ -1759,34 +1762,28 @@ impl Router {
                     let response_headers = header_utils::preserve_response_headers(res.headers());
                     let worker_url = res.url().clone();
 
-                    match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
-                        Ok(body) => {
-                            let mut response = Response::new(Body::from(body));
-                            *response.status_mut() = status;
-                            *response.headers_mut() = response_headers;
-
-                            if status.is_success() {
-                                return response;
+                    let answer =
+                        match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
+                            Ok(body) => {
+                                let mut response = Response::new(Body::from(body));
+                                *response.status_mut() = status;
+                                *response.headers_mut() = response_headers;
+                                response
                             }
-                            last_response = Some(response);
-                        }
-                        Err(BodyReadError::TooLarge) => {
-                            let refusal =
-                                worker_body_too_large(self.max_payload_size, worker_url.as_str());
-                            // A 2xx is the worker that holds the call: its
-                            // answer ends the fan-out, over the limit too.
-                            if status.is_success() {
-                                return refusal;
+                            Err(BodyReadError::TooLarge) => {
+                                worker_body_too_large(self.max_payload_size, worker_url.as_str())
                             }
-                            last_response = Some(refusal);
-                        }
-                        Err(BodyReadError::Transport(e)) => {
-                            last_response = Some(error::bad_gateway(
+                            Err(BodyReadError::Transport(e)) => error::bad_gateway(
                                 "read_response_failed",
                                 format!("Failed to read response: {}", cause(&e)),
-                            ));
-                        }
+                            ),
+                        };
+                    // A 2xx is the worker that holds the call: its answer ends
+                    // the fan-out, a body over the limit or cut short too.
+                    if status.is_success() {
+                        return answer;
                     }
+                    last_response = Some(answer);
                 }
                 Err(e) => {
                     last_response = Some(e);
@@ -5436,6 +5433,71 @@ mod tests {
                 (StatusCode::BAD_GATEWAY, Some(too_large)),
                 (StatusCode::OK, None)
             ]
+        );
+    }
+
+    /// A `2xx` whose body is cut short is the `502` of the worker that holds
+    /// the call: a later worker's `404` does not replace it.
+    #[tokio::test]
+    async fn a_cancel_answer_cut_short_ends_the_fan_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let holder_addr = holder.local_addr().unwrap();
+        let held = Arc::new(tokio::sync::Notify::new());
+        let answered = Arc::clone(&held);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            let (mut socket, _) = holder.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n{\"id\"")
+                .await
+                .unwrap();
+            drop(socket);
+            answered.notify_one();
+        });
+        // The other worker answers `404` once the holder has answered.
+        let app = axum::Router::new().fallback(move || {
+            let held = Arc::clone(&held);
+            async move {
+                held.notified().await;
+                StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let late = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let workers = vec![
+            plain_worker(&format!("http://{holder_addr}")),
+            plain_worker(&format!("http://{late}")),
+        ];
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+
+        let response = router.cancel_response(None, &tenant, "resp_1").await;
+
+        let code = response.headers().get(error::HEADER_X_SMG_ERROR_CODE);
+        assert_eq!(
+            (response.status(), code.cloned()),
+            (
+                StatusCode::BAD_GATEWAY,
+                Some(HeaderValue::from_static("read_response_failed"))
+            )
         );
     }
 

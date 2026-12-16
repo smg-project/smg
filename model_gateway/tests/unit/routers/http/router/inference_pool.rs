@@ -88,9 +88,13 @@ use crate::{
 const MODEL: &str = "llama-3";
 
 fn pool_worker(url: &str, pool: Option<&str>) -> BasicWorker {
+    typed_pool_worker(url, pool, WorkerType::Regular)
+}
+
+fn typed_pool_worker(url: &str, pool: Option<&str>, worker_type: WorkerType) -> BasicWorker {
     let mut builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
-        .worker_type(WorkerType::Regular)
+        .worker_type(worker_type)
         .health_config(no_health_check());
     if let Some(pool) = pool {
         builder = builder
@@ -377,6 +381,43 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
         extract_error_code_from_response(&resp),
         "inference_pool_route_unsupported"
     );
+}
+
+#[tokio::test]
+async fn a_cancel_asks_each_regular_worker_and_no_prefill_or_decode_worker() {
+    // Each worker answers 404, so the fan-out asks every worker it reads.
+    let cancel = ["/v1/responses/{id}/cancel"];
+    let (url_a, hits_a) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
+    let (url_b, hits_b) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
+    let (url_prefill, hits_prefill) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
+    let (url_decode, hits_decode) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
+    let pool = Some("ml/pool-p");
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![
+            pool_worker(&url_a, pool),
+            pool_worker(&url_b, pool),
+            typed_pool_worker(&url_prefill, pool, WorkerType::Prefill),
+            typed_pool_worker(&url_decode, pool, WorkerType::Decode),
+        ],
+    );
+    let scope = Arc::new(InferencePoolScope::new(
+        InferencePoolKey::new("ml", "pool-p").unwrap(),
+        None,
+    ));
+    let unscoped = TenantRequestMeta::new(TenantKey::new("tenant-a"));
+
+    for (round, meta) in [unscoped, meta_with_scope(scope)].iter().enumerate() {
+        let resp = router.cancel_response(None, meta, "resp-123").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let asked = round + 1;
+        assert_eq!(
+            [&hits_a, &hits_b, &hits_prefill, &hits_decode].map(|h| h.load(Ordering::SeqCst)),
+            [asked, asked, 0, 0],
+            "round {round}: regular a, regular b, prefill, decode"
+        );
+    }
 }
 
 #[tokio::test]
