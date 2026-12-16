@@ -1838,4 +1838,91 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn seeded_stream_bounds_memory_and_routes_byte_tails_to_window() {
+        use crate::{
+            huggingface::{rendered_ids, HuggingFaceTokenizer},
+            sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+        };
+
+        assert_eq!(size_of::<ByteFallbackStream>(), 48);
+        for strip in [false, true] {
+            let hf = HuggingFaceTokenizer::from_tokenizer(synthetic(strip));
+            let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+            let direct: Arc<dyn TokenizerTrait> = Arc::new(hf);
+            let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+
+            // 100,000-id plain-tail seed (and with up to MAX_SEED_SKIP trailing skipped specials):
+            // O(1) entry to STREAM_FAST, 0 B window before and after 33 fast steps, 0 renders.
+            let mut plain_100k = vec![4u32; 99_996];
+            plain_100k.extend([5, 1, 2, 999]);
+            let mut raw =
+                ByteFallbackStream::new(Arc::clone(&table), Arc::clone(&direct), true, false, None);
+            raw.seed(&plain_100k).expect("plain tail seeds direct");
+            assert_eq!(raw.state, STREAM_FAST);
+            assert!(raw.window.is_none());
+            let mut out = String::new();
+            for i in 0..33 {
+                raw.step_into(if i % 2 == 0 { 4 } else { 5 }, &mut out)
+                    .unwrap();
+            }
+            assert!(raw.window.is_none());
+
+            let before = rendered_ids();
+            let mut seq = Seq::with_tokens_and_options(Arc::clone(&direct), plain_100k, true);
+            out.clear();
+            for i in 0..33 {
+                seq.append_token_into(if i % 2 == 0 { 4 } else { 5 }, &mut out)
+                    .unwrap();
+            }
+            assert_eq!(rendered_ids() - before, 0);
+            assert!(!out.is_empty());
+
+            // Non-plain tails (1 byte, 17 valid/invalid bytes, U+FFFD piece, all-skipped, >16
+            // trailing skipped specials) refuse direct seed with 0 B window and take the window
+            // road with exact parity.
+            let valid_17: Vec<u32> = [8u32, 9, 10]
+                .into_iter()
+                .cycle()
+                .take(15)
+                .chain([8, 9])
+                .collect();
+            let invalid_17 = vec![14u32; 17];
+            let deep_skip: Vec<u32> = std::iter::once(4)
+                .chain(std::iter::repeat_n(1u32, 17))
+                .collect();
+            let non_plain_tails: Vec<Vec<u32>> = vec![
+                vec![8],
+                vec![4, 8, 9],
+                [vec![4, 5], valid_17].concat(),
+                [vec![4, 5], invalid_17].concat(),
+                vec![4, 16],
+                vec![1, 2, 1],
+                deep_skip,
+            ];
+            for seed in non_plain_tails {
+                let mut s = ByteFallbackStream::new(
+                    Arc::clone(&table),
+                    Arc::clone(&direct),
+                    true,
+                    false,
+                    None,
+                );
+                assert!(s.seed(&seed).is_err(), "non-plain tail must fall to window");
+                assert!(s.window.is_none());
+
+                let before = rendered_ids();
+                let mut sd = Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), true);
+                let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), seed, true);
+                for &id in &[10u32, 4, 5] {
+                    assert_eq!(sd.append_token(id).unwrap(), sw.append_token(id).unwrap());
+                }
+                assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                assert!(rendered_ids() > before, "byte-tail seed took window road");
+            }
+        }
+    }
 }
