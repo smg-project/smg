@@ -1761,6 +1761,298 @@ fn the_lists_of_known_compare_line_for_line() {
     ));
 }
 
+/// Pure ASCII words, mixed-case ASCII words across the stack buffer edge,
+/// ASCII punctuation runs, control and whitespace bytes, CJK ideographs,
+/// alternate prefixes and unknown tokens, and `max_input_chars_per_word`
+/// borders (including 0, 1, 5, 31, 32, 33) match `tokenizers` under every
+/// normalizer rule set, both alone and in batches across eight threads.
+#[test]
+fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
+    let mut all_ascii_punct = String::new();
+    for byte in 0x21u8..=0x7E {
+        let ch = char::from(byte);
+        if ch.is_ascii_punctuation() {
+            all_ascii_punct.push(ch);
+        }
+    }
+    let borders: Vec<String> = vec![
+        String::new(),
+        " ".into(),
+        "a".into(),
+        "A".into(),
+        "hello world".into(),
+        "Hello, World!".into(),
+        "HELLO WORLD".into(),
+        "hellO worlD".into(),
+        "heLLo".into(),
+        "hello,world".into(),
+        "Hello,World!".into(),
+        "a.b,c!d?e-f'g\"h:i;j/k(l)m[n]o{p}q".into(),
+        all_ascii_punct.clone(),
+        format!("prefix{all_ascii_punct}suffix"),
+        "hello\u{00e9} world".into(),
+        "Hello\u{00e9} World".into(),
+        "a\u{0301} A\u{0301} cafe\u{0301} CAFE\u{0301}".into(),
+        "hello\0world Hello\x01World foo\x1fbar\x7fbaz".into(),
+        "a\tb\nc\rd\x0be\x0cf g".into(),
+        "hello[MASK]world Hello[world [CLS]hello[SEP]".into(),
+        "hello\u{4e2d}\u{6587}world Hello\u{f900}World".into(),
+        "unaffable Unaffable UNAFFABLE unaffables".into(),
+        "a".repeat(31),
+        "a".repeat(32),
+        "a".repeat(33),
+        "A".repeat(31),
+        "A".repeat(32),
+        "A".repeat(33),
+        format!("{}A", "a".repeat(30)),
+        format!("{}A", "a".repeat(31)),
+        format!("{}A", "a".repeat(32)),
+        format!("{},{}", "A".repeat(31), "A".repeat(32)),
+        format!("{} {}", "A".repeat(32), "A".repeat(33)),
+        format!("{}\u{00e9}", "A".repeat(31)),
+        format!("{}\0x", "A".repeat(31)),
+        "x".repeat(99),
+        "x".repeat(100),
+        "x".repeat(101),
+        "X".repeat(99),
+        "X".repeat(100),
+        "X".repeat(101),
+        "a".repeat(2048),
+    ];
+
+    for flags in every_flag_set() {
+        let mut def = definition(flags);
+        // Distinct cased and uncased entries so skipping or wrongly applying
+        // lowercase changes ids immediately.
+        let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+        let next = vocab.len() as u64;
+        vocab.insert("Hello".into(), json!(next));
+        vocab.insert("HELLO".into(), json!(next + 1));
+        vocab.insert("World".into(), json!(next + 2));
+        vocab.insert("hellO".into(), json!(next + 3));
+        let (lib, ours) = pair(&def);
+        assert_eq!(ours.encode_path(), EncodePath::Native, "{flags:?}");
+        for text in &borders {
+            for special in [false, true] {
+                assert_eq!(
+                    direct_ids(&ours, text, special),
+                    library_ids(&lib, text, special),
+                    "{text:?} under {flags:?}, special {special}"
+                );
+            }
+        }
+    }
+
+    // Exact `max_input_chars_per_word` borders across 0, 1, 5, 31, 32, 33,
+    // plus alternate continuation prefix and unknown token.
+    for bound in [0usize, 1, 5, 31, 32, 33] {
+        for (flags, prefix, unk) in [
+            (UNCASED, "##", "[UNK]"),
+            (CASED, "@@", "<unk>"),
+            (
+                Flags {
+                    clean_text: false,
+                    handle_chinese_chars: false,
+                    strip_accents: Some(false),
+                    lowercase: true,
+                },
+                "",
+                "[UNK]",
+            ),
+        ] {
+            let mut def = definition(flags);
+            def["model"]["max_input_chars_per_word"] = json!(bound);
+            def["model"]["continuing_subword_prefix"] = json!(prefix);
+            def["model"]["unk_token"] = json!(unk);
+            let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+            let mut next = vocab.len() as u64;
+            if !vocab.contains_key(unk) {
+                vocab.insert(unk.into(), json!(next));
+                next += 1;
+            }
+            if !prefix.is_empty() && prefix != "##" {
+                for ch in ['a', 'b', 'x', 'o'] {
+                    vocab.insert(format!("{prefix}{ch}"), json!(next));
+                    next += 1;
+                }
+            }
+            let (lib, ours) = pair(&def);
+            assert_eq!(ours.encode_path(), EncodePath::Native);
+            let mut cases = vec![
+                String::new(),
+                ".".into(),
+                "a.b".into(),
+                "\u{4e2d}".into(),
+                "\u{f900}".into(),
+            ];
+            for len in [bound.saturating_sub(1), bound, bound + 1] {
+                if len > 0 {
+                    cases.push("a".repeat(len));
+                    cases.push("A".repeat(len));
+                    cases.push(format!("{}.", "a".repeat(len)));
+                    cases.push(format!("{}.", "A".repeat(len)));
+                    cases.push("\u{00e9}".repeat(len));
+                    cases.push(format!("{}\0", "a".repeat(len)));
+                }
+            }
+            for text in &cases {
+                assert_eq!(
+                    direct_ids(&ours, text, false),
+                    library_ids(&lib, text, false),
+                    "bound={bound} prefix={prefix:?} unk={unk:?} text={text:?}"
+                );
+            }
+        }
+    }
+
+    // Eight-thread concurrent and batch encoding parity.
+    let (lib, ours) = pair(&definition(UNCASED));
+    let expected: Vec<Vec<u32>> = borders.iter().map(|t| library_ids(&lib, t, true)).collect();
+    let batch = ours
+        .encode_batch(
+            &borders.iter().map(String::as_str).collect::<Vec<_>>(),
+            true,
+        )
+        .expect("batch");
+    let batch_ids: Vec<Vec<u32>> = batch.into_iter().map(Encoding::into_token_ids).collect();
+    assert_eq!(batch_ids, expected);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for (text, want) in borders.iter().zip(&expected) {
+                    assert_eq!(&direct_ids(&ours, text, true), want);
+                }
+            });
+        }
+    });
+}
+
+/// Covers the two borders of the direct ASCII road on an uncased model:
+/// 1. Upper-case and mixed-case words of 32, 33, and 34 bytes (specifically
+///    lowercase runs of 31, 32, and 33 bytes followed by an uppercase letter,
+///    which test the `< 32` stack-buffer boundary without overflowing `[0u8; 32]`).
+/// 2. Every one of the 32 ASCII punctuation marks (`0x21..=0x7E`, including `'~'`)
+///    carrying a distinct non-`[UNK]` vocabulary id, both standalone and beside
+///    ASCII words.
+#[test]
+fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library() {
+    let mut def = definition(UNCASED);
+    let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+    let mut next = vocab.len() as u64;
+    let mut punct_chars = Vec::new();
+    for byte in 0x21u8..=0x7E {
+        let ch = char::from(byte);
+        if ch.is_ascii_punctuation() {
+            punct_chars.push(ch);
+            let s = ch.to_string();
+            if !vocab.contains_key(&s) {
+                vocab.insert(s, json!(next));
+                next += 1;
+            }
+        }
+    }
+    assert_eq!(punct_chars.len(), 32, "expected 32 ASCII punctuation marks");
+    // Distinct whole-word entries at 32, 33, and 34 lowercase 'a's so any
+    // truncation or mis-split around the 32-byte stack buffer changes ids.
+    for len in [32usize, 33, 34] {
+        let word = "a".repeat(len);
+        if !vocab.contains_key(&word) {
+            vocab.insert(word, json!(next));
+            next += 1;
+        }
+    }
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+
+    // Every one of the 32 ASCII punctuation marks resolves to its exact id (not [UNK]).
+    for &ch in &punct_chars {
+        let single = ch.to_string();
+        let want = library_ids(&lib, &single, false);
+        assert_ne!(want, vec![unk], "punctuation {ch:?} must be in vocab");
+        assert_eq!(direct_ids(&ours, &single, false), want, "single {ch:?}");
+        for sample in [
+            format!("hello{ch}world"),
+            format!("Hello{ch}World"),
+            format!(" {ch} "),
+            format!("{ch}{ch}"),
+        ] {
+            assert_eq!(
+                direct_ids(&ours, &sample, false),
+                library_ids(&lib, &sample, false),
+                "punct sample {sample:?}"
+            );
+        }
+    }
+
+    // Upper-case and lowercase-prefix+upper-case words of 32, 33, and 34 bytes
+    // on the uncased model.
+    let upper_cases = [
+        "A".repeat(32),
+        "A".repeat(33),
+        "A".repeat(34),
+        format!("{}A", "a".repeat(31)),
+        format!("{}A", "a".repeat(32)),
+        format!("{}A", "a".repeat(33)),
+        format!("{}Ab", "a".repeat(32)),
+        format!("{}Ab", "a".repeat(33)),
+        format!("{} {}", "A".repeat(33), "A".repeat(34)),
+        format!("{}~{}", "a".repeat(33), "A".repeat(33)),
+    ];
+    for text in &upper_cases {
+        for special in [false, true] {
+            assert_eq!(
+                direct_ids(&ours, text, special),
+                library_ids(&lib, text, special),
+                "upper border {text:?} special={special}"
+            );
+        }
+    }
+}
+
+/// A one-byte ASCII word that the whole-word lookup has just missed leaves
+/// the split no shorter prefix to try (`len == 0` in `pieces_from`): the word
+/// is the unknown token, as in the library. The arm is reached from the
+/// unchanged ASCII road (a control byte, which is a letter when `clean_text`
+/// is off) and from the lowering buffer (an upper-case letter whose lower
+/// form the vocabulary lacks).
+#[test]
+fn one_byte_word_missing_from_the_vocabulary_is_the_unknown_token() {
+    let def = definition(Flags {
+        clean_text: false,
+        ..UNCASED
+    });
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+    assert_eq!(library_ids(&lib, "\u{1}", false), vec![unk]);
+    for text in ["\u{1}", "a \u{1}.", "\u{1} \u{1}", "\u{1}.", "b\u{1}"] {
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&lib, text, false),
+            "{text:?}"
+        );
+    }
+
+    // Without `q` (its id handed to a filler so the ids stay dense), `Q` is
+    // lowered in the stack buffer, misses whole and has no shorter prefix.
+    let mut def = definition(UNCASED);
+    let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
+    let id = vocab.remove("q").expect("the fixture holds q");
+    vocab.insert("qfiller".to_owned(), id);
+    let (lib, ours) = pair(&def);
+    assert_eq!(ours.encode_path(), EncodePath::Native);
+    let unk = lib.token_to_id("[UNK]").expect("unk id");
+    assert_eq!(library_ids(&lib, "Q", false), vec![unk]);
+    for text in ["Q", "Q.", "q", "a Q b", "Q Q", "Qa"] {
+        assert_eq!(
+            direct_ids(&ours, text, false),
+            library_ids(&lib, text, false),
+            "{text:?}"
+        );
+    }
+}
+
 /// Prints the text of `known.rs` below its marker (`known_lists`), the
 /// lists that amend what the classes give, read off the library.
 ///

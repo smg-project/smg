@@ -245,12 +245,11 @@ pub(crate) fn forced_call_schema(
 /// they take (`regular::symphony::vocabulary_of`). A worker's cards and
 /// labels stay as they are while it is a member, so the registry's
 /// membership snapshot keeps the three answers
-/// (`ModelWorkerSnapshot::labels`): the first request after a membership
-/// change walks the workers, and every request after it reads the kept
-/// answers, whatever the size of the fleet. A request that spells the model
-/// otherwise than the kept answers do, or names a model no worker serves,
-/// walks the workers itself. `take` reads what its caller needs of the
-/// answers.
+/// (`ModelWorkerSnapshot::labels`), one per spelling of the model: the
+/// first request of each after a membership change walks the workers, and
+/// every request after it reads the kept answers, whatever the size of the
+/// fleet. A request that names a model no worker serves walks the workers
+/// itself. `take` reads what its caller needs of the answers.
 fn together<T>(ctx: &RequestContext, model: &str, take: impl FnOnce(&ModelLabels) -> T) -> T {
     together_among(&ctx.components, &ctx.input.model_id, model, take)
 }

@@ -758,7 +758,7 @@ fn proven_of_list(bpe: &BPE, merges: &[[u32; 3]]) -> (MergeTable, Option<WholeTo
     let merges = merges.to_vec();
     let proven = table
         .merges_build_up(&merges)
-        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size()));
+        .then(|| table.tokens_merged_whole(&merges, bpe.get_vocab_size(), table.byte_tokens()));
     (table, proven)
 }
 
@@ -920,7 +920,7 @@ fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
     assert_proven_merge_whole(&bpe, &table, &proven);
     assert!(held > 0 && held <= whole, "{held} proven of {whole} whole");
     // A range short of the vocabulary proves nothing past it.
-    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300);
+    let short = table.tokens_merged_whole(&merge_ids(&bpe), 300, table.byte_tokens());
     assert!((300..size as u32).all(|id| !short.holds(id)));
 }
 
@@ -1251,11 +1251,12 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let every = WholeTokens(vec![u64::MAX; size.div_ceil(64)].into_boxed_slice());
     let model = ModelWrapper::BPE(bpe);
     let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        super::super::NativeEncoder::vocabulary_seed_proven(
+        super::super::NativeEncoder::vocabulary_seed_proven::<false>(
             &model,
             None,
             &alphabet,
             &table,
+            None,
             &every,
             std::time::Instant::now(),
         )
@@ -1272,7 +1273,7 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
                 .map(String::as_str)
                 .unwrap_or_default();
             assert!(
-                message.contains("proven but not the merge of its bytes"),
+                message.contains("proven but not the merge of its symbols"),
                 "{message}"
             );
         }
@@ -1283,6 +1284,87 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
             assert_eq!(ids, [id], "the proof's ids");
         }
     }
+}
+
+/// The sentencepiece seed takes a proven entry's ids from the proof too:
+/// over a byte-fallback model whose `abcd` merges to `a` `bc` `d`, a proof
+/// that claims every entry seeds `abcd` (keyed by its own text) with its own
+/// id where assertions are off and trips the check where they are on. A
+/// seed that merged the entry's characters regardless would pass neither.
+#[test]
+fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
+    let mut vocab = Vocab::default();
+    let mut add = |token: String| {
+        let id = vocab.len() as u32;
+        vocab.entry(token).or_insert(id);
+    };
+    add("<unk>".to_owned());
+    for byte in 0..=255u8 {
+        add(format!("<0x{byte:02X}>"));
+    }
+    for token in ["a", "b", "c", "d", "bc", "ab", "cd", "abcd"] {
+        add(token.to_owned());
+    }
+    let merges: Merges = [("b", "c"), ("a", "b"), ("c", "d"), ("ab", "cd")]
+        .iter()
+        .map(|&(a, b)| (a.to_owned(), b.to_owned()))
+        .collect();
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .byte_fallback(true)
+        .unk_token("<unk>".to_owned())
+        .build()
+        .expect("a byte-fallback BPE");
+    let id = bpe.token_to_id("abcd").expect("abcd");
+    let size = bpe.get_vocab_size();
+    let model = ModelWrapper::BPE(bpe);
+    let chars = super::super::sentencepiece::CharSymbols::from_model(
+        &model,
+        super::super::sentencepiece::Marker::Never,
+        None,
+    )
+    .expect("the sentencepiece path");
+    let (mut symbols, mut ids) = (Vec::new(), Vec::new());
+    chars.merge("abcd", &mut symbols, &mut ids);
+    assert_ne!(ids, [id], "abcd does not merge whole");
+    let mut bits = vec![0u64; size.div_ceil(64)];
+    bits[id as usize / 64] |= 1 << (id % 64);
+    let only_abcd = WholeTokens(bits.into_boxed_slice());
+    let seeded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::super::NativeEncoder::vocabulary_seed_proven::<true>(
+            &model,
+            None,
+            &bytes_char_array(),
+            chars.table(),
+            Some(&chars),
+            &only_abcd,
+            std::time::Instant::now(),
+        )
+    }));
+    assert_eq!(seeded.is_err(), cfg!(debug_assertions));
+    match seeded {
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or_default();
+            let expected = format!("entry {id} proven but not the merge of its symbols");
+            assert!(message.contains(&expected), "{message}");
+        }
+        Ok((seed, _, _)) => {
+            let key = super::super::short_pieces::ShortPieceKey::of(b"abcd").expect("a key");
+            let mut ids = Vec::new();
+            assert!(seed.ids_into(key, &mut ids));
+            assert_eq!(ids, [id], "the proof's ids");
+        }
+    }
+}
+
+/// The byte-level alphabet as an array, which the seed's signature takes.
+fn bytes_char_array() -> [char; 256] {
+    let mut alphabet = [' '; 256];
+    alphabet.copy_from_slice(&bytes_char()[..]);
+    alphabet
 }
 
 #[test]
@@ -2522,5 +2604,144 @@ fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
         let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
         assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
         assert_eq!(answered, *expected_answered, "{piece}");
+    }
+}
+
+/// Every arm of the short merge (`1`, `2`, `3`, `4..=8`, `9..=16`, `17..=25`,
+/// `26..=32`, `33..=64`, `65..=128`) and the heap fallback (`129..=140`) merges
+/// to the model's ids through both `merge` (from bytes) and `merge_symbols`
+/// (from arbitrary symbol slices): unranked pairs, rank ties broken
+/// left-to-right, left-to-right and right-to-left cascades, zero-merge pieces,
+/// and merges whose `{left, at, dead}` cross eight-key chunk boundaries
+/// (including `dead` at the last index of a 17-, 25-, 26-, 32-, 64-, 65- and
+/// 128-symbol piece).
+#[test]
+fn every_short_merge_arm_and_chunk_boundary_merges_to_the_models_ids() {
+    let (_, alphabet) = alphabet_vocab();
+    // Repeated-byte rank ties (`a a`, `aa aa`, `aaaa aaaa`), left-to-right
+    // (`b c`, `bc d`, `bcd e`) and right-to-left (`h i`, `g hi`, `f ghi`)
+    // cascades, cross-boundary pairs (`e f`, `i b`, `a b`, `e a`), and
+    // unranked symbols (`x`, `y`, `z`) that never merge.
+    let bpe = model_with(
+        &[
+            ("a", "a"),
+            ("aa", "aa"),
+            ("aaaa", "aaaa"),
+            ("h", "i"),
+            ("g", "hi"),
+            ("f", "ghi"),
+            ("b", "c"),
+            ("bc", "d"),
+            ("bcd", "e"),
+            ("e", "f"),
+            ("i", "b"),
+            ("a", "b"),
+            ("e", "a"),
+        ],
+        false,
+    );
+    let table = table_of(&bpe);
+    let byte_ids = |piece: &[u8]| -> Vec<u32> { piece.iter().map(|&b| table.byte_id(b)).collect() };
+    let check = |piece: &[u8], tag: &str| {
+        let expected = model_ids(&bpe, &alphabet, piece);
+        assert_eq!(table_ids(&table, piece), expected, "merge {tag}");
+        let syms = byte_ids(piece);
+        let mut got = Vec::new();
+        table.merge_symbols(&syms, &mut got);
+        assert_eq!(got, expected, "merge_symbols {tag}");
+    };
+
+    // Exact 2- and 3-symbol cases: unranked, left-only, right-only, left < right,
+    // right < left, and equal-rank tie (`aaa` -> `(aa) a`, leftmost first).
+    for piece in [
+        b"" as &[u8],
+        b"x",
+        b"a",
+        b"xy",
+        b"aa",
+        b"ab",
+        b"ba",
+        b"xyz",
+        b"aax",
+        b"xaa",
+        b"aaa",
+        b"aab",
+        b"bcd",
+        b"ghi",
+        b"efa",
+        b"hia",
+    ] {
+        check(piece, &format!("tiny {:?}", std::str::from_utf8(piece)));
+    }
+
+    // Every length 1..=140 across six patterns: unmerged, all-tie `a` run,
+    // left-to-right `bcde`, right-to-left `fghi`, alternating cascade, and a
+    // merge placed right at the last pair of every chunk-boundary length.
+    let patterns: &[(&str, &[u8])] = &[
+        ("unmerged", b"xyz"),
+        ("tie-a", b"a"),
+        ("l2r", b"bcde"),
+        ("r2l", b"fghi"),
+        ("mixed", b"aaafghibcdexy"),
+    ];
+    for len in 1..=140usize {
+        for &(name, pat) in patterns {
+            let piece: Vec<u8> = pat.iter().copied().cycle().take(len).collect();
+            check(&piece, &format!("{name} len={len}"));
+        }
+        // Only the very last pair merges (places `at = len - 2`, `dead = len - 1`,
+        // testing the last active key of every chunk boundary 8, 16, 17, 32, 64, 65, 128).
+        if len >= 2 {
+            let mut tail_only = vec![b'x'; len];
+            tail_only[len - 2] = b'a';
+            tail_only[len - 1] = b'a';
+            check(&tail_only, &format!("tail-only len={len}"));
+            // Cross-chunk triple around every 8-byte boundary: `fghi` spanning 6..10, 14..18, etc.
+            let mut cross = vec![b'x'; len];
+            for k in (6..len.saturating_sub(3)).step_by(8) {
+                cross[k..k + 4].copy_from_slice(b"fghi");
+            }
+            check(&cross, &format!("cross-chunk len={len}"));
+        }
+    }
+
+    // Direct `merge_symbols` with pre-formed multi-byte tokens (e.g. `aa` and `bc`)
+    // placed at every arm's borders so `merge_symbols` merges non-byte symbol ids too.
+    let aa_id = bpe.token_to_id("aa").expect("aa");
+    let bc_id = bpe.token_to_id("bc").expect("bc");
+    let d_id = table.byte_id(b'd');
+    let x_id = table.byte_id(b'x');
+    for len in [
+        1, 2, 3, 4, 7, 8, 9, 16, 17, 18, 24, 25, 26, 27, 31, 32, 33, 63, 64, 65, 127, 128, 129,
+    ] {
+        let mut syms = Vec::with_capacity(len);
+        let mut raw = Vec::new();
+        for pos in 0..len {
+            match pos % 4 {
+                0 => {
+                    syms.push(aa_id);
+                    raw.extend_from_slice(b"aa");
+                }
+                1 => {
+                    syms.push(aa_id);
+                    raw.extend_from_slice(b"aa");
+                }
+                2 => {
+                    syms.push(bc_id);
+                    raw.extend_from_slice(b"bc");
+                }
+                _ => {
+                    syms.push(if pos + 1 == len { x_id } else { d_id });
+                    raw.push(if pos + 1 == len { b'x' } else { b'd' });
+                }
+            }
+        }
+        let mut got = Vec::new();
+        table.merge_symbols(&syms, &mut got);
+        assert_eq!(
+            got,
+            model_ids(&bpe, &alphabet, &raw),
+            "preformed syms len={len}"
+        );
     }
 }
