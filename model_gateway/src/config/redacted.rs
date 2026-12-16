@@ -140,7 +140,6 @@ const PLAIN: &[&str] = &[
     "tokenizer_path",
     "chat_template",
     "trust_remote_code",
-    "chat_renderer",
     "model_aliases",
     "disable_tokenizer_autoload",
     "history_backend",

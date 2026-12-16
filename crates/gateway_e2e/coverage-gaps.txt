@@ -29,9 +29,6 @@ plugins.{}.failure = closed
 plugins.{}.failure = open
 profiles.{}.score[] = session-affinity
 profiles.{}.score[].bucket.weight
-profiles.{}.score[].consistent-hash.bounded_load
-profiles.{}.score[].consistent-hash.bounded_load.abs_margin
-profiles.{}.score[].consistent-hash.bounded_load.factor
 profiles.{}.score[].consistent-hash.weight
 profiles.{}.score[].fewest-sessions
 profiles.{}.score[].fewest-sessions.weight
@@ -58,14 +55,10 @@ profiles.{}.score[].least-requests
 profiles.{}.score[].least-requests.weight
 profiles.{}.score[].prefix-affinity.decay
 profiles.{}.score[].prefix-affinity.proportional
-profiles.{}.score[].prefix-affinity.source = index
 profiles.{}.score[].prefix-affinity.spill.uncached_credit
 profiles.{}.score[].prefix-affinity.temperature
 profiles.{}.score[].session-affinity
 profiles.{}.score[].session-affinity.weight
-sessions.{}.rule_placed
-sessions.{}.rule_placed = told
-sessions.{}.rule_placed = untold
 sessions.{}.sides
 sessions.{}.sides[] = decode
 sessions.{}.sides[] = prefill
