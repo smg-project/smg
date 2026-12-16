@@ -677,10 +677,6 @@ Called from the router Deployment template.
 - "--chat-template"
 - {{ .Values.router.chatTemplate | quote }}
 {{- end }}
-{{- if .Values.router.chatRenderer }}
-- "--chat-renderer"
-- {{ .Values.router.chatRenderer | quote }}
-{{- end }}
 {{- if not $policySpec }}
 - "--cache-threshold"
 - {{ .Values.router.cacheThreshold | quote }}
