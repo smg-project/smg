@@ -2907,7 +2907,8 @@ fn templated(template: &str) -> Result<(tempfile::TempDir, Arc<dyn Tokenizer>), 
 /// agrees with the thinking switch on every request. One that opens `<think>` whatever its
 /// `thinking` switch says disagrees wherever the switch is off, and one whose second boolean
 /// closes the think block disagrees where the switch is on for it. A template that rewrites the
-/// turn is held to the same-prompt rule alone.
+/// turn and writes a think tag is held to the same-prompt rule alone; one that writes no tag
+/// anywhere is held to the tag rules too.
 #[test]
 fn the_thinking_check_holds_each_prompt_to_the_gateway_s_thinking_switch() {
     let turns = "{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}";
