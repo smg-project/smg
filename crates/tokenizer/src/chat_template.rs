@@ -1085,13 +1085,6 @@ impl<'a> ContextNames<'a> {
         }
     }
 
-    /// The names `body` binds, walked in a scope of its own.
-    fn branch(&mut self, body: &'a [Stmt<'a>]) -> HashSet<&'a str> {
-        self.scopes.push(HashSet::new());
-        self.stmts(body);
-        self.scopes.pop().unwrap_or_default()
-    }
-
     fn stmt(&mut self, stmt: &'a Stmt<'a>) {
         match stmt {
             Stmt::Template(t) => self.stmts(&t.children),
@@ -1106,18 +1099,12 @@ impl<'a> ContextNames<'a> {
                 }
                 self.stmts(&fl.body);
                 self.scopes.pop();
-                // The `else` body runs only for an empty iterable.
-                self.branch(&fl.else_body);
+                self.stmts(&fl.else_body);
             }
-            // An `if` opens no frame, but a branch's `set` runs only where the
-            // branch does: after the `if`, a name is bound where both bind it.
             Stmt::IfCond(ic) => {
                 self.expr(&ic.expr);
-                let if_true = self.branch(&ic.true_body);
-                let if_false = self.branch(&ic.false_body);
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.extend(if_true.intersection(&if_false).copied());
-                }
+                self.stmts(&ic.true_body);
+                self.stmts(&ic.false_body);
             }
             Stmt::WithBlock(w) => {
                 for (_, value) in &w.assignments {
@@ -1149,10 +1136,7 @@ impl<'a> ContextNames<'a> {
                 self.expr(&f.filter);
                 self.stmts(&f.body);
             }
-            // A block runs among names of its own.
-            Stmt::Block(b) => {
-                self.branch(&b.body);
-            }
+            Stmt::Block(b) => self.stmts(&b.body),
             Stmt::Import(i) => {
                 self.expr(&i.expr);
                 self.bind(&i.name);
