@@ -883,12 +883,29 @@ impl UnigramEncoder {
     /// grapheme-break class Other (or non-`\r` ASCII) and is not
     /// `Extended_Pictographic`, so a text made solely of such characters
     /// splits into single-character clusters that the map leaves untouched and
-    /// is borrowed directly without copying into `out`. Otherwise [`Self::mapped`]
-    /// copies the already-verified prefix (backing up one character before a
-    /// non-ASCII stop that may join it) and maps the rest.
+    /// is borrowed directly without copying into `out`. Pure kept ASCII finishes
+    /// in the leading byte-iterator scan without loading [`Self::admitted`];
+    /// any remaining text continues out of line in [`Self::normalized_from`].
     fn normalized<'a>(&self, map: &Precompiled, text: &'a str, out: &'a mut String) -> &'a str {
+        let Some(at) = text.bytes().position(|byte| !self.keeps(byte)) else {
+            return text;
+        };
+        self.normalized_from(map, text, out, at)
+    }
+
+    /// Continuation of [`Self::normalized`] starting at `at`, the first byte
+    /// not in [`Self::kept`]: scans admitted non-ASCII and kept ASCII to return
+    /// `text` zero-copy when every remaining character is unchanged, else hands
+    /// `at` to [`Self::mapped`] without rescanning `text[..at]`.
+    #[inline(never)]
+    fn normalized_from<'a>(
+        &self,
+        map: &Precompiled,
+        text: &'a str,
+        out: &'a mut String,
+        mut at: usize,
+    ) -> &'a str {
         let bytes = text.as_bytes();
-        let mut at = 0;
         let admitted = &*self.admitted;
         while at < bytes.len() {
             let b = bytes[at];
