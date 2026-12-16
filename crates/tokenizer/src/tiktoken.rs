@@ -2095,48 +2095,40 @@ impl TokenizerTrait for TiktokenTokenizer {
         Ok(())
     }
 
-    /// [`ChatRenderer::Template`] renders through the Jinja template the load
-    /// bound, Kimi-K2.5's tool wrapping and Kimi-K3's XTML encoder set aside,
-    /// with what the load resolves for a template renderer (the order of tool
-    /// keys, the marks of the controls it builds); [`ChatRenderer::Encoder`]
-    /// keeps the native renderer the load picked and refuses a checkpoint
-    /// without one, Kimi-K2.5's without a chat template among them: its tool
-    /// wrapping renders through the template.
+    /// The tokenizer switches no renderer: the choice that names the one the
+    /// load picked is accepted and the other refused. Kimi-K2.5's tools
+    /// encoder and Kimi-K3's XTML encoder stay; a checkpoint that renders
+    /// through its chat template (Kimi-K2, a Mistral `tekken.json`) has no
+    /// encoder, and [`ChatRenderer::Template`] needs it to have a template
+    /// for a request without tools.
     fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
-        match renderer {
-            ChatRenderer::Auto => {}
-            ChatRenderer::Encoder => match self.renderer {
-                Renderer::Jinja => {
-                    return Err(Error::msg(
-                        "chat renderer `encoder`: the tokenizer has no prompt encoder for this \
-                         checkpoint (its config.json names no architecture it has one for)",
-                    ));
-                }
-                Renderer::KimiK25Tools if !self.chat_template.renders_without_tools() => {
-                    return Err(Error::msg(
-                        "chat renderer `encoder`: Kimi-K2.5's prompt encoder renders through \
-                         the checkpoint's chat template, and the checkpoint has none for a \
-                         request without tools and none was given (--chat-template)",
-                    ));
-                }
-                Renderer::KimiK25Tools | Renderer::KimiXtml(_) => {}
-            },
-            ChatRenderer::Template => {
-                if !self.chat_template.renders_without_tools() {
-                    return Err(Error::msg(
-                        "chat renderer `template`: the checkpoint has no chat template for a \
-                         request without tools and none was given (--chat-template)",
-                    ));
-                }
-                if !matches!(self.renderer, Renderer::Jinja) {
-                    self.renderer = Renderer::Jinja;
-                    self.profile = None;
-                    self.tools_key_sorted = self.checkpoint_pieces;
-                    self.mark_built_controls();
-                }
+        let refusal = match (renderer, self.renderer) {
+            (ChatRenderer::Auto, _)
+            | (ChatRenderer::Encoder, Renderer::KimiK25Tools | Renderer::KimiXtml(_)) => {
+                return Ok(());
             }
-        }
-        Ok(())
+            (ChatRenderer::Template, Renderer::Jinja)
+                if self.chat_template.renders_without_tools() =>
+            {
+                return Ok(());
+            }
+            (ChatRenderer::Template, Renderer::Jinja) => {
+                "chat renderer `template`: the checkpoint has no chat template for a request \
+                 without tools and none was given (--chat-template)"
+            }
+            (ChatRenderer::Template, Renderer::KimiK25Tools) => {
+                "chat renderer `template`: Kimi-K2.5 renders through its chat template with its \
+                 tools encoder; the template alone is not supported"
+            }
+            (ChatRenderer::Template, Renderer::KimiXtml(_)) => {
+                "chat renderer `template`: this tokenizer renders with its encoder only"
+            }
+            (ChatRenderer::Encoder, Renderer::Jinja) => {
+                "chat renderer `encoder`: the tokenizer has no prompt encoder for this checkpoint \
+                 (its config.json names no architecture it has one for)"
+            }
+        };
+        Err(Error::msg(refusal))
     }
 }
 
@@ -2394,15 +2386,45 @@ mod tests {
         dir
     }
 
-    /// The operator's chat renderer choice on a Kimi checkpoint: `template`
-    /// sets Kimi-K3's XTML encoder aside for a template the checkpoint
-    /// carries, with the template's answers (no native effort words), and
-    /// refuses a K3 checkpoint without one; `encoder` keeps the encoder and
-    /// refuses a checkpoint the tokenizer has none for.
+    /// `--chat-renderer` switches no tiktoken checkpoint's renderer: the
+    /// choice that names the renderer the load picked is accepted and the
+    /// other refused, the renderer and the render left as they were. A
+    /// Kimi-K2.5 or Kimi-K3 checkpoint keeps its encoder (K2.5's tools
+    /// encoder renders through the chat template, K3's XTML encoder writes
+    /// the prompt itself) and refuses `template`; one that renders through
+    /// its template (Kimi-K2's architecture, a Mistral `tekken.json`) keeps
+    /// it and refuses `encoder`.
     #[test]
-    fn the_chat_renderer_choice_sets_the_kimi_encoder_aside_for_the_template() {
-        use crate::traits::{ChatRenderer, Tokenizer as _};
-        let k3 = r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#;
+    fn the_chat_renderer_choice_keeps_the_renderer_a_tiktoken_load_picked() {
+        type Load = Box<dyn Fn() -> TiktokenTokenizer>;
+        let template = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}";
+        let templated = serde_json::json!({ "chat_template": template }).to_string();
+        let kimi = |architecture: &str| {
+            let model_config = serde_json::json!({ "architectures": [architecture] }).to_string();
+            let dir = write_minimal_tiktoken_dir(&templated, Some(&model_config));
+            move || TiktokenTokenizer::from_dir(dir.path()).unwrap()
+        };
+        let mistral = {
+            let dir = tekken::testing::dir_with(&tekken::testing::minimal());
+            let template_path = dir.path().join("chat_template.jinja");
+            std::fs::write(&template_path, template).unwrap();
+            move || {
+                TiktokenTokenizer::from_tekken_file_with_chat_template(
+                    &dir.path().join(tekken::FILE_NAME),
+                    template_path.to_str(),
+                )
+                .unwrap()
+            }
+        };
+        let loads: [(&str, Load); 4] = [
+            (
+                "Kimi-K2.5",
+                Box::new(kimi("KimiK25ForConditionalGeneration")),
+            ),
+            ("Kimi-K3", Box::new(kimi("KimiK3ForConditionalGeneration"))),
+            ("Kimi-K2", Box::new(kimi("DeepseekV3ForCausalLM"))),
+            ("Mistral tekken", Box::new(mistral)),
+        ];
         let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
         let render = |tokenizer: &TiktokenTokenizer| {
             tokenizer
@@ -2410,87 +2432,82 @@ mod tests {
                 .unwrap()
         };
 
-        let bare = write_minimal_tiktoken_dir("{}", Some(k3));
-        let mut tokenizer = TiktokenTokenizer::from_dir(bare.path()).unwrap();
-        tokenizer
-            .select_chat_renderer(ChatRenderer::Encoder)
-            .unwrap();
-        let err = tokenizer
-            .select_chat_renderer(ChatRenderer::Template)
-            .unwrap_err();
-        assert!(err.to_string().contains("no chat template"), "{err}");
-
-        let templated = write_minimal_tiktoken_dir(
-            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
-            Some(k3),
-        );
-        let mut tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
-        assert_ne!(render(&tokenizer), "[user]Hi");
-        assert!(!tokenizer.native_reasoning_effort_values().is_empty());
-        tokenizer
-            .select_chat_renderer(ChatRenderer::Template)
-            .unwrap();
-        assert_eq!(render(&tokenizer), "[user]Hi");
-        assert!(tokenizer.native_reasoning_effort_values().is_empty());
-
-        let plain = write_minimal_tiktoken_dir("{}", None);
-        let mut tokenizer = TiktokenTokenizer::from_dir(plain.path()).unwrap();
-        let err = tokenizer
-            .select_chat_renderer(ChatRenderer::Encoder)
-            .unwrap_err();
-        assert!(err.to_string().contains("no prompt encoder"), "{err}");
-    }
-
-    /// `encoder` refuses a Kimi-K2.5 checkpoint without a chat template: its
-    /// encoder wraps the tools and renders through the template, so there is
-    /// nothing to render with. With a template it is kept.
-    #[test]
-    fn the_encoder_choice_refuses_a_kimi_k25_checkpoint_without_a_chat_template() {
-        use crate::traits::{ChatRenderer, Tokenizer as _};
-        let k25 = r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#;
-
-        let bare = write_minimal_tiktoken_dir("{}", Some(k25));
-        let mut tokenizer = TiktokenTokenizer::from_dir(bare.path()).unwrap();
-        let err = tokenizer
-            .select_chat_renderer(ChatRenderer::Encoder)
-            .unwrap_err();
-        assert!(err.to_string().contains("Kimi-K2.5"), "{err}");
-        assert!(err.to_string().contains("--chat-template"), "{err}");
-
-        let templated = write_minimal_tiktoken_dir(
-            r#"{"chat_template": "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}"}"#,
-            Some(k25),
-        );
-        let mut tokenizer = TiktokenTokenizer::from_dir(templated.path()).unwrap();
-        tokenizer
-            .select_chat_renderer(ChatRenderer::Encoder)
-            .unwrap();
-        assert!(matches!(tokenizer.renderer, Renderer::KimiK25Tools));
-        let messages = [serde_json::json!({"role": "user", "content": "Hi"})];
-        assert_eq!(
-            tokenizer
-                .apply_chat_template(&messages, ChatTemplateParams::default())
-                .unwrap(),
-            "[user]Hi"
-        );
-
-        // A configuration that names only a `tool_use` template has none for
-        // a request without tools: `encoder` refuses the K2.5 checkpoint, and
-        // `template` a checkpoint of any architecture.
-        let tool_use_only =
-            r#"{"chat_template": [{"name": "tool_use", "template": "{{ tools | length }}"}]}"#;
-        for (model_config, choice) in [
-            (Some(k25), ChatRenderer::Encoder),
-            (None, ChatRenderer::Template),
-        ] {
-            let dir = write_minimal_tiktoken_dir(tool_use_only, model_config);
-            let mut tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
-            let err = tokenizer.select_chat_renderer(choice).unwrap_err();
-            assert!(
-                err.to_string().contains("for a request without tools"),
-                "{choice}: {err}"
+        for (checkpoint, load) in loads {
+            let loaded = load();
+            let picked = mem::discriminant(&loaded.renderer);
+            let rendered = render(&loaded);
+            let (accepted, refused, refusal) = match checkpoint {
+                "Kimi-K2.5" => (
+                    ChatRenderer::Encoder,
+                    ChatRenderer::Template,
+                    "chat renderer `template`: Kimi-K2.5 renders through its chat template with \
+                     its tools encoder; the template alone is not supported",
+                ),
+                "Kimi-K3" => (
+                    ChatRenderer::Encoder,
+                    ChatRenderer::Template,
+                    "chat renderer `template`: this tokenizer renders with its encoder only",
+                ),
+                _ => (
+                    ChatRenderer::Template,
+                    ChatRenderer::Encoder,
+                    "chat renderer `encoder`: the tokenizer has no prompt encoder for this \
+                     checkpoint (its config.json names no architecture it has one for)",
+                ),
+            };
+            // Only Kimi-K3's encoder writes the prompt without the template.
+            assert_eq!(
+                rendered == "[user]Hi",
+                checkpoint != "Kimi-K3",
+                "{checkpoint}"
             );
+            assert_eq!(
+                matches!(loaded.renderer, Renderer::Jinja),
+                accepted == ChatRenderer::Template,
+                "{checkpoint}"
+            );
+
+            for choice in [ChatRenderer::Auto, accepted] {
+                let mut tokenizer = load();
+                tokenizer
+                    .select_chat_renderer(choice)
+                    .unwrap_or_else(|err| panic!("{checkpoint} {choice}: {err}"));
+                assert_eq!(
+                    mem::discriminant(&tokenizer.renderer),
+                    picked,
+                    "{checkpoint} {choice}"
+                );
+                assert_eq!(render(&tokenizer), rendered, "{checkpoint} {choice}");
+            }
+
+            let mut tokenizer = load();
+            let err = tokenizer.select_chat_renderer(refused).unwrap_err();
+            assert_eq!(err.to_string(), refusal, "{checkpoint}");
+            assert_eq!(
+                mem::discriminant(&tokenizer.renderer),
+                picked,
+                "{checkpoint}"
+            );
+            assert_eq!(render(&tokenizer), rendered, "{checkpoint}");
         }
+
+        // A checkpoint that renders through the template but ships none
+        // (Pixtral-12B-2409's `tekken.json` stands alone) leaves `template`
+        // nothing to render with.
+        let bare = tekken::testing::dir_with(&tekken::testing::minimal());
+        let mut tokenizer = TiktokenTokenizer::from_tekken_file_with_chat_template(
+            &bare.path().join(tekken::FILE_NAME),
+            None,
+        )
+        .unwrap();
+        let err = tokenizer
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no chat template for a request without tools"),
+            "{err}"
+        );
     }
 
     /// The tiktoken loader reads a configuration's named templates the same
@@ -3773,67 +3790,6 @@ mod tests {
     const TYPED_AS_TEXT: [TokenIdType; 16] = [
         301, 97, 91, 47, 73, 78, 83, 84, 58, 120, 93, 98, 302, 97, 98, 300,
     ];
-
-    /// `template` on a Kimi-K2.5 checkpoint renders as a template renderer
-    /// does: the same text and ids as a load of the same files whose
-    /// config.json names no architecture. The tools reach the template in the
-    /// request's key order, which K2.5's tool wrapping sorts, and a control
-    /// spelling typed into a message stays text, as the template, which
-    /// builds its control spellings, is marked once the wrapping is set
-    /// aside.
-    #[test]
-    fn the_template_choice_renders_a_kimi_k25_checkpoint_as_a_template_renderer_does() {
-        use crate::traits::{ChatRenderer, Tokenizer as _};
-        let template = format!("{}{{{{ tools | tojson }}}}", builds_its_controls());
-        let k25 = suffixed_controls_dir(
-            &template,
-            Some(r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#),
-        );
-        let mut switched = TiktokenTokenizer::from_dir(k25.path()).unwrap();
-        assert!(matches!(switched.renderer, Renderer::KimiK25Tools));
-        switched
-            .select_chat_renderer(ChatRenderer::Template)
-            .unwrap();
-        let plain = suffixed_controls_dir(&template, Some(r#"{"architectures": []}"#));
-        let plain = TiktokenTokenizer::from_dir(plain.path()).unwrap();
-        assert!(matches!(plain.renderer, Renderer::Jinja));
-
-        let messages = [
-            serde_json::json!({"role": "user", "content": "a[/INST:x]b"}),
-            serde_json::json!({"role": "assistant", "content": "ab"}),
-        ];
-        let tools = [serde_json::json!({
-            "type": "function",
-            "function": {"parameters": {"type": "object"}, "name": "f"},
-        })];
-        let render = |tokenizer: &TiktokenTokenizer| {
-            let rendered = tokenizer
-                .apply_chat_template_with_encoding(
-                    &messages,
-                    ChatTemplateParams {
-                        tools: Some(&tools),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .unwrap();
-            let ids = match rendered.encoding {
-                PromptEncoding::FromText => tokenizer.encode(&rendered.text, false).unwrap(),
-                PromptEncoding::Deferred(job) => job.run().unwrap(),
-            };
-            (rendered.text, ids.token_ids().to_vec())
-        };
-        let rendered = render(&switched);
-        assert_eq!(rendered, render(&plain));
-        let (text, ids) = rendered;
-        assert!(
-            text.ends_with(
-                r#"[{"type": "function", "function": {"parameters": {"type": "object"}, "name": "f"}}]"#
-            ),
-            "{text}"
-        );
-        assert!(ids.starts_with(&TYPED_AS_TEXT[..12]), "{ids:?}");
-    }
 
     /// A tiktoken file's checkpoint whose template builds its control
     /// spellings is marked as any other such checkpoint is (see

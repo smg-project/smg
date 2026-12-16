@@ -616,7 +616,8 @@ pub struct RouterConfig {
     /// Under `auto`, `chat_template` does not reach a checkpoint the encoder
     /// renders, except Kimi K2.5, whose encoder renders through it, and
     /// GLM-5.3, whose encoder renders only GLM-5.3's own template (another
-    /// one renders as given).
+    /// one renders as given). `template` refuses a Kimi K2.5 or K3
+    /// checkpoint, whose encoder is kept.
     #[serde(default)]
     pub chat_renderer: ChatRenderer,
     /// Alias → canonical model ID map. At worker creation, every alias whose

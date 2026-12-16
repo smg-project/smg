@@ -804,30 +804,75 @@ async fn a_refused_workers_bundle_leaves_the_next_worker_to_try() {
     assert!(LoadTokenizerStep.is_retryable(&step_failure(fallback_failure(&local, failed))));
 }
 
-/// `--chat-renderer encoder` refuses a Kimi-K2.5 checkpoint without a chat
-/// template at registration, as a configuration error: its encoder renders
-/// through the template.
+/// `--chat-renderer` switches no tiktoken checkpoint's renderer at
+/// registration: `template` refuses a Kimi-K2.5 or Kimi-K3 checkpoint, which
+/// keeps its encoder, and `encoder` one that renders through its template
+/// (Kimi-K2's architecture), each as a configuration error the step does
+/// not retry. The choice that names what the load picks registers it.
 #[tokio::test]
-async fn the_encoder_choice_refuses_a_kimi_k25_checkpoint_without_a_template() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
-    std::fs::write(dir.path().join("tokenizer_config.json"), "{}").unwrap();
-    std::fs::write(
-        dir.path().join("config.json"),
-        r#"{"architectures": ["KimiK25ForConditionalGeneration"]}"#,
-    )
-    .unwrap();
-    let error = load_from_source(
-        dir.path().to_str().unwrap(),
-        None,
-        None,
-        ChatRenderer::Encoder,
-    )
-    .await
-    .err()
-    .expect("no template to render with");
-    assert!(error.is::<ChatRendererRefused>(), "{error:?}");
-    assert!(error.to_string().contains("Kimi-K2.5"), "{error}");
+async fn the_chat_renderer_choice_refuses_to_switch_a_tiktoken_checkpoint() {
+    for (architecture, accepted, refused, reason) in [
+        (
+            "KimiK25ForConditionalGeneration",
+            ChatRenderer::Encoder,
+            ChatRenderer::Template,
+            "Kimi-K2.5 renders through its chat template with its tools encoder",
+        ),
+        (
+            "KimiK3ForConditionalGeneration",
+            ChatRenderer::Encoder,
+            ChatRenderer::Template,
+            "this tokenizer renders with its encoder only",
+        ),
+        (
+            "DeepseekV3ForCausalLM",
+            ChatRenderer::Template,
+            ChatRenderer::Encoder,
+            "no prompt encoder for this checkpoint",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({"chat_template": "[{{ messages[0]['content'] }}]"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::json!({"architectures": [architecture]}).to_string(),
+        )
+        .unwrap();
+        let source = dir.path().to_str().unwrap();
+        for choice in [ChatRenderer::Auto, accepted] {
+            load_from_source(source, None, None, choice)
+                .await
+                .unwrap_or_else(|error| panic!("{architecture} {choice}: {error}"));
+        }
+
+        let error = load_from_source(source, None, None, refused)
+            .await
+            .err()
+            .expect("the tiktoken tokenizer switches no renderer");
+        assert!(
+            error.is::<ChatRendererRefused>(),
+            "{architecture}: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with(&format!("--chat-renderer {refused}: ")),
+            "{message}"
+        );
+        assert!(message.contains(reason), "{message}");
+        let step_failure = WorkflowError::StepFailed {
+            step_id: StepId::new("load_tokenizer"),
+            message,
+        };
+        assert!(
+            !LoadTokenizerStep.is_retryable(&step_failure),
+            "{architecture}"
+        );
+    }
 }
 
 /// Loads of one checkpoint under two `--chat-renderer` choices hold two

@@ -1745,7 +1745,8 @@ struct ModelArgs {
     /// except Kimi K2.5, whose encoder renders through it, and GLM-5.3, whose
     /// encoder renders only GLM-5.3's own template (another one renders as
     /// given). One choice for every model the gateway loads: `encoder` refuses
-    /// a model without an encoder and `template` one without a template
+    /// a model without an encoder, and `template` one without a template or a
+    /// Kimi K2.5/K3 model, whose encoder is kept
     #[arg(
         long,
         default_value = "auto",

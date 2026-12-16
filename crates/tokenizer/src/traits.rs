@@ -93,8 +93,9 @@ pub enum ChatRenderer {
     /// The model's own prompt encoder; a checkpoint without one is refused.
     Encoder,
     /// The Jinja chat template (the checkpoint's, or the one given in its
-    /// place), even where the tokenizer has the model's encoder; a checkpoint
-    /// without a template is refused.
+    /// place), even where the Hugging Face tokenizer has the model's encoder;
+    /// a checkpoint without a template is refused, and so is a Kimi K2.5 or
+    /// K3 checkpoint, whose encoder the tiktoken tokenizer keeps.
     Template,
 }
 
@@ -1187,8 +1188,9 @@ pub trait Tokenizer: Encoder + Decoder {
     /// tokenizer loads ([`ChatRenderer::Auto`] keeps what the load picked).
     /// Refuses [`ChatRenderer::Encoder`] for a checkpoint the tokenizer has
     /// no encoder for and [`ChatRenderer::Template`] for one without a chat
-    /// template. The default answers a tokenizer that renders through its
-    /// template alone.
+    /// template, or for one its encoder renders when the tokenizer sets no
+    /// encoder aside (the tiktoken tokenizer). The default answers a
+    /// tokenizer that renders through its template alone.
     fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
         match renderer {
             ChatRenderer::Auto | ChatRenderer::Template => Ok(()),
