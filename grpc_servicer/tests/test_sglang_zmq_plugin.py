@@ -242,9 +242,12 @@ def test_grammar_hooks_follow_the_registry_calling_convention(monkeypatch):
 
 def test_this_releases_grammar_paths_are_named():
     """The hooks against the release's own result processor: its
-    ``_accept_grammar_tokens`` and ``_apply_prefill_grammar`` set the bare
-    ``FINISH_ABORT()`` when the grammar raises, and the hook names it. (The
-    PD decode path needs a device batch; its hook is covered above.)"""
+    ``_accept_grammar_tokens`` and ``_apply_prefill_grammar`` set a
+    ``FINISH_ABORT`` when the grammar raises, and the hook names it. Up to
+    0.5.22 the speculative path's abort is bare and the hook writes the
+    message too; 0.5.23 writes its own message, status and ``err_type``: the
+    hook keeps the message and status and replaces the ``err_type``. (The PD
+    decode path needs a device batch; its hook is covered above.)"""
     pytest.importorskip("sglang")
     import pkgutil
 
@@ -259,6 +262,14 @@ def test_this_releases_grammar_paths_are_named():
 
     processor_cls = pkgutil.resolve_name(zmq_plugin._BATCH_RESULTS)
     processor = processor_cls.__new__(processor_cls)  # the paths read nothing of self
+    # The release's own abort, unhooked: bare, or with the release's message.
+    unhooked = _Req("unhooked", _Grammar(rejects=True))
+    assert processor_cls._accept_grammar_tokens(processor, unhooked, [11, 12]) == []
+    release_message = unhooked.to_finish.message
+    left_bare = release_message in (None, zmq_plugin._BARE_ABORT_MESSAGE)
+    if not left_bare:  # the Rust decoder reads the message as `Option<String>`
+        assert isinstance(release_message, str) and release_message
+
     spec = _Req("spec", _Grammar(rejects=True))
     retained = zmq_plugin.attribute_grammar_abort(
         processor_cls._accept_grammar_tokens, processor, spec, [11, 12]
@@ -266,12 +277,12 @@ def test_this_releases_grammar_paths_are_named():
     assert retained == []
     assert type(spec.to_finish).__name__ == "FINISH_ABORT"
     assert spec.to_finish.err_type == zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE
-    assert spec.to_finish.message == zmq_plugin.GRAMMAR_REJECTED_MESSAGE
-    assert spec.to_finish.status_code is None
+    # The hook keeps the release's status, keeps its message unless bare, and
+    # replaces its err_type (0.5.23 writes `InternalServerError`).
     assert spec.to_finish.to_json() == {
         "type": "abort",
-        "message": zmq_plugin.GRAMMAR_REJECTED_MESSAGE,
-        "status_code": None,
+        "message": zmq_plugin.GRAMMAR_REJECTED_MESSAGE if left_bare else release_message,
+        "status_code": unhooked.to_finish.status_code,
         "err_type": zmq_plugin.GRAMMAR_REJECTED_ERR_TYPE,
     }
     prefill = _Req("prefill", _Grammar(rejects=True))

@@ -688,7 +688,9 @@ impl<'m> Unfiled<'m> {
 /// - Only a call's first ask is judged: a decision with an attempt above zero, or one that
 ///   [`first_ask`] says is no first ask, goes on with no ticket, booking or count.
 /// - Not counted again: a pass at a ticket's turn (it is the ticket's), a waiting ticket answered
-///   again, and under `enforce` any answer on a ticket its host minted itself ([`first_answer`]).
+///   again, an answer to a request this replica counted held before a take of the lead dropped
+///   its ticket while that ticket's end is owed, and under `enforce` any answer on a ticket its
+///   host minted itself ([`first_answer`]).
 /// - A host without reports skips holds that all depend on them.
 /// - Under `count-only` no ticket is issued or taken back: a request that does not pass is counted
 ///   `would-hold` and decided unbooked, but passes unbooked where a pool of its road holds no worker.
@@ -948,10 +950,12 @@ fn hosts_own(asked: &Asked<'_>, stated: u64) -> bool {
 /// which the hold counts. It is not where its host minted that ticket itself ([`hosts_own`]): the
 /// file judges and books such a request as a new arrival, and the hold counts none of its answers.
 /// A ticket is read under `enforce` alone, so where a later document turns the admission to
-/// `count-only` while such a ticket waits, the request is counted by that mode.
+/// `count-only` while such a ticket waits, the request is counted by that mode. Nor is it where the
+/// replica counted the request held before a take of the lead dropped its ticket, and no later
+/// spec has counted that ticket's end since (`returned`).
 #[inline(always)]
-fn first_answer(asked: &Asked<'_>, stated: Option<u64>) -> bool {
-    !stated.is_some_and(|stated| hosts_own(asked, stated))
+fn first_answer(asked: &Asked<'_>, stated: Option<u64>, returned: bool) -> bool {
+    !returned && !stated.is_some_and(|stated| hosts_own(asked, stated))
 }
 
 /// The file handles a returning ticket or an arrival that did not pass the latch.
@@ -995,8 +999,8 @@ fn filed<'m>(
         generation: own.document.spec.generation(),
         ..Trace::default()
     };
-    let refused = |judged, reason, emptied_by, retry_after_secs| {
-        if first_answer(&asked, asker.ticket) {
+    let refused = |judged, reason, emptied_by, retry_after_secs, returned| {
+        if first_answer(&asked, asker.ticket, returned) {
             load_limits.count(facts.priority, judged);
         }
         Step::Answer(Decision::Shed(Shed {
@@ -1015,17 +1019,21 @@ fn filed<'m>(
     match own.tickets.admit(&asked, room, own.document, now) {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
-        tickets::Admitted::Arrived { booked } => {
+        tickets::Admitted::Arrived {
+            booked,
+            returned,
+            listable,
+        } => {
             // Under entries that may put a placed request out, an arrival that passes here with its
             // part booked, having not fit at the step, is offered to the list as one that fits at the
             // step is ([`offered`]).
             if booked.is_some() && room.hold().entries.puts_out() {
-                offered(room, asker.ticket, (part, booked_on), facts);
+                offered(room, listable, (part, booked_on), facts);
             }
             passed(
                 load_limits,
                 facts,
-                first_answer(&asked, asker.ticket),
+                first_answer(&asked, asker.ticket, returned),
                 booked,
                 false,
             )
@@ -1068,6 +1076,7 @@ fn filed<'m>(
         tickets::Admitted::Full {
             retry_after_secs,
             band_alone,
+            returned,
         } => {
             // One refusal to the client under either cap. The count says
             // which cap refused: the entry's own, or the admission's.
@@ -1081,29 +1090,39 @@ fn filed<'m>(
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
             }
-            refused(judged, reason, ADMISSION, retry_after_secs)
+            refused(judged, reason, ADMISSION, retry_after_secs, returned)
         }
-        tickets::Admitted::Closed { retry_after_secs } => {
+        tickets::Admitted::Closed {
+            retry_after_secs,
+            returned,
+        } => {
             let reason = ShedReason::PolicyDeclined;
-            refused(Judged::Closed, reason, ADMISSION_CLOSED, retry_after_secs)
+            refused(
+                Judged::Closed,
+                reason,
+                ADMISSION_CLOSED,
+                retry_after_secs,
+                returned,
+            )
         }
     }
 }
 
 /// Offers to the list, under its own seed, an arrival that passed at the file with its part booked
 /// under entries that may put a placed request out (`can_preempt`), having not fit at the step, as
-/// [`under_right`] offers one that fits there. It offers only one that states no ticket and whose
-/// part weighs on a load limit ([`LoadLimits::prices_sends`]); a part that weighs on none is no
-/// booking ([`passed`]). Cold: only the arrived arm of [`filed`] calls it.
+/// [`under_right`] offers one that fits there. It offers only one the file calls `listable`
+/// ([`tickets::Admitted::Arrived`]) whose part weighs on a load limit
+/// ([`LoadLimits::prices_sends`]); a part that weighs on none is no booking ([`passed`]). Cold:
+/// only the arrived arm of [`filed`] calls it.
 #[cold]
 #[inline(never)]
 fn offered(
     load_limits: &LoadLimits,
-    stated: Option<u64>,
+    listable: bool,
     (part, pools): (Part, u8),
     facts: &RequestFacts<'_>,
 ) {
-    if stated.is_none() && load_limits.prices_sends() {
+    if listable && load_limits.prices_sends() {
         put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
     }
 }
