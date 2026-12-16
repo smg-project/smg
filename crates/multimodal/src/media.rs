@@ -8055,13 +8055,7 @@ fn read_image_header(
         let alpha_bytes = if !flatten {
             0
         } else if transparency == TransparencyPolicy::CompositeOverWhite
-            && !matches!(
-                color,
-                image::ColorType::Rgba8
-                    | image::ColorType::Rgba16
-                    | image::ColorType::La8
-                    | image::ColorType::La16
-            )
+            && !matches!(color, image::ColorType::Rgba8 | image::ColorType::Rgba16)
         {
             // Other alpha layouts first expand to RGBA8 before compositing.
             pixel_bytes(width, height, 7)
