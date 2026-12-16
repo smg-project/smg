@@ -967,7 +967,8 @@ struct MergedPoll {
     pushed: usize,
     /// Rows with a polled window but an already judged push's pressure.
     copied_pressure: usize,
-    dropped_from_verdict: bool,
+    /// Membership changed enough to judge an all-push report again.
+    rejudge: bool,
 }
 
 /// What one poll says of a worker's DP rank width (captured before splicing).
@@ -2618,19 +2619,21 @@ impl<G: Generation> WorkerMonitor<G> {
         if pushed > 0 {
             // A mixed answer still needs independent width verification.
             load.dp_rank_count_unverified = true;
-            // Date each row so a carried push cannot acknowledge a later send.
             load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
-            for row in &mut load.loads {
-                row.sampled_at.get_or_insert(received);
-            }
         }
         if copied_pressure > 0 {
             load.sampled_at = Some(load.sampled_at.unwrap_or(received).min(oldest_copied));
         }
+        if pushed > 0 || copied_pressure > 0 {
+            // A pushed timestamp cannot backdate the poll's other rows.
+            for row in &mut load.loads {
+                row.sampled_at.get_or_insert(received);
+            }
+        }
         MergedPoll {
             pushed,
             copied_pressure,
-            dropped_from_verdict: rejudge,
+            rejudge,
         }
     }
 
