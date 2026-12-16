@@ -145,7 +145,7 @@ use crate::{
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         grpc::{
-            common::stages::encoder_feeds,
+            common::stages::{decode_vision, encoder_feeds, registered_pair},
             multimodal::{
                 encoder_takes_ref_handoff, mm_settings, models_without_media_processing,
                 worker_accepts_media_refs, worker_language_model_only,
@@ -245,6 +245,10 @@ struct EpdReadinessContext<'a> {
     pairing: PdPairingMode,
     shed: bool,
     policies: Option<&'a PolicyRegistry>,
+    pinned: Option<(
+        &'a smg_grand_central::engine::InProcess,
+        &'a smg_grand_central::engine::SpecHandle,
+    )>,
     default_prefill_weighs_load: bool,
 }
 
@@ -260,7 +264,9 @@ impl<'a> EpdReadinessContext<'a> {
         Vec<EpdBindingCheck>,
     ) {
         match self.policies {
-            Some(policies) => policies.epd_binding_checks(model, snapshot, self.shed, sglang_epd),
+            Some(policies) => {
+                policies.epd_binding_checks(self.pinned, model, snapshot, self.shed, sglang_epd)
+            }
             None => (
                 snapshot.pd_pairs(PdWire::Grpc, self.pairing),
                 (!sglang_epd).then(|| snapshot.pd_pairs(PdWire::Http, self.pairing)),
@@ -621,13 +627,20 @@ impl ProbeState {
             PolicyConfig::CacheAware { .. }
         );
         let shed = worker_registry.overload_shed_enabled();
+        let is_epd = matches!(router_config.mode, RoutingMode::EncodePrefillDecode { .. });
+        // Read one policy generation across all models, even during a controller update.
+        let engine = policies
+            .as_deref()
+            .filter(|_| is_epd)
+            .and_then(PolicyRegistry::engine);
+        let document = engine.map(|e| e.spec());
         let epd = EpdReadinessContext {
+            pinned: engine.zip(document.as_ref()),
             pairing,
             shed,
             policies: policies.as_deref(),
             default_prefill_weighs_load,
         };
-        let is_epd = matches!(router_config.mode, RoutingMode::EncodePrefillDecode { .. });
         let mut epd_full_ready = false;
         let mut epd_text_ready = false;
         let models: Vec<_> = model_ids
@@ -1187,32 +1200,25 @@ fn epd_model_status(
         let p_allow = |w: &dyn Worker| has_url(&check.grpc_prefill_allowed, w);
         let d_allow = |w: &dyn Worker| has_url(&check.grpc_decode_allowed, w);
 
-        let grpc_text_ok = grpc_pairs.can_pair()
-            && check.overload_modes().any(|mode| {
-                placement::has_admitted_pd_pair(
-                    &grpc_pairs,
-                    check.shed,
-                    mode,
-                    p_allow,
-                    d_allow,
-                    pair_fits_text,
-                )
-            });
-        let http_text_ok = http_pairs
-            .as_deref()
-            .filter(|p| p.can_pair())
-            .is_some_and(|http| {
-                check.overload_modes().any(|mode| {
-                    placement::has_admitted_pd_pair(
-                        http,
-                        check.shed,
-                        mode,
-                        |w| has_url(&check.http_prefill_allowed, w),
-                        |w| has_url(&check.http_decode_allowed, w),
-                        |_, _| true,
-                    )
-                })
-            });
+        let mode = check.mode;
+        let grpc_text_ok = placement::admitted_pd_pair(
+            &grpc_pairs,
+            check.shed,
+            mode,
+            p_allow,
+            d_allow,
+            pair_fits_text,
+        ) == Some(true);
+        let http_text_ok = http_pairs.as_deref().is_some_and(|http| {
+            placement::admitted_pd_pair(
+                http,
+                check.shed,
+                mode,
+                |w| has_url(&check.http_prefill_allowed, w),
+                |w| has_url(&check.http_decode_allowed, w),
+                |_, _| true,
+            ) == Some(true)
+        });
         let binding_text_ok = grpc_text_ok || http_text_ok;
         text_ready |= binding_text_ok;
 
@@ -1229,151 +1235,101 @@ fn epd_model_status(
                 return false;
             }
             let e_allow = |w: &dyn Worker| has_url(&check.grpc_encode_allowed, w);
-            let offer_ok = |w: &dyn Worker, allow_push_on_sglang: bool| {
-                let refs_ok = if sglang_epd {
-                    !require_sglang_refs || worker_accepts_media_refs(w)
-                } else {
-                    !grpc_media_refs || worker_accepts_media_refs(w)
-                };
+            let refs = if sglang_epd {
+                require_sglang_refs
+            } else {
+                grpc_media_refs
+            };
+            let capable = |w: &dyn Worker| {
                 !worker_language_model_only(w)
-                    && refs_ok
+                    && (!refs || worker_accepts_media_refs(w))
                     && match encode::encode_handoff(w.metadata().spec.runtime_type) {
-                        Some(EncodeHandoff::PreparedInput) => w.prepared_input().is_some_and(|c| {
-                            encode::prepared_contract(c, WorkerType::Encode).is_some()
-                        }),
+                        Some(EncodeHandoff::PreparedInput) => w.prepared_input().is_some(),
                         Some(EncodeHandoff::Push) => {
-                            (!sglang_epd || allow_push_on_sglang)
-                                && encode::ec_role(&w.metadata().spec.labels, "ec_producer")
+                            encode::ec_role(&w.metadata().spec.labels, "ec_producer")
                         }
-                        Some(EncodeHandoff::Rendezvous) => !sglang_epd && !grpc_media_refs,
+                        Some(EncodeHandoff::Rendezvous) => !refs,
                         None => false,
                     }
             };
-            let fed_open_pair = |encs: &[&Arc<dyn Worker>]| {
-                let open =
-                    |w: &dyn Worker| w.is_available() || overload::vetoed_by_overload_alone(w);
-                grpc_pairs
-                    .prefill
-                    .iter()
-                    .zip(&grpc_pairs.partners)
-                    .any(|(p, ds)| {
-                        open(p.as_ref())
-                            && encs.iter().any(|e| encoder_feeds(e.as_ref(), p.as_ref()))
-                            && ds.iter().any(|d| {
-                                d.metadata().spec.runtime_type == p.metadata().spec.runtime_type
-                                    && open(d.as_ref())
-                                    && encs.iter().any(|e| encoder_feeds(e.as_ref(), d.as_ref()))
-                            })
-                    })
-            };
+            // Placement considers every runtime. The adapter checks the handoff
+            // only after a pair wins, and cannot turn that win into a retry.
+            let registered: Vec<_> = grpc_encode.iter().filter(|e| capable(e.as_ref())).collect();
             let feeds = |pool: &[&Arc<dyn Worker>], w: &dyn Worker| {
                 pool.iter().any(|e| encoder_feeds(e.as_ref(), w))
             };
-            let e_open = |w: &dyn Worker, ignores: bool| {
-                w.is_available() || (ignores && overload::vetoed_by_overload_alone(w))
-            };
-            let encs = |scoped: bool, open_with: bool, ignores: bool| -> Vec<&Arc<dyn Worker>> {
-                grpc_encode
+            let prefer_vision = refs
+                && registered_pair(&grpc_pairs, &|w| decode_vision(w) && feeds(&registered, w));
+            let vision = |w: &dyn Worker| !prefer_vision || decode_vision(w);
+            // Classic and the retry use the same unscoped encoder expansion.
+            let expanded = || {
+                let mut pool: Vec<_> = registered
                     .iter()
-                    .filter(|w| {
-                        (!scoped || e_allow(w.as_ref()))
-                            && offer_ok(w.as_ref(), false)
-                            && if open_with {
-                                e_open(w.as_ref(), ignores)
-                            } else {
-                                overload::vetoed_by_overload_alone(w.as_ref())
-                            }
+                    .copied()
+                    .filter(|e| e.is_available())
+                    .collect();
+                if !epd.shed
+                    && !registered_pair(&grpc_pairs, &|w| {
+                        vision(w)
+                            && (w.is_available() || overload::vetoed_by_overload_alone(w))
+                            && feeds(&pool, w)
                     })
-                    .collect()
+                {
+                    pool.extend(
+                        registered
+                            .iter()
+                            .copied()
+                            .filter(|e| overload::vetoed_by_overload_alone(e.as_ref())),
+                    );
+                }
+                pool
             };
-            let is_gc = check.is_grand_central();
-            check
-                .epd_overload_modes()
-                .any(|(mode, encode_ignores_overload)| {
-                    let try_encs =
-                        |p_extra: Option<&[&Arc<dyn Worker>]>,
-                         p_encs: &[&Arc<dyn Worker>],
-                         d_encs: &[&Arc<dyn Worker>],
-                         fit_encs: &[&Arc<dyn Worker>]| {
-                            let p_ok = |w: &dyn Worker| {
-                                p_allow(w)
-                                    && feeds(p_encs, w)
-                                    && p_extra.is_none_or(|extra| feeds(extra, w))
-                            };
-                            let d_ok = |w: &dyn Worker| d_allow(w) && feeds(d_encs, w);
-                            let fits = |p: &dyn Worker, d: &dyn Worker| {
-                                (sglang_epd
-                                    || encode::encode_handoff(p.metadata().spec.runtime_type)
-                                        != Some(EncodeHandoff::PreparedInput))
-                                    && fit_encs.iter().any(|e| {
-                                        encoder_feeds(e.as_ref(), p) && encoder_feeds(e.as_ref(), d)
-                                    })
-                                    && pair_fits_text(p, d)
-                            };
-                            placement::has_admitted_pd_pair(
-                                &grpc_pairs,
-                                check.shed,
-                                mode,
-                                p_ok,
-                                d_ok,
-                                fits,
-                            )
-                        };
-                    let avail = encs(true, true, encode_ignores_overload);
-                    let overloaded = if check.shed || encode_ignores_overload {
-                        Vec::new()
-                    } else {
-                        encs(true, false, false)
-                    };
-                    if !is_gc {
-                        if avail.is_empty() {
-                            return !overloaded.is_empty()
-                                && try_encs(None, &overloaded, &overloaded, &overloaded);
-                        }
-                        if overloaded.is_empty() || fed_open_pair(&avail) {
-                            return try_encs(None, &avail, &avail, &avail);
-                        }
-                        let mut all = overloaded;
-                        all.extend_from_slice(&avail);
-                        return try_encs(None, &all, &all, &all);
-                    }
-
-                    let pass1 = if avail.is_empty() {
-                        let gc_blocked = grpc_encode.iter().any(|w| {
-                            e_allow(w.as_ref())
-                                && e_open(w.as_ref(), encode_ignores_overload)
-                                && offer_ok(w.as_ref(), true)
-                        });
-                        if gc_blocked || overloaded.is_empty() {
-                            return false;
-                        }
-                        &overloaded
-                    } else {
-                        &avail
-                    };
-                    let all_enc: Vec<_> = grpc_encode.iter().collect();
-                    if try_encs(None, pass1, &all_enc, pass1) {
-                        return true;
-                    }
-                    let raw_avail = encs(false, true, false);
-                    let mut raw_overloaded = if epd.shed {
-                        Vec::new()
-                    } else {
-                        encs(false, false, false)
-                    };
-                    let raw_encs: &[&Arc<dyn Worker>] = if raw_avail.is_empty() {
-                        if raw_overloaded.is_empty() {
-                            return false;
-                        }
-                        &raw_overloaded
-                    } else if raw_overloaded.is_empty() || fed_open_pair(&raw_avail) {
-                        &raw_avail
-                    } else {
-                        raw_overloaded.extend_from_slice(&raw_avail);
-                        &raw_overloaded
-                    };
-                    try_encs(Some(raw_encs), pass1, raw_encs, pass1)
+            let ignores = check.encode_ignores_overload;
+            let attempt = |open: &[&Arc<dyn Worker>], filter: Option<&[&Arc<dyn Worker>]>| {
+                let eligible = |w: &dyn Worker| filter.is_none_or(|pool| feeds(pool, w));
+                placement::admitted_pd_pair(
+                    &grpc_pairs,
+                    check.shed,
+                    mode,
+                    |w| p_allow(w) && eligible(w) && feeds(open, w),
+                    |w| d_allow(w) && vision(w) && eligible(w),
+                    |p, d| {
+                        let prepared = encode::encode_handoff(p.metadata().spec.runtime_type)
+                            == Some(EncodeHandoff::PreparedInput);
+                        prepared == sglang_epd
+                            && pair_fits_text(p, d)
+                            && open.iter().any(|e| {
+                                encoder_feeds(e.as_ref(), p) && encoder_feeds(e.as_ref(), d)
+                            })
+                    },
+                )
+            };
+            if !check.grand_central {
+                let pool = expanded();
+                return attempt(&pool, Some(&pool)) == Some(true);
+            }
+            // Grand Central restricts prefills to open encoder classes.
+            // Its first attempt keeps all decodes allowed by labels and vision.
+            let (mut open, overloaded): (Vec<_>, Vec<_>) = registered
+                .iter()
+                .copied()
+                .filter(|e| {
+                    e_allow(e.as_ref())
+                        && e.prepared_input().is_none_or(|c| {
+                            encode::prepared_contract(c, WorkerType::Encode).is_some()
+                        })
+                        && (e.is_available()
+                            || ((!check.shed || ignores)
+                                && overload::vetoed_by_overload_alone(e.as_ref())))
                 })
+                .partition(|e| ignores || e.is_available());
+            if open.is_empty() {
+                open = overloaded;
+            }
+            if open.is_empty() {
+                return false;
+            }
+            attempt(&open, None).unwrap_or_else(|| attempt(&open, Some(&expanded())) == Some(true))
         };
 
         if check.places_encode {

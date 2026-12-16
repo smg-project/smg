@@ -338,6 +338,7 @@ impl InProcess {
     /// label-mask resolver.
     pub fn with_epd_bindings<R>(
         &self,
+        document: &super::SpecHandle,
         model: &str,
         f: impl FnOnce(
             Pairing,
@@ -345,8 +346,7 @@ impl InProcess {
             &dyn Fn(u64, LentList<'_>) -> Option<Vec<usize>>,
         ) -> R,
     ) -> R {
-        let document = self.in_force();
-        let own = self.under(&document);
+        let own = self.under(&document.0);
         let spec = &own.document.spec;
         let rules = spec.engine().epd_binding_rules(model);
         let resolve = |mask: u64, list: LentList<'_>| {

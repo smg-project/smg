@@ -383,12 +383,12 @@ mod tests {
         let changes: [(&str, Change); 8] = [
             ("version", |c| c.version = 2),
             ("topology word", |c| {
-                c.topology_contract = "single-host-tp2".into()
+                c.topology_contract = "single-host-tp2".into();
             }),
             ("rank count", |c| c.tp_size = 3),
             ("model revision", |c| c.model_revision = "revision-b".into()),
             ("processor contract", |c| {
-                c.processor_contract = "processor-b".into()
+                c.processor_contract = "processor-b".into();
             }),
             ("layout", |c| c.layout_contract = "another-layout".into()),
             ("embedding type", |c| c.embedding_dtype = "float32".into()),

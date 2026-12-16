@@ -1676,6 +1676,95 @@ fn non_sglang_epd_degraded_readiness_requires_wire_compatible_grpc_pair() {
     assert!(!s2.workers_ready && s2.degraded_mode.is_none());
 }
 
+/// A first-pass win ends placement even when the gateway cannot dispatch its handoff.
+/// If both runtimes have opposite stalled sides, neither attempt may drop the other runtime.
+#[test]
+fn epd_readiness_keeps_both_runtimes_until_a_pair_wins() {
+    use openai_protocol::worker::RuntimeType::Vllm;
+    use smg_worker::runtime::StallReason;
+    use WorkerStatus::Ready;
+    use WorkerType::{Decode, Encode, Prefill};
+
+    let mut doc = epd_rr();
+    doc.profiles.insert(
+        "encode".into(),
+        jv(json!({"filter":["healthy"],"pick":"round-robin"})),
+    );
+    let mut producer = ec_l("ec_producer", "nixl").to_vec();
+    producer.push(MM);
+    let encoder = pr(9670, Encode, Ready, &[MM]);
+    encoder.set_overloaded(true);
+    let decode = pr(9672, Decode, Ready, &[]);
+    let prefill = gp(9674, Prefill, Vllm, Ready, &ec_l("ec_consumer", "nixl"));
+    let workers = rw([
+        encoder,
+        pr(9671, Prefill, Ready, &[]),
+        decode.clone(),
+        gp(9673, Encode, Vllm, Ready, &producer),
+        prefill.clone(),
+        gp(9675, Decode, Vllm, Ready, &[]),
+    ]);
+    workers.set_overload_shed(false);
+    let mut cfg = gc_of(epd_config());
+    cfg.disable_tokenizer_autoload = true;
+    cfg.pd_pairing_mode = PdPairingMode::Off;
+    prefill.set_overloaded(true);
+    epd_txt(&gc(&doc, &cfg), &workers, &cfg);
+
+    cfg.startup_worker_runtime_type = Some(Rt::Sglang);
+    epd_ok(&gc(&doc, &cfg), &workers, &cfg);
+    prefill.set_overloaded(false);
+    prefill.set_stall(Some(StallReason::Wedged));
+    decode.set_stall(Some(StallReason::Wedged));
+    epd_no(&gc(&doc, &cfg), &workers, &cfg);
+}
+
+/// Vision preference follows registration even while the only vision decoder is down.
+#[test]
+fn epd_readiness_keeps_the_registered_vision_decode_preference_on_retry() {
+    use openai_protocol::worker::RuntimeType::Vllm;
+    use WorkerStatus::{NotReady, Ready};
+    use WorkerType::{Decode, Encode, Prefill};
+    let mut cfg = gc_of(epd_config());
+    cfg.disable_tokenizer_autoload = true;
+    let mut doc = epd_rr();
+    doc.profiles.insert(
+        "encode".into(),
+        jv(json!({"filter":["healthy"],"pick":"round-robin"})),
+    );
+    let state = gc(&doc, &cfg);
+    let producer = |port, connector| {
+        let mut labels = ec_l("ec_producer", connector).to_vec();
+        labels.push(MM);
+        gp(port, Encode, Vllm, Ready, &labels)
+    };
+    let encoder = producer(9680, "nixl");
+    encoder.set_overloaded(true);
+    let workers = rw([
+        encoder,
+        producer(9681, "other"),
+        gp(9682, Prefill, Vllm, Ready, &ec_l("ec_consumer", "nixl")),
+        gp(9683, Decode, Vllm, Ready, &[("supports_vision", "false")]),
+    ]);
+    workers.set_overload_shed(false);
+    let vision = workers
+        .register(gp(
+            9684,
+            Decode,
+            Vllm,
+            NotReady,
+            &[("supports_vision", "true")],
+        ))
+        .unwrap();
+    for (status, expected) in [(NotReady, Some(DEGRADED_MODE_TEXT_ONLY)), (Ready, None)] {
+        workers.transition_status(&vision, status);
+        state.recompute_with(&workers, &cfg, |_| true, MmProcessingMode::Worker);
+        let snapshot = state.readiness();
+        assert!(snapshot.workers_ready);
+        assert_eq!(snapshot.degraded_mode, expected);
+    }
+}
+
 #[test]
 fn epd_degraded_readiness_honors_classic_overload_lifting_policy() {
     use openai_protocol::worker::RuntimeType::Sglang;
@@ -1733,6 +1822,16 @@ fn epd_degraded_readiness_honors_classic_overload_lifting_policy() {
         {"match":{"model":"*"},"plan":"epd","profile":{"encode":"encode","prefill":"rr","decode":"decode"}}
     ]));
     epd_no(&gc(&h_doc, &gc_cfg), &reg, &gc_cfg);
+
+    // The first binding consumes every request that would take the canary.
+    h_doc.bindings[0].profile = h_doc.bindings[1].profile.clone();
+    h_doc.bindings[0].canary = None;
+    h_doc.bindings[1].canary = Some(jv(json!({
+        "profile":{"prefill":"h"}, "header":{"name":"x-canary","values":["on"]}
+    })));
+    epd_no(&gc(&h_doc, &gc_cfg), &reg, &gc_cfg);
+    h_doc.bindings.remove(0);
+    epd_txt(&gc(&h_doc, &gc_cfg), &reg, &gc_cfg);
 }
 
 #[test]
@@ -1771,6 +1870,7 @@ fn epd_degraded_readiness_rules_out_grand_central_binding_excluding_side() {
     epd_no(&state, &req_reg, &router_cfg);
     req_doc.bindings = jv(json!([
         {"match":{"model":"*","prompt_tokens":{"min":128}},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"},"labels":["tier=gold"]},
+        {"match":{"model":"*","prompt_tokens":{"min":256}},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"}},
         {"match":{"model":"*","prompt_tokens":{"max":127}},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"},"labels":["tier=gold"]},
         {"match":{"model":"*"},"plan":"epd","profile":{"encode":"encode","prefill":"prefill","decode":"decode"}}
     ]));

@@ -249,78 +249,59 @@ impl Engine {
                 })
             })
         };
-        let mut push_entry = |entry: &Entry, asks: Option<&RequestMatch>| {
+        let mut push_entry = |entry: &Entry, asks: &RequestMatch, earlier: &[&RequestMatch]| {
             let (places_encode, own_encode) = match entry.binding.plan {
                 Plan::Single => return,
                 Plan::PdPair => (false, None),
                 Plan::Epd { encode } => (true, Some(encode)),
             };
             let shed = entry.vetoed == AllVetoed::Shed;
-            let mut mode_mask = 0u16;
-            let mut add_mode = |prefill_idx: u16, decode_idx: u16, encode_idx: Option<u16>| {
-                let p_ignores = !tests_overload(prefill_idx);
-                let d_ignores = !tests_overload(decode_idx);
-                let e_ignores = encode_idx.is_some_and(|idx| !tests_overload(idx));
-                let lifts = !shed && !p_ignores && self.weighs(prefill_idx);
-                let bits = (u16::from(lifts) << 3)
-                    | (u16::from(p_ignores) << 2)
-                    | (u16::from(d_ignores) << 1)
-                    | u16::from(e_ignores);
-                mode_mask |= 1u16 << bits;
+            let mut add_mode = |prefill: u16, decode: u16, encode: Option<u16>| {
+                let prefill_ignores_overload = !tests_overload(prefill);
+                let rule = EpdBindingRule {
+                    places_encode,
+                    shed,
+                    label_mask: entry.labels,
+                    prefill_weighs_load: !shed && !prefill_ignores_overload && self.weighs(prefill),
+                    prefill_ignores_overload,
+                    decode_ignores_overload: !tests_overload(decode),
+                    encode_ignores_overload: encode.is_some_and(|idx| !tests_overload(idx)),
+                };
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                }
             };
             let own_decode = entry
                 .binding
                 .decode_profile
                 .unwrap_or(entry.binding.profile);
-            match entry.canary.as_ref() {
-                Some(canary) if canary.takes_all_matching(asks) => {
-                    let [cp, cd] = canary.sides();
-                    add_mode(cp, cd, own_encode.map(|e| canary.encode.unwrap_or(e)));
-                }
-                Some(canary) if !canary.takes_none_matching(asks) => {
-                    add_mode(entry.binding.profile, own_decode, own_encode);
-                    let [cp, cd] = canary.sides();
-                    add_mode(cp, cd, own_encode.map(|e| canary.encode.unwrap_or(e)));
-                }
-                _ => add_mode(entry.binding.profile, own_decode, own_encode),
+            let canary = entry.canary.as_ref();
+            if super::Canary::reachable(canary, asks, earlier, false) {
+                add_mode(entry.binding.profile, own_decode, own_encode);
             }
-            let rule = EpdBindingRule {
-                places_encode,
-                shed,
-                mode_mask,
-                label_mask: entry.labels,
-            };
-            if !rules.contains(&rule) {
-                rules.push(rule);
+            if let Some(c) =
+                canary.filter(|_| super::Canary::reachable(canary, asks, earlier, true))
+            {
+                let [cp, cd] = c.sides();
+                add_mode(cp, cd, own_encode.map(|e| c.encode.unwrap_or(e)));
             }
         };
         if let Some(entry) = self.entry(model, Phase::Prefill) {
-            push_entry(entry, None);
+            push_entry(entry, &RequestMatch::default(), &[]);
         } else {
+            let any = RequestMatch::default();
+            let mut earlier = Vec::new();
             for (entry, asks) in self.takers(model, Phase::Prefill) {
-                push_entry(entry, asks);
+                let asks = asks.unwrap_or(&any);
+                push_entry(entry, asks, &earlier);
+                earlier.push(asks);
             }
         }
         rules
     }
 }
 
-/// How one reachable `(encode, prefill, decode)` profile branch handles overload vetoes.
-#[cfg(feature = "in-process")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct EpdOverloadMode {
-    /// Whether the prefill profile lifts overload vetoes when not shedding (`weighs`).
-    pub prefill_weighs_load: bool,
-    /// Whether the prefill profile omits any hard `not-overloaded` / `has-capacity` filter.
-    pub prefill_ignores_overload: bool,
-    /// Whether the decode profile omits any hard `not-overloaded` / `has-capacity` filter.
-    pub decode_ignores_overload: bool,
-    /// Whether the encode profile omits any hard `not-overloaded` / `has-capacity` filter.
-    pub encode_ignores_overload: bool,
-}
-
-/// Summary of one reachable [`Plan::PdPair`] or [`Plan::Epd`] binding at
+/// One reachable profile of a [`Plan::PdPair`] or [`Plan::Epd`] binding at
 /// [`Phase::Prefill`] for readiness checks over EPD and PD pools.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,24 +311,16 @@ pub struct EpdBindingRule {
     pub places_encode: bool,
     /// Whether this binding sheds when every routable worker is vetoed.
     pub shed: bool,
-    mode_mask: u16,
+    /// Whether the prefill profile lifts overload vetoes when not shedding (`weighs`).
+    pub prefill_weighs_load: bool,
+    /// Whether the prefill profile omits any hard `not-overloaded` / `has-capacity` filter.
+    pub prefill_ignores_overload: bool,
+    /// Whether the decode profile omits any hard `not-overloaded` / `has-capacity` filter.
+    pub decode_ignores_overload: bool,
+    /// Whether the encode profile omits any hard `not-overloaded` / `has-capacity` filter.
+    pub encode_ignores_overload: bool,
     /// Label selector bitmask restricting each side of the binding (`0` when unrestricted).
     pub label_mask: u64,
-}
-
-#[cfg(feature = "in-process")]
-impl EpdBindingRule {
-    /// Reachable overload modes across the binding's active `(encode, prefill, decode)` profiles.
-    pub fn overload_modes(self) -> impl Iterator<Item = EpdOverloadMode> {
-        (0..16u16)
-            .filter(move |&b| (self.mode_mask & (1u16 << b)) != 0)
-            .map(|b| EpdOverloadMode {
-                prefill_weighs_load: (b & 8) != 0,
-                prefill_ignores_overload: (b & 4) != 0,
-                decode_ignores_overload: (b & 2) != 0,
-                encode_ignores_overload: (b & 1) != 0,
-            })
-    }
 }
 
 /// A thread-local binding loan matches only the same facts and engine addresses

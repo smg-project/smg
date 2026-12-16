@@ -300,8 +300,9 @@ impl TextNeeds {
 pub(crate) struct EpdBindingCheck {
     pub(crate) places_encode: bool,
     pub(crate) shed: bool,
-    grand_central: bool,
-    modes: [Option<(PdOverloadMode, bool)>; 4],
+    pub(crate) grand_central: bool,
+    pub(crate) mode: PdOverloadMode,
+    pub(crate) encode_ignores_overload: bool,
     pub(crate) grpc_prefill_allowed: Option<HashSet<String>>,
     pub(crate) grpc_decode_allowed: Option<HashSet<String>>,
     pub(crate) grpc_encode_allowed: Option<HashSet<String>>,
@@ -315,30 +316,14 @@ impl EpdBindingCheck {
             places_encode: true,
             shed,
             grand_central: false,
-            modes: [
-                Some((PdOverloadMode::classic(weighs), false)),
-                None,
-                None,
-                None,
-            ],
+            mode: PdOverloadMode::classic(weighs),
+            encode_ignores_overload: false,
             grpc_prefill_allowed: None,
             grpc_decode_allowed: None,
             grpc_encode_allowed: None,
             http_prefill_allowed: None,
             http_decode_allowed: None,
         }
-    }
-
-    pub(crate) const fn is_grand_central(&self) -> bool {
-        self.grand_central
-    }
-
-    pub(crate) fn overload_modes(&self) -> impl Iterator<Item = PdOverloadMode> + '_ {
-        self.modes.iter().flatten().map(|&(mode, _)| mode)
-    }
-
-    pub(crate) fn epd_overload_modes(&self) -> impl Iterator<Item = (PdOverloadMode, bool)> + '_ {
-        self.modes.iter().flatten().copied()
     }
 }
 
@@ -1074,6 +1059,7 @@ impl PolicyRegistry {
     /// policies, returns one unrestricted check.
     pub(crate) fn epd_binding_checks(
         &self,
+        pinned: Option<(&InProcess, &smg_grand_central::engine::SpecHandle)>,
         model: &str,
         snapshot: &ModelWorkerSnapshot,
         shed: bool,
@@ -1083,7 +1069,7 @@ impl PolicyRegistry {
         Option<Arc<PdPairIndex>>,
         Vec<EpdBindingCheck>,
     ) {
-        let Some(engine) = self.engine() else {
+        let Some((engine, document)) = pinned else {
             let weighs = self.get_prefill_policy().balances_load_against_affinity();
             let grpc_pairs = snapshot.pd_pairs(PdWire::Grpc, self.pd_pairing_mode);
             let http_pairs =
@@ -1096,7 +1082,7 @@ impl PolicyRegistry {
         };
         let ge_pool = snapshot.pool(RoutingPool::GrpcEncode);
         let ge_lent = snapshot.lent(RoutingPool::GrpcEncode);
-        engine.with_epd_bindings(model, |doc_pairing, rules, resolve| {
+        engine.with_epd_bindings(document, model, |doc_pairing, rules, resolve| {
             let pairing = if self.under_controller {
                 RouterConfig::pd_pairing_of(doc_pairing)
             } else {
@@ -1120,23 +1106,17 @@ impl PolicyRegistry {
             let checks = rules
                 .iter()
                 .map(|rule| {
-                    let mut modes = [None; 4];
-                    for (slot, m) in modes.iter_mut().zip(rule.overload_modes()) {
-                        *slot = Some((
-                            PdOverloadMode {
-                                prefill_weighs_load: m.prefill_weighs_load,
-                                prefill_ignores_overload: m.prefill_ignores_overload,
-                                decode_ignores_overload: m.decode_ignores_overload,
-                            },
-                            m.encode_ignores_overload,
-                        ));
-                    }
                     let m = rule.label_mask;
                     EpdBindingCheck {
                         places_encode: rule.places_encode,
                         shed: rule.shed,
                         grand_central: true,
-                        modes,
+                        mode: PdOverloadMode {
+                            prefill_weighs_load: rule.prefill_weighs_load,
+                            prefill_ignores_overload: rule.prefill_ignores_overload,
+                            decode_ignores_overload: rule.decode_ignores_overload,
+                        },
+                        encode_ignores_overload: rule.encode_ignores_overload,
                         grpc_prefill_allowed: urls(m, &grpc_pairs.prefill_pool, gp_lent),
                         grpc_decode_allowed: urls(m, &grpc_pairs.decode_pool, gd_lent),
                         grpc_encode_allowed: urls(m, ge_pool, ge_lent),

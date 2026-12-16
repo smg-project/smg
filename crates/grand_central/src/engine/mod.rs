@@ -54,6 +54,8 @@ pub use explain::{
 };
 #[cfg(feature = "in-process")]
 pub use framework::admission::{AdmissionCount, AdmissionLoadLimitUse, AdmissionResult};
+#[cfg(feature = "in-process")]
+pub use framework::EpdBindingRule;
 pub use framework::{
     encode_classes::{hands_to, EncodeClasses, EncodeMember},
     pair_classes::PartnerClasses,
@@ -62,8 +64,6 @@ pub use framework::{
     PairTable, PairTableError, Picker, Place, Plan, PoolRows, PoolWord, Profile, ScoreFront,
     ScoreSpread, Scorer, Scratch, Shortlist, TieBand, WeightedScorer, DRAW_BOUND, DRAW_FROM,
 };
-#[cfg(feature = "in-process")]
-pub use framework::{EpdBindingRule, EpdOverloadMode};
 #[cfg(feature = "in-process")]
 pub use in_process::encode::EncodeLists;
 #[cfg(feature = "in-process")]

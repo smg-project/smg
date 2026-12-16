@@ -4451,11 +4451,6 @@ impl WorkerSelectionStage {
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
         };
-        let decode_vision = |worker: &dyn Worker| {
-            !worker.metadata().spec.runtime_type.decode_held_to_vision()
-                || worker.worker_type() != &WorkerType::Decode
-                || vision_capable(worker)
-        };
         // Only a cache partition refusal precedes a transient encoder failure.
         // With no encoder registered, every pair can still be judged for its fields.
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
@@ -4787,6 +4782,18 @@ fn ec_pair(encoder: &dyn Worker, prefill: &dyn Worker) -> bool {
         && ec_role(prefill, "ec_consumer")
         && encoder.metadata().spec.labels.get("ec_connector")
             == prefill.metadata().spec.labels.get("ec_connector")
+}
+
+/// A decoder that consumes image inputs must support vision.
+pub(crate) fn decode_vision(worker: &dyn Worker) -> bool {
+    !worker.metadata().spec.runtime_type.decode_held_to_vision()
+        || worker.worker_type() != &WorkerType::Decode
+        || vision_capable(worker)
+}
+
+/// Does the registered fleet contain a same-runtime pair admitted by `accepts`?
+pub(crate) fn registered_pair(pairs: &PdPairIndex, accepts: &dyn Fn(&dyn Worker) -> bool) -> bool {
+    pair_admitted_by(pairs, None, accepts)
 }
 
 /// Whether `encoder` can hand off to `worker` under EPD selection's runtime,

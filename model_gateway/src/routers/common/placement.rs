@@ -4775,21 +4775,22 @@ impl PairOverloadLift {
     }
 }
 
-/// Whether `pairs` admits at least one prefill/decode pair satisfying
+/// The winning tier admits a pair (`Some`), or placement misses (`None`).
+/// Only a miss permits a retry. The boolean says whether a winner satisfies
 /// `pair_fits` under overload-lifting and liveness-fallback rules
 /// ([`pair_pass`] and [`relaxed_pair`]), restricting selectable candidates by
 /// `prefill_admitted` / `decode_admitted` while keeping static wire partners
 /// intact.
-pub(crate) fn has_admitted_pd_pair(
+pub(crate) fn admitted_pd_pair(
     pairs: &PdPairIndex,
     shedding: bool,
     mode: PdOverloadMode,
     prefill_admitted: impl Fn(&dyn Worker) -> bool,
     decode_admitted: impl Fn(&dyn Worker) -> bool,
     pair_fits: impl Fn(&dyn Worker, &dyn Worker) -> bool,
-) -> bool {
+) -> Option<bool> {
     if !pairs.can_pair() {
-        return false;
+        return None;
     }
     let lift =
         PairOverloadLift::compute(pairs, shedding, mode, &prefill_admitted, &decode_admitted);
@@ -4845,7 +4846,7 @@ pub(crate) fn has_admitted_pd_pair(
                 .iter()
                 .any(|d| partner_open(d, Some(runtime)) && pair_fits(prefill.as_ref(), d.as_ref()));
             if open_fits {
-                return true;
+                return Some(true);
             }
         } else if !on_own_runtime {
             let mut paired = false;
@@ -4853,7 +4854,7 @@ pub(crate) fn has_admitted_pd_pair(
                 paired = true;
                 if pair_fits(prefill.as_ref(), d.as_ref()) {
                     if !runtime_specific {
-                        return true;
+                        return Some(true);
                     }
                     open_fits = true;
                 }
@@ -4862,7 +4863,7 @@ pub(crate) fn has_admitted_pd_pair(
         }
     }
     if open_any {
-        return open_fits;
+        return Some(open_fits);
     }
 
     let pool_veto_fallback =
@@ -4897,7 +4898,7 @@ pub(crate) fn has_admitted_pd_pair(
         )
     };
     if !can_relax {
-        return false;
+        return None;
     }
 
     let has_relaxed = |routable: &dyn Fn(&dyn Worker, bool) -> bool| {
@@ -4925,13 +4926,13 @@ pub(crate) fn has_admitted_pd_pair(
         let (any_overloaded_wire, any_overloaded_fits) =
             has_relaxed(&|w, _| overload::routable_but_for_veto(w) && w.stall_reason().is_none());
         if any_overloaded_wire {
-            return any_overloaded_fits;
+            return Some(any_overloaded_fits);
         }
     }
-    has_relaxed(&|w, ignores| {
+    let (placed, fits) = has_relaxed(&|w, ignores| {
         overload::routable_but_for_veto(w) && !(shedding && !ignores && w.is_overloaded())
-    })
-    .1
+    });
+    placed.then_some(fits)
 }
 
 /// One pass of the pair placement ([`select_pair`]). A miss says whether

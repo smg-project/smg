@@ -1694,30 +1694,43 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
         {"match": {"model": "*"}, "plan": "epd", "profile": {"encode": "encode", "prefill": "prefill", "decode": "decode"}}
     ]));
     let engine = build(&doc);
-    engine.with_epd_bindings("single-1", |p, r, _| {
+    engine.with_epd_bindings(&engine.spec(), "single-1", |p, r, _| {
         assert!(p == crate::document::Pairing::Lenient && r.is_empty());
     });
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
-    engine.with_epd_bindings("healthy-1", |_, rules, _| {
-        let m: Vec<_> = rules[0].overload_modes().collect();
-        assert!(rules.len() == 1 && m.len() == 1 && !m[0].prefill_weighs_load);
+    engine.with_epd_bindings(&engine.spec(), "healthy-1", |_, rules, _| {
+        assert!(rules.len() == 1 && !rules[0].prefill_weighs_load);
         assert!(
-            m[0].prefill_ignores_overload
-                && m[0].encode_ignores_overload
-                && !m[0].decode_ignores_overload
+            rules[0].prefill_ignores_overload
+                && rules[0].encode_ignores_overload
+                && !rules[0].decode_ignores_overload
         );
     });
-    engine.with_epd_bindings("ca-1", |_, rules, resolve| {
-        let m: Vec<_> = rules[0].overload_modes().collect();
-        assert!(
-            rules.len() == 1 && rules[0].places_encode && m.len() == 1 && !m[0].prefill_weighs_load
-        );
+    engine.with_epd_bindings(&engine.spec(), "ca-1", |_, rules, resolve| {
+        assert!(rules.len() == 1 && rules[0].places_encode && !rules[0].prefill_weighs_load);
         assert!(resolve(0, members.lent()).is_none());
         assert_eq!(
             resolve(rules[0].label_mask, members.lent()),
             Some(vec![0, 1, 4])
         );
+    });
+
+    // A controller update between models must not change the current pass.
+    let pinned = engine.spec();
+    doc.generation += 1;
+    doc.bindings[2].labels.clear();
+    engine
+        .apply(AppliedSpec::validate_in(&doc, &catalog, &[]).unwrap())
+        .unwrap();
+    engine.with_epd_bindings(&pinned, "ca-2", |_, rules, resolve| {
+        assert_eq!(
+            resolve(rules[0].label_mask, members.lent()),
+            Some(vec![0, 1, 4])
+        );
+    });
+    engine.with_epd_bindings(&engine.spec(), "ca-2", |_, rules, _| {
+        assert_eq!(rules[0].label_mask, 0);
     });
 
     let mut req_doc = PolicySpec::pair_presets("cache_aware", "round_robin").expect("pd preset");
@@ -1729,21 +1742,19 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
         {"match": {"model": "*"}, "plan": "pd-pair", "profile": {"prefill": "prefill", "decode": "decode"}}
     ]));
     let req_engine = build(&req_doc);
-    req_engine.with_epd_bindings(GOLD, |_, rules, resolve| {
-        let w = |i: usize| {
-            rules[i]
-                .overload_modes()
-                .map(|m| m.prefill_weighs_load)
-                .collect::<Vec<_>>()
-        };
-        assert!(rules.len() == 2 && !rules[0].places_encode && !rules[1].places_encode);
-        assert_eq!((w(0), w(1)), (vec![true], vec![false, true]));
+    req_engine.with_epd_bindings(&req_engine.spec(), GOLD, |_, rules, resolve| {
+        assert_eq!(rules.len(), 3);
+        assert!(rules.iter().all(|r| !r.places_encode));
+        assert!(rules[0].prefill_weighs_load && rules[1].prefill_weighs_load);
+        assert!(!rules[2].prefill_weighs_load);
         assert!(
             resolve(rules[0].label_mask, members.lent()) == Some(vec![0, 1, 4])
                 && rules[1].label_mask == 0
         );
     });
-    req_engine.with_epd_bindings("unmatched", |_, r, _| assert_eq!(r.len(), 1));
+    req_engine.with_epd_bindings(&req_engine.spec(), "unmatched", |_, r, _| {
+        assert_eq!(r.len(), 1);
+    });
 
     let mut hdr_doc = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
     hdr_doc.view.headers.push("x-canary".into());
@@ -1753,8 +1764,12 @@ fn epd_binding_rules_and_with_epd_bindings_follow_prefill_resolution_labels_and_
     hdr_doc.bindings = jv(json!([
         {"match": {"model": "*", "header": {"name": "x-canary", "values": ["on"]}}, "plan": "epd", "profile": {"encode": "h", "prefill": "h", "decode": "decode"}, "canary": {"profile": {"encode": "encode", "prefill": "prefill"}, "header": {"name": "x-canary", "values": ["on"]}}}
     ]));
-    build(&hdr_doc).with_epd_bindings("m", |_, rules, _| {
-        let m: Vec<_> = rules[0].overload_modes().collect();
-        assert!(m.len() == 1 && !m[0].prefill_ignores_overload && !m[0].encode_ignores_overload);
+    let hdr = build(&hdr_doc);
+    hdr.with_epd_bindings(&hdr.spec(), "m", |_, rules, _| {
+        assert!(
+            rules.len() == 1
+                && !rules[0].prefill_ignores_overload
+                && !rules[0].encode_ignores_overload
+        );
     });
 }

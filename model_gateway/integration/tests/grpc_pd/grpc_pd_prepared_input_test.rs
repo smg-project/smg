@@ -515,7 +515,7 @@ fn assert_text_stream_succeeded(stream: &str, context: &str) {
         .map(|e| serde_json::from_str(e).expect(context))
         .collect();
     let ok_c = !chunks.is_empty() && chunks.iter().all(|c| c.get("error").is_none());
-    assert!(ok_c, "{stream}");
+    assert!(ok_c, "{context}: {stream}");
     let text: String = chunks
         .iter()
         .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
@@ -523,12 +523,20 @@ fn assert_text_stream_succeeded(stream: &str, context: &str) {
     let fin = chunks
         .iter()
         .any(|c| !c["choices"][0]["finish_reason"].is_null());
-    assert!(!text.is_empty() && fin);
+    assert!(
+        !text.is_empty(),
+        "{context}: no assistant content: {stream}"
+    );
+    assert!(fin, "{context}: no finish_reason: {stream}");
     let usage = chunks
         .iter()
         .rev()
         .find_map(|c| c.get("usage").filter(|u| !u.is_null()));
-    assert!(usage.map(|u| &u["completion_tokens"]) == Some(&json!(OUTPUT_TOKENS)));
+    assert_eq!(
+        usage.map(|u| &u["completion_tokens"]),
+        Some(&json!(OUTPUT_TOKENS)),
+        "{context}: wrong usage: {stream}"
+    );
 }
 
 #[tokio::test]
@@ -612,7 +620,7 @@ async fn a_prepared_input_epd_gateway_serves_plain_text_without_encode_and_recov
                 || b.get("degraded").is_none() && b.get("degraded_mode").is_none(),
                 |m| b["degraded"] == true && b["degraded_mode"] == m,
             );
-            assert!(ok_body);
+            assert!(ok_body, "expected degraded mode {mode:?}: {b}");
         }
     };
 
@@ -622,7 +630,11 @@ async fn a_prepared_input_epd_gateway_serves_plain_text_without_encode_and_recov
     let router = grpc_router(&app, Vec::new()).await;
 
     let (st, b) = chat(router.as_ref(), json!("Say hello without encode.")).await;
-    assert!(st == ok && b["usage"]["completion_tokens"] == OUTPUT_TOKENS);
+    assert_eq!(st, ok, "startup chat: {b}");
+    assert_eq!(
+        b["usage"]["completion_tokens"], OUTPUT_TOKENS,
+        "startup chat: {b}"
+    );
     let mp = json!([{"type": "text", "text": "Multipart text."}]);
     assert_eq!(chat(router.as_ref(), mp).await.0, ok);
     let (st, s) = streamed_chat(router.as_ref(), json!("Stream plain text.")).await;

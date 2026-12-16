@@ -175,37 +175,53 @@ impl Canary {
         !matches!(self.by, CanaryBy::Share(_))
     }
 
-    /// Whether this canary takes every request matched by its binding.
+    /// A binding and its canary share the requests left by earlier bindings.
+    /// A missing optional tenant or header avoids any match that requires it.
     #[cfg(feature = "in-process")]
-    pub(super) fn takes_all_matching(&self, asks: Option<&RequestMatch>) -> bool {
-        match &self.by {
-            CanaryBy::Share(100..) => true,
-            CanaryBy::Header(header) => asks
-                .and_then(|match_rule| match_rule.header.as_ref())
-                .is_some_and(|bound| bound.covered_by(header)),
-            CanaryBy::Tenants(tenants) => asks
-                .and_then(|match_rule| match_rule.tenant.as_ref())
-                .is_some_and(|bound| tenants.contains(bound)),
-            CanaryBy::Share(_) => false,
-        }
-    }
-
-    /// Whether this canary takes no request matched by its binding.
-    #[cfg(feature = "in-process")]
-    pub(super) fn takes_none_matching(&self, asks: Option<&RequestMatch>) -> bool {
-        match &self.by {
-            CanaryBy::Share(0) => true,
-            CanaryBy::Header(header) => asks
-                .and_then(|match_rule| match_rule.header.as_ref())
-                .is_some_and(|bound| bound.apart_from(header)),
-            CanaryBy::Tenants(tenants) => {
-                tenants.is_empty()
-                    || asks
-                        .and_then(|match_rule| match_rule.tenant.as_ref())
-                        .is_some_and(|bound| !tenants.contains(bound))
+    pub(super) fn reachable(
+        canary: Option<&Self>,
+        asks: &RequestMatch,
+        earlier: &[&RequestMatch],
+        take: bool,
+    ) -> bool {
+        let tenant = asks.tenant.as_ref();
+        let header = asks.header.as_ref();
+        let by = canary.map(|c| &c.by);
+        let with = |tenant: Option<&Tenant>, headers: &[(u8, Option<&str>)]| {
+            (match by {
+                None => !take,
+                Some(CanaryBy::Share(n)) => {
+                    if take {
+                        *n > 0
+                    } else {
+                        *n < 100
+                    }
+                }
+                Some(CanaryBy::Tenants(ts)) => tenant.is_some_and(|t| ts.contains(t)) == take,
+                Some(CanaryBy::Header(h)) => {
+                    headers.iter().any(|&(at, v)| h.accepts(at, v)) == take
+                }
+            }) && asks.remains(earlier, tenant, headers)
+        };
+        let check = |headers: &[(u8, Option<&str>)]| {
+            if let (true, Some(CanaryBy::Tenants(ts)), None) = (take, by, tenant) {
+                return ts.iter().any(|t| with(Some(t), headers));
             }
-            CanaryBy::Share(_) => false,
+            with(tenant, headers)
+        };
+        if let (true, Some(CanaryBy::Header(h))) = (take, by) {
+            return h.any_value(|at, v| match header {
+                None => check(&[(at, v)]),
+                Some(bound) => bound.any_value(|i, x| {
+                    if at != i {
+                        return check(&[(i, x), (at, v)]);
+                    }
+                    let value = x.or(v);
+                    bound.accepts(i, value) && h.accepts(i, value) && check(&[(i, value)])
+                }),
+            });
         }
+        header.map_or_else(|| check(&[]), |h| h.any_value(|at, v| check(&[(at, v)])))
     }
 
     /// Whether the canary decides the request of `facts`.
