@@ -12,7 +12,8 @@ script:
   # Placement reads the engine's stored copy of the reports, and the engine
   # sets this gauge just before it stores them. So each batch waits for two
   # queue sums of 2 * 64 in turn that place it alike: the second proves the
-  # first stored.
+  # first stored. No sum equals what one worker's report gives alone, so a
+  # worker whose report expired cannot pass a wait.
   - state_load: { worker: b, load: { num_waiting_reqs: 5 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0390625 }
@@ -29,9 +30,9 @@ script:
   - state_load: { worker: a, load: { num_waiting_reqs: 12 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.140625 }
-  - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 1 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.09375 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.1015625 }
   - send:
       as: to-b
       count: 12

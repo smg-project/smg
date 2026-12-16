@@ -16,11 +16,12 @@ script:
   # 1 and no resident tokens: only both stated loads sum to 5 of 2 * 64.
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0390625 }
-  # So the gauge at a later load proves 5 stored: only 3 and 3 sum to 6,
-  # and `b` stays the lighter.
-  - state_load: { worker: b, load: { num_running_reqs: 3, num_resident_tokens: 1000 } }
+  # So the gauge at a later load proves 5 stored. Only 3 and 4 sum to 7 of
+  # 2 * 64: `a` alone, if `b`'s report expired, gives 6, and `b` stays the
+  # lighter by its tokens.
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_resident_tokens: 1000 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.046875 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0546875 }
   # Token ids route before any text: a request hashed by its text is never
   # sliced, so these reach the slice's reading of the index.
   - send:
