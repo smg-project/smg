@@ -705,6 +705,10 @@ fn prepared_config() -> RouterConfig {
 /// backend as `decode_kv` says it. The three fit one pipeline where it is
 /// the others' `mooncake`.
 fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
+    prepared_pool_with_processor(decode_kv, "smg")
+}
+
+fn prepared_pool_with_processor(decode_kv: &str, processor: &str) -> WorkerRegistry {
     use openai_protocol::worker::RuntimeType;
 
     let registry = WorkerRegistry::new();
@@ -727,6 +731,14 @@ fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
                         disable_health_check: true,
                         ..Default::default()
                     })
+                    .label(
+                        "mm_processor",
+                        if role == WorkerType::Encode {
+                            processor
+                        } else {
+                            ""
+                        },
+                    )
                     .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
                     .build(),
             ))
@@ -827,6 +839,16 @@ async fn text_only_follows_encoder_admission_before_health_changes() {
     check(false);
 }
 
+/// A ready encoder must actually be able to process the model's media.
+#[tokio::test]
+async fn a_ready_encoder_without_media_processing_does_not_restore_image_service() {
+    let state = probe_state();
+    let registry = prepared_pool_with_processor("mooncake", "");
+    recompute(&state, &registry, &prepared_config());
+    assert!(state.readiness().text_only);
+    assert!(!state.readiness().models[0].ready);
+}
+
 /// A missing encoder cannot make an incompatible or unavailable pair usable.
 #[tokio::test]
 async fn text_only_requires_an_admitted_pair_for_one_model() {
@@ -889,20 +911,24 @@ async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
     for runtime in [RuntimeType::Sglang, RuntimeType::Vllm, RuntimeType::Trtllm] {
         let registry = WorkerRegistry::new();
         let state = probe_state();
-        let register = |port, role, key: &str| {
-            let w = Arc::new(
-                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
-                    .model(ModelCard::new(PREPARED_MODEL))
-                    .worker_type(role)
-                    .runtime_type(runtime)
-                    .connection_mode(ConnectionMode::Grpc)
-                    .status(WorkerStatus::Ready)
-                    .label(prepared_input::PAIRING_KEY_LABEL, key)
-                    .build(),
-            );
+        let add = |port, role, key: &str, runtime, mori: bool| {
+            let builder = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(runtime)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .label(prepared_input::PAIRING_KEY_LABEL, key);
+            let builder = if mori {
+                builder.kv_connector("MoRIIOConnector")
+            } else {
+                builder
+            };
+            let w = Arc::new(builder.build());
             registry.register(w.clone()).unwrap();
             w
         };
+        let register = |port, role, key: &str| add(port, role, key, runtime, false);
         let prefill = register(9502, WorkerType::Prefill, "a");
         let decode = register(9503, WorkerType::Decode, "a");
         let mut config = prepared_config();
@@ -917,6 +943,12 @@ async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
             continue;
         }
         assert!(ready(&config));
+        if runtime == RuntimeType::Vllm {
+            registry.remove_by_url(PREPARED_DECODE).unwrap();
+            add(9503, WorkerType::Decode, "a", runtime, true);
+            assert!(!ready(&config));
+            continue;
+        }
         let free = register(9504, WorkerType::Decode, "b");
         assert!(!ready(&config));
 
@@ -932,6 +964,12 @@ async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
         assert!(!ready(&config));
         config.policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1000);
         assert!(ready(&config));
+
+        config.policy = PolicyConfig::RoundRobin;
+        decode.set_overloaded(true);
+        add(9506, WorkerType::Prefill, "c", RuntimeType::Trtllm, false);
+        add(9507, WorkerType::Decode, "c", RuntimeType::Trtllm, false).set_overloaded(true);
+        assert!(!ready(&config));
     }
 }
 
