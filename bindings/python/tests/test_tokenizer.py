@@ -954,6 +954,30 @@ def test_a_segment_aware_renderer_returns_its_own_encode(tmp_path: Path) -> None
         tokenizer.apply_chat_template(messages)
 
 
+def test_a_deepseek_v4_1_checkpoint_gives_an_opaque_model_id_its_contract(tmp_path: Path) -> None:
+    # As the gateway's registration of the checkpoint's tokenizer does: the
+    # V4.1 architecture in config.json, not the id, selects DeepSeek's
+    # profile, under which thinking off beside a thinking effort renders the
+    # non-thinking prompt. An id unique to this test: the record is the
+    # process's.
+    tokenizer = Tokenizer(
+        write_checkpoint(
+            tmp_path,
+            chat_template=None,
+            config={"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"},
+        ),
+        model="opaque-name-of-a-v4.1-checkpoint",
+    )
+    assert tokenizer.provider_profile == "deepseek"
+    request = {
+        "messages": [{"role": "user", "content": "q"}],
+        "thinking": {"type": "disabled"},
+        "reasoning_effort": "high",
+    }
+    text = tokenizer.render_chat(request)["text"]
+    assert text.endswith("<｜User｜>q<｜Assistant｜></think>"), text
+
+
 # --- processes and threads -----------------------------------------------------
 
 

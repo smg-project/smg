@@ -55,7 +55,7 @@ use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use serde_json::Value;
 use smg::{
     routers::grpc::{
-        is_harmony_card, text_only_output_refusal,
+        checkpoint_contract, is_harmony_card, text_only_output_refusal,
         utils::{process_chat_messages_with_encoding, request_as_rendered},
         ProcessedMessages,
     },
@@ -1056,6 +1056,17 @@ impl PyTokenizer {
                 caught(|| fingerprint(&location, chat_template.as_deref(), model.as_deref()))?;
             Ok::<_, Failure>((inner, fingerprint))
         })?;
+        // The model id takes the contract of the checkpoint loaded under it,
+        // as the gateway's registration of its tokenizer records it: a
+        // DeepSeek V4 or V4.1 checkpoint renders under DeepSeek's whatever
+        // the id. The record is the process's, as the gateway's is: the last
+        // tokenizer loaded under an id decides for it.
+        if let Some(model) = &model {
+            ProviderProfile::register_checkpoint_contract(
+                model,
+                checkpoint_contract(inner.checkpoint_family()),
+            );
+        }
         let (architectures, model_type) = read_card(Path::new(&location));
         Ok(Self {
             inner,

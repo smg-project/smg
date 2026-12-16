@@ -23,12 +23,16 @@ the tokenizer files pick the renderer and the stop ids) and the same
 ``chat_template`` file when it is given one. A chat request renders under
 :attr:`Tokenizer.model`, as the router renders it under the served model's
 id: that id selects the provider profile (DeepSeek, Kimi, MiniMax, GLM) whose
-request rewrites apply. It defaults to the Hub id of a Hub source or of a
-Hugging Face cache snapshot; for any other path, pass ``model=`` the id SMG
-serves the checkpoint as (or a vendor-named alias of it: the gateway's
-``--model-alias`` registry is not read here). Without one, a request renders
-under the model it names itself, which selects a profile by that name alone,
-and a request that names none is refused.
+request rewrites apply, and a DeepSeek V4 or V4.1 checkpoint (by its
+``config.json``) gives the id DeepSeek's whatever the id, as the gateway's
+registration of the checkpoint's tokenizer does; like the gateway's, that
+record is the process's, so the last tokenizer loaded under an id decides it.
+It defaults to the Hub id of a Hub source or of a Hugging Face cache
+snapshot; for any other path, pass ``model=`` the id SMG serves the
+checkpoint as (or a vendor-named alias of it: the gateway's ``--model-alias``
+registry is not read here). Without one, a request renders under the model
+it names itself, which selects a profile by that name alone, and a request
+that names none is refused.
 
 Short calls (an encode of less than 16 KiB, a decode of fewer than 4096 ids,
 a chat whose request and prompt are shorter than 16 KiB) run on the calling
