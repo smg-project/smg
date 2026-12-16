@@ -129,8 +129,15 @@ fn narrow(count: impl Into<i128>) -> u32 {
 /// One sample of a report: its header first, then one per rank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReportSample {
-    Report { width: i32, at: Instant },
-    Rank { id: i32, at: Option<Instant> },
+    Report {
+        width: i32,
+        at: Instant,
+    },
+    Rank {
+        id: i32,
+        at: Option<Instant>,
+        excluded: bool,
+    },
 }
 
 /// A poll can carry a push's time and update other ranks. Compare the
@@ -150,6 +157,7 @@ pub(crate) fn report_samples(
         report.loads.iter().map(|rank| ReportSample::Rank {
             id: rank.dp_rank,
             at: rank.sampled_at,
+            excluded: rank.verdict_excluded,
         })
     };
     let mut changed = true;

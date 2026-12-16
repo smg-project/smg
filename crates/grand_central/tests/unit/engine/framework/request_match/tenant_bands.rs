@@ -1,12 +1,15 @@
 //! The engine keeps a priority table for tenant priorities or caps, `view.priority`, priority
-//! matches, admissions that queue, plugins or a host that holds requests. Otherwise bands pass
-//! through.
+//! matches, admissions that queue, or load-limited specs with a plugin, a host-added stage or a
+//! controller-backed host. Otherwise bands pass through.
 
 use super::super::*;
 use crate::{
     document::spec::PolicySpec,
-    engine::{framework::limits::TENANTS, view::fingerprint, HeaderRead},
-    stages::registry::StageRegistry,
+    engine::{
+        framework::limits::TENANTS, view::fingerprint, Candidate, HeaderRead, Picker, RequestFacts,
+        Targets, TieBand,
+    },
+    stages::{registry::StageRegistry, Lifecycle},
 };
 
 fn section(written: &str) -> BTreeMap<String, TenantSpec> {
@@ -72,9 +75,92 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     let plain: PolicySpec = serde_json::from_str(plain).expect("a well-formed document");
     let held = plain.validate_in(&StageRegistry::builtin().holding_requests(), &[]);
     assert!(
-        held.expect("the document validates").cuts_bands(),
-        "a host that holds requests"
+        !held.expect("the document validates").cuts_bands(),
+        "a local host that holds requests needs no table for a plain spec"
     );
+    let remote_plain = plain.validate_in(&StageRegistry::builtin().asking_controller(), &[]);
+    assert!(
+        !remote_plain.expect("the document validates").cuts_bands(),
+        "a plain spec needs no table even under a controller"
+    );
+
+    let load_only = r#"{"apiVersion":"smg.policy/v1",
+        "profiles":{"turns":{"filter":["healthy"],"pick":"random"}},
+        "admissions":{"worker_load":{
+            "load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}},
+        "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"worker_load"}]}"#;
+    let load_only: PolicySpec = serde_json::from_str(load_only).expect("a well-formed document");
+    let local_load = load_only
+        .validate_in(&StageRegistry::builtin().holding_requests(), &[])
+        .expect("the document validates");
+    assert!(
+        !local_load.cuts_bands(),
+        "built-in load limits alone read no band locally"
+    );
+    let remote_load = load_only
+        .validate_in(&StageRegistry::builtin().asking_controller(), &[])
+        .expect("the document validates");
+    assert!(
+        remote_load.cuts_bands(),
+        "a controller-backed host keeps the table for load-limited specs"
+    );
+    let bulk: &dyn HeaderRead = &[("x-smg-priority", "bulk")];
+    assert_eq!(remote_load.asked_band(Identity::NONE, 0, &bulk), -100);
+
+    #[derive(Debug)]
+    struct CustomPick;
+    impl Lifecycle for CustomPick {}
+    impl Picker for CustomPick {
+        fn name(&self) -> &'static str {
+            "custom-pick"
+        }
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            _: &[f32],
+            _: TieBand,
+            _: &mut Targets,
+        ) {
+        }
+    }
+    let mut with_picker = StageRegistry::builtin();
+    with_picker
+        .picker("custom-pick", || Box::new(CustomPick))
+        .expect("custom picker registers");
+    let picker_plain: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{"turns":{"filter":["healthy"],"pick":"custom-pick"}},
+            "bindings":[{"match":{"model":"*"},"profile":"turns"}]}"#,
+    )
+    .expect("a well-formed document");
+    let picker_plain = picker_plain
+        .validate_in(&with_picker, &[])
+        .expect("picker-only spec validates");
+    assert!(
+        !picker_plain.cuts_bands(),
+        "a custom stage without load limits preserves host priority pass-through"
+    );
+    assert_eq!(picker_plain.cut_band(Identity::NONE, 9), 9);
+
+    let picker_load: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1",
+            "profiles":{"turns":{"filter":["healthy"],"pick":"custom-pick"}},
+            "admissions":{"worker_load":{
+                "load_limits":{"single":[{"limit":8,"metrics":[{"name":"load.queued"}]}]}}},
+            "bindings":[{"match":{"model":"*"},"profile":"turns","admission":"worker_load"}]}"#,
+    )
+    .expect("a well-formed document");
+    let picker_load = picker_load
+        .validate_in(&with_picker, &[])
+        .expect("picker + load-limit spec validates");
+    assert!(
+        picker_load.cuts_bands(),
+        "a custom stage with load limits keeps the priority table"
+    );
+    assert_eq!(picker_load.asked_band(Identity::NONE, 0, &bulk), -100);
+
     for more in ["", r#","tenants":{"acme":{}}"#] {
         let free = engine("", more);
         assert!(!free.cuts_bands(), "{more}");

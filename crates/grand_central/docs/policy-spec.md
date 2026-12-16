@@ -1056,7 +1056,7 @@ An entry that states neither only lists its tenant.
 A request's priority band is a signed 32-bit number.
 The engine keeps a priority table under a spec that states a priority or reads one.
 A spec states one where an entry of `tenants` writes `priority` or `max_priority`, or where `view.priority` differs from its defaults.
-A spec reads one where a binding uses `match.priority` or names an admission that states a load limit.
+A spec reads one where a binding uses `match.priority`, an admission queues requests, or a load-limited spec runs a plugin, a host stage or a controller.
 Under any other spec a request keeps the number its host states.
 
 With the table, the engine takes the first number stated in this order.

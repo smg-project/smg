@@ -465,10 +465,10 @@ impl RouterConfig {
     ///
     /// When deciding in its own process (`grand_central_address` unset),
     /// every route holds a worker load guard for the life of each request,
-    /// so the table also says [`StageRegistry::counting_worker_load`],
-    /// opening `sent.in_flight` in `single` admission load limits. Under a
-    /// controller address it clears the capability via
-    /// [`StageRegistry::counting_no_worker_load`].
+    /// so the table says [`StageRegistry::counting_worker_load`] and clears
+    /// [`StageRegistry::asking_controller`]. Under a controller address it
+    /// clears worker load counting via [`StageRegistry::counting_no_worker_load`]
+    /// and sets [`StageRegistry::asking_controller`].
     ///
     /// The gateway states every request's tenant, the key its own check of
     /// the caller resolves ([`StageRegistry::stating_tenants`]). A
@@ -499,9 +499,9 @@ impl RouterConfig {
         };
         let stages = Self::hosted_stages(own).stating_tenants().naming_profiles();
         let stages = if self.grand_central_address.is_none() {
-            stages.counting_worker_load()
+            stages.counting_worker_load().asking_no_controller()
         } else {
-            stages.counting_no_worker_load()
+            stages.counting_no_worker_load().asking_controller()
         };
         let stages = if scheduler.is_none() {
             stages.holding_requests()

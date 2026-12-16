@@ -2185,11 +2185,17 @@ impl WorkerManager {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
-            loads.extend(report.loads.iter().map(|rank| SchedulerLoadSnapshot {
-                worker: Some(worker.redacted_url().to_string()),
-                worker_type: Some(worker_type.clone()),
-                ..rank.clone()
-            }));
+            loads.extend(
+                report
+                    .loads
+                    .iter()
+                    .filter(|rank| !rank.verdict_excluded)
+                    .map(|rank| SchedulerLoadSnapshot {
+                        worker: Some(worker.redacted_url().to_string()),
+                        worker_type: Some(worker_type.clone()),
+                        ..rank.clone()
+                    }),
+            );
         }
 
         WorkerLoadResponse {

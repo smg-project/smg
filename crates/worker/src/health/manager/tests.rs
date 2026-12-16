@@ -3538,6 +3538,31 @@ fn fleet_loads_names_a_worker_by_its_masked_address() {
     assert_eq!(named[1], plain);
 }
 
+#[test]
+fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
+    let registry = WorkerRegistry::new();
+    registry
+        .register(make_worker("http://w:1", 1, 1))
+        .expect("registered");
+    let mut report = load_report(&[(0, 1, 8, 0.9), (1, 0, 0, 0.1)]);
+    report.loads[0].verdict_excluded = true;
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+    assert_eq!(body.dp_rank_count, 1);
+    assert_eq!(body.loads.len(), 1);
+    assert_eq!(body.loads[0].dp_rank, 1);
+    let aggregate = body.aggregate.as_ref().expect("aggregate");
+    assert_eq!(aggregate.total_waiting_reqs, 0);
+
+    let json = serde_json::to_string(&body).expect("serialize");
+    let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded.dp_rank_count, 1);
+    assert_eq!(decoded.loads.len(), 1);
+    assert_eq!(decoded.loads[0].dp_rank, 1);
+    assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
+}
+
 /// A fleet where one worker's admin endpoint fails: both calls count the failed worker in
 /// their summary and name it in the failed list.
 #[tokio::test]

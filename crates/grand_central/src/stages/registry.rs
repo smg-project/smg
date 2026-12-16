@@ -440,6 +440,9 @@ pub struct StageRegistry {
     /// (`Worker::load`), via `WorkerLoadGuard` (`Self::counting_worker_load`,
     /// under `in-process`).
     counts_worker_load: bool,
+    /// Whether the host forwards decisions to a standalone controller
+    /// (`Self::asking_controller`, under `in-process`).
+    asks_controller: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -541,6 +544,7 @@ impl StageRegistry {
             holds_requests: false,
             answers_refusal_blocks: false,
             counts_worker_load: false,
+            asks_controller: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_deciding_places: false,
@@ -892,6 +896,31 @@ impl StageRegistry {
     /// Whether the host counts every in-flight request on its worker object.
     pub(crate) fn counts_worker_load(&self) -> bool {
         self.counts_worker_load
+    }
+
+    /// The catalog of a host that forwards decisions to a standalone
+    /// controller. A load-limited spec on such a host keeps its priority table
+    /// so wire frames carry the resolved band even without a local queue.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn asking_controller(mut self) -> Self {
+        self.asks_controller = true;
+        self
+    }
+
+    /// The catalog less [`Self::asking_controller`], whatever it was handed:
+    /// a local gateway's and the standalone controller's.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn asking_no_controller(mut self) -> Self {
+        self.asks_controller = false;
+        self
+    }
+
+    /// Whether the host forwards decisions to a standalone controller.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn asks_controller(&self) -> bool {
+        self.asks_controller
     }
 
     /// The registry of a host that asks the engine only by the placing calls (`InProcess::place`,
@@ -1361,6 +1390,7 @@ impl fmt::Debug for StageRegistry {
             .field("holds_requests", &self.holds_requests)
             .field("answers_refusal_blocks", &self.answers_refusal_blocks)
             .field("counts_worker_load", &self.counts_worker_load)
+            .field("asks_controller", &self.asks_controller)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_deciding_places", &self.states_deciding_places)
