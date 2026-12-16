@@ -2975,9 +2975,9 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
 /// When a trailing LLaVA 1.5 image has the same emitted size as the first image but fails
 /// the decoder limit inside the write loop, the reserved wire buffer is freed rather than
 /// leaked or returned to the pool: on a cold pool, `HELD_BYTES` rises by at least the wire
-/// buffer during the call and returns to its baseline afterward on both the formula road
-/// (square `bfloat16`) and the table road (`float16`, `float32`, and rectangular
-/// `bfloat16`).
+/// buffer during the call and returns to its baseline afterward on every road the wire
+/// takes: the patch formula (square `bfloat16`), the plane formula or the table
+/// (rectangular `bfloat16`), the packed table (`float16`) and the direct road (`float32`).
 #[test]
 fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     use std::collections::HashMap;
@@ -3005,12 +3005,12 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
 
     let roads = [
         (
-            "default square (formula bf16 + table f16/f32)",
+            "default square (formula bf16, table f16, direct f32)",
             &square,
             336usize * 336,
         ),
         (
-            "rectangular crop (table bf16/f16/f32)",
+            "rectangular crop (plane-formula/table bf16, table f16, direct f32)",
             &rect,
             320usize * 336,
         ),
@@ -3068,9 +3068,11 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     }
 }
 
-/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8` and `17 x 17` RGB in every
-/// float dtype) allocate no per-batch 1,536-byte or 3,072-byte heap wire table: total
-/// allocated bytes on a cold pool stay strictly below `wire_bytes + 1_536`.
+/// Small and non-formula LLaVA 1.5 passthrough batches (`8 x 8`, `17 x 17`, and `18 x 18` RGB in
+/// every float dtype, where `18 x 18 = 324` px exceeds `DIRECT_F16_MAX_PIXELS` so `float16`
+/// exercises `fill_u16_table` + `write_u16_planes`) allocate no per-batch 1,536-byte or
+/// 3,072-byte heap wire table: total allocated bytes on a cold pool stay strictly below
+/// `wire_bytes + 1_536`.
 #[test]
 fn small_llava_wires_allocate_no_heap_table() {
     use llm_multimodal::vision::processors::LlavaProcessor;
@@ -3088,7 +3090,7 @@ fn small_llava_wires_allocate_no_heap_table() {
     };
     let processor = LlavaProcessor::new().with_preprocessor_config(&config);
 
-    for side in [8u32, 17] {
+    for side in [8u32, 17, 18] {
         let image = DynamicImage::ImageRgb8(RgbImage::new(side, side));
         for dtype in [
             EncoderDtype::BFloat16,
