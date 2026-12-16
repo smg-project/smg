@@ -45,7 +45,11 @@ router:
   #    policies). Without a controller's address a changed document moves
   #    no pod: the gateway watches the file and applies an edit in place, or
   #    logs why it refused one and keeps the running document (an edit that
-  #    needs a restart says so). With one, in grandCentralAddress or
+  #    needs a restart says so). A refused document stays mounted, and one
+  #    that does not run refuses the next start of a router container (a
+  #    crash, an eviction, a scale-up) until the values hold one that runs:
+  #    check it first with the launcher's --check-policy-spec, and watch
+  #    smg_policy_spec_apply_total{result="rejected"}. With one, in grandCentralAddress or
   #    extraArgs, the gateway watches no file, so the pod template carries
   #    the document's checksum and a changed document rolls the pods. Helm
   #    joins maps key by key, so a document given over reused values, or in
