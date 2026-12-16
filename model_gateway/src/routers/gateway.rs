@@ -8,8 +8,6 @@
 //! size of the pools they would select from, so traffic can migrate between
 //! HTTP and gRPC and between regular and disaggregated fleets gradually.
 
-mod lora;
-
 use std::{
     collections::HashMap,
     future::Future,
@@ -59,7 +57,9 @@ use crate::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
+            lora,
             pair_index::PdWire,
+            placement,
             snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
@@ -556,40 +556,41 @@ impl Gateway {
             .cloned()
     }
 
-    /// The router for `model_id` (the whole fleet when `None`), read from the
-    /// model's routing snapshot: the pools are the same projections the
-    /// routers select from, cached across requests, so this costs a few
-    /// pool-length reads rather than a walk over every worker.
-    ///
-    /// An external worker sends the request to its provider's router. A
-    /// disaggregated family is weighted only when both of its pools exist on
-    /// the wire the family selects over, which is how a worker on a transport
-    /// the family cannot use (ZMQ prefill or decode) no longer counts; a
-    /// family with one pool missing takes the request only when no family
-    /// has weight (see [`Self::incomplete_disaggregated_router`]). Under a
-    /// binding that lists labels a family that the binding places is
-    /// weighted by the workers that carry them, and a family none of whose
-    /// requests a binding places takes none
-    /// ([`Self::by_labelled_workers`]).
+    /// Read one model's published pools, or the fleet when `model_id` is absent.
+    /// A named model's first external worker requires its provider's router.
+    /// A missing provider must never fall through to the default.
+    /// Otherwise [`Self::by_labelled_workers`] adjusts the weights of complete
+    /// families. Only a draw with no weight tries an incomplete family.
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
             .get_routing_snapshot(model_id.unwrap_or(UNKNOWN_MODEL_ID));
         if let Some(model) = model_id {
             if let Some(external) = snapshot.pool(RoutingPool::External).first() {
-                return self.external_router_for(external.provider_for_model(model));
+                let router = self.external_router_for(external.provider_for_model(model));
+                if router.is_none() {
+                    warn!(model = %model, "No provider router compiled in for this model's external worker");
+                }
+                return router;
             }
         }
         let size = |pool: RoutingPool| snapshot.pool(pool).len();
         let weights = self.family_weights(size);
         let weights = self.by_labelled_workers(model_id, &snapshot, weights);
-        self.pick_router_by_weights(&weights).or_else(|| {
-            self.incomplete_disaggregated_router(
-                size(RoutingPool::GrpcEncode),
-                size(RoutingPool::GrpcPrefill) + size(RoutingPool::GrpcDecode),
-                size(RoutingPool::HttpPrefill) + size(RoutingPool::HttpDecode),
-            )
-        })
+        self.pick_router_by_weights(&weights)
+            .or_else(|| {
+                self.incomplete_disaggregated_router(
+                    size(RoutingPool::GrpcEncode),
+                    size(RoutingPool::GrpcPrefill) + size(RoutingPool::GrpcDecode),
+                    size(RoutingPool::HttpPrefill) + size(RoutingPool::HttpDecode),
+                )
+            })
+            .or_else(|| {
+                self.default_router
+                    .load()
+                    .as_ref()
+                    .and_then(|default| default.router.clone())
+            })
     }
 
     /// The router for a model whose only workers are the pools of a
@@ -695,22 +696,69 @@ impl Gateway {
         .or_else(|| self.select_router_for_request(None))
     }
 
-    /// Whether an external worker serves `model` through a provider router
-    /// this build does not carry. Such a request must fail rather than fall
-    /// through to a self-hosted router that would proxy it untranslated.
-    fn external_router_missing(&self, model: &str) -> bool {
-        self.worker_registry
-            .get_routing_snapshot(model)
-            .pool(RoutingPool::External)
-            .iter()
-            .any(|w| {
-                self.external_router_for(w.provider_for_model(model))
-                    .is_none()
-            })
-    }
-
     fn requires_explicit_generate_model(&self, model_id: &str) -> bool {
         self.enable_igw && (model_id.trim().is_empty() || model_id == UNKNOWN_MODEL_ID)
+    }
+
+    /// The model a model-less `/generate` goes to: the one named model of
+    /// the workers in reach, those of `scope` where the request has one,
+    /// else every worker. An untagged worker serves no model. Several named
+    /// models, or untagged workers alone outside a pool, are
+    /// `400 missing_model`. A pool with no named model, or an empty model
+    /// index, is a 503: naming a model would not help.
+    fn model_for_model_less_generate(
+        &self,
+        scope: Option<&InferencePoolScope>,
+    ) -> Result<String, Response> {
+        let registry = &self.worker_registry;
+        let mut sole: Option<String> = None;
+        // False at a second distinct model.
+        let mut take = |model: &str| {
+            model == UNKNOWN_MODEL_ID || sole.get_or_insert_with(|| model.to_string()) == model
+        };
+        // One read of the index decides, so a worker it does not list yet
+        // reads as none rather than as an untagged fleet.
+        let mut indexed_none = false;
+        let at_most_one = match scope {
+            // Of the index's keys only the wildcard is no model.
+            None => {
+                registry.indexed_model_count() <= 2 && {
+                    let models = registry.get_models();
+                    indexed_none = models.is_empty();
+                    models.iter().all(|model| take(model))
+                }
+            }
+            Some(scope) => {
+                let fleet = registry.global_generation();
+                let counts = fleet.routing().inference_pool(scope.key());
+                sole = counts.and_then(|pool| pool.sole_model()).map(str::to_owned);
+                counts.is_none_or(|pool| !pool.multiple_models())
+            }
+        };
+        match (at_most_one, sole, scope) {
+            (true, Some(model), _) => Ok(model),
+            (true, None, Some(scope)) => Err(pool_unavailable(format!(
+                "InferencePool {scope} has no worker that names a model"
+            ))),
+            (true, None, None) if indexed_none => Err(placement::report_refusal(
+                registry,
+                placement::RefusalSite {
+                    function: "Gateway::route_generate",
+                    mode: "Regular",
+                    pools: &[
+                        ("http", RoutingPool::HttpRegular),
+                        ("grpc", RoutingPool::GrpcPipelineRegular),
+                    ],
+                },
+                None,
+                UNKNOWN_MODEL_ID,
+                placement::no_available_workers("No workers are available"),
+            )),
+            _ => Err(route_error::bad_request(
+                "missing_model",
+                "/generate requests must include a model unless IGW serves exactly one",
+            )),
+        }
     }
 
     /// Selects the router serving `model_id` strictly within `scope`.
@@ -726,28 +774,31 @@ impl Gateway {
         scope: &InferencePoolScope,
         model_id: Option<&str>,
     ) -> Result<Arc<dyn RouterTrait>, Response> {
+        self.select_scoped_router(scope, model_id, false)
+    }
+
+    fn select_scoped_router(
+        &self,
+        scope: &InferencePoolScope,
+        model_id: Option<&str>,
+        lora: bool,
+    ) -> Result<Arc<dyn RouterTrait>, Response> {
         if !self.enable_igw {
-            return self
-                .default_router
-                .load()
-                .as_ref()
-                .and_then(|default| default.router.clone())
-                .ok_or_else(|| {
-                    pool_unavailable(format!("No router available for InferencePool {scope}"))
-                });
+            return self.single_router(lora).ok_or_else(|| {
+                pool_unavailable(format!("No router available for InferencePool {scope}"))
+            });
         }
         let snapshot = self
             .worker_registry
             .get_routing_snapshot(model_id.unwrap_or(UNKNOWN_MODEL_ID));
-        let count = |pool: RoutingPool| {
-            snapshot
-                .pool(pool)
-                .iter()
-                .filter(|worker| scope.accepts(worker.as_ref()))
-                .count()
-        };
-        let grpc_count = count(RoutingPool::GrpcPipelineRegular);
-        let http_count = count(RoutingPool::HttpRegular);
+        let counts = snapshot.routing().inference_pool(scope.key());
+        let (grpc_count, http_count) = counts.map_or((0, 0), |pool| {
+            if lora {
+                (pool.sglang_grpc_regular(), 0)
+            } else {
+                (pool.grpc(), pool.http())
+            }
+        });
         let effective_grpc = if scope.has_tls() {
             if http_count == 0 && grpc_count > 0 {
                 return Err(backend_tls_unsupported(format!(
@@ -770,6 +821,62 @@ impl Gateway {
             })
     }
 
+    /// Preserve HTTP-only native contracts. When the model has a SGLang
+    /// gRPC pool, an explicit adapter must not fall through to a family
+    /// that may ignore it, even if that family's router is the default.
+    fn select_router_for_adapter(
+        &self,
+        scope: Option<&InferencePoolScope>,
+        model: &str,
+        adapter: Option<&str>,
+        normalized: bool,
+    ) -> Result<Arc<dyn RouterTrait>, Response> {
+        let pool = scope.map(InferencePoolScope::key);
+        let lora = normalized
+            || (adapter.is_some()
+                && lora::has_sglang_grpc(&self.worker_registry, self.enable_igw, pool, model));
+        if let Some(scope) = scope {
+            return self.select_scoped_router(scope, Some(model), lora);
+        }
+        if lora {
+            self.select_lora_router(model)
+        } else {
+            self.select_router_for_request(Some(model))
+        }
+        .ok_or_else(no_router)
+    }
+
+    /// A normalized adapter must stay on a gRPC router, including under a scope.
+    fn single_router(&self, lora: bool) -> Option<Arc<dyn RouterTrait>> {
+        let default = self.default_router.load();
+        let default = default.as_ref()?;
+        if lora
+            && !matches!(
+                default.id,
+                router_ids::GRPC_REGULAR | router_ids::GRPC_PD | router_ids::GRPC_EPD
+            )
+        {
+            return None;
+        }
+        default.router.clone()
+    }
+
+    fn select_lora_router(&self, model: &str) -> Option<Arc<dyn RouterTrait>> {
+        if !self.enable_igw {
+            return self.single_router(true);
+        }
+        let snapshot = self.worker_registry.generation(model);
+        let size = |pool| snapshot.routing().sglang_grpc_count(pool);
+        let weights = self.family_weights(size);
+        self.pick_router_by_weights(&weights).or_else(|| {
+            self.incomplete_disaggregated_router(
+                size(RoutingPool::GrpcEncode),
+                size(RoutingPool::GrpcPrefill) + size(RoutingPool::GrpcDecode),
+                0,
+            )
+        })
+    }
+
     /// The router that serves `model_id`, or the default router when the
     /// fleet gives no answer.
     pub fn select_router_for_request(
@@ -788,21 +895,7 @@ impl Gateway {
             }
         }
 
-        self.select_router_for_model(model_id).or_else(|| {
-            if let Some(model) = model_id {
-                if self.external_router_missing(model) {
-                    warn!(
-                        model = %model,
-                        "No provider router compiled in for this model's external worker"
-                    );
-                    return None;
-                }
-            }
-            self.default_router
-                .load()
-                .as_ref()
-                .and_then(|default| default.router.clone())
-        })
+        self.select_router_for_model(model_id)
     }
 
     /// Hand a request to the router that serves `model`, or answer with the
@@ -1015,36 +1108,35 @@ impl RouterTrait for Gateway {
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: &TenantRequestMeta,
-        body: GenerateRequest,
+        mut body: GenerateRequest,
         model_id: &str,
     ) -> Response {
-        if self.requires_explicit_generate_model(model_id) {
-            return route_error::bad_request(
-                "missing_model",
-                "/generate requests must include a model when IGW routing is enabled",
-            );
-        }
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            return match self.select_router_in_pool(scope, Some(model_id)) {
-                Ok(router) => {
-                    router
-                        .route_generate(headers, tenant_meta, body, model_id)
-                        .await
-                }
-                Err(resp) => resp,
+        let scope = scope_of_meta(Some(tenant_meta));
+        let sole_model;
+        let model_id = if self.requires_explicit_generate_model(model_id) {
+            sole_model = match self.model_for_model_less_generate(scope) {
+                Ok(model) => model,
+                Err(refusal) => return refusal,
             };
-        }
+            // The model travels as the routing id; the body names none, as sent.
+            body.model = UNKNOWN_MODEL_ID.to_string();
+            sole_model.as_str()
+        } else {
+            model_id
+        };
         let router = self.select_router_for_adapter(
+            scope,
             model_id,
             body.lora_path.as_deref().or(body.lora_id.as_deref()),
+            false,
         );
         match router {
-            Some(router) => {
+            Ok(router) => {
                 router
                     .route_generate(headers, tenant_meta, body, model_id)
                     .await
             }
-            None => no_router(),
+            Err(response) => response,
         }
     }
 
@@ -1058,8 +1150,11 @@ impl RouterTrait for Gateway {
         // The handler's `Arc` is the only handle at this point, so this
         // borrows the request in place.
         let request = Arc::make_mut(&mut body);
+        let scope = scope_of_meta(Some(tenant_meta));
         let lora_model = match lora::normalize_model(
             &self.worker_registry,
+            self.enable_igw,
+            scope.map(InferencePoolScope::key),
             &mut request.model,
             &mut request.lora_path,
         ) {
@@ -1067,28 +1162,18 @@ impl RouterTrait for Gateway {
             Err(response) => return response,
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            return match self.select_router_in_pool(scope, Some(model_id)) {
-                Ok(router) => {
-                    router
-                        .route_chat(headers, tenant_meta, body, model_id)
-                        .await
-                }
-                Err(resp) => resp,
-            };
-        }
-        let router = if lora_model.is_some() {
-            self.select_lora_router(model_id)
-        } else {
-            self.select_router_for_adapter(model_id, body.lora_path.as_deref())
-        };
-        match router {
-            Some(router) => {
+        match self.select_router_for_adapter(
+            scope,
+            model_id,
+            body.lora_path.as_deref(),
+            lora_model.is_some(),
+        ) {
+            Ok(router) => {
                 router
                     .route_chat(headers, tenant_meta, body, model_id)
                     .await
             }
-            None => no_router(),
+            Err(response) => response,
         }
     }
 
@@ -1099,8 +1184,11 @@ impl RouterTrait for Gateway {
         mut body: CompletionRequest,
         model_id: &str,
     ) -> Response {
+        let scope = scope_of_meta(Some(tenant_meta));
         let lora_model = match lora::normalize_model(
             &self.worker_registry,
+            self.enable_igw,
+            scope.map(InferencePoolScope::key),
             &mut body.model,
             &mut body.lora_path,
         ) {
@@ -1108,28 +1196,18 @@ impl RouterTrait for Gateway {
             Err(response) => return response,
         };
         let model_id = lora_model.as_deref().unwrap_or(model_id);
-        if let Some(scope) = scope_of_meta(Some(tenant_meta)) {
-            return match self.select_router_in_pool(scope, Some(model_id)) {
-                Ok(router) => {
-                    router
-                        .route_completion(headers, tenant_meta, body, model_id)
-                        .await
-                }
-                Err(resp) => resp,
-            };
-        }
-        let router = if lora_model.is_some() {
-            self.select_lora_router(model_id)
-        } else {
-            self.select_router_for_adapter(model_id, body.lora_path.as_deref())
-        };
-        match router {
-            Some(router) => {
+        match self.select_router_for_adapter(
+            scope,
+            model_id,
+            body.lora_path.as_deref(),
+            lora_model.is_some(),
+        ) {
+            Ok(router) => {
                 router
                     .route_completion(headers, tenant_meta, body, model_id)
                     .await
             }
-            None => no_router(),
+            Err(response) => response,
         }
     }
 
@@ -1666,6 +1744,10 @@ mod labelled_draw;
 #[cfg(all(test, feature = "gateway-api"))]
 #[path = "../../tests/unit/routers/gateway/inference_pool.rs"]
 mod inference_pool;
+
+#[cfg(test)]
+#[path = "../../tests/unit/routers/gateway/lora_routing.rs"]
+mod lora_routing;
 
 #[cfg(test)]
 mod tests {
@@ -2780,22 +2862,102 @@ mod tests {
         serde_json::from_value(serde_json::json!({ "text": "hello" })).unwrap()
     }
 
+    /// Answers a generate request with the model it was handed and the model its
+    /// forwarded body names, `-` for none.
+    #[derive(Debug)]
+    struct GenerateModelEchoRouter;
+
+    #[async_trait]
+    impl RouterTrait for GenerateModelEchoRouter {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        async fn route_generate(
+            &self,
+            _headers: Option<&HeaderMap>,
+            _tenant_meta: &TenantRequestMeta,
+            body: GenerateRequest,
+            model_id: &str,
+        ) -> Response {
+            let forwarded = serde_json::to_value(&body).unwrap();
+            let named = forwarded
+                .get("model")
+                .map_or_else(|| "-".to_string(), serde_json::Value::to_string);
+            (StatusCode::OK, format!("{model_id}/{named}")).into_response()
+        }
+
+        fn router_type(&self) -> &'static str {
+            "echo"
+        }
+    }
+
+    /// Under IGW a model-less `/generate` takes the sole model; with no worker it
+    /// is `no_available_workers`, else `missing_model`. `None` is an untagged worker.
     #[tokio::test]
-    async fn igw_generate_rejects_default_unknown_model() {
-        let manager = test_gateway(true);
-        let request = generate_request_without_model();
+    async fn igw_generate_without_a_model_takes_the_one_model_served() {
+        let cases: [(&[Option<&str>], &str, StatusCode, &str); 7] = [
+            (
+                &[],
+                UNKNOWN_MODEL_ID,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_available_workers",
+            ),
+            (&[Some("m")], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
+            (&[Some("m")], " ", StatusCode::OK, "m/-"),
+            (
+                &[Some("m"), Some("n")],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (
+                &[None],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+            (&[Some("m"), None], UNKNOWN_MODEL_ID, StatusCode::OK, "m/-"),
+            (
+                &[Some("m"), Some("n"), None],
+                UNKNOWN_MODEL_ID,
+                StatusCode::BAD_REQUEST,
+                "missing_model",
+            ),
+        ];
+        for (models, asked, status, answer) in cases {
+            let mut gateway = Gateway::new(Arc::new(WorkerRegistry::new()));
+            gateway.enable_igw = true;
+            gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(GenerateModelEchoRouter));
+            for (index, model) in models.iter().enumerate() {
+                let mut worker = BasicWorkerBuilder::new(format!("http://worker-{index}:8080"))
+                    .connection_mode(ConnectionMode::Http)
+                    .status(WorkerStatus::Ready);
+                if let Some(model) = model {
+                    worker = worker.model(ModelCard::new(*model));
+                }
+                gateway
+                    .worker_registry
+                    .register(Arc::new(worker.build()))
+                    .unwrap();
+            }
+            let mut request = generate_request_without_model();
+            request.model = asked.to_string();
 
-        assert_eq!(request.model, UNKNOWN_MODEL_ID);
+            let response = gateway
+                .route_generate(None, &test_tenant_meta(), request.clone(), &request.model)
+                .await;
 
-        let response = manager
-            .route_generate(None, &test_tenant_meta(), request.clone(), &request.model)
-            .await;
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            route_error::extract_error_code_from_response(&response),
-            "missing_model"
-        );
+            // A refusal answers with its code, a routed request with its models.
+            let code = route_error::extract_error_code_from_response(&response).to_string();
+            let (got_status, body) = answered_by(response).await;
+            let got = if got_status.is_success() { body } else { code };
+            assert_eq!(
+                (got_status, got.as_str()),
+                (status, answer),
+                "served: {models:?}, asked: {asked:?}"
+            );
+        }
     }
 
     #[tokio::test]

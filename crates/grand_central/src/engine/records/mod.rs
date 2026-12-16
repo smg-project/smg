@@ -25,6 +25,7 @@
 mod held_places;
 mod kinds;
 mod pair_drawn;
+mod places;
 mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
@@ -54,7 +55,6 @@ use smg_worker::{
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
-use self::kinds::Kinds;
 pub use self::single::decide;
 pub(crate) use self::{
     held_places::HeldPlaces,
@@ -63,6 +63,9 @@ pub(crate) use self::{
         pick_drawn_ruled,
     },
 };
+use self::{kinds::Kinds, places::Places};
+#[cfg(feature = "in-process")]
+use super::decision::PairSide;
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -73,7 +76,7 @@ use super::{
 };
 use crate::{
     document::spec::AppliedSpec,
-    load::{load_row, signal_values, ReportSignals, SignalCells, SignalColumn},
+    load::{load_report::sampled_row, signal_values, ReportSignals, SignalCells, SignalColumn},
     policies::round_robin::RoundRobin,
 };
 
@@ -174,6 +177,12 @@ impl Default for DecisionClock {
     }
 }
 
+/// Whether a worker is over a load limit of its role, by its id and rank.
+/// `None` where no load limit of the role judges the worker.
+pub(crate) trait WorkerVerdict: std::fmt::Debug + Send + Sync {
+    fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool>;
+}
+
 /// Where and when the live half of a record is read for one decision: the
 /// decision's instant on the engine's clock, the load monitor's snapshot,
 /// and the request's session key where a stage counts its requests. Made
@@ -182,6 +191,8 @@ impl Default for DecisionClock {
 #[derive(Clone, Copy, Debug)]
 pub struct Live<'a> {
     clock: &'a DecisionClock,
+    verdicts: Option<&'a dyn WorkerVerdict>,
+    role: Role,
     now_micros: u64,
     loads: Option<&'a Arc<LoadSnapshot>>,
     /// The name the request's session key is counted under on a worker
@@ -210,7 +221,7 @@ pub struct Live<'a> {
 /// without the age of its report.
 ///
 /// One byte, so a front's copies of its reads
-/// ([`Live::counted_under`], [`Live::rested_where`]) are no wider: a
+/// ([`Live::for_side`], [`Live::rested_where`]) are no wider: a
 /// separate flag cost two instructions more at each copy. The engine keeps
 /// a front's byte ready (`Engine::front_rows`), so one load takes both.
 #[derive(Clone, Copy, Debug)]
@@ -249,6 +260,19 @@ thread_local! {
 }
 
 impl<'a> Live<'a> {
+    /// These reads with each row's overload bit taken from `verdicts` for
+    /// the workers of `role` they judge.
+    #[must_use]
+    pub(crate) fn judged_by(
+        mut self,
+        role: Role,
+        verdicts: Option<&'a impl WorkerVerdict>,
+    ) -> Self {
+        self.role = role;
+        self.verdicts = verdicts.map(|v| v as &dyn WorkerVerdict);
+        self
+    }
+
     /// The reads of one decision at `now` on `clock`, under `engine`'s
     /// spec: reports from `loads`, the load snapshot as the caller holds it
     /// for the decision, and `session_key`, the name the request's session
@@ -291,6 +315,8 @@ impl<'a> Live<'a> {
         );
         Self {
             clock,
+            verdicts: None,
+            role: Role::Single,
             now_micros: clock.micros(now),
             loads,
             counted_key: session_key.filter(|_| needs.session_in_flight),
@@ -324,11 +350,16 @@ impl<'a> Live<'a> {
         Self::made(engine, clock, now, loads, session_key, engine.front_rows())
     }
 
+    /// A role limit can cross without a change to a worker's published state.
+    fn can_rest(&self, stands: impl FnOnce() -> bool) -> bool {
+        self.verdicts.is_none() && stands()
+    }
+
     /// These reads with every record of the decision written at rest: the
     /// row is copied and written ready with no other health bit, as the
     /// object would say, its counts left as copied, and no worker object is
-    /// read to fill it. For a pair's or an encode request's decision, and
-    /// only where both hold:
+    /// read to fill it. A pair or encode request can reuse these records
+    /// only without role verdicts and when both conditions hold.
     /// - `stands`: no stage the decision runs reads a count only a worker
     ///   object holds, by its binding's word ([`Engine::rows_stand_under`]);
     /// - `stand`, asked of the process's word of published states
@@ -346,7 +377,7 @@ impl<'a> Live<'a> {
     #[must_use]
     pub(crate) fn rested_where(self, stands: bool, stand: impl FnOnce(u64) -> bool) -> Self {
         Self {
-            rest: stands && stand(published_word()),
+            rest: stands && self.can_rest(|| stand(published_word())),
             ..self
         }
     }
@@ -383,7 +414,7 @@ impl<'a> Live<'a> {
     /// pool's facts made by them lend it ([`PoolFacts::word`]), so a picker
     /// that takes turns counts a draw's turn in it too. A pair's decision
     /// reads two lists by one value of these, the decodes' under their
-    /// side's own name ([`Self::counted_under`]), and lends none.
+    /// side's own name ([`Self::for_side`]), and lends none.
     #[must_use]
     pub(crate) fn turning(self, word: &'a AtomicU64) -> Self {
         Self {
@@ -430,10 +461,12 @@ impl<'a> Live<'a> {
     /// These reads with the request's key counted under `session_key`: for
     /// a pair's decode records, as each side keeps its own session and so
     /// its own name. The caller names a key only under a spec that reads
-    /// the count, as [`Self::at`] does.
+    /// the count, as [`Self::at`] does. `role` is the side's, whatever role
+    /// its workers registered with.
     #[must_use]
-    pub(crate) fn counted_under(self, session_key: Option<&'a str>) -> Self {
+    pub(crate) fn for_side(self, role: Role, session_key: Option<&'a str>) -> Self {
         Self {
+            role,
             counted_key: session_key,
             ..self
         }
@@ -502,10 +535,9 @@ impl<'a> Live<'a> {
     ///   asks once a record ([`Singly::write`]), or once a decision where
     ///   its caller holds the answer ([`Singly::write_as`]).
     /// - `state`, the worker's own, where its list stands
-    ///   ([`PoolRecords::counted`]): the routing state is not read, and
-    ///   health and in-flight count are [`state_stated`]'s. The session
-    ///   counts are still read on the object. A whole write hands `state`
-    ///   for every row or for none.
+    ///   ([`PoolRecords::counted`]): the object is not read. Health and
+    ///   in-flight count are [`state_stated`]'s, and the session counts are
+    ///   `state`'s. A whole write hands `state` for every row or for none.
     #[inline(always)]
     fn object_as<const REST: bool>(
         &self,
@@ -526,19 +558,31 @@ impl<'a> Live<'a> {
             Some(state) => state_stated(state),
             None => object_stated(worker),
         };
+        if let Some(overloaded) = self
+            .verdicts
+            .and_then(|v| v.overloaded(self.role, (row.id, row.dp_rank)))
+        {
+            row.health.overloaded = overloaded;
+        }
         if let Some(key) = self.counted_key {
-            row.session_in_flight =
-                u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX);
+            let in_flight = match state {
+                Some(state) => state.routing_key_inflight(key),
+                None => worker.routing_key_inflight(key),
+            };
+            row.session_in_flight = u16::try_from(in_flight).unwrap_or(u16::MAX);
         }
         if self.row.sessions() {
-            row.active_sessions = u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX);
+            let keys = match state {
+                Some(state) => state.routing_key_load(),
+                None => worker.routing_key_load(),
+            };
+            row.active_sessions = u16::try_from(keys).unwrap_or(u16::MAX);
         }
     }
 
-    /// Whether a stage of the spec reads either session count only a worker
-    /// object keeps ([`Self::object_as`]): the request key's, or the keys in
-    /// flight. Asked once a list by a write handed every worker's own state
-    /// ([`Self::states_over`]).
+    /// Whether a stage of the spec reads either session count, the request
+    /// key's or the keys in flight ([`Self::object_as`]). Asked once a list
+    /// by a write handed every worker's own state ([`Self::states_over`]).
     #[inline(always)]
     const fn counts_sessions(&self) -> bool {
         self.counted_key.is_some() || self.row.sessions()
@@ -561,8 +605,8 @@ impl<'a> Live<'a> {
     /// are the list's, one a worker ([`PoolRecords::counted`]).
     ///
     /// Whether a stage reads a session count is asked once, ahead of the
-    /// rows ([`Self::counts_sessions`]): where one does, each row is also
-    /// written by its worker's object ([`Self::object_as`]); where none
+    /// rows ([`Self::counts_sessions`]): where one does, each row is
+    /// written by [`Self::object_as`], with its worker named; where none
     /// does, rows and states are walked alone, with no worker named. Asking
     /// per row, with each worker named, cost 133 instructions more over a
     /// list of 8 rows that carry a report and 1,085 over 64.
@@ -573,7 +617,7 @@ impl<'a> Live<'a> {
         workers: &[Arc<dyn Worker>],
         states: &[Arc<WorkerRuntime>],
     ) {
-        if self.counts_sessions() {
+        if self.counts_sessions() || self.verdicts.is_some() {
             for ((row, worker), state) in rows.iter_mut().zip(workers).zip(states) {
                 self.object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
                 if AGED {
@@ -658,13 +702,10 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
     (health, u32::try_from(state.load).unwrap_or(u32::MAX))
 }
 
-/// Writes `worker`'s report of `loads` into `row`, with the sample's
-/// instant on `clock`, and says whether the snapshot holds a report of the
-/// worker: one look-up of the worker's address, one conversion
-/// ([`load_row`]). The report's age is left at rest: it is a decision's to
-/// state ([`Live::age`]). The report is the snapshot's own, or the last
-/// one it keeps of a worker whose load fetch fails
-/// ([`LoadSnapshot::report_or_kept`]): as old as its sample.
+/// Writes `worker`'s report into `row` and returns whether it found one.
+/// One lookup takes the current report or the last one kept after a failed
+/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
+/// ([`Live::age`]).
 #[inline]
 fn report_into(
     worker: &dyn Worker,
@@ -690,7 +731,7 @@ pub(crate) fn stated_role(spec: &WorkerSpec) -> Role {
 /// A worker's rank as its record states it, by its registration, and the
 /// first where it states none: one reading for a list's record and for the
 /// report a stage is told.
-pub(super) fn stated_rank(spec: &WorkerSpec) -> u16 {
+pub(crate) fn stated_rank(spec: &WorkerSpec) -> u16 {
     u16::try_from(spec.dp_rank.unwrap_or(0)).unwrap_or(u16::MAX)
 }
 
@@ -705,10 +746,8 @@ pub(super) fn stated_ranks(spec: &WorkerSpec) -> usize {
     }
 }
 
-/// A worker's report as a record states it: the row of a worker of `role`,
-/// converted at the report's own sample ([`load_row`]), and the sample's
-/// instant on `clock`. One conversion for a list's record and for the
-/// report a stage is told ([`Signal::Load`](crate::tracking::lease::Signal)).
+/// Records, admission and stages share the row at rest and its oldest
+/// rank's sample on `clock`. Only a decision fills in the row's age.
 #[inline]
 pub(super) fn stated_report(
     report: &WorkerLoadResponse,
@@ -716,9 +755,8 @@ pub(super) fn stated_report(
     role: Role,
     clock: &DecisionClock,
 ) -> (LoadRow, u64) {
-    // The conversion is asked the age of a report at its own sample.
-    let row = load_row(report, role, sampled_at, sampled_at, SignalSource::Poll);
-    (row, clock.micros(sampled_at))
+    let (row, oldest) = sampled_row(report, role, sampled_at, SignalSource::Poll);
+    (row, clock.micros(oldest))
 }
 
 /// Writes a report's named values into the row of `cells` at `position`,
@@ -880,10 +918,8 @@ pub struct PoolRecords {
     /// ([`Self::meeting`]). None for a list of one kind, which the entry
     /// above judges, or of more kinds than a judgement's word holds.
     kinds: Option<Kinds>,
-    /// The ids in their own order, each with its worker's position
-    /// ([`Self::place_of`]). Empty where two rows of the list carry one
-    /// id.
-    places: Box<[(WorkerId, u32)]>,
+    /// Each id with its worker's position ([`Self::place_of`]).
+    places: Places,
     /// The list's cut for each mask of label selectors a binding of the
     /// spec holds its workers to ([`Cut`]), in the spec's mask order. Empty
     /// under a spec with no binding to labels.
@@ -1055,15 +1091,7 @@ impl PoolRecords {
             })
             .collect();
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
-        let mut places: Vec<(WorkerId, u32)> = ids.iter().copied().zip(0u32..).collect();
-        places.sort_unstable();
-        // An id two rows carry names neither of them.
-        if places
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
-        {
-            places.clear();
-        }
+        let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         // The rows that carry each mask a binding of the spec holds
         // its workers to, by position.
@@ -1111,7 +1139,7 @@ impl PoolRecords {
             demand_facts,
             least,
             kinds,
-            places: places.into(),
+            places,
             carrying,
             engine_rows,
             engine_ends,
@@ -1280,27 +1308,23 @@ impl PoolRecords {
 
     /// The place in the list of the worker whose id is `id`
     /// ([`Self::ids`]), and `None` where the list holds none: finds the
-    /// record an id names ([`Self::read`]) by one binary search over ids
-    /// sorted once a list, allocating nothing.
+    /// record an id names ([`Self::read`]) by one read of a map built once
+    /// a list, allocating nothing.
     ///
     /// Where two rows of the list carry one id (one address listed twice,
     /// or two addresses of one fingerprint), no id of the list has a place.
     #[must_use]
     pub fn place_of(&self, id: WorkerId) -> Option<u32> {
-        let at = self
-            .places
-            .binary_search_by_key(&id, |&(listed, _)| listed)
-            .ok()?;
-        self.places.get(at).map(|&(_, place)| place)
+        self.places.of_id(id)
     }
 
-    /// The list's ids in rising order, each with its place: what
-    /// [`Self::place_of`] searches. A reader that holds ids in rising
+    /// The list's ids in rising order, each with the place
+    /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list
     /// carry one id.
     #[cfg(feature = "controller")]
     pub(crate) fn by_id(&self) -> &[(WorkerId, u32)] {
-        &self.places
+        self.places.ascending()
     }
 
     /// Whether an engine of the list holds several rows, as a data-parallel
@@ -1619,11 +1643,21 @@ impl PoolRecords {
 
     /// States to the engine's `scratch` what the list says of `rows`, its
     /// rows as one decision wrote them whole ([`Self::write_over`]): the
-    /// rows and the list's key ([`Scratch::whole`]). The one place a front
-    /// states the word.
+    /// rows and the list's key ([`Scratch::whole`]). With
+    /// [`Self::say_whole_side`], the one place a front states the word.
     #[inline]
     fn say_whole(&self, rows: &[Candidate], scratch: &mut Scratch) {
         scratch.whole(rows, self.whole_key);
+    }
+
+    /// [`Self::say_whole`] for the `side` of a pair whose rows these are.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn say_whole_side(&self, side: PairSide, rows: &[Candidate], scratch: &mut Scratch) {
+        match side {
+            PairSide::Prefill => scratch.whole_prefills(rows, self.whole_key),
+            PairSide::Decode => scratch.whole_decodes(rows, self.whole_key),
+        }
     }
 
     /// Every worker's record for one decision, written into `rows` in the
@@ -2497,29 +2531,28 @@ impl<'a> Singly<'a> {
 /// in the order of each engine's first row, which is the listing order: on
 /// every pool, also one that lists none, where each row has its own place.
 fn engines_of(workers: &[Arc<dyn Worker>], fixed: &mut [Candidate]) -> (Box<[u32]>, Box<[u32]>) {
-    let mut engine_of: FxHashMap<&str, usize> = FxHashMap::default();
-    let mut engines: Vec<Vec<u32>> = Vec::new();
-    for ((worker, row), position) in workers.iter().zip(fixed.iter_mut()).zip(0u32..) {
+    let mut engine_of: FxHashMap<&str, u32> =
+        FxHashMap::with_capacity_and_hasher(workers.len(), Default::default());
+    for (worker, row) in workers.iter().zip(fixed.iter_mut()) {
         let spec = &worker.metadata().spec;
         let address = spec.dp_base_url.as_deref().unwrap_or(&spec.url);
-        let engine = *engine_of.entry(address).or_insert(engines.len());
-        row.engine = engine as u32;
-        match engines.get_mut(engine) {
-            Some(rows) => rows.push(position),
-            None => engines.push(vec![position]),
-        }
+        let engines = engine_of.len() as u32;
+        row.engine = *engine_of.entry(address).or_insert(engines);
     }
-    if engines.iter().all(|rows| rows.len() < 2) {
+    if engine_of.len() == fixed.len() {
         return (Box::default(), Box::default());
     }
-    let mut rows = Vec::with_capacity(workers.len());
-    let mut ends = Vec::with_capacity(engines.len());
-    for mut engine in engines {
-        engine.sort_by_key(|&position| fixed.get(position as usize).map(|row| row.dp_rank));
-        rows.extend(engine);
-        ends.push(rows.len() as u32);
-    }
-    (rows.into(), ends.into())
+    let mut rows: Vec<u32> = (0..fixed.len() as u32).collect();
+    let engine = |position: &u32| fixed.get(*position as usize).map(|row| row.engine);
+    rows.sort_by_key(|&at| fixed.get(at as usize).map(|row| (row.engine, row.dp_rank)));
+    let ends = rows
+        .chunk_by(|a, b| engine(a) == engine(b))
+        .scan(0, |end, rows| {
+            *end += rows.len() as u32;
+            Some(*end)
+        });
+    let ends = ends.collect();
+    (rows.into(), ends)
 }
 
 /// A number no other rows of the process are known by: a list's fixed rows

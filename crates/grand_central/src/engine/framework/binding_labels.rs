@@ -1,33 +1,15 @@
-//! A binding that holds its workers to labels.
+//! Binding labels restrict workers, leaving request matching unchanged. Each selector
+//! in `labels` must appear in `view.labels`. The mask has one bit per listed selector.
+//! A worker must have all those bits in [`Candidate::labels`].
 //!
-//! A document's binding may list label selectors under `labels`.
-//! They are a fact of a worker and none of a request. The
-//! binding takes the requests its other fields take, and its profile is
-//! shown the workers whose rows carry every selector listed, and no other.
-//! Each selector is one the document's view lists (`view.labels`), so a
-//! row holds a bit for it ([`Candidate::labels`]), and the binding holds
-//! one mask of those bits ([`Engine::hold_to_labels`]). A row meets the
-//! mask where it holds every bit of it.
+//! The engine stores the mask but its decision entries rely on the host to apply it.
+//! Before each entry for a labelled binding, restrict [`Constraints::places`] to
+//! matching rows, separately for each side of a pair.
+//! The engine over worker lists applies the mask for its host. Validation accepts
+//! binding labels only with `StageRegistry::holding_labels`.
 //!
-//! The engine keeps the mask, and no entry of it reads the mask at a
-//! decision. A host holds a labelled binding's request to the places of
-//! the rows that meet the mask ([`Constraints::places`]), ahead of every
-//! entry, and the rule of a request held to places decides among them
-//! (`places`). A pair's request is held so a side at a time, each side to
-//! the rows of its own list. The host says on its stage catalog that it
-//! does so ([`StageRegistry::holding_labels`]), and the validator takes
-//! the field over no other catalog. The engine over worker lists holds
-//! every such request itself, so a host that decides through it owes
-//! nothing more.
-//!
-//! One pick over the workers a caller hands would step past the mask. So
-//! the place of a labelled binding is no pick's alone, for any request of
-//! it ([`InTheWay::Labels`]).
-//!
-//! [`Candidate::labels`]: crate::engine::view::Candidate::labels
-//! [`Constraints::places`]: crate::engine::view::Constraints::places
-//! [`StageRegistry::holding_labels`]: crate::stages::StageRegistry::holding_labels
-//! [`InTheWay::Labels`]: super::InTheWay::Labels
+//! A pick alone over the caller's list could bypass the mask, even for a request
+//! without a key ([`InTheWay::Labels`](super::InTheWay::Labels)).
 
 #[cfg(feature = "in-process")]
 use super::DrawnPair;
@@ -37,24 +19,12 @@ use crate::engine::view::{Candidate, Constraints};
 use crate::engine::view::{Phase, RequestFacts};
 
 impl Engine {
-    /// Holds the workers of the binding at `at`, in the spec's order, to
-    /// the label selectors of `mask`: one bit for each selector of the
-    /// document's view that the binding lists. The validator calls it for
-    /// a binding that lists one, over a catalog whose host holds such a
-    /// binding's requests to those workers. A host that builds its
-    /// bindings itself has no door to the mask yet.
+    /// The validator sets each labelled binding's mask once, at its index in spec order.
+    /// An invalid index is a build bug caught by the debug assertion. Hosts that build
+    /// bindings themselves have no public setter.
     ///
-    /// The engine over worker lists keeps each mask it is told, once and
-    /// ascending (`Engine::label_masks`): a binding is held once.
-    ///
-    /// A draw asks about any worker of its list. So the pair of a binding
-    /// that lists a label is asked by no draw, by the binding's own word
-    /// ([`Engine::pair_drawn_for`]), and the engine's two bytes are read
-    /// again off the bindings that still draw. Another binding's pair
-    /// draws as it did.
-    ///
-    /// The index is the validator's own: one the engine does not hold is a
-    /// bug, and a debug build refuses it.
+    /// An in-process pair draw can reach any row. A nonzero mask disables the draw
+    /// for this binding alone. The engine's flags must reflect the remaining draws.
     pub(crate) fn hold_to_labels(&mut self, at: usize, mask: u64) {
         let entry = self.bindings.get_mut(at);
         debug_assert!(entry.is_some(), "binding {at} is not built");
@@ -76,44 +46,22 @@ impl Engine {
         }
     }
 
-    /// The mask the binding at `at` holds its workers to
-    /// ([`Self::hold_to_labels`]): zero where it lists no label, and where
-    /// no binding stands at `at`.
+    /// Zero for an unlabelled binding or an index outside the spec.
     pub(crate) fn labels_at(&self, at: u32) -> u64 {
         let entry = self.bindings.get(at as usize);
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// The mask a pair's decision for the request of `facts` is held to, a
-    /// side at a time: that of the binding the request takes
-    /// ([`Self::pair_entry_of`]), the one each of a pair's decisions runs
-    /// under. An encode request's pass holds its three lists to the same
-    /// mask. So two bindings of one model under a plan of several sides
-    /// may list other labels, and a fact of the request chooses them. A
-    /// request none of the model's pair bindings takes is held to the
-    /// first's ([`Self::pair_first_taker`]): a decode decided after its
-    /// prefill runs under that binding. Zero where the binding lists no
-    /// label, and where no pair binding names the model.
+    /// For a model a labelled binding can take, use the request's prefill binding
+    /// for both sides of a pair and all three encode lists.
+    /// Bindings for one model may differ by request. If no pair binding takes the request,
+    /// use [`Self::pair_first_taker`], as a decode after prefill does. Zero if there is no
+    /// such binding or it lists no label.
     ///
-    /// The binding the lookup found is stated here for the decisions the
-    /// pass makes next ([`Self::lend_prefill`]), where the engine holds a
-    /// table of its bindings ([`Self::lend_of`]): they then look nothing
-    /// up ([`Self::prefill_entry_of`]). The word spares those decisions'
-    /// lookups and no other's. The pass's test of whether its rows rest
-    /// runs ahead of this call, and finds the binding itself where a
-    /// document's bindings differ in that word
-    /// ([`Self::rows_stand_under`], [`Self::pair_rows_stand`]). A pair's
-    /// side shadows look nothing up: they read the place the decision
-    /// kept ([`Self::shadow_found`]). `lending` is the pass's room for the
-    /// word's span, empty as it comes: the word stands until the pass lets
-    /// what is written there end. A request whose binding lists no label
-    /// is lent its binding all the same, and takes no road: this lookup is
-    /// the one its decision would run.
-    ///
-    /// Cold and out of line: asked for a pair or an encode request whose
-    /// model a labelled binding can take. The word is stated here and not
-    /// in the pass, which so holds one call for it and the test of its
-    /// answer.
+    /// Pass an empty `lending` and keep the guard through the pass. A table hit, even on an
+    /// unlabelled binding, saves the following decisions their prefill lookup. The earlier
+    /// row checks (`rows_stand_under`, `pair_rows_stand`) still resolve the binding when
+    /// bindings differ on whether rows stand. Side shadows use the decision's saved place.
     #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
@@ -124,9 +72,7 @@ impl Engine {
     ) -> u64 {
         debug_assert!(lending.is_none(), "a pass states one word");
         let (entry, at) = self.lend_of(facts, Phase::Prefill);
-        // A pair's word names a binding. Where none takes the request the
-        // lookup lends the place that names none, and the pass states no
-        // word of it: its decisions look the binding up.
+        // A pair pass lends only hits. On a miss its decisions look up the binding again.
         if let Some(at) = at.filter(|_| entry.is_some()) {
             *lending = Some(self.lend_prefill(facts, at));
         }
@@ -135,23 +81,15 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// The mask the request of `facts` is held to at `phase`: that of the
-    /// binding the request resolves to ([`Self::entry_of`]). Zero where
-    /// that binding lists no label, and where no binding takes the request.
+    /// Zero if no binding takes the request at `phase` or the binding lists no label.
     #[cfg(feature = "in-process")]
     pub(crate) fn labels_of(&self, facts: &RequestFacts<'_>, phase: Phase) -> u64 {
         let entry = self.entry_of(facts, phase);
         entry.map_or(0, |entry| entry.labels)
     }
 
-    /// [`Self::labels_of`] at the request's own phase, with the place to
-    /// lend where the engine holds a table of its bindings
-    /// ([`Self::lend_of`]): the labels' road asks it, and states that
-    /// place for the decision it makes next ([`Self::lend_binding`]). A
-    /// request no binding takes is lent the place that names none.
-    // In line in the labels' road, which is built once for each word of a
-    // step: as a call it cost a decision of that road 33 instructions,
-    // counted with Callgrind.
+    /// [`Self::labels_of`] at the request's phase plus the place [`Self::lend_of`] can
+    /// lend to the next decision, including a miss when the engine has a binding table.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn labels_lent(&self, facts: &RequestFacts<'_>) -> (u64, Option<usize>) {
@@ -159,34 +97,21 @@ impl Engine {
         (entry.map_or(0, |entry| entry.labels), at)
     }
 
-    /// States the binding at `at` as the one the request of `facts`
-    /// resolves to under this engine at its own phase: the calling
-    /// thread's word ([`LentBinding`]), for the decisions the thread makes
-    /// over these very facts until what this answers ends ([`Lending`]).
-    /// The labels' road states the place its own lookup found
-    /// ([`Self::labels_lent`]), and so does the decision behind a call's
-    /// ask ahead of its request. `at` is a place [`Self::lend_of`]
-    /// answered: a binding's, or the one past the last binding, which
-    /// says that none takes the facts.
+    /// Lend this thread the place [`Self::lend_of`] returned for these facts at their own
+    /// phase. Keep [`Lending`] alive for the decisions that reuse it.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn lend_binding(&self, facts: &RequestFacts<'_>, at: usize) -> Lending {
         self.lend_at(facts, facts.phase, at)
     }
 
-    /// [`Self::lend_binding`] for the lookup a pair's decision and an
-    /// encode request's pass run, which is the prefill's whatever phase
-    /// the facts state ([`Self::prefill_entry_of`]). The pass of a pair or
-    /// of an encode request has the place it found stated ahead of the
-    /// labels' road ([`Self::pair_labels_lent`]).
+    /// Pairs and encode requests use the prefill lookup regardless of the facts' phase.
     #[cfg(feature = "in-process")]
     #[inline]
     fn lend_prefill(&self, facts: &RequestFacts<'_>, at: usize) -> Lending {
         self.lend_at(facts, Phase::Prefill, at)
     }
 
-    /// States the word of the binding at `at`, found for `facts` by a
-    /// lookup at `phase`.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn lend_at(&self, facts: &RequestFacts<'_>, phase: Phase, at: usize) -> Lending {
@@ -201,11 +126,8 @@ impl Engine {
         }
     }
 
-    /// States for `to` the word that stands for `from` under this engine,
-    /// where one does ([`Self::lent_place`]): for a copy of a request's
-    /// facts that the crate itself makes on the way to the decision, a
-    /// retry's or the signals' road's. Such a copy stands elsewhere and
-    /// would read no word. `None` where no word names `from`.
+    /// Retry and signal paths copy the facts to a new address. Forward a matching loan
+    /// to that copy explicitly ([`Self::lent_place`]).
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn lend_on(
@@ -217,11 +139,8 @@ impl Engine {
         Some(self.lend_binding(to, at))
     }
 
-    /// [`Self::lend_on`] for the prefill's lookup
-    /// ([`Self::lend_prefill`]): a pair's decode decided again runs over a
-    /// copy of its request's facts at the decode phase, and its lookup is
-    /// the prefill's all the same. `None` where no such word names `from`.
-    /// Its caller asks it where one does ([`Self::pair_lent`]).
+    /// A repeated decode uses the prefill binding even on its decode-phase copy of the facts.
+    /// Forward it only if [`Self::pair_lent`] found a loan.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn lend_prefill_on(
@@ -233,30 +152,16 @@ impl Engine {
         Some(self.lend_prefill(to, at))
     }
 
-    /// Whether the calling thread's word names the binding a pair's pass
-    /// found for the request of `facts` ([`Self::pair_labels_lent`]). A
-    /// decode asked again asks it before the word is stated for its own
-    /// copy of the facts ([`Self::lend_prefill_on`]). False under every
-    /// document that lists no label, by one test of the document's flag:
-    /// no pass states a word there, and the thread's word is not read.
+    /// With no labelled binding, no pair pass lends a binding, so skip the thread-local read.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn pair_lent(&self, facts: &RequestFacts<'_>) -> bool {
         self.holds_labels() && self.lent_prefill(facts).is_some()
     }
 
-    /// The place the calling thread's word lends the request of `facts`
-    /// under this engine (`Engine::lend_binding`): the word's, where it
-    /// names these very facts and this engine and was found at the facts'
-    /// own phase, and else none. The phase is asked behind the two names:
-    /// a request no word names pays nothing for it. The place may be the
-    /// one past the last binding: its one reader takes a binding by `get`
-    /// (`Engine::resolve_lent`).
-    ///
-    /// A copy of the facts stands elsewhere, so it is lent nothing. A
-    /// stage that copies the facts it is shown, changes its copy and asks
-    /// an engine again has the copy's binding found by the copy's own
-    /// facts.
+    /// Check the facts and engine addresses before comparing phases so unrelated
+    /// requests skip that comparison. A loan may name a miss, so `Engine::resolve_lent`
+    /// must use `get` for that place.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(super) fn lent_place(&self, facts: &RequestFacts<'_>) -> Option<usize> {
@@ -267,9 +172,7 @@ impl Engine {
         named.then_some(word.at)
     }
 
-    /// [`Self::lent_place`] for the prefill's lookup, whatever phase the
-    /// facts state (`Engine::lend_prefill`): what a pair's decision and an
-    /// encode request's pass read ([`Self::prefill_entry_of`]).
+    /// [`Self::lent_place`] for the prefill lookup ([`Self::lend_prefill`]).
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(super) fn lent_prefill(&self, facts: &RequestFacts<'_>) -> Option<usize> {
@@ -280,13 +183,9 @@ impl Engine {
         named.then_some(word.at)
     }
 
-    /// The mask every request of `model` is held to at `phase`: that of
-    /// the binding that takes them all ([`Self::binding`]). `None` where
-    /// that binding lists no label, and where no one binding takes the
-    /// model's every request: its first asks a fact of the request, or
-    /// none matches the model at this phase. `None` too for a `single`
-    /// binding at `prefill`, `decode` or `encode`. Under a document that
-    /// holds no binding to labels it is one read of a flag.
+    /// Only a labelled binding that takes every request for this model and places at
+    /// `phase` gives a common mask. There is none if the first match needs request facts,
+    /// or for a `single` plan at `prefill`, `decode` or `encode`.
     #[cfg(feature = "in-process")]
     pub(crate) fn labels_for(&self, model: &str, phase: Phase) -> Option<u64> {
         if !self.holds_labels() {
@@ -297,22 +196,14 @@ impl Engine {
         (placed && entry.labels != 0).then_some(entry.labels)
     }
 
-    /// Whether a binding of the document holds its workers to labels.
     #[cfg(feature = "in-process")]
     pub(crate) fn holds_labels(&self) -> bool {
         self.seat_flags & LABELS != 0
     }
 
-    /// Whether a request of `model` can be held to labels at `phase`: the
-    /// binding that takes the model's every request lists one
-    /// ([`Self::entry`]). Where the model's first binding asks a fact of
-    /// the request, it is whether one of the bindings such a request can
-    /// take lists one ([`Self::takers`]). False under a document that
-    /// holds no binding to labels, and for a model no binding names.
-    ///
-    /// A list asks it once for its model. So under a labelled document the
-    /// requests of a model no labelled binding can take are asked no word
-    /// ahead of their decisions, and run as under any other document.
+    /// If the first binding depends on request facts, any labelled binding the model
+    /// can take at this phase suffices. A list checks once for its model so a model
+    /// with no possible labelled binding can skip the lookup ahead of each decision.
     #[cfg(feature = "in-process")]
     pub(crate) fn holds_labels_for(&self, model: &str, phase: Phase) -> bool {
         if !self.holds_labels() {
@@ -327,60 +218,37 @@ impl Engine {
         }
     }
 
-    /// Each mask a binding of the document holds its workers to, once,
-    /// ascending: what a list cuts its places by, once a list
-    /// (`PoolRecords::carrying_among`). None under a document that holds
-    /// no binding to labels. A copy of the list the engine keeps
-    /// ([`Self::hold_to_labels`]).
+    /// Distinct nonzero masks in ascending order. Each list precomputes matching
+    /// places for each mask in this order (`PoolRecords::carrying_among`).
     #[cfg(feature = "in-process")]
     pub(crate) fn label_masks(&self) -> Vec<u64> {
         self.held_masks.clone()
     }
 
-    /// The place of `mask` among the document's masks
-    /// ([`Self::label_masks`]): how many of them stand below it. One
-    /// search of the list the engine keeps, and no list made: a request
-    /// of a list's second model asks it at each call
-    /// ([`Self::labelled_for`]).
+    /// Insertion index in [`Self::label_masks`] without a copy for [`Self::labelled_for`].
     #[cfg(feature = "in-process")]
     pub(crate) fn mask_place(&self, mask: u64) -> usize {
         self.held_masks.partition_point(|&held| held < mask)
     }
 }
 
-/// The binding the labels' road found for the request it decides now: the
-/// calling thread's own word. It names the facts by their address, the
-/// engine by its own, the binding by its place among that engine's, and
-/// the phase its lookup asked at.
-///
-/// No request's facts carry it. The facts are a host's to copy, a stage is
-/// shown them, and a stage may ask an engine again from inside a decision.
-/// A word in the facts would go with the copy, to a request of another
-/// model or to another document's engine. The thread's word stands for one
-/// object alone, and its road takes it back behind the decision
-/// (`Lending`).
+/// A thread-local binding loan matches only the same facts and engine addresses
+/// and the same lookup phase. Storing it in the facts would let a stage copy it,
+/// change the model or call another engine inside a decision, and reuse a stale binding.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy)]
 struct LentBinding {
-    /// The address of the facts the word was stated for. Zero where
-    /// nothing is lent.
+    /// Zero when nothing is lent.
     facts: usize,
-    /// The address of the engine that stated it.
     engine: usize,
-    /// The binding's place among that engine's bindings, or the one past
-    /// the last where no binding takes the facts
-    /// (`Engine::place_of_no_binding`).
+    /// Binding index or one past the last for a miss (`Engine::place_of_no_binding`).
     at: usize,
-    /// The phase the lookup that found the binding asked at: the facts'
-    /// own, or the prefill's for a pair's and an encode request's lookup
-    /// (`Engine::lend_prefill`). A reader takes the word of its own
-    /// lookup's phase alone.
+    /// The lookup phase, which can differ from the request's ([`Engine::lend_prefill`]).
     phase: Phase,
 }
 
 #[cfg(feature = "in-process")]
 impl LentBinding {
-    /// No word: what a thread holds outside every lending.
     const NONE: Self = Self {
         facts: 0,
         engine: 0,
@@ -395,15 +263,11 @@ thread_local! {
     static LENT: std::cell::Cell<LentBinding> = const { std::cell::Cell::new(LentBinding::NONE) };
 }
 
-/// The span of a word the labels' road states ([`Engine::lend_binding`]).
-/// Where it ends, the word that stood before stands again: at the road's
-/// return, and on a panic's way out of it. So no word outlives the
-/// decision it was stated for, and a decision asked from inside another
-/// leaves the outer one its word.
+/// Drop restores the outer decision's loan, including during panic unwinding.
+/// Keep the guard within the decision that borrowed the binding.
 #[cfg(feature = "in-process")]
 #[must_use = "the word stands until this ends"]
 pub(crate) struct Lending {
-    /// The word as this lending found it.
     was: LentBinding,
 }
 
@@ -414,14 +278,8 @@ impl Drop for Lending {
     }
 }
 
-/// A debug build refuses a decision under a binding that holds its workers
-/// to `mask` whose request is not held to places, or is held to a row that
-/// does not meet the mask: its host did not hold it
-/// ([`Engine::hold_to_labels`]). A pair's entry and the decode's ask it of
-/// each side they decide, with that side's rows and constraints
-/// ([`debug_assert_sides_held`]). A side over no row is asked nothing: a
-/// list of no worker is answered as it stands. A release build checks
-/// nothing: the test would ride every decision.
+/// Check the host's place restriction in debug builds only to spare each release decision
+/// the scan. Empty lists already have no candidate. Only places naming rows test the mask.
 #[inline]
 pub(super) fn debug_assert_held(mask: u64, candidates: &[Candidate], cx: &Constraints<'_>) {
     let meets = |&at: &u32| {
@@ -436,10 +294,8 @@ pub(super) fn debug_assert_held(mask: u64, candidates: &[Candidate], cx: &Constr
     );
 }
 
-/// [`debug_assert_held`] of a pair's two sides, each with its rows and its
-/// constraints: the prefills', then the decodes'. One list alone is no
-/// pair. Over a side of no row the pair is answered for no candidate,
-/// whatever the other side's places, so neither side is asked anything.
+/// Check prefill then decode. If either list is empty the pair has no candidate,
+/// so neither side needs [`debug_assert_held`].
 #[inline]
 pub(super) fn debug_assert_sides_held(mask: u64, sides: [(&[Candidate], &Constraints<'_>); 2]) {
     if sides.iter().all(|(rows, _)| !rows.is_empty()) {

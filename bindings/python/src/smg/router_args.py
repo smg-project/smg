@@ -1,23 +1,15 @@
-"""The Python launcher's side of the gateway's command line.
+"""The Python gateway launcher mirrors the Rust CLI's flags, aliases and defaults.
 
-``RouterArgs`` carries the router settings the launcher exposes: three
-positional fields (``worker_urls``, ``host``, ``port``), then every other one
-keyword-only, in alphabetical order (a new field goes at its place in the list,
-never at the tail, so two additions do not touch the same lines). ``add_cli_args``
-is the argparse mapping of those settings, one option per Rust CLI flag with the
-same name, default and second spelling, grouped as the CLI's help headings;
-``from_cli_args`` reads a parsed namespace back into ``RouterArgs`` (with the
-``--router-`` prefixed spellings taking precedence over the backend's when
-the launcher is embedded in a serving command); the ``_parse_*`` helpers
-mirror the Rust parsers of the flags whose values have a shape.
-``tests/test_cli_parity.py`` reads the Rust CLI's flags from its source and
-pins the option set, second spellings included, against them.
+``add_cli_args`` registers the options and ``from_cli_args`` builds ``RouterArgs``.
+In a serving command, ``--router-`` options take precedence over backend flags.
+``tests/test_cli_parity.py`` checks the option set against the Rust source.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import ipaddress
 import logging
 import os
@@ -46,10 +38,7 @@ PREFILL_POLICY_CHOICES = [*COMMON_POLICY_CHOICES, "bucket"]
 ENCODE_POLICY_CHOICES = ["random", "round_robin", "consistent_hashing"]
 # Worker discovery providers --discovery-provider accepts.
 DISCOVERY_PROVIDER_CHOICES = ["kubernetes", "file", "slurm", "consul"]
-# The routing options a policy document replaces: the command line's
-# DOCUMENT_REPLACES (model_gateway/src/cli/mod.rs) under this launcher's
-# names. Beside a document, one that is not at its default is refused by its
-# name.
+# Keep this list in sync with DOCUMENT_REPLACES in model_gateway/src/cli/mod.rs.
 DOCUMENT_REPLACES = (
     "policy",
     "cache_threshold",
@@ -128,6 +117,17 @@ def _positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
     return number
+
+
+def _controller_answer_wait_ms(value: str) -> int:
+    message = f"expected an integer from 1 to 50 milliseconds, got {value!r}"
+    try:
+        wait = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not 1 <= wait <= 50 or not re.fullmatch(r"\+?[0-9]+", value):
+        raise argparse.ArgumentTypeError(message)
+    return wait
 
 
 def _power_of_two_load_metric(value: str) -> str:
@@ -238,12 +238,18 @@ _REDIS_URL_SOURCES = _SecretSources(
 )
 
 
-def _given_twice(sources: _SecretSources) -> ValueError:
+def _prefixed_flag(flag: str, prefix: str) -> str:
+    """``flag`` as the parser that adds ``prefix`` spells it."""
+    return f"--{prefix.replace('_', '-')}{flag.removeprefix('--')}"
+
+
+def _given_twice(sources: _SecretSources, prefix: str = "") -> ValueError:
     """The refusal for a value and a file given for one secret: ranking them
     would honour a stale secret in silence."""
+    flag, file_flag = (_prefixed_flag(name, prefix) for name in (sources.flag, sources.file_flag))
     return ValueError(
-        f"{sources.what} is given twice, by {sources.flag} (or {sources.env}) and by"
-        f" {sources.file_flag} (or {sources.file_env}); give one source"
+        f"{sources.what} is given twice, by {flag} (or {sources.env}) and by"
+        f" {file_flag} (or {sources.file_env}); give one source"
     )
 
 
@@ -261,6 +267,39 @@ def _value_from_environment(
         if value is not None:
             args_dict[name] = value.strip() if strip else value
             return
+
+
+def _file_option(
+    cli_args_dict: dict, prefix: str, disable_arg_fallback: bool, sources: _SecretSources
+) -> str | None:
+    """The path of a secret's file: its prefixed flag, else the backend's
+    unprefixed one (unless the fallback is disabled), else its variable."""
+    name = sources.file_flag.lstrip("-").replace("-", "_")
+    value = cli_args_dict.get(f"{prefix}{name}")
+    if value is None and not disable_arg_fallback:
+        value = cli_args_dict.get(name) or None
+    if value is None:
+        value = os.environ.get(sources.file_env)
+    return value
+
+
+_PRESENTABLE_KEY_RULE = "nonempty printable ASCII with no surrounding spaces"
+
+
+def _presentable_key(key: str) -> bool:
+    """Whether a client can send the key as ``Authorization: Bearer <key>``:
+    a header value is printable ASCII and loses its surrounding spaces, and
+    an empty one carries no key."""
+    return bool(key) and key.isascii() and key.isprintable() and key == key.strip()
+
+
+def _require_presentable_key(key: str, flag: str, env: str) -> str:
+    if not _presentable_key(key):
+        raise ValueError(
+            f"the gateway's API key ({flag} or {env}) is not one a client can send as"
+            f" 'Authorization: Bearer <key>': {_PRESENTABLE_KEY_RULE}"
+        )
+    return key
 
 
 def _read_text(path: str, file_flag: str) -> str:
@@ -344,11 +383,7 @@ class _ExtendAccessLogFields(argparse.Action):
 
 @dataclasses.dataclass
 class RouterArgs:
-    # The three positional fields, in this order. Every other field is keyword-only
-    # (enforced from Python 3.10 on) and the keyword-only fields are kept in
-    # alphabetical order: a new field goes at its place in the list, never at the
-    # tail, so two additions do not touch the same lines (tests/test_arg_parser.py
-    # pins the prefix and the order).
+    # Keep the three positional fields first and the keywords in alphabetical order.
     worker_urls: list[str] = dataclasses.field(default_factory=list)
     host: str = "0.0.0.0"
     port: int = 30000
@@ -367,7 +402,7 @@ class RouterArgs:
     admin_port: int | None = None
     api_key: str | None = None
     # The file the shared API key comes from, when a file is its source: the
-    # binding reads it and the key reload watches it (a key beside it is refused)
+    # binding reads it and the key reload watches it (a key beside it must be the one it holds)
     api_key_file: str | None = None
     # Routing-key assignment; defaults: random (manual policy), delegate (override)
     assignment_mode: str | None = None
@@ -398,6 +433,8 @@ class RouterArgs:
     cb_timeout_duration_secs: int = 60
     cb_window_duration_secs: int = 120
     chat_template: str | None = None
+    # Check the policy_spec file as a start would, say the result, start nothing
+    check_policy_spec: bool = False
     # mTLS for worker communication: the client certificate and key (with ca_cert_paths)
     client_cert_path: str | None = None
     client_key_path: str | None = None
@@ -475,11 +512,9 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
-    # The gateway listener (HOST:PORT) of the Grand Central controller this
-    # gateway is under; it then follows the controller's worker list
+    # Follow the worker list at the controller's gateway listener (HOST:PORT).
     grand_central_address: str | None = None
-    # The PEM file of the root that proves that controller's certificate;
-    # with it the gateway dials its controller under TLS
+    grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
@@ -653,6 +688,8 @@ class RouterArgs:
     prefix_hash_balance_abs_threshold: int = 10
     prefix_hash_load_factor: float = 1.25
     prefix_token_count: int = 256
+    # Print the policy document that the routing settings mean, start nothing
+    print_policy_spec: bool = False
     # Priority-aware admission scheduler
     priority_scheduler_config: str | None = None
     priority_scheduler_default_max_class: str = "default"
@@ -1080,12 +1117,12 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-address",
-            metavar="HOST:PORT",
+            metavar="HOST:PORT[,...]",
             default=RouterArgs.grand_central_address,
             help=(
-                "Put this gateway under a Grand Central controller: the address of the"
-                " controller's gateway listener. The controller supplies the workers. The"
-                " gateway follows its worker list, and registers, discovers and health-checks"
+                "List the Grand Central controller's gateway listeners in the order to try"
+                " them. Separate addresses with commas. The controller supplies the workers."
+                " The gateway follows its worker list, and registers, discovers and health-checks"
                 " no worker of its own and polls no load. The controller decides a request's"
                 " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
                 " them). The gateway's own engine places every other request over that list."
@@ -1096,6 +1133,13 @@ class RouterArgs:
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
                 " refused beside worker URLs, a discovery provider or a mesh."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-answer-wait-ms",
+            type=_controller_answer_wait_ms,
+            metavar="1 to 50",
+            default=RouterArgs.grand_central_answer_wait_ms,
+            help="Milliseconds to wait for each controller reply. A ticket can extend the wait.",
         )
         routing_group.add_argument(
             f"--{prefix}grand-central-ca-cert-path",
@@ -1125,6 +1169,28 @@ class RouterArgs:
                 " with them, unless the document switches its overload block off."
             ),
         )
+        if not use_router_prefix:
+            # The two switches answer and exit, under the Rust CLI's names. The
+            # serving command starts engine workers first, so it takes neither.
+            routing_group.add_argument(
+                "--print-policy-spec",
+                action="store_true",
+                default=RouterArgs.print_policy_spec,
+                help=(
+                    "Print the policy document that the routing options mean, then exit."
+                    " Nothing is started and no secret is read. Refused beside"
+                    " --policy-spec and --check-policy-spec."
+                ),
+            )
+            routing_group.add_argument(
+                "--check-policy-spec",
+                action="store_true",
+                default=RouterArgs.check_policy_spec,
+                help=(
+                    "Check --policy-spec as startup would. On success, list each profile's"
+                    " stages and built-in picker settings. Exit without starting the gateway."
+                ),
+            )
         routing_group.add_argument(
             f"--{prefix}encode-policy",
             type=str,
@@ -2309,7 +2375,9 @@ class RouterArgs:
             action="extend",
             default=None,
             help=(
-                "Label selector for router pod discovery in HA mesh mode (format: key1=value1 key2=value2)"
+                "Label selector for router pod discovery in HA mesh mode and, with Kubernetes"
+                " discovery, for the count of gateways that divides an admission of `share: auto`"
+                " (format: key1=value1 key2=value2)"
             ),
         )
         k8s_group.add_argument(
@@ -3543,6 +3611,59 @@ class RouterArgs:
         )
 
     @classmethod
+    def shared_api_key(
+        cls, args: argparse.Namespace, use_router_prefix: bool = False
+    ) -> tuple[str | None, str | None]:
+        """The gateway's shared key and its key file's path, at most one set.
+
+        The gateway's own sources come first: its flag, else ``SMG_API_KEY``,
+        else its key file; a value beside a file is refused. With none, the
+        backend's ``--api-key`` (the worker's) lends its first key a client
+        can present, unless the fallback is disabled. A key that resolves as
+        a value is one a client can present, whatever its source, or it is
+        refused, as is a worker ``--api-key`` with no such key. The file is
+        not read here: the binding reads it, at start and on each rotation.
+        """
+        prefix = "router_" if use_router_prefix else ""
+        cli_args_dict = vars(args)
+        disable_arg_fallback = bool(cli_args_dict.get(f"{prefix}disable_arg_fallback", False))
+        key = cli_args_dict.get(f"{prefix}api_key")
+        if key is None and (env_key := os.environ.get(_API_KEY_SOURCES.env)) is not None:
+            key = env_key.strip()
+        key_file = _file_option(cli_args_dict, prefix, disable_arg_fallback, _API_KEY_SOURCES)
+        if key_file is not None:
+            if key is not None:
+                raise _given_twice(_API_KEY_SOURCES, prefix)
+            return None, key_file
+        if key is not None:
+            flag = _prefixed_flag(_API_KEY_SOURCES.flag, prefix)
+            return _require_presentable_key(key, flag, _API_KEY_SOURCES.env), None
+        if disable_arg_fallback:
+            return None, None
+        worker_keys = cli_args_dict.get("api_key")
+        if isinstance(worker_keys, str):
+            worker_keys = [worker_keys]
+        worker_keys = [worker_key for worker_key in worker_keys or [] if worker_key]
+        key = next(filter(_presentable_key, worker_keys), None)
+        if worker_keys and key is None:
+            raise ValueError(
+                "--api-key gives no key a client can send as 'Authorization: Bearer <key>'"
+                f" ({_PRESENTABLE_KEY_RULE}); give the workers one (HTTP workers are sent the"
+                " gateway's key), or give the gateway its own with --router-api-key or SMG_API_KEY"
+            )
+        return key, None
+
+    @staticmethod
+    def read_api_key_file(path: str, use_router_prefix: bool = False) -> str:
+        """The gateway's key from its key file, read as the binding reads it and
+        refused as a key given as a value is, for a launcher that checks the
+        key the gateway starts with."""
+        prefix = "router_" if use_router_prefix else ""
+        flag = _prefixed_flag(_API_KEY_SOURCES.file_flag, prefix)
+        key = _read_secret_file(path, flag)
+        return _require_presentable_key(key, flag, _API_KEY_SOURCES.file_env)
+
+    @classmethod
     def from_cli_args(cls, args: argparse.Namespace, use_router_prefix: bool = False) -> RouterArgs:
         """
         Create RouterArgs instance from parsed command line arguments.
@@ -3557,6 +3678,8 @@ class RouterArgs:
         disable_arg_fallback = bool(cli_args_dict.get(f"{prefix}disable_arg_fallback", False))
 
         for attr in dataclasses.fields(cls):
+            if attr.name == "api_key":
+                continue  # resolved below, by shared_api_key
             # Auto strip prefix from args.
             # Prefer the prefixed version (e.g. --router-model-path) when
             # explicitly set, but fall back to the unprefixed version
@@ -3577,6 +3700,18 @@ class RouterArgs:
                     use_router_prefix
                     and attr.name in {"tool_call_parser", "reasoning_parser"}
                     and value not in get_available_tool_call_parsers()
+                ):
+                    continue
+                # The gateway reads its chat template from a file; a backend may
+                # also take a builtin name or inline Jinja. HTTP workers render
+                # prompts themselves, so such a value stays with the worker.
+                # Where the gateway renders (gRPC, ZMQ) it is kept, and config
+                # validation reports a value that is not a file.
+                if (
+                    use_router_prefix
+                    and attr.name == "chat_template"
+                    and cli_args_dict.get("connection_mode") == "http"
+                    and not os.path.isfile(value)
                 ):
                     continue
                 args_dict[attr.name] = value
@@ -3636,6 +3771,23 @@ class RouterArgs:
             cli_args_dict.get(f"{prefix}jwt_role_mapping", [])
         )
 
+        if args_dict.get("print_policy_spec"):
+            # The print reads the routing part of the line and no secret, as
+            # the Rust CLI's print does: no flag of one, no environment and no
+            # file. What the loop above copied of a secret is taken out again.
+            for sources in (
+                _API_KEY_SOURCES,
+                _TENANT_API_KEYS_SOURCES,
+                _CONTROL_PLANE_API_KEYS_SOURCES,
+                _POSTGRES_DB_URL_SOURCES,
+                _REDIS_URL_SOURCES,
+            ):
+                for flag in (sources.flag, sources.file_flag):
+                    args_dict.pop(flag.lstrip("-").replace("-", "_"), None)
+            # The history store is no part of routing, and its URL was taken out.
+            args_dict.pop("history_backend", None)
+            return cls(**args_dict)
+
         # The secrets the environment or a file may give in a flag's place:
         # the shared key, the per-tenant keys and the store URLs. They are
         # resolved here, not as parser defaults, since the launcher's --help
@@ -3643,28 +3795,15 @@ class RouterArgs:
         # either together with a file is refused rather than ranked, as the
         # Rust CLI refuses it. A store URL file is read for the selected
         # history backend alone, as its flag is.
-        def file_option(sources: _SecretSources) -> str | None:
-            name = sources.file_flag.lstrip("-").replace("-", "_")
-            value = cli_args_dict.get(f"{prefix}{name}")
-            if value is None and not disable_arg_fallback:
-                value = cli_args_dict.get(name) or None
-            if value is None:
-                value = os.environ.get(sources.file_env)
-            return value
+        file_option = functools.partial(_file_option, cli_args_dict, prefix, disable_arg_fallback)
 
         if args_dict.get("oracle_password") is None:
             # Not a parser default either: --help would print it.
             _value_from_environment(args_dict, "oracle_password", "ATP_PASSWORD")
 
-        if args_dict.get("api_key") is None:
-            _value_from_environment(args_dict, "api_key", _API_KEY_SOURCES.env, strip=True)
-        # A key file is the binding's to read: its path goes alone, and a key
-        # given beside it is refused here, by the flags' names.
-        api_key_file = file_option(_API_KEY_SOURCES)
-        if api_key_file is not None:
-            if args_dict.get("api_key") is not None:
-                raise _given_twice(_API_KEY_SOURCES)
-            args_dict["api_key_file"] = api_key_file
+        args_dict["api_key"], args_dict["api_key_file"] = cls.shared_api_key(
+            args, use_router_prefix
+        )
 
         backend = args_dict.get("history_backend", cls.history_backend)
         for name, sources, older_env in (
@@ -3677,8 +3816,8 @@ class RouterArgs:
             if url_file is None or backend != sources.backend:
                 continue
             if args_dict.get(name) is not None:
-                raise _given_twice(sources)
-            args_dict[name] = _read_secret_file(url_file, sources.file_flag)
+                raise _given_twice(sources, prefix)
+            args_dict[name] = _read_secret_file(url_file, _prefixed_flag(sources.file_flag, prefix))
 
         # Parse per-tenant data-plane API keys: the flag's entries, else the
         # environment's (split at ',' and at line ends); a file's path goes
@@ -3689,7 +3828,7 @@ class RouterArgs:
         tenant_file = file_option(_TENANT_API_KEYS_SOURCES)
         if tenant_file is not None:
             if tenant_entries:
-                raise _given_twice(_TENANT_API_KEYS_SOURCES)
+                raise _given_twice(_TENANT_API_KEYS_SOURCES, prefix)
             args_dict["tenant_api_keys_file"] = tenant_file
         args_dict["tenant_api_keys"] = cls._parse_tenant_api_keys(tenant_entries)
 
@@ -3701,7 +3840,7 @@ class RouterArgs:
         control_plane_file = file_option(_CONTROL_PLANE_API_KEYS_SOURCES)
         if control_plane_file is not None:
             if control_plane_entries:
-                raise _given_twice(_CONTROL_PLANE_API_KEYS_SOURCES)
+                raise _given_twice(_CONTROL_PLANE_API_KEYS_SOURCES, prefix)
             args_dict["control_plane_api_keys_file"] = control_plane_file
         args_dict["control_plane_api_keys"] = cls._parse_control_plane_api_keys(
             control_plane_entries

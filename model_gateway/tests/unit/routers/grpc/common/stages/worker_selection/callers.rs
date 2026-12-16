@@ -1,13 +1,5 @@
-//! The cases of a request's caller stated to Grand Central by the regular
-//! selection: a first selection off the request's input, and a retry off
-//! the meta and the headers the build kept. The spec in force gives one
-//! tenant a profile of its own, and the bands over `default` another.
-//!
-//! The last three cases hold shapes a binding of one profile takes: a hash
-//! ring by the routing key beside a match, two ring profiles of one rule
-//! beside a match, and a limit beside the binding's labels. Each spec is
-//! checked by the gateway's own check over its own table, and requests are
-//! placed under it.
+//! When a binding matches by caller, regular selection uses the request's input. After the
+//! build drops the body, retries use the retained tenant and headers under the current spec.
 
 use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
@@ -36,8 +28,6 @@ use crate::{
 
 const MODEL: &str = "test-model";
 
-/// A regular stage over two workers of [`MODEL`], with the registry a
-/// request's context is made over.
 fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     for url in ["grpc://127.0.0.1:8841", "grpc://127.0.0.1:8842"] {
@@ -53,9 +43,8 @@ fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (regular_stage(Arc::clone(&registry)), registry)
 }
 
-/// [`workers_stage`] whose requests Grand Central decides under the spec
-/// of [`callers_engine_on`], or of [`leasing_callers_engine_on`] where
-/// `leased`. With it, what the spec's profiles said.
+/// Only the leased spec requires events for each request it decides. In that case the first
+/// answer keeps the engine's side.
 fn stage(leased: bool) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let (stage, registry) = workers_stage();
     let said = if leased {
@@ -70,15 +59,11 @@ fn caller(tenant: &str) -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new(tenant))
 }
 
-/// What the profiles said since the last read.
 fn said_since(said: &Said) -> Vec<&'static str> {
     std::mem::take(&mut *said.lock().expect("the profiles said"))
 }
 
-/// A first selection states the request's caller off its input: the
-/// tenant's own profile takes the requests of its tenant and no other's,
-/// and the bands' profile another tenant's request in a band over
-/// `default`. A request whose input holds no meta states no caller.
+/// The tenant match wins. Other requests above `default` match `high` even without tenant metadata.
 #[tokio::test]
 async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = stage(false);
@@ -87,7 +72,8 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
         (Some(OWN_TENANT), Some("interactive"), "own"),
         (Some("auth:other"), None, "rest"),
         (Some("auth:other"), Some("interactive"), "high"),
-        (None, Some("interactive"), "rest"),
+        (None, Some("interactive"), "high"),
+        (None, None, "rest"),
     ] {
         let mut ctx = prepared_ctx(Arc::clone(&registry), None);
         ctx.input.tenant_request_meta = tenant.map(caller);
@@ -97,12 +83,6 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// One request of each binding, selected and then retried twice, under a
-/// spec whose stages take a lease's words where `leased`. A retry holds
-/// the request no more. It states the caller again off the meta and the
-/// headers the build kept, so the binding its caller names decides each
-/// retry as it decided the first attempt. The first answer keeps the
-/// engine's side where `leased`, and none where not.
 async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
     let (stage, registry, said) = stage(leased);
     let plan = retained_plan(&[1, 2, 3]);
@@ -128,26 +108,17 @@ async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
     }
 }
 
-/// A retry is decided by the binding its caller names, where the engine
-/// is owed nothing of the request.
 #[tokio::test]
 async fn a_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(false).await;
 }
 
-/// The same where the engine is owed the request's events and the answer
-/// keeps the engine's side of the request.
 #[tokio::test]
 async fn a_leased_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(true).await;
 }
 
-/// A spec pushed between a request's two attempts decides the retry by
-/// the request's caller. The spec before it matched by no caller, so the
-/// first attempt stated none and read none. The retry states the caller
-/// under the spec then in force: the tenant's own profile takes its
-/// request, and the bands' profile another tenant's in a band over
-/// `default`.
+/// The first attempt neither reads nor states the caller. The pushed spec needs it on retry.
 #[tokio::test]
 async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry) = workers_stage();
@@ -180,11 +151,7 @@ async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names
     }
 }
 
-/// [`workers_stage`] under a spec whose long prompts are placed on a hash
-/// ring by the routing key. A prompt of eight token ids or more goes by the
-/// profile `ring`. Every other request takes the workers in turn.
-/// The view reads `x-talk` and then `x-chat`. The gateway checks the spec
-/// over its own table (`RouterConfig::hosted_policy`).
+/// The ring reads `x-talk` before `x-chat`. Below eight tokens, placement ignores the key.
 fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -199,8 +166,7 @@ fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     )
 }
 
-/// [`workers_stage`] under the spec of `text`, checked as a gateway checks
-/// the one it hosts, over the gateway's own table.
+/// Validate against the gateway's own stage table, as at startup.
 fn hosting(text: &str) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let (stage, registry) = workers_stage();
     let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
@@ -217,8 +183,6 @@ fn hosting(text: &str) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// The worker one request of `tokens` token ids is placed on, where it
-/// carries `key` under the header `name`.
 async fn placed_on(
     (stage, registry): &(WorkerSelectionStage, Arc<WorkerRegistry>),
     tokens: usize,
@@ -240,10 +204,6 @@ async fn placed_on(
     }
 }
 
-/// A long prompt's routing key keeps one worker on the ring the gateway
-/// lends: each turn of one key is placed on the worker its first turn took,
-/// and eight keys go to both workers. A short prompt takes the workers in
-/// turn, whatever its key says.
 #[tokio::test]
 async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
     let ring = ring_stage();
@@ -265,12 +225,7 @@ async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
     assert_ne!(first, second, "a short prompt takes the workers in turn");
 }
 
-/// [`hosting`] a spec that names two hash ring profiles of one rule for the
-/// model's requests. A prompt of eight token ids or more goes by `long`,
-/// and every other request by `short`. Both read the ring by the routing
-/// key, and the view keys a request by the header `x-talk`. The check
-/// takes a second ring profile beside a match where one model's requests
-/// read the ring alike.
+/// The gateway accepts two ring profiles here when both use the same rule for this model.
 fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     hosting(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -284,10 +239,6 @@ fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     )
 }
 
-/// Two ring profiles of one rule place one model's requests alike on the
-/// ring the gateway lends. A key's long prompt and its short prompt are
-/// decided by two profiles, and each goes to the worker the key's first
-/// turn took. Eight keys go to both workers.
 #[tokio::test]
 async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles() {
     let rings = two_rings_stage();
@@ -305,14 +256,9 @@ async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles()
     assert_eq!(owners.len(), 2, "eight keys go to both workers");
 }
 
-/// The worker of [`workers_stage`] that carries the label `tier=gold` in
-/// the case below.
 const GOLD: &str = "grpc://127.0.0.1:8842";
 
-/// [`hosting`] a spec whose one binding lists the label `tier=gold` and
-/// stands under a rate limit: its admission passes two requests a minute, in
-/// `enforce`, and states no load limit. The worker at [`GOLD`] carries the
-/// label, and the profile takes its workers in turn.
+/// The labelled binding has a rate limit but no load limit.
 fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
@@ -330,12 +276,7 @@ fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (stage, registry)
 }
 
-/// A limit stands beside a binding's labels, through the stage. The
-/// binding holds its requests to the worker that carries the label, and
-/// its admission passes two requests a minute. Two requests are each
-/// placed on the labelled worker, though the other is as free. A third is
-/// over the budget: the stage answers it the limit's 429 with a
-/// `Retry-After`, and no worker.
+/// Both workers are free, so only the label restricts placement to `GOLD`.
 #[tokio::test]
 async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one() {
     let limited = gold_limited_stage();

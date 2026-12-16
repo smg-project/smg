@@ -1,8 +1,5 @@
-//! The cases of a request that names its profile under a document one of
-//! whose bindings matches by the request's estimated uncached tokens
-//! ([`InProcess::place_overriding`]). The lookup of the binding whose word
-//! counts takes the call's one estimate, and the placing behind the name
-//! states its count.
+//! `InProcess::place_overriding` reuses the binding lookup's uncached-token estimate
+//! for placement. Recomputing after a cache event could switch to the locked binding.
 
 use std::cell::Cell;
 
@@ -11,32 +8,21 @@ use super::{
     *,
 };
 
-/// The word of a binding that lets a request name its profile.
 const ALLOWED: &str = r#","override":"allowed""#;
 
-/// The stages of `cold` and of `turns` in the document of most cases
-/// here: a scorer by load, and a rotation.
 const STOCK: [&str; 2] = [
     r#""filter":["healthy","not-tried"],"score":["least-requests"],"pick":"best""#,
     r#""filter":["healthy"],"pick":"round-robin""#,
 ];
 
-/// The stages of the plain hash ring: the one profile under which a
-/// request reads the target header.
+/// Only the plain hash ring reads the target header here.
 const RING: &str = r#""filter":["healthy"],"score":["consistent-hash"],"pick":"best""#;
 
-/// Requests of 512 estimated uncached tokens or more under `cold`, every
-/// other request under `warm`, each binding with the words `cold` and
-/// `warm` add to it, and `turns`, a profile no binding names. The view
-/// shows one header, which no binding reads. Every decision is kept as a
-/// sample. The engine is that of a host of the placing calls that hands a
-/// request's name, over an index of cache events its host hands.
 fn named_by_estimate(cold: &str, warm: &str, key: &str) -> (&'static InProcess, Arc<ChainIndex>) {
     named_over(STOCK, [cold, warm], key)
 }
 
-/// [`named_by_estimate`] over a document whose profiles `cold` and `turns`
-/// hold the stages `first` and `named` write.
+/// `cold` and `warm` extend the bindings. No binding names `turns`, and neither matches `x-tier`.
 fn named_over(
     [first, named]: [&str; 2],
     [cold, warm]: [&str; 2],
@@ -65,10 +51,6 @@ fn named_over(
     (hosted(engine), index)
 }
 
-/// What decided a request of the prompt `tokens` that names `turns` and is
-/// kept under `id`: the label of the profile, and the binding its kept
-/// record names. `headers` are the request's own, where the case hands
-/// some.
 fn named(
     engine: &'static InProcess,
     members: &PublishedList,
@@ -88,14 +70,7 @@ fn named(
     (profile, record.expect("the decision is kept").binding)
 }
 
-/// A request that names its profile is decided under the binding its
-/// estimated uncached tokens name, and that binding says whether the name
-/// counts. Where the binding of cold prompts lets a request name its
-/// profile and the other is locked, a prompt no worker holds is decided by
-/// the profile it names, under the first binding. A prompt under the
-/// bound, and one a worker's events store whole, are the locked binding's,
-/// whatever they name. Where the two words stand the other way round, the
-/// cold prompt's name counts for nothing and the other two take theirs.
+/// A binding defaults to `locked`, so it ignores a request's profile name.
 #[test]
 fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
     let long: Vec<u32> = (0..1_600).collect();
@@ -116,19 +91,7 @@ fn a_named_request_is_decided_under_the_binding_its_estimate_names() {
     }
 }
 
-/// One estimate stands for a named request's call. The lookup of the
-/// binding whose word counts takes it, and the placing behind the name
-/// states its count and takes none of its own. Here a worker's events
-/// store the prompt between the two, at the second read of the request's
-/// headers. The lookup found the first binding, which lets a request name
-/// its profile, and the request is decided by the profile it names, under
-/// that binding. A placing that took an estimate of its own would read the
-/// prompt as held and decide under the locked binding. The next call of
-/// the same prompt is the locked binding's, by both.
-///
-/// The worker whose events store the prompt holds another prompt from the
-/// start, so the list's table speaks for it at its first read: a table
-/// stands for its second.
+/// Preload another prompt so the holder appears in the list's table on both reads.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call() {
     let (engine, index) = named_by_estimate(ALLOWED, "", "");
@@ -157,34 +120,19 @@ fn one_estimate_stands_for_a_named_requests_call() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A request's headers that carry none, and that have a worker's cache
-/// events store a prompt at the second read of the target header: behind
-/// the lookup of a name's binding, which reads that header once, and ahead
-/// of the placing.
+/// The lookup reads `TARGET` once. The second read stores the prompt before placement.
 struct StoresAtItsSecondNumber<'a>(StoresAtItsSecondRead<'a>);
 
 impl HeaderRead for StoresAtItsSecondNumber<'_> {
     fn header(&self, name: &str) -> Option<&[u8]> {
         if name == TARGET {
-            self.0.header(name)
-        } else {
-            None
+            self.0.read();
         }
+        None
     }
 }
 
-/// One estimate stands for a named request's call under a document that
-/// names a target source too. Here the view names one, and the request
-/// carries no number. A request reads the target header under the plain
-/// hash ring alone, so the first binding's profile and the profile the
-/// request names are that ring. The lookup of the binding whose word
-/// counts reads the target header once and takes the estimate. A worker's
-/// events store the prompt at the second read of that header, ahead of
-/// the placing. The lookup found the first binding, and the request is
-/// decided by the profile it names under that binding: the placing states
-/// the lookup's count. A placing that took an estimate of its own would
-/// read the prompt as held and decide under the locked binding, as the
-/// next call does.
+/// Both the cold and named profiles use the plain ring so both reads occur even without a number.
 #[test]
 fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
     let (engine, index) = named_over([RING; 2], [ALLOWED, ""], NUMBERED);
@@ -213,10 +161,7 @@ fn one_estimate_stands_for_a_named_requests_call_beside_a_target_source() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A target header leaves the estimate in force under a profile with no
-/// ring. A worker holds the prompt whole. With or without the header the
-/// estimate finds the locked warm binding. Its rotation places the
-/// request even when the number is past the list.
+/// Even an out-of-range target leaves the locked, non-ring `warm` rotation in force.
 #[test]
 fn a_named_request_with_the_target_header_follows_its_estimated_binding() {
     let (engine, index) = named_by_estimate(ALLOWED, "", NUMBERED);
@@ -247,15 +192,7 @@ fn a_named_request_with_the_target_header_follows_its_estimated_binding() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A named request whose binding its estimate found is cut to its
-/// tenant's highest band, as every placed request is. Here the binding of
-/// cold prompts lets a request name its profile and names an admission in
-/// `enforce`, which holds every band under zero and has room for one send.
-/// The section `tenants` holds `acme` to such a band. A request of `acme`
-/// states a band over zero and names its profile. The first takes the
-/// room and the second is held: the admission judged each in the band it
-/// was cut to. Left in the band it stated, neither would be judged. The
-/// engine counts each once, at that first decision.
+/// Without the tenant cap, both requests would bypass admission at their stated priority.
 #[test]
 fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -264,7 +201,7 @@ fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
           "warm":{"filter":["healthy"],"pick":"round-robin"},
           "turns":{"filter":["healthy"],"pick":"round-robin"}},
         "admissions":{"batch":{
-          "load_limits":[{"used":{"sent.requests":1},"capacity_per_worker":1}],
+          "load_limits":{"single":[{"limit":1,"metrics":[{"name":"sent.requests"}]}]},
           "scheduler":{"mode":"enforce","retry_after_s":{"min":1,"max":2},
             "queues":[{"priority":-1,"size":8,"timeout_ms":1000}]}}},
         "tenants":{"acme":{"max_priority":-100}},
@@ -277,7 +214,6 @@ fn a_named_request_its_estimate_placed_is_cut_to_its_tenants_band() {
         .asking_by_placing_calls()
         .naming_profiles()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));

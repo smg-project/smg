@@ -59,7 +59,7 @@ fn the_filters_read_their_bits() {
     assert!(NotOverloaded.keep(&facts, &c, &lifted));
     assert!(!HasCapacity.keep(&facts, &c, &cx));
     c.has_capacity = true;
-    assert!(HasCapacity.keep(&facts, &c, &cx));
+    assert!(HasCapacity.keep(&facts, &c, &lifted));
     assert!(!HasRoom.keep(&facts, &c, &cx));
     c.has_room = true;
     assert!(HasRoom.keep(&facts, &c, &cx));
@@ -85,6 +85,28 @@ fn the_filters_read_their_bits() {
     kept.push(0);
     NotTried.retain(&retry, &pool, &cx, &mut kept);
     assert!(kept.is_empty());
+}
+
+#[test]
+fn the_fast_capacity_test_agrees_with_the_full_pass() {
+    let facts = RequestFacts::default();
+    let filters = filters_of(1 | 4);
+    let tests = RowTests::of(&filters).expect("healthy and has-capacity");
+    let mut row = candidate(0, 0);
+    row.health.overloaded = true;
+    for (slot, lifted, kept) in [
+        (true, false, false),
+        (true, true, true),
+        (false, true, false),
+    ] {
+        row.has_capacity = slot;
+        let cx = Constraints {
+            overload_lifted: lifted,
+            ..Constraints::default()
+        };
+        assert_eq!(tests.keeps(&facts, &row, &cx), kept);
+        assert_eq!(filters.iter().all(|f| f.keep(&facts, &row, &cx)), kept);
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-shows: Without shed_when_all_vetoed, a request that finds every worker overloaded is still served, by the worker with the fewest requests in flight.
+shows: When every worker is overloaded, the live profile still takes turns while its shadow refuses all four requests.
 
 workers:
   # A slow engine: its open request of 64 tokens, at 3 s a step, outlasts the cell's 120 s limit.
@@ -25,18 +25,29 @@ script:
   - send: { as: over, count: 4 }
 
 expect:
-  # The fallback picks by the requests in flight: `a` holds one, `b` none.
-  # Round robin with no veto would send two of the four to `a`.
+  # The profile's round robin turns through both workers, though `a`
+  # holds one request and `b` none: the fewest in flight would send all
+  # four to `b`.
   - answers:
       of: over
       status: 200
-      worker: { b: 4 }
-  - received: { a: 1, b: 4 }
+      worker: { a: 2, b: 2 }
+  - received: { a: 3, b: 2 }
   - metric:
       name: smg_worker_selection_total
       is: 5
-  # #11648: under a spec, smg_worker_overload_fallback_total stays 0. Once
-  # fixed, expect it at 4 here.
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 4
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-outcome }
+      is: 4
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0
   # An open request turns the retries off: the gateway streams the bodies unread.
   - metric:
       name: smg_router_request_body_path_total

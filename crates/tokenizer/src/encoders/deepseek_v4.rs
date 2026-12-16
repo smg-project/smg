@@ -31,27 +31,36 @@ use super::{
     RendererProfile,
 };
 use crate::{
-    chat_template::{ThinkingKeyName, ThinkingToggle},
+    chat_template::{ChatTemplateContentFormat, ThinkingKeyName, ThinkingToggle},
     traits::RendererCapabilities,
 };
 
-/// Native effort names the engine's copy of the encoder accepts (the keys of
-/// its effort table).
-const NATIVE_EFFORT_VALUES: &[&str] = &["low", "high", "max"];
+/// The effort names the renderer takes as levels, as DeepSeek's API reads
+/// them: the encoder's own `low`, `high` and `max` (the keys of its effort
+/// table), and the names the API accepts for compatibility, `minimal` as
+/// `low`, `medium` and `xhigh` as `high`
+/// (<https://api-docs.deepseek.com/api/create-chat-completion/>) and `ultra`
+/// as `max` (the API's list of accepted values names it; its prompt is
+/// `max`'s).
+const NATIVE_EFFORT_VALUES: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// What this renderer answers around a render (see [`RendererProfile`]).
 pub(crate) const PROFILE: RendererProfile = RendererProfile {
-    // No opinion on content parts: the (usually absent) template's format.
-    content_format: None,
+    // One string per message: the encoder reads a message's content as text
+    // and has no reading of a part list (V4.1's flattens one itself), so the
+    // gateway joins a message's text parts before the render, whatever
+    // format a chat template the checkpoint ships would take.
+    content_format: Some(ChatTemplateContentFormat::String),
     // Thinking defaults ON like the engine's own server: `thinking: false`,
     // its `enable_thinking` alias or `reasoning_effort: "none"` turns it off.
     thinking_toggle: ThinkingToggle::DefaultOn,
     thinking_key_name: Some(ThinkingKeyName::Thinking),
     native_effort_values: NATIVE_EFFORT_VALUES,
-    // `reasoning_effort` is read as the engine's own server reads it:
-    // `"none"` is chat mode, every other value (`"minimal"` included, which
-    // the engine maps to the low effort) keeps thinking on. Declaring the
-    // off word keeps the gateway's parser arming on that rule.
+    // `reasoning_effort` is read as DeepSeek's API reads it: `"none"` is chat
+    // mode, every level (`"minimal"` included, which the API maps to `low`)
+    // keeps thinking on. Declaring the off word keeps the gateway's parser
+    // arming on that rule.
     native_effort_off_values: &["none"],
     // `<｜Assistant｜><think>` ends the prompt when thinking is on.
     think_in_prefill: true,
@@ -540,7 +549,10 @@ mod tests {
                 "effort {effort:?} outside thinking mode"
             );
         }
-        assert_eq!(PROFILE.native_effort_values, &["low", "high", "max"]);
+        assert_eq!(
+            PROFILE.native_effort_values,
+            &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        );
     }
 
     #[test]

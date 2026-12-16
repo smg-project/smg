@@ -1,22 +1,19 @@
-//! The matrix of a run: every cell at every pool size on each side, the sides
-//! interleaved; the arithmetic that turns two run lengths into what one decision costs;
-//! the run's files.
-//!
-//! A cell at one pool size is two plain runs of two lengths, whose lines say the
-//! allocation calls and the time and whose memory is read from outside. Where
-//! instructions are counted it is two counted runs more, of the same lengths. What one
-//! decision costs in instructions and in allocation calls is the difference of the two
-//! runs over the difference of their lengths, so the setup and the untimed first
-//! decisions, which both runs hold, are in neither. The time is the long run's own mean
-//! over its timed decisions, and the memory is the long run's whole process.
+//! Each cell at a pool size has two plain runs for allocations, time and memory.
+//! When counting instructions, two separate runs use `perf stat` or Valgrind.
+//! See [`lengths_of`] for the lengths of each pair and [`per_decision`] for the metrics.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex,
+    },
+    thread,
 };
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use gateway_perf::{
     cells::{Results, SideResults},
     hms, loadavg,
@@ -27,34 +24,38 @@ use gateway_perf::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    bars::{Bar, Bars},
     programs::{lock, Side},
-    report,
-    run::{self, Memory, Ran},
-    table::{distinct, Cell, Program},
+    report::{self, FailingMetrics},
+    run::{self, Counter, Memory, Ran},
+    table::{distinct, Cell, Plan, Table},
 };
 
-/// What a run is asked.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The run's folder.
     pub out: PathBuf,
     pub base: Side,
     pub head: Side,
-    /// The cells asked by name: none asks for every cell.
+    /// An empty list selects the pull-request set. See [`Table::plan`] for controls.
     pub cells: Vec<String>,
-    /// The pool sizes: none asks for the head's table's.
+    /// Defaults to the head table's pool sizes.
     pub sizes: Vec<u32>,
-    /// Interleaved repeats a side.
+    /// Interleaved repeats per side.
     pub repeats: usize,
-    /// Whether instructions are counted.
-    pub counters: bool,
-    /// Why, in a sentence.
+    pub counters: Option<Counter>,
+    /// The reason for the counter choice, in one sentence.
     pub counters_note: String,
-    /// Two run lengths in the place of the table's: a cell that states its own keeps
-    /// them.
+    /// Replaces the table's plain run lengths. See [`lengths_of`] for cell overrides.
     pub counts: Option<[u64; 2]>,
-    /// The cpu list every run is pinned to.
+    /// Replaces the plain lengths for counted runs, with the same cell overrides.
+    pub counted_counts: Option<[u64; 2]>,
+    /// When counting instructions, count the first N repeats per side. Unset means all.
+    pub counted_repeats: Option<usize>,
+    /// Concurrent counts alongside plain runs. If unset, run counts alone in each cell's turn.
+    pub counted_jobs: Option<usize>,
+    /// CPU list for pinning all runs, if set.
     pub cores: Option<String>,
+    pub failing: FailingMetrics,
 }
 
 impl Settings {
@@ -66,25 +67,35 @@ impl Settings {
         }
     }
 
-    /// The run in a sentence, for a table's setup.
+    /// Record both commit labels so reports need no access to the build folders.
     pub fn setup_text(&self) -> String {
-        let counted = if self.counters {
-            "user instructions by perf stat"
-        } else {
-            "instructions not counted"
-        };
+        let counted = self
+            .counters
+            .map_or("instructions not counted", Counter::text);
+        let mut counted = counted.to_string();
+        if let (Some(_), Some([short, long])) = (self.counters, self.counted_counts) {
+            counted.push_str(&format!(" by run lengths {short} and {long}"));
+        }
+        match (self.counters, self.counted_repeats) {
+            (Some(_), Some(1)) => counted.push_str(" in the first repeat a side"),
+            (Some(_), Some(repeats)) => {
+                counted.push_str(&format!(" in the first {repeats} repeats a side"));
+            }
+            _ => {}
+        }
         let pinned = self
             .cores
             .as_ref()
             .map_or_else(String::new, |cores| format!(", pinned to cpus {cores}"));
         format!(
-            "one process a run, two run lengths a cell, {counted}{pinned}, {r}+{r} interleaved repeats",
+            "base {}, head {}, one process a run, two run lengths a cell, {counted}{pinned}, {r}+{r} interleaved repeats",
+            self.base.commit_text(),
+            self.head.commit_text(),
             r = self.repeats
         )
     }
 }
 
-/// The runs of a cell at one pool size, as their numbers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Counted {
     /// The two run lengths, the shorter first.
@@ -95,22 +106,28 @@ pub struct Counted {
     pub nanos: Option<f64>,
     /// Each plain run's memory.
     pub memory: [Memory; 2],
-    /// The instructions of the two counted runs.
-    pub instructions: Option<[f64; 2]>,
+    pub instructions: Option<Executed>,
 }
 
-/// A figure as the files keep it: to six decimals, finer than any word a run prints, so
-/// the gate and a difference beside a control read what the runs said. A zero stays a
-/// plain zero.
+/// The counted runs of a cell at one pool size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Executed {
+    pub counter: Counter,
+    /// Their two run lengths, the shorter first.
+    pub counts: [u64; 2],
+    pub instructions: [f64; 2],
+}
+
+/// Six decimals preserve the printed precision for gates and control differences.
+/// Adding zero normalizes negative zero.
 fn kept(value: f64) -> f64 {
     (value * 1e6).round() / 1e6 + 0.0
 }
 
-/// What one decision of a cell costs, by metric. The instructions and the allocation
-/// calls are differences of the two runs over the difference of their lengths, and the
-/// growth is the difference of the two runs' largest anonymous sets, for 10,000
-/// decisions: none of the three stands where the second run is no longer than the
-/// first. The memory is the long run's, and the time the long run's own word.
+/// Divide the change in totals by the extra decisions in each pair. Shared setup and
+/// untimed first decisions cancel for instructions and allocation calls. Scale the change
+/// in peak anonymous memory to 10,000 decisions. Omit each difference unless the second
+/// run of its pair is longer. Time and absolute memory come from the long plain run.
 pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
     let mut values = BTreeMap::new();
     let mut put = |metric: &str, value: f64| {
@@ -119,13 +136,19 @@ pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
     let [short, long] = counted.counts;
     let more = long.checked_sub(short).filter(|more| *more > 0);
     let more = more.map(|more| more as f64);
-    if let (Some(more), Some([first, second])) = (more, counted.instructions) {
-        put("user_instructions_per_decision", (second - first) / more);
+    if let Some(executed) = counted.instructions {
+        let [short, long] = executed.counts;
+        let [first, second] = executed.instructions;
+        if long > short {
+            put(
+                executed.counter.metric(),
+                (second - first) / (long - short) as f64,
+            );
+        }
     }
     if let (Some(more), Some([first, second])) = (more, counted.allocations) {
-        // Each run's word is a print of four decimals. The totals it gives back are
-        // good to a few calls, and their difference over the lengths to a thousandth:
-        // the figure keeps no more than that.
+        // Four decimal places leave reconstructed totals uncertain by a few calls.
+        // Keep only thousandths of a call per decision.
         let calls = second * long as f64 - first * short as f64;
         put("allocation_calls_per_decision", round3(calls / more));
     }
@@ -145,11 +168,14 @@ pub fn per_decision(counted: &Counted) -> BTreeMap<String, f64> {
     values
 }
 
-/// The metrics a cell is read beside its control by, and the name of each difference.
-pub const ADDED: [(&str, &str); 3] = [
+pub const ADDED: [(&str, &str); 4] = [
     (
         "user_instructions_per_decision",
         "user_instructions_added_per_decision",
+    ),
+    (
+        "valgrind_instructions_per_decision",
+        "valgrind_instructions_added_per_decision",
     ),
     (
         "allocation_calls_per_decision",
@@ -158,8 +184,7 @@ pub const ADDED: [(&str, &str); 3] = [
     ("ns_per_decision", "ns_added_per_decision"),
 ];
 
-/// What a part adds to its control's decision: the cell's figure less the control's, for
-/// each metric of [`ADDED`] that both have.
+/// Subtract the control for each metric in [`ADDED`] present in both maps.
 pub fn added(
     own: &BTreeMap<String, f64>,
     control: &BTreeMap<String, f64>,
@@ -185,10 +210,11 @@ pub struct CellRecord {
     pub program: String,
     /// The line of the long run.
     pub line: Vec<String>,
-    /// The two run lengths.
+    /// Plain run lengths, short first.
     pub counts: Vec<u64>,
     /// The instructions of the two counted runs.
     pub instructions: Vec<f64>,
+    pub counted_counts: Vec<u64>,
     /// The words of each plain run's result line.
     pub words: Vec<BTreeMap<String, String>>,
     /// Each plain run's memory.
@@ -197,67 +223,76 @@ pub struct CellRecord {
     pub seconds: f64,
     pub loadavg_0: f64,
     pub loadavg_1: f64,
-    /// The cell's figures by metric.
     pub values: BTreeMap<String, f64>,
     pub warnings: Vec<String>,
 }
 
-/// A run made the decisions it was asked: its line's word says the length.
-fn said(ran: &Ran, program: &Program, count: u64) -> Result<()> {
-    let word = ran.words.get(&program.counted);
+fn said(ran: &Ran, counted: &str, count: u64) -> Result<()> {
+    let word = ran.words.get(counted);
     if word.and_then(|made| made.parse::<u64>().ok()) != Some(count) {
         bail!(
-            "the run says `{}={}`, asked {count}",
-            program.counted,
+            "the run says `{counted}={}`, asked {count}",
             word.map_or("", String::as_str)
         );
     }
     Ok(())
 }
 
-/// A word of a program's result line as a number, where the program has the word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lengths {
+    pub plain: [u64; 2],
+    pub counted: [u64; 2],
+}
+
+/// Use the head's lengths on both sides to compare long-run memory, or the base's for
+/// base-only cells. The cell's own lengths override both run settings.
+pub fn lengths_of(table: &Table, cell: &Cell, settings: &Settings) -> Lengths {
+    let plain = table.counts_of(cell, settings.counts);
+    let counted = cell.counts.or(settings.counted_counts).unwrap_or(plain);
+    Lengths { plain, counted }
+}
+
 fn word(name: Option<&String>, ran: &Ran) -> Result<Option<f64>> {
     name.map(|name| ran.number(name)).transpose()
 }
 
-/// The runs of a cell at one pool size, and the figures they give.
 fn run_cell(
     settings: &Settings,
     side: &Side,
     cell: &Cell,
-    counts: [u64; 2],
+    lengths: Lengths,
     workers: u32,
     record: &mut CellRecord,
-) -> Result<()> {
+    name: &str,
+) -> Result<Option<Count>> {
     let program = &side.table.programs[&cell.program];
     record.program = program.text();
     let exe = side.program(&cell.program);
     let scratch = settings.out.join("work");
     let cores = settings.cores.as_deref();
+    let counts = lengths.plain;
     let mut plain = Vec::new();
     for count in counts {
         let line = cell.line(workers, count);
         let ran = run::plain(&exe, &line, cores, &scratch)?;
-        said(&ran, program, count)?;
+        said(&ran, &program.counted, count)?;
         record.line = line;
         record.words.push(ran.words.clone());
         record.memory.push(ran.memory);
         record.seconds += ran.seconds;
         plain.push(ran);
     }
-    let mut instructions = None;
-    if settings.counters {
-        let mut executed = [0.0; 2];
-        for (slot, count) in executed.iter_mut().zip(counts) {
-            let line = cell.line(workers, count);
-            let (counted, ran) = run::counted(&exe, &line, cores, &scratch)?;
-            said(&ran, program, count)?;
-            record.seconds += ran.seconds;
-            *slot = counted;
-        }
-        record.instructions = executed.to_vec();
-        instructions = Some(executed);
-    }
+    let counting = settings
+        .counted_repeats
+        .is_none_or(|first| record.repeat <= first);
+    let count = settings.counters.filter(|_| counting).map(|counter| Count {
+        name: name.to_string(),
+        counter,
+        exe: exe.clone(),
+        lines: lengths.counted.map(|length| cell.line(workers, length)),
+        lengths: lengths.counted,
+        counted: program.counted.clone(),
+    });
     let allocations = program.allocations.as_ref();
     let allocations = match (word(allocations, &plain[0])?, word(allocations, &plain[1])?) {
         (Some(first), Some(second)) => Some([first, second]),
@@ -269,32 +304,84 @@ fn run_cell(
         allocations,
         nanos: word(program.nanos.as_ref(), &plain[1])?,
         memory: [plain[0].memory, plain[1].memory],
-        instructions,
+        instructions: None,
     });
     if plain[1].memory.samples == 0 {
         record
             .warnings
             .push("the long run ended before its memory was read".to_string());
     }
-    let executed = record.values.get("user_instructions_per_decision");
-    if executed.is_some_and(|executed| *executed <= 0.0) {
-        record
-            .warnings
-            .push("the long run executed no more than the short one".to_string());
-    }
-    Ok(())
+    Ok(count)
 }
 
-/// One cell at one pool size on one side, by two run lengths: its processes run, its
-/// figures taken.
+/// Two successive counted runs for one cell and pool size share a scratch folder.
+#[derive(Clone, Debug)]
+pub struct Count {
+    /// The record's name, `side/cell/workers/rrepeat`.
+    name: String,
+    counter: Counter,
+    exe: PathBuf,
+    lines: [Vec<String>; 2],
+    lengths: [u64; 2],
+    /// The word of the program's result line that says its length.
+    counted: String,
+}
+
+impl Count {
+    fn run(&self, cores: Option<&str>, scratch: &Path) -> Result<(Executed, f64)> {
+        self.run_by(|line| run::counted(self.counter, &self.exe, line, cores, scratch))
+    }
+
+    /// The two counted runs, each line run by `count`. An error names the cell, wherever they ran.
+    fn run_by(
+        &self,
+        mut count: impl FnMut(&[String]) -> Result<(f64, Ran)>,
+    ) -> Result<(Executed, f64)> {
+        let cell = || format!("cell {}", self.name);
+        let mut instructions = [0.0; 2];
+        let mut seconds = 0.0;
+        for ((slot, line), length) in instructions.iter_mut().zip(&self.lines).zip(self.lengths) {
+            let (counted, ran) = count(line).with_context(cell)?;
+            said(&ran, &self.counted, length).with_context(cell)?;
+            seconds += ran.seconds;
+            *slot = counted;
+        }
+        let executed = Executed {
+            counter: self.counter,
+            counts: self.lengths,
+            instructions,
+        };
+        Ok((executed, seconds))
+    }
+}
+
+impl CellRecord {
+    fn take(&mut self, executed: Executed, seconds: f64) {
+        self.instructions = executed.instructions.to_vec();
+        self.counted_counts = executed.counts.to_vec();
+        self.seconds += seconds;
+        let only = Counted {
+            instructions: Some(executed),
+            ..Counted::default()
+        };
+        let figure = per_decision(&only);
+        if figure.values().any(|executed| *executed <= 0.0) {
+            self.warnings
+                .push("the long run executed no more than the short one".to_string());
+        }
+        self.values.extend(figure);
+    }
+}
+
+/// With `counted_jobs` set, any returned [`Count`] is still pending.
 pub fn measure(
     settings: &Settings,
     side: &Side,
     cell: &Cell,
-    counts: [u64; 2],
+    lengths: Lengths,
     workers: u32,
     repeat: usize,
-) -> Result<CellRecord> {
+) -> Result<(CellRecord, Option<Count>)> {
     let mut record = CellRecord {
         side: side.name.to_string(),
         cell: cell.name.clone(),
@@ -304,16 +391,28 @@ pub fn measure(
         ..CellRecord::default()
     };
     let name = format!("{}/{}/{workers}/r{repeat}", side.name, cell.name);
-    run_cell(settings, side, cell, counts, workers, &mut record)
+    let mut count = run_cell(settings, side, cell, lengths, workers, &mut record, &name)
         .with_context(|| format!("cell {name}"))?;
+    if settings.counted_jobs.is_none() {
+        if let Some(count) = count.take() {
+            let scratch = settings.out.join("work");
+            let (executed, seconds) = count.run(settings.cores.as_deref(), &scratch)?;
+            record.take(executed, seconds);
+        }
+    }
     record.loadavg_1 = loadavg();
-    let figures: Vec<String> = ["user_instructions", "allocation_calls", "ns"]
-        .iter()
-        .filter_map(|metric| {
-            let value = record.values.get(&format!("{metric}_per_decision"))?;
-            Some(format!("{metric} {}", thousands(*value, 2, false)))
-        })
-        .collect();
+    let figures: Vec<String> = [
+        "user_instructions",
+        "valgrind_instructions",
+        "allocation_calls",
+        "ns",
+    ]
+    .iter()
+    .filter_map(|metric| {
+        let value = record.values.get(&format!("{metric}_per_decision"))?;
+        Some(format!("{metric} {}", thousands(*value, 2, false)))
+    })
+    .collect();
     let anon = record.values.get("rss_anon_peak_mb").copied();
     println!(
         "[{}] {name}: {} a decision, anonymous {} MB",
@@ -324,26 +423,114 @@ pub fn measure(
     for warning in &record.warnings {
         println!("    WARNING: {warning}");
     }
-    Ok(record)
+    Ok((record, count))
 }
 
-/// Each cell read beside its control: the differences of [`added`] join the cell's
-/// figures, on both sides by the head's table. A cell that the head's table reads
-/// beside none is read on the base beside the base's own (`lost`): its figures beside
-/// that control are then missing on the head, as a dropped cell's are.
-fn beside(
-    records: &mut [CellRecord],
-    controls: &BTreeMap<&str, &str>,
-    lost: &BTreeMap<&str, &str>,
-) {
+/// A record's index, the count of its counted runs and their seconds.
+type Taken = (usize, Executed, f64);
+
+struct Owed<'a> {
+    send: mpsc::Sender<(usize, Count)>,
+    failed: &'a AtomicBool,
+}
+
+impl Owed<'_> {
+    fn going(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            bail!("a counted run failed");
+        }
+        Ok(())
+    }
+
+    fn send(&self, index: usize, count: Count) -> Result<()> {
+        self.going()?;
+        self.send
+            .send((index, count))
+            .map_err(|_| anyhow!("no counting thread is left"))
+    }
+}
+
+/// Counts can run alongside plain runs because machine load affects timing but not counts.
+/// Each count has its own folder and returns its record index. On failure the other side
+/// stops at its next cell. A counted run's error takes precedence over a plain run's.
+fn count_beside<T>(
+    jobs: usize,
+    scratch: &Path,
+    count: impl Fn(&Count, &Path) -> Result<(Executed, f64)> + Sync,
+    plain: impl FnOnce(&Owed) -> Result<T>,
+) -> Result<(T, Vec<Taken>)> {
+    let (send, receive) = mpsc::channel::<(usize, Count)>();
+    let receive = Mutex::new(receive);
+    let failed = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs.max(1))
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<Taken>> {
+                    let mut done = Vec::new();
+                    loop {
+                        let next = receive
+                            .lock()
+                            .map_err(|_| anyhow!("a counting thread panicked"))?
+                            .recv();
+                        let Ok((index, owed)) = next else {
+                            return Ok(done);
+                        };
+                        if failed.load(Ordering::Acquire) {
+                            return Ok(done);
+                        }
+                        let folder = scratch.join(format!("counted-{index}"));
+                        match count(&owed, &folder) {
+                            Ok((executed, seconds)) => done.push((index, executed, seconds)),
+                            Err(err) => {
+                                failed.store(true, Ordering::Release);
+                                return Err(err);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let owed = Owed {
+            send,
+            failed: &failed,
+        };
+        let made = plain(&owed);
+        if made.is_err() {
+            failed.store(true, Ordering::Release);
+        }
+        drop(owed);
+        let mut counted = Vec::new();
+        for worker in workers {
+            let done = worker
+                .join()
+                .map_err(|_| anyhow!("a counting thread panicked"))?;
+            counted.extend(done?);
+        }
+        Ok((made?, counted))
+    })
+}
+
+/// Instruction bars require counts in every head repeat for cells the head runs.
+fn bar_counted_short<'a>(
+    bars: &'a Bars,
+    ran: &[&str],
+    counted_repeats: Option<usize>,
+    repeats: usize,
+) -> Option<&'a Bar> {
+    counted_repeats.filter(|first| *first < repeats)?;
+    let judged =
+        |bar: &&Bar| bar.metric.contains("_instructions_") && ran.contains(&bar.cell.as_str());
+    bars.bars.iter().find(judged)
+}
+
+/// Compare each cell with the control scheduled for its side, pool and repeat.
+fn beside(records: &mut [CellRecord], plan: &Plan<'_>) {
     let found: Vec<Option<BTreeMap<String, f64>>> = records
         .iter()
         .map(|record| {
-            let cell = record.cell.as_str();
-            let own = lost.get(cell).filter(|_| record.side == "base");
-            let control = controls.get(cell).or(own)?;
+            let control = plan.control(&record.cell, record.side == "base")?;
             let other = records.iter().find(|other| {
-                other.cell == *control
+                other.cell == control
                     && other.side == record.side
                     && other.workers == record.workers
                     && other.repeat == record.repeat
@@ -356,8 +543,7 @@ fn beside(
     }
 }
 
-/// The results file of a run's records: per side one run a repeat, each a map of
-/// `<cell>/<workers>/<metric>` to its figure.
+/// One map of `<cell>/<workers>/<metric>` to value per side and repeat.
 pub fn results_of(settings: &Settings, records: &[CellRecord]) -> Results {
     let side = |name: &str| {
         let mut runs: BTreeMap<usize, BTreeMap<String, f64>> = BTreeMap::new();
@@ -391,19 +577,17 @@ pub fn results_of(settings: &Settings, records: &[CellRecord]) -> Results {
     }
 }
 
-/// The file of a run's records, a cell at a pool size on a side each.
 pub const CELLS_FILE: &str = "cells.json";
 
 /// The file of a run's results, in the gateway perf crate's shape.
 pub const RESULTS_FILE: &str = "results.json";
 
-/// The file a run holds its folder by: one run at a time writes a folder.
+pub const RESULT_LINES_FILE: &str = "results.txt";
+
 pub const LOCK_FILE: &str = "run.lock";
 
-/// The cells that ran by a different line or a different program on the two sides, in
-/// the order they ran. The two sides of such a cell are two runs under one name: its
-/// change is the line's or the program's as well as the code's, and the run's pages say
-/// so.
+/// List cells in run order whose command or program differs across sides at the same
+/// pool size. Their results can reflect that difference as well as code changes.
 pub fn differing(records: &[CellRecord]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for record in records.iter().filter(|record| record.side == "pr") {
@@ -418,8 +602,7 @@ pub fn differing(records: &[CellRecord]) -> Vec<String> {
     found
 }
 
-/// The cells of a run in the order of its tables: the head's cells as they ran, then
-/// the cells the base ran alone. A run's pages and their print again stand in it.
+/// Reports use head cells in run order followed by base-only cells.
 pub fn order_of(records: &[CellRecord]) -> Vec<&str> {
     let mut order: Vec<&str> = Vec::new();
     let head = records.iter().filter(|record| record.side == "pr");
@@ -438,18 +621,17 @@ pub fn warnings(records: &[CellRecord]) -> usize {
     records.iter().filter(warned).count()
 }
 
-/// The pages of a run's results and records, and how many of the records carry a
-/// warning. A run ends by it over what it measured, and `report` prints a run again by
-/// it over the folder's two files: the two give one text and one code under the same
-/// gates and bars.
+/// Return the pages and number of records with warnings. With the same gates, bars and
+/// failing metrics, `run` and `report` must produce the same text and exit code.
 pub fn pages_of(
     results: &Results,
     records: &[CellRecord],
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let (order, turned) = (order_of(records), differing(records));
-    let pages = report::pages(results, &order, &turned, gates, bars)?;
+    let pages = report::pages(results, &order, &turned, gates, bars, failing)?;
     Ok((pages, warnings(records)))
 }
 
@@ -458,6 +640,7 @@ pub fn finished(
     out: &Path,
     gates: Option<&Path>,
     bars: Option<&Path>,
+    failing: &FailingMetrics,
 ) -> Result<(report::Pages, usize)> {
     let read = |name: &str| {
         let path = out.join(name);
@@ -467,15 +650,14 @@ pub fn finished(
         .with_context(|| format!("{RESULTS_FILE} of {}", out.display()))?;
     let records: Vec<CellRecord> = serde_json::from_str(&read(CELLS_FILE)?)
         .with_context(|| format!("{CELLS_FILE} of {}", out.display()))?;
-    pages_of(&results, &records, gates, bars)
+    pages_of(&results, &records, gates, bars, failing)
 }
 
-/// `run`: the matrix, the sides interleaved, and the run's files. Returns the exit
-/// code: 0, 1 where a gated id regressed or is missing or a bar is missed, 2 where a
-/// cell carries a warning.
+/// Run the interleaved cells and write the results. See the [crate docs](crate) for exit codes.
 pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>) -> Result<i32> {
     let (base, head) = (&settings.base.table, &settings.head.table);
-    let named = head.selected(&settings.cells)?;
+    let plan = head.plan(base, &settings.cells)?;
+    let Plan { cells, gone, .. } = &plan;
     let sizes = if settings.sizes.is_empty() {
         head.sizes.clone()
     } else {
@@ -484,40 +666,7 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     if !distinct(&sizes) {
         bail!("a pool size stands twice in {sizes:?}");
     }
-    // A cell that is read brings the cell it is read beside, and that cell brings its
-    // own. Both sides read a cell beside the control that the head's table names. Where
-    // that table names none for the cell, or has no such cell, the base reads it beside
-    // its own table's. So a control that the head's table dropped from a cell it keeps
-    // is read on the base still, with what that control is read beside, and a control
-    // that the head's table put another in the place of is read by neither side.
-    let mut wanted: BTreeSet<&str> = named.iter().map(|cell| cell.name.as_str()).collect();
-    let mut walk: Vec<&str> = wanted.iter().copied().collect();
-    while let Some(name) = walk.pop() {
-        let mut tables = [head, base].into_iter();
-        let control = tables.find_map(|table| table.cell(name)?.control.as_deref());
-        walk.extend(control.filter(|&control| wanted.insert(control)));
-    }
-    let read = |cell: &&Cell| wanted.contains(cell.name.as_str());
-    let cells: Vec<&Cell> = head.cells.iter().filter(read).collect();
-    // The cells that the head's table dropped are read on the base alone: their ids are
-    // then missing on the head, and the gate fails a gated id that is. A whole run
-    // reads each of them, and a run of named cells the ones its cells are read beside.
-    let whole = settings.cells.is_empty();
-    let dropped = |cell: &&Cell| head.cell(&cell.name).is_none() && (whole || read(cell));
-    let gone: Vec<&Cell> = base.cells.iter().filter(dropped).collect();
-    // A control that the head's table dropped from a cell it keeps is read on the base
-    // still: the cell's figures beside it are then missing on the head, and the gate
-    // fails a gated id that is.
-    let lost: BTreeMap<&str, &str> = cells
-        .iter()
-        .copied()
-        .filter(|cell| cell.control.is_none())
-        .filter_map(|cell| {
-            let own = base.cell(&cell.name)?.control.as_deref()?;
-            Some((cell.name.as_str(), own))
-        })
-        .collect();
-    for cell in &cells {
+    for cell in cells {
         if !settings.head.holds(&cell.program) {
             bail!(
                 "the head's folder {} holds no program `{}` (cell {})",
@@ -527,9 +676,8 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
             );
         }
     }
-    // A cell is new where the base's table has none of its name. A cell that table
-    // names runs on the base: a folder without its program would read every cell as
-    // new, and pass.
+    // Only a name absent from the base table makes a cell new. Treating a missing
+    // base program as a new cell could let the comparison pass without running it.
     let named = cells.iter().filter_map(|cell| base.cell(&cell.name));
     for cell in named.chain(gone.iter().copied()) {
         if !settings.base.holds(&cell.program) {
@@ -541,10 +689,21 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
             );
         }
     }
+    let read_bars = bars.map_or_else(Bars::builtin, Bars::load)?;
+    let ran: Vec<&str> = cells.iter().map(|cell| cell.name.as_str()).collect();
+    let short = bar_counted_short(&read_bars, &ran, settings.counted_repeats, settings.repeats);
+    if let Some(bar) = short {
+        bail!(
+            "bar {}/{} reads every repeat, and --counted-repeats {} counts instructions in fewer than the {} repeats",
+            bar.cell,
+            bar.metric,
+            settings.counted_repeats.unwrap_or_default(),
+            settings.repeats
+        );
+    }
     fs::create_dir_all(&settings.out)
         .with_context(|| format!("creating {}", settings.out.display()))?;
-    // One run at a time in a folder, from its first look into the folder to its last
-    // page: two runs that started in one second name one folder.
+    // Two runs can start the same second. Lock the folder from first check through last page.
     let _held = lock(
         &settings.out.join(LOCK_FILE),
         "another run writes this folder",
@@ -567,42 +726,46 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     );
     let mut records = Vec::new();
     let mut notes = BTreeSet::new();
-    for (repeat, name) in interleaved_order(settings.repeats) {
-        let side = settings.side(name);
-        for cell in &cells {
-            // A side runs a cell by its own table's line, and both sides by the head's
-            // two run lengths: the long run's memory is read on both. A base from
-            // before a cell has none: the cell is new.
-            let Some(own) = side.table.cell(&cell.name) else {
-                notes.insert(format!("{name} has no cell {}: it is new", cell.name));
-                continue;
-            };
-            let counts = head.counts_of(cell, settings.counts);
+    let jobs = settings.counted_jobs.unwrap_or(1);
+    let scratch = settings.out.join("work");
+    let cores = settings.cores.as_deref();
+    let counting = |count: &Count, folder: &Path| count.run(cores, folder);
+    let ((), counted) = count_beside(jobs, &scratch, counting, |owed| {
+        let mut take = |side: &Side, cell: &Cell, lengths: Lengths, repeat: usize| {
             for &workers in &sizes {
-                records.push(measure(settings, side, own, counts, workers, repeat)?);
+                owed.going()?;
+                let (record, count) = measure(settings, side, cell, lengths, workers, repeat)?;
+                if let Some(count) = count {
+                    owed.send(records.len(), count)?;
+                }
+                records.push(record);
+            }
+            anyhow::Ok(())
+        };
+        for (repeat, name) in interleaved_order(settings.repeats) {
+            let side = settings.side(name);
+            for cell in cells {
+                // Each side uses its own command with the lengths from `lengths_of`.
+                let Some(own) = side.table.cell(&cell.name) else {
+                    notes.insert(format!("{name} has no cell {}: it is new", cell.name));
+                    continue;
+                };
+                take(side, own, lengths_of(head, cell, settings), repeat)?;
+            }
+            for cell in gone.iter().filter(|_| name == "base") {
+                notes.insert(format!("only the base runs cell {}", cell.name));
+                take(side, cell, lengths_of(base, cell, settings), repeat)?;
             }
         }
-        for cell in gone.iter().filter(|_| name == "base") {
-            notes.insert(format!("pr has no cell {}: it is gone", cell.name));
-            let counts = base.counts_of(cell, settings.counts);
-            for &workers in &sizes {
-                records.push(measure(settings, side, cell, counts, workers, repeat)?);
-            }
-        }
+        Ok(())
+    })?;
+    for (index, executed, seconds) in counted {
+        records[index].take(executed, seconds);
     }
     for note in &notes {
         println!("{note}");
     }
-    // A cell is read beside its control by the head's table, on both sides. A cell the
-    // head's table dropped is read beside the base's: its figures beside its control
-    // are then missing on the head too. So are those of a cell whose control alone the
-    // head's table dropped (`lost`).
-    let controls: BTreeMap<&str, &str> = cells
-        .iter()
-        .chain(&gone)
-        .filter_map(|cell| Some((cell.name.as_str(), cell.control.as_deref()?)))
-        .collect();
-    beside(&mut records, &controls, &lost);
+    beside(&mut records, &plan);
     let results = results_of(settings, &records);
     let out = &settings.out;
     fs::write(
@@ -613,13 +776,17 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
         out.join(RESULTS_FILE),
         serde_json::to_string_pretty(&results)? + "\n",
     )?;
-    let (pages, warned) = pages_of(&results, &records, gates, bars)?;
+    let (pages, warned) = pages_of(&results, &records, gates, bars, &settings.failing)?;
+    fs::write(out.join("summary.md"), &pages.summary)?;
     fs::write(out.join("numbers.md"), &pages.numbers)?;
+    fs::write(out.join("scaling.md"), &pages.scaling)?;
     fs::write(out.join("gate.md"), &pages.gate)?;
     fs::write(out.join("bars.md"), &pages.bars)?;
-    println!("\n{}\n{}\n{}", pages.numbers, pages.gate, pages.bars);
+    fs::write(out.join("failures.md"), &pages.failures)?;
+    fs::write(out.join(RESULT_LINES_FILE), &pages.results)?;
+    println!("\n{}", pages.printed());
     println!(
-        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, numbers.md, gate.md, bars.md)",
+        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
         out.display()
     );
     if warned > 0 {

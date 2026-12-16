@@ -1,6 +1,6 @@
 //! Per-request Gateway API `InferencePool` scope and fail-closed backend TLS.
 //!
-//! When built with `--features gateway-api`, [`GatewayApiDispatcher`] attaches
+//! When built with `--features gateway-api`, `GatewayApiDispatcher` attaches
 //! one `Arc<InferencePoolScope>` extension to every request targeting an
 //! `InferencePool`. Middleware copies the `Arc` into [`RouteRequestMeta`], and
 //! every router enforces two invariants:
@@ -8,7 +8,7 @@
 //! - **Pool isolation (I1):** only workers carrying both the matching
 //!   `smg.ai/inference-pool` label and `smg.ai/discovery-provider=inference-pool`
 //!   may be selected or dialed.
-//! - **Backend TLS (I2):** when a scope carries a [`PoolTlsContext`], outbound
+//! - **Backend TLS (I2):** when a scope carries a `PoolTlsContext`, outbound
 //!   HTTP sends must use the policy's TLS client (pinning Pod IP addresses to
 //!   the policy's SNI hostname) and fail closed with `502` on any mismatch or
 //!   unsupported transport.
@@ -20,7 +20,7 @@
 use std::{fmt, sync::Arc};
 
 use axum::{http::Extensions, response::Response};
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, inference_pool::InferencePoolKey};
 #[cfg(feature = "gateway-api")]
 use {
     parking_lot::Mutex,
@@ -30,10 +30,7 @@ use {
             http_client::{WorkerHttpClientCache, STALE_POOL_TLS_POLICY},
         },
         identity::basic::{is_tls_policy_current, RuntimeType},
-        inference_pool::{
-            worker_in_inference_pool, InferencePoolKey, INFERENCE_POOL_DISCOVERY_PROVIDER,
-        },
-        labels::DISCOVERY_PROVIDER_LABEL,
+        inference_pool::{is_inference_pool_spec, worker_in_inference_pool},
     },
     std::{collections::HashMap, net::SocketAddr},
     tracing::{error, warn},
@@ -147,20 +144,13 @@ impl InferencePoolScope {
         self.tls.as_ref()
     }
 
-    /// Whether `worker` belongs to this `InferencePool`, was registered by
-    /// `InferencePool` discovery, and is a self-hosted (non-external) backend.
-    ///
-    /// Allocates nothing. Checking both labels and `runtime_type` prevents
-    /// hand-labelled admin, classic Kubernetes, mesh-imported, or third-party
-    /// external workers from joining a pool scope.
+    /// Only self-hosted workers registered by discovery for this pool qualify.
+    /// Check both labels without allocating so a hand-labelled worker cannot join.
     #[inline]
     pub fn accepts(&self, worker: &dyn Worker) -> bool {
         let spec = &worker.metadata().spec;
         spec.runtime_type != RuntimeType::External
-            && spec
-                .labels
-                .get(DISCOVERY_PROVIDER_LABEL)
-                .is_some_and(|provider| provider == INFERENCE_POOL_DISCOVERY_PROVIDER)
+            && is_inference_pool_spec(spec)
             && worker_in_inference_pool(worker, &self.key)
     }
 
@@ -185,6 +175,10 @@ pub enum InferencePoolScope {}
 
 #[cfg(not(feature = "gateway-api"))]
 impl InferencePoolScope {
+    pub fn key(&self) -> &InferencePoolKey {
+        match *self {}
+    }
+
     #[inline(always)]
     pub fn accepts(&self, _worker: &dyn Worker) -> bool {
         match *self {}
@@ -509,7 +503,11 @@ pub(crate) fn outbound(
 
 /// `503 inference_pool_unavailable`
 pub(crate) fn pool_unavailable(message: impl Into<String>) -> Response {
-    error::service_unavailable("inference_pool_unavailable", message)
+    use super::common::retry::mark_non_retryable;
+
+    let mut response = error::service_unavailable("inference_pool_unavailable", message);
+    mark_non_retryable(&mut response);
+    response
 }
 
 /// `503 inference_pool_unsupported_mode`

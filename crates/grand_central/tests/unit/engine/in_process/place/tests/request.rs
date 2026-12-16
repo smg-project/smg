@@ -1,16 +1,14 @@
-//! The cases of what a caller states of a request and of the request the
-//! engine makes of it: its id and its seed, its routing value, the headers
-//! a document's view lists, its prompt's blocks, and the budget and the
-//! output limit it states.
+//! Prompt hashing and lease sizing use the decision's spec even after a reload.
+//!
+//! `states_session_key` and `states_client_key` must agree with `make` and leave
+//! the same keys as an unqueried maker. Check the client key only if the routing
+//! lookup found none. The next `make` reuses those results, including absence, once
+//! in the same generation. Later calls or a new generation reread their sources.
 
 use super::*;
 
-/// The request's routing value is the first source of its binding that
-/// holds a value: the header ahead of the request's own id. A header the
-/// document shows no stage leaves as its fingerprint alone, and the
-/// request's id in the clear. The client's value is read only where no
-/// source holds a routing value. Under a document that names no source a
-/// request carries neither, whatever its headers.
+/// Here the first usable routing source wins. A header hidden from stages leaves
+/// only a fingerprint, while a key from the request ID stays in the clear.
 #[test]
 fn the_routing_value_and_the_clients_value_come_from_the_documents_sources() {
     let engine = keyed();
@@ -59,11 +57,7 @@ fn the_routing_value_and_the_clients_value_come_from_the_documents_sources() {
     assert_eq!((facts.session_key, facts.client_key), (Identity::NONE, 0));
 }
 
-/// What a caller states is the request's fact as stated: the attempt's
-/// number beside the workers tried, which need not count alike, its own
-/// id, and each plain field. The targets this call's earlier decisions
-/// missed are left out of the next one. A request with a pair's two lists
-/// is made at its prefill. A prompt's `Debug` form shows sizes alone.
+/// The attempt number need not count tried workers. The next decision excludes missed targets.
 #[test]
 fn a_request_is_made_of_what_its_caller_states() {
     let engine = preset("round_robin");
@@ -99,14 +93,11 @@ fn a_request_is_made_of_what_its_caller_states() {
     assert_eq!(facts.media, media);
     assert_eq!(constraints.excluded, &missed[..]);
     assert!(constraints.demands.is_none() && !constraints.decode_later);
-    // A request with no id bears an empty one.
     let bare = PlaceRequest::of(MODEL, WorkerLists::None);
     assert!(Made::new(&engine, &bare, &[])
         .make(engine.standing_spec())
         .id
         .is_empty());
-    // A request with a pair's two lists is made, and says it is plain, at
-    // its prefill.
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
@@ -118,7 +109,6 @@ fn a_request_is_made_of_what_its_caller_states() {
         Phase::Prefill
     );
     assert_eq!(made.plain().map(|plain| plain.phase), Some(Phase::Prefill));
-    // And so is a request with an encode request's three.
     let three = PlaceRequest::of(MODEL, three_of(pair));
     let made = Made::new(&engine, &three, &[]);
     assert_eq!(
@@ -137,11 +127,8 @@ fn a_request_is_made_of_what_its_caller_states() {
     assert!(!shown.contains("secret"), "{shown}");
 }
 
-/// A request states its id with no making. An engine that keeps a sample of
-/// its decisions asks it of a plain request, which is never made. A request
-/// with no id states an empty one. The case's view lists a header: a making
-/// fills the request's list of them, and a view that lists none has no list
-/// made.
+/// Sampling a plain decision needs its ID without building the request.
+/// The view must list a header for construction to initialize the header list.
 #[test]
 fn a_request_states_its_id_with_no_making() {
     let engine = preset("manual");
@@ -166,11 +153,7 @@ fn a_request_states_its_id_with_no_making() {
     assert!(made.request_id(engine.standing_spec()).is_empty());
 }
 
-/// The id a host states for a kept decision alone is no id of the request
-/// made. Under a document that keys by the request's id, a request that
-/// states one is made with that id and its key. One that states an explain
-/// id alone is made as a request that states neither: an empty id and no
-/// key. The maker answers the explain id beside the request's own.
+/// The explain ID identifies a kept decision and cannot supply a missing routing key.
 #[test]
 fn an_explain_id_is_no_id_of_the_request_made() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -215,8 +198,6 @@ fn an_explain_id_is_no_id_of_the_request_made() {
     assert!(bare.explain_id().is_empty());
 }
 
-/// Each making draws a seed no other making of the thread drew, and a
-/// second thread draws others.
 #[test]
 fn each_making_draws_a_seed_of_its_own() {
     let draw = || {
@@ -234,20 +215,8 @@ fn each_making_draws_a_seed_of_its_own() {
     assert!(here.is_disjoint(&there), "two threads draw apart");
 }
 
-/// The prompt's blocks are the ones the engine hashes of it under the
-/// seeds its caller states, token ids ahead of a text, and they are hashed
-/// once: a second making borrows the first one's blocks. Token ids alone
-/// and a text alone are hashed too. A request with no prompt states no
-/// block and no size, and the seed of its partition like any other.
-///
-/// A text alone states no count of tokens, so a stage that credits a send
-/// of no stated size credits it at its own mean. The classic router's
-/// `least_load` prices a request with no token ids at its mean prefill
-/// (`model_gateway/src/policies/least_load.rs:812-816`). The text states
-/// its two lengths. Its bytes are at hand, and a reader that sizes a
-/// request of text reads them over four. Its characters are counted
-/// because a stage of this document reads a request's size. Token ids
-/// win: beside them no length is stated.
+/// Text alone states no token count. A stage crediting unsized sends uses its own
+/// mean. The classic router's `least_load` uses mean prefill cost without token IDs.
 #[test]
 fn the_prompts_blocks_are_hashed_under_its_partition_once() {
     let engine = preset("cache_aware");
@@ -288,7 +257,6 @@ fn the_prompts_blocks_are_hashed_under_its_partition_once() {
         "hashed once"
     );
 
-    // Token ids alone, as a tokenized request states its prompt.
     let request = stated(Some(&tokens[..]), None);
     let made = Made::new(&engine, &request, &[]);
     let facts = made.make(engine.standing_spec()).facts;
@@ -302,7 +270,6 @@ fn the_prompts_blocks_are_hashed_under_its_partition_once() {
     let made = Made::new(&engine, &request, &[]);
     let facts = made.make(engine.standing_spec()).facts;
     assert_eq!(facts.hash_kind, HashKind::Text);
-    // The bytes are stated under any document, and the size is theirs.
     assert_eq!(
         (facts.prompt_tokens, facts.prompt_bytes, facts.prompt_size()),
         (0, 4_000, 1_000)
@@ -317,10 +284,8 @@ fn the_prompts_blocks_are_hashed_under_its_partition_once() {
     assert_eq!(facts.namespace_seed, 13, "its partition all the same");
 }
 
-/// A request that is lent a worker is hashed by the block size the host
-/// knows under the id the first worker of its list registered under, the
-/// id the list's table finds its index by, whatever size the host knows
-/// under the id the request states. A pair is hashed by its prefill list.
+/// Use the cache index's model ID from the first worker, even if the request names
+/// another model. For pairs the prefill list supplies that ID.
 #[test]
 fn a_prompt_is_hashed_by_the_block_size_of_its_workers_id() {
     struct Learned;
@@ -336,7 +301,6 @@ fn a_prompt_is_hashed_by_the_block_size_of_its_workers_id() {
     let engine = preset("cache_aware");
     engine.affinity.set_indexes(Arc::new(Learned));
     let members = PublishedList::new(pool(2));
-    // The pair's decode registered under the id the request states.
     let decodes = PublishedList::new([ready_worker("http://decode-0:8000", "another-id")].into());
     let classes = PartnerClasses::number(1, [&[0_u32][..], &[0][..]]);
     let pair = PairLists {
@@ -361,10 +325,6 @@ fn a_prompt_is_hashed_by_the_block_size_of_its_workers_id() {
     }
 }
 
-/// A prompt is hashed under the document its decision hands the maker,
-/// whatever document the engine holds in force by then: a decision that
-/// began under one document reads no word of the next. The first document
-/// reads a prompt's blocks, and the one put in force behind it reads none.
 #[test]
 fn a_prompt_is_hashed_under_the_document_its_decision_runs_under() {
     let engine = preset("cache_aware");
@@ -390,17 +350,12 @@ fn a_prompt_is_hashed_under_the_document_its_decision_runs_under() {
     assert!(made.make(&in_force).facts.block_hashes.is_empty());
 }
 
-/// A plain pick's lease sizes the prompt under the document its decision
-/// runs under, whatever document the engine holds in force by then. The
-/// first document's picker places by itself, reads a request's size and
-/// takes a lease's issue. Its pick puts the `random` preset in force,
-/// none of whose stages reads a size, ahead of the lease.
+/// The picker reloads a spec that needs no prompt size before the lease is issued.
 #[test]
 fn a_plain_picks_lease_sizes_its_prompt_under_its_decisions_document() {
     const NAME: &str = "sizes-alone";
     type Host = Arc<OnceLock<&'static InProcess>>;
 
-    /// Keeps the characters each lease it hears issued states.
     #[derive(Debug)]
     struct SizesAlone(Arc<Mutex<Vec<u32>>>, Host);
 
@@ -434,7 +389,6 @@ fn a_plain_picks_lease_sizes_its_prompt_under_its_decisions_document() {
             true
         }
 
-        // The pool's first worker, behind the next document's apply.
         fn pick_alone(
             &self,
             _: &PoolWord<'_>,
@@ -500,14 +454,8 @@ fn a_plain_picks_lease_sizes_its_prompt_under_its_decisions_document() {
     assert_eq!(*chars.lock(), [200], "sized under the decision's document");
 }
 
-/// A first attempt that names nothing tried or missed, demands nothing,
-/// carries no encode item and asks no decode again says it is plain, with
-/// the size its request would state. The engine then answers it a place where one pick decides its
-/// place: no clock is read for it. Each fact that asks more than a worker
-/// of the list takes the request off that path. A decode asked again
-/// does not: over one list the word asks nothing. Neither does a list
-/// whose host states facts of its workers: a request that demands nothing
-/// reads none of them.
+/// The plain path must agree with the full request on prompt size.
+/// Here a single pick returns just a place, so it needs no clock read.
 #[test]
 fn a_plain_request_says_so_and_is_answered_a_place() {
     let engine = preset("round_robin");
@@ -530,11 +478,8 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
             prompt_tokens: 40,
         })
     );
-    // A text alone, as a request that is not tokenized states its prompt,
-    // says no count of tokens. Asked its text's lengths, it states the
-    // bytes under any document, and counts the characters under a
-    // document a stage of which reads a request's size, as `bucket` does,
-    // and none under this one. The text is of 200 two-byte characters.
+    // Text alone supplies bytes under any spec. Size estimates use four bytes per token.
+    // Count characters only if a stage needs size. Each character here occupies two bytes.
     let text = "\u{e9}".repeat(200);
     let worded = PlaceRequest {
         prompt: Prompt {
@@ -551,8 +496,7 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
     };
     assert_eq!(sizes(&engine, &worded), (0, 0, 400));
     assert_eq!(sizes(&preset("bucket"), &worded), (0, 200, 400));
-    // Token ids win: a request that holds its ids and a text states the
-    // count of the ids, no length of the text and no pass over it.
+    // Token IDs take precedence. Skip the text scan and report neither text length.
     let both = PlaceRequest {
         prompt: Prompt {
             tokens: Some(&tokens),
@@ -570,9 +514,7 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
     let decided = engine.decide_at(&Made::new(&engine, &plain, &[]), clock);
     assert!(matches!(decided, Ok(Decided::Alone(pick)) if pick.place < 4));
     assert_eq!(read.get(), 0, "a place dates nothing");
-    // A list whose host states a fact of each worker, as a host that dials
-    // several runtimes does: the fill of the list's cell takes the facts,
-    // and the plain request is answered a place as over the silent list.
+    // Worker facts alone do not rule out a plain pick. With no demands it needn't read them.
     let stating = PublishedList::with_facts(Arc::clone(&list), |_| {
         let mut facts = FixedFacts::default();
         facts.demands.runtime = 7;
@@ -618,13 +560,11 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
         None,
         "a missed target"
     );
-    // Nor is a request that its call holds to places of its list.
     let held = Made {
         places: Some(&[1]),
         ..Made::new(&engine, &plain, &[])
     };
     assert_eq!(held.plain(), None, "held to a place");
-    // A decode asked again is a pair's word: over one list it asks nothing.
     let again = PlaceRequest {
         decode_again: true,
         ..plain
@@ -632,14 +572,8 @@ fn a_plain_request_says_so_and_is_answered_a_place() {
     assert_eq!(Made::new(&engine, &again, &[]).plain(), said);
 }
 
-/// A request states the later decode where its caller asks the decode
-/// again and the document picks the decode after the prefill. Under a
-/// document that picks both sides at once it states none, and so does a
-/// caller that asks no decode again.
-///
-/// The word is a pair's, over its two lists or an encode request's three.
-/// Over one list, and over none, a request that carries it states no
-/// later decode: the request made is as plain as its plain test says.
+/// A later decode requires `decode_again` and a plan to pick after prefill.
+/// The flag applies to pairs, including those in encode requests. One or zero lists ignore it.
 #[test]
 fn the_later_decode_is_stated_where_the_document_picks_it_so() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -675,10 +609,8 @@ fn the_later_decode_is_stated_where_the_document_picks_it_so() {
     }
 }
 
-/// An HTTP server's header map is read as it stands. The map keeps its
-/// names lowercase, as a document writes them, whatever case the client
-/// sent. A value that is not text is handed as its bytes, and the source
-/// that reads it passes it over: the next source holds the routing value.
+/// `HeaderMap` normalizes names to lowercase but preserves non-text bytes.
+/// A routing source skips such a value and tries the next source.
 #[test]
 fn a_header_map_hands_the_documents_sources_their_values() {
     let engine = keyed();
@@ -705,11 +637,7 @@ fn a_header_map_hands_the_documents_sources_their_values() {
     assert_eq!(keys(&headers), (fingerprint(b"request-1"), true));
 }
 
-/// A room rule that names the request's output limit reserves room for the
-/// answer its caller states through the one call: a worker whose requests
-/// in flight leave no room for the answer is passed over while another
-/// has room. No classic policy reads an output limit: the rule is a
-/// document's own.
+/// No classic policy reads the output limit. This spec reserves it in tokens for the call.
 #[test]
 fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{
@@ -734,17 +662,11 @@ fn the_output_limit_a_caller_states_reserves_room_under_the_documents_rule() {
         list.iter()
             .position(|worker| Arc::ptr_eq(worker, &placement.worker))
     };
-    // An answer of 500 tokens fits beside the five requests, so the first
-    // worker of the list takes the request. A token more does not fit.
     assert_eq!(placed_at(500), Some(0));
     assert_eq!(placed_at(501), Some(1));
 }
 
-/// A sessions rule pins the value the request's own id handed, as it pins
-/// a header's: the key's next request follows the pin, whatever its
-/// prompt. The ring placed the key's first request by its prompt, where a
-/// request of that prompt with no value lands, and another id's request of
-/// the second prompt lands on that prompt's worker.
+/// The ring chooses by prompt until the sessions rule pins the key derived from the ID.
 #[test]
 fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
     let rule = SessionsSpec {
@@ -776,7 +698,6 @@ fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
     let prompt = |from: u32| (from..from + 256).collect::<Vec<u32>>();
     let first = prompt(500);
     let home = went(&first, None);
-    // A second prompt whose worker is another.
     let (second, other) = (1..)
         .map(|n| prompt(n * 1000))
         .map(|tokens| {
@@ -790,9 +711,7 @@ fn a_sessions_rule_pins_the_value_the_requests_own_id_handed() {
     assert_eq!(went(&second, Some("conv-2_t1")), other, "another id");
 }
 
-/// A filter of the host's own. It keeps a worker for a request that is
-/// shown `blue` in the second header of the document's view and nothing
-/// else, and for no other request.
+/// Header indices refer to the view, even when the request omits the first header.
 #[derive(Debug)]
 struct BlueRoute;
 
@@ -810,11 +729,6 @@ impl Filter for BlueRoute {
     }
 }
 
-/// A stage is shown the headers of the document's view that the request
-/// carries, each named by its place in that list: a filter that asks for
-/// one of them keeps its workers for a request that carries it. A request
-/// that carries another value, the value under another name, no header or
-/// a value that is not text is left no worker by that filter.
 #[test]
 fn a_stage_is_shown_the_headers_the_documents_view_lists() {
     let mut stages = StageRegistry::builtin();
@@ -832,7 +746,6 @@ fn a_stage_is_shown_the_headers_the_documents_view_lists() {
     let engine = hosted(InProcess::new(spec.expect("the stages hold the filter")));
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
-    // The stage that left the request no worker; none where it is placed.
     let emptied_by = |headers: &dyn HeaderRead| {
         let request = PlaceRequest {
             headers,
@@ -854,8 +767,7 @@ fn a_stage_is_shown_the_headers_the_documents_view_lists() {
     assert_eq!(emptied_by(&headers), Some("blue-route"));
 }
 
-/// A view lists 256 headers at most, and the last one's place is 255: a
-/// request that carries it is shown it under that place.
+/// The view permits at most 256 headers.
 #[test]
 fn the_last_of_256_view_headers_is_named_by_its_place() {
     let mut document = PolicySpec::preset("random").expect("a built-in preset");
@@ -874,14 +786,44 @@ fn the_last_of_256_view_headers_is_named_by_its_place() {
     assert_eq!(made.make(engine.standing_spec()).facts.headers, [last]);
 }
 
-/// A later document whose view differs in its header list alone keeps the
-/// profile's stages, however the list changed. A kept stage that reads a
-/// header by its place reads that place of the later list. A stage built
-/// anew from the later document reads the same.
+#[test]
+fn a_request_is_shown_its_listed_headers_in_the_views_order_at_any_count() {
+    let mut document = PolicySpec::preset("random").expect("a built-in preset");
+    document.view.headers = (0..6).map(|at| format!("x-header-{at}")).collect();
+    let engine = engine_of(&document);
+    let values = ["a", "b", "c", "d", "e", "f"];
+    for count in 0..=values.len() {
+        let mut carried: Vec<(String, &str)> = (0..count)
+            .rev()
+            .map(|at| (format!("x-header-{at}"), values[at]))
+            .collect();
+        carried.push(("x-unlisted".to_owned(), "z"));
+        let mut headers = HeaderMap::new();
+        for (name, value) in &carried {
+            let name = HeaderName::from_bytes(name.as_bytes()).expect("a header's name");
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::None)
+        };
+        let made = Made::new(&engine, &request, &[]);
+        let expected: Vec<Header<'_>> = (0..count)
+            .map(|at| Header {
+                name: u8::try_from(at).expect("under 256"),
+                value: values[at],
+            })
+            .collect();
+        let facts = made.make(engine.standing_spec()).facts;
+        assert_eq!(facts.headers, expected.as_slice(), "{count} carried");
+    }
+}
+
+/// Changing only the view's header list keeps the stages. A retained stage must
+/// interpret its index in the new list exactly as a rebuilt stage would.
 #[test]
 fn a_stage_kept_across_a_new_header_list_reads_its_place_of_that_list() {
-    /// Draws among the workers the filters keep, and notes the value the
-    /// request is shown at the view's first place: the empty text for none.
+    /// An absent first header is recorded as empty text.
     #[derive(Debug)]
     struct ReadsFirst(Arc<Mutex<Vec<String>>>);
 
@@ -923,7 +865,6 @@ fn a_stage_kept_across_a_new_header_list_reads_its_place_of_that_list() {
         spec.expect("the stages hold the picker")
     };
     let members = PublishedList::new(pool(2));
-    // What the picker in force notes of a request that carries two headers.
     let asked = |engine: &'static InProcess| {
         let headers = [("x-a", "one"), ("x-b", "two")];
         let request = PlaceRequest {
@@ -935,9 +876,6 @@ fn a_stage_kept_across_a_new_header_list_reads_its_place_of_that_list() {
     };
     let engine = hosted(InProcess::new(listing(1, &["x-a"])));
     assert_eq!(asked(engine), ["one"]);
-    // The later list, and the value at its first place. The list grew at
-    // its end, shrank from its end, took another header first, and took a
-    // first header the request does not carry.
     let later: [(&[&str], &str); 4] = [
         (&["x-a", "x-b"], "one"),
         (&["x-a"], "one"),
@@ -957,12 +895,7 @@ fn a_stage_kept_across_a_new_header_list_reads_its_place_of_that_list() {
     }
 }
 
-/// A later document that lists another header ahead of the sessions rule's
-/// keeps the profile's stages, and the rule reads its key from its own
-/// header at its new place. A pinned key's request follows its pin, though
-/// the header now first carries a text no key holds. A request that
-/// carries a pinned key's text under that first header, and a new key
-/// under the rule's own, is a new key's.
+/// A sessions rule follows its header by name when the view changes its position.
 #[test]
 fn a_sessions_rule_reads_its_header_behind_a_new_header_list() {
     let listing = |generation: u64, headers: &[&str]| {
@@ -1003,8 +936,7 @@ fn a_sessions_rule_reads_its_header_behind_a_new_header_list() {
     assert_eq!(pins(), keys.len() + 1, "a new key");
 }
 
-/// The profile's picker receives the request's stated budget in microseconds.
-/// The request gets a leased pick.
+/// The picker receives the caller's budget in microseconds on a leased pick.
 #[test]
 fn the_picker_is_told_the_budget_a_request_states() {
     const NAME: &str = "record-budget";
@@ -1062,20 +994,8 @@ fn the_picker_is_told_the_budget_a_request_states() {
     assert_eq!(budgets.lock().as_slice(), [5_000]);
 }
 
-/// What a request's maker says of its routing value ahead of its making
-/// ([`RequestMaker::states_session_key`]) is the making's own word: a value
-/// where the request made states one, and none where it states none. So
-/// for each source a document can name: a header of its `view.routing_key`
-/// block, the request's own id and a sessions rule's own header; for a
-/// value a source cannot hand, which is empty, past its cap or no text;
-/// and for a client's source, which hands no routing value. A request
-/// under a document that names no source states none, and neither does
-/// one its call makes with no key.
 #[test]
 fn a_makers_word_of_its_routing_value_is_its_makings_own() {
-    /// What the maker of a request of `headers` and `request_id` says
-    /// under `engine`'s document, held against the request it then makes
-    /// and against the request a maker that was asked no word makes.
     fn said(engine: &InProcess, headers: &dyn HeaderRead, request_id: Option<&str>) -> bool {
         let request = PlaceRequest {
             headers,
@@ -1113,7 +1033,6 @@ fn a_makers_word_of_its_routing_value_is_its_makings_own() {
     bytes.insert(HeaderName::from_static("x-conversation"), value);
     assert!(!said(&engine, &bytes, None), "no text");
 
-    // A sessions rule's own header, under the stock rule.
     let ruled = preset("manual");
     let stated = [(MANUAL_SESSION_HEADER, "talk-7")];
     assert!(said(&ruled, &stated, Some("request-1")));
@@ -1122,11 +1041,9 @@ fn a_makers_word_of_its_routing_value_is_its_makings_own() {
         "no header of the rule"
     );
 
-    // A document that names no source.
     let unkeyed = preset("round_robin");
     assert!(!said(&unkeyed, &both, Some("request-1")));
 
-    // A request its call makes with no key, whatever it carries.
     let request = PlaceRequest {
         headers: &both,
         request_id: Some("request-1"),
@@ -1142,17 +1059,10 @@ fn a_makers_word_of_its_routing_value_is_its_makings_own() {
     assert_eq!(made.make(spec).facts.session_key, Identity::NONE);
 }
 
-/// A making behind the maker's word takes the routing value the word
-/// derived under the same document: the value's sources are read once a
-/// decision. The word's answer is taken once, so a later making reads the
-/// sources itself. So does a making under a document of another generation
-/// than the word's, whose sources may be others: its key is that
-/// document's own.
 #[test]
 fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     const FIRST: &str = "x-conversation";
 
-    /// Headers as pairs, with how many times the first source was read.
     struct Counted<'a>(&'a [(&'a str, &'a str)], Cell<u32>);
 
     impl HeaderRead for Counted<'_> {
@@ -1182,7 +1092,6 @@ fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     let again = made.make(spec).facts.session_key;
     assert_eq!((again, headers.1.get()), (key, 2), "a later making does");
 
-    // A document of another generation, whose one source is another header.
     let mut other = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     other.generation = spec.generation() + 1;
     other.view.routing_key = Some(RoutingKeySpec {
@@ -1203,8 +1112,6 @@ fn a_making_behind_the_makers_word_reads_the_values_sources_once() {
     );
 }
 
-/// A document that reads a routing value from a header and a
-/// client's value from two more, in order.
 fn two_clients() -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     let header = |name: &str, client| KeySourceSpec {
@@ -1223,21 +1130,10 @@ fn two_clients() -> PolicySpec {
     document
 }
 
-/// What a request's maker says of its client's value ahead of its making
-/// ([`RequestMaker::states_client_key`]) is the making's own word: a value
-/// where the request made states a client's key, and none where it states
-/// none. So for each kind of client source a document can name: the first
-/// client header, and a later one behind a header the request does not
-/// carry; and for a value a source cannot hand, which is empty or no
-/// visible text, behind which no source is read. A request under a
-/// document that names no source states none, and neither does one its
-/// call makes with no key. The engine asks the word behind the word of the
-/// routing value, which says none here.
+/// A missing client header allows fallback. An empty value or one without visible
+/// text stops the search even if the next source has a value.
 #[test]
 fn a_makers_word_of_its_clients_value_is_its_makings_own() {
-    /// What the maker of a request of `headers` says of its client's
-    /// value under `engine`'s document, held against the request it then
-    /// makes and against the request a maker that was asked no word makes.
     fn said(engine: &InProcess, headers: &dyn HeaderRead) -> bool {
         let request = PlaceRequest {
             headers,
@@ -1272,17 +1168,14 @@ fn a_makers_word_of_its_clients_value_is_its_makings_own() {
     );
     assert!(!said(&engine, &bytes), "no visible text");
 
-    // The stock document's two client sources.
     let stock = preset("consistent_hashing");
     assert!(said(&stock, &[("x-forwarded-for", "10.0.0.7")]));
     assert!(said(&stock, &[("cookie", "session=1")]));
     assert!(!said(&stock, &first), "no source of this document");
 
-    // A document that names no source.
     let unkeyed = preset("round_robin");
     assert!(!said(&unkeyed, &first));
 
-    // A request its call makes with no key, whatever it carries.
     let request = PlaceRequest {
         headers: &first,
         ..PlaceRequest::of(MODEL, WorkerLists::None)
@@ -1298,17 +1191,10 @@ fn a_makers_word_of_its_clients_value_is_its_makings_own() {
     assert_eq!(made.make(spec).facts.client_key, 0);
 }
 
-/// A making behind the maker's two words takes the client's value the
-/// second word found under the same document: the client's sources are
-/// read once a decision, and so are the routing value's. The words'
-/// answers are taken once, so a later making reads the sources itself. So
-/// does a making under a document of another generation than the words',
-/// whose sources may be others: its key is that document's own.
 #[test]
 fn a_making_behind_the_makers_words_reads_the_clients_sources_once() {
     const CLIENT: &str = "x-client";
 
-    /// Headers as pairs, with how many times the client's source was read.
     struct Counted<'a>(&'a [(&'a str, &'a str)], Cell<u32>);
 
     impl HeaderRead for Counted<'_> {
@@ -1339,8 +1225,6 @@ fn a_making_behind_the_makers_words_reads_the_clients_sources_once() {
     let again = made.make(spec).facts.client_key;
     assert_eq!((again, headers.1.get()), (key, 2), "a later making does");
 
-    // A request with neither value: the making behind the two words reads
-    // no source again.
     let none = Counted(&[], Cell::new(0));
     let request = PlaceRequest {
         headers: &none,
@@ -1353,8 +1237,6 @@ fn a_making_behind_the_makers_words_reads_the_clients_sources_once() {
     assert_eq!(made.make(spec).facts.client_key, 0);
     assert_eq!(none.1.get(), 1, "no second read");
 
-    // A document of another generation, whose one client source is another
-    // header.
     let mut other = two_clients();
     other.generation = spec.generation() + 1;
     let header = |name: &str, client| KeySourceSpec {

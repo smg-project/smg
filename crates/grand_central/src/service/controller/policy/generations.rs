@@ -1019,6 +1019,12 @@ impl Generations {
         });
     }
 
+    pub(crate) fn applied_or_file_digest(&self) -> Option<Digest> {
+        self.standing()
+            .1
+            .or_else(|| self.file.lock().map(|(digest, _)| digest))
+    }
+
     /// Whether a synced replica that runs its leader line's generation holds a file that differs.
     pub(crate) fn file_differs(&self, synced: bool) -> bool {
         if !synced || self.file.lock().is_none() {
@@ -1051,9 +1057,38 @@ impl Generations {
         self.observing(|number, standing, base| self.compare_file(number, standing, base));
     }
 
+    /// Compares the file at each start of this replica's sync, wherever it
+    /// starts ([`Lag::syncs`]), until `stop`. The starts are read from the
+    /// call on, not from the task's first step.
+    pub(crate) fn compares_at_syncs(
+        self: Arc<Self>,
+        mut stop: watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        let mut syncs = self.lag.syncs();
+        async move {
+            loop {
+                tokio::select! {
+                    changed = syncs.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        self.compare_now();
+                    }
+                    _ = stop.wait_for(|stop| *stop) => return,
+                }
+            }
+        }
+    }
+
     /// The standby applies a stream under the leader's `term`.
     pub(crate) fn streams_under(&self, term: u64) {
         self.synced_term.fetch_max(term, Ordering::Relaxed);
+    }
+
+    /// The highest term a stream was applied under.
+    #[cfg(test)]
+    pub(crate) fn synced_term(&self) -> u64 {
+        self.synced_term.load(Ordering::Relaxed)
     }
 
     /// A restore under `term` that stated no generation: what runs is not known to be the

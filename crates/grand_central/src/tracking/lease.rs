@@ -32,6 +32,10 @@ impl LeaseId {
     /// A controller's id holds the term that minted it in the bits from this one up, under the
     /// `OWN` bit and over the term's counter.
     pub(crate) const MINTED_UNDER: u32 = 32;
+
+    /// The width of a term, in a controller's id and in a membership life's number alike: the
+    /// bits between the counter and the `OWN` bit.
+    pub const TERM_BITS: u32 = u64::BITS - 1 - Self::MINTED_UNDER;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,8 +221,8 @@ pub enum ReleaseReason {
     Expired,
     /// An immediate deregistration released the worker's leases.
     WorkerRemoved,
-    /// The placed request was evicted: an arrival whose queue may preempt took its room ahead
-    /// of the first byte of its answer. No release states it yet.
+    /// The placed request was evicted: an arrival whose queue may preempt took its room. No
+    /// release states it yet.
     Preempted,
 }
 
@@ -367,6 +371,15 @@ pub enum Signal<'a> {
     Load {
         worker: WorkerId,
         dp_rank: u16,
+        /// An in-process sum dates from its oldest rank. That is the
+        /// report sample a stage that [keeps loads](crate::stages::Lifecycle::keeps_loads)
+        /// receives in `sampled_at_micros`. An unstamped rank or an empty
+        /// report uses the report time. The wire carries the row's age.
+        /// The monitor dates a push at receipt less its stated age and
+        /// a one-way margin. It dates a poll when it reads the answers,
+        /// keeping any earlier push time for a report that carries one.
+        /// The policy store uses the answer's stamp if present, otherwise
+        /// the poll's send time less [`LoadRow::report_age_ms`].
         row: LoadRow,
         /// When `row` was sampled, in microseconds since the host's origin; each host dates a
         /// polled report by its own rule. In-process only.

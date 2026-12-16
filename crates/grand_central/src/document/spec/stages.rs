@@ -15,7 +15,7 @@ use serde::{
 };
 
 use super::{
-    keyed_once, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
+    keyed_once, PolicySpec, COST_PARAMETER_LIMIT, FILTERS, PICKERS, RELATIVE_MARGIN_LIMIT, SCORERS,
     SIGNAL_NAME_PATTERN, TYPED_PICKERS,
 };
 use crate::stages::{
@@ -185,6 +185,14 @@ pub struct PrefixAffinityParams {
     /// The spill gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spill: Option<SpillParams>,
+    /// Score runner-up prefix holders proportionally between `0.5` and `1.0`
+    /// (`0.5 + 0.5 * matched / best`) instead of collapsing all non-deepest
+    /// holders to `0.5` (default `false`). Under a `decay`, scores by decayed
+    /// standing over the leading standing (`0.5 + 0.5 * stands / lead`), so a
+    /// deepest holder with more backlog also scores in `(0.5, 1.0)`. Cannot be
+    /// enabled with `temperature` above zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proportional: Option<bool>,
 }
 
 impl Default for PrefixAffinityParams {
@@ -197,6 +205,7 @@ impl Default for PrefixAffinityParams {
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+            proportional: None,
         }
     }
 }
@@ -406,6 +415,27 @@ pub struct ConsistentHashParams {
     /// The bounded-load rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounded_load: Option<BoundedLoadParams>,
+    /// While a `single` binding steers (`shed_when_all_vetoed: false`) among regular
+    /// workers, let a session key bypass `not-overloaded` for the whole ring walk.
+    /// The owner is the first worker the key maps to. It can take the request even
+    /// after reaching a load threshold. If it is down, an overloaded successor can
+    /// win ahead of a free worker. Session keys come from a configured header,
+    /// request ID (`rid`) or issued session ID. Client keys do not qualify.
+    /// Only a lone ring without `prefix_tokens` or `bounded_load` under bare
+    /// `best` accepts `true`. In `smg.policy/v1` that ring defaults to `true`.
+    /// All others default to `false`, which keeps the overload filter in effect.
+    // An audit must preserve an explicit false so older readers reject the document.
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub session_key_keeps_overloaded_owner: Option<bool>,
+}
+
+fn bool_if_present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 impl Default for ConsistentHashParams {
@@ -414,6 +444,64 @@ impl Default for ConsistentHashParams {
             weight: 1.0,
             prefix_tokens: None,
             bounded_load: None,
+            session_key_keeps_overloaded_owner: None,
+        }
+    }
+}
+
+impl ConsistentHashParams {
+    /// An omitted v1 setting must give the same pick on either side of a failover.
+    pub(super) fn keeps_overloaded_owner(
+        &self,
+        scorers: usize,
+        pick: &PickSpec,
+    ) -> Result<bool, &'static str> {
+        let reason = if self.prefix_tokens.is_some() {
+            "valid with prefix_tokens"
+        } else if self.bounded_load.is_some() {
+            "valid with bounded_load"
+        } else if scorers != 1 {
+            "valid alongside another scorer"
+        } else if pick.name() != "best" {
+            "valid under a picker other than best"
+        } else if !matches!(pick, PickSpec::Name(_)) {
+            "valid with parameters on best"
+        } else {
+            return Ok(self.session_key_keeps_overloaded_owner.unwrap_or(true));
+        };
+        match self.session_key_keeps_overloaded_owner {
+            Some(true) => Err(reason),
+            Some(false) | None => Ok(false),
+        }
+    }
+}
+
+impl PolicySpec {
+    /// Compare settings in the saved ring's spelling so the supplied policy keeps its digest.
+    pub(in crate::document) fn match_saved_ring_defaults(&mut self, given: &Self) {
+        for (name, profile) in &mut self.profiles {
+            let Some(saved) = given.profiles.get(name) else {
+                continue;
+            };
+            let ([printed], [written]) = (&mut profile.score[..], &saved.score[..]) else {
+                continue;
+            };
+            let mut ring = match written {
+                ScoreSpec::Name(name) if name == "consistent-hash" => {
+                    ConsistentHashParams::default()
+                }
+                ScoreSpec::Params(ScoreStage::ConsistentHash(params)) => params.clone(),
+                _ => continue,
+            };
+            if ring.session_key_keeps_overloaded_owner.is_some()
+                || ring.keeps_overloaded_owner(1, &saved.pick) != Ok(true)
+            {
+                continue;
+            }
+            ring.session_key_keeps_overloaded_owner = Some(true);
+            if *printed == ScoreSpec::Params(ScoreStage::ConsistentHash(ring)) {
+                printed.clone_from(written);
+            }
         }
     }
 }
@@ -753,6 +841,7 @@ impl From<FilterStage> for FilterSpec {
 #[non_exhaustive]
 pub enum FilterStage {
     HasRoom(HasRoomParams),
+    HasCapacity(HasCapacityParams),
 }
 
 impl FilterStage {
@@ -760,8 +849,42 @@ impl FilterStage {
     pub fn name(&self) -> &'static str {
         match self {
             Self::HasRoom(_) => HasRoomRule::NAME,
+            Self::HasCapacity(_) => HAS_CAPACITY,
         }
     }
+
+    /// Whether the stage is `has-capacity` and says that a pool its limits
+    /// close on every worker is refused: `None` where it says nothing.
+    pub(crate) fn refuses_when_all_overloaded(&self) -> Option<bool> {
+        match self {
+            Self::HasCapacity(p) => p.refuse_when_all_overloaded,
+            Self::HasRoom(_) => None,
+        }
+    }
+}
+
+/// The name of the filter that keeps a worker under its role limits.
+const HAS_CAPACITY: &str = "has-capacity";
+
+/// `has-capacity` with what its profile does where the filter refuses
+/// every worker it may take on overload. Written bare, it leaves that to
+/// the binding's other profiles and its overload block.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct HasCapacityParams {
+    /// Return HTTP 503 when the load limits of their role close every
+    /// worker the profile may take. Left out, the binding's other profiles
+    /// and its overload block decide. False, the profile's own scorers and
+    /// picker choose among them, and no other profile of the binding may
+    /// say true.
+    #[serde(
+        default,
+        deserialize_with = "bool_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "bool")]
+    pub refuse_when_all_overloaded: Option<bool>,
 }
 
 /// `has-room` by a rule: a worker has room where what it holds is at most
@@ -806,8 +929,8 @@ pub struct HasRoomParams {
     /// What one worker can hold, in the units of `used`: a number above
     /// zero, or a signal the document declares, written `signal.<name>`. A
     /// worker whose capacity reads zero or less has no room. A rule that
-    /// leaves the word out is refused. An admission's load limit states
-    /// its capacity by the same word.
+    /// leaves the word out is refused. An admission's load limit writes
+    /// the same two forms in its `limit`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Capacity")]
     pub capacity_per_worker: Option<Capacity>,
@@ -843,13 +966,16 @@ fn room_fields() -> Vec<&'static str> {
 }
 
 /// What a worker can hold: a number above zero in the units of `used`, or
-/// the name of a signal that holds one, written `signal.<name>`. No field
-/// of this build holds a capacity, so any other name is read and refused.
+/// the name of a value that holds one. A declared signal is such a value,
+/// written `signal.<name>`. So is the worker's own running window,
+/// `load.max_running`, as the `limit` of an admission's load limit and
+/// nowhere else. Any other name is read and refused.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Capacity {
     Fixed(f64),
-    /// A name as the document writes it: a declared signal's.
+    /// A name as the document writes it: a declared signal's, or
+    /// `load.max_running` under an admission's load limit.
     Field(String),
 }
 
@@ -870,7 +996,10 @@ impl<'de> Deserialize<'de> for Capacity {
             type Value = Capacity;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a number, or a declared signal written signal.<name>")
+                f.write_str(
+                    "a number, a declared signal written signal.<name>, or load.max_running \
+                     under a load limit",
+                )
             }
 
             fn visit_f64<E: de::Error>(self, capacity: f64) -> Result<Capacity, E> {
@@ -995,6 +1124,7 @@ impl Serialize for FilterSpec {
                 let mut map = serializer.serialize_map(Some(1))?;
                 match stage {
                     FilterStage::HasRoom(p) => map.serialize_entry(stage.name(), p)?,
+                    FilterStage::HasCapacity(p) => map.serialize_entry(stage.name(), p)?,
                 }
                 map.end()
             }
@@ -1251,6 +1381,8 @@ impl<'de> Deserialize<'de> for FilterSpec {
                 let entry = if name == HasRoomRule::NAME {
                     let RoomRule(rule) = map.next_value()?;
                     FilterSpec::Params(FilterStage::HasRoom(rule))
+                } else if name == HAS_CAPACITY {
+                    FilterSpec::Params(FilterStage::HasCapacity(map.next_value()?))
                 } else {
                     let Written(written) = map.next_value()?;
                     FilterSpec::Added { name, written }
@@ -1285,7 +1417,7 @@ impl JsonSchema for FilterSpec {
                     "type": "object",
                     "minProperties": 1,
                     "maxProperties": 1,
-                    "propertyNames": { "not": { "const": HasRoomRule::NAME } },
+                    "propertyNames": { "not": { "enum": [HasRoomRule::NAME, HAS_CAPACITY] } },
                     "additionalProperties": { "type": "object" }
                 }
             ]

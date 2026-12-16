@@ -110,6 +110,7 @@ from smg_grpc_servicer.sglang.compat import (
     kv_events_supports_bind,
     parse_kv_bind,
     redact_engine_secrets,
+    resolve_server_args,
     resolved_server_args,
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
@@ -124,7 +125,15 @@ from smg_grpc_servicer.sglang.scheduler_metrics import (
     serve_scheduler_metrics,
     sidecar_port,
 )
-from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, media_warmup, warmup_inputs, warmup_wire
+from smg_grpc_servicer.sglang.warmup import (
+    DEFAULT_PREFILL_STEP,
+    PREFILL_STEP_ENV,
+    WARMUP_ENV,
+    media_warmup,
+    parse_prefill_step,
+    warmup_inputs,
+    warmup_wire,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -613,6 +622,20 @@ def resolve_multinode_plan(
         handshake_port=resolved_port,
         uses_tcp_transport=True,
     )
+
+
+def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
+    """The prefill-step warm-up knob's setting from ``environ[PREFILL_STEP_ENV]``
+    (:func:`~smg_grpc_servicer.sglang.warmup.parse_prefill_step`; the process
+    environment by default). A value the knob does not take is a
+    :class:`ServicerConfigError` naming the variable: the launcher reads it in
+    ``prepare`` before any engine work, so a typo refuses the start whatever
+    the warm-up level and the engine's role."""
+    source = os.environ if environ is None else environ
+    try:
+        return parse_prefill_step(source.get(PREFILL_STEP_ENV))
+    except ValueError as error:
+        raise ServicerConfigError(str(error)) from None
 
 
 def default_kv_events_json(endpoint: str) -> str:
@@ -1265,10 +1288,18 @@ class SglangLauncher(RustLauncher):
     without_tokenizer = "GetTokenizer will be unavailable"
     warmup_env = WARMUP_ENV
 
+    # The prefill-step warm-up knob's setting (:func:`read_prefill_step_setting`),
+    # read in ``prepare`` with the launcher's other knobs.
+    _prefill_step: str = DEFAULT_PREFILL_STEP
+
     def __init__(self) -> None:
         self.multinode_handshake_address: str | None = None
 
     def prepare(self, args: Any) -> None:
+        # Read before any engine work, whether or not the warm-up runs and
+        # whatever the role: a bad value is a named configuration error, not
+        # a start that ignores it.
+        self._prefill_step = read_prefill_step_setting()
         resolve_multinode_plan(args, handshake_port=env_port(self.handshake_port_env))
         prepare_model_metadata(args)
 
@@ -1329,6 +1360,9 @@ class SglangLauncher(RustLauncher):
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""
+        # Resolve after kv_events_default mutated args (if unsealed) so both
+        # advertised facts and warmup_inputs see SGLang's resolved values.
+        resolve_server_args(args)
         model_config = _model_config(args)
         return {**model_facts(args, model_config), **server_facts(args, model_config)}
 
@@ -1454,7 +1488,7 @@ class SglangLauncher(RustLauncher):
         seconds once)."""
         from smg_grpc_servicer.sglang.rust_encode import dispatches_from_the_frontend
 
-        inputs = warmup_inputs(args, facts)
+        inputs = warmup_inputs(args, facts, prefill_step=self._prefill_step)
         if inputs is None or not dispatches_from_the_frontend(args):
             return inputs
         self.media = media_warmup(

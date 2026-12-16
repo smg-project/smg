@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 pub use abort_on_drop::{AbortOnDropClient, AbortOnDropStream};
 pub use channel::{
-    connect_channel, connect_channel_with_timeout, dial_failure_without_peer,
+    connect_channel, connect_channel_with, connect_channel_with_timeout, dial_failure_without_peer,
     is_keep_alive_timeout, is_transport_failure, keep_alive_timeout_status,
     normalize_grpc_endpoint, Channel, DEFAULT_CONNECT_TIMEOUT,
 };
@@ -326,7 +326,7 @@ pub(crate) async fn boxed_generate<Req, Resp>(
     grpc: &mut tonic::client::Grpc<Channel>,
     request: tonic::Request<Req>,
     path: &'static str,
-) -> Result<tonic::Streaming<Box<Resp>>, tonic::Status>
+) -> Result<tonic::Response<tonic::Streaming<Box<Resp>>>, tonic::Status>
 where
     Req: prost::Message + Send + Sync + 'static,
     Resp: prost::Message + Default + Send + Sync + 'static,
@@ -334,11 +334,12 @@ where
     grpc.ready()
         .await
         .map_err(|e| tonic::Status::unknown(format!("Service was not ready: {e}")))?;
-    let codec = codec::SizedProstCodec::<Req, Box<Resp>>::default();
-    let response = grpc
-        .server_streaming(request, PathAndQuery::from_static(path), codec)
-        .await?;
-    Ok(response.into_inner())
+    grpc.server_streaming(
+        request,
+        PathAndQuery::from_static(path),
+        codec::SizedProstCodec::<Req, Box<Resp>>::default(),
+    )
+    .await
 }
 
 /// Two strings compared byte by byte in a `const` context: the engine
@@ -410,7 +411,27 @@ macro_rules! impl_engine_client_basics {
             endpoint: &str,
             trace_injector: $crate::BoxedTraceInjector,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-            let channel = $crate::channel::connect_channel(endpoint).await?;
+            Self::connect_with(
+                endpoint,
+                trace_injector,
+                &smg_worker::worker::EngineDial::default(),
+            )
+            .await
+        }
+
+        /// Create a new client with a custom trace injector, over a channel
+        /// that sends the worker's API key of `dial` on every call.
+        pub async fn connect_with(
+            endpoint: &str,
+            trace_injector: $crate::BoxedTraceInjector,
+            dial: &smg_worker::worker::EngineDial,
+        ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+            let channel = $crate::channel::connect_channel_with(
+                endpoint,
+                $crate::channel::DEFAULT_CONNECT_TIMEOUT,
+                dial,
+            )
+            .await?;
             // After the dial, so the line names the peer as the channel does
             // (host and port): the endpoint as given may carry userinfo.
             tracing::debug!(
@@ -599,14 +620,15 @@ pub(crate) fn stated_values(
 
 /// The load conversions of a wire whose `SchedulerLoad` carries a rank's poll
 /// figures alone: field for field, the measured input capacity where the
-/// servicer reports one, every other canonical field absent. A wire whose
-/// message has the named values passes the list's field, and the snapshot
-/// takes the list as the answer states it ([`stated_values`]).
+/// servicer reports one, every other canonical field absent. Wires that carry
+/// named values and optional active KV occupancy pass those fields, and the
+/// snapshot takes the named values list as stated ([`stated_values`]).
 macro_rules! impl_rank_load_conversions {
-    ($proto:ident $(, $values:ident)?) => {
+    ($proto:ident $(, $values:ident $(, $active:ident)?)?) => {
         impl From<$proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
             fn from(load: $proto::SchedulerLoad) -> Self {
                 Self {
+                    is_placeholder: load.is_placeholder,
                     dp_rank: load.dp_rank,
                     num_running_reqs: load.num_running_reqs,
                     num_waiting_reqs: load.num_waiting_reqs,
@@ -615,6 +637,7 @@ macro_rules! impl_rank_load_conversions {
                     num_used_tokens: load.num_used_tokens,
                     max_total_num_tokens: load.max_total_num_tokens,
                     token_usage: load.token_usage,
+                    $($(active_token_usage: load.$active,)?)?
                     gen_throughput: load.gen_throughput,
                     prefill_throughput: load.prefill_throughput,
                     cache_hit_rate: load.cache_hit_rate,
@@ -635,6 +658,7 @@ macro_rules! impl_rank_load_conversions {
                     loads: resp.loads.into_iter().map(Into::into).collect(),
                     aggregate: None,
                     sampled_at: None,
+                    dp_rank_count_unverified: !resp.dp_rank_count_verified,
                 }
             }
         }

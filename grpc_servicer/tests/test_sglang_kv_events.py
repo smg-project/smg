@@ -70,16 +70,23 @@ def _subscribe_method(namespace):
 
 
 @pytest.mark.asyncio
-async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
+async def test_servicer_hands_config_resolved_server_args_and_cursor_to_the_relay():
     calls = []
 
     async def fake_subscribe(config, server_args, start, context, *, load_source=None):
         calls.append((config, server_args, start, context, load_source))
         yield common_pb2.KvEventBatch(sequence_number=1)
 
-    method = _subscribe_method({"subscribe_kv_events": fake_subscribe})
+    def resolve(args):
+        assert args is server_args
+        return resolved
+
+    method = _subscribe_method(
+        {"subscribe_kv_events": fake_subscribe, "resolved_server_args": resolve}
+    )
     config = SimpleNamespace(endpoint="tcp://*:5557", topic="kv")
-    server_args = SimpleNamespace(dp_size=2)
+    server_args = SimpleNamespace(dp_size=1)
+    resolved = SimpleNamespace(dp_size=2)
 
     def load_record(dp_rank):
         return None
@@ -92,7 +99,7 @@ async def test_servicer_hands_config_server_args_and_cursor_to_the_relay():
     batches = [batch async for batch in method(servicer, request, context)]
     assert [b.sequence_number for b in batches] == [1]
     # The servicer's load record rides the stream: its source goes to the relay.
-    assert calls == [(config, server_args, 7, context, load_record)]
+    assert calls == [(config, resolved, 7, context, load_record)]
 
 
 @pytest.mark.asyncio

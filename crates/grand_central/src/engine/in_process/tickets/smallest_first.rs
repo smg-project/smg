@@ -1,11 +1,8 @@
 //! `smallest-first`: where room opens, the smallest ticket of a band that
 //! fits goes, and a tie goes to the earlier one.
 //!
-//! A ticket's size is the number that its admission's load limits book it
-//! by ([`size`]): its tokens left to prefill where a load limit reads them,
-//! and else its prompt's tokens. The ticket's part states that number from
-//! its filing. So the order reads no new fact of a request, and a ticket's
-//! record keeps nothing for it.
+//! Size orders the tickets by tokens left to prefill where counted, or
+//! prompt tokens otherwise. Only worker availability gates the turn.
 //!
 //! The order of arrival stays the one truth of the bands, the caps and the
 //! count, and a starved ticket is found there. A second order holds the
@@ -34,10 +31,13 @@ use crate::engine::framework::admission::Part;
 /// where the part states them, and else its prompt's tokens.
 ///
 /// Load limits that read the tokens left to prefill state them in every
-/// part they size, over a floor above zero, and a part of any other load
-/// limits states none. So this is the number that the part's own load
-/// limits book it by ([`Left`](super::Left)), read off the part alone: a
-/// ticket kept across a pushed document keeps the size of its filing.
+/// part of their requests, over a floor above zero, and a part of any other
+/// load limits states none. So this is the number that the part's own load
+/// limits count it by on the worker it is put on ([`Left`]),
+/// read off the part alone: a ticket kept across a pushed document keeps
+/// the size of its filing.
+///
+/// [`Left`]: crate::engine::framework::admission::booked::Left
 #[inline]
 pub(super) const fn size(part: Part) -> u32 {
     if part.uncached == 0 {
@@ -194,7 +194,7 @@ impl Chooses for SmallestFirst {
     }
 
     /// The next ticket of the reach whose part would fit: a look at each
-    /// one's part ([`Room::candidate`]), which writes no sum. So the
+    /// one's part ([`Room::candidate`]), which writes no count. So the
     /// smallest ticket that fits goes first, and then the next one, while
     /// room lasts.
     ///
@@ -202,9 +202,8 @@ impl Chooses for SmallestFirst {
     /// large, on the same pools, gets no look. The same part gets the same
     /// answer, since the pass's turns only take room: a band of like
     /// tickets none of which fits costs one look. Only the same part is
-    /// passed over. A part over a load limit's whole ceiling fits by a
-    /// rule of its own, so a larger part may fit where a smaller one does
-    /// not.
+    /// passed over: the pass asks the room of each other part, and reads
+    /// no rule of the room's itself.
     ///
     /// A pass is read again while a ticket took its turn: where a reach of
     /// 32 is read out and one of its tickets went, the band's smallest that

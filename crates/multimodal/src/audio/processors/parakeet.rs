@@ -22,6 +22,7 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 
 use crate::{
     audio::{
+        reserve_refused,
         transforms::{bandlimited_resample, mel_bands, mel_basis, resampled_len},
         AudioPreProcessor, DecodedAudio,
     },
@@ -207,9 +208,10 @@ impl ParakeetAudioProcessor {
         let total_elems = total_frames.checked_mul(n_mels).ok_or_else(overflow)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(total_elems).map_err(|error| {
-            TransformError::ShapeError(format!(
-                "failed to reserve {total_elems} Parakeet audio features: {error}"
-            ))
+            reserve_refused(
+                format_args!("failed to reserve {total_elems} Parakeet audio features"),
+                error,
+            )
         })?;
         rows.resize(total_elems, 0.0);
 
@@ -586,6 +588,29 @@ fn finish_normalize_in_place(rows: &mut [f32], sums: &mut [f64], vars: &mut [f64
 mod tests {
     use super::*;
     use crate::test_support;
+
+    #[test]
+    fn a_refused_feature_reservation_is_no_fault_of_the_clip() {
+        // A short clip plans ten frames; this many mel bins asks a buffer
+        // past isize::MAX bytes, refused before the allocator is asked.
+        let n_mels = usize::MAX / 10;
+        let processor = ParakeetAudioProcessor::new(ParakeetAudioParams {
+            sample_rate: 16_000,
+            n_mels,
+        });
+        let clip = DecodedAudio {
+            samples: vec![0.1; 1600],
+            sample_rate: 16_000,
+        };
+        let expected = format!(
+            "failed to reserve {} Parakeet audio features: ",
+            10 * n_mels
+        );
+        assert!(matches!(
+            processor.preprocess_decoded_clips(&[&clip]),
+            Err(TransformError::ReserveRefused(message)) if message.starts_with(&expected)
+        ));
+    }
 
     #[test]
     fn splits_long_audio_into_30_second_clips_and_pads_a_short_tail() {

@@ -2496,8 +2496,8 @@ class TestSecretSources:
 
     def test_the_binding_reads_a_key_file_and_refuses_a_key_given_twice(self, tmp_path):
         """A RouterArgs naming a key file alone is taken: the binding reads the
-        file as the CLI does. A key beside its file is refused as given twice,
-        by the two keywords; no refusal carries a key."""
+        file as the CLI does. A key beside a file holding another is refused
+        by the file's path; no refusal carries a key."""
         key_file = tmp_path / "api-key"
         key_file.write_text("file-shared-key\n")
         tenants = tmp_path / "tenants"
@@ -2513,7 +2513,7 @@ class TestSecretSources:
                 control_plane_api_keys_file=str(operators),
             )
         )
-        with pytest.raises(ValueError, match=r"^api_key and api_key_file are both given"):
+        with pytest.raises(ValueError, match=r"^api_key_file \S+ no longer holds the api_key"):
             Router.from_args(
                 RouterArgs(worker_urls=worker_urls, api_key="k", api_key_file=str(key_file))
             )
@@ -2892,6 +2892,47 @@ class TestGrandCentral:
         keywords = _rust_router_kwargs(grand_central="on", policy_spec="routing.yaml")
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
+
+    def test_the_two_policy_spec_switches_are_off_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.print_policy_spec is False
+            assert args.check_policy_spec is False
+
+    def test_the_two_policy_spec_switches_parse(self):
+        assert parse_router_args(["--print-policy-spec"]).print_policy_spec is True
+        checked = parse_router_args(["--policy-spec", "routing.yaml", "--check-policy-spec"])
+        assert checked.check_policy_spec is True
+        assert checked.policy_spec == "routing.yaml"
+
+    @pytest.mark.parametrize(
+        ("line", "said"),
+        [
+            (["--check-policy-spec"], "--check-policy-spec needs --policy-spec FILE"),
+            (
+                ["--print-policy-spec", "--policy-spec", "routing.yaml"],
+                "--print-policy-spec cannot be used with --policy-spec",
+            ),
+            (
+                ["--print-policy-spec", "--check-policy-spec"],
+                "--print-policy-spec cannot be used with --check-policy-spec",
+            ),
+        ],
+    )
+    def test_the_parser_refuses_what_the_cli_refuses_of_the_two_switches(self, line, said, capsys):
+        with pytest.raises(SystemExit) as refused:
+            parse_router_args(line)
+        assert refused.value.code == 2
+        assert said in capsys.readouterr().err
+
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--router-check-policy-spec"])
+    def test_the_serving_command_takes_neither_switch(self, switch):
+        with pytest.raises(SystemExit):
+            _prefixed([switch])
+
+    def test_the_two_policy_spec_switches_reach_the_native_constructor(self):
+        keywords = _rust_router_kwargs(print_policy_spec=True)
+        assert keywords["print_policy_spec"] is True
+        assert keywords["check_policy_spec"] is False
 
     def test_a_controllers_address_is_unset_by_default(self):
         for args in (RouterArgs(), parse_router_args([])):
