@@ -554,9 +554,10 @@ enum Confirmation {
     Idle,
     Required,
     Waiting {
-        since: Option<Instant>,
+        checked_at: Instant,
+        deferred: bool,
+        surplus: Duration,
         oldest: Instant,
-        limiting_age: Duration,
         last_receipt: Instant,
     },
 }
@@ -602,8 +603,11 @@ struct WidthAnchor {
     floor_at: Option<(Instant, Instant)>,
     polled_mask: u64,
     /// Last membership confirmed by a poll or unanimous pushes. A
-    /// complete but unverified poll can change only the listed mask.
+    /// complete but unverified poll cannot by itself retire a voter.
     confirmed_mask: u64,
+    /// A complete listing omitted these members. They may still vote
+    /// until confirmed, but rejoining requires a new reading.
+    omitted_mask: u64,
     /// A contradiction revoked verification. Keep the last announced
     /// width (zero if unknown) solely to reject overfull unions.
     conflict: Option<usize>,
@@ -629,17 +633,25 @@ impl WidthAnchor {
         self.joined_at = None;
     }
 
+    fn additions(&self, current: u64) -> u64 {
+        if self.confirmed_mask == 0 {
+            return 0;
+        }
+        current & (!self.confirmed_mask | self.omitted_mask)
+    }
+
     fn confirm_members(&mut self, current: u64, asked: Instant) {
+        let mut added = self.additions(current);
+        self.omitted_mask = 0;
         let previous = std::mem::replace(&mut self.confirmed_mask, current);
         if previous & !current != 0 {
             self.retire_before(asked);
-        } else if previous != 0 && previous != current {
+        } else if added != 0 {
             // A pure expansion preserves the previous ranks and the dates
-            // of earlier additions. Only the new IDs start at this poll.
+            // of earlier additions. Date new and rejoining IDs at this poll.
             let joined = self
                 .joined_at
                 .get_or_insert_with(|| Arc::new([None; value_bounds::MAX_RANKS]));
-            let mut added = current & !previous;
             let dates = Arc::make_mut(joined);
             while added != 0 {
                 dates[added.trailing_zeros() as usize] = Some(asked);
@@ -655,9 +667,6 @@ impl WidthAnchor {
                     .get(rank as usize)
                     .is_some_and(|start| start.is_some_and(|t| at < t))
             })
-            || (self.polled_mask != 0
-                && self.polled_mask & rank_bit(rank) == 0
-                && self.barrier.is_some_and(|b| at < b))
     }
 
     /// A poll started before a membership change cannot attest the new set.
@@ -701,6 +710,7 @@ impl WidthAnchor {
         if w.retraction {
             self.retire_before(asked);
             self.confirmed_mask = 0;
+            self.omitted_mask = 0;
             self.coverage = RankCoverage {
                 expected: w.declared,
                 // A retraction covers only rows older than the poll.
@@ -713,6 +723,9 @@ impl WidthAnchor {
         let previous = self.coverage;
         let full_listing = w.verified.is_some() && ranks == w.mask;
         let reset_width = w.complete || departed;
+        if w.complete {
+            self.omitted_mask |= self.confirmed_mask & !w.mask;
+        }
         if !w.pinned {
             self.coverage.observe(w, ranks, reset_width, full_listing);
             // Even an empty attestation can conflict with retained rows.
@@ -1060,7 +1073,6 @@ impl PushedFile {
         };
         let rows = self.samples.len();
         let mut oldest = now;
-        let mut limiting_age = Duration::ZERO;
         let mut latest_receipt = asked;
         for s in &self.samples {
             let (Some(at), Some(receipt)) = (s.pushed_sample_at, s.received) else {
@@ -1073,44 +1085,43 @@ impl PushedFile {
             {
                 return false;
             }
-            // Only the oldest sample limits verification. A different
-            // rank can arrive later and report a larger age while ahead.
-            if at < oldest {
-                oldest = at;
-                limiting_age = Duration::ZERO;
-            }
-            if at == oldest {
-                limiting_age = limiting_age.max(receipt.saturating_duration_since(at));
-            }
+            oldest = oldest.min(at);
             latest_receipt = latest_receipt.max(receipt);
         }
         if rows == 0 || oldest.saturating_duration_since(received) > PUSHED_ONE_WAY_MARGIN {
             return false;
         }
         let mut defer = true;
+        let mut surplus = Duration::ZERO;
         if let Confirmation::Waiting {
-            since,
+            checked_at,
+            deferred,
+            surplus: previous_surplus,
             oldest: previous,
-            limiting_age: previous_age,
             last_receipt,
         } = self.confirmation
         {
-            // Model groups may share a deferral for the same batch.
+            let elapsed = now.saturating_duration_since(checked_at);
             if latest_receipt == last_receipt {
-                return since.is_some_and(|at| now.saturating_duration_since(at) < interval);
+                return deferred && elapsed < interval;
             }
-            // The limiting rank can change and a partial poll can replace
-            // its row. Compare the lag of the frontier across both events.
-            defer = oldest > previous
-                && limiting_age.saturating_sub(previous_age) <= PUSHED_ONE_WAY_MARGIN;
+            // Different ranks can supply the oldest sample each tick.
+            // Require the oldest sample to advance at least half as fast
+            // as the monitor clock on average. A long step can compensate
+            // for a short one, but only for one tick of arrival jitter.
+            let progress = oldest.saturating_duration_since(previous);
+            let available = previous_surplus.saturating_add(progress);
+            defer = !progress.is_zero() && available >= elapsed / 2;
+            if defer {
+                surplus = available.saturating_sub(elapsed / 2).min(interval / 2);
+            }
             oldest = oldest.max(previous);
         }
-        // Even a stalled batch establishes the lag to compare against
-        // when the stream recovers. Replays cannot earn a deferral.
         self.confirmation = Confirmation::Waiting {
-            since: defer.then_some(now),
+            checked_at: now,
+            deferred: defer,
+            surplus,
             oldest,
-            limiting_age,
             last_receipt: latest_receipt,
         };
         defer
@@ -1194,6 +1205,7 @@ impl PushedFile {
         if ok {
             if unanimous && !pinned && self.samples.iter().all(|s| s.pushed_sample_at.is_some()) {
                 self.width.confirmed_mask = rank_mask(&self.report);
+                self.width.omitted_mask = 0;
             }
             self.confirmation = Confirmation::Idle;
         }
@@ -2230,15 +2242,23 @@ impl<G: Generation> WorkerMonitor<G> {
         // A replacement retires the old membership. A pure expansion
         // still needs to reconcile a narrower concurrent advertisement.
         let anchor = file.width.clone();
-        let previous = anchor.confirmed_mask;
-        // An unprofiled listing can confirm membership without lowering
-        // a wider push floor. Use the same join dates as observe_poll.
+        // Project the same coverage as observe_poll before discarding
+        // any push. An unprofiled listing can confirm a new member while
+        // keeping a wider push floor, but not if historical IDs contradict it.
+        let omitted = rank_mask(&file.report) & !width.mask;
+        let mut projected = anchor.coverage;
+        projected.observe(
+            &width,
+            width.mask,
+            width.complete || (can_remap && omitted != 0),
+            true,
+        );
         let confirming = !stale
-            && polled_verified.is_some()
-            && (width.complete || can_remap || rank_mask(&file.report) & !width.mask == 0);
-        let remapped = confirming && previous & !width.mask != 0;
-        let added = if confirming && previous != 0 {
-            width.mask & !previous
+            && polled_verified.is_some_and(|n| projected.observed.count_ones() as usize <= n)
+            && (width.complete || can_remap || omitted == 0);
+        let remapped = confirming && anchor.confirmed_mask & !width.mask != 0;
+        let added = if confirming {
+            anchor.additions(width.mask)
         } else {
             0
         };
