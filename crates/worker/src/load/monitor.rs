@@ -2521,7 +2521,30 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
             if !sample.keeps_rank(version, newer && !obsolete) {
                 if let Some(i) = slot {
-                    let polled_row = &load.loads[i];
+                    let polled_row = &mut load.loads[i];
+                    // A new member can report after this reply but before
+                    // batch publication. The transport margin can backdate
+                    // it across the cutoff. Keep the newer queue and KV
+                    // pressure while taking capacity from the poll.
+                    if newer
+                        && obsolete
+                        && !sample.rejected
+                        && !row.is_placeholder
+                        && !polled_row.is_placeholder
+                        && sample.belongs_to(version)
+                        && sample.pushed_sample_at.is_some_and(|at| {
+                            at.checked_add(PUSHED_ONE_WAY_MARGIN)
+                                .is_some_and(|end| end > received)
+                        })
+                    {
+                        polled_row.num_waiting_reqs = row.num_waiting_reqs;
+                        polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
+                        polled_row.num_total_reqs = polled_row
+                            .num_running_reqs
+                            .saturating_add(row.num_waiting_reqs);
+                        polled_row.token_usage = row.token_usage;
+                        polled_row.active_token_usage = row.active_token_usage;
+                    }
                     row.clone_from(polled_row);
                     row.sampled_at = Some(received);
                     replaced_push |= newer || sample.rejected;
@@ -2541,9 +2564,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     if partial && sample.belongs_to(version) {
                         next.delayed = sample.delayed;
                     }
+                    // Even a matching advertisement can corroborate a
+                    // later remap before KV profiling completes.
+                    if clear_floor {
+                        next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
+                    }
                     if let Some((n, _)) = racing {
                         next.explicit_width = racing;
-                        next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
                         next.width = RowWidth::Unverified(n.max(next.width.pushed_floor()));
                         load.dp_rank_count_unverified = true;
                     }
@@ -2994,17 +3021,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 continue;
             };
             // Replaying a push is no new evidence of engine progress.
-            // A polled row from another rank does not override a newer
-            // worker-wide stall report received during the RPC.
-            if merged.pushed < load.loads.len()
-                && file
-                    .as_deref()
-                    .and_then(|f| f.last_push_receipt)
-                    .is_none_or(|at| at < asked)
-            {
+            if merged.pushed < load.loads.len() {
                 let state = worker.runtime_state();
-                let waiting = load.total_waiting_reqs();
-                liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
+                // Preserve a newer engine stall, but still check the
+                // merged queue when a healthy push covers just one rank.
+                let stalled = state.as_deref().is_some_and(|s| s.engine_stalled())
+                    && file
+                        .as_deref()
+                        .and_then(|f| f.last_push_receipt)
+                        .is_some_and(|at| at >= asked);
+                if !stalled {
+                    let waiting = load.total_waiting_reqs();
+                    liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
+                }
             }
             if let Some(classic) = &self.classic {
                 if version.is_some() || !retired.contains_key(&Arc::as_ptr(worker).addr()) {
