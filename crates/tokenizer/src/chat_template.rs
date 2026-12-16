@@ -4777,13 +4777,13 @@ impl ChatTemplateState {
     /// `tool_use` one (see [`Self::from_config`]).
     fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
         if let Some(tool_use) = tool_use {
-            // A request is prepared (its content shape, its thinking switch)
-            // and its answer read (the prefill's think block) by the default
-            // template's answers before the template is chosen; a pair that
-            // disagrees on them is prepared for the wrong one when tools are
-            // declared, so say so once at load, naming every answer tested.
-            if tool_use.content_format != state.content_format
-                || tool_use.thinking_toggle != state.thinking_toggle
+            // A request is prepared (its thinking switch) and its answer read
+            // (the prefill's think block) by the default template's answers
+            // before the template is chosen; a pair that disagrees on them is
+            // prepared for the wrong one when tools are declared, so say so
+            // once at load, naming every answer tested. The content shape
+            // follows the template chosen (`content_format_for_tools`).
+            if tool_use.thinking_toggle != state.thinking_toggle
                 || tool_use.thinking_key_name != state.thinking_key_name
                 || tool_use.enable_thinking_alias != state.enable_thinking_alias
                 || tool_use.thinking_mode_words != state.thinking_mode_words
@@ -4791,8 +4791,6 @@ impl ChatTemplateState {
                 || tool_use.prefill_opens_think_block != state.prefill_opens_think_block
             {
                 tracing::warn!(
-                    default_content_format = ?state.content_format,
-                    tool_use_content_format = ?tool_use.content_format,
                     default_thinking_toggle = ?state.thinking_toggle,
                     tool_use_thinking_toggle = ?tool_use.thinking_toggle,
                     default_thinking_key_name = ?state.thinking_key_name,
