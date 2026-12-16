@@ -2975,9 +2975,9 @@ fn a_mismatched_llava_wire_batch_takes_no_wire_buffer() {
 /// When a trailing LLaVA 1.5 image has the same emitted size as the first image but fails
 /// the decoder limit inside the write loop, the reserved wire buffer is freed rather than
 /// leaked or returned to the pool: on a cold pool, `HELD_BYTES` rises by at least the wire
-/// buffer during the call and returns to its baseline afterward on both the formula road
-/// (square `bfloat16`) and the table road (`float16`, `float32`, and rectangular
-/// `bfloat16`).
+/// buffer during the call and returns to its baseline afterward on every road the wire
+/// takes: the patch formula (square `bfloat16`), the plane formula or the table
+/// (rectangular `bfloat16`), the packed table (`float16`) and the direct road (`float32`).
 #[test]
 fn a_trailing_llava_refusal_frees_its_reserved_wire() {
     use std::collections::HashMap;
@@ -3005,12 +3005,12 @@ fn a_trailing_llava_refusal_frees_its_reserved_wire() {
 
     let roads = [
         (
-            "default square (formula bf16 + table f16/f32)",
+            "default square (formula bf16, table f16, direct f32)",
             &square,
             336usize * 336,
         ),
         (
-            "rectangular crop (table bf16/f16/f32)",
+            "rectangular crop (plane-formula/table bf16, table f16, direct f32)",
             &rect,
             320usize * 336,
         ),
