@@ -58,9 +58,10 @@ use crate::{
     python_chat::PythonChatRenderer,
     token_text::TokenTextTable,
     traits::{
-        append_step_text, AppendedStep, ChatTemplateOutput, CheckpointFamily, DecodeStep, Decoder,
-        EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding,
-        RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
+        append_step_text, AppendedStep, ChatRenderer, ChatTemplateOutput, CheckpointFamily,
+        DecodeStep, Decoder, EncodeJob, Encoder, Encoding, IncrementalDecoder, MediaHandling,
+        PromptEncoding, RendererCapabilities, SpecialTokens, TokenIdType,
+        Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::UnigramEncoder,
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -111,6 +112,9 @@ pub struct HuggingFaceTokenizer {
     /// The family `config.json` declares, read at load and kept whatever
     /// renderer renders the prompts (see `checkpoint_family_of`).
     checkpoint_family: Option<CheckpointFamily>,
+    /// The renderer the operator chose ([`TokenizerTrait::select_chat_renderer`]),
+    /// kept so a replaced template re-selects within the choice.
+    chat_renderer: ChatRenderer,
     /// Checkpoint identity and media policy resolved when binding the template.
     glm: Option<glm::Checkpoint>,
     media_handling: MediaHandling,
@@ -472,7 +476,7 @@ struct DirectEncoders {
     #[cfg(feature = "tokenizers-v1")]
     v1: Option<V1Encoder>,
     native: Option<NativeEncoder>,
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     unigram: Option<UnigramEncoder>,
 }
 
@@ -508,7 +512,13 @@ impl DirectEncoders {
             match NativeEncoder::from_tokenizer(tokenizer) {
                 Ok(native) => (Some(native), None, None, EncodePath::Native, None),
                 Err(byte_level) => match WordPieceEncoder::from_tokenizer(tokenizer) {
-                    Ok(wordpiece) => (None, Some(wordpiece), None, EncodePath::Native, None),
+                    Ok(wordpiece) => (
+                        None,
+                        Some(Box::new(wordpiece)),
+                        None,
+                        EncodePath::Native,
+                        None,
+                    ),
                     Err(wordpiece) => match UnigramEncoder::from_tokenizer(tokenizer) {
                         Ok(unigram) => (None, None, Some(unigram), EncodePath::Native, None),
                         Err(unigram) => {
@@ -613,7 +623,7 @@ struct EncoderCore {
     /// The crate's direct WordPiece encoder (see `wordpiece`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer `native` does
     /// not serve.
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     /// The crate's direct Unigram encoder (see `unigram`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer neither encoder
     /// above serves.
@@ -679,7 +689,7 @@ impl EncoderCore {
     fn new(
         tokenizer: HfTokenizer,
         native: Option<NativeEncoder>,
-        wordpiece: Option<WordPieceEncoder>,
+        wordpiece: Option<Box<WordPieceEncoder>>,
         unigram: Option<UnigramEncoder>,
         vocabulary: Option<Vocabulary>,
         model_max_id: Option<TokenIdType>,
@@ -1813,6 +1823,7 @@ impl HuggingFaceTokenizer {
             response_template,
             eos_token_ids,
             profile: renderer.profile(),
+            chat_renderer: ChatRenderer::Auto,
             renderer,
             checkpoint_family,
             has_byte_fallback,
@@ -2536,6 +2547,7 @@ impl HuggingFaceTokenizer {
             deepseek_v31: None,
             tools_block: false,
             profile: None,
+            chat_renderer: ChatRenderer::Auto,
             has_byte_fallback,
             byte_fallback_values,
             end_reads_through_stages,
@@ -4346,12 +4358,24 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     }
 
     /// Refresh media handling and the tools block only after a replacement
-    /// template compiles successfully.
+    /// template compiles successfully. Under [`ChatRenderer::Encoder`] a GLM
+    /// checkpoint renders with GLM-5.3's encoder, which its active template
+    /// picks: a replacement that is not that template is refused, the
+    /// template and renderer in force kept.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let glm_renderer = self
             .glm
             .as_ref()
             .and_then(|checkpoint| checkpoint.renderer(Some(&template)));
+        if self.chat_renderer == ChatRenderer::Encoder
+            && self.glm.is_some()
+            && glm_renderer.is_none()
+        {
+            return Err(Error::msg(
+                "chat renderer `encoder`: the replacement chat template is not GLM-5.3's, and \
+                 the tokenizer has no prompt encoder for this checkpoint with any other template",
+            ));
+        }
         let controls = self
             .structural_controls
             .then(|| self.core.added())
@@ -4375,7 +4399,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                     Some(marks::marked_special_tokens(&self.special_tokens));
             }
         }
-        if self.glm.is_some() {
+        if self.glm.is_some() && self.chat_renderer != ChatRenderer::Template {
             self.renderer = glm_renderer.map_or(Renderer::Jinja, Renderer::Glm53);
             self.profile = self.renderer.profile();
         }
@@ -4389,6 +4413,38 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
         Ok(())
     }
+
+    /// [`ChatRenderer::Template`] renders through the Jinja template the load
+    /// bound (the checkpoint's or the one given in its place), even for a
+    /// checkpoint with the model's encoder; [`ChatRenderer::Encoder`] keeps
+    /// the encoder the load picked and refuses a load without one: a
+    /// checkpoint the architecture gives none, or a GLM checkpoint whose
+    /// active template is not GLM-5.3's.
+    fn select_chat_renderer(&mut self, renderer: ChatRenderer) -> Result<()> {
+        match renderer {
+            ChatRenderer::Auto => {}
+            ChatRenderer::Encoder => {
+                if matches!(self.renderer, Renderer::Jinja) {
+                    return Err(Error::msg(
+                        "chat renderer `encoder`: the tokenizer has no prompt encoder for this \
+                         checkpoint and chat template",
+                    ));
+                }
+            }
+            ChatRenderer::Template => {
+                if !self.chat_template.renders_without_tools() {
+                    return Err(Error::msg(
+                        "chat renderer `template`: the checkpoint has no chat template for a \
+                         request without tools and none was given (--chat-template)",
+                    ));
+                }
+                self.renderer = Renderer::Jinja;
+                self.profile = self.renderer.profile();
+            }
+        }
+        self.chat_renderer = renderer;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4397,12 +4453,16 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// Inspect the sibling `config.json` to decide which chat-template renderer to
 /// use. A missing or malformed file falls back to [`Renderer::Jinja`] without
 /// erroring (debug-logged), preserving backward compatibility for every model
-/// not in the architecture list. `has_chat_template` says whether the
-/// checkpoint (its configuration or a template file) or the operator gave a
-/// chat template: the DeepSeek V4 port stands in for the encoder module those
-/// checkpoints ship in place of one, so a checkpoint of that architecture
-/// with a template renders through the template, as the engine's own
-/// renderer does.
+/// not in the architecture list. The architecture alone decides, as it does
+/// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
+/// renders with it whatever chat template it carries or is given, and
+/// [`ChatRenderer::Template`] is the operator's way to the template. GLM-5.3
+/// is decided beside this, by its architecture and its active template.
+/// `has_chat_template` (the checkpoint's configuration, a template file
+/// beside it, or the operator's) only names the case worth a warning: the
+/// DeepSeek V4 checkpoints ship no template, so a V4-architecture checkpoint
+/// with one (`HuggingFaceTB/nanowhale-100m`, which writes DeepSeek-V3's turn
+/// format) may have been trained on it.
 fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer {
     let path = dir.join("config.json");
     if !path.exists() {
@@ -4449,11 +4509,12 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
     }
     if family == Some(CheckpointFamily::DeepseekV4) {
         if has_chat_template {
-            debug!(
+            warn!(
                 ?path,
-                "DeepseekV4 architecture with a chat template of its own; using Jinja renderer"
+                "DeepseekV4 architecture with a chat template: under --chat-renderer auto the \
+                 V4 encoder renders its prompts, and --chat-renderer template renders through \
+                 the template instead"
             );
-            return Renderer::Jinja;
         }
         debug!(?path, "selected DeepseekV4 chat-template renderer");
         return Renderer::DeepseekV4;
@@ -4478,8 +4539,8 @@ fn checkpoint_family_of(
 }
 
 /// The family the sibling `config.json` declares ([`checkpoint_family_of`]),
-/// whatever renderer the checkpoint gets: a V4 checkpoint with a chat
-/// template of its own renders through the template and is still V4. A
+/// whatever renderer the checkpoint gets: a V4 checkpoint rendered
+/// through a chat template (`--chat-renderer template`) is still V4. A
 /// missing or malformed file names none.
 fn detect_checkpoint_family(dir: &Path) -> Option<CheckpointFamily> {
     let config: serde_json::Value =
