@@ -3150,7 +3150,7 @@ async fn a_reset_evicts_a_pusher_that_left_ready_while_events_were_lost() {
 }
 
 /// A pusher replaced while registry events were lost is evicted at the
-/// reset: the replacement is polled until its own stream pushes.
+/// reset: its report and receipt are gone.
 #[tokio::test]
 async fn a_reset_evicts_a_pusher_that_was_replaced_while_events_were_lost() {
     let (registry, monitor, id) = a_pusher_no_event_reaches();

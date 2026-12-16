@@ -3,8 +3,8 @@
 //! example's, taken in as it stands (`examples/own_client/client.rs`), and
 //! the worker is that example's too. Both speak a made-up protocol: one
 //! word asked and one line answered, over TCP. The controller probes such
-//! a worker and reads its load through the client, and no line of another
-//! protocol reaches the worker.
+//! a worker through the client and never asks its load, and no line of
+//! another protocol reaches the worker.
 //!
 //! [`Controller::bind_dialing`]: smg_grand_central::service::controller::Controller::bind_dialing
 

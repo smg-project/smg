@@ -563,14 +563,16 @@ struct PushedFile {
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
-    /// Starts of a set of ranks the pushes name: a new stream or a new
-    /// advertised width starts one.
+    /// Starts of a set of ranks the pushes name (`>= 1`; `0` on a row never named).
     set: u64,
     /// The width the pushes last advertised (`0` before the first or unstated).
     set_width: usize,
     /// A stream opened since the last push that named a rank: the next such
     /// push starts a set, so an open alone changes no reading.
     reopened: bool,
+    /// A new rank joined alongside rows from an earlier set; clears once one
+    /// set names every row on file.
+    grew_across_sets: bool,
 }
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
@@ -754,9 +756,10 @@ impl PushedFile {
             samples: Vec::new(),
             series_held: false,
             queued: false,
-            set: 0,
+            set: 1,
             set_width: 0,
             reopened: false,
+            grew_across_sets: false,
         }
     }
 
@@ -785,22 +788,32 @@ impl PushedFile {
             self.reopened = false;
         }
         let set = self.set;
-        if let Some(sample) = self.samples.get_mut(at) {
-            sample.set = set;
+        let newly_named = self
+            .samples
+            .get_mut(at)
+            .is_some_and(|sample| std::mem::replace(&mut sample.set, set) == 0);
+        if newly_named
+            && self
+                .samples
+                .iter()
+                .any(|sample| sample.set != 0 && sample.set != set)
+        {
+            self.grew_across_sets = true;
         }
         let rows = self.report.loads.len();
-        if width == 0 || rows <= width {
-            return false;
-        }
         let named = self
             .samples
             .iter()
             .filter(|sample| sample.set == set)
             .count();
-        if named < width || named == rows {
+        if named == rows {
+            self.grew_across_sets = false;
+        }
+        if width == 0 || rows <= width || named < width || named == rows {
             return false;
         }
         self.retain_rows(|_, sample| sample.set == set);
+        self.grew_across_sets = false;
         self.coverage = RankCoverage {
             expected: pushed_expected_dp_ranks(&self.pusher).max(width),
             observed: rank_mask(&self.report),
@@ -831,7 +844,8 @@ impl PushedFile {
     /// publishes `1/2`.
     fn pushed_dp_ranks(&self, rows: usize) -> usize {
         let advertised = self.advertised_pushed_dp_ranks();
-        let partial = self.report.loads.iter().any(|row| row.is_placeholder) || self.mixes_sets();
+        let partial =
+            self.report.loads.iter().any(|row| row.is_placeholder) || self.mixes_sets(advertised);
         if self.pusher.dp_rank().is_none() && partial {
             advertised.max(rows.saturating_add(1))
         } else {
@@ -840,14 +854,17 @@ impl PushedFile {
     }
 
     /// Whether a row the current set has not named may be another frontend's:
-    /// the rows outnumber the set's width (any row, when it states none), or
-    /// the row last advertised another. Same width reads as the same
-    /// frontend, as on a reconnect to it.
-    fn mixes_sets(&self) -> bool {
-        let outnumbered = self.samples.len() > self.set_width;
+    /// the rows outnumber the set's width (any row, when it states none and a
+    /// row on file stated one), a new rank joined alongside an earlier set, or
+    /// the row last advertised another width. Same width and existing IDs read
+    /// as the same frontend, as on a reconnect to it.
+    fn mixes_sets(&self, advertised: usize) -> bool {
+        let outnumbered =
+            self.samples.len() > self.set_width && (self.set_width != 0 || advertised != 0);
         self.samples.iter().any(|sample| {
             sample.set != self.set
                 && (outnumbered
+                    || self.grew_across_sets
                     || (sample.pushed_width != 0 && sample.pushed_width != self.set_width))
         })
     }
@@ -1826,6 +1843,9 @@ impl<G: Generation> WorkerMonitor<G> {
             let reset_width = !stale_version && (width.complete || departed);
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
+        if clear_pushed_width || remapped {
+            file.grew_across_sets = false;
+        }
         let pushed_floor = file.pushed_dp_ranks(retained);
         let report = &mut file.report;
         report.dp_rank_count = i32::try_from(retained.max(file.coverage.floor()).max(pushed_floor))
@@ -2669,7 +2689,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             if reports.get(url).is_none_or(|file| file.pushed_by(worker)) {
                 // The pushed report goes with the worker that pushed it: a
-                // replacement is polled until its own stream pushes. The
+                // replacement reads as idle until its own stream pushes. The
                 // sink forgets under this hold, so a record of the next
                 // worker at the URL lands behind it and keeps its receipt.
                 let report = reports.remove(url);
@@ -9251,11 +9271,19 @@ mod native_loads_tests {
         const OPEN: i32 = -1;
         let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
         let at = Instant::now();
+        type RemapCase<'a> = (
+            &'a [i32],
+            Option<u32>,
+            &'a [i32],
+            Option<u32>,
+            &'a [i32],
+            bool,
+        );
         // (ranks pushed, their width, once published the ranks pushed at
         // `width` with a stream opening at each `OPEN`, ranks left, whether
         // the report lists every rank)
         #[rustfmt::skip]
-        let cases: [(&[i32], Option<u32>, &[i32], Option<u32>, &[i32], bool); 20] = [
+        let cases: [RemapCase<'_>; 26] = [
             (&[2, 3], Some(2), &[OPEN, 0, 1], Some(2), &[0, 1], true),
             (&[2, 3], Some(0), &[0, 1], Some(2), &[0, 1], true),
             (&[2, 3], None, &[0, 1], Some(2), &[0, 1], true),
@@ -9276,6 +9304,12 @@ mod native_loads_tests {
             (&[0], Some(1), &[0, OPEN], None, &[0], true),
             (&[0], Some(1), &[OPEN, 1, OPEN, 0], None, &[0, 1], false),
             (&[0], Some(1), &[OPEN, 1, OPEN, 0, 1], None, &[0, 1], true),
+            (&[0, 1], None, &[OPEN, 1], None, &[0, 1], true),
+            (&[0, 1, 2, 3], None, &[OPEN, 3], None, &[0, 1, 2, 3], true),
+            (&[2, 3], None, &[OPEN, 0, 1], None, &[0, 1, 2, 3], false),
+            (&[2, 3], None, &[OPEN, 0, 1, OPEN, 0], None, &[0, 1, 2, 3], false),
+            (&[2, 3], None, &[OPEN, 0, 1, 2, 3], None, &[0, 1, 2, 3], true),
+            (&[2], Some(2), &[OPEN, 0], Some(2), &[0, 2], false),
         ];
         for (case, (before, old_width, after, width, left, whole)) in cases.into_iter().enumerate()
         {

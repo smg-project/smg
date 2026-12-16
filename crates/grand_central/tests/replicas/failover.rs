@@ -5,7 +5,7 @@
 //! standby takes the lease when the dead leader's hold of it runs out, and
 //! the gateway that turns to it is answered under a higher term, each
 //! routing key on the worker the dead leader named, by a controller that
-//! polls the engines itself.
+//! reads the engines' pushed loads itself.
 //!
 //! What crosses the take is what a standby applies: the fleet's rows, under
 //! the ids the leader gave them, their loads, and the leader's document.
