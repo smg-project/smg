@@ -581,9 +581,7 @@ class GrpcRequestManager:
             state.time_stats.set_api_server_dispatch_time()
             release = before_send(obj, state) if before_send is not None else None
             try:
-                sent = await self._send_to_scheduler(obj)
-                if sent is not None:
-                    await sent
+                await self.send_for_request(obj, state)
             finally:
                 if release is not None:
                     release()
@@ -1286,6 +1284,34 @@ class GrpcRequestManager:
         state.event.set()
 
         logger.debug(f"Handled abort request for {recv_obj.rid}")
+
+    async def send_for_request(
+        self, obj: Any, state: GrpcReqState, finished_reason: dict | None = None
+    ) -> None:
+        """Hand ``obj`` to the scheduler on behalf of the request ``state``
+        tracks, without waiting on the socket: it sends in order, so whatever
+        is sent later follows ``obj``, and a stalled socket holds up no
+        consumer, abort or cancel. A send the socket fails later aborts that
+        request, if ``state`` still holds its id, with ``finished_reason`` or
+        the socket's error; one that fails at once raises here."""
+        sent = await self._send_to_scheduler(obj)
+        if sent is None:
+            return
+        rid = obj.rid
+
+        def abort_if_failed(sent: asyncio.Future) -> None:
+            error = None if sent.cancelled() else sent.exception()
+            if error is None or self.rid_to_state.get(rid) is not state or state.finished:
+                return
+            logger.error(f"Failed to send {type(obj).__name__} of {rid} to the scheduler: {error}")
+            reason = finished_reason or {"type": "abort", "message": str(error)}
+            abort = asyncio.get_running_loop().create_task(
+                self.abort_request(rid, finished_reason=reason)
+            )
+            self.asyncio_tasks.add(abort)
+            abort.add_done_callback(self.asyncio_tasks.discard)
+
+        sent.add_done_callback(abort_if_failed)
 
     async def _send_to_scheduler(self, obj):
         """Send an object to the scheduler via ZMQ. Returns the socket's send

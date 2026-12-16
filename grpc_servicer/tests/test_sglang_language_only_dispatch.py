@@ -62,20 +62,31 @@ class Context:
         raise grpc.aio.AbortError()
 
 
-def _scheduler_socket(manager, refuse_notices=False):
+def _kind(sent) -> str:
+    if hasattr(sent, "stream"):
+        return "generation"
+    return "notice" if hasattr(sent, "error_msg") else "abort"
+
+
+def _scheduler_socket(manager, generation="sent", notice="sent") -> list[asyncio.Future]:
     """The scheduler socket as the asyncio ZeroMQ socket answers a send: with
-    a future, here failed for an encode failure notice when ``refuse_notices``."""
+    a future, by the kind of request sent, done at once (``sent``), never done
+    (``stalls``) or failed (``fails``). Returns the futures it handed out."""
+    outcomes = {"generation": generation, "notice": notice, "abort": "sent"}
+    futures = []
 
     def send_pyobj(obj):
         manager.sent.append(obj)
         sent = asyncio.get_running_loop().create_future()
-        if refuse_notices and hasattr(obj, "error_msg"):
-            sent.set_exception(OSError("the scheduler socket is closed"))
-        else:
+        if outcomes[_kind(obj)] == "sent":
             sent.set_result(None)
+        elif outcomes[_kind(obj)] == "fails":
+            sent.set_exception(OSError("the scheduler socket is closed"))
+        futures.append(sent)
         return sent
 
     manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
+    return futures
 
 
 def _servicer(servicer_mod, monkeypatch, bridge, manager, n=1, stream=True):
@@ -305,91 +316,117 @@ def test_a_failure_the_receiver_reports_reaches_the_scheduler_for_that_request(
     }
 
 
-def test_a_failure_the_scheduler_cannot_be_told_ends_the_request_with_the_receivers_error(
-    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
+@pytest.mark.parametrize(
+    ("generation", "notice", "then", "ends_with", "handed"),
+    [
+        pytest.param(
+            "fails",
+            None,
+            None,
+            (grpc.StatusCode.INTERNAL, "the scheduler socket is closed"),
+            ["generation", "abort"],
+            id="a failed send ends the request with its error",
+        ),
+        pytest.param(
+            "stalls",
+            None,
+            "abort",
+            (grpc.StatusCode.INTERNAL, "Request aborted"),
+            ["generation", "abort"],
+            id="a stalled send holds up no abort",
+        ),
+        pytest.param(
+            "stalls",
+            None,
+            "cancel",
+            "cancelled",
+            ["generation", "abort"],
+            id="a stalled send holds up no cancel",
+        ),
+        pytest.param(
+            "stalls",
+            "stalls",
+            None,
+            "waiting",
+            ["generation", "notice"],
+            id="a stalled send holds up no failure notice",
+        ),
+        pytest.param(
+            "sent",
+            "fails",
+            None,
+            (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image"),
+            ["generation", "notice", "abort"],
+            id="a failed notice aborts with the receivers error",
+        ),
+        pytest.param(
+            "sent",
+            "stalls",
+            None,
+            "waiting",
+            ["generation", "notice"],
+            id="a queued notice leaves the request to the scheduler",
+        ),
+        pytest.param(
+            "sent",
+            "stalls",
+            "cancel",
+            "cancelled",
+            ["generation", "notice", "abort"],
+            id="a cancel leaves a queued notice queued",
+        ),
+    ],
+)
+def test_no_request_waits_on_the_scheduler_socket(
+    manager,
+    monkeypatch,
+    servicer_mod,
+    sglang,
+    scheduler_notices,
+    generation,
+    notice,
+    then,
+    ends_with,
+    handed,
 ):
+    """The socket sends in order and the request ends through its state alone:
+    the receiver is released at the send, nothing handed over is withdrawn,
+    and a send the socket fails aborts the request."""
     error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
-    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
+    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error if notice else None)
     servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
-    _scheduler_socket(manager, refuse_notices=True)
+    futures = _scheduler_socket(manager, generation=generation, notice=notice or "sent")
+    receiver, releases = sglang["receiver"], []
+    send_encode_request = receiver.send_encode_request
+
+    def recorded(obj, **kwargs):
+        releases.append(send_encode_request(obj, **kwargs))
+        return releases[-1]
+
+    receiver.send_encode_request = recorded
 
     async def scenario():
-        task, context = await _start(servicer, _request(servicer_mod, "r6"))
-        sglang["receiver"].threads[-1].join(timeout=5)
-        await asyncio.wait_for(task, timeout=5)
-        return context
-
-    context = asyncio.run(scenario())
-
-    assert context.aborted == (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image")
-    assert manager.rid_to_state == {}
-
-
-def test_a_notice_not_sent_in_time_ends_the_request_and_stays_queued(
-    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
-):
-    error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
-    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
-    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
-    monkeypatch.setattr(servicer_mod, "ENCODE_FAILURE_SEND_TIMEOUT", 0.05, raising=False)
-    stalled = []
-
-    def send_pyobj(obj):
-        manager.sent.append(obj)
-        future = asyncio.get_running_loop().create_future()
-        if hasattr(obj, "error_msg"):
-            stalled.append(future)
-        else:
-            future.set_result(None)
-        return future
-
-    manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
-
-    async def scenario():
-        task, context = await _start(servicer, _request(servicer_mod, "r8"))
-        sglang["receiver"].threads[-1].join(timeout=5)
-        await asyncio.wait_for(task, timeout=1.0)
-        assert stalled and not stalled[0].done()
-        return context
-
-    context = asyncio.run(scenario())
-
-    assert context.aborted == (grpc.StatusCode.UNAVAILABLE, "encoder e0 refused the image")
-    assert manager.rid_to_state == {}
-
-
-def test_cancelling_a_request_ends_it_at_once_and_leaves_its_failure_notice_queued(
-    manager, monkeypatch, servicer_mod, sglang, scheduler_notices
-):
-    error = SimpleNamespace(error_msg="encoder e0 refused the image", error_code=503)
-    bridge = _bridge(sglang, ["http://e0:9000"], fail_with=error)
-    servicer = _servicer(servicer_mod, monkeypatch, bridge, manager)
-    monkeypatch.setattr(servicer_mod, "ENCODE_FAILURE_SEND_TIMEOUT", 60.0, raising=False)
-    stalled = []
-
-    def send_pyobj(obj):
-        manager.sent.append(obj)
-        future = asyncio.get_running_loop().create_future()
-        if hasattr(obj, "error_msg"):
-            stalled.append(future)
-        else:
-            future.set_result(None)
-        return future
-
-    manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
-
-    async def scenario():
-        task, _ = await _start(servicer, _request(servicer_mod, "r9"))
-        sglang["receiver"].threads[-1].join(timeout=5)
+        task, context = await _start(servicer, _request(servicer_mod, "r"))
+        for thread in receiver.threads:
+            thread.join(timeout=5)
         await _settle()
-        assert stalled and not stalled[0].done()
+        if then == "abort":
+            await manager.abort_request("r")
+        elif then == "cancel":
+            task.cancel()
+        await _settle()
+        if not task.done():
+            ended = "waiting"
+        else:
+            ended = "cancelled" if task.cancelled() else context.aborted
+        kinds = [_kind(sent) for sent in manager.sent]
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=1.0)
-        assert not stalled[0].done()
+        await asyncio.gather(task, return_exceptions=True)
+        return ended, kinds
 
-    asyncio.run(scenario())
-
+    assert asyncio.run(scenario()) == (ends_with, handed)
+    assert [release.is_set() for release in releases] == [True]
+    assert not any(future.cancelled() for future in futures)
     assert manager.rid_to_state == {}
 
 
@@ -425,31 +462,6 @@ def test_only_a_request_id_with_the_health_probes_prefix_is_refused(
     assert ("reserves" in embed.aborted[1]) == refused
     if refused:
         assert generate.aborted == (grpc.StatusCode.INVALID_ARGUMENT, embed.aborted[1])
-
-
-def test_a_request_its_scheduler_send_fails_ends_with_that_error(
-    manager, monkeypatch, servicer_mod, sglang
-):
-    servicer = _servicer(servicer_mod, monkeypatch, None, manager)
-
-    def send_pyobj(obj):
-        manager.sent.append(obj)
-        future = asyncio.get_running_loop().create_future()
-        future.set_exception(OSError("the scheduler socket is closed"))
-        return future
-
-    manager.send_to_scheduler = SimpleNamespace(send_pyobj=send_pyobj)
-    request = servicer_mod.sglang_scheduler_pb2.GenerateRequest(request_id="r10")
-
-    async def scenario():
-        task, context = await _start(servicer, request)
-        await asyncio.wait_for(task, timeout=1.0)
-        return context
-
-    context = asyncio.run(scenario())
-
-    assert context.aborted == (grpc.StatusCode.INTERNAL, "the scheduler socket is closed")
-    assert manager.rid_to_state == {}
 
 
 @pytest.mark.parametrize("ended", ["finished", "replaced"])
