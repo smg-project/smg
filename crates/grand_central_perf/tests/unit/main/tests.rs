@@ -95,6 +95,11 @@ fn a_report_gives_a_finished_runs_code_again() {
         warnings: vec!["the long run ended before its memory was read".to_string()],
         ..sound
     };
+    assert_eq!(report(std::slice::from_ref(&warned)), 2);
+    // A folder that takes no `results.txt` still gives the pages and the run's code.
+    let lines = dir.path().join(RESULT_LINES_FILE);
+    fs::remove_file(&lines).unwrap();
+    fs::create_dir(&lines).unwrap();
     assert_eq!(report(&[warned]), 2);
 }
 

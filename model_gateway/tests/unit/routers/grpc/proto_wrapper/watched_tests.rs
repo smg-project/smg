@@ -22,9 +22,7 @@ use crate::routers::{
     },
 };
 
-/// A stream whose `first` frames come at once and whose `rest` wait for
-/// the returned gate, read for the client at the receiving end of the
-/// returned receiver.
+/// `first` is ready immediately. Send on the gate to release `rest` or drop the receiver to leave.
 async fn watched(
     first: Vec<vllm::GenerateResponse>,
     rest: Vec<vllm::GenerateResponse>,
@@ -39,13 +37,8 @@ async fn watched(
     )
 }
 
-/// A client that leaves while the stream waits on the engine ends the
-/// wait at once: the reader meets the end, not the engine's next frame,
-/// and nothing after it.
 #[tokio::test]
 async fn a_client_that_leaves_while_the_stream_is_parked_ends_it_at_once() {
-    // A tracked layer under the watch: its worker and its load pile show
-    // the inner stream going with the client.
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("http://w1:8000").build());
     let (_gate_tx, gate_rx) = oneshot::channel();
     let (stream, _server) =
@@ -86,9 +79,7 @@ async fn a_client_that_leaves_while_the_stream_is_parked_ends_it_at_once() {
     );
 }
 
-/// The client's leaving is seen through a decode-side wrapper too: dual
-/// dispatch wraps the watched stream in one once the prefill side has
-/// drained, and the reader asks the outer layer.
+/// Dual dispatch wraps the watch after draining prefill, so the reader asks the outer layer.
 #[tokio::test]
 async fn a_client_that_leaves_is_seen_through_the_decode_side_wrapper() {
     let (stream, _gate, rx) = watched(vec![chunk(0, "a")], vec![complete(0, "stop")]).await;
@@ -122,9 +113,6 @@ async fn a_client_that_leaves_is_seen_through_the_decode_side_wrapper() {
     );
 }
 
-/// A decode side restamps a watched stream's responses whichever layer
-/// is outside: the wrapper over the watch, as dual dispatch builds it,
-/// and the watch over the wrapper.
 #[tokio::test]
 async fn a_decode_side_restamps_over_a_watch_and_under_one() {
     let prefill = || {
@@ -159,11 +147,7 @@ async fn a_decode_side_restamps_over_a_watch_and_under_one() {
     }
 }
 
-/// The wait for the client's leaving is one for the stream's whole life,
-/// polled once, when the reader first parks on the engine: a response
-/// that is ready costs no poll of it, a parked reader polled again does
-/// not poll it again, and a client that leaves during a later park still
-/// ends the wait at once.
+/// Reuse the first park's `closed()` registration across polls and parks with the same waker.
 #[tokio::test]
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
 async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_parks() {
@@ -179,8 +163,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
     )
     .await;
     let (client, rx) = sse_channel();
-    // The sender's `closed()`, as `until_client_gone` keeps it, with its
-    // polls counted.
+    // Count polls of the same wait `until_client_gone` uses.
     let polls = Arc::new(AtomicUsize::new(0));
     let client_gone = {
         let polls = Arc::clone(&polls);
@@ -205,8 +188,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
         0,
         "a ready response costs no poll of the wait"
     );
-    // The reader parks on a task of its own, as a connection's task
-    // does, and a timer beside it polls it a second time in each park.
+    // As on a connection, the reader has its own task. The timer prompts a second poll per park.
     let reader = tokio::spawn({
         let polls = Arc::clone(&polls);
         async move {
@@ -242,8 +224,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
         stream.next().await.is_none(),
         "nothing after the client left"
     );
-    // A stream parked here and read on by another task is registered for
-    // that task's waker: the client's leaving wakes it there.
+    // After a task change, client departure must wake the new reader.
     let (mut handed, _gate, rx) = watched(vec![], vec![complete(0, "stop")]).await;
     assert!(futures::poll!(std::pin::pin!(handed.next())).is_pending());
     let reader = tokio::spawn(async move { handed.next().await });
@@ -256,8 +237,7 @@ async fn the_wait_for_the_client_is_polled_while_parked_only_and_kept_across_par
     assert!(item.is_none(), "the client's leaving is the end there too");
 }
 
-/// A client that left before the stream was first polled reads nothing:
-/// the response the engine has ready is not read for it.
+/// Check for departure before polling the engine, even when its first response is ready.
 #[tokio::test]
 async fn a_client_that_left_before_the_first_poll_reads_nothing() {
     let (mut stream, _gate, rx) = watched(vec![chunk(0, "a")], vec![]).await;
@@ -266,14 +246,7 @@ async fn a_client_that_left_before_the_first_poll_reads_nothing() {
     assert!(stream.next().await.is_none());
 }
 
-/// A reader's own stop finds the layer that tells a stream's end under
-/// each layer a reader's stream has: the tracked layer, the watch for
-/// its client and a decode side's stamp, in a reader's order and in
-/// another, and an item pulled ahead of its reader. Grand Central
-/// hears the worker's 200 each time, behind the two counts its reader
-/// hands. A stream of each shape that holds no layer asks its reader no
-/// count: a request the classic policies placed pays nothing of the
-/// hand-off.
+/// Without a report layer, classic streams must skip the token callback through every wrapper.
 #[test]
 fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     use super::{AheadStream, FanoutStream};
@@ -335,9 +308,7 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
     }
 }
 
-/// The layer goes under a stream's tracked layer, so its readers still
-/// meet a tracked stream: it names its worker, and its first item is
-/// read ahead and held back for its reader.
+/// Tracking must still expose the worker and replay the first item to the reader.
 #[tokio::test]
 async fn the_layer_goes_under_the_tracked_layer() {
     use super::{FanoutStream, FirstItem};
@@ -358,12 +329,8 @@ async fn the_layer_goes_under_the_tracked_layer() {
     );
 }
 
-/// A pair's decode stream comes to the stage stamped where its prefill
-/// reported a prefix-cache hit, and with no stamp where the readers
-/// stamp it behind the stage. The layer lies in one place for both:
-/// under the stamp, and under the tracked layer. The stamp holds a cached
-/// part here, and the stream ends with no prompt stated: its end states no
-/// cached part beside nothing.
+/// Whether decode arrives stamped or the reader stamps it later, reporting stays below both
+/// the stamp and tracking. Without a prompt, even a stamped hit goes unreported.
 #[tokio::test]
 async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     use super::FanoutStream;
@@ -401,11 +368,8 @@ async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     );
 }
 
-/// A tracked stream may hold its first item before the layer is put: a
-/// decode sent behind its prefill is waited for within its bound. The layer
-/// meets that item where it is put. A failure is told by its status, and an
-/// end with nothing on the stream as a clean end, each once. The item is
-/// still handed to the stream's reader.
+/// A bounded wait for decode after prefill may leave the first item in `Tracked`.
+/// Report its failure or clean end once at installation and leave it for the reader.
 #[tokio::test]
 async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
     use super::FirstItem;
@@ -433,8 +397,6 @@ async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
     }
 }
 
-/// The stage puts the layer before a reader watches the stream: a debug
-/// build stops at a stream watched already.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "the layer is put before the stream is watched")]
@@ -448,8 +410,6 @@ fn the_layer_is_not_put_over_a_watch() {
     stream.put_report_layer(RequestEnd::default(), None);
 }
 
-/// A client that stays reads the stream as it is: every response, a gap
-/// inside it waited out, and the end where the engine ends it.
 #[tokio::test]
 async fn a_client_that_stays_reads_the_stream_as_it_is() {
     let (mut stream, gate, _rx) = watched(

@@ -1,0 +1,30 @@
+shows: Under has-capacity and round-robin the two workers the filter keeps share the turns equally, and the filtered one serves none.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+
+script:
+  # `b`'s eight waiting reach the default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 8 }
+  - until:
+      report_read: { worker: c, running: 0, waiting: 0 }
+  - send: { as: turns, count: 12 }
+
+expect:
+  # Twelve turns of the list give each worker four. The four on `b` turn
+  # the rotation of `a` and `c`, two each from any start, so the two do
+  # not strictly alternate. Passing each to the next of the list would
+  # serve one of them eight.
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 6, c: 6 }
+  - received: { a: 6, b: 0, c: 6 }

@@ -1,0 +1,7 @@
+# One profile and no bindings: its picker draws a worker at random. The
+# filter leaves out a worker over the overload thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  draw:
+    filter: [not-overloaded]
+    pick: random

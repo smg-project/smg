@@ -60,6 +60,31 @@ fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
 }
 
 #[test]
+fn a_grpc_workers_load_is_read_from_its_push_alone() {
+    let read = |mode: &str, version: &str| {
+        let list = json!({ "workers": [{
+            "url": "http://127.0.0.1:7001", "connection_mode": mode,
+            "engine_load": { "version": version, "loads": [{ "num_waiting_reqs": 5 }] },
+        }] });
+        load_of(&list, "http://127.0.0.1:7001").map(|load| load.waiting)
+    };
+    // (the worker's wire, the version of its last report, the read)
+    let cases = [
+        ("grpc", "pushed", Some(5)),
+        ("grpc", "mock", None),
+        ("http", "mock", Some(5)),
+        ("http", "pushed", Some(5)),
+    ];
+    for (mode, version, want) in cases {
+        assert_eq!(
+            read(mode, version),
+            want,
+            "{mode} worker, `{version}` report"
+        );
+    }
+}
+
+#[test]
 fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
     let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
     // The words of the gateway's command behind the harness's fixed ones,
