@@ -717,6 +717,12 @@ impl LlavaProcessor {
         Ok(())
     }
 
+    // Keep the three per-image loops (`write_wire_images_by_formula`,
+    // `write_wire_images_direct`, `write_wire_images_by_table`) separate:
+    // unifying them behind a closure helper grew `write_wire_images_by_formula`
+    // by 496 bytes (+323 bytes across the three) and added +6 instructions on
+    // `336x336` `bfloat16` (b1) and +7 on `336x336` `float32` (b10).
+
     /// Writes each image's `[3, h, w]` planes directly from
     /// `self.transforms.table` without building a converted `WireWriter` table.
     #[inline(never)]
@@ -3991,41 +3997,16 @@ mod tests {
     }
 
     /// Compares `processor.preprocess_wire(batch, dtype)` against
-    /// `processor.preprocess(batch)` written in `dtype`: shape, token counts,
-    /// item sizes, and every byte must match.
+    /// `processor.preprocess(batch)` written in `dtype`: both paths must
+    /// succeed and match in shape, token counts, item sizes, and every byte.
     fn assert_llava_wire_matches_float_tensor(
         processor: &LlavaProcessor,
         batch: &[&DynamicImage],
         case: &str,
     ) {
-        let two_pass = match processor.preprocess(batch) {
-            Ok(inputs) => inputs,
-            Err(expected) => {
-                for dtype in [
-                    EncoderDtype::BFloat16,
-                    EncoderDtype::Float16,
-                    EncoderDtype::Float32,
-                ] {
-                    let actual = processor
-                        .preprocess_wire(batch, dtype)
-                        .expect("float wire dtype is written in one pass")
-                        .unwrap_err();
-                    assert_eq!(
-                        std::mem::discriminant(&actual),
-                        std::mem::discriminant(&expected),
-                        "{case} {dtype}: error variant {actual:?} vs {expected:?}"
-                    );
-                    assert_eq!(actual.to_string(), expected.to_string(), "{case} {dtype}");
-                }
-                assert!(
-                    processor
-                        .preprocess_wire(batch, EncoderDtype::Uint8)
-                        .is_none(),
-                    "{case}: uint8 returns None"
-                );
-                return;
-            }
-        };
+        let two_pass = processor
+            .preprocess(batch)
+            .unwrap_or_else(|err| panic!("{case}: float path must succeed, got {err}"));
         assert!(
             matches!(two_pass.encoder_input, EncoderInput::F32(_)),
             "{case}: float path returns F32"
@@ -4038,7 +4019,7 @@ mod tests {
             let one_pass = processor
                 .preprocess_wire(batch, dtype)
                 .expect("float wire dtype is written in one pass")
-                .unwrap();
+                .unwrap_or_else(|err| panic!("{case} {dtype}: wire path must succeed, got {err}"));
             assert!(
                 matches!(
                     &one_pass.encoder_input,
@@ -4062,6 +4043,42 @@ mod tests {
             let expected = two_pass.encoder_input.write_as(dtype);
             let actual = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
             assert!(actual == expected, "{case} {dtype}: bytes differ");
+        }
+        assert!(
+            processor
+                .preprocess_wire(batch, EncoderDtype::Uint8)
+                .is_none(),
+            "{case}: uint8 returns None"
+        );
+    }
+
+    /// Compares `processor.preprocess_wire(batch, dtype)` against
+    /// `processor.preprocess(batch)` on an intentionally refused batch: both
+    /// paths must fail with the same error variant and message, and `uint8`
+    /// must return `None`.
+    fn assert_llava_wire_refusal_matches_float_tensor(
+        processor: &LlavaProcessor,
+        batch: &[&DynamicImage],
+        case: &str,
+    ) {
+        let expected = processor
+            .preprocess(batch)
+            .expect_err(&format!("{case}: float path must refuse batch"));
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let actual = processor
+                .preprocess_wire(batch, dtype)
+                .expect("float wire dtype is written in one pass")
+                .expect_err(&format!("{case} {dtype}: wire path must refuse batch"));
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected),
+                "{case} {dtype}: error variant {actual:?} vs {expected:?}"
+            );
+            assert_eq!(actual.to_string(), expected.to_string(), "{case} {dtype}");
         }
         assert!(
             processor
@@ -4133,7 +4150,7 @@ mod tests {
             assert!(reused == expected, "reused 448x448 wire bytes");
         });
 
-        let sizes = [
+        let valid_sizes = [
             (1, 1),
             (7, 5),
             (16, 16),
@@ -4145,13 +4162,22 @@ mod tests {
             (336, 337),
             (640, 480),
             (480, 640),
-            (4000, 1),
-            (1, 4000),
             (4000, 15),
         ];
-        for (i, &(w, h)) in sizes.iter().enumerate() {
+        for (i, &(w, h)) in valid_sizes.iter().enumerate() {
             let img = lcg_rgb_image(w, h, 10 + i as u32);
             assert_llava_wire_matches_float_tensor(&square, &[&img], &format!("square {w}x{h}"));
+            assert_llava_wire_matches_float_tensor(&pad, &[&img], &format!("pad {w}x{h}"));
+        }
+        // Extreme strips exceed the 512 MiB resize decoder limit in Square mode
+        // (1,344,000 x 336 x 3 = 1.35 GB) while succeeding in Pad mode (4000^2 x 3 = 48 MB).
+        for (i, &(w, h)) in [(4000, 1), (1, 4000)].iter().enumerate() {
+            let img = lcg_rgb_image(w, h, 30 + i as u32);
+            assert_llava_wire_refusal_matches_float_tensor(
+                &square,
+                &[&img],
+                &format!("square {w}x{h}"),
+            );
             assert_llava_wire_matches_float_tensor(&pad, &[&img], &format!("pad {w}x{h}"));
         }
 
@@ -4578,7 +4604,7 @@ mod tests {
         // refuses it (formula road for square bf16; table road for f16, f32,
         // and non-square bf16).
         let thin = DynamicImage::new_rgb8(1, 1_586);
-        assert_llava_wire_matches_float_tensor(
+        assert_llava_wire_refusal_matches_float_tensor(
             &processor,
             &[&small_b, &thin],
             "later image refused after wire reserved (default square: formula bf16 + table f16/f32)",
@@ -4591,7 +4617,7 @@ mod tests {
             ..Default::default()
         };
         let rect_crop = LlavaProcessor::new().with_preprocessor_config(&rect_crop_cfg);
-        assert_llava_wire_matches_float_tensor(
+        assert_llava_wire_refusal_matches_float_tensor(
             &rect_crop,
             &[&small_b, &thin],
             "later image refused after wire reserved (rectangular crop: table bf16/f16/f32)",
@@ -4652,6 +4678,96 @@ mod tests {
                 "{dtype}: error variant {wire_err:?} vs {float_err:?}"
             );
             assert_eq!(wire_err.to_string(), float_err.to_string(), "{dtype}");
+        }
+    }
+
+    /// All three per-image wire walks (`write_wire_images_by_formula`,
+    /// `write_wire_images_direct`, and `write_wire_images_by_table`) return the
+    /// exact `TransformError::InvalidShape` variant and text that `stack_batch`
+    /// returns when a trailing image's prepared dimensions differ from the
+    /// first image's.
+    #[test]
+    fn write_wire_images_roads_agree_with_stack_batch_invalid_shape_text() {
+        let cfg = PreProcessorConfig {
+            do_resize: Some(false),
+            do_center_crop: Some(false),
+            ..Default::default()
+        };
+        let passthrough = LlavaProcessor::new().with_preprocessor_config(&cfg);
+
+        // Formula road (square multiple of 16, bfloat16, when formula is present).
+        if let Some(formula) = &passthrough.transforms.patch_formula {
+            let a = lcg_rgb_image(16, 16, 91);
+            let b = lcg_rgb_image(15, 14, 92);
+            let expected = passthrough.preprocess(&[&a, &b]).unwrap_err();
+            let first = passthrough.prepared_image(&a).unwrap();
+            let image_bytes = 3 * 16 * 16 * 2;
+            let mut wire = vec![0u8; 2 * image_bytes];
+            let actual = passthrough
+                .write_wire_images_by_formula(&[&a, &b], first, 16, &mut wire, image_bytes, formula)
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(actual.to_string(), expected.to_string(), "formula road");
+        }
+
+        // Direct road (8x6 = 48 px, rectangular so w != h, all float dtypes).
+        let a8 = lcg_rgb_image(8, 6, 93);
+        let b7 = lcg_rgb_image(7, 5, 94);
+        let expected_direct = passthrough.preprocess(&[&a8, &b7]).unwrap_err();
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let first = passthrough.prepared_image(&a8).unwrap();
+            let image_bytes = 3 * 8 * 6 * dtype.element_size();
+            let mut wire = vec![0u8; 2 * image_bytes];
+            let actual = passthrough
+                .write_wire_images_direct(&[&a8, &b7], first, (8, 6), &mut wire, image_bytes, dtype)
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected_direct),
+                "direct road ({dtype})"
+            );
+            assert_eq!(
+                actual.to_string(),
+                expected_direct.to_string(),
+                "direct road ({dtype})"
+            );
+        }
+
+        // Table road (17x19 = 323 px > 256, rectangular so w != h, bfloat16 and float16).
+        let a17 = lcg_rgb_image(17, 19, 95);
+        let b15 = lcg_rgb_image(15, 13, 96);
+        let expected_table = passthrough.preprocess(&[&a17, &b15]).unwrap_err();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            let first = passthrough.prepared_image(&a17).unwrap();
+            let image_bytes = 3 * 17 * 19 * dtype.element_size();
+            let mut wire = vec![0u8; 2 * image_bytes];
+            let actual = passthrough
+                .write_wire_images_by_table(
+                    &[&a17, &b15],
+                    first,
+                    (17, 19),
+                    &mut wire,
+                    image_bytes,
+                    dtype,
+                )
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected_table),
+                "table road ({dtype})"
+            );
+            assert_eq!(
+                actual.to_string(),
+                expected_table.to_string(),
+                "table road ({dtype})"
+            );
         }
     }
 
