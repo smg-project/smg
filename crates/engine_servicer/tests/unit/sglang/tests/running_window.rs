@@ -33,7 +33,7 @@ async fn check_windows(args: &str, configured: i32, expected: [u32; 2]) {
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 max_num_seqs,
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };

@@ -191,6 +191,7 @@ impl Bed {
             holder: holder.to_owned(),
             term,
             looked: true,
+            takeovers: [0; 2],
         });
     }
 

@@ -687,8 +687,9 @@ fn embeddings_and_classify_reserve_each_input_shape() {
     }
 }
 
-/// The instructions and the function calls and their outputs count with
-/// the messages routing reads.
+/// The instructions count once, in the routing text that leads with them;
+/// the function calls and their outputs count with the messages routing
+/// reads.
 #[test]
 fn a_responses_request_reserves_its_instructions_and_function_calls() {
     let instructed: ResponsesRequest = request(json!({
@@ -696,7 +697,9 @@ fn a_responses_request_reserves_its_instructions_and_function_calls() {
         "instructions": TEN_WORDS,
         "input": "hello world",
     }));
-    assert_eq!(instructed.estimated_input_tokens(Some("hello world")), 16);
+    let routing_text = instructed.routing_text();
+    assert_eq!(instructed.estimated_input_tokens(Some(&routing_text)), 16);
+    assert_eq!(instructed.estimated_input_tokens(None), 16);
 
     let tool_turn: ResponsesRequest = request(json!({
         "model": "m",
@@ -992,6 +995,80 @@ fn an_estimate_reads_the_same_with_or_without_the_routing_text() {
         "max_tokens": 8,
         "messages": [{"role": "user", "content": TEN_WORDS}],
     })));
+    let plain_msg = request::<CreateMessageRequest>(json!({
+        "model": "m",
+        "max_tokens": 8,
+        "system": [{"type": "text", "text": "system prompt"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": TEN_WORDS}]}],
+    }));
+    let plain_msg_tokens = plain_msg.estimated_input_tokens(None);
+    for extra_block in [
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}),
+        json!({"type": "document", "source": {"type": "text", "data": "doc body"}}),
+        json!({"type": "container_upload", "file_id": "file_1"}),
+        json!({
+            "type": "mcp_tool_result",
+            "tool_use_id": "mcptoolu_1",
+            "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/m.png"}}]
+        }),
+        json!({
+            "type": "web_fetch_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {
+                "type": "web_fetch_result",
+                "url": "https://example.com",
+                "content": {"type": "document", "source": {"type": "text", "data": "page"}}
+            }
+        }),
+    ] {
+        let req = request::<CreateMessageRequest>(json!({
+            "model": "m",
+            "max_tokens": 8,
+            "system": [{"type": "text", "text": "system prompt"}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": TEN_WORDS},
+                extra_block
+            ]}],
+        }));
+        same(&req);
+        assert_eq!(
+            req.estimated_input_tokens(Some(&req.routing_text())),
+            plain_msg_tokens
+        );
+    }
+    for nested_media in [
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/b.png"}}),
+        json!({"type": "document", "source": {"type": "file", "file_id": "file_2"}}),
+    ] {
+        same(&request::<CreateMessageRequest>(json!({
+            "model": "m",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "fetch", "input": {"k": "v"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": TEN_WORDS},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [
+                        {"type": "text", "text": "tool reply"},
+                        nested_media
+                    ]}
+                ]}
+            ],
+        })));
+    }
+    for block in [
+        json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}),
+        json!({"type": "document", "source": {"type": "text", "data": "doc body"}}),
+    ] {
+        same(&request::<CountMessageTokensRequest>(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": TEN_WORDS},
+                block
+            ]}],
+        })));
+    }
 }
 
 /// A call's arguments count the words of the value they parse to: a key
