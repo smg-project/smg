@@ -23,12 +23,13 @@
 mod axes;
 mod bound;
 mod expectations;
+mod spec_change;
 mod step;
 mod topology;
 mod worker;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     iter,
@@ -47,10 +48,11 @@ pub use self::{
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
-        Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
-        UntilCount, Wait,
+        Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
+        Wait,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
@@ -172,6 +174,7 @@ fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)
             Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
                 "`until.report_read`"
             }
+            Step::Spec(_) => "`spec`",
             _ => return None,
         };
         Some((index, word))
@@ -228,12 +231,38 @@ pub struct Loaded {
     pub cell: Cell,
     /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
+    /// Policy specs named by `spec` steps, by file name.
+    pub specs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Loaded {
     /// The cell's policy spec.
     pub fn spec(&self) -> PathBuf {
         self.dir.join(SPEC_FILE)
+    }
+
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
+        for name in self.specs.keys() {
+            if name != SPEC_FILE {
+                paths.push(self.dir.join(name));
+            }
+        }
+        paths
+    }
+
+    pub fn final_spec(&self) -> &[u8] {
+        self.cell
+            .script
+            .iter()
+            .rev()
+            .find_map(|step| match step {
+                Step::Spec(change) if !change.refused => {
+                    self.specs.get(&change.file).map(Vec::as_slice)
+                }
+                _ => None,
+            })
+            .unwrap_or(&self.spec_text)
     }
 }
 
@@ -247,11 +276,13 @@ pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
     let spec_text = files::read_document(&dir.join(SPEC_FILE))
         .with_context(|| format!("the {SPEC_FILE} of the cell {name}"))?;
+    let specs = spec_change::read_specs(dir, &cell, &name, &spec_text)?;
     Ok(Loaded {
         name,
         dir: dir.to_path_buf(),
         cell,
         spec_text,
+        specs,
     })
 }
 
@@ -582,6 +613,7 @@ impl Cell {
                     }
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
+                Step::Spec(spec) => spec.check().with_context(at)?,
                 Step::Wait(_) => {}
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());

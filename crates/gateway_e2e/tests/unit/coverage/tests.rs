@@ -92,6 +92,7 @@ expect: [{ answers: { of: one, status: 200 } }]
         dir: PathBuf::from(name),
         cell,
         spec_text: spec.as_bytes().to_vec(),
+        specs: BTreeMap::new(),
     }
 }
 

@@ -41,7 +41,7 @@ const POLL: Duration = Duration::from_millis(50);
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
-    let spec = match serde_yaml::from_slice::<Value>(&cell.spec_text) {
+    let spec = match serde_yaml::from_slice::<Value>(cell.final_spec()) {
         Ok(spec) => spec,
         Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
     };

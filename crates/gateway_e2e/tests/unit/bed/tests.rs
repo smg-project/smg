@@ -33,9 +33,16 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
         programs: Vec::new(),
         paths: stand_ins(),
         dir: PathBuf::new(),
+        specs: BTreeMap::new(),
         client: http::client().unwrap(),
         ports: HANDED.pick(0).unwrap(),
     }
+}
+
+/// Loads `bytes` under `name` for `bed` in `dir`, for testing `spec` steps.
+pub(crate) fn with_spec(bed: &mut Bed, dir: PathBuf, name: &str, bytes: &[u8]) {
+    bed.dir = dir;
+    bed.specs.insert(name.to_string(), bytes.to_vec());
 }
 
 /// The address of the bed's default gateway, for a test to set.
@@ -1131,6 +1138,7 @@ fn stating(words: &str) -> Loaded {
         dir: PathBuf::from("cells/only"),
         cell: serde_yaml::from_str(&text).unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
     }
 }
 

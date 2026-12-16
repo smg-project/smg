@@ -1371,6 +1371,12 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             HELD.replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
             "step 1 of the script: a held `send` under `controller`",
         ),
+        (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "controller: { replicas: [lead] }\nworkers:", 1),
+            "step 2 of the script: `spec` under `controller`",
+        ),
         // The gateway of a cell that names none is named `gateway`.
         (
             edited("      count: 20\n", "      count: 20\n      via: gateway\n"),
@@ -1423,10 +1429,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (
             step("reports: { worker: idle, muted: true }"),
             "step 3 of the script: `reports`",
-        ),
-        (
-            step("spec: { file: spec-2.yaml, refused: true }"),
-            "step 3 of the script: `spec`",
         ),
         (
             step("load: { as: steady, rate: 30, via: g1, prompt_tokens: 8 }"),
@@ -1649,7 +1651,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         "kill",
         "health",
         "reports",
-        "spec",
         "load",
         "load_rate",
         "end_load",
@@ -1724,4 +1725,115 @@ fn reserved_count_keys_never_name_workers_even_when_null() {
             );
         }
     }
+}
+
+#[test]
+fn a_spec_step_reads_its_file_and_refused_flag() {
+    let accepted = parse(&edited(
+        "- wait: { ms: 5 }",
+        "- spec: { file: spec-2.yaml }",
+    ))
+    .unwrap();
+    assert_eq!(
+        accepted.script[2],
+        Step::Spec(SpecChange {
+            file: "spec-2.yaml".to_string(),
+            refused: false,
+        })
+    );
+    let refused = parse(&edited(
+        "- wait: { ms: 5 }",
+        "- spec: { file: bad.yaml, refused: true }",
+    ))
+    .unwrap();
+    assert_eq!(
+        refused.script[2],
+        Step::Spec(SpecChange {
+            file: "bad.yaml".to_string(),
+            refused: true,
+        })
+    );
+}
+
+#[test]
+fn a_misused_spec_step_is_refused_by_name() {
+    let step = |words: &str| edited("- wait: { ms: 5 }", &format!("- {words}"));
+    for (words, named) in [
+        ("spec: null", "a step is one of"),
+        ("spec: {}", "missing field `file`"),
+        (
+            "spec: { file: spec-2.yaml, extra: true }",
+            "unknown field `extra`",
+        ),
+        (
+            "spec: { file: \"\" }",
+            "`spec.file` must be a plain file name",
+        ),
+        ("spec: { file: . }", "`spec.file` must be a plain file name"),
+        (
+            "spec: { file: .. }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: ../spec.yaml }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: sub/spec.yaml }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: /spec.yaml }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: spec.yaml/ }",
+            "`spec.file` must be a plain file name",
+        ),
+        (
+            "spec: { file: cell.yaml }",
+            "`spec.file` cannot name `cell.yaml`",
+        ),
+    ] {
+        let got = refusal(&step(words));
+        assert!(got.contains(named), "{words}: {got}");
+    }
+}
+
+#[test]
+fn load_reads_referenced_spec_files_and_tracks_final_spec() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/case");
+    fs::create_dir_all(&dir).unwrap();
+    let cell_yaml = "
+shows: A spec change.
+workers: [{ name: a }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: bad.yaml, refused: true }
+expect:
+  - answers: { of: one, status: 200 }
+";
+    fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    fs::write(dir.join(SPEC_FILE), b"first\n").unwrap();
+    fs::write(dir.join("spec-2.yaml"), b"second\n").unwrap();
+    // Missing `bad.yaml` fails at load before anything starts.
+    let missing = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(missing.contains("bad.yaml"), "{missing}");
+
+    fs::write(dir.join("bad.yaml"), b"broken\n").unwrap();
+    let loaded = load(root.path(), &dir).unwrap();
+    assert_eq!(loaded.specs["spec-2.yaml"], b"second\n");
+    assert_eq!(loaded.specs["bad.yaml"], b"broken\n");
+    assert_eq!(loaded.final_spec(), b"second\n");
+    assert_eq!(
+        loaded.files(),
+        vec![
+            dir.join(CELL_FILE),
+            dir.join(SPEC_FILE),
+            dir.join("bad.yaml"),
+            dir.join("spec-2.yaml"),
+        ]
+    );
 }
