@@ -971,7 +971,7 @@ def _check_http_worker_keys(
     registers as unknown (``crates/worker/src/workflow/metadata.rs``).
 
     The gateway's key is the one ``RouterArgs.shared_api_key`` resolves; a key
-    file is read here, and the gateway starts with the key read
+    file is read here, and once more just before the gateway starts
     (``_gateway_key_for_keyed_workers``).
     """
     worker_keys = _http_worker_keys(args)
@@ -994,24 +994,33 @@ def _check_http_worker_keys(
     return file_key
 
 
-def _gateway_key_for_keyed_workers(key_file: str, checked_key: str) -> tuple[str, str | None]:
-    """The gateway's key and key file for keyed HTTP workers, given the key
-    the file held when serve checked it against the workers' keys.
+def _gateway_key_for_keyed_workers(
+    key_file: str, key_read_at_parse: str, worker_keys: list[str]
+) -> tuple[str, str | None]:
+    """The gateway's key and key file for keyed HTTP workers.
 
     The gateway sends the key it starts with to the workers, and keeps sending
-    it after a reload, so it starts with the checked key. A regular file goes
-    beside it: the binding refuses the start if the file then holds another
-    key, and reloads from it the key the gateway accepts from clients. A file
-    that cannot be read twice, such as a pipe, is not reloaded.
+    it after a reload, so that key must be one they accept. A regular file may
+    have rotated while the workers loaded, so it is read and checked again and
+    goes beside the key read: the binding refuses the start if its own read
+    differs, and reloads from the file the key the gateway accepts from
+    clients. A file that cannot be read twice, such as a pipe, gives the key
+    read at parse time and is not reloaded.
     """
-    if stat.S_ISREG(os.stat(key_file).st_mode):
-        return checked_key, key_file
-    logger.warning(
-        "%s is not a regular file: the gateway starts with the key read from it"
-        " and does not reload it",
-        key_file,
-    )
-    return checked_key, None
+    if not stat.S_ISREG(os.stat(key_file).st_mode):
+        logger.warning(
+            "%s is not a regular file: the gateway starts with the key read from it"
+            " and does not reload it",
+            key_file,
+        )
+        return key_read_at_parse, None
+    key = RouterArgs.read_api_key_file(key_file, use_router_prefix=True)
+    if key not in worker_keys:
+        raise ValueError(
+            f"{key_file} no longer holds a key the workers accept (--api-key or VLLM_API_KEY);"
+            " the gateway sends its key to the workers"
+        )
+    return key, key_file
 
 
 def _add_trtllm_stub_args(parser: argparse.ArgumentParser) -> None:
@@ -1408,7 +1417,7 @@ class ServeOrchestrator:
         if (file_key := getattr(self.args, "router_api_key_from_file", None)) is not None:
             assert router_args.api_key_file is not None  # file_key was read from it
             router_args.api_key, router_args.api_key_file = _gateway_key_for_keyed_workers(
-                router_args.api_key_file, file_key
+                router_args.api_key_file, file_key, _http_worker_keys(self.args)
             )
         # The ZMQ handshake is shared across engine runtimes, so the router
         # cannot probe the wire protocol; forward the serve backend so the Rust

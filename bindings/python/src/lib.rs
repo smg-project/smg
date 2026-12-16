@@ -917,10 +917,11 @@ impl Router {
     /// are refused as given twice: ranking them would honour a stale secret
     /// in silence. The shared key alone may come beside its file when the
     /// file holds it: a launcher that checked the key it read starts the
-    /// gateway with that key, and the file stays the reload's source. A
-    /// refusal names the keywords, or the file's setting and its path, never
-    /// a value. The control-plane entries join the auth config the launcher
-    /// built, or one with its defaults when it built none.
+    /// gateway with that key, and the file stays the reload's source; a file
+    /// that changed since is refused by its path. A refusal names the
+    /// keywords, or the file's setting and its path, never a value. The
+    /// control-plane entries join the auth config the launcher built, or one
+    /// with its defaults when it built none.
     fn read_key_files(
         api_key: Option<String>,
         api_key_file: Option<&str>,
@@ -941,11 +942,10 @@ impl Router {
                     .value(std::path::Path::new(path))
                     .map_err(|error| error.to_string())?;
                 if value.is_some_and(|value| value != read) {
-                    return Err(
-                        "api_key and api_key_file are both given and hold different keys; \
-                         give one source"
-                            .to_string(),
-                    );
+                    return Err(format!(
+                        "api_key_file {path} no longer holds the api_key read from it; \
+                         check the file and start again"
+                    ));
                 }
                 Some(read)
             }
@@ -3097,9 +3097,9 @@ mod tests {
     }
 
     /// A value and a file for one key are refused as given twice (the
-    /// shared key when they differ); a file the reader refuses, or a bad
-    /// entry, is refused under the file's setting and path; no refusal
-    /// carries a key.
+    /// shared key, by its file's path, when they differ); a file the reader
+    /// refuses, or a bad entry, is refused under the file's setting and
+    /// path; no refusal carries a key.
     #[test]
     fn a_key_given_twice_or_a_bad_key_file_is_refused() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -3112,10 +3112,13 @@ mod tests {
             None,
             None,
         )
-        .expect_err("given twice");
+        .expect_err("the file holds another key");
         assert_eq!(
             err,
-            "api_key and api_key_file are both given and hold different keys; give one source"
+            format!(
+                "api_key_file {api_key} no longer holds the api_key read from it; \
+                 check the file and start again"
+            )
         );
         let err = Router::read_key_files(
             None,
