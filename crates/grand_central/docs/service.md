@@ -38,7 +38,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 Then use the service:
 
-- Register workers with `RegisterWorker` on the control listener through a gRPC client of your own.
+- Register, change, list or remove workers on the control listener with `smg worker`, or call `RegisterWorker` directly.
   The call takes a `RegisterWorkerRequest` of [the contract](../contracts/grand_central.proto): under `spec` the worker's `url`, its `wire` and `role` (a first registration states both), its `models` and its `health_policy`.
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).

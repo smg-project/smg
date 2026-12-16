@@ -26,13 +26,13 @@ use url::Url;
 
 use crate::server::install_crypto_provider;
 
-pub(super) struct Client {
-    rpc: GrandCentralClient<Channel>,
+pub(in crate::cli) struct Client {
+    pub(in crate::cli) rpc: GrandCentralClient<Channel>,
     principal: AsciiMetadataValue,
 }
 
 impl Client {
-    pub(super) fn new(
+    pub(in crate::cli) fn new(
         url: &Url,
         principal: AsciiMetadataValue,
         ca: Option<RootCertStore>,
@@ -58,7 +58,7 @@ impl Client {
         })
     }
 
-    fn request<T>(&self, message: T) -> Request<T> {
+    pub(in crate::cli) fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         request
             .metadata_mut()
@@ -129,7 +129,7 @@ impl Client {
     }
 }
 
-fn one_line(text: &str) -> String {
+pub(in crate::cli) fn one_line(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {

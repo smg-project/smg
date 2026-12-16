@@ -1,6 +1,6 @@
 //! Operator commands on the Grand Central control listener.
 
-mod controller;
+pub(in crate::cli) mod controller;
 
 use std::{
     ffi::OsStr,
@@ -76,14 +76,14 @@ pub(super) fn usage_error(kind: ErrorKind, message: &str) -> clap::Error {
 
 // A function parser would echo the rejected name, including control characters.
 #[derive(Clone)]
-struct PrincipalParser;
+pub(in crate::cli) struct PrincipalParser;
 
 impl TypedValueParser for PrincipalParser {
     type Value = AsciiMetadataValue;
 
     fn parse_ref(
         &self,
-        _: &clap::Command,
+        cmd: &clap::Command,
         _: Option<&clap::Arg>,
         value: &OsStr,
     ) -> Result<Self::Value, clap::Error> {
@@ -92,7 +92,7 @@ impl TypedValueParser for PrincipalParser {
             .filter(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic()))
             .and_then(|name| name.parse().ok())
             .ok_or_else(|| {
-                usage_error(
+                cmd.clone().error(
                     ErrorKind::InvalidValue,
                     "--principal requires a nonempty name in visible ASCII",
                 )
@@ -101,7 +101,7 @@ impl TypedValueParser for PrincipalParser {
 }
 
 // Check the spelling before URL parsing can discard a path or extra slash.
-fn origin(input: &str) -> Option<Url> {
+pub(in crate::cli) fn origin(input: &str) -> Option<Url> {
     let (scheme, rest) = input.split_once("://")?;
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
@@ -172,7 +172,7 @@ impl Operation {
     }
 }
 
-fn read_ca(path: &Path) -> Result<RootCertStore> {
+pub(in crate::cli) fn read_ca(path: &Path) -> Result<RootCertStore> {
     let pem = read(path, 1024 * 1024).context("invalid --ca-cert")?;
     // A PEM decoder error can quote the file.
     let certs = CertificateDer::pem_slice_iter(&pem)
