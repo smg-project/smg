@@ -788,15 +788,26 @@ pub(crate) enum UnknownId {
 /// address space so no in-memory `Sequence` seed can ever reach it).
 const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
 
+/// Longest valid UTF-8 prefix left unchecked on the first withheld token so a
+/// short valid prefix followed by a split character still settles in one
+/// `from_utf8` pass ([`Settled::Valid`]) without running
+/// `String::from_utf8_lossy`. Any second withheld token or any valid prefix of
+/// at least this length advances `checked`, capping the tradeoff at re-reading
+/// at most `REREAD_PREFIX - 1` bytes once per withheld run while keeping
+/// chained splits linear.
+const REREAD_PREFIX: usize = 32;
+
 /// The bytes a stream withholds, with how far they were read.
 #[repr(C)]
 #[derive(Default)]
 struct Withheld {
     bytes: Vec<u8>,
     /// How many leading bytes render the same whatever follows
-    /// ([`cut_start`] of `bytes`): every character and every invalid
-    /// sequence in them is complete. A step reads the bytes behind them
-    /// alone, so a run that stays withheld costs each token its own bytes.
+    /// (`<=` [`cut_start`] of `bytes`): every character and every invalid
+    /// sequence in them is complete. A step reads only the bytes behind
+    /// `checked`; on the first withheld token a valid prefix shorter than
+    /// [`REREAD_PREFIX`] stays at `0` so the completing token settles in one
+    /// pass, and any later withheld token advances `checked` past it.
     checked: usize,
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
@@ -830,11 +841,14 @@ enum Settled<'a> {
 
 impl Withheld {
     /// Checks whether the lossy text of the bytes is [`settled`], reading only
-    /// the bytes behind `checked`. When `checked` started at zero and the whole
-    /// buffer validates as UTF-8 on the first pass, returns [`Settled::Valid`]
-    /// borrowing the validated `&str` so the caller skips `from_utf8_lossy`.
+    /// the bytes behind `checked`. `had_pending` reports whether `bytes` was
+    /// already non-empty before the current token was appended; it is queried
+    /// only when an incomplete trailing sequence follows a short valid prefix.
+    /// When `checked` started at zero and the whole buffer validates as UTF-8
+    /// on the first pass, returns [`Settled::Valid`] borrowing the validated
+    /// `&str` so the caller skips `from_utf8_lossy`.
     #[inline(always)]
-    fn settled_str(&mut self) -> Settled<'_> {
+    fn settled_str(&mut self, had_pending: impl FnOnce() -> bool) -> Settled<'_> {
         let mut rest = &self.bytes[self.checked..];
         loop {
             match std::str::from_utf8(rest) {
@@ -858,14 +872,17 @@ impl Withheld {
                 Err(error) => {
                     let valid = error.valid_up_to();
                     let Some(invalid) = error.error_len() else {
-                        // The start of a character whose other bytes have
-                        // not come: it renders as U+FFFD until they do. Keep
-                        // `checked` at 0 for short valid prefixes (< 32 B) so
-                        // the completing token still validates the whole slice
-                        // once and takes `Settled::Valid`.
+                        // The start of a character whose other bytes have not
+                        // come: it renders as U+FFFD until they do. On the
+                        // first withheld token keep `checked` at 0 for valid
+                        // prefixes shorter than `REREAD_PREFIX` so the
+                        // completing token validates the whole slice once and
+                        // takes `Settled::Valid`; any later withheld token
+                        // advances `checked` so chained splits do not
+                        // re-validate completed characters.
                         #[cfg(test)]
                         count_validated(rest.len());
-                        if valid != 0 && (self.checked != 0 || valid >= 32) {
+                        if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
                             self.checked += valid;
                             self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
                         }
@@ -886,8 +903,8 @@ impl Withheld {
 
     /// Whether the lossy text of the bytes is [`settled`].
     #[inline(always)]
-    fn settled(&mut self) -> bool {
-        !matches!(self.settled_str(), Settled::Pending)
+    fn settled(&mut self, had_pending: impl FnOnce() -> bool) -> bool {
+        !matches!(self.settled_str(had_pending), Settled::Pending)
     }
 
     /// Forgets the bytes with what was read of them.
@@ -1062,7 +1079,14 @@ impl ByteLevelIncremental {
             }
             self.table.overflow_bytes(entry)
         };
-        let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
+        let emitted = withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            &self.fast_limit,
+            bytes,
+            out,
+        );
         if emitted {
             self.fast_limit = active_limit(self.skip_special_tokens);
         } else if !self.pending.bytes.is_empty() {
@@ -1101,7 +1125,7 @@ impl ByteLevelIncremental {
             self.table.overflow_bytes(entry)
         };
         self.pending.bytes.extend_from_slice(bytes);
-        if self.pending.settled() {
+        if self.pending.settled(|| self.fast_limit == 0) {
             if !self.reported && std::str::from_utf8(&self.pending.bytes).is_err() {
                 self.reported = true;
                 tracing::warn!(
@@ -1149,11 +1173,12 @@ fn withhold_into(
     pending: &mut Withheld,
     reported: &mut bool,
     fed: usize,
+    fast_limit: &u8,
     bytes: &[u8],
     out: &mut String,
 ) -> bool {
     pending.bytes.extend_from_slice(bytes);
-    match pending.settled_str() {
+    match pending.settled_str(|| *fast_limit == 0) {
         Settled::Pending => return false,
         Settled::Valid(settled) => {
             out.push_str(settled);
@@ -1693,7 +1718,7 @@ pub(crate) mod tests {
             }
         }
         dec.pending.bytes.extend_from_slice(piece.as_bytes());
-        if !dec.pending.settled() {
+        if !dec.pending.settled(|| dec.fast_limit == 0) {
             if !dec.pending.bytes.is_empty() {
                 dec.fast_limit = 0;
             }
