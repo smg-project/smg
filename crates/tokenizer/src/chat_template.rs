@@ -4833,7 +4833,8 @@ impl ChatTemplateState {
     /// The processor's template is kept only when it agrees with the default
     /// one on how a request's thinking is prepared and its answer read (the
     /// toggle, its key, whether `enable_thinking` is that key's alias and a
-    /// `thinking_mode` word decides ahead of it, the prefill's think block)
+    /// `thinking_mode` word decides ahead of it, the prefill's think block,
+    /// the word that switches `thinking_mode` off)
     /// and on how a history tool call's arguments are
     /// written: those answers are read from the default template before the
     /// request's template is chosen, so a processor template that disagrees
@@ -6103,28 +6104,18 @@ impl ChatTemplateState {
     }
 
     /// The word that switches a tri-state `thinking_mode` off, where the
-    /// template's renders show it: `None` where the template names `disabled`
-    /// among the words it compares `thinking_mode` with (`thinking_mode ==
-    /// '…'`), as MiniMax M3's does, or where `disabled` ends one bare turn's
-    /// prompt in an empty thought (`</think>`); else the first compared word
+    /// template's renders show it: `None` where `disabled` is a word of the
+    /// template's own, which renders apart from a word no template compares
+    /// (MiniMax M3's), or where `disabled` ends one bare turn's prompt in an
+    /// empty thought (`</think>`); else the first word the template compares
+    /// `thinking_mode` with (`thinking_mode == '…'`), other than `enabled`,
     /// that does. Kanana 2's template writes an empty thought for its own
     /// `no_think` and opens one for any other word, `disabled` included.
     fn rendered_thinking_mode_off(&self) -> Option<String> {
-        let source = self
-            .env
-            .as_ref()?
-            .get_template("chat")
-            .ok()?
-            .source()
-            .to_owned();
-        let words = compared_thinking_mode_words(&source);
-        if words.iter().any(|word| word == "disabled") {
-            return None;
-        }
         let messages = [serde_json::json!({"role": "user", "content": "probe"})];
         // One instant for every render, as in `rendered_thinking_default`.
         let now = render_instant();
-        let closes = |word: &str| {
+        let render = |word: &str| {
             let kwargs = HashMap::from([(
                 "thinking_mode".to_string(),
                 serde_json::Value::String(word.to_string()),
@@ -6135,34 +6126,35 @@ impl ChatTemplateState {
                 now: Some(now),
                 ..Default::default()
             };
-            self.apply(&messages, params)
-                .ok()
+            self.apply(&messages, params).ok()
+        };
+        let closes = |prompt: &Option<String>| {
+            prompt
+                .as_deref()
                 .is_some_and(|prompt| prompt.trim_end().ends_with("</think>"))
         };
-        if closes("disabled") {
+        let disabled = render("disabled");
+        if closes(&disabled) || (disabled.is_some() && disabled != render("\u{1}unnamed")) {
             return None;
         }
+        let source = self
+            .env
+            .as_ref()?
+            .get_template("chat")
+            .ok()?
+            .source()
+            .to_owned();
         // The gateway writes `enabled` for thinking on, so the off word is another.
-        words
+        compared_thinking_mode_words(&source)
             .into_iter()
-            .find(|word| word != "enabled" && closes(word))
+            .find(|word| word != "enabled" && closes(&render(word)))
     }
 }
 
 /// The words a template compares `thinking_mode` with: the quoted text of
-/// each `thinking_mode == '…'` (or `"…"`), in the order they stand. A Jinja
-/// comment (`{# … #}`) compares nothing.
+/// each `thinking_mode == '…'` (or `"…"`), in the order they stand. Only
+/// candidates: each is taken as the off word only where its render shows it.
 fn compared_thinking_mode_words(template: &str) -> Vec<String> {
-    let mut code = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find("{#") {
-        code.push_str(&rest[..open]);
-        rest = rest[open..]
-            .find("#}")
-            .map_or("", |close| &rest[open + close + 2..]);
-    }
-    code.push_str(rest);
-    let template = code.as_str();
     template
         .match_indices("thinking_mode")
         .filter_map(|(at, name)| {
