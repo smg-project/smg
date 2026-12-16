@@ -1141,6 +1141,81 @@ def test_a_tokenizer_a_restored_one_constructs_holds_its_contract(tmp_path: Path
     assert restored.draft.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
 
 
+class _DraftFirst(Tokenizer):
+    """A tokenizer that loads a draft of its own class before its own load."""
+
+    draft_source: str = ""
+
+    def __init__(
+        self, source: str | os.PathLike[str], *, draft: bool = True, **kwargs: Any
+    ) -> None:
+        if draft:
+            self.draft = _DraftFirst(
+                self.draft_source, draft=False, model="opaque-name-of-a-v4.1-draft-first"
+            )
+        super().__init__(source, **kwargs)
+
+
+class _Retrying(Tokenizer):
+    """A tokenizer whose load is retried after a first one fails."""
+
+    def __init__(self, source: str | os.PathLike[str], **kwargs: Any) -> None:
+        try:
+            super().__init__(os.path.join(source, "missing"), **kwargs)
+        except FileNotFoundError:
+            super().__init__(source, **kwargs)
+
+
+def _restore_refused_then_retried(path: Path, pickled: bytes, check: Any) -> Tokenizer:
+    """Restore `pickled` with the V4.1 checkpoint at `path` rewritten as a
+    Llama one, which is refused, then, holding the refusal's exception,
+    with the V4.1 config back; `check` asserts on the retried tokenizer."""
+    (path / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
+    with pytest.raises(RuntimeError, match="changed since this tokenizer was pickled") as refused:
+        pickle.loads(pickled)
+    (path / "config.json").write_text(json.dumps(V4_1_CONFIG))
+    restored: Tokenizer = pickle.loads(pickled)
+    check(restored)
+    assert refused.tb is not None
+    return restored
+
+
+def test_a_same_class_draft_built_before_the_load_holds_its_contract(tmp_path: Path) -> None:
+    # The draft is of the restored tokenizer's own class and is built before
+    # its `super().__init__()`: the draft holds its contract, and the
+    # restored tokenizer only once verified (a refused restore, its exception
+    # still held, holds nothing). Ids unique to this test.
+    _DraftFirst.draft_source = str(
+        write_checkpoint(tmp_path / "draft", chat_template=None, config=V4_1_CONFIG)
+    )
+    path = write_checkpoint(tmp_path / "target", chat_template=None, config=V4_1_CONFIG)
+    pickled = pickle.dumps(_DraftFirst(path, model="opaque-name-of-a-draft-first-target"))
+    gc.collect()
+
+    def check(restored: Tokenizer) -> None:
+        assert isinstance(restored, _DraftFirst)
+        for tokenizer in (restored, restored.draft):
+            assert tokenizer.provider_profile == "deepseek"
+            assert tokenizer.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
+
+    _restore_refused_then_retried(path, pickled, check)
+
+
+def test_a_retried_load_of_a_refused_restore_holds_nothing(tmp_path: Path) -> None:
+    # The restored tokenizer's `super().__init__()` fails once and is
+    # retried: the retry, in a restore refused afterwards, holds no
+    # contract either. An id unique to this test.
+    path = write_checkpoint(tmp_path, chat_template=None, config=V4_1_CONFIG)
+    pickled = pickle.dumps(_Retrying(path, model="opaque-name-of-a-retried-v4.1-load"))
+    gc.collect()
+
+    def check(restored: Tokenizer) -> None:
+        assert restored.provider_profile == "deepseek"
+        assert restored.render_chat(DISABLED_HIGH)["text"].endswith("<｜Assistant｜></think>")
+
+    _restore_refused_then_retried(path, pickled, check)
+
+
 # --- processes and threads -----------------------------------------------------
 
 

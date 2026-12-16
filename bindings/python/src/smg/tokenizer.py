@@ -213,11 +213,11 @@ def _rendered(
     )
 
 
-# The class of the tokenizer `_restore` is constructing, while it does: that
-# tokenizer holds no contract for its model id until `_restore` has verified
-# it. Its own `__init__` takes the mark off (see `Tokenizer.__init__`), so a
-# tokenizer of another class it constructs holds as usual.
-_UNVERIFIED: contextvars.ContextVar[type[Tokenizer] | None] = contextvars.ContextVar(
+# The tokenizer `_restore` is constructing, while its `__init__` runs: it
+# holds no contract for its model id until `_restore` has verified it. Any
+# other tokenizer constructed meanwhile (one its subclass's `__init__` loads,
+# of whatever class, before or after `super().__init__()`) holds as usual.
+_UNVERIFIED: contextvars.ContextVar[Tokenizer | None] = contextvars.ContextVar(
     "smg_tokenizer_unverified", default=None
 )
 
@@ -225,12 +225,22 @@ _UNVERIFIED: contextvars.ContextVar[type[Tokenizer] | None] = contextvars.Contex
 def _candidate(
     cls: type[Tokenizer], source: str, chat_template: str | None, model: str | None
 ) -> Tokenizer:
-    """A tokenizer `_restore` may refuse, constructed holding no contract."""
-    unverified = _UNVERIFIED.set(cls)
+    """A tokenizer `_restore` may refuse, constructed holding no contract.
+
+    It is constructed in the two steps `cls(...)` takes, `__new__` (a
+    subclass's own included) and then `__init__`, so that the object exists
+    to be marked while its `__init__` runs; a custom metaclass `__call__` is
+    skipped."""
+    # The arguments `cls(...)` would pass: `object.__new__` accepts them for a
+    # class that overrides `__init__` and not `__new__`, as `Tokenizer` does,
+    # and a subclass's own `__new__` gets them as it would from `cls(...)`.
+    tokenizer = cls.__new__(cls, source, chat_template=chat_template, model=model)  # type: ignore[call-arg]
+    unverified = _UNVERIFIED.set(tokenizer)
     try:
-        return cls(source, chat_template=chat_template, model=model)
+        cls.__init__(tokenizer, source, chat_template=chat_template, model=model)
     finally:
         _UNVERIFIED.reset(unverified)
+    return tokenizer
 
 
 def _restore(
@@ -341,17 +351,12 @@ class Tokenizer:
         chat_template: str | os.PathLike[str] | None = None,
         model: str | None = None,
     ) -> None:
-        # A tokenizer `_restore` constructs holds no contract until verified;
-        # the mark is taken off here, so one constructed by this `__init__`
-        # (a subclass's) holds as usual.
-        unverified = _UNVERIFIED.get() is type(self)
-        if unverified:
-            _UNVERIFIED.set(None)
+        # The tokenizer `_restore` constructs holds no contract until verified.
         self._inner = _Tokenizer(
             os.fspath(source),
             None if chat_template is None else os.fspath(chat_template),
             model,
-            not unverified,
+            _UNVERIFIED.get() is not self,
         )
         # Read once: they never change, and each read from Rust sorts them anew.
         special: dict[str, Any] = self._inner.special_tokens()
