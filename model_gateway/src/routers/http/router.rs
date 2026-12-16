@@ -437,22 +437,20 @@ impl Router {
                         let response_headers =
                             header_utils::preserve_response_headers(res.headers());
 
-                        match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
+                        match Self::read_worker_body_capped(
+                            res.bytes_stream(),
+                            self.max_payload_size,
+                            worker.url(),
+                        )
+                        .await
+                        {
                             Ok(body) => {
                                 let mut response = Response::new(Body::from(body));
                                 *response.status_mut() = status;
                                 *response.headers_mut() = response_headers;
                                 response
                             }
-                            Err(BodyReadError::TooLarge) => {
-                                worker_body_too_large(self.max_payload_size, worker.url())
-                            }
-                            // The worker's answer ended before it was whole:
-                            // the upstream's failure, under the code it had.
-                            Err(BodyReadError::Transport(e)) => error::bad_gateway(
-                                "read_response_failed",
-                                format!("Failed to read response: {}", cause(&e)),
-                            ),
+                            Err(refusal) => refusal,
                         }
                     }
                     Err(e) => {
@@ -1667,13 +1665,18 @@ impl Router {
     ) -> Response {
         // TODO: currently the sglang worker is using in-memory state management, so this implementation has to fan out to all workers.
         // Eventually, we need to have router to manage the chat history with a proper database, will update this implementation accordingly.
-        let fleet = self.worker_registry.global_generation();
-        let workers: Vec<_> = fleet
-            .pool(RoutingPool::HttpRegular)
-            .iter()
-            .filter(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
-            .cloned()
-            .collect();
+        // A background response lives on the HTTP worker that answered it: a
+        // regular worker, or the decode worker of a PD pair, whose router has
+        // no cancel of its own.
+        let workers: Vec<_> = {
+            let fleet = self.worker_registry.global_generation();
+            [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
+                .into_iter()
+                .flat_map(|family| fleet.pool(family).iter())
+                .filter(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
+                .cloned()
+                .collect()
+        };
         if workers.is_empty() {
             return match scope {
                 Some(pool) => {
@@ -1762,24 +1765,24 @@ impl Router {
                     let response_headers = header_utils::preserve_response_headers(res.headers());
                     let worker_url = res.url().clone();
 
-                    let answer =
-                        match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
-                            Ok(body) => {
-                                let mut response = Response::new(Body::from(body));
-                                *response.status_mut() = status;
-                                *response.headers_mut() = response_headers;
-                                response
-                            }
-                            Err(BodyReadError::TooLarge) => {
-                                worker_body_too_large(self.max_payload_size, worker_url.as_str())
-                            }
-                            Err(BodyReadError::Transport(e)) => error::bad_gateway(
-                                "read_response_failed",
-                                format!("Failed to read response: {}", cause(&e)),
-                            ),
-                        };
+                    let answer = match Self::read_worker_body_capped(
+                        res.bytes_stream(),
+                        self.max_payload_size,
+                        worker_url.as_str(),
+                    )
+                    .await
+                    {
+                        Ok(body) => {
+                            let mut response = Response::new(Body::from(body));
+                            *response.status_mut() = status;
+                            *response.headers_mut() = response_headers;
+                            response
+                        }
+                        Err(refusal) => refusal,
+                    };
                     // A 2xx is the worker that holds the call: its answer ends
-                    // the fan-out, a body over the limit or cut short too.
+                    // the fan-out, a body over the limit, cut short or timed
+                    // out too.
                     if status.is_success() {
                         return answer;
                     }
@@ -5496,7 +5499,7 @@ mod tests {
             (response.status(), code.cloned()),
             (
                 StatusCode::BAD_GATEWAY,
-                Some(HeaderValue::from_static("read_response_failed"))
+                Some(HeaderValue::from_static("read_response_body_failed"))
             )
         );
     }
@@ -8755,32 +8758,43 @@ mod tests {
         );
     }
 
-    /// The relay's own read of the body of a proxied GET, cut short by the
-    /// worker: the upstream's failure under the code it had.
+    /// Each route that buffers a worker's answer reads it through
+    /// `read_worker_body_capped`, so a body cut short is the same 502.
     #[tokio::test]
-    async fn a_proxied_get_whose_body_is_cut_short_is_an_upstream_failure() {
-        let addr = spawn_short_body_stub().await;
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        worker_registry.register_or_replace(Arc::new(
-            BasicWorkerBuilder::new(format!("http://{addr}"))
-                .worker_type(WorkerType::Regular)
-                .health_config(no_health_check())
-                .build(),
-        ));
-        let router = Router {
-            worker_registry,
-            ..create_test_regular_router()
-        };
+    async fn a_body_cut_short_is_one_upstream_failure_on_every_buffered_route() {
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for route in ["proxied GET", "response cancel"] {
+            let addr = spawn_short_body_stub().await;
+            let worker_registry = Arc::new(WorkerRegistry::new());
+            worker_registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new(format!("http://{addr}"))
+                    .worker_type(WorkerType::Regular)
+                    .health_config(no_health_check())
+                    .build(),
+            ));
+            let router = Router {
+                worker_registry,
+                ..create_test_regular_router()
+            };
 
-        let response = router
-            .proxy_get_request(Request::new(Body::empty()), "health")
-            .await;
+            let response = match route {
+                "proxied GET" => {
+                    router
+                        .proxy_get_request(Request::new(Body::empty()), "health")
+                        .await
+                }
+                _ => router.cancel_response(None, &tenant, "resp_1").await,
+            };
 
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            response.headers()[error::HEADER_X_SMG_ERROR_CODE],
-            "read_response_failed"
-        );
+            assert_eq!(
+                (
+                    response.status(),
+                    extract_error_code_from_response(&response)
+                ),
+                (StatusCode::BAD_GATEWAY, "read_response_body_failed"),
+                "{route}"
+            );
+        }
     }
 
     /// A worker's 200 that is not the JSON the route asked for, handed to

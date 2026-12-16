@@ -88,13 +88,19 @@ use crate::{
 const MODEL: &str = "llama-3";
 
 fn pool_worker(url: &str, pool: Option<&str>) -> BasicWorker {
-    typed_pool_worker(url, pool, WorkerType::Regular)
+    typed_pool_worker(url, pool, WorkerType::Regular, ConnectionMode::Http)
 }
 
-fn typed_pool_worker(url: &str, pool: Option<&str>, worker_type: WorkerType) -> BasicWorker {
+fn typed_pool_worker(
+    url: &str,
+    pool: Option<&str>,
+    worker_type: WorkerType,
+    connection_mode: ConnectionMode,
+) -> BasicWorker {
     let mut builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
         .worker_type(worker_type)
+        .connection_mode(connection_mode)
         .health_config(no_health_check());
     if let Some(pool) = pool {
         builder = builder
@@ -384,22 +390,32 @@ async fn two_pools_same_model_strict_isolation_across_typed_streamed_multipart_s
 }
 
 #[tokio::test]
-async fn a_cancel_asks_each_regular_worker_and_no_prefill_or_decode_worker() {
-    // Each worker answers 404, so the fan-out asks every worker it reads.
+async fn a_cancel_asks_each_http_regular_and_decode_worker_and_no_other() {
+    // Each worker answers 404 over HTTP, so the fan-out asks every worker it
+    // reads, a gRPC or ZMQ one included.
     let cancel = ["/v1/responses/{id}/cancel"];
     let (url_a, hits_a) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
     let (url_b, hits_b) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
     let (url_prefill, hits_prefill) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
     let (url_decode, hits_decode) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
+    let (url_grpc, hits_grpc) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
+    let (url_zmq, hits_zmq) = fixed_status_upstream(&cancel, StatusCode::NOT_FOUND).await;
     let pool = Some("ml/pool-p");
+    let (http, grpc, zmq) = (
+        ConnectionMode::Http,
+        ConnectionMode::Grpc,
+        ConnectionMode::Zmq,
+    );
     let router = streaming_router(
         PolicyConfig::RoundRobin,
         1024 * 1024,
         vec![
             pool_worker(&url_a, pool),
             pool_worker(&url_b, pool),
-            typed_pool_worker(&url_prefill, pool, WorkerType::Prefill),
-            typed_pool_worker(&url_decode, pool, WorkerType::Decode),
+            typed_pool_worker(&url_prefill, pool, WorkerType::Prefill, http),
+            typed_pool_worker(&url_decode, pool, WorkerType::Decode, http),
+            typed_pool_worker(&url_grpc, pool, WorkerType::Regular, grpc),
+            typed_pool_worker(&url_zmq, pool, WorkerType::Regular, zmq),
         ],
     );
     let scope = Arc::new(InferencePoolScope::new(
@@ -412,10 +428,18 @@ async fn a_cancel_asks_each_regular_worker_and_no_prefill_or_decode_worker() {
         let resp = router.cancel_response(None, meta, "resp-123").await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let asked = round + 1;
+        let hits = [
+            &hits_a,
+            &hits_b,
+            &hits_prefill,
+            &hits_decode,
+            &hits_grpc,
+            &hits_zmq,
+        ];
         assert_eq!(
-            [&hits_a, &hits_b, &hits_prefill, &hits_decode].map(|h| h.load(Ordering::SeqCst)),
-            [asked, asked, 0, 0],
-            "round {round}: regular a, regular b, prefill, decode"
+            hits.map(|h| h.load(Ordering::SeqCst)),
+            [asked, asked, 0, asked, 0, 0],
+            "round {round}: regular a, regular b, prefill, decode, gRPC regular, ZMQ regular"
         );
     }
 }
