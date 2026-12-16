@@ -4342,12 +4342,24 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     }
 
     /// Refresh media handling and the tools block only after a replacement
-    /// template compiles successfully.
+    /// template compiles successfully. Under [`ChatRenderer::Encoder`] a GLM
+    /// checkpoint renders with GLM-5.3's encoder, which its active template
+    /// picks: a replacement that is not that template is refused, the
+    /// template and renderer in force kept.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let glm_renderer = self
             .glm
             .as_ref()
             .and_then(|checkpoint| checkpoint.renderer(Some(&template)));
+        if self.chat_renderer == ChatRenderer::Encoder
+            && self.glm.is_some()
+            && glm_renderer.is_none()
+        {
+            return Err(Error::msg(
+                "chat renderer `encoder`: the replacement chat template is not GLM-5.3's, and \
+                 the tokenizer has no prompt encoder for this checkpoint with any other template",
+            ));
+        }
         let controls = self
             .structural_controls
             .then(|| self.core.added())
