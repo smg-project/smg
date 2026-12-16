@@ -895,9 +895,8 @@ struct RenderedKey {
     /// The default the text gives the boolean key, where the renders set a
     /// tri-state text answer aside.
     toggle: Option<ThinkingToggle>,
-    /// The other boolean, where it switches the template too, the key wins
-    /// where both are given, and it renders the key's own on and off prompts
-    /// (see `ChatTemplateState::alias`).
+    /// The other boolean, where it switches the template too and the key
+    /// wins where both are given (see `ChatTemplateState::alias`).
     alias: Option<ThinkingKeyName>,
     thinking_mode_words: bool,
 }
@@ -4657,10 +4656,11 @@ pub struct ChatTemplateState {
     /// the renders do not say (see `rendered_thinking_key`).
     thinking_key_name: Option<ThinkingKeyName>,
     /// The other boolean switch the template follows where its key is not
-    /// given, rendering the key's own on and off prompts, as its renders show:
-    /// `enable_thinking` beside a `thinking` key (DeepSeek-V4.1's), `thinking`
-    /// beside an `enable_thinking` key that wins over it
-    /// (`enable_thinking | default(thinking)`).
+    /// given, as its renders show: `enable_thinking` beside a `thinking` key
+    /// (DeepSeek-V4.1's), `thinking` beside an `enable_thinking` key that wins
+    /// over it (`enable_thinking | default(thinking)`). The gateway reads it
+    /// as the switch where the key is not given, and the template renders it
+    /// itself (`render_with_continuation`).
     alias: Option<ThinkingKeyName>,
     /// Whether a `thinking_mode` of `"thinking"` or `"chat"` decides the
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
@@ -4985,8 +4985,15 @@ impl ChatTemplateState {
         params: ChatTemplateParams,
     ) -> Result<(String, bool)> {
         let switch = self.kwargs_switch(params.template_kwargs);
+        // The alias this template reads that the kwargs set: the switch came
+        // from it where the key is not given.
+        let alias_read = self.alias.filter(|alias| {
+            params
+                .template_kwargs
+                .is_some_and(|kwargs| kwargs.contains_key(alias.as_kwarg()))
+        });
         self.template_for(&params)
-            .render_with_continuation(messages, params, switch)
+            .render_with_continuation(messages, params, switch, alias_read)
     }
 
     /// The template a request renders through (see
@@ -5038,12 +5045,14 @@ impl ChatTemplateState {
 
     /// Render through this template; `switch` is the thinking switch the
     /// request's kwargs set as the gateway reads them, under the answers of
-    /// the template the request was prepared by (see [`Self::kwargs_switch`]).
+    /// the template the request was prepared by (see [`Self::kwargs_switch`]),
+    /// and `alias_read` the alias of that template's key the kwargs set.
     fn render_with_continuation(
         &self,
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         switch: Option<bool>,
+        alias_read: Option<ThinkingKeyName>,
     ) -> Result<(String, bool)> {
         // A render call carries no template of its own, so the words name
         // what holds for every caller: the model has none, and only its
@@ -5111,13 +5120,18 @@ impl ChatTemplateState {
         // mode word, or the key of the template the request was prepared by,
         // where a `tool_use` or processor template renders it), else the
         // resolved preference. Skip entirely (no clone) when the caller
-        // already set this template's key: the explicit value wins.
+        // already set this template's key: the explicit value wins. Skip it
+        // too where the caller set the alias the gateway read, and this
+        // template takes that alias itself: the template renders the request
+        // as sent, which may differ from its key's render (an alias with
+        // prompts of its own), and is handed no pair of the two booleans its
+        // renders were not read with.
         if let (Some(thinking), Some(key)) = (switch.or(params.thinking), self.thinking_key_name) {
             let kwarg_key = key.as_kwarg();
-            if params
+            let key_given = params
                 .template_kwargs
-                .is_none_or(|kwargs| !kwargs.contains_key(kwarg_key))
-            {
+                .is_some_and(|kwargs| kwargs.contains_key(kwarg_key));
+            if !key_given && (alias_read.is_none() || alias_read != self.alias) {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
                 kwargs.insert(kwarg_key.to_string(), key.value(thinking));
                 let params = ChatTemplateParams {
@@ -5903,9 +5917,7 @@ impl ChatTemplateState {
     ///   key is the one whose value a render with both given follows. The
     ///   other is its alias, read where the key is not given, in either order
     ///   (`enable_thinking` beside DeepSeek-V4.1's `thinking`, `thinking` beside
-    ///   the `enable_thinking` of `enable_thinking | default(thinking)`), where
-    ///   it renders the key's own on and off prompts: the gateway renders a
-    ///   request that sends the alias alone with the key set to its value.
+    ///   the `enable_thinking` of `enable_thinking | default(thinking)`).
     /// - A tri-state text answer (`thinking_mode`) stands where
     ///   `"enabled"` and `"disabled"` render apart, or no boolean switches;
     ///   otherwise the boolean is the key (DeepSeek-V4.1's templates refuse
@@ -5960,7 +5972,6 @@ impl ChatTemplateState {
         }
         let (key, alias, (on, off)) = match (thinking, enable_thinking) {
             (Some(by_thinking), Some(by_enable)) => {
-                let renders_alike = by_thinking == by_enable;
                 let both = |thinking: bool| {
                     render(&[
                         ("thinking", thinking.into()),
@@ -5973,7 +5984,7 @@ impl ChatTemplateState {
                 {
                     (
                         ThinkingKeyName::Thinking,
-                        renders_alike.then_some(ThinkingKeyName::EnableThinking),
+                        Some(ThinkingKeyName::EnableThinking),
                         by_thinking,
                     )
                 } else if on_off.as_ref() == Some(&by_enable.1)
@@ -5981,7 +5992,7 @@ impl ChatTemplateState {
                 {
                     (
                         ThinkingKeyName::EnableThinking,
-                        renders_alike.then_some(ThinkingKeyName::Thinking),
+                        Some(ThinkingKeyName::Thinking),
                         by_enable,
                     )
                 } else {

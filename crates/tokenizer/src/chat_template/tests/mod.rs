@@ -3226,12 +3226,14 @@ fn a_processor_template_without_the_thinking_alias_is_not_used() {
     assert_eq!(state.apply(&[], switched_off).unwrap(), "default:");
 }
 
-/// A second boolean that switches the template, loses to the key where both
-/// are given, but renders prompts of its own is no alias: the gateway would
-/// render a request that sends it alone with the key set, a prompt the
-/// template does not render for that request.
+/// A second boolean that switches the template and loses to the key where
+/// both are given, but renders prompts of its own, is the key's alias all the
+/// same: the gateway reads a request that sends it alone as the switch, and
+/// the template renders that request as sent, not with the key set (which
+/// would render the key's prompt, and hand the template a pair of booleans its
+/// renders were not read with).
 #[test]
-fn a_boolean_that_renders_its_own_prompts_is_not_the_key_s_alias() {
+fn an_alias_with_prompts_of_its_own_is_read_as_the_switch_and_rendered_as_sent() {
     let template = "{%- if enable_thinking is defined -%}\
         {%- if enable_thinking -%}<think>{%- else -%}<think></think>{%- endif -%}\
         {%- elif thinking -%}<think>{%- endif -%}";
@@ -3240,7 +3242,18 @@ fn a_boolean_that_renders_its_own_prompts_is_not_the_key_s_alias() {
         state.thinking_key_name(),
         Some(ThinkingKeyName::EnableThinking)
     );
-    assert!(!state.takes_thinking_alias() && !state.takes_enable_thinking_alias());
+    assert!(state.takes_thinking_alias() && !state.takes_enable_thinking_alias());
+    let kwargs = HashMap::from([("thinking".to_string(), serde_json::json!(false))]);
+    assert_eq!(state.kwargs_switch(Some(&kwargs)), Some(false));
+    let params = ChatTemplateParams {
+        template_kwargs: Some(&kwargs),
+        ..Default::default()
+    };
+    assert_eq!(
+        state.apply(&[], params).unwrap(),
+        "",
+        "the template's own render of `thinking: false`, not the key's `<think></think>`"
+    );
 }
 
 /// A template that only binds the name `thinking` and switches on
