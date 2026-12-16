@@ -72,7 +72,7 @@ if [ "$*" = 'pip show flashinfer-python' ]; then echo 'Version: 0.7.0'; fi
         cuda_bin.joinpath("nvcc").chmod(0o755)
         self.write_tool("python3", self.python_wrapper())
         for name, version in {
-            "vllm": "0.31.0",
+            "vllm": "0.35.0",
             "sglang": "0.5.21",
             "tensorrt-llm": "1.3.0rc24",
             "cuda-bindings": "13.3.1",
@@ -227,7 +227,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
         self.assertNotEqual(self.job.joinpath(".venv").resolve(), venv)
         self.assertIn("using a fresh environment", result.stdout)
         self.run_script("ci_install_vllm.sh")
-        self.assertIn("vllm==0.31.0 --torch-backend=auto", self.commands())
+        self.assertIn("vllm==0.35.0 --torch-backend=auto", self.commands())
         self.assertIn("sudo apt-get", self.commands())
 
     def test_missing_transport_invalidates_reuse(self):
@@ -282,7 +282,7 @@ os.execv({sys.executable!r}, [{sys.executable!r}] + sys.argv[1:])
     def test_fresh_environment_keeps_legacy_install_with_unavailable_cuda(self):
         self.run_script("ci_setup_python_venv.sh", SMG_CI_BACKEND="vllm", TEST_CUDA_AVAILABLE="0")
         self.run_script("ci_install_vllm.sh", TEST_CUDA_AVAILABLE="0")
-        self.assertIn("vllm==0.31.0 --torch-backend=auto", self.commands())
+        self.assertIn("vllm==0.35.0 --torch-backend=auto", self.commands())
 
     def test_cpu_build_requires_driver_profile_and_never_bakes_pr_packages(self):
         result = subprocess.run(
