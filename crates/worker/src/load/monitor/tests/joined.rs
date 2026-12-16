@@ -1198,5 +1198,11 @@ async fn rank_width_copied_pressure_only_revotes_for_a_new_veto() {
             readings.0.load(Ordering::Relaxed),
             before + u64::from(crossing)
         );
+        // A poll may copy the pushed clear without resetting its clock.
+        let after = readings.0.load(Ordering::Relaxed);
+        let mut late = pushed(1).with_requests(1, 0);
+        late.age = Duration::from_millis(100);
+        monitor.apply_pushed_load(&w, 0, &late, at(1040));
+        assert_eq!(readings.0.load(Ordering::Relaxed), after);
     }
 }

@@ -798,7 +798,7 @@ impl WidthAnchor {
             if full_listing {
                 // A partial poll may have observed two generations before
                 // any complete listing. Retiring the extra IDs dates that swap.
-                if departed && self.conflict.is_some() {
+                if departed && (self.conflict.is_some() || previous.expected > w.polled) {
                     self.retire_before(asked);
                 }
                 self.confirm_members(w.mask, asked);
@@ -1358,6 +1358,53 @@ struct RankSample {
 }
 
 impl RankSample {
+    /// A late heartbeat can carry a newer count than a core-only row
+    /// inherited. Date each count separately without redating the row.
+    fn merge_counts(
+        &mut self,
+        row: &mut SchedulerLoadSnapshot,
+        fresh: &SchedulerLoadSnapshot,
+        fields: LoadTelemetry,
+        at: Instant,
+    ) {
+        let Some(current) = self.pushed_sample_at else {
+            return;
+        };
+        if fields.contains(LoadTelemetry::USED_TOKENS)
+            && row.kept.contains(LoadTelemetry::USED_TOKENS)
+            && self.used.is_none_or(|old| old < at)
+        {
+            row.num_used_tokens = fresh.num_used_tokens;
+            self.used = Some(at);
+            row.kept_used_tokens_age_ms = age_at(&mut self.used, true, current);
+        }
+        if fields.contains(LoadTelemetry::TOTAL_TOKENS)
+            && row.kept.contains(LoadTelemetry::TOTAL_TOKENS)
+            && self.total.is_none_or(|old| old < at)
+        {
+            row.max_total_num_tokens = fresh.max_total_num_tokens;
+            self.total = Some(at);
+            row.kept_total_tokens_age_ms = age_at(&mut self.total, true, current);
+        }
+    }
+
+    /// A poll can corroborate a retained push even after an older
+    /// receipt. Its own width and time must both match the new set.
+    fn corroborate(&mut self, target: usize, asked: Instant) {
+        if self.rejected
+            && self.width.pushed_floor() <= target
+            && self
+                .pushed_sample_at
+                .is_some_and(|at| at >= asked && self.advertised == Some((target, at)))
+        {
+            self.rejected = false;
+            self.width = RowWidth::Verified {
+                count: target,
+                pushed_floor: target,
+            };
+        }
+    }
+
     fn advertised_width(&self) -> usize {
         self.advertised.map_or(0, |(n, _)| n)
     }
@@ -1889,7 +1936,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
-            Ok(at) if keep_live => at,
+            Ok(at) if keep_live => {
+                if !retired {
+                    file.samples[at].merge_counts(
+                        &mut report.loads[at],
+                        &fresh,
+                        record.telemetry(),
+                        sampled_at,
+                    );
+                }
+                at
+            }
             Ok(at) => {
                 let previous = std::mem::replace(&mut report.loads[at], fresh);
                 keep_telemetry(&mut report.loads[at], previous, record.telemetry());
@@ -2394,7 +2451,8 @@ impl<G: Generation> WorkerMonitor<G> {
             dropped_floors
         } else if dropped_floors != 0
             || replaces_member
-            || (omitted != 0 && anchor.conflict.is_some())
+            || (omitted != 0
+                && (anchor.conflict.is_some() || anchor.coverage.expected > width.polled))
         {
             width.mask
         } else {
@@ -2419,6 +2477,9 @@ impl<G: Generation> WorkerMonitor<G> {
             // verified listing. A newer push can still contradict the poll.
             if slot.is_none() && confirming && obsolete_omission(*rank, sample) {
                 return false;
+            }
+            if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
+                sample.corroborate(poll_target, asked);
             }
             // Prefer a current poll row over an older membership's reading.
             let obsolete = !stale
