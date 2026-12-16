@@ -3153,8 +3153,9 @@ mod tests {
 
     /// Direct `ByteLevelIncremental::seed` on a tiktoken vocabulary suppresses
     /// seed-held bytes on an immediate `finish_into`, leaves the decoder clean
-    /// afterward, clears the guard on a slow step so a subsequent withheld tail
-    /// still flushes, and keeps `main`'s pre-existing continuation behavior
+    /// afterward, clears the guard on a slow `step` or `step_into` so a
+    /// subsequent withheld tail still flushes, and keeps `main`'s pre-existing
+    /// continuation behavior
     /// (`seed([5]) + step(3) -> " é"`, matching both `Sequence` and the window
     /// step — kept as `main`'s behavior, not endorsed).
     #[test]
@@ -3213,6 +3214,25 @@ mod tests {
             let mut tail = String::new();
             assert!(dec.finish_into(&mut tail).expect("tail after step"));
             assert_eq!(tail, " \u{FFFD}");
+
+            // `step_into` clears the guard as `step` does.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut tail = String::new();
+            assert!(!dec.step_into(2, &mut tail).expect("step_into 2"));
+            assert!(dec.finish_into(&mut tail).expect("tail after step_into"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // A seed-held lead byte the next token completes streams at once,
+            // and bytes withheld after it still flush at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[2]).expect("seed");
+            let mut out = String::new();
+            assert!(dec.step_into(3, &mut out).expect("step_into 3"));
+            assert_eq!(out, "\u{00E9}");
+            assert!(!dec.step_into(4, &mut out).expect("step_into 4"));
+            assert!(dec.finish_into(&mut out).expect("finish after step_into"));
+            assert_eq!(out, "\u{00E9}\u{FFFD}");
         }
     }
 

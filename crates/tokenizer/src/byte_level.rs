@@ -2709,9 +2709,9 @@ pub(crate) mod tests {
 
     /// Direct `ByteLevelIncremental::seed` on a HuggingFace byte-level
     /// vocabulary suppresses seed-held bytes on an immediate `finish_into`,
-    /// leaves the decoder clean afterward, clears the guard on a slow step so
-    /// a subsequent withheld tail still flushes, and keeps `main`'s
-    /// pre-existing continuation behavior (`" é"` on `seed([space+0xC3])` then
+    /// leaves the decoder clean afterward, clears the guard on a slow `step`
+    /// or `step_into` so a subsequent withheld tail still flushes, and keeps
+    /// `main`'s pre-existing continuation behavior (`" é"` on `seed([space+0xC3])` then
     /// `step(0xA9)` across direct decoder, `Sequence`, and window `decode_step`
     /// — kept as `main`'s behavior, not endorsed).
     #[test]
@@ -2772,6 +2772,14 @@ pub(crate) mod tests {
             assert_eq!(dec.step(lead).expect("step lead"), "");
             let mut tail = String::new();
             assert!(dec.finish_into(&mut tail).expect("tail after step"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // `step_into` clears the guard as `step` does.
+            let mut dec = smg.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[space_lead]).expect("seed");
+            let mut tail = String::new();
+            assert!(!dec.step_into(lead, &mut tail).expect("step_into lead"));
+            assert!(dec.finish_into(&mut tail).expect("tail after step_into"));
             assert_eq!(tail, " \u{FFFD}");
         }
     }
