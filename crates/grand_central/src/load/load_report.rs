@@ -57,18 +57,12 @@ pub(crate) fn sampled_row(
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
-    let complete = report.lists_every_rank();
+    // A rank out of the current ones counts as one the report left out.
+    let counted = report.current_ranks().count();
+    let complete = report.lists_every_rank() && counted == report.loads.len();
     let mut prefill_rate: Option<f64> = complete.then_some(0.0);
     let mut resident: Option<i128> = complete.then_some(0);
-    let mut counted = 0usize;
-    for rank in &report.loads {
-        // A rank a newer poll left out adds nothing, as if the report left it out.
-        if rank.verdict_excluded {
-            prefill_rate = None;
-            resident = None;
-            continue;
-        }
-        counted += 1;
+    for rank in report.current_ranks() {
         let own = rank.sampled_at.unwrap_or(sampled_at);
         oldest = Some(own.min(oldest.unwrap_or(own)));
         running += i64::from(rank.num_running_reqs);
@@ -208,8 +202,8 @@ pub fn signal_values(
     sampled_at: Instant,
     mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
 ) {
-    // A rank a newer poll left out states no value, so no name has every rank.
-    if columns.is_empty() || report.loads.iter().any(|rank| rank.verdict_excluded) {
+    // A rank out of the current ones states no value, so no name has every rank.
+    if columns.is_empty() || report.current_ranks().count() < report.loads.len() {
         return;
     }
     let ranks = match report.loads.as_slice() {

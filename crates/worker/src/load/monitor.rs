@@ -1723,6 +1723,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             sample.unpublished = false;
+            row.verdict_excluded = sample.verdict_excluded;
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {

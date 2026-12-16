@@ -121,8 +121,7 @@ impl Reading {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let busy = state == SampleState::Live
             && load
-                .loads
-                .iter()
+                .current_ranks()
                 .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
         Self {
             load,

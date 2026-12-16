@@ -520,6 +520,10 @@ async fn an_omitted_pre_poll_push_stays_out_of_the_polls_verdict_in_either_flush
                 assert_eq!(polled, u64::from(*reading), "{case}");
             } else {
                 assert_eq!(worker.is_overloaded(), *vetoed, "{case}");
+                let snapshot = monitor.load_snapshot();
+                let report = snapshot.get(worker.url()).expect("a report on file");
+                let queued: i32 = report.current_ranks().map(|r| r.num_waiting_reqs).sum();
+                assert!(*vetoed || queued < 8, "{case}: the omitted push counts");
             }
         }
     }

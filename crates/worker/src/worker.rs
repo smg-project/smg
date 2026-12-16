@@ -2350,6 +2350,13 @@ impl WorkerLoadResponse {
             .sum()
     }
 
+    /// The ranks whose counts are current. A rank a newer poll left out and
+    /// that has not pushed since is on file but in no load reading: no sum,
+    /// no busy test and no report served onward counts it.
+    pub fn current_ranks(&self) -> impl Iterator<Item = &SchedulerLoadSnapshot> {
+        self.loads.iter().filter(|rank| !rank.verdict_excluded)
+    }
+
     /// Whether the report lists at least one entry and as many as the ranks it
     /// states: a report short of a rank states no whole-worker sum.
     pub fn lists_every_rank(&self) -> bool {
