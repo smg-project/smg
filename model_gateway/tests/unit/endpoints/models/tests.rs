@@ -898,11 +898,16 @@ async fn a_canonical_id_that_is_another_cards_alias_answers_its_own_card() {
     assert_eq!(body["id"], "org/second");
 }
 
-/// A name one or two cards claim as an alias answers the model a batch registers under it,
-/// while the batch holds that model back and once it publishes it.
+/// A name a batch registers a self-hosted model under is listed once and retrieved as that model
+/// while the batch holds it back and once it publishes it: a name one or two cards claimed as an
+/// alias, and a name an external worker's refreshed catalogue shows.
 #[tokio::test]
-async fn a_name_a_batch_moves_from_an_alias_to_a_model_answers_throughout() {
-    for claimants in [vec!["base"], vec!["base", "other"]] {
+async fn a_name_a_batch_registers_a_model_under_answers_it_throughout() {
+    for (claimants, refreshed) in [
+        (vec!["base"], false),
+        (vec!["base", "other"], false),
+        (vec!["base"], true),
+    ] {
         let cards = claimants
             .iter()
             .map(|&id| {
@@ -912,20 +917,45 @@ async fn a_name_a_batch_moves_from_an_alias_to_a_model_answers_throughout() {
             })
             .collect();
         let registry = registry_with(cards);
+        if refreshed {
+            let external: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new("http://external.invalid:8000")
+                    .runtime_type(RuntimeType::External)
+                    .models(vec![ModelCard::new("e")])
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            registry.register(Arc::clone(&external));
+            assert!(registry.refresh_models(&external, vec![ModelCard::new("m")]));
+        }
+        let page = Default::default();
+        let list = || registry_models_response(&registry, ModelShape::OpenAi, &page, rid());
 
-        let during = registry.batch_membership(2, || {
+        let (found, listed) = registry.batch_membership(2, || {
             register_worker(
                 &registry,
                 "http://second.invalid:8000",
                 vec![ModelCard::new("m")],
             );
-            retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).now_or_never()
+            let found =
+                retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).now_or_never();
+            (found, list().now_or_never())
         });
-        let during = during.expect("an answer without waiting");
-        assert_eq!(json_of(during).await["id"], "m", "{claimants:?}");
-
-        let after = retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).await;
-        assert_eq!(json_of(after).await["id"], "m");
+        let during = (
+            found.expect("an answer without waiting"),
+            listed.expect("a list without waiting"),
+        );
+        let after = (
+            retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).await,
+            list().await,
+        );
+        for (when, (found, listed)) in [("during", during), ("after", after)] {
+            let case = format!("{when} the batch, {claimants:?}, refreshed: {refreshed}");
+            assert_eq!(json_of(found).await["id"], "m", "{case}");
+            let listed = json_of(listed).await;
+            let named_m = listed_ids(&listed).into_iter().filter(|&id| id == "m");
+            assert_eq!(named_m.count(), 1, "{case}: {listed}");
+        }
     }
 }
 

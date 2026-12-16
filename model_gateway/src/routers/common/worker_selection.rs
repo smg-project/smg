@@ -222,8 +222,7 @@ impl<'a> WorkerSelector<'a> {
 
     /// The fleet's workers that serve the request's model and pass its
     /// filters. Where the fleet's workers name several default providers,
-    /// only the ones whose provider for the model the router takes: the one
-    /// the gateway picks the model's router by.
+    /// only the ones the router takes for the model.
     fn model_workers<'s>(
         fleet: &'s RoutingSnapshot,
         req: &'s SelectWorkerRequest<'s>,
@@ -231,7 +230,9 @@ impl<'a> WorkerSelector<'a> {
         let router = req.router.as_ref().filter(|_| fleet.several_providers());
         fleet
             .serving(req.model_id)
-            .filter(move |(_, provider)| router.is_none_or(|router| router.takes(*provider)))
+            .filter(move |(_, served_as)| {
+                router.is_none_or(|router| served_as.taken_by(|provider| router.takes(provider)))
+            })
             .map(|(worker, _)| worker)
             .filter(move |worker| Self::matches_worker_filters(worker, req))
             .filter(move |worker| !req.require_realtime_capable || worker.is_realtime_capable())
@@ -495,6 +496,44 @@ mod tests {
                 .await
                 .expect("the Anthropic router takes the proxy");
             assert_eq!(picked.url(), "http://127.0.0.1:18092", "{status:?}");
+        }
+    }
+
+    /// A worker naming no provider is taken by the fallback router and by
+    /// its URL's provider's router, whatever the other workers' status.
+    #[tokio::test]
+    async fn a_router_takes_an_unnamed_worker_by_its_url_whatever_other_workers_status() {
+        let registry = WorkerRegistry::new();
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": "https://api.anthropic.com",
+            "runtime_type": "external",
+        }))
+        .expect("worker spec");
+        let anthropic = BasicWorkerBuilder::from_spec(spec).health_config(no_health_check());
+        registry.register_or_replace(Arc::new(anthropic.build()));
+        let openai = provider_worker("http://127.0.0.1:18094", "openai", "gpt-4o");
+        registry.register_or_replace(Arc::clone(&openai));
+
+        for (router, status, taken) in [
+            (known::ANTHROPIC, WorkerStatus::Ready, true),
+            (known::ANTHROPIC, WorkerStatus::NotReady, true),
+            (known::OPENAI, WorkerStatus::Ready, true),
+            (known::OPENAI, WorkerStatus::NotReady, true),
+            (known::GEMINI, WorkerStatus::Ready, false),
+            (known::GEMINI, WorkerStatus::NotReady, false),
+        ] {
+            openai.set_status(status);
+            let picked = WorkerSelector::new(&registry)
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "claude-x",
+                    router: Some(router),
+                    ..Default::default()
+                })
+                .await
+                .ok();
+            let picked = picked.as_ref().map(|worker| worker.url());
+            let wanted = taken.then_some("https://api.anthropic.com");
+            assert_eq!(picked, wanted, "{} {status:?}", router.router_id);
         }
     }
 

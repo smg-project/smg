@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
@@ -143,6 +143,7 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
+    first_self_hosted: Option<usize>,
     fleet: FleetLookups,
 }
 
@@ -243,6 +244,9 @@ impl RoutingSnapshot {
                 *first.get_or_insert_with(|| model_id.to_owned()) != model_id
             })
         });
+        let first_self_hosted = members
+            .iter()
+            .position(|worker| worker.metadata().spec.runtime_type != RuntimeType::External);
         Self {
             members,
             pools,
@@ -252,6 +256,7 @@ impl RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
+            first_self_hosted,
             fleet,
         }
     }
@@ -309,14 +314,34 @@ impl RoutingSnapshot {
         self.several_models
     }
 
+    /// The card of id `model_id` of the first self-hosted member that has
+    /// one. Asked of a model's generation, it reads no external member.
+    pub fn self_hosted_card(&self, model_id: &str) -> Option<ModelCard> {
+        let mut card = None;
+        self.members
+            .get(self.first_self_hosted?..)?
+            .iter()
+            .filter(|worker| worker.metadata().spec.runtime_type != RuntimeType::External)
+            .any(|worker| {
+                worker.any_model(&mut |candidate| {
+                    let hit = candidate.id == model_id;
+                    if hit {
+                        card = Some(candidate.clone());
+                    }
+                    hit
+                })
+            });
+        card
+    }
+
     /// The members that serve `model_id`, in member order: those with a card
-    /// of that id or alias, and those with no card. Each comes with its
-    /// provider for the model, as [`Worker::provider_for_model`] answers.
+    /// of that id or alias, and those with no card. Each comes with the
+    /// providers it serves the model as.
     /// Kept by the fleet's generation only, as are the reads below.
     pub fn serving(
         &self,
         model_id: &str,
-    ) -> impl Iterator<Item = (&Arc<dyn Worker>, Option<&ProviderType>)> {
+    ) -> impl Iterator<Item = (&Arc<dyn Worker>, ServedAs<'_>)> {
         let serving = &self.fleet.serving;
         let mut carded = serving.carded.get(model_id).map_or(&[][..], |at| at);
         let mut wildcard = &serving.wildcard[..];
@@ -335,7 +360,11 @@ impl RoutingSnapshot {
                 (any, None)
             };
             let worker = self.members.get(at)?;
-            Some((worker, provider.or_else(|| worker.default_provider())))
+            let served_as = ServedAs {
+                named: provider.or_else(|| worker.default_provider()),
+                by_url: serving.by_url.get(&at),
+            };
+            Some((worker, served_as))
         })
     }
 
@@ -440,6 +469,8 @@ struct ServingIndex {
     carded: FxHashMap<String, Box<[Server]>>,
     /// The members with no card, which serve any model.
     wildcard: Box<[usize]>,
+    /// The provider of each member's URL, where its spec names none.
+    by_url: FxHashMap<usize, ProviderType>,
     several_providers: bool,
 }
 
@@ -447,7 +478,14 @@ impl ServingIndex {
     fn of(members: &Workers) -> Self {
         let mut carded = FxHashMap::<String, Vec<Server>>::default();
         let mut wildcard = Vec::new();
+        let mut by_url = FxHashMap::default();
         for (at, worker) in members.iter().enumerate() {
+            let spec = &worker.metadata().spec;
+            if spec.provider.is_none() {
+                if let Some(provider) = ProviderType::from_url(&spec.url) {
+                    by_url.insert(at, provider);
+                }
+            }
             let mut has_card = false;
             worker.any_model(&mut |card| {
                 has_card = true;
@@ -468,7 +506,7 @@ impl ServingIndex {
             }
             // The first registration card naming a model gives its provider:
             // in reverse, the first one writes last.
-            for card in worker.metadata().spec.models.all().iter().rev() {
+            for card in spec.models.all().iter().rev() {
                 for name in std::iter::once(&card.id).chain(&card.aliases) {
                     let server = carded
                         .get_mut(name.as_str())
@@ -486,10 +524,31 @@ impl ServingIndex {
                 .map(|(name, positions)| (name, positions.into_boxed_slice()))
                 .collect(),
             wildcard: wildcard.into_boxed_slice(),
+            by_url,
             several_providers: members
                 .iter()
                 .any(|worker| Some(worker.default_provider()) != first),
         }
+    }
+}
+
+/// The providers a member serves a model as.
+#[derive(Clone, Copy, Debug)]
+pub struct ServedAs<'a> {
+    /// Its card's for the model, else its spec's: the one the gateway picks
+    /// the model's router by.
+    named: Option<&'a ProviderType>,
+    /// Its URL's, where its spec names none: the one admission judges it by.
+    by_url: Option<&'a ProviderType>,
+}
+
+impl ServedAs<'_> {
+    /// Whether a router that `takes` providers takes the member: by the
+    /// provider it names, or, naming none, by its URL's too. Neither depends
+    /// on the other members.
+    pub fn taken_by(self, takes: impl Fn(Option<&ProviderType>) -> bool) -> bool {
+        takes(self.named)
+            || (self.named.is_none() && self.by_url.is_some_and(|url| takes(Some(url))))
     }
 }
 
@@ -512,9 +571,6 @@ pub struct ServedCards {
     /// Each alias as a card of its own, with the id of the card that
     /// declares it, sorted by alias.
     aliases: Box<[(String, ModelCard)]>,
-    /// Every id a member shows or was registered with, external ones too:
-    /// each name the registry may index a published member under.
-    shown: FxHashSet<String>,
     /// The external members' registration cards, one per id, sorted by id:
     /// the first member's, with its reached provider where the card names
     /// none.
@@ -524,21 +580,9 @@ pub struct ServedCards {
 impl ServedCards {
     fn of(members: &Workers) -> Self {
         let mut cards = Vec::new();
-        let mut shown = FxHashSet::<String>::default();
         let mut external = Vec::new();
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
-            for id in spec.models.iter().map(|card| card.id.as_str()) {
-                if !shown.contains(id) {
-                    shown.insert(id.to_owned());
-                }
-            }
-            any_model_shown(worker.as_ref(), &mut |id| {
-                if !shown.contains(id) {
-                    shown.insert(id.to_owned());
-                }
-                false
-            });
             if spec.runtime_type == RuntimeType::External {
                 let reached = Providers::of(spec).reached;
                 external.extend(spec.models.iter().map(|card| {
@@ -585,7 +629,6 @@ impl ServedCards {
             cards: cards.into_boxed_slice(),
             by_id,
             aliases: aliases.into_boxed_slice(),
-            shown,
             external: external.into_boxed_slice(),
         }
     }
@@ -609,11 +652,6 @@ impl ServedCards {
     /// declares it. An alias two ids declare is listed under both.
     pub fn aliases(&self) -> impl Iterator<Item = (&str, &ModelCard)> {
         self.aliases.iter().map(|(id, card)| (id.as_str(), card))
-    }
-
-    /// Whether a member shows `id` or was registered with it.
-    pub fn shows(&self, id: &str) -> bool {
-        self.shown.contains(id)
     }
 }
 
@@ -951,7 +989,6 @@ mod tests {
             .map(|(id, alias)| (id, alias.id.as_str()))
             .collect();
         assert_eq!(aliases, [("n", "x"), ("m", "y"), ("n", "z")]);
-        assert!(served.shows("n") && served.shows("e") && !served.shows("x"));
         let external: Vec<_> = served.external().iter().map(|card| &card.id).collect();
         assert_eq!(external, ["e"]);
     }
@@ -998,28 +1035,6 @@ mod tests {
         assert!(!registry.global_generation().several_providers());
         registry.register(worker("http://c:1", ProviderType::Anthropic));
         assert!(registry.global_generation().several_providers());
-    }
-
-    #[test]
-    fn a_model_label_and_a_name_a_member_was_registered_under_are_shown() {
-        let registry = WorkerRegistry::<RoutingSnapshot>::new();
-        registry.register(Arc::new(
-            BasicWorkerBuilder::new("http://a:1")
-                .label("model_id", "m")
-                .build(),
-        ));
-        let external: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://e:1")
-                .runtime_type(RuntimeType::External)
-                .model(ModelCard::new("e").with_alias("x"))
-                .build(),
-        );
-        registry.register(Arc::clone(&external));
-        assert!(registry.refresh_models(&external, vec![ModelCard::new("n")]));
-        let fleet = registry.global_generation();
-        let served = fleet.served_cards();
-        assert!(served.shows("m") && served.shows("e") && served.shows("n"));
-        assert!(!served.shows("x"));
     }
 
     #[test]

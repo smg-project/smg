@@ -21,8 +21,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
 use smg_worker::{
-    identity::{basic::RuntimeType, endpoint::Endpoint},
-    registry::{Generation, RoutingSnapshot, ServedCards},
+    identity::endpoint::Endpoint,
+    registry::{Generation, RoutingSnapshot},
 };
 use tracing::{debug, warn};
 
@@ -243,12 +243,7 @@ pub(crate) async fn retrieve_model_with(
 ) -> Response {
     let canonical = registry.resolve_model_alias(model_id);
     let wanted = canonical.as_deref().unwrap_or(model_id);
-    let fleet = registry.global_generation();
-    let served = fleet.routing().served_cards();
-    let card = served
-        .card(wanted)
-        .cloned()
-        .or_else(|| unpublished_card(registry, served, wanted));
+    let card = indexed_card(registry, wanted);
     let shape = ModelShape::from_headers(headers);
     match card {
         Some(card) => shape.single(card),
@@ -310,47 +305,36 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// The card of a model a batch registers, before the batch publishes it: the registry's. Read
-/// only for a name the published fleet does not show, so a model it shows with no self-hosted
-/// card (an external or cardless one) answers none without a walk of its workers.
-fn unpublished_card(
-    registry: &WorkerRegistry,
-    served: &ServedCards,
-    wanted: &str,
-) -> Option<ModelCard> {
-    if served.shows(wanted) {
-        return None;
-    }
-    let mut card = None;
+/// The self-hosted card of model `id` in the live model index, which a batch writes before it
+/// publishes the fleet: the name and its card come from the one source alias resolution reads.
+fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
     registry
-        .get_by_model(wanted)
-        .iter()
-        .filter(|worker| worker.metadata().spec.runtime_type != RuntimeType::External)
-        .any(|worker| {
-            worker.any_model(&mut |candidate| {
-                let hit = candidate.id == wanted;
-                if hit {
-                    card = Some(candidate.clone());
-                }
-                hit
-            })
-        });
-    card
+        .model_generation(id)?
+        .routing()
+        .self_hosted_card(id)
 }
 
 /// List cards first, then their routable aliases so clients can discover each name they can use.
 /// Each group comes sorted by id: registry order varies and cursors must work across replicas.
 /// List an alias only under the model it resolves to. This excludes registered ids, losing
 /// claims to a contested alias and the reserved wildcard.
+/// An alias a batch has registered as a model is listed with that model's card until the batch
+/// publishes it.
 fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<ModelCard> {
     let served = fleet.served_cards();
     let mut cards = served.cards().to_vec();
-    cards.extend(
-        served
-            .aliases()
-            .filter(|(id, alias)| registry.resolve_model_alias(&alias.id).as_deref() == Some(*id))
-            .map(|(_, alias)| alias.clone()),
-    );
+    let mut aliases: Vec<_> = served
+        .aliases()
+        .filter_map(
+            |(id, alias)| match registry.resolve_model_alias(&alias.id) {
+                Some(resolved) => (*resolved == *id).then(|| alias.clone()),
+                None if served.card(&alias.id).is_none() => indexed_card(registry, &alias.id),
+                None => None,
+            },
+        )
+        .collect();
+    aliases.dedup_by(|a, b| a.id == b.id);
+    cards.extend(aliases);
     cards
 }
 
