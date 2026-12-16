@@ -1,0 +1,12 @@
+# A shadow profile decides beside the live one and sends nothing.
+apiVersion: smg.policy/v1
+profiles:
+  live:
+    filter: [not-overloaded]
+    pick: round-robin
+  twin:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: live
+    shadow: twin
