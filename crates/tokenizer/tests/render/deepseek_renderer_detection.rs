@@ -703,6 +703,59 @@ DEFAULT_REASONING_EFFORT = "high""#;
         )
     }
 
+    /// The operator's chat renderer choice: `auto` and `encoder` render a V4.1
+    /// checkpoint with its encoder, whatever template it ships; `template`
+    /// renders through that template instead, and the renderer's answers
+    /// (its effort words) follow the choice. `template` refuses a checkpoint
+    /// without a template, `encoder` one the tokenizer has no encoder for.
+    #[test]
+    fn the_chat_renderer_choice_picks_the_encoder_or_the_template() {
+        use llm_tokenizer::traits::ChatRenderer;
+        let (tmp, tok) = write_v41_model_dir(None);
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
+        )
+        .unwrap();
+        for (choice, encoder) in [
+            (ChatRenderer::Auto, true),
+            (ChatRenderer::Encoder, true),
+            (ChatRenderer::Template, false),
+        ] {
+            let mut tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+            tokenizer.select_chat_renderer(choice).unwrap();
+            let out = render_v41_turn(&tokenizer, None, None).unwrap();
+            if encoder {
+                assert!(
+                    out.contains("Reasoning Effort: 75 (range") && out.ends_with("<think>"),
+                    "{choice}: {out}"
+                );
+            } else {
+                assert_eq!(out, "[user]q", "{choice}");
+            }
+            assert_eq!(
+                tokenizer.native_reasoning_effort_values().is_empty(),
+                !encoder,
+                "{choice}"
+            );
+        }
+
+        let (_tmp, tok) = write_v41_model_dir(None);
+        let mut tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let err = tokenizer
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap_err();
+        assert!(err.to_string().contains("no chat template"), "{err}");
+
+        let (_tmp, tok) = write_dir(Some(&["LlamaForCausalLM"]));
+        let mut tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let err = tokenizer
+            .select_chat_renderer(ChatRenderer::Encoder)
+            .unwrap_err();
+        assert!(err.to_string().contains("no prompt encoder"), "{err}");
+        tokenizer.select_chat_renderer(ChatRenderer::Auto).unwrap();
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder
@@ -1228,6 +1281,42 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert_eq!(
             tokenizer4.chat_template_content_format(),
             ChatTemplateContentFormat::String
+        );
+    }
+
+    /// A V4 checkpoint that ships a chat template walking a message's
+    /// content parts renders with the V4 encoder under `auto`, and the
+    /// encoder reads a message's content as one string: the tokenizer
+    /// answers the string format, so the gateway joins the text parts
+    /// before the render instead of handing the encoder a list it reads as
+    /// no text. Under `template` the template's own format answers.
+    #[test]
+    fn a_v4_checkpoint_with_a_parts_template_answers_the_encoders_string_format() {
+        use llm_tokenizer::traits::ChatRenderer;
+        let (tmp, tok) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
+        fs::write(
+            tmp.path().join("chat_template.jinja"),
+            "{%- for m in messages -%}{%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endfor -%}",
+        )
+        .unwrap();
+        let mut tokenizer = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        assert_eq!(
+            tokenizer.chat_template_content_format(),
+            ChatTemplateContentFormat::String
+        );
+        for has_tools in [false, true] {
+            assert_eq!(
+                tokenizer.chat_template_content_format_for_request(has_tools),
+                ChatTemplateContentFormat::String,
+                "{has_tools}"
+            );
+        }
+        tokenizer
+            .select_chat_renderer(ChatRenderer::Template)
+            .unwrap();
+        assert_eq!(
+            tokenizer.chat_template_content_format(),
+            ChatTemplateContentFormat::OpenAI
         );
     }
 

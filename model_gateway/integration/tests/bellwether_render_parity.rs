@@ -32,7 +32,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use llm_tokenizer::{create_tokenizer, traits::Tokenizer, MockTokenizer};
+use llm_tokenizer::{
+    create_tokenizer,
+    traits::{ChatRenderer, Tokenizer},
+    MockTokenizer,
+};
 use openai_protocol::{chat::ChatCompletionRequest, validated::Normalizable};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
@@ -1553,8 +1557,18 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
         .to_str()
         .ok_or_else(|| format!("tokenizer path {} is not UTF-8", dir.display()))?
         .to_string();
-    let tok =
+    let mut tok =
         create_tokenizer(&dir).map_err(|e| format!("the tokenizer at {dir} does not load: {e}"))?;
+    // A DeepSeek V4-architecture checkpoint whose own template writes
+    // DeepSeek-V3's turns: the reference is the template's render, which
+    // `--chat-renderer template` serves (smg-project/smg#12504); `auto` renders
+    // it with the V4 encoder.
+    if slug == "nanowhale-100m-base" {
+        Arc::get_mut(&mut tok)
+            .ok_or("a fresh load is shared")?
+            .select_chat_renderer(ChatRenderer::Template)
+            .map_err(|e| format!("{slug}: --chat-renderer template: {e:#}"))?;
+    }
     Ok((tok, dir))
 }
 
