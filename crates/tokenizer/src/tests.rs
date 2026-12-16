@@ -3925,6 +3925,7 @@ fn a_byte_level_vocabulary_with_an_oversized_token_keeps_its_table() {
     });
     let native =
         tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    let native_decoded = native.decode(&[1, 4], true).unwrap();
     assert!(
         ByteLevelTable::build(&native).is_some(),
         "oversized token must not decline the byte-level table"
@@ -3932,6 +3933,10 @@ fn a_byte_level_vocabulary_with_an_oversized_token_keeps_its_table() {
     let tokenizer: Arc<dyn crate::TokenizerTrait> =
         Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native));
     assert!(tokenizer.incremental_decoder(true).is_some());
+    let decoded = tokenizer.decode(&[1, 4], true).unwrap();
+    assert_eq!(decoded.len(), 5 + big_len);
+    assert!(decoded.starts_with("hello") && decoded[5..].bytes().all(|b| b == b'a'));
+    assert_eq!(decoded, native_decoded);
 
     // Seeded stream must not repeat prompt text `hello`.
     let mut sequence =
@@ -3976,6 +3981,7 @@ fn a_tiktoken_vocabulary_with_an_oversized_token_keeps_its_table() {
     let tokenizer: Arc<dyn crate::TokenizerTrait> = Arc::new(raw);
     assert!(tokenizer.incremental_decoder(true).is_some());
     assert_eq!(tokenizer.token_to_id("hello"), Some(0));
+    assert_eq!(tokenizer.token_to_id(&"a".repeat(big_len)), Some(3));
 
     // Seeded stream emits only `é`, not `helloé`.
     let mut sequence =

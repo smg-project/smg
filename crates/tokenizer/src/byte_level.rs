@@ -1802,6 +1802,24 @@ pub(crate) mod tests {
             assert_eq!(t.token_bytes(1).expect("id 1").0.len(), MAX_ENTRY_LEN + 1);
             assert_eq!(t.token_bytes(1).expect("id 1").1, special);
 
+            // Whole overflow text with nothing pending appends directly without
+            // UTF-8 revalidation or retaining a token-sized `pending` buffer.
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&t), false, UnknownId::Drop);
+            let mut out = String::new();
+            let before_val = validated_bytes();
+            assert!(dec.step_into(1, &mut out).expect("16 MiB overflow text"));
+            assert_eq!(
+                validated_bytes() - before_val,
+                0,
+                "16 MiB overflow text must not revalidate UTF-8, special={special}"
+            );
+            assert_eq!(
+                dec.pending.bytes.capacity(),
+                0,
+                "16 MiB overflow text must not retain a pending buffer, special={special}"
+            );
+            assert_eq!(out.len(), MAX_ENTRY_LEN + 1);
+
             let mut byte_over = ByteLevelTableBuilder::with_capacity(2);
             byte_over.push(b"ok", false);
             let mut invalid = vec![b'a'; MAX_ENTRY_LEN + 1];
@@ -2002,9 +2020,32 @@ pub(crate) mod tests {
                 );
                 assert_eq!(out_o, out_p);
                 assert_eq!(seq_o.finish().unwrap(), seq_p.finish().unwrap());
-                stop_o.flush_into(&mut st_o);
-                stop_p.flush_into(&mut st_p);
+                stop_o.finish_into(&mut st_o).unwrap();
+                stop_p.finish_into(&mut st_p).unwrap();
                 assert_eq!(st_o, st_p);
+                if ids == [7] {
+                    assert_eq!(st_o, "\u{00E9}BYTE");
+                }
+            }
+
+            // Whole overflow text (`id 5`, `id 9`, and kept `id 6`) with nothing
+            // pending validates 0 bytes and retains 0 pending capacity on both
+            // `step_into` and owned `step`.
+            let overflow_text_ids: &[u32] = if skip { &[5, 9] } else { &[5, 6, 9] };
+            for &id in overflow_text_ids {
+                let mut d_into =
+                    ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                let mut d_own = ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                let mut out = String::new();
+                let v0 = validated_bytes();
+                assert!(d_into.step_into(id, &mut out).unwrap());
+                assert_eq!(validated_bytes() - v0, 0, "step_into validated id={id}");
+                assert_eq!(d_into.pending.bytes.capacity(), 0, "step_into cap id={id}");
+                let v1 = validated_bytes();
+                let owned = d_own.step(id).unwrap();
+                assert_eq!(validated_bytes() - v1, 0, "step validated id={id}");
+                assert_eq!(d_own.pending.bytes.capacity(), 0, "step cap id={id}");
+                assert_eq!(owned, out);
             }
         }
     }
