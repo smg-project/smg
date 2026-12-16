@@ -3557,6 +3557,8 @@ fn fleet_loads_names_a_worker_by_its_masked_address() {
     assert_eq!(named[1], plain);
 }
 
+/// A withdrawn rank lists no row and adds nothing to the aggregate, but still
+/// counts in `dp_rank_count`, so the answer reads as short of a rank.
 #[test]
 fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     let registry = WorkerRegistry::new();
@@ -3568,7 +3570,7 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
     let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
 
     let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
-    assert_eq!(body.dp_rank_count, 1);
+    assert_eq!(body.dp_rank_count, 2);
     assert_eq!(body.loads.len(), 1);
     assert_eq!(body.loads[0].dp_rank, 1);
     let aggregate = body.aggregate.as_ref().expect("aggregate");
@@ -3576,7 +3578,7 @@ fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
 
     let json = serde_json::to_string(&body).expect("serialize");
     let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(decoded.dp_rank_count, 1);
+    assert_eq!(decoded.dp_rank_count, 2);
     assert_eq!(decoded.loads.len(), 1);
     assert_eq!(decoded.loads[0].dp_rank, 1);
     assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
