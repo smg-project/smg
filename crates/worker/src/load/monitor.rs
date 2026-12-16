@@ -1065,7 +1065,9 @@ impl PushedFile {
         };
         for sample in &mut self.samples {
             if sample.belongs_to(version) && (veto || !sample.verdict_excluded) {
-                sample.clear_counted = !veto;
+                if let Some(counted) = &mut sample.push_clear_counted {
+                    *counted = !veto;
+                }
             }
         }
     }
@@ -1457,8 +1459,9 @@ struct RankSample {
     /// A push newer than the last push but older than a poll can
     /// advance the confirmation clock without voting or counting slots.
     delayed: Option<(Instant, usize, Instant)>, // receipt, width, sample time
-    /// This sample has already contributed to a versioned clear.
-    clear_counted: bool,
+    /// Whether this push's pressure contributed to a versioned clear.
+    /// None for polled pressure, independently of the capacity source.
+    push_clear_counted: Option<bool>,
     width: RowWidth,
 }
 
@@ -1509,7 +1512,7 @@ impl RankSample {
             verdict_excluded: false,
             rejected: false,
             delayed: None,
-            clear_counted: false,
+            push_clear_counted: None,
             width,
         }
     }
@@ -1531,7 +1534,7 @@ impl RankSample {
         self.unpublished = true;
         self.rejected = false;
         self.delayed = None;
-        self.clear_counted = false;
+        self.push_clear_counted = Some(false);
         self.width = width;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -2453,7 +2456,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let replaces_member = previous & !width.mask != 0;
         // A swap can put a different engine behind the same surviving
         // ID. Only pressure newer than the reply crosses that boundary.
-        let pressure_cutoff = if replaces_member && width.mask & !previous != 0 {
+        // The union can hide a swap when a temporary listing already
+        // named the incoming member.
+        let swap = |mask: u64| mask & !width.mask != 0 && width.mask & !mask != 0;
+        let pressure_cutoff = if swap(anchor.confirmed_mask) || swap(anchor.polled_mask) {
             received
         } else {
             asked
@@ -2549,6 +2555,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut replaced_push = false;
         let mut copied_pressure = 0;
+        let mut oldest_copied = received;
         let mut excluded = false;
         // A versioned writer must not count the same pushes twice. Keep
         // the previous decision across pruning so we can detect a change.
@@ -2590,11 +2597,19 @@ impl<G: Generation> WorkerMonitor<G> {
                         && !polled_row.is_placeholder
                         && sample.belongs_to(version)
                         && sample.pushed_sample_at.is_some_and(|at| {
-                            at.checked_add(PUSHED_ONE_WAY_MARGIN)
-                                .is_some_and(|end| end > pressure_cutoff)
+                            sample.last_pushed_at == Some(at)
+                                && at
+                                    .checked_add(PUSHED_ONE_WAY_MARGIN)
+                                    .is_some_and(|end| end > pressure_cutoff)
                         });
                     if keep_pressure {
                         copied_pressure += 1;
+                        // Dispatch credit and resident-token scoring must
+                        // use the same measurement as the request counts.
+                        polled_row.sampled_at = sample.pushed_sample_at;
+                        oldest_copied =
+                            oldest_copied.min(polled_row.sampled_at.unwrap_or(received));
+                        polled_row.num_resident_tokens = row.num_resident_tokens;
                         polled_row.num_running_reqs = row.num_running_reqs;
                         polled_row.num_waiting_reqs = row.num_waiting_reqs;
                         polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
@@ -2604,7 +2619,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                     let slots = row.max_running_requests;
                     row.clone_from(polled_row);
-                    row.sampled_at = Some(received);
+                    row.sampled_at.get_or_insert(received);
                     if queued_window {
                         polled_row.max_running_requests = slots;
                     }
@@ -2626,7 +2641,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         next.delayed = sample.delayed;
                     }
                     if keep_pressure {
-                        next.clear_counted = sample.clear_counted;
+                        next.push_clear_counted = sample.push_clear_counted;
                     }
                     // Even a matching advertisement can corroborate a
                     // later remap before KV profiling completes.
@@ -2781,6 +2796,9 @@ impl<G: Generation> WorkerMonitor<G> {
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
+        }
+        if copied_pressure > 0 {
+            load.sampled_at = Some(load.sampled_at.unwrap_or(received).min(oldest_copied));
         }
         MergedPoll {
             pushed,

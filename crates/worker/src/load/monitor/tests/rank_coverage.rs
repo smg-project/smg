@@ -1315,17 +1315,26 @@ async fn rank_width_a_join_keeps_pressure_newer_than_the_poll_reply() {
         polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
         let mut row = pushed(1).with_requests(1, waiting).token_usage(usage);
         row.snapshot.max_running_requests = 16;
+        row.snapshot.num_resident_tokens = if waiting == 0 { None } else { Some(4000) };
         monitor.apply_pushed_load(&w, 1, &row, at(1010));
         assert!(w.is_overloaded());
         let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
         full.loads[0].token_usage = 0.75;
         full.loads[1].num_waiting_reqs = 1;
+        full.loads[1].num_resident_tokens = Some(1000);
         polled_between(&monitor, &w, (at(1000), at(reply)), full.clone());
         assert!(w.is_overloaded());
         let report = published_report(&monitor, w.url());
         assert_eq!(report.loads[1].num_running_reqs, 1);
         assert_eq!(report.loads[1].num_total_reqs, 1 + waiting);
         assert_eq!(report.loads[1].num_waiting_reqs, waiting);
+        assert_eq!(
+            report.loads[1].num_resident_tokens,
+            row.snapshot.num_resident_tokens
+        );
+        let sampled = at(1010) - PUSHED_ONE_WAY_MARGIN;
+        assert_eq!(report.loads[1].sampled_at, Some(sampled));
+        assert_eq!(report.sampled_at, Some(sampled));
         assert_eq!(w.max_running_requests(), Some(8));
         polled_at(&monitor, &w, at(2000), full);
         assert!(!w.is_overloaded());
@@ -1447,4 +1456,47 @@ async fn rank_width_a_conflict_can_retire_an_unlisted_departure() {
         poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
     );
     assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_an_unresolved_conflict_keeps_the_survivors_floor() {
+    let (monitor, w) = rank_monitor("grpc://surviving-floor:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    polled_at(&monitor, &w, t, full.clone());
+    for ms in [1000, 2000] {
+        monitor.apply_pushed_load(&w, 2, &pushed(1), at(ms + 5));
+        if ms == 2000 {
+            monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(ms + 10));
+        }
+        polled_between(&monitor, &w, (at(ms), at(ms + 40)), full.clone());
+    }
+    let mut narrow = poll_with_slots(&[(0, 1000)], 1, 16);
+    narrow.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(3000), narrow);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_superseded_clear_cannot_replace_busy_pressure() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://superseded-clear:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 8), at(1040));
+    let mut idle = pushed(1).with_requests(1, 0);
+    idle.age = Duration::from_millis(50);
+    monitor.apply_pushed_load(&w, 0, &idle, at(1060));
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    full.loads[0].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (at(1000), at(1070)), full);
+    assert!(w.is_overloaded());
 }

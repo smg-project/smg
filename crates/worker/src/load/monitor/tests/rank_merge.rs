@@ -1306,3 +1306,50 @@ async fn rank_width_a_poll_replacing_a_quiet_row_also_retires_its_old_floor() {
     );
     assert_eq!(w.max_running_requests(), Some(12));
 }
+
+#[tokio::test]
+async fn rank_width_a_swap_hidden_by_a_temporary_listing_uses_reply_time() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://temporary-swap:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let listing = |a, b| poll_with_slots(&[(0, 1000), (a, 1000), (b, 1000)], 3, 4);
+    polled_at(&monitor, &w, t, listing(1, 2));
+    let mut legacy = listing(1, 3);
+    legacy.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(500), legacy);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), at(1010));
+    let mut busy = listing(2, 3);
+    busy.loads[0].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (at(1000), at(1030)), busy);
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_departing_veto_allows_the_first_copied_clear() {
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (monitor, w) = counting_monitor(Arc::clone(&clears), Arc::new(AtomicUsize::new(1)));
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4).with_requests(1, 8), at(100));
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), at(1010));
+    assert!(w.is_overloaded());
+    let before = clears.load(Ordering::Relaxed);
+    let mut engine = [(Arc::clone(&w), Some(poll_with_slots(&[(0, 1000)], 1, 4)))];
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut engine,
+        (at(1000), at(1005)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    assert_eq!(clears.load(Ordering::Relaxed), before + 1);
+    assert!(!w.is_overloaded());
+}
