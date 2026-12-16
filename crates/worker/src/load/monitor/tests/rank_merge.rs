@@ -1058,7 +1058,19 @@ async fn rank_width_an_old_idle_measurement_cannot_replace_a_busy_poll() {
 
 #[tokio::test]
 async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
-    for (conflict, legacy) in [(false, false), (true, false), (false, true)] {
+    #[derive(Debug, Clone, Copy)]
+    enum Source {
+        Push,
+        Conflict,
+        Legacy,
+        RacingOmission,
+    }
+    for source in [
+        Source::Push,
+        Source::Conflict,
+        Source::Legacy,
+        Source::RacingOmission,
+    ] {
         let (registry, monitor) = build_monitor();
         let w: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://busy-swap:9000")
@@ -1075,28 +1087,41 @@ async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
         registry.register(Arc::clone(&w)).unwrap();
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
-        if legacy {
-            let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
-            listing.dp_rank_count_unverified = true;
-            polled_at(&monitor, &w, t, listing);
-        } else {
-            monitor.apply_pushed_load(&w, if conflict { 1 } else { 0 }, &rank_push(2, 4), t);
-            monitor.flush_pushed();
-        }
-        if conflict {
-            polled_at(&monitor, &w, at(1000), poll_response(&[(0, 0)], 1, false));
+        match source {
+            Source::Legacy => {
+                let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+                listing.dp_rank_count_unverified = true;
+                polled_at(&monitor, &w, t, listing);
+            }
+            Source::Conflict => {
+                monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), t);
+                monitor.flush_pushed();
+                polled_at(&monitor, &w, at(1000), poll_response(&[(0, 0)], 1, false));
+            }
+            Source::Push | Source::RacingOmission => {
+                monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), t);
+                if matches!(source, Source::RacingOmission) {
+                    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), t);
+                }
+                monitor.flush_pushed();
+            }
         }
         let busy = pushed(1).with_requests(1, 8);
         monitor.apply_pushed_load(&w, 0, &busy, at(2010));
         assert!(w.is_overloaded());
+        if matches!(source, Source::RacingOmission) {
+            // Even when rank 1 blocks membership confirmation, retiring
+            // the old rank 0 reading must keep the poll's busy row.
+            monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(2020));
+        }
         let mut full = poll_with_slots(&[(0, 1000)], 1, 4);
         full.loads[0].num_waiting_reqs = 8;
         polled_between(&monitor, &w, (at(2000), at(2060)), full);
-        assert!(w.is_overloaded(), "conflict={conflict}");
+        assert!(w.is_overloaded(), "{source:?}");
         assert_eq!(
             published_report(&monitor, w.url()).loads[0].max_running_requests,
             4,
-            "conflict={conflict}"
+            "{source:?}"
         );
     }
 }
