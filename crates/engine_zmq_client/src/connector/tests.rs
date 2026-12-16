@@ -958,6 +958,7 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
                 raw_counts: None,
                 received_at: Instant::now(),
             },
+            &client.inner.registry.lock(),
             [(id, normal, false)],
             [],
         );
@@ -1436,6 +1437,39 @@ async fn a_disaggregated_prefill_pins_kv_only_on_normal_completion() {
         (0.0, Some(0.0)),
         "zero KV occupancy clears kv_pinned_by_transfer and restores idle active KV"
     );
+
+    // No await between drop and routing: the queued abort cannot win this race.
+    for (id, dropped) in [("pd-live", false), ("pd-dropped", true)] {
+        let stream = client.submit(pd_prefill_request(id, 0)).await.unwrap();
+        let mut live = (!dropped).then_some(stream);
+        Dispatcher {
+            inner: client.inner.clone(),
+            consecutive_decode_errors: 0,
+        }
+        .route_batch(
+            EngineBatch {
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    finish_reason: Some(EngineCoreFinishReason::Stop),
+                    ..Default::default()
+                }],
+                load: Some(EngineLoad {
+                    kv_cache_usage: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
+        assert_eq!(
+            client.inner.routing.lock().ranks[&0].pending_id(id),
+            dropped
+        );
+        if let Some(stream) = &mut live {
+            assert!(stream.next().await.unwrap().is_ok());
+        }
+    }
 }
 
 #[tokio::test]
@@ -2172,6 +2206,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
             raw_counts: Some((0, 0)),
             received_at: base + Duration::from_millis(59),
         },
+        &sg_client.inner.registry.lock(),
         std::iter::empty(),
         std::iter::empty(),
     );
@@ -2190,6 +2225,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
             raw_counts: Some((0, 0)),
             received_at: base + Duration::from_millis(61),
         },
+        &sg_client.inner.registry.lock(),
         std::iter::empty(),
         std::iter::empty(),
     );
@@ -2201,6 +2237,33 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         Some(0.0),
         "(0, 0) tail at 61 ms (past SGLang's 60 ms window) reconciles pending_aborts"
     );
+}
+
+#[tokio::test]
+async fn explicit_abort_during_encoding_prevents_enqueue() {
+    use futures::FutureExt;
+
+    let (client, _engine, _ns) = connect().await;
+    let id = "encoding";
+    let result = client
+        .submit_encoded(
+            request_for(id, 0),
+            Vec::new(),
+            false,
+            &mut || panic!("cancelled Add was queued"),
+            |req, layout, engine| {
+                client
+                    .abort(&engine.engine_id, id)
+                    .now_or_never()
+                    .unwrap()?;
+                VllmProtocol::encode_add(req, layout)
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(Error::RequestStreamClosed { .. })));
+    let routing = client.inner.routing.lock();
+    assert!(!routing.has_inflight(id));
+    assert!(!routing.ranks[&0].pending_id(id));
 }
 
 #[tokio::test]
@@ -2684,6 +2747,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             raw_counts: None,
             received_at: Instant::now(),
         },
+        &client.inner.registry.lock(),
         std::iter::empty(),
         std::iter::empty(),
     );

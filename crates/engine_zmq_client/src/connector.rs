@@ -168,6 +168,7 @@ struct InFlight<O> {
     prompt_tokens: u64,
     /// Only batches received since this Add reached the writer can belong to it.
     admitted_at: Option<Instant>,
+    enqueued: bool,
     handed: bool,
     progress: RequestProgress,
     /// How many times a lockstep group that drained while this prompt was
@@ -253,6 +254,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
                 id,
                 prompt_tokens,
                 admitted_at: None,
+                enqueued: false,
                 handed: false,
                 progress: RequestProgress::default(),
                 rewakes: 0,
@@ -1423,6 +1425,7 @@ impl<P: EngineProtocol> ClientInner<P> {
     fn release_finished<'a>(
         &self,
         batch: BatchAccounting,
+        registry: &RequestRegistry<P::Output>,
         finished: impl IntoIterator<Item = (&'a str, bool, bool)>,
         nonterminal: impl IntoIterator<Item = (&'a str, bool)>,
     ) {
@@ -1496,9 +1499,14 @@ impl<P: EngineProtocol> ClientInner<P> {
             // and pinned blocks; an abort or request error (or an out-of-band
             // finished_requests entry after a local abort) freed blocks right away.
             if (was_transfer_backed || handoff) && via_normal_completion {
-                // A cancelled caller cannot know that the handoff succeeded.
-                // Ordinary PD dispatches already mint a fresh id per attempt.
-                if handed_entry.is_none() {
+                // Drop closes the receiver before its abort reaches the dispatcher.
+                // A terminal can win that race while the entry is still registered.
+                if handed_entry.is_none()
+                    || registry
+                        .requests
+                        .get(request_id)
+                        .is_none_or(|e| e.sender.is_closed())
+                {
                     rank.lease_ids.insert(request_id);
                 }
                 retains_kv = true;
@@ -1744,8 +1752,19 @@ impl<P: EngineProtocol> ClientInner<P> {
             total.saturating_add(frame.len())
         });
         self.admit_add(bytes)?;
-        if owned_queue {
-            let (request_id, seq, attempt) = add_ack;
+        let (done_tx, done_rx) = (!owned_queue).then(oneshot::channel).unzip();
+        let (request_id, seq, attempt) = add_ack;
+        {
+            // An explicit abort may retire this attempt during encoding. Order
+            // the ownership check and enqueue together against that abort.
+            let mut registry = self.registry.lock();
+            let Some(entry) = registry
+                .requests
+                .get_mut(&request_id)
+                .filter(|e| e.attempt == attempt)
+            else {
+                return Err(Error::RequestStreamClosed { request_id });
+            };
             self.queue_frame_inner(
                 (
                     engine_id,
@@ -1758,31 +1777,16 @@ impl<P: EngineProtocol> ClientInner<P> {
                 P::add_frame(),
                 payload,
                 aux_frames,
-                None,
+                done_tx,
                 Some(bytes),
             )?;
-            at_send();
-            return Ok(());
+            entry.enqueued = true;
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        let (request_id, seq, attempt) = add_ack;
-        self.queue_frame_inner(
-            (
-                engine_id,
-                Some(InputAck::Add {
-                    request_id,
-                    seq,
-                    attempt,
-                }),
-            ),
-            P::add_frame(),
-            payload,
-            aux_frames,
-            Some(done_tx),
-            Some(bytes),
-        )?;
         at_send();
-        self.await_writes([done_rx]).await
+        if let Some(done) = done_rx {
+            self.await_writes([done]).await?;
+        }
+        Ok(())
     }
 
     /// Admit an add-request of `bytes` to the input queue. Free while the
@@ -2670,6 +2674,8 @@ impl<P: EngineProtocol> Client<P> {
     /// routed by `data_parallel_rank` (SMG-pinned) or, unpinned, to the
     /// least-loaded engine (see `ClientInner::select_engine`).
     /// Dropping the returned stream before it finishes aborts the request.
+    /// Use a fresh id per disaggregated prefill dispatch: a successful KV
+    /// handoff can outlive its terminal output on the stream.
     pub async fn submit(&self, request: P::Request) -> Result<RequestStream<P>> {
         self.submit_with_aux(request, Vec::new()).await
     }
@@ -2741,7 +2747,7 @@ impl<P: EngineProtocol> Client<P> {
         // reservation taken before that gate could collide with the live
         // request's own slot and release it on rollback.
         let every_step = P::reported_every_step(&request);
-        let (receiver, attempt, caller_id) = {
+        let (receiver, attempt, caller_id, position, inflight_seq) = {
             let mut registry = self.inner.registry.lock();
             // Late output can arrive even after the next Add reaches the engine.
             // Give the retry its own wire key, keeping the caller's id on the stream.
@@ -2797,24 +2803,23 @@ impl<P: EngineProtocol> Client<P> {
                     .step_reports_since_ms
                     .store(self.inner.clock_ms(), Ordering::Relaxed);
             }
-            (receiver, attempt, caller_id)
-        };
-
-        // Selection reserves the engine's in-flight slot; every failure path
-        // from here to a successful hand-off must release it.
-        let (position, inflight_seq) = match self.inner.select_engine(
-            P::data_parallel_rank(&request),
-            &request_id,
-            KvRetention {
-                on_finish: P::retains_kv_on_finish(&request),
-                on_abort: P::retains_kv_on_abort(&request),
-            },
-        ) {
-            Ok(selected) => selected,
-            Err(error) => {
-                self.inner.registry.lock().remove_all([request_id.as_str()]);
-                return Err(error);
-            }
+            // Reserve before releasing the registry lock so an abort can
+            // never retire the registration before its slot exists.
+            let (position, seq) = match self.inner.select_engine(
+                P::data_parallel_rank(&request),
+                &request_id,
+                KvRetention {
+                    on_finish: P::retains_kv_on_finish(&request),
+                    on_abort: P::retains_kv_on_abort(&request),
+                },
+            ) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    registry.remove_all([request_id.as_str()]);
+                    return Err(error);
+                }
+            };
+            (receiver, attempt, caller_id, position, seq)
         };
 
         // From here on the submit holds the entry and the slot; the guard
@@ -2905,6 +2910,18 @@ impl<P: EngineProtocol> Client<P> {
             let mut registry = self.inner.registry.lock();
             let wire = registry.retry_ids.get(request_id).cloned();
             let request_id = wire.as_deref().unwrap_or(request_id);
+            if registry
+                .requests
+                .get(request_id)
+                .is_some_and(|e| !e.enqueued)
+            {
+                // Nothing to abort on the engine or reconcile on a later batch.
+                self.inner.release_one(engine_id, request_id, None);
+                registry.remove_all([request_id]);
+                drop(registry);
+                self.inner.loads_moved();
+                return Ok(());
+            }
             let recorded =
                 self.inner
                     .release_one(engine_id, request_id, Some(registry.progress(request_id)));
@@ -3370,6 +3387,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 raw_counts,
                 received_at,
             },
+            &registry,
             finished
                 .iter()
                 .map(|(id, &(normal, handoff))| (id.as_str(), normal, handoff)),
@@ -3809,6 +3827,7 @@ impl<P: EngineProtocol> Stream for RequestStream<P> {
 impl<P: EngineProtocol> Drop for RequestStream<P> {
     fn drop(&mut self) {
         if !self.finished {
+            self.receiver.close();
             // Best-effort auto-abort; the dispatcher sends the Abort frame.
             let _ = self.abort_tx.send((
                 self.engine_id.clone(),
