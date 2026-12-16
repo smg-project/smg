@@ -1408,7 +1408,19 @@ async fn rank_width_a_complete_legacy_listing_ends_required_fallback() {
 
     push_both(2000);
     assert_eq!(mode(2100), PollMode::Fallback);
-    polled_at(&monitor, &w, at(2100), legacy);
+    // A racing push can fill in the missing rank, but the legacy
+    // reply itself is still short and needs another follow-up.
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(2150));
+    polled_between(
+        &monitor,
+        &w,
+        (at(2100), at(2160)),
+        poll_response(&[(0, 1000)], 2, true),
+    );
+    assert!(published_report(&monitor, w.url()).lists_every_rank());
+    push_both(2200);
+    assert_eq!(mode(2300), PollMode::Fallback);
+    polled_at(&monitor, &w, at(2300), legacy);
     let report = published_report(&monitor, w.url());
     assert!(report.lists_every_rank());
     assert_eq!(report.verified_dp_rank_count(), None);
@@ -1459,4 +1471,56 @@ async fn rank_width_unverified_follow_up_allows_staggered_windows_to_accumulate(
         monitor.flush_pushed();
     }
     assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_mixed_rows_keep_independent_poll_corroboration() {
+    let (monitor, w) = rank_monitor("grpc://mixed-legacy:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 1, &pushed(1), t);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1050));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1060)),
+        poll_response(&[(0, 1000), (1, 1000)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(2000));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    monitor.apply_pushed_load(&w, 1, &rank_push(3, 4), at(3000));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_delayed_group_cannot_rewind_the_progress_clock() {
+    let (monitor, w) = rank_monitor("grpc://group-clock:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let mut slow = rank_push(2, 4);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    for (receipt, age) in [(1100, 2000), (1550, 2449)] {
+        slow.age = Duration::from_millis(age);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &slow, at(receipt));
+        }
+        monitor.flush_pushed();
+        if receipt == 1100 {
+            assert_eq!(mode(1500), PollMode::Suppressed);
+        }
+    }
+    assert_eq!(mode(1400), PollMode::Fallback);
 }

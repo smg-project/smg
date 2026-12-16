@@ -1142,6 +1142,8 @@ impl PushedFile {
         let Some((asked, received)) = self.width.floor_at else {
             return false;
         };
+        // A group can wait on the file lock after its tick was sampled.
+        let now = now.max(Instant::now());
         let rows = self.samples.len();
         let mut oldest = now;
         let mut latest_receipt = asked;
@@ -1167,6 +1169,7 @@ impl PushedFile {
         if rows == 0 || oldest.saturating_duration_since(received) > PUSHED_ONE_WAY_MARGIN {
             return false;
         }
+        let now = now.max(latest_receipt);
         let mut defer = true;
         let mut surplus = Duration::ZERO;
         if let Confirmation::Waiting {
@@ -1177,7 +1180,9 @@ impl PushedFile {
             last_receipt,
         } = self.confirmation
         {
-            let elapsed = now.saturating_duration_since(checked_at);
+            let Some(elapsed) = now.checked_duration_since(checked_at) else {
+                return false;
+            };
             if latest_receipt == last_receipt {
                 return deferred && elapsed < interval;
             }
@@ -1209,20 +1214,20 @@ impl PushedFile {
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
     fn refresh_verification(&mut self) {
         let (rows, pinned) = (self.report.loads.len(), self.pusher.dp_rank().is_some());
-        let (mut observed, mut common, mut all_ok, mut blocked) = (0, None, rows > 0, false);
+        let (mut observed, mut unanimous, mut blocked) = (0, rows > 0, false);
         let mut advertised = 0;
         for s in &self.samples {
             advertised = advertised.max(s.advertised_width());
             observed = observed.max(s.width.pushed_floor());
             match s.width {
                 RowWidth::Verified { count, .. } => {
-                    all_ok &= common.replace(count).is_none_or(|p| p == count);
+                    unanimous &= count == rows;
+                    blocked |= count != rows;
                 }
-                RowWidth::Unknown(_) => all_ok = false,
-                RowWidth::Unverified(_) => (all_ok, blocked) = (false, true),
+                RowWidth::Unknown(_) => unanimous = false,
+                RowWidth::Unverified(_) => (unanimous, blocked) = (false, true),
             }
         }
-        let unanimous = all_ok && common == Some(rows);
         let w = &mut self.width;
         // The same cardinality can name different ranks after a restart.
         // Only fresh, unanimous explicit widths can replace a polled set.
@@ -1276,10 +1281,13 @@ impl PushedFile {
             && !blocked
             && (!different_members || w.polled_mask == 0)
             && rows == count
-            && common.map_or_else(
-                || polled_w.or_else(|| declared_dp_ranks(&self.pusher)) == Some(rows),
-                |_| unanimous && polled_w.is_none_or(|w| w == rows),
-            );
+            // A legacy row needs independent corroboration. A conflicting
+            // explicit width always blocks verification.
+            && if unanimous {
+                polled_w.is_none_or(|w| w == rows)
+            } else {
+                polled_w.or_else(|| declared_dp_ranks(&self.pusher)) == Some(rows)
+            };
         self.report.dp_rank_count_unverified = !ok;
         if ok {
             if unanimous && !pinned {
@@ -2915,6 +2923,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 capacity.push(ranks && load.has_absolute_token_data());
                 load.sampled_at = Some(received);
                 if ranks {
+                    let listed_all = load.lists_every_rank();
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
                         Some(file) => {
@@ -2940,7 +2949,8 @@ impl<G: Generation> WorkerMonitor<G> {
                             // follow-up without certifying a width. Preserve
                             // any active sample history across such replies.
                             if load.verified_dp_rank_count().is_some()
-                                || (load.lists_every_rank()
+                                || (listed_all
+                                    && load.lists_every_rank()
                                     && matches!(file.confirmation, Confirmation::Required))
                             {
                                 file.confirmation = Confirmation::Idle;
