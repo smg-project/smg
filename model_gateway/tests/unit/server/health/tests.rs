@@ -855,8 +855,14 @@ async fn a_ready_encoder_without_media_processing_does_not_restore_image_service
 async fn image_and_text_admit_different_revisions() {
     use openai_protocol::worker::RuntimeType;
 
+    use crate::config::types::PolicyConfig;
+
     let registry = prepared_pool("mooncake");
-    for (port, role) in [(9512, WorkerType::Prefill), (9513, WorkerType::Decode)] {
+    for (port, role) in [
+        (9511, WorkerType::Encode),
+        (9512, WorkerType::Prefill),
+        (9513, WorkerType::Decode),
+    ] {
         let mut cap = test_capability(role, 1);
         cap.model_revision = "other".into();
         let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
@@ -865,19 +871,27 @@ async fn image_and_text_admit_different_revisions() {
             .runtime_type(RuntimeType::Sglang)
             .connection_mode(ConnectionMode::Grpc)
             .status(WorkerStatus::Ready)
+            .label("mm_processor", "smg")
             .label(prepared_input::PAIRING_KEY_LABEL, "other")
             .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
             .build();
         registry.register(Arc::new(worker)).unwrap();
     }
     let other = registry.get_by_url("grpc://127.0.0.1:9512").unwrap();
-    other.set_status(WorkerStatus::NotReady);
+    let spare = registry.get_by_url("grpc://127.0.0.1:9511").unwrap();
+    spare.set_overloaded(true);
+    other.set_overloaded(true);
     let state = probe_state();
     let decode = registry.get_by_url(PREPARED_DECODE).unwrap();
     decode.set_overloaded(true);
-    recompute(&state, &registry, &prepared_config());
+    // Classic keeps the open encoder when it feeds a liftable pair.
+    let mut config = prepared_config();
+    config.grand_central = false;
+    config.policy = PolicyConfig::RoundRobin;
+    recompute(&state, &registry, &config);
     assert!(state.readiness().workers_ready && !state.readiness().text_only);
     // A late encoder loss must not borrow the media-only overload lift.
+    other.set_status(WorkerStatus::NotReady);
     let workers = registry.get_routing_snapshot(PREPARED_MODEL);
     assert_eq!(
         epd_capacity(
@@ -889,6 +903,8 @@ async fn image_and_text_admit_different_revisions() {
         ),
         EpdCapacity::Unavailable
     );
+    spare.set_status(WorkerStatus::NotReady);
+    other.set_overloaded(false);
     other.set_status(WorkerStatus::Ready);
     decode.set_status(WorkerStatus::NotReady);
     recompute(&state, &registry, &prepared_config());
@@ -941,6 +957,10 @@ async fn overload_uses_eligible_encoder_classes_and_handoffs() {
     assert!(state.readiness().text_only);
 
     config.grand_central = false;
+    // Classic can expand to the overloaded encoder when the open
+    // producer feeds no pair.
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
     encoder.set_overloaded(false);
     registry
         .get_by_url(PREPARED_DECODE)
@@ -951,6 +971,40 @@ async fn overload_uses_eligible_encoder_classes_and_handoffs() {
             add(9602, WorkerType::Decode, RuntimeType::Vllm).build(),
         ))
         .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(!state.readiness().workers_ready);
+    registry.remove_by_url("grpc://127.0.0.1:9602").unwrap();
+    registry
+        .register(Arc::new(
+            add(9603, WorkerType::Decode, RuntimeType::Vllm)
+                .label("supports_vision", "false")
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+
+    // Grand Central admits a decode served by any registered encoder.
+    // The open but incompatible decode then prevents overload relief.
+    config.grand_central = true;
+    registry.remove_by_url("grpc://127.0.0.1:9603").unwrap();
+    registry.remove_by_url("grpc://127.0.0.1:9601").unwrap();
+    encoder.set_overloaded(true);
+    for (port, role, status) in [
+        (9604, WorkerType::Encode, WorkerStatus::NotReady),
+        (9605, WorkerType::Decode, WorkerStatus::Ready),
+    ] {
+        let mut cap = test_capability(role, 1);
+        cap.model_revision = "other".into();
+        registry
+            .register(Arc::new(
+                add(port, role, RuntimeType::Sglang)
+                    .status(status)
+                    .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                    .build(),
+            ))
+            .unwrap();
+    }
     recompute(&state, &registry, &config);
     assert!(!state.readiness().workers_ready);
 }

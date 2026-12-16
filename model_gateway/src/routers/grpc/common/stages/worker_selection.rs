@@ -241,19 +241,21 @@ impl WorkerSelectionStage {
         }
     }
 
-    /// Encoders eligible for an ordinary image reference at probe time.
+    /// Prefill and decode candidates eligible for an ordinary image reference at probe time.
     /// Grand Central lifts overload only when no eligible class is open.
     /// Classic can also lift when the open encoders feed no usable pair.
-    pub(crate) fn reference_encoders<'a>(
-        snapshot: &'a ModelWorkerSnapshot,
-        pairs: &PdPairIndex,
+    pub(crate) fn reference_candidates<'a>(
+        snapshot: &ModelWorkerSnapshot,
+        pairs: &'a PdPairIndex,
         engine: bool,
         shed: bool,
-    ) -> Vec<&'a dyn Worker> {
+    ) -> std::collections::HashSet<&'a str> {
+        let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let mut registered = Vec::new();
         let columns = engine.then(|| snapshot.encode_columns(false, false, encode_offer));
         let mut open = Vec::new();
         let mut overloaded = Vec::new();
-        for (i, worker) in snapshot.pool(RoutingPool::GrpcEncode).iter().enumerate() {
+        for (i, worker) in serving.iter().enumerate() {
             let w = worker.as_ref();
             let capable = match columns {
                 Some(c) => c.facts[i].class != 0 && c.facts[i].references,
@@ -269,25 +271,53 @@ impl WorkerSelectionStage {
             if !capable || !vision_capable(w) {
                 continue;
             }
+            registered.push(w);
             if w.is_available() {
                 open.push(w);
             } else if !shed && overload::vetoed_by_overload_alone(w) {
                 overloaded.push(w);
             }
         }
+        // Resolve compatibility per worker, never inside the pair walk.
+        let candidates = |encoders: &[&dyn Worker], vision: bool| {
+            pairs
+                .prefill
+                .iter()
+                .chain(pairs.decode_pool.iter())
+                .filter(|worker| {
+                    let w = worker.as_ref();
+                    if engine && w.worker_type() == &WorkerType::Decode {
+                        states_runtime(w) && prepared_decode_is_served(serving, w)
+                    } else {
+                        (!vision || decode_vision(w))
+                            && encoders.iter().any(|e| encoder_feeds(*e, w))
+                    }
+                })
+                .map(|w| w.url())
+                .collect::<std::collections::HashSet<_>>()
+        };
         if open.is_empty() {
-            return overloaded;
+            open = std::mem::take(&mut overloaded);
         }
+        if open.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        let prefer_vision =
+            !engine && pairs.decode_pool.iter().any(|d| !decode_vision(d.as_ref())) && {
+                let all = candidates(&registered, true);
+                pair_admitted_by(pairs, None, &|w| all.contains(w.url()))
+            };
+        let mut served = candidates(&open, prefer_vision);
         if !engine
             && !overloaded.is_empty()
             && !pair_admitted_by(pairs, None, &|w| {
-                (w.is_available() || overload::vetoed_by_overload_alone(w))
-                    && open.iter().any(|e| encoder_feeds(*e, w))
+                served.contains(w.url())
+                    && (w.is_available() || overload::vetoed_by_overload_alone(w))
             })
         {
-            open.extend(overloaded);
+            served.extend(candidates(&overloaded, prefer_vision));
         }
-        open
+        served
     }
 
     /// The widest decode window among the pairs a selection of `model_id`
@@ -2296,6 +2326,12 @@ fn sampling_defaults(worker: &dyn Worker) -> Option<&String> {
 /// Candidate predicate for requests carrying media references.
 fn accepts_media_refs(worker: &dyn Worker) -> bool {
     multimodal::worker_accepts_media_refs(worker)
+}
+
+fn decode_vision(worker: &dyn Worker) -> bool {
+    !worker.metadata().spec.runtime_type.decode_held_to_vision()
+        || worker.worker_type() != &WorkerType::Decode
+        || vision_capable(worker)
 }
 
 /// Candidate predicate for a request, or a disaggregated side of one, that
@@ -4499,11 +4535,6 @@ impl WorkerSelectionStage {
                 || registered_encode
                     .iter()
                     .any(|e| capable(e) && compatible(e, worker))
-        };
-        let decode_vision = |worker: &dyn Worker| {
-            !worker.metadata().spec.runtime_type.decode_held_to_vision()
-                || worker.worker_type() != &WorkerType::Decode
-                || vision_capable(worker)
         };
         // Only a cache partition refusal precedes a transient encoder failure.
         // With no encoder registered, every pair can still be judged for its fields.

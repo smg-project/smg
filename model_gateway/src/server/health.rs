@@ -1009,7 +1009,6 @@ fn epd_capacity(
         routers::{
             common::kv_transfer::is_moriio_worker,
             grpc::common::stages::{
-                encoder_feeds,
                 pd_protocol::{PdDispatch, PdProtocol},
                 WorkerSelectionStage,
             },
@@ -1017,24 +1016,15 @@ fn epd_capacity(
     };
 
     let pairs = workers.pd_pairs(PdWire::Grpc, mode);
-    let encoders = if check_media {
-        WorkerSelectionStage::reference_encoders(workers, &pairs, config.engine_decides(), shed)
+    let served = if check_media {
+        WorkerSelectionStage::reference_candidates(workers, &pairs, config.engine_decides(), shed)
     } else {
-        Vec::new()
+        HashSet::new()
     };
     let cache_aware = matches!(
         config.mode.get_prefill_policy(&config.policy),
         PolicyConfig::CacheAware { .. }
     );
-    // Image placement applies encoder compatibility before overload. Cache
-    // the result once per worker, independent of how many pairs share it.
-    let served: HashSet<_> = pairs
-        .prefill
-        .iter()
-        .chain(pairs.decode_pool.iter())
-        .filter(|w| encoders.iter().any(|e| encoder_feeds(*e, w.as_ref())))
-        .map(|w| w.url())
-        .collect();
     let lift_prefill = !shed && cache_aware;
     let bare = |w: &dyn Worker| {
         !w.metadata()
