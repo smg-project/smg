@@ -1,5 +1,6 @@
 # Each worker's limit is the running window its load report states; band 0
-# times out in 1 ms so a request past the window fails at once.
+# times out in 1 ms so a request past the window fails at once, while bulk has
+# a long timeout for the warm-up request.
 apiVersion: smg.policy/v1
 view:
   max_report_age_ms: 5000
@@ -19,6 +20,9 @@ admissions:
       queues:
         - size: 10
           timeout_ms: 1
+        - priority: -100
+          size: 10
+          timeout_ms: 60000
 bindings:
   - match: { model: "*" }
     profile: default

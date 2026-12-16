@@ -66,7 +66,7 @@ A held request reaches a worker when the gateway lets it, at any later step.
 So the `until` behind a held send first waits for the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, to rise by the send's requests since before the send.
 It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
-And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
+And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, a `restart`, and a `received` entry are refused there.
 A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
 A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
 So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.

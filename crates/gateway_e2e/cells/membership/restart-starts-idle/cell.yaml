@@ -5,9 +5,11 @@ workers:
     args: [--engine, realistic]
 
 script:
-  - send: { as: warm }
+  - send: { as: warm, headers: { x-smg-priority: bulk } }
   - until:
       metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
   - state_load: { worker: a, load: { num_running_reqs: 2, max_running_requests: 2 } }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
@@ -17,6 +19,10 @@ script:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # 64 against the realistic engine's default window of 256 gives 0.25; the old window of 2 gives 32 and a missing window gives 0.
+  - state_load: { worker: a, load: { num_running_reqs: 64 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0.25 }
   - send: { as: after, count: 4 }
 
 expect:

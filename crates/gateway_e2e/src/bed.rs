@@ -164,9 +164,8 @@ impl Bed {
         Self::start_checked(cell, programs, dir, client).await
     }
 
-    /// What `start` does once the cell has passed its check. The bed places
-    /// words that the check refuses yet (`joins`): its own tests start them
-    /// from here.
+    /// What `start` does once the cell has passed its check; unit tests call
+    /// it directly to exercise shapes `check` refuses.
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
@@ -382,16 +381,29 @@ impl Bed {
         Ok(())
     }
 
-    /// Stops and reaps the named program, removing it from the bed's live list.
+    /// Stops and reaps the named program, removing it from the bed's live list
+    /// only once it has ended.
     pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
         let at = self
             .programs
             .iter()
             .position(|program| program.name == name)
             .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
-        let mut program = self.programs.remove(at);
-        let _ = program.child.start_kill();
-        let _ = program.child.wait().await;
+        let child = &mut self.programs[at].child;
+        if child
+            .try_wait()
+            .with_context(|| format!("checking `{name}`"))?
+            .is_none()
+        {
+            child
+                .start_kill()
+                .with_context(|| format!("stopping `{name}`"))?;
+            child
+                .wait()
+                .await
+                .with_context(|| format!("waiting for `{name}` to end"))?;
+        }
+        self.programs.remove(at);
         Ok(())
     }
 

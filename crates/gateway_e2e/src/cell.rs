@@ -587,7 +587,16 @@ impl Cell {
                 Step::Wait(_) => {}
                 Step::Join(worker) => membership.join(worker, &known).with_context(at)?,
                 Step::Leave(worker) => membership.leave(worker, &known).with_context(at)?,
-                Step::Restart(process) => membership.restart(process, &known).with_context(at)?,
+                Step::Restart(process) => {
+                    membership.restart(process, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `restart` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());
                     return Err(not_supported_yet(&word)).with_context(at);

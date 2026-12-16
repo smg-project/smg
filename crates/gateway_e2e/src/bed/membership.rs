@@ -24,8 +24,8 @@ impl Bed {
         self.start_later(name).await?;
         let url = self.worker(name)?.url.clone();
         let client = self.client.clone();
-        let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
-        for gateway in self.gateway_urls() {
+        let gateways = self.gateway_urls();
+        for gateway in &gateways {
             http::post_json(
                 &client,
                 &format!("{gateway}/workers"),
@@ -33,11 +33,14 @@ impl Bed {
             )
             .await
             .with_context(|| format!("registering `{name}` on {gateway}"))?;
+        }
+        let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
+        for gateway in &gateways {
             let expired = format!(
                 "within {} s {gateway} did not list `{name}` ({url}) as healthy",
                 MEMBERSHIP_TIMEOUT.as_secs()
             );
-            self.until_listed(&client, &gateway, deadline, &expired, |list| {
+            self.until_listed(&client, gateway, &url, deadline, &expired, |list| {
                 all_healthy(list, slice::from_ref(&url))
             })
             .await?;
@@ -51,19 +54,22 @@ impl Bed {
     pub async fn leave_worker(&mut self, name: &str) -> Result<()> {
         let url = self.worker(name)?.url.clone();
         let client = self.client.clone();
-        let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
-        for gateway in self.gateway_urls() {
+        let gateways = self.gateway_urls();
+        for gateway in &gateways {
             let list = http::get_json(&client, &format!("{gateway}/workers")).await?;
             let id = worker_id_of(&list, &url)
                 .with_context(|| format!("{gateway} does not list `{name}` ({url})"))?;
             http::delete(&client, &format!("{gateway}/workers/{id}"))
                 .await
                 .with_context(|| format!("removing `{name}` ({id}) from {gateway}"))?;
+        }
+        let deadline = Instant::now() + MEMBERSHIP_TIMEOUT;
+        for gateway in &gateways {
             let expired = format!(
                 "within {} s {gateway} still listed `{name}` ({url})",
                 MEMBERSHIP_TIMEOUT.as_secs()
             );
-            self.until_listed(&client, &gateway, deadline, &expired, |list| {
+            self.until_listed(&client, gateway, &url, deadline, &expired, |list| {
                 absent(list, &url)
             })
             .await?;
@@ -109,7 +115,7 @@ impl Bed {
                     MEMBERSHIP_TIMEOUT.as_secs(),
                     worker.url
                 );
-                self.until_listed(&client, &gateway, deadline, &expired, |list| {
+                self.until_listed(&client, &gateway, &worker.url, deadline, &expired, |list| {
                     all_healthy(list, slice::from_ref(&worker.url))
                 })
                 .await?;
@@ -129,25 +135,45 @@ impl Bed {
         &mut self,
         client: &Client,
         gateway: &str,
+        url: &str,
         deadline: Instant,
         expired: &str,
         holds: impl Fn(&str) -> bool,
     ) -> Result<()> {
-        let url = format!("{gateway}/workers");
+        let endpoint = format!("{gateway}/workers");
+        let mut last = None;
         let waited = timeout_at(deadline.into(), async {
             loop {
-                if let Ok(list) = http::get_text(client, &url).await {
-                    if holds(&list) {
-                        return Ok(());
-                    }
+                match http::get_text(client, &endpoint).await {
+                    Ok(list) if holds(&list) => return Ok(()),
+                    Ok(list) => last = Some(last_row(&list, url)),
+                    Err(error) => last = Some(format!("{error:#}")),
                 }
                 self.all_alive()?;
                 sleep(POLL).await;
             }
         })
         .await;
-        waited.unwrap_or_else(|_| bail!("{expired}\n{}", self.program_tails()))
+        waited.unwrap_or_else(|_| {
+            let detail = last.unwrap_or_else(|| "no answer".to_string());
+            bail!(
+                "{expired}; it last listed: {detail}\n{}",
+                self.program_tails()
+            )
+        })
     }
+}
+
+fn last_row(list: &str, url: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(list).ok();
+    let Some(workers) = parsed.as_ref().and_then(|v| v["workers"].as_array()) else {
+        let head: String = list.chars().take(200).collect();
+        return format!("unexpected `{head}`");
+    };
+    workers
+        .iter()
+        .find(|row| same_url(row, url))
+        .map_or_else(|| "absent".to_string(), Value::to_string)
 }
 
 fn same_url(row: &Value, url: &str) -> bool {

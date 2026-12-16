@@ -1167,6 +1167,14 @@ expect:
         );
         assert!(refused.contains(&said), "{later}: {refused}");
     }
+    let restarted = refusal(&text("  - restart: only"));
+    assert!(
+        restarted.contains(
+            "step 3 of the script: `restart` reads the worker's count and ends it, and the held \
+             requests of step 1 may arrive at any time"
+        ),
+        "{restarted}"
+    );
     let counted = text("").replace("expect:\n", "expect:\n  - received: { only: 1 }\n");
     let refused = refusal(&counted);
     assert!(
@@ -1782,6 +1790,10 @@ expect:
         ),
         (
             "shows: Placeholder of unjoined.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ send: { as: s, headers: { x-w: \"${b}\" } } }, { join: b }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "step 1 of the script: the placeholder `${b}`: the worker `b` has not joined yet",
+        ),
+        (
+            "shows: Body placeholder of unjoined.\nworkers: [{ name: a }, { name: b, joins: later }]\nscript: [{ send: { as: s, body: { prompt: \"${b}\" } } }, { join: b }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "step 1 of the script: the placeholder `${b}`: the worker `b` has not joined yet",
         ),
         (
