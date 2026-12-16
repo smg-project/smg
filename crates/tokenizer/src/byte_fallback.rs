@@ -758,7 +758,9 @@ pub(crate) mod tests {
             let max_end = u32::MAX as usize;
             let at_end = Entry::try_text(flag, max_end - 16, max_end).expect("u32::MAX end fits");
             assert_eq!(at_end.span(), (max_end - 16)..max_end);
-            assert!(Entry::try_text(flag, max_end - 15, max_end + 1).is_none());
+            if let Some(past_end) = max_end.checked_add(1) {
+                assert!(Entry::try_text(flag, max_end - 15, past_end).is_none());
+            }
         }
         for byte in 0u8..=u8::MAX {
             let entry = Entry::byte(byte);
@@ -787,10 +789,22 @@ pub(crate) mod tests {
         tok.add_special_tokens([
             AddedToken::from("<0x42>", true),
             AddedToken::from("<|fffd\u{FFFD}|>", true),
+            AddedToken::from("<|end\u{FFFD}", true),
         ])
         .expect("specials");
         let full = PieceTable::build(&tok).expect("unbounded table");
         assert!(full.overflow.is_empty());
+
+        let special_byte_id = tok.token_to_id("<0x42>").expect("special byte");
+        let special_fffd_mid = tok
+            .token_to_id("<|fffd\u{FFFD}|>")
+            .expect("special fffd mid");
+        let special_fffd_end = tok.token_to_id("<|end\u{FFFD}").expect("special fffd end");
+        assert_eq!(full.entry(special_fffd_end).flag(), SPECIAL_ODD);
+        for skip in [false, true] {
+            assert_eq!(full.ends_in_replacement(special_fffd_end, skip), !skip);
+            assert_eq!(full.plain_text(special_fffd_end, skip), None);
+        }
 
         // Exact max_len=6 packs `" hello"` (6 bytes) inline without spilling;
         // max_len=5 spills `" hello"` into overflow (1 byte shorter).
@@ -803,16 +817,46 @@ pub(crate) mod tests {
         assert_eq!(one_short.entry(4).flag(), TEXT_OVERFLOW);
         assert!(!one_short.overflow.is_empty());
 
-        for (label, max_end, max_len) in [
-            ("len_4", u32::MAX as usize, 4usize),
-            ("end_12", 12usize, MAX_ENTRY_LEN),
-            ("both_small", 8usize, 3usize),
+        // `fit10` keeps `<|end\u{FFFD}` (8 bytes) inline (`SPECIAL_ODD`) while
+        // spilling `<|fffd\u{FFFD}|>` (12 bytes), exercising both `SPECIAL_ODD`
+        // and `SPECIAL_OVERFLOW` arms of `ends_in_replacement_overflow`.
+        let fit10 = PieceTable::build_with_limits(&tok, u32::MAX as usize, 10).expect("fit10");
+        assert_eq!(fit10.entry(special_fffd_end).flag(), SPECIAL_ODD);
+        assert!(!fit10.overflow.is_empty());
+
+        for (label, table) in [
+            ("fit6", exact_fit),
+            ("fit5", one_short),
+            ("fit10", fit10),
+            (
+                "len_4",
+                PieceTable::build_with_limits(&tok, u32::MAX as usize, 4).expect("len_4"),
+            ),
+            (
+                "end_12",
+                PieceTable::build_with_limits(&tok, 12, MAX_ENTRY_LEN).expect("end_12"),
+            ),
+            (
+                "both_small",
+                PieceTable::build_with_limits(&tok, 8, 3).expect("both_small"),
+            ),
         ] {
-            let table = PieceTable::build_with_limits(&tok, max_end, max_len).expect(label);
             assert!(
                 !table.overflow.is_empty(),
                 "{label} should populate overflow"
             );
+            for skip in [false, true] {
+                assert_eq!(
+                    table.ends_in_replacement(special_fffd_end, skip),
+                    !skip,
+                    "{label} special_fffd_end skip {skip}"
+                );
+                assert_eq!(
+                    table.plain_text(special_fffd_end, skip),
+                    None,
+                    "{label} special_fffd_end plain_text skip {skip}"
+                );
+            }
             let max_id = tok.get_vocab_size(true) as u32 + 2;
             for id in 0..max_id {
                 assert_eq!(table.is_special(id), full.is_special(id), "{label} id {id}");
@@ -839,8 +883,6 @@ pub(crate) mod tests {
                     );
                 }
             }
-            let special_byte_id = tok.token_to_id("<0x42>").expect("special byte");
-            let special_fffd_id = tok.token_to_id("<|fffd\u{FFFD}|>").expect("special fffd");
             let seq = [
                 4,
                 1,
@@ -850,7 +892,8 @@ pub(crate) mod tests {
                 9,
                 10,
                 16,
-                special_fffd_id,
+                special_fffd_mid,
+                special_fffd_end,
                 5,
                 999,
             ];
@@ -1042,11 +1085,19 @@ pub(crate) mod tests {
                 })
                 .collect(),
             text: String::new(),
-            overflow: Box::new([]),
+            // Keep the `PieceTable::overflow` invariant: overflow is non-empty
+            // because `all_flags` includes `TEXT_OVERFLOW` and `SPECIAL_OVERFLOW`.
+            overflow: Box::new([(0, 0)]),
             strips_leading_space: false,
             has_special_byte: false,
         };
         for (id, &flag) in all_flags.iter().enumerate() {
+            let expected_special = matches!(flag, SPECIAL_PLAIN | SPECIAL_ODD | SPECIAL_OVERFLOW);
+            assert_eq!(
+                table.is_special(id as TokenIdType),
+                expected_special,
+                "is_special flag {flag}"
+            );
             for skip in [false, true] {
                 let expected = match flag {
                     ABSENT => true,
@@ -1060,7 +1111,152 @@ pub(crate) mod tests {
                 );
             }
         }
+        assert!(!table.is_special(all_flags.len() as TokenIdType));
         assert!(table.skips(all_flags.len() as TokenIdType, false));
         assert!(table.skips(all_flags.len() as TokenIdType, true));
+    }
+
+    #[test]
+    fn word_marker_replacement_matches_char_walk_across_e2_pieces_and_limits() {
+        let pieces = [
+            "<unk>",
+            "\u{2581}\u{2581}",
+            "\u{2581}\u{2581}\u{2581}\u{2581}",
+            "a\u{2581}b",
+            "x\u{2581}",
+            "\u{2581}\u{2014}",
+            "\u{2019}",
+            "\u{2582}",
+            "\u{25A0}",
+            "",
+            " ",
+            "\u{2581}",
+            "<0x41>",
+            "<0xFF>",
+        ];
+        let mut vocab = serde_json::Map::new();
+        for (id, piece) in pieces.iter().enumerate() {
+            vocab.insert((*piece).to_string(), serde_json::json!(id as u32));
+        }
+        let special_id = pieces.len() as u32;
+        let special_tok = "<|a\u{2581}b|>";
+
+        for replace in [false, true] {
+            for strip in [false, true] {
+                let mut decoders = Vec::new();
+                if replace {
+                    decoders.push(serde_json::json!({
+                        "type": "Replace",
+                        "pattern": {"String": "\u{2581}"},
+                        "content": " "
+                    }));
+                }
+                decoders.push(serde_json::json!({"type": "ByteFallback"}));
+                decoders.push(serde_json::json!({"type": "Fuse"}));
+                if strip {
+                    decoders.push(serde_json::json!({
+                        "type": "Strip",
+                        "content": " ",
+                        "start": 1,
+                        "stop": 0
+                    }));
+                }
+                let def = serde_json::json!({
+                    "version": "1.0",
+                    "added_tokens": [{
+                        "id": special_id,
+                        "content": special_tok,
+                        "single_word": false,
+                        "lstrip": false,
+                        "rstrip": false,
+                        "normalized": false,
+                        "special": true
+                    }],
+                    "model": {
+                        "type": "WordLevel",
+                        "unk_token": "<unk>",
+                        "vocab": vocab,
+                    },
+                    "decoder": {"type": "Sequence", "decoders": decoders}
+                });
+                let hf = HfTokenizer::from_bytes(serde_json::to_vec(&def).expect("json"))
+                    .expect("wordlevel e2 fixture");
+
+                let expected_text = |id: u32| -> Option<(String, bool)> {
+                    if id == special_id {
+                        let text = if replace {
+                            special_tok.replace(WORD_MARKER, " ")
+                        } else {
+                            special_tok.to_string()
+                        };
+                        return Some((text, true));
+                    }
+                    let raw = *pieces.get(id as usize)?;
+                    if byte_token(raw).is_some() {
+                        return None;
+                    }
+                    let text = if replace {
+                        raw.replace(WORD_MARKER, " ")
+                    } else {
+                        raw.to_string()
+                    };
+                    Some((text, false))
+                };
+
+                for (label, max_end, max_len) in [
+                    ("unbounded", u32::MAX as usize, MAX_ENTRY_LEN),
+                    ("len_3", u32::MAX as usize, 3),
+                    ("len_0", u32::MAX as usize, 0),
+                    ("end_20", 20, MAX_ENTRY_LEN),
+                    ("end_0", 0, MAX_ENTRY_LEN),
+                ] {
+                    let table = PieceTable::build_with_limits(&hf, max_end, max_len)
+                        .expect("e2 table build");
+                    for id in 0..=special_id + 1 {
+                        for skip in [false, true] {
+                            let want_plain = expected_text(id).and_then(|(t, sp)| {
+                                if (sp && skip) || t.is_empty() || t.ends_with('\u{FFFD}') {
+                                    None
+                                } else {
+                                    Some(t)
+                                }
+                            });
+                            assert_eq!(
+                                table.plain_text(id, skip).map(str::to_string),
+                                want_plain,
+                                "plain_text replace={replace} strip={strip} {label} id={id} skip={skip}"
+                            );
+                            let want_render = hf.decode(&[id], skip).expect("hf single");
+                            assert_eq!(
+                                table.render(&[id], skip),
+                                want_render,
+                                "single render replace={replace} strip={strip} {label} id={id} skip={skip}"
+                            );
+                        }
+                    }
+                    let mut state =
+                        0x517C_C1B7_2722_0A95u64 ^ ((replace as u64) << 1) ^ (strip as u64);
+                    let id_bound = special_id + 2;
+                    for round in 0..200 {
+                        let len = 1 + (round % 7);
+                        let ids: Vec<u32> = (0..len)
+                            .map(|_| {
+                                state = state
+                                    .wrapping_mul(6_364_136_223_846_793_005)
+                                    .wrapping_add(1_442_695_040_888_963_407);
+                                ((state >> 33) as u32) % id_bound
+                            })
+                            .collect();
+                        for skip in [false, true] {
+                            assert_eq!(
+                                table.render(&ids, skip),
+                                hf.decode(&ids, skip).expect("hf seq"),
+                                "seq replace={replace} strip={strip} {label} ids={ids:?} skip={skip}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
