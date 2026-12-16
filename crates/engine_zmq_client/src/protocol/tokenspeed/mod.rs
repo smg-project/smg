@@ -120,6 +120,10 @@ impl EngineProtocol for TokenSpeedProtocol {
                 .is_none_or(|interval| interval <= 1)
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.rid)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.rid
     }

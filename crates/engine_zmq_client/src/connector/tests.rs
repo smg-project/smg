@@ -835,6 +835,20 @@ async fn send_batch_and_wait_kv(
     }
 }
 
+fn observe_request(client: &EngineCoreClient, id: &str, generated: bool) {
+    client.inner.release_finished(
+        BatchAccounting {
+            engine_index: 0,
+            held: true,
+            batch_retains_kv: false,
+            raw_counts: None,
+            received_at: Instant::now(),
+        },
+        [],
+        [(id, generated)],
+    );
+}
+
 /// A fresh connection can prove idle, but an unknown finish cannot overrule a busy rank.
 #[tokio::test]
 async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
@@ -865,9 +879,34 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
 
     // A remote KV receive can still own blocks after cancellation drains the queues.
     let _stream = client.submit(pd_request("recv", 0, true)).await.unwrap();
-    client.abort(&engines_id(&client, 0), "recv").await.unwrap();
+    let engine = engines_id(&client, 0);
+    client.abort(&engine, "recv").await.unwrap();
+    // An empty snapshot buffered before Add is not evidence of cancellation.
+    assert_eq!(report(0, None, 0.0).active_kv_usage, None);
+    assert!(client.inner.routing.lock().ranks[&0]
+        .pending_aborts
+        .contains_key("recv"));
+    observe_request(&client, "recv", false);
     assert_eq!(report(0, None, 0.5).active_kv_usage, None);
-    assert_eq!(report(0, None, 0.0).active_kv_usage, Some(0.0));
+
+    // Once decoding starts, cancellation cannot leave a receive in flight.
+    let _decode = client
+        .submit(pd_request("progress", 0, true))
+        .await
+        .unwrap();
+    observe_request(&client, "progress", true);
+    client.abort(&engine, "progress").await.unwrap();
+    assert!(!client.inner.routing.lock().ranks[&0].pending_aborts["progress"].receiving);
+    // An unrelated cancellation must not hide the release of the earlier pin.
+    assert_eq!(report(1, None, 0.0).active_kv_usage, None);
+    assert_eq!(report(0, Some("progress"), 0.5).active_kv_usage, Some(0.0));
+
+    let mut notice = pd_request("notice", 0, true);
+    notice.abort_immediately = true;
+    assert!(!VllmProtocol::retains_kv_on_abort(&notice));
+    client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
+    assert_eq!(report(0, None, 0.5).active_kv_usage, None);
+    assert!(client.inner.routing.lock().ranks.is_empty());
 }
 
 #[tokio::test]
@@ -1427,6 +1466,7 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
         .await
         .unwrap();
     engines[0].recv_request().await.unwrap();
+    observe_request(&client, "reused-id", true);
     drop(cancelled);
     engines[0].recv().await.unwrap();
     let _ = send_batch_and_wait_kv(
@@ -1622,6 +1662,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         let id = format!("ovf-{i}");
         let (_, seq) = client.inner.select_engine(Some(0), &id, PLAIN).unwrap();
         client.inner.mark_admitted(&engine_id, &id, seq, 0);
+        observe_request(&client, &id, true);
         let rec = client.inner.release_one(&engine_id, &id, true);
         assert!(matches!(rec, AbortRecorded::Tracked(_)));
         let now = Instant::now();
@@ -1631,10 +1672,12 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
     // Two concurrent overflow aborts recorded before either is queued.
     let (_, seq_a) = client.inner.select_engine(Some(0), "ovf-a", PLAIN).unwrap();
     client.inner.mark_admitted(&engine_id, "ovf-a", seq_a, 0);
+    observe_request(&client, "ovf-a", true);
     let rec_a = client.inner.release_one(&engine_id, "ovf-a", true);
     assert!(matches!(rec_a, AbortRecorded::Overflow { .. }));
     let (_, seq_b) = client.inner.select_engine(Some(0), "ovf-b", PLAIN).unwrap();
     client.inner.mark_admitted(&engine_id, "ovf-b", seq_b, 0);
+    observe_request(&client, "ovf-b", true);
     let rec_b = client.inner.release_one(&engine_id, "ovf-b", true);
     assert!(matches!(rec_b, AbortRecorded::Overflow { .. }));
 
@@ -1732,6 +1775,7 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         .await
         .unwrap();
     engines[0].recv_request().await.unwrap();
+    observe_request(&client, "abort-timeout", true);
     {
         let abort_fut = client.abort(&engine_id, "abort-timeout");
         tokio::pin!(abort_fut);
@@ -1950,6 +1994,11 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         stream: true,
         ..SglangGenerateReq::default()
     });
+    let mut dispatched = SglangRequest::Generate(SglangGenerateReq {
+        need_wait_for_mm_inputs: Some(true),
+        ..Default::default()
+    });
+    assert!(SglangProtocol::retry_id_mut(&mut dispatched).is_none());
     let sg_aborted = sg_client.submit(sg_req).await.unwrap();
     sg_engine.recv_request().await.unwrap();
     drop(sg_aborted);
@@ -1975,6 +2024,7 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
             .pending_aborts
             .get_mut("sg-aborted")
             .unwrap();
+        pending.observed = true;
         pending.aborted_at = base;
         pending.admitted_at = Some(base);
     }
@@ -2289,6 +2339,7 @@ async fn unsent_retry_fencing_out_of_order_completion_and_abort_admission() {
         EngineInbound::Add(req) => assert_eq!(req.request_id, "writer-blocked"),
         other => panic!("expected Add for writer-blocked, got {other:?}"),
     }
+    observe_request(&client, "writer-blocked", true);
     let gate = Arc::new(tokio::sync::Barrier::new(2));
     crate::transport::SEND_GATE.set(Some(gate.clone()));
     let abort_fut = client.abort(&engine_id, "writer-blocked");
@@ -2396,68 +2447,73 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     let (client, mut engines, _ns) = connect_ranks(1, false).await;
     let engine_id = client.engines()[0].engine_id.clone();
 
-    // 2. Older abort writer ack must not stamp `admitted_at` onto a newer
-    // same-ID cancellation recorded behind a stalled writer.
-    let first_x = client.submit(request_for("dup-x", 0)).await.unwrap();
+    // 2. A delayed error for a cancelled prefill must not cost the ordinary
+    // retry its cancellation record or make the retry pin KV on success.
+    let first_x = client.submit(pd_prefill_request("dup-x", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
-    let rec_old = client.inner.release_one(&engine_id, "dup-x", true);
-    assert!(matches!(rec_old, AbortRecorded::Tracked(_)));
-    let queued_old = Instant::now();
-    client
-        .inner
-        .mark_abort_queued(&engine_id, "dup-x", rec_old, queued_old);
+    client.abort(&engine_id, "dup-x").await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    let old_gen = client.inner.routing.lock().ranks[&0].pending_aborts["dup-x"].abort_gen;
+    let retry = client.submit(request_for("dup-x", 0)).await.unwrap();
+    let EngineInbound::Add(req) = engines[0].recv().await.unwrap() else {
+        panic!("expected retry")
+    };
+    let wire = req.request_id;
+    assert_ne!(wire, "dup-x");
+    assert_eq!(retry.request_id(), "dup-x");
+    client.abort(&engine_id, "dup-x").await.unwrap();
+    assert!(
+        matches!(engines[0].recv().await.unwrap(), EngineInbound::Abort(ids) if ids == [wire.as_str()])
+    );
+    let mut dispatcher = Dispatcher {
+        inner: client.inner.clone(),
+        consecutive_decode_errors: 0,
+    };
+    let mut finish = |id: &str, reason| {
+        dispatcher.route_batch(
+            EngineBatch {
+                outputs: vec![EngineCoreOutput {
+                    request_id: id.into(),
+                    finish_reason: Some(reason),
+                    ..Default::default()
+                }],
+                load: Some(EngineLoad {
+                    kv_cache_usage: 0.6,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        client.engine_load(0).unwrap().active_kv_usage
+    };
+    assert_eq!(finish("dup-x", EngineCoreFinishReason::Error), None);
+    assert_eq!(finish(&wire, EngineCoreFinishReason::Stop), Some(0.0));
+    drop((first_x, retry));
+    for _ in 0..2 {
+        engines[0].recv().await.unwrap();
+    }
+
     let (_, seq_new) = client.inner.select_engine(Some(0), "dup-x", PLAIN).unwrap();
     client.inner.mark_admitted(&engine_id, "dup-x", seq_new, 0);
+    observe_request(&client, "dup-x", true);
     let rec_new = client.inner.release_one(&engine_id, "dup-x", true);
-    assert_ne!(rec_old, rec_new);
     client
         .inner
         .mark_abort_queued(&engine_id, "dup-x", rec_new, Instant::now());
-    // Stale ack from first abort must NOT stamp `admitted_at` on second abort.
-    client
-        .inner
-        .mark_abort_admitted(&engine_id, "dup-x", rec_old, Instant::now());
-    let still_unadmitted = send_batch_and_wait_kv(
-        &mut engines[0],
-        &client,
-        RequestBatchOutputs {
-            engine_index: 0,
-            scheduler_stats: Some(SchedulerStats {
-                num_running_reqs: 0,
-                num_waiting_reqs: 0,
-                kv_cache_usage: 0.21,
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        0.21,
-    )
-    .await;
-    assert_eq!(
-        still_unadmitted.active_kv_usage, None,
-        "stale writer ack for earlier abort must not stamp newer same-ID cancellation"
+    // A stale writer acknowledgement for the first Add must not admit this one.
+    client.inner.mark_abort_admitted(
+        &engine_id,
+        "dup-x",
+        AbortRecorded::Tracked(old_gen),
+        Instant::now(),
     );
-    // A late finish can retire only one cancellation. Keep the lower bound
-    // until the remaining attempt is independently reconciled.
-    client.inner.release_finished(
-        BatchAccounting {
-            engine_index: 0,
-            held: true,
-            batch_retains_kv: false,
-            raw_counts: Some((1, 0)),
-            received_at: Instant::now(),
-        },
-        [("dup-x", true)],
-        [],
+    assert!(
+        client.inner.routing.lock().ranks[&0].pending_aborts["dup-x"]
+            .admitted_at
+            .is_none()
     );
-    assert_eq!(client.engine_load(0).unwrap().active_kv_usage, None);
-    {
-        let routing = client.inner.routing.lock();
-        let pending = &routing.ranks[&0].pending_aborts["dup-x"];
-        assert_eq!(pending.outstanding, 1);
-        assert!(pending.earliest_seq < seq_new);
-    }
-    // Matching ack from second abort reconciles immediately against a racing
+    // Matching ack from the writer reconciles immediately against a racing
     // `(0, 0)` snapshot even if a control-only batch (no load/outputs, e.g.
     // utility reply or wave notice) arrives before `mark_abort_admitted`.
     let admitted_at = Instant::now();
@@ -2497,15 +2553,6 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         Some(0.0),
         "mark_abort_admitted must reconcile a racing (0, 0) report preserved across control-only batches"
     );
-    drop(first_x);
-    match tokio::time::timeout(TIMEOUT, engines[0].recv())
-        .await
-        .expect("first_x auto-abort")
-        .unwrap()
-    {
-        EngineInbound::Abort(ids) => assert_eq!(ids, vec!["dup-x".to_string()]),
-        other => panic!("expected Abort for dup-x, got {other:?}"),
-    }
 
     // 3. Delayed finish of cancelled X while writer is blocked, prefill A is
     // abandoned, and retry X is queued behind the writer must NOT advance
@@ -2533,6 +2580,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     tokio::pin!(retry_x2);
     assert!(retry_x2.as_mut().now_or_never().is_none());
 
+    let retry_id = client.inner.registry.lock().retry_ids["seq-x"].clone();
     // Original X finishes before the blocked writer admits A or retry X2.
     let x1_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
@@ -2587,7 +2635,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
             "delayed finish of cancelled X must not erase A's transfer-backed marker"
         );
         assert!(
-            rank.inflight.contains_key("seq-x"),
+            rank.inflight.contains_key(&retry_id),
             "delayed finish of cancelled X must leave unadmitted retry X queued"
         );
     }
@@ -2603,7 +2651,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     tokio::time::timeout(TIMEOUT, async {
         loop {
             if let EngineInbound::Add(req) = engines[0].recv().await.unwrap() {
-                if req.request_id == "seq-x" {
+                if req.request_id == retry_id {
                     break;
                 }
             }
@@ -2614,7 +2662,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     let x2_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
         outputs: vec![EngineCoreOutput {
-            request_id: "seq-x".into(),
+            request_id: retry_id.into(),
             new_token_ids: vec![9],
             finish_reason: Some(EngineCoreFinishReason::Stop),
             ..Default::default()
@@ -2642,6 +2690,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     // marker for an ordinary reuse of the same ID.
     let prefill_z = client.submit(pd_prefill_request("ovf-z", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
+    observe_request(&client, "ovf-z", true);
     client.abort(&engine_id, "ovf-z").await.unwrap();
     engines[0].recv_request().await.unwrap();
     drop(prefill_z);
@@ -2670,6 +2719,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         let id = format!("unrelated-{i}");
         let (_, seq) = client.inner.select_engine(Some(0), &id, PLAIN).unwrap();
         client.inner.mark_admitted(&engine_id, &id, seq, 0);
+        observe_request(&client, &id, true);
         let rec = client.inner.release_one(&engine_id, &id, true);
         let now = Instant::now();
         client.inner.mark_abort_queued(&engine_id, &id, rec, now);
@@ -2708,8 +2758,8 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         "unrelated abort overflow must not resurrect a reconciled transfer marker"
     );
 
-    // Clear overflow via stats-only `(0, 0)` before testing same-ID lower-bound
-    // sequence advancement and stale `(seq, attempt)` admission rejection.
+    // Clear overflow via stats-only `(0, 0)` before testing retry
+    // completion and stale `(seq, attempt)` admission rejection.
     let cleared_ovf = send_batch_and_wait_kv(
         &mut engines[0],
         &client,
@@ -2728,8 +2778,7 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     .await;
     assert_eq!(cleared_ovf.active_kv_usage, Some(0.0));
 
-    // 5. Same-ID retry whose earlier cancellation ALSO postdated older abort A
-    // advances `highest_finished_seq` to `earliest_seq` and reconciles A.
+    // 5. A retry completes after a delayed terminal for its predecessor.
     let req_old_a = client.submit(request_for("lb-a", 0)).await.unwrap();
     engines[0].recv_request().await.unwrap();
     client.abort(&engine_id, "lb-a").await.unwrap();
@@ -2745,11 +2794,18 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
     let _ = engines[0].recv().await.unwrap();
 
     let mut req_lb_x2 = client.submit(request_for("lb-x", 0)).await.unwrap();
-    engines[0].recv_request().await.unwrap();
+    let EngineInbound::Add(retry) = engines[0].recv().await.unwrap() else {
+        panic!("expected retry")
+    };
+    assert_ne!(retry.request_id, "lb-x");
+    engines[0]
+        .send_output(finished_output("lb-x"))
+        .await
+        .unwrap();
     let lb_x2_done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
         outputs: vec![EngineCoreOutput {
-            request_id: "lb-x".into(),
+            request_id: retry.request_id.into(),
             new_token_ids: vec![12],
             finish_reason: Some(EngineCoreFinishReason::Stop),
             ..Default::default()
@@ -2766,11 +2822,13 @@ async fn dropped_stream_retry_abort_generation_writer_seq_and_overflow_isolation
         .send_output(vec![Bytes::from(encode_msgpack(&lb_x2_done).unwrap())])
         .await
         .unwrap();
-    while req_lb_x2.next().await.is_some() {}
+    let output = req_lb_x2.next().await.unwrap().unwrap();
+    assert_eq!(output.request_id(), "lb-x");
+    assert_eq!(output.new_token_ids, [12]);
     assert_eq!(
         client.engine_load(0).unwrap().active_kv_usage,
         Some(0.0),
-        "same-ID retry whose earliest cancelled seq postdates A must reconcile A"
+        "the retry completion reconciles the earlier cancellation"
     );
 
     // 6. Stale `(seq, attempt)` from a rolled-back Add must not mark a newer
@@ -5064,16 +5122,17 @@ async fn an_abandoned_submit_aborts_its_request_and_frees_its_id() {
     // Its registration is gone too: the id is free, and the request is
     // served.
     let mut stream = client.submit(request_for("req-large", 0)).await.unwrap();
-    let inbound = engine.recv().await.unwrap();
-    assert!(
-        matches!(inbound, EngineInbound::Add(ref request) if request.request_id == "req-large"),
-        "{inbound:?}"
-    );
+    let EngineInbound::Add(retry) = engine.recv().await.unwrap() else {
+        panic!("expected retry")
+    };
+    assert_ne!(retry.request_id, "req-large");
     engine
-        .send_output(finished_output("req-large"))
+        .send_output(finished_output(&retry.request_id))
         .await
         .unwrap();
-    assert!(stream.next().await.unwrap().unwrap().finished());
+    let output = stream.next().await.unwrap().unwrap();
+    assert!(output.finished());
+    assert_eq!(output.request_id(), "req-large");
     assert!(client.is_alive());
 }
 

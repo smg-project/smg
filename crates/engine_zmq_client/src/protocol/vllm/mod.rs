@@ -84,6 +84,10 @@ impl EngineOutput for EngineCoreOutput {
         }
     }
 
+    fn generated_tokens(&self) -> bool {
+        !self.new_token_ids.is_empty()
+    }
+
     fn retains_kv_on_finish(&self) -> bool {
         self.kv_transfer_params.is_some()
     }
@@ -175,6 +179,10 @@ impl EngineProtocol for VllmProtocol {
         true
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.request_id)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.request_id
     }
@@ -188,7 +196,7 @@ impl EngineProtocol for VllmProtocol {
     }
 
     fn retains_kv_on_abort(request: &Self::Request) -> bool {
-        transfer_flag(request, "do_remote_prefill")
+        !request.abort_immediately && transfer_flag(request, "do_remote_prefill")
     }
 
     fn validate(request: &Self::Request) -> Result<()> {

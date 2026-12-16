@@ -58,6 +58,10 @@ impl EngineProtocol for TrtllmProtocol {
         TrtllmRequestType::Abort.to_frame()
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.rid)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.rid
     }

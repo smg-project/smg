@@ -90,6 +90,10 @@ pub trait EngineOutput {
     fn completed_normally(&self) -> bool {
         self.finished()
     }
+    /// Generated tokens prove the engine finished receiving the remote prompt.
+    fn generated_tokens(&self) -> bool {
+        false
+    }
     /// Whether a terminal output leaves KV blocks pinned in the engine past
     /// this output (for example, vLLM disaggregated prefill handing off
     /// `kv_transfer_params` to a remote decode worker).
@@ -191,6 +195,11 @@ pub trait EngineProtocol: Send + Sync + 'static {
 
     /// The request's id (the registry routing key).
     fn request_id(request: &Self::Request) -> &str;
+    /// Wire id to replace when a retry could receive a previous attempt's outputs.
+    /// Protocols with an immutable id reject reuse until the abort is reconciled.
+    fn retry_id_mut(_request: &mut Self::Request) -> Option<&mut String> {
+        None
+    }
     /// The prompt tokens of an add-request: what the engine has to prefill
     /// before the request's first output.
     fn prompt_tokens(request: &Self::Request) -> u64;

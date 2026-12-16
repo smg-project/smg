@@ -91,6 +91,8 @@ struct RequestRegistry<O> {
     closed: bool,
     next_attempt: u64,
     requests: HashMap<String, InFlight<O>>,
+    /// Caller id to wire id, only for live retries of a cancelled request.
+    retry_ids: HashMap<String, String>,
     utility_calls: HashMap<i64, UtilitySender>,
     /// When `requests` last went from empty to non-empty, while it is
     /// non-empty: the start of the busy period the engine is in.
@@ -177,6 +179,7 @@ impl<O> Default for RequestRegistry<O> {
             closed: false,
             next_attempt: 0,
             requests: HashMap::new(),
+            retry_ids: HashMap::new(),
             utility_calls: HashMap::new(),
             in_flight_since: None,
             idle_since: None,
@@ -208,7 +211,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
                 message: "client is shutting down".to_string(),
             });
         }
-        if self.requests.contains_key(&request_id) {
+        if self.requests.contains_key(&request_id) || self.retry_ids.contains_key(&request_id) {
             return Err(Error::DuplicateRequestId { request_id });
         }
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -299,6 +302,9 @@ impl<O: EngineOutput> RequestRegistry<O> {
     /// unexplained until the engine's next output.
     fn retire(&mut self, request_id: &str) -> Option<InFlight<O>> {
         let mut entry = self.requests.remove(request_id)?;
+        if entry.id.as_str() != request_id {
+            self.retry_ids.remove(entry.id.as_str());
+        }
         let now = Instant::now();
         self.prefilled(&mut entry);
         if entry.every_step {
@@ -532,6 +538,7 @@ impl<O: EngineOutput> RequestRegistry<O> {
     /// error and close the registry.
     fn fail_all(&mut self, error: Arc<Error>) {
         self.closed = true;
+        self.retry_ids.clear();
         for (_, entry) in self.requests.drain() {
             let _ = entry.sender.send(Err(Error::Shared(error.clone())));
         }
@@ -556,6 +563,7 @@ struct KvRetention {
 #[derive(Clone, Copy)]
 struct InflightRequest {
     retention: KvRetention,
+    observed: bool,
     admitted_at: Option<Instant>,
     /// Per-rank sequence stamped at selection (before `send_add_to_engine`),
     /// strictly greater than `abort_seq` for any abort queued earlier.
@@ -569,10 +577,12 @@ struct PendingAbort {
     /// abort so an older writer acknowledgement cannot stamp a newer
     /// cancellation of the same id.
     abort_gen: u64,
-    /// Lower bound and outstanding count for a tracked id. Overflow and
-    /// transfer markers do not participate in per-id sequence accounting.
-    earliest_seq: u64,
-    outstanding: usize,
+    /// Sequence of the Add, distinct from the later Abort's enqueue.
+    add_seq: u64,
+    /// An output for this Add precedes any subsequent snapshot on the same FIFO.
+    observed: bool,
+    /// A cancelled receive can still own blocks until it generates tokens.
+    receiving: bool,
     /// Per-rank sequence stamped once the abort frame is queued to the FIFO
     /// input writer (`u64::MAX` while the abort frame is still being enqueued).
     abort_seq: u64,
@@ -582,10 +592,6 @@ struct PendingAbort {
     /// zeromq (`None` while queued behind a blocked writer); required before a
     /// stats-only `(0, 0)` snapshot can reconcile the abort.
     admitted_at: Option<Instant>,
-    /// Overflow epoch when this abort collapsed into `pending_aborts_overflow`
-    /// (`None` when tracked directly in `pending_aborts`); prevents an
-    /// unrelated later overflow from resurrecting a reconciled transfer marker.
-    overflow_epoch: Option<u64>,
 }
 
 /// Where a local cancellation recorded its pending-abort state.
@@ -618,11 +624,10 @@ struct RankAccounting {
     /// Monotonic per-rank cancellation generation assigned to each `PendingAbort`.
     next_abort_gen: u64,
     /// Monotonic per-rank overflow epoch incremented each time
-    /// `pending_aborts_overflow` clears, scoping overflow acks and transfer markers.
+    /// `pending_aborts_overflow` clears, scoping overflow acks.
     overflow_epoch: u64,
-    /// Highest proven lower bound on a finished submission's sequence.
-    /// Same-id retries use the earliest unresolved sequence. Overflow
-    /// suspends advancement because it loses per-id attribution.
+    /// Highest finished submission sequence. Retries have distinct wire ids
+    /// while a cancellation is pending, including during overflow.
     highest_finished_seq: u64,
     /// Live in-flight requests keyed by id so racing retirements (explicit
     /// abort, dropped stream, engine terminal output, finished-id report) are
@@ -682,6 +687,7 @@ impl RankAccounting {
             request_id.to_string(),
             InflightRequest {
                 retention,
+                observed: false,
                 admitted_at: None,
                 seq,
             },
@@ -694,39 +700,37 @@ impl RankAccounting {
     fn record_abort(
         &mut self,
         request_id: &str,
-        entry_seq: u64,
-        was_transfer_backed: bool,
+        entry: InflightRequest,
         now: Instant,
     ) -> AbortRecorded {
         self.next_abort_gen = self.next_abort_gen.saturating_add(1);
         let abort_gen = self.next_abort_gen;
         let mut pending = PendingAbort {
             abort_gen,
-            earliest_seq: entry_seq,
-            outstanding: 1,
+            add_seq: entry.seq,
+            observed: entry.observed,
+            receiving: entry.retention.on_abort,
             abort_seq: u64::MAX,
             aborted_at: now,
             admitted_at: None,
-            overflow_epoch: None,
         };
         let recorded = if self.pending_aborts.len() < MAX_PENDING_ABORTS_PER_RANK
             || self.pending_aborts.contains_key(request_id)
         {
-            if let Some(prev) = self.pending_aborts.get(request_id) {
-                pending.earliest_seq = prev.earliest_seq.min(entry_seq);
-                pending.outstanding = prev.outstanding.saturating_add(1);
-            }
             self.pending_aborts.insert(request_id.to_string(), pending);
             AbortRecorded::Tracked(abort_gen)
         } else {
             let epoch = self.overflow_epoch;
-            pending.overflow_epoch = Some(epoch);
+            if let Some(prev) = self.pending_aborts_overflow {
+                pending.observed &= prev.observed;
+                pending.receiving |= prev.receiving;
+            }
             self.pending_aborts_overflow = Some(pending);
             self.overflow_unqueued = self.overflow_unqueued.saturating_add(1);
             self.overflow_unadmitted = self.overflow_unadmitted.saturating_add(1);
             AbortRecorded::Overflow { epoch, abort_gen }
         };
-        if was_transfer_backed {
+        if entry.retention.on_finish {
             if self.transfer_backed_aborts.len() < MAX_PENDING_ABORTS_PER_RANK
                 || self.transfer_backed_aborts.contains_key(request_id)
             {
@@ -735,6 +739,9 @@ impl RankAccounting {
             } else {
                 self.kv_pinned_by_transfer = true;
             }
+        } else {
+            // A reconciled prefill's marker does not belong to this new Add.
+            self.transfer_backed_aborts.remove(request_id);
         }
         recorded
     }
@@ -835,20 +842,27 @@ impl RankAccounting {
                     .checked_duration_since(pending.aborted_at)
                     .is_some_and(|elapsed| elapsed >= cache_window)
                 && (highest_finished_seq > pending.abort_seq
+                    // Local writer admission alone cannot exclude a snapshot
+                    // buffered before the engine even saw this Add.
                     || (stats_only_zero
+                        && pending.observed
                         && pending.admitted_at.is_some_and(|at| {
                             received_at
                                 .checked_duration_since(at)
                                 .is_some_and(|elapsed| elapsed >= cache_window)
                         })))
         };
-        self.pending_aborts
-            .retain(|_, pending| !can_clear_pending(pending));
+        self.pending_aborts.retain(|_, pending| {
+            let cleared = can_clear_pending(pending);
+            self.kv_pinned_by_transfer |= cleared && pending.receiving;
+            !cleared
+        });
         if self
             .pending_aborts_overflow
             .as_ref()
             .is_some_and(can_clear_pending)
         {
+            self.kv_pinned_by_transfer |= self.pending_aborts_overflow.is_some_and(|p| p.receiving);
             self.pending_aborts_overflow = None;
             self.overflow_unqueued = 0;
             self.overflow_unadmitted = 0;
@@ -882,13 +896,10 @@ impl RankAccounting {
             return false;
         }
         self.reconcile_pending_aborts(idle_at, cache_window, true);
-        if !self.is_pending_aborts_empty() {
-            return false;
-        }
         if zero_kv {
             self.kv_pinned_by_transfer = false;
         }
-        if !self.kv_pinned_by_transfer {
+        if self.is_pending_aborts_empty() && !self.kv_pinned_by_transfer {
             if self.inflight.is_empty() {
                 let changed = !self.confirmed_idle;
                 self.confirmed_idle = true;
@@ -1315,7 +1326,7 @@ impl<P: EngineProtocol> ClientInner<P> {
         &self,
         batch: BatchAccounting,
         finished: impl IntoIterator<Item = (&'a str, bool)>,
-        nonterminal: impl IntoIterator<Item = &'a str>,
+        nonterminal: impl IntoIterator<Item = (&'a str, bool)>,
     ) {
         let BatchAccounting {
             engine_index,
@@ -1338,20 +1349,23 @@ impl<P: EngineProtocol> ClientInner<P> {
         // running on the engine; refresh its timestamp and block reconciliation.
         let mut any_nonterminal = false;
         let mut live_aborted = false;
-        for request_id in nonterminal {
+        for (request_id, generated) in nonterminal {
             any_nonterminal = true;
-            if let Some(pending) = rank.pending_aborts.get_mut(request_id) {
+            if let Some(entry) = rank
+                .inflight
+                .get_mut(request_id)
+                .filter(|e| e.admitted_at.is_some_and(|at| at <= received_at))
+            {
+                entry.observed = true;
+                entry.retention.on_abort &= !generated;
+            } else if let Some(pending) = rank.pending_aborts.get_mut(request_id) {
                 live_aborted = true;
+                pending.observed = true;
+                pending.receiving &= !generated;
                 pending.aborted_at = pending.aborted_at.max(received_at);
             } else if let Some(overflow) = &mut rank.pending_aborts_overflow {
-                if !rank
-                    .inflight
-                    .get(request_id)
-                    .is_some_and(|e| e.admitted_at.is_some_and(|at| at <= received_at))
-                {
-                    live_aborted = true;
-                    overflow.aborted_at = overflow.aborted_at.max(received_at);
-                }
+                live_aborted = true;
+                overflow.aborted_at = overflow.aborted_at.max(received_at);
             }
         }
         let mut any_finished = false;
@@ -1360,17 +1374,11 @@ impl<P: EngineProtocol> ClientInner<P> {
         let mut retains_kv = batch_retains_kv;
         for (request_id, via_normal_completion) in finished {
             any_finished = true;
-            // The wire carries only an id. One terminal acknowledges at most
-            // one cancellation, even if several attempts shared that id.
-            let aborted_entry = rank.pending_aborts.get_mut(request_id).map(|pending| {
-                pending.outstanding -= 1;
-                *pending
-            });
-            let partial = aborted_entry.is_some_and(|pending| pending.outstanding > 0);
-            if aborted_entry.is_some() && !partial {
-                rank.pending_aborts.remove(request_id);
+            let aborted_entry = rank.pending_aborts.remove(request_id);
+            if let Some(pending) = aborted_entry {
+                rank.highest_finished_seq = rank.highest_finished_seq.max(pending.add_seq);
+                rank.kv_pinned_by_transfer |= pending.receiving && !via_normal_completion;
             }
-            let had_tracked_abort = aborted_entry.is_some();
             let handed_entry = if rank
                 .inflight
                 .get(request_id)
@@ -1380,31 +1388,14 @@ impl<P: EngineProtocol> ClientInner<P> {
             } else {
                 None
             };
-            matched_finish |= had_tracked_abort || handed_entry.is_some();
-            let marker = if partial {
-                rank.transfer_backed_aborts.get(request_id).copied()
+            matched_finish |= aborted_entry.is_some() || handed_entry.is_some();
+            let marker = rank.transfer_backed_aborts.remove(request_id);
+            let was_transfer_backed = if let Some(entry) = handed_entry {
+                finished_from_inflight = finished_from_inflight.saturating_add(1);
+                rank.highest_finished_seq = rank.highest_finished_seq.max(entry.seq);
+                entry.retention.on_finish
             } else {
-                rank.transfer_backed_aborts.remove(request_id)
-            };
-            let was_transfer_backed = match handed_entry {
-                Some(entry) => {
-                    let prior_unreconciled = marker.is_some_and(|marker| {
-                        had_tracked_abort
-                            || (rank.pending_aborts_overflow.is_some()
-                                && marker.overflow_epoch == Some(rank.overflow_epoch))
-                    });
-                    finished_from_inflight = finished_from_inflight.saturating_add(1);
-                    // Fail closed while overflow drops per-id attribution;
-                    // otherwise use the earliest unreconciled submission seq
-                    // for this id as a safe causal lower bound.
-                    if rank.pending_aborts_overflow.is_none() {
-                        let finished_seq = aborted_entry
-                            .map_or(entry.seq, |pending| entry.seq.min(pending.earliest_seq));
-                        rank.highest_finished_seq = rank.highest_finished_seq.max(finished_seq);
-                    }
-                    entry.retention.on_finish || prior_unreconciled
-                }
-                None => marker.is_some(),
+                marker.is_some()
             };
             // Only a normal terminal output means the prefill actually finished
             // and pinned blocks; an abort or request error (or an out-of-band
@@ -1446,7 +1437,7 @@ impl<P: EngineProtocol> ClientInner<P> {
         if handed_empty && !live_aborted && counts_idle {
             rank.reconcile_pending_aborts(received_at, cache_window, stats_only_zero);
         }
-        if zero_kv && rank.is_pending_aborts_empty() {
+        if zero_kv {
             rank.kv_pinned_by_transfer = false;
         }
         if retains_kv {
@@ -1498,15 +1489,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             if await_engine_ack {
                 rank.confirmed_idle = false;
                 rank.pending_idle_confirm = false;
-                // The scheduler can remove a cancelled receive from its queues
-                // before the connector releases the destination blocks.
-                rank.kv_pinned_by_transfer |= entry.retention.on_abort;
-                recorded = rank.record_abort(
-                    request_id,
-                    entry.seq,
-                    entry.retention.on_finish,
-                    Instant::now(),
-                );
+                recorded = rank.record_abort(request_id, entry, Instant::now());
             }
         }
         if rank.inflight.is_empty() {
@@ -2647,24 +2630,58 @@ impl<P: EngineProtocol> Client<P> {
 
     async fn submit_encoded(
         &self,
-        request: P::Request,
+        mut request: P::Request,
         extra_aux_frames: Vec<Bytes>,
         owned_queue: bool,
         at_send: AtSend<'_>,
         encode: impl FnOnce(&P::Request, &P::Layout, &ConnectedEngine) -> Result<(Vec<u8>, Vec<Bytes>)>,
     ) -> Result<RequestStream<P>> {
         P::validate(&request)?;
-        let request_id = P::request_id(&request).to_string();
+        let mut request_id = P::request_id(&request).to_string();
         // Register before selecting: registration is the admission gate (it
         // rejects a duplicate id), and in-flight slots are held by id, so a
         // reservation taken before that gate could collide with the live
         // request's own slot and release it on rollback.
         let every_step = P::reported_every_step(&request);
-        let (receiver, attempt) = {
+        let (receiver, attempt, caller_id) = {
             let mut registry = self.inner.registry.lock();
+            // Late output can arrive even after the next Add reaches the engine.
+            // Give the retry its own wire key, keeping the caller's id on the stream.
+            let mut caller_id = None;
+            let routing = self.inner.routing.lock();
+            if routing.ranks.values().any(|r| {
+                r.pending_aborts_overflow.is_some() || r.pending_aborts.contains_key(&request_id)
+            }) {
+                use std::hash::BuildHasher;
+                // A per-registry salt avoids colliding with caller-chosen ids
+                // even when overflow has discarded individual wire keys.
+                let salt = registry.requests.hasher().hash_one(registry.next_attempt);
+                let wire = format!("smg-{salt:016x}-{request_id}");
+                if registry.requests.contains_key(&request_id)
+                    || registry.retry_ids.contains_key(&request_id)
+                    || routing
+                        .ranks
+                        .values()
+                        .any(|r| r.pending_aborts.contains_key(&wire))
+                {
+                    return Err(Error::DuplicateRequestId { request_id });
+                }
+                let Some(id) = P::retry_id_mut(&mut request) else {
+                    return Err(Error::DuplicateRequestId { request_id });
+                };
+                id.clone_from(&wire);
+                caller_id = Some(std::mem::replace(&mut request_id, wire));
+            }
+            drop(routing);
             let quiet = registry.reported_every_step() == 0;
             let receiver =
                 registry.register(request_id.clone(), P::prompt_tokens(&request), every_step)?;
+            if let Some(id) = &caller_id {
+                if let Some(entry) = registry.requests.get_mut(&request_id) {
+                    entry.id = FrameStr::from(id.as_str());
+                }
+                registry.retry_ids.insert(id.clone(), request_id.clone());
+            }
             let attempt = registry.attempt_of(&request_id);
             // The silence a request sees counts from its dispatch: an engine
             // with nothing it reports every step had nothing to say until
@@ -2674,7 +2691,7 @@ impl<P: EngineProtocol> Client<P> {
                     .step_reports_since_ms
                     .store(self.inner.clock_ms(), Ordering::Relaxed);
             }
-            (receiver, attempt)
+            (receiver, attempt, caller_id)
         };
 
         // Selection reserves the engine's in-flight slot; every failure path
@@ -2761,7 +2778,7 @@ impl<P: EngineProtocol> Client<P> {
 
         let (engine_id, request_id) = guard.complete();
         Ok(RequestStream {
-            request_id,
+            request_id: caller_id.unwrap_or(request_id),
             engine_id,
             attempt,
             receiver,
@@ -2775,6 +2792,8 @@ impl<P: EngineProtocol> Client<P> {
         let (tx, done) = oneshot::channel();
         let queued = {
             let mut registry = self.inner.registry.lock();
+            let wire = registry.retry_ids.get(request_id).cloned();
+            let request_id = wire.as_deref().unwrap_or(request_id);
             let recorded = self.inner.release_one(engine_id, request_id, true);
             let queued = self
                 .inner
@@ -2912,8 +2931,13 @@ impl Client<SglangProtocol> {
     /// Controls bypass Add admission but retain the transport's FIFO and memory
     /// budget. A successful enqueue is not a native release acknowledgement.
     pub fn abort_retaining_output(&self, engine_id: &EngineId, request_id: &str) -> Result<()> {
+        let registry = self.inner.registry.lock();
+        let id = registry
+            .retry_ids
+            .get(request_id)
+            .map_or(request_id, String::as_str);
         self.inner
-            .queue_abort(engine_id, request_id, AbortRecorded::None, None)
+            .queue_abort(engine_id, id, AbortRecorded::None, None)
     }
 }
 
@@ -3222,6 +3246,9 @@ impl<P: EngineProtocol> Dispatcher<P> {
             }
         }
         let mut registry = inner.registry.lock();
+        if registry.closed {
+            return registry.next_tick(Instant::now());
+        }
         if let Some(reply) = batch.utility {
             registry.resolve_utility(reply);
         }
@@ -3243,7 +3270,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
                 .outputs
                 .iter()
                 .filter(|output| !output.finished())
-                .map(EngineOutput::request_id),
+                .map(|output| (output.request_id(), output.generated_tokens())),
         );
         for output in batch.outputs {
             registry.route(output, received_at);
@@ -3299,6 +3326,11 @@ impl<P: EngineProtocol> Dispatcher<P> {
     /// that failed.
     fn forward_abort(&self, engine_id: EngineId, request_id: String, attempt: u64) {
         let mut registry = self.inner.registry.lock();
+        let request_id = registry
+            .retry_ids
+            .get(&request_id)
+            .cloned()
+            .unwrap_or(request_id);
         if registry
             .requests
             .get(&request_id)
