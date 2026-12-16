@@ -207,9 +207,10 @@ fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
 /// 2026-12-15/16 on deepseek-flash and deepseek-v4-pro). Before, the
 /// checkpoint's encoder got a developer turn: a user turn, or nothing before
 /// the last user turn in thinking mode without tools. An empty one, which
-/// that encoder refused, is an empty system message. The API serves it with
-/// the prompt count of the request without it, measured 2026-12-16.
-/// DeepSeek V3.x and other models keep the role.
+/// that encoder refused, becomes an empty system message here. The API drops
+/// it: the request counts the prompt tokens of the request without it
+/// (measured 2026-12-16). Dropping an empty system message is a rule of its
+/// own, not this one. DeepSeek V3.x and other models keep the role.
 #[test]
 fn deepseek_reads_a_developer_message_as_a_system_message_as_its_api_does() {
     let messages = json!([
