@@ -2348,6 +2348,7 @@ mod tests {
                 .all(|(a, b)| a.to_bits() == b.to_bits()),
             "16-crop HD tensor must match table bit for bit"
         );
+        buffer_pool::recycle_image(canvas);
     }
 
     /// Every decoded DynamicImage color type (L8, L16 across all 65,536 u16
@@ -2393,17 +2394,31 @@ mod tests {
             );
         }
 
-        // L8 across 1x1, 16x16, 336x336 (identity), landscape, portrait, and both strips.
+        // L8 at num_crops = 4: upscaled sizes (1x1..336x336, 400x300, 300x400,
+        // 600x10, 10x600), exact identity (672x672 -> 672x672), and downscaling
+        // landscape, portrait (via transpose_luma), and strip sizes taking the
+        // single-channel resize.
         let sizes = [
-            (1u32, 1u32),
-            (16, 16),
-            (336, 336),
-            (400, 300),
-            (300, 400),
-            (600, 10),
-            (10, 600),
+            (1u32, 1u32, (672u32, 672u32)),
+            (16, 16, (672, 672)),
+            (336, 336, (672, 672)),
+            (400, 300, (672, 504)),
+            (300, 400, (672, 504)),
+            (600, 10, (1344, 22)),
+            (10, 600, (1344, 22)),
+            (672, 672, (672, 672)),
+            (1200, 900, (672, 504)),
+            (900, 1200, (672, 504)),
+            (2000, 10, (1344, 6)),
+            (10, 2000, (1344, 6)),
         ];
-        for (w, h) in sizes {
+        for (w, h, want_target) in sizes {
+            let (long, short) = if w < h { (h, w) } else { (w, h) };
+            assert_eq!(
+                processor.hd_target(long, short),
+                want_target,
+                "L8 {w}x{h} hd_target"
+            );
             let l8 = DynamicImage::ImageLuma8(
                 image::GrayImage::from_raw(w, h, lcg_bytes(w as usize * h as usize, w ^ h))
                     .unwrap(),
@@ -2593,20 +2608,20 @@ mod tests {
             assert_eq!(got, want, "{iw}x{ih} -> {ow}x{oh}");
         }
 
-        // Pool check: single-channel 672x504 resize (338,688 B -> 512 KiB class)
-        // and portrait 600x800 transpose (480,000 B -> 512 KiB class) both return
-        // their buffers to the pool (verified with distinct 1 MiB / 2 MiB sizes).
+        // Pool check: the single-channel resize's output and the portrait
+        // transpose buffer both return to the pool.
         static MINE_RESIZE: BufferPool = BufferPool::new();
         buffer_pool::with_pool(&MINE_RESIZE, || {
-            // 1024x768 -> 1024x768? No, 1200x900 -> 1008x756:
-            // resized output = 762,048 B -> 1 MiB class; band buffer is 1008 * band_h < 256 KiB.
+            // Width-only 1200x756 -> 1008x756 takes no intermediate band buffer;
+            // only the recycled 762,048 B single-channel output enters the 1 MiB class.
             let l8 = DynamicImage::ImageLuma8(
-                image::GrayImage::from_raw(1200, 900, lcg_bytes(1200 * 900, 5)).unwrap(),
+                image::GrayImage::from_raw(1200, 756, lcg_bytes(1200 * 756, 5)).unwrap(),
             );
             let mut out = vec![0u8; 1008 * 756 * 3];
             transforms::resize_bilinear_pil_pooled_into(&l8, 1008, 756, &mut out);
-            assert!(
-                MINE_RESIZE.held() >= 1 << 20,
+            assert_eq!(
+                MINE_RESIZE.held(),
+                1 << 20,
                 "single-channel L8 resize should recycle its 1 MiB pooled buffer (held={})",
                 MINE_RESIZE.held()
             );
@@ -2614,8 +2629,8 @@ mod tests {
 
         static MINE_PORTRAIT: BufferPool = BufferPool::new();
         buffer_pool::with_pool(&MINE_PORTRAIT, || {
-            // 900x1200 portrait: transpose_luma holds 1,080,000 B -> 2 MiB class!
-            // Canvas is 672x672x3 = 1,354,752 B -> also 2 MiB class (total >= 4 MiB).
+            // 900x1200 portrait: transpose_luma holds 1,080,000 B (2 MiB class)
+            // and the 672x672x3 canvas holds 1,354,752 B (also 2 MiB class).
             let portrait = DynamicImage::ImageLuma8(
                 image::GrayImage::from_raw(900, 1200, lcg_bytes(900 * 1200, 9)).unwrap(),
             );
