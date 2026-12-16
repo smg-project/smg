@@ -5505,6 +5505,13 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
         poll_response(&[], 0, false),
     );
     monitor.flush_pushed();
+    // Confirm the rank separately, so the width assertion also exercises
+    // invalidation independently of the numeric completeness guard.
+    monitor.apply_polled_load(
+        w_retract.url(),
+        &poll_response(&[(0, 1000)], 1, false),
+        t_ret_poll + Duration::from_millis(15),
+    );
     // Follow the empty 0/0 retraction with another width-1 push sampled AFTER
     // the racing sample (`t_ret0`) but BEFORE `t_ret_poll`: this assertion
     // directly exercises the retraction barrier (fails without it).
@@ -5520,6 +5527,10 @@ async fn incomplete_untrusted_and_pre_push_membership_polls_stay_fail_closed() {
         t_ret_poll + Duration::from_millis(20),
     );
     monitor.flush_pushed();
+    assert!(matches!(
+        monitor.pushed_reports.lock()[w_retract.url()].samples[0].width,
+        RowWidth::Unverified(_)
+    ));
     assert_eq!(
         published_report(&monitor, w_retract.url()).verified_dp_rank_count(),
         None,
@@ -6541,5 +6552,102 @@ async fn rank_width_retraction_keeps_pre_poll_survivors_partial() {
     assert!(!published_report(&monitor, w.url()).lists_every_rank());
     monitor.apply_pushed_load(&w, 0, &record, at(3));
     monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+}
+
+/// Neither a newer receipt nor a cold row dates a delayed measurement.
+#[tokio::test]
+async fn rank_width_retraction_checks_the_current_reading() {
+    for placeholder in [true, false] {
+        let (registry, monitor) = build_monitor();
+        let w = grpc_worker("grpc://retracted-reading:9000", None);
+        registry.register(Arc::clone(&w)).unwrap();
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        polled_at(&monitor, &w, t, poll_response(&[], 0, false));
+        let mut live = pushed(1);
+        live.snapshot.max_running_requests = 4;
+        if placeholder {
+            let mut poll = poll_response(&[(0, 0), (1, 1000)], 2, true);
+            poll.loads[0].is_placeholder = true;
+            poll.loads[1].max_running_requests = 4;
+            polled_at(&monitor, &w, at(1), poll);
+        } else {
+            monitor.apply_pushed_load(&w, 0, &live, at(1));
+        }
+        monitor.apply_pushed_load(&w, 1, &live, at(2));
+        monitor.flush_pushed();
+        let before = w.max_running_requests();
+        let mut stale = pushed(1).dp_rank_count(1);
+        stale.age = Duration::from_secs(5);
+        stale.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 0, &stale, at(3));
+        monitor.flush_pushed();
+        assert_eq!(
+            w.max_running_requests(),
+            before,
+            "placeholder={placeholder}"
+        );
+        assert!(!published_report(&monitor, w.url()).lists_every_rank());
+        monitor.apply_pushed_load(&w, 0, &live, at(4));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_contradiction_keeps_the_announced_membership_bound() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://contradictory-window:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let mut record = pushed(1).dp_rank_count(2);
+    record.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &record, t);
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    polled_at(&monitor, &w, at(1), poll_response(&[(2, 1000)], 2, false));
+    record.age = Duration::from_secs(2);
+    monitor.apply_pushed_load(&w, 2, &record, at(2));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+    polled_at(
+        &monitor,
+        &w,
+        at(3),
+        poll_response(&[(0, 1000), (1, 1000)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn rank_width_partial_fallback_cannot_count_a_retired_row() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://retired-fallback:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    for (i, rank, slots) in [(0, 2, 16), (1, 0, 4)] {
+        let mut poll = poll_response(&[(rank, 1000)], 1, false);
+        poll.loads[0].max_running_requests = slots;
+        polled_at(&monitor, &w, at(i), poll);
+    }
+    let mut record = pushed(1);
+    record.snapshot.max_running_requests = 16;
+    record.age = Duration::from_secs(2);
+    monitor.apply_pushed_load(&w, 2, &record, at(2));
+    let mut fallback = poll_response(&[(0, 1000)], 2, false);
+    fallback.loads[0].max_running_requests = 4;
+    polled_at(&monitor, &w, at(3), fallback);
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.loads.len(), 2);
+    assert!(!report.lists_every_rank());
     assert_eq!(w.max_running_requests(), Some(4));
 }

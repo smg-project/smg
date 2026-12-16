@@ -585,9 +585,9 @@ struct WidthAnchor {
     polled: Option<(usize, Instant, Instant)>,
     floor_at: Option<(Instant, Instant)>,
     polled_mask: u64,
-    /// A contradiction erased the previous set. The next listing must
-    /// invalidate samples predating it even without a mask to compare.
-    needs_confirmation: bool,
+    /// A contradiction revoked verification. Keep the last announced
+    /// width (zero if unknown) solely to reject overfull unions.
+    conflict: Option<usize>,
     barrier: Option<Instant>,
     /// Only an explicit retraction retires every pre-poll reading. A
     /// contradictory narrow poll can invalidate verification alone.
@@ -651,7 +651,7 @@ impl WidthAnchor {
                 observed: if w.pinned { 0 } else { ranks },
             };
             (self.polled, self.polled_mask, self.floor_at) = (None, 0, None);
-            self.needs_confirmation = false;
+            self.conflict = None;
             return self.bump(samples, asked, false);
         }
         let previous = self.coverage;
@@ -670,7 +670,10 @@ impl WidthAnchor {
                 // Retiring an omitted rank cannot validate a contradictory
                 // shrink. Restore only independent evidence, not push bounds.
                 self.coverage.expected = self.coverage.expected.max(previous.expected);
-                self.needs_confirmation = true;
+                self.conflict.get_or_insert_with(|| {
+                    let advertised = samples.iter().map(|s| s.advertised).max().unwrap_or(0);
+                    advertised.max(self.polled.map_or(0, |(n, ..)| n))
+                });
                 load.dp_rank_count_unverified = true;
                 (self.polled, self.polled_mask) = (None, 0);
                 return self.bump(samples, asked, false);
@@ -678,7 +681,7 @@ impl WidthAnchor {
         }
         let swapped = (w.complete || full_listing) && w.mask != 0 && {
             let prev = std::mem::replace(&mut self.polled_mask, w.mask);
-            std::mem::take(&mut self.needs_confirmation) || (prev != 0 && prev != w.mask)
+            self.conflict.take().is_some() || (prev != 0 && prev != w.mask)
         };
         // A profiled legacy poll may shrink the width back to a previously
         // attested set. Matching rank IDs do not make that attestation current.
@@ -931,19 +934,36 @@ impl PushedFile {
             == poll.polled
     }
 
-    /// Exclude readings sampled before a retraction until the row is
-    /// refreshed or a later poll confirms its rank.
-    fn retracted_ranks(&self) -> u64 {
-        let Some(barrier) = self.width.retracted_at else {
+    /// A poll can confirm a rank's membership without redating its load.
+    /// A retraction invalidates every preceding reading, even if a cold
+    /// placeholder later names the same rank.
+    fn invalidated_ranks(&self) -> u64 {
+        let w = &self.width;
+        if w.retracted_at.is_none() && (w.polled_mask == 0 || w.barrier.is_none()) {
             return 0;
-        };
+        }
         self.report
             .loads
             .iter()
             .zip(&self.samples)
-            .filter(|(_, sample)| sample.pushed_sample_at.is_some_and(|t| t < barrier))
-            .fold(0, |mask, (row, _)| mask | rank_bit(row.dp_rank))
-            & !self.width.polled_mask
+            .fold(0, |mask, (row, s)| {
+                let Some(at) = s.pushed_sample_at else {
+                    return mask;
+                };
+                let bit = rank_bit(row.dp_rank);
+                let retired = w.polled_mask != 0
+                    && w.polled_mask & bit == 0
+                    && w.barrier.is_some_and(|b| at < b);
+                if retired || w.retracted_at.is_some_and(|r| at < r) {
+                    mask | bit
+                } else {
+                    mask
+                }
+            })
+    }
+
+    fn exceeds_conflict_width(&self, rows: usize) -> bool {
+        self.width.conflict.is_some_and(|n| n > 0 && rows > n)
     }
 
     fn outside_polled_set(&self) -> bool {
@@ -971,7 +991,7 @@ impl PushedFile {
         // The same cardinality can name different ranks after a restart.
         // Only fresh, unanimous explicit widths can replace a polled set.
         let different_members = w.polled_mask != 0 && w.polled_mask != rank_mask(&self.report);
-        let supersede = w.needs_confirmation
+        let supersede = w.conflict.is_some()
             || different_members
             || w.coverage.floor() > rows
             || w.polled.is_some_and(|(p, ..)| p != rows);
@@ -980,7 +1000,7 @@ impl PushedFile {
             let cutoff = Some(at.checked_add(PUSHED_ONE_WAY_MARGIN).unwrap_or(at));
             if self.samples.iter().all(|s| s.pushed_sample_at > cutoff) {
                 (w.polled, w.polled_mask, w.floor_at) = (None, 0, None);
-                w.needs_confirmation = false;
+                w.conflict = None;
                 w.bump(&mut [], at, false);
                 w.coverage = RankCoverage {
                     expected: declared_dp_ranks(&self.pusher).unwrap_or(1).max(rows),
@@ -997,7 +1017,8 @@ impl PushedFile {
         if !pinned
             && ((announced > 0 && rows > announced)
                 || self.outside_polled_set()
-                || self.retracted_ranks() != 0
+                || self.exceeds_conflict_width(rows)
+                || self.invalidated_ranks() != 0
                 || self.report.loads.iter().any(|row| row.is_placeholder))
         {
             observed = observed.max(rows.saturating_add(1));
@@ -1006,7 +1027,7 @@ impl PushedFile {
         let count = rows.max(if pinned { 1 } else { floor });
         self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
         let ok = rows > 0
-            && !w.needs_confirmation
+            && w.conflict.is_none()
             && !blocked
             && (!different_members || w.polled_mask == 0)
             && rows == count
@@ -1195,7 +1216,7 @@ impl RankSample {
     ) {
         self.version = version;
         self.received = Some(received);
-        self.pushed_sample_at = Some(self.pushed_sample_at.map_or(at, |prev| prev.max(at)));
+        self.pushed_sample_at = Some(at);
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.verdict_excluded = false;
@@ -1664,7 +1685,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let prev = if pinned { 0 } else { s.width.pushed_floor() };
             // A shrink racing a contradictory poll cannot retire a wider
             // bound until its sample clears the same margin as a new set.
-            let racing_shrink = file.width.needs_confirmation
+            let racing_shrink = file.width.conflict.is_some()
                 && stated.is_some_and(|n| n < prev)
                 && file.width.floor_at.is_some_and(|(_, received)| {
                     sampled_at.saturating_duration_since(received) <= PUSHED_ONE_WAY_MARGIN
@@ -1801,7 +1822,11 @@ impl<G: Generation> WorkerMonitor<G> {
             && file.width.coverage.observed.count_ones() as usize > advertised;
         // Widthless streams can grow too. Do not suppress the only poll
         // that can reconcile ranks outside the last complete listing.
-        if file.report.dp_rank_count_unverified && (excess_ids || file.outside_polled_set()) {
+        if file.report.dp_rank_count_unverified
+            && (excess_ids
+                || file.outside_polled_set()
+                || file.exceeds_conflict_width(file.samples.len()))
+        {
             return PollMode::Fallback;
         }
         mode
@@ -1900,8 +1925,11 @@ impl<G: Generation> WorkerMonitor<G> {
             let overfull = load.dp_rank_count > 0
                 && load.loads.len() > load.dp_rank_count as usize
                 && file.is_none_or(|f| f.width.polled_mask != rank_mask(load));
-            let retracted = file.is_some_and(|f| f.retracted_ranks() & rank_mask(load) != 0);
-            if overfull || retracted || load.loads.iter().any(|row| row.is_placeholder) {
+            let invalidated = file.is_some_and(|f| {
+                f.exceeds_conflict_width(load.loads.len())
+                    || f.invalidated_ranks() & rank_mask(load) != 0
+            });
+            if overfull || invalidated || load.loads.iter().any(|row| row.is_placeholder) {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
             }
         }
