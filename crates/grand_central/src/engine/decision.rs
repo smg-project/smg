@@ -920,8 +920,8 @@ pub struct Shed {
     ///   restricts places, preserving whole-list tests as in the gateway. Other refusals
     ///   of that pass have no side, including those for encoders, items, served pairs,
     ///   image-capable decodes and places.
-    /// - A decode run refused after prefill selection or on retry names decode.
-    ///   A held prefill missing on retry names prefill.
+    /// - A refused decode run names decode, both after prefill selection and on a later decode.
+    ///   A later decode that cannot find its held prefill names prefill.
     /// - [`TARGET_WORKER`] names the side the number missed, prefill first. If no named
     ///   pair can be sent, name decode if a pair in the last decision lost only its
     ///   decode, otherwise prefill. The gateway checks prefill first.
@@ -1214,8 +1214,8 @@ pub(crate) const ENCODE_COLUMN: &str = "encode-column";
 /// With items and a profile exposing rows to a plugin, no scope opens over a key's encoders.
 pub(crate) const ENCODE_SCOPE: &str = "encode-scope";
 
-/// A later decode takes no items. Decline it if it would miss a required image check
-/// (demand or references with pixels) or apply the encoders' part of a hard demand.
+/// Decline an encode with `decode_later` if the later decode, without items, would miss an image
+/// check (`decode_images` or references with pixels) or apply the encoders' part of a hard demand.
 pub(crate) const DECODE_LATER: &str = "decode-later";
 
 /// Decline encode items outside the three encode lists because no list holds encoders.
