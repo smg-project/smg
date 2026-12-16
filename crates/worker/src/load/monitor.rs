@@ -623,17 +623,29 @@ impl WidthAnchor {
         self.joined_at = None;
     }
 
-    fn additions(&self, current: u64) -> u64 {
+    /// A legacy listing can exclude a rank before the first verified
+    /// membership. A later confirmation must date that rank's return.
+    fn previous_members(&self) -> u64 {
         if self.confirmed_mask == 0 {
+            self.polled_mask
+        } else {
+            self.confirmed_mask
+        }
+    }
+
+    fn additions(&self, current: u64) -> u64 {
+        let previous = self.previous_members();
+        if previous == 0 {
             return 0;
         }
-        current & (!self.confirmed_mask | self.omitted_mask)
+        current & (!previous | self.omitted_mask)
     }
 
     fn confirm_members(&mut self, current: u64, asked: Instant) {
         let mut added = self.additions(current);
         self.omitted_mask = 0;
-        let previous = std::mem::replace(&mut self.confirmed_mask, current);
+        let previous = self.previous_members();
+        self.confirmed_mask = current;
         if previous & !current != 0 {
             self.retire_before(asked);
         } else if added != 0 {
@@ -770,8 +782,7 @@ impl WidthAnchor {
             }
         }
         let swapped = (w.complete || full_listing) && w.mask != 0 && {
-            let prev = std::mem::replace(&mut self.polled_mask, w.mask);
-            let remapped = prev != 0 && prev != w.mask;
+            let remapped = self.polled_mask != 0 && self.polled_mask != w.mask;
             if full_listing {
                 // A partial poll may have observed two generations before
                 // any complete listing. Retiring the extra IDs dates that swap.
@@ -780,6 +791,7 @@ impl WidthAnchor {
                 }
                 self.confirm_members(w.mask, asked);
             }
+            self.polled_mask = w.mask;
             self.conflict.take().is_some() || remapped
         };
         // A profiled legacy poll may shrink the width back to a previously
@@ -2043,7 +2055,10 @@ impl<G: Generation> WorkerMonitor<G> {
             && file.width.coverage.observed.count_ones() as usize > advertised;
         // Legacy records cannot advertise a wider group. A new listing
         // is the only way to reconcile ranks outside the last poll.
-        if file.outside_polled_set() || excess_ids {
+        if file.outside_polled_set()
+            || file.exceeds_conflict_width(file.report.loads.len())
+            || excess_ids
+        {
             return PollMode::Fallback;
         }
         mode
@@ -2278,7 +2293,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 leaving,
             )
         };
-        let replaces_member = anchor.confirmed_mask & !width.mask != 0;
+        let replaces_member = anchor.previous_members() & !width.mask != 0;
         let obsolete_omission = |rank: i32, sample: &RankSample| {
             sample
                 .pushed_sample_at
