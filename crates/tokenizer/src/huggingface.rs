@@ -520,7 +520,9 @@ impl DirectEncoders {
     /// The first path, in order of preference, that takes `tokenizer`: the
     /// opt-in v1 pipeline (behind its feature), the direct byte-level
     /// encoder, the direct WordPiece encoder, the direct Unigram encoder,
-    /// else none and `tokenizers` encodes. The choice is logged once, with
+    /// else none and `tokenizers` encodes. Returns an error when a Unigram
+    /// tokenizer carries a corrupt precompiled character map rather than
+    /// falling back to `tokenizers`. The choice is logged once, with
     /// the reasons the paths before it declined, and counted per path
     /// ([`encode_path::encode_path_loads`]).
     fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Result<Self> {
@@ -2532,7 +2534,16 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    /// Create from an existing HuggingFace tokenizer
+    /// Create from an existing HuggingFace tokenizer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tokenizer's precompiled character map cannot be read or
+    /// holds a corrupt entry on a single-byte ASCII (including `\r`) or
+    /// `"\r\n"` lookup (one `tokenizers` itself would panic on at the first
+    /// text holding it). Use a fallible loader such as [`Self::from_file`] or
+    /// [`crate::create_tokenizer_from_file`] to receive this as an error
+    /// instead.
     pub fn from_tokenizer(mut tokenizer: HfTokenizer) -> Self {
         #[expect(
             clippy::panic,
