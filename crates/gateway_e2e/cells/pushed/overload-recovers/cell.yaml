@@ -1,0 +1,28 @@
+shows: A gRPC worker vetoed for the queue its load reports state takes its turn again once they state the queue empty.
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: vetoed, count: 4 }
+  # The veto is judged again at each report the gateway reads, so it lifts
+  # with this one. The stream pushes it, and a fallback poll states it too.
+  - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: back, count: 4 }
+
+expect:
+  - answers: { of: vetoed, status: 200, worker: { b: 4 } }
+  - answers: { of: back, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 2, b: 6 }

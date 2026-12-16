@@ -127,12 +127,14 @@ async fn buffered_body(resp: reqwest::Response, status: StatusCode) -> Response 
 }
 
 /// The chat request as the upstream reads it: this router forwards the typed
-/// request to a server that renders the prompt itself, so the vendor
-/// profile's reading of a field the gateway's own renderer reads differently
-/// (a DeepSeek V4.1 `medium` effort: the template's level there, the
-/// vendor's `high` here) is applied once, where the request is committed to
-/// the upstream, as the gateway's HTTP routers do. The profile is the one
-/// request validation selected, from the model the client asked for.
+/// request to a server that renders the prompt itself, so a field the
+/// vendor's API reads through an alias (DeepSeek's `minimal`, `medium`,
+/// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
+/// upstream that renders with the model's own encoder knows only the levels;
+/// a chat-template kwarg goes out as sent. This is applied once, where the
+/// request is committed to the upstream, as the gateway's HTTP routers do.
+/// The profile is the one request validation selected, from the model the
+/// client asked for.
 fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
     ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body

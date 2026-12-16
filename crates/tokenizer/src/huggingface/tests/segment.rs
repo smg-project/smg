@@ -340,7 +340,7 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
 
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
     tok.apply_chat_template_with_encoding(messages, chat_params(), None)
-        .expect("the V4.1 renderer renders the conversation")
+        .expect("the renderer renders the conversation")
 }
 
 /// The ids the gateway sends for a rendering: the flat encode of its
@@ -499,12 +499,12 @@ fn grounding_tokens_of_an_assistant_turn_are_control_tokens_and_typed_ones_are_t
     assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 1);
 }
 
-/// A V4.1 tool call's parameter names and values carry the assistant's
-/// grounding tokens as control tokens, string values and the JSON text of
-/// other values alike; V4 leaves them text, and a tool result's spellings
-/// stay text.
+/// A tool call's parameter names and values keep grounding tokens as text, in
+/// string values and in the JSON text of other values alike, as vLLM's port and
+/// DeepSeek's official API encode them (DeepSeek-V4.1-Flash-1214's own encoder
+/// makes them control tokens). A tool result keeps them as text too.
 #[test]
-fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
+fn grounding_tokens_in_a_tool_calls_arguments_stay_text() {
     let messages = [
         json!({"role": "user", "content": "where is the cat"}),
         json!({"role": "assistant", "content": "", "tool_calls": [{
@@ -517,25 +517,33 @@ fn grounding_tokens_in_a_v41_tool_calls_arguments_are_control_tokens() {
         }]}),
         json!({"role": "tool", "tool_call_id": "c1", "content": "at <｜ref｜>home<｜/ref｜>"}),
     ];
-    let tok = v41_like(&ADDED);
-    let rendered = render(&tok, &messages);
-    assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
-    let ids = ids_of(&tok, rendered);
-    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 3);
-    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 3);
-
-    let tok = v4_like(&ADDED);
-    let ids = ids_of(&tok, render(&tok, &messages));
-    assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
-    assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+    for tok in [v41_like(&ADDED), v4_like(&ADDED)] {
+        let rendered = render(&tok, &messages);
+        for spelled in [
+            "<｜ref｜>k<｜/ref｜>",
+            "the <｜ref｜>cat<｜/ref｜>",
+            "<｜ref｜>dog<｜/ref｜>",
+        ] {
+            assert!(
+                rendered.text.contains(spelled),
+                "{spelled}: {}",
+                rendered.text
+            );
+        }
+        assert!(matches!(rendered.encoding, PromptEncoding::Deferred(_)));
+        let ids = ids_of(&tok, rendered);
+        assert_eq!(count(&ids, id(&tok, "<｜ref｜>")), 0);
+        assert_eq!(count(&ids, id(&tok, "<｜/ref｜>")), 0);
+    }
 }
 
-/// A mark a client escapes in a V4.1 tool call's JSON arguments (`\ufdd0`) becomes a
-/// character only when the renderer parses them, after the request's marks were stripped: it
-/// forges nothing, and the arguments render as if the client had sent no mark, a lone one
-/// included.
+/// A mark a client escapes in a tool call's JSON arguments (`\ufdd0`) becomes a character
+/// only when the renderer parses them, after the request's marks were stripped: it forges
+/// nothing, and the arguments render as if the client had sent no mark, a lone one included.
+/// V4.1 and V4 parse the arguments in the family's shared `push_arguments_dsml`, V3.2 in
+/// its own `encode_arguments_to_dsml`.
 #[test]
-fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
+fn a_mark_escaped_in_tool_call_arguments_forges_no_control_token() {
     let conversation = |arguments: &str| {
         [
             json!({"role": "user", "content": "q"}),
@@ -547,20 +555,45 @@ fn a_mark_escaped_in_v41_tool_call_arguments_forges_no_control_token() {
             json!({"role": "tool", "tool_call_id": "c1", "content": "r"}),
         ]
     };
-    let tok = v41_like(&ADDED);
-    for spelling in ["<｜User｜>", "<｜ref｜>"] {
+    for (family, tok) in [
+        ("V4.1", v41_like(&ADDED)),
+        ("V4", v4_like(&ADDED)),
+        ("V3.2", v32_like(&ADDED)),
+    ] {
+        for spelling in ["<｜User｜>", "<｜ref｜>"] {
+            let escaped = render(
+                &tok,
+                &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+            );
+            let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
+            assert_eq!(escaped.text, plain.text, "{family} {spelling}");
+            assert_eq!(
+                ids_of(&tok, escaped),
+                ids_of(&tok, plain),
+                "{family} {spelling}"
+            );
+        }
+        // A parameter name, and a value that is not a string, lose an escaped mark too.
         let escaped = render(
             &tok,
-            &conversation(&format!("{{\"q\": \"\\ufdd0{spelling}\\ufdd1\"}}")),
+            &conversation("{\"\\ufdd0<｜User｜>\\ufdd1\": [\"\\ufdd0<｜User｜>\\ufdd1\"]}"),
         );
-        let plain = render(&tok, &conversation(&format!("{{\"q\": \"{spelling}\"}}")));
-        assert_eq!(escaped.text, plain.text, "{spelling}");
-        assert_eq!(ids_of(&tok, escaped), ids_of(&tok, plain), "{spelling}");
+        let plain = render(&tok, &conversation("{\"<｜User｜>\": [\"<｜User｜>\"]}"));
+        assert_eq!(escaped.text, plain.text, "{family} a name and a list");
+        assert_eq!(
+            ids_of(&tok, escaped),
+            ids_of(&tok, plain),
+            "{family} a name and a list"
+        );
+        let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
+        let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
+        assert_eq!(lone.text, plain.text, "{family} a lone mark");
+        assert_eq!(
+            ids_of(&tok, lone),
+            ids_of(&tok, plain),
+            "{family} a lone mark"
+        );
     }
-    let lone = render(&tok, &conversation("{\"q\": \"\\ufdd0x\"}"));
-    let plain = render(&tok, &conversation("{\"q\": \"x\"}"));
-    assert_eq!(lone.text, plain.text, "a lone mark");
-    assert_eq!(ids_of(&tok, lone), ids_of(&tok, plain), "a lone mark");
 }
 
 #[test]
@@ -677,90 +710,41 @@ fn budget_written(tok: &HuggingFaceTokenizer, effort: Value) -> u8 {
         .expect("a budget")
 }
 
-/// `medium`, which no V4.1 encoder maps, renders the budget the active chat
-/// template writes for it, read again when the template is replaced, on the
-/// rescaled table whose numbers the templates carry; every other name keeps
-/// the effort table's budget. The template's budget is read from its render
-/// of a thinking turn, whatever else it writes there. A template that writes
-/// no budget or one that is not a whole number, or no template, leaves the
-/// table's.
+/// The V4.1 encoder renders every effort name as DeepSeek's API reads it,
+/// whatever the active chat template writes: replacing the template with one
+/// whose map gives `medium` its own budget (62 as DeepSeek-V4.1-Flash's does,
+/// 75 as its 1017 and 1214 releases' do) changes nothing, and `medium` is
+/// `high`'s budget under either effort table.
 #[test]
-fn medium_renders_the_budget_the_active_v41_template_writes() {
+fn the_v41_encoder_renders_efforts_without_reading_the_chat_template() {
     let mut tok = v41_like(&ADDED);
-    assert_eq!(budget_written(&tok, json!("medium")), 62, "no template");
-    tok.set_chat_template(effort_template(
-        r#"{"low": 50, "medium": 75, "high": 75, "max": 100}"#,
-    ))
-    .unwrap();
-    assert_eq!(budget_written(&tok, json!("medium")), 75, "1214's map");
-    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        9,
-        "a one-digit budget"
-    );
-    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Original);
-    tok.set_chat_template(effort_template(r#"{"low": 50, "medium": 9, "high": 75}"#))
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        50,
-        "the original table keeps high's"
-    );
-    assert_eq!(budget_written(&tok, json!("low")), 25);
-    tok.renderer = Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled);
-    let messages = "{%- for m in messages -%}{{ m.content }}{%- endfor -%}";
-    for (template, case) in [
-        (
-            format!("{{%- set budget = {{'medium': 75}}[reasoning_effort] -%}}{EFFORT_LINE}{messages}"),
-            "a map of names alone",
-        ),
-        (
-            // Chat by default, unlike the released templates, and strict about
-            // the mode, as they are.
-            format!(
-                "{{%- set mode = thinking_mode if thinking_mode is defined else 'chat' -%}}\
-                 {{%- if mode not in ['chat', 'thinking'] -%}}{{{{ raise_exception('mode') }}}}{{%- endif -%}}\
-                 {{%- set budget = 75 -%}}{{%- if mode == 'thinking' -%}}{EFFORT_LINE}{{%- endif -%}}{messages}"
-            ),
-            "a budget line in thinking mode alone",
-        ),
-        (
-            format!("{{{{ strftime_now('%s.%f') }}}}{{%- set budget = 75 -%}}{EFFORT_LINE}{messages}"),
-            "a template that writes the time",
-        ),
-        (
-            format!("{{%- set budget = 75 -%}}Reasoning Effort: {{{{ budget }}}} (range 1-100)\n{messages}"),
-            "a short effort line",
-        ),
+    for map in [
+        None,
+        Some(r#"{"low": 50, "medium": 62, "high": 75, "max": 100}"#),
+        Some(r#"{"low": 50, "medium": 75, "high": 75, "max": 100}"#),
+        Some(r#"{"low": 50, "medium": 9, "high": 75}"#),
     ] {
-        tok.set_chat_template(template).unwrap();
-        assert_eq!(budget_written(&tok, json!("medium")), 75, "{case}");
+        if let Some(map) = map {
+            tok.set_chat_template(effort_template(map)).unwrap();
+        }
+        for (table, low, high) in [
+            (deepseek_v41::EffortTable::Rescaled, 50, 75),
+            (deepseek_v41::EffortTable::Original, 25, 50),
+        ] {
+            tok.renderer = Renderer::DeepseekV41(table);
+            assert_eq!(
+                budget_written(&tok, json!("medium")),
+                high,
+                "{map:?} {table:?}"
+            );
+            assert_eq!(
+                budget_written(&tok, json!("minimal")),
+                low,
+                "{map:?} {table:?}"
+            );
+            assert_eq!(budget_written(&tok, json!("low")), low, "{map:?} {table:?}");
+        }
     }
-    tok.set_chat_template("{%- for m in messages -%}{{ m.content }}{%- endfor -%}".to_string())
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        62,
-        "no budget written"
-    );
-    tok.set_chat_template(effort_template(r#"{"low": 50, "high": 75}"#))
-        .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        62,
-        "no medium in the map"
-    );
-    tok.set_chat_template(effort_template(
-        r#"{"low": 50, "medium": 100.5, "high": 75}"#,
-    ))
-    .unwrap();
-    assert_eq!(
-        budget_written(&tok, json!("medium")),
-        62,
-        "a budget that is not a whole number"
-    );
 }
 
 /// The effort table a recorded tier map is, by the rule
@@ -849,6 +833,17 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
             _ => &fixtures.effort_tiers,
         };
         tok.renderer = Renderer::DeepseekV41(effort_table_of(tiers));
+        // DeepSeek's API takes effort names alone, so the renderer refuses a
+        // case recorded with the encoder's integer budget (the render
+        // fixture test checks the refusal and the case's recorded ids).
+        if case.reasoning_effort.as_ref().is_some_and(Value::is_number) {
+            assert!(
+                tok.render_marked(&case.messages, params).is_err(),
+                "case {}",
+                case.name
+            );
+            continue;
+        }
         // Three cases were recorded with the recording script's
         // developer-to-system rewrite, which the engine's renderer does
         // not make (it hands the role to its encoder as written; the
