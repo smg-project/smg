@@ -628,6 +628,9 @@ pub const CELLS_FILE: &str = "cells.json";
 /// The file of a run's results, in the gateway perf crate's shape.
 pub const RESULTS_FILE: &str = "results.json";
 
+/// The file of a run's result lines.
+pub const RESULT_LINES_FILE: &str = "results.txt";
+
 /// The file a run holds its folder by: one run at a time writes a folder.
 pub const LOCK_FILE: &str = "run.lock";
 
@@ -835,15 +838,14 @@ pub fn run_cells(settings: &Settings, gates: Option<&Path>, bars: Option<&Path>)
     let (pages, warned) = pages_of(&results, &records, gates, bars, &settings.failing)?;
     fs::write(out.join("summary.md"), &pages.summary)?;
     fs::write(out.join("numbers.md"), &pages.numbers)?;
+    fs::write(out.join("scaling.md"), &pages.scaling)?;
     fs::write(out.join("gate.md"), &pages.gate)?;
     fs::write(out.join("bars.md"), &pages.bars)?;
     fs::write(out.join("failures.md"), &pages.failures)?;
+    fs::write(out.join(RESULT_LINES_FILE), &pages.results)?;
+    println!("\n{}", pages.printed());
     println!(
-        "\n{}\n{}\n{}\n{}\n{}",
-        pages.numbers, pages.gate, pages.bars, pages.summary, pages.failures
-    );
-    println!(
-        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, summary.md, numbers.md, gate.md, bars.md, failures.md)",
+        "results: {} ({CELLS_FILE}, {RESULTS_FILE}, {RESULT_LINES_FILE}, summary.md, numbers.md, scaling.md, gate.md, bars.md, failures.md)",
         out.display()
     );
     if warned > 0 {

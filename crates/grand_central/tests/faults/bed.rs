@@ -809,6 +809,8 @@ impl Gateway {
     /// Starts the gateway under the controller whose gateway listener is at
     /// `controller`, and returns once it is ready and lists every one of
     /// `workers`: a process that answers on a taken port lists none of them.
+    /// Two starts at once may pick the same port and both take the gateway
+    /// that binds it, so gateways of one fleet start one at a time.
     pub async fn start(
         controller: SocketAddr,
         workers: &[&str],
@@ -1180,6 +1182,12 @@ impl Controllers {
     /// standby names its leader, and after the leader's death it leads.
     pub fn standby_address(&self) -> SocketAddr {
         self.processes.replicas[1].gateway
+    }
+
+    /// The process ids of the leader and of the standby.
+    pub fn pids(&self) -> [u32; 2] {
+        let replicas = &self.processes.replicas;
+        [replicas[self.leads].pid(), replicas[1 - self.leads].pid()]
     }
 
     async fn control(&self) -> Result<GrandCentralClient<Channel>, String> {
