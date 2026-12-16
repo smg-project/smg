@@ -1,10 +1,10 @@
 # The picker draws two workers among those under the load limit of 8
 # waiting requests and takes the one with the shorter expected wait. One
-# shared budget of seven requests a minute passes or refuses each request
+# shared budget of ten requests a minute passes or refuses each request
 # first.
-# The setup binding's admission refuses nothing and spends no budget: its
-# load limit shows the queues the engine has read, and it rotates over the
-# workers.
+# The setup binding rotates over the workers. It names the same admission,
+# since the bindings of one model and plan share one admission with a load
+# limit, so its three requests spend three of the ten.
 apiVersion: smg.policy/v1
 view:
   headers: [x-setup]
@@ -20,20 +20,15 @@ admissions:
   rpm:
     rate_limits:
       - shared: true
-        requests_per_minute: 7
+        requests_per_minute: 10
         mode: enforce
     load_limits:
       single:
         - { limit: 8, metrics: [{ name: load.queued }] }
-  setup:
-    load_limits:
-      single:
-        - limit: 64
-          metrics: [{ name: load.queued }]
 bindings:
   - match: { model: "*", header: { name: x-setup, values: ["on"] } }
     profile: setup
-    admission: setup
+    admission: rpm
   - match: { model: "*" }
     profile: two
     admission: rpm

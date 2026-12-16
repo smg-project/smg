@@ -27,18 +27,14 @@ fn cell_specs(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Whether `node` holds a metric check on the overloaded-workers gauge
-/// that reads any value but 0.
-fn reads_the_overloaded_gauge_above_zero(node: &Value) -> bool {
+/// Whether `node` holds a metric check on the overloaded-workers gauge.
+fn reads_the_overloaded_gauge(node: &Value) -> bool {
     match node {
         Value::Mapping(fields) => {
-            let names_the_gauge =
-                fields.get("name").and_then(Value::as_str) == Some("smg_workers_overloaded");
-            let reads_zero = fields.get("is").and_then(Value::as_u64) == Some(0);
-            (names_the_gauge && !reads_zero)
-                || fields.values().any(reads_the_overloaded_gauge_above_zero)
+            fields.get("name").and_then(Value::as_str) == Some("smg_workers_overloaded")
+                || fields.values().any(reads_the_overloaded_gauge)
         }
-        Value::Sequence(items) => items.iter().any(reads_the_overloaded_gauge_above_zero),
+        Value::Sequence(items) => items.iter().any(reads_the_overloaded_gauge),
         _ => false,
     }
 }
@@ -76,18 +72,46 @@ fn every_end_to_end_cell_spec_starts_the_gateway() {
     assert!(refused.is_empty(), "{refused:#?}");
 }
 
-/// Every cell runs under Grand Central with its own spec, where this gauge stays 0.
+/// Every cell runs under Grand Central with its own spec, where no worker
+/// turns overloaded, so the gauge's model series is never written, not even 0.
 #[test]
-fn no_cell_waits_for_the_overloaded_gauge_to_rise() {
+fn no_cell_reads_the_overloaded_gauge() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/gateway_e2e/cells");
-    let rising: Vec<PathBuf> = cell_specs(&root)
+    let reading: Vec<PathBuf> = cell_specs(&root)
         .into_iter()
         .map(|spec| spec.with_file_name("cell.yaml"))
         .filter(|cell| {
             let text = std::fs::read_to_string(cell).expect("a readable cell");
             let script: Value = serde_yaml::from_str(&text).expect("a cell in YAML");
-            reads_the_overloaded_gauge_above_zero(&script)
+            reads_the_overloaded_gauge(&script)
         })
         .collect();
-    assert!(rising.is_empty(), "{rising:#?}");
+    assert!(reading.is_empty(), "{reading:#?}");
+}
+
+#[test]
+fn a_read_of_the_overloaded_gauge_is_found_whatever_value_it_expects() {
+    let found = |text: &str| {
+        reads_the_overloaded_gauge(&serde_yaml::from_str::<Value>(text).expect("a script in YAML"))
+    };
+    for (script, reads) in [
+        (
+            "- until: { metric: { name: smg_workers_overloaded, is: 1 } }",
+            true,
+        ),
+        (
+            "- until: { metric: { name: smg_workers_overloaded, is: 0 } }",
+            true,
+        ),
+        (
+            "expect: [{ metric: { name: smg_workers_overloaded, labels: { model: m } } }]",
+            true,
+        ),
+        (
+            "- until: { metric: { name: smg_policy_admission_load_limit_use_ratio, is: 0 } }",
+            false,
+        ),
+    ] {
+        assert_eq!(found(script), reads, "{script}");
+    }
 }

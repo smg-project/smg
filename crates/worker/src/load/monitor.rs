@@ -3578,10 +3578,13 @@ async fn run_event_loop<G: Generation>(
                 // worker that is the registry's `Ready` worker again keeps
                 // its loads: its feed has carried on since.
                 if new_status == WorkerStatus::Ready {
-                    // A returning worker waits for the next tick. Wake the
-                    // flusher for any held push the join did not take.
+                    // A returning worker waits for the next tick, starting
+                    // idle if it holds no record. Wake the flusher for any
+                    // held push the join did not take.
                     if old_status == WorkerStatus::Pending {
                         monitor.ask_joined(&worker);
+                    } else if monitor.loads_wanted(std::slice::from_ref(&worker)) {
+                        monitor.publish_ready([Arc::clone(&worker)], false);
                     }
                     monitor.pushed_notify.notify_one();
                 } else if !monitor.load_state.is_current_incarnation(&worker) {

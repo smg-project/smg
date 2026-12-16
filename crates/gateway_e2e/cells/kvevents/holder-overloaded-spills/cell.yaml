@@ -36,7 +36,9 @@ script:
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
   - until:
       report_read: { worker: a, running: 1, waiting: 4 }
-  - wait: { ms: 200 }
+  # The engine reads the report after the gateway shows it: 4 of 16.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.25 }
   - send:
       as: back
       count: 3

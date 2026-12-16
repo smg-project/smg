@@ -1080,3 +1080,42 @@ async fn a_poll_from_a_stopped_run_cannot_publish_before_or_after_restart() {
         }
     }
 }
+
+/// Whether `worker` comes to hold no record (`None`) or a sample that is a
+/// starting record or not (`Some`), within a minute.
+async fn comes_to(loads: &mut LoadReceiver, worker: &Arc<dyn Worker>, held: Option<bool>) -> bool {
+    let holds = |loads: &Arc<LoadSnapshot>| loads.sample_for(worker).map(|s| s.starting) == held;
+    let changed = loads.wait_for(holds);
+    matches!(
+        time::timeout(Duration::from_secs(60), changed).await,
+        Ok(Ok(_))
+    )
+}
+
+/// A worker that turns `Ready` holding no record, after failed first
+/// probes or a leave that evicted its record, starts idle.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
+    for left in [WorkerStatus::Failed, WorkerStatus::NotReady] {
+        let (registry, monitor) = build_monitor();
+        let address = RefusedAddress::reserve();
+        let worker = ready_worker(&address.http_url(), "m");
+        if left == WorkerStatus::Failed {
+            worker.set_status(WorkerStatus::Pending);
+        }
+        let id = registry.register(Arc::clone(&worker)).expect("registered");
+        monitor.start_event_loop();
+        let mut loads = monitor.subscribe();
+        registry.transition_status(&id, left);
+        assert!(
+            comes_to(&mut loads, &worker, None).await,
+            "{left:?}: a record kept"
+        );
+        registry.transition_status(&id, WorkerStatus::Ready);
+        assert!(
+            comes_to(&mut loads, &worker, Some(true)).await,
+            "{left:?}: no starting record"
+        );
+        monitor.stop().await;
+    }
+}

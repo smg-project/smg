@@ -9,7 +9,7 @@ script:
   # Until the load limit counts the workers: see the README (#11676).
   - send: { as: prime, count: 3, headers: { x-setup: "on" } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: rpm }, is: 3 }
   # A queue of one million tokens for `a` and two million for `c`, so `a`
   # keeps the better score. `b`'s eight waiting reach the load limit of
   # `rpm`, so has-capacity drops it.
@@ -18,23 +18,23 @@ script:
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 3, num_waiting_uncached_tokens: 2000000 } }
   # Placement reads the engine's stored copy of the reports, and the engine
   # sets this gauge just before it stores them. So each phase waits for two
-  # queue sums over 3 * 64 in turn that place it alike: the second proves
+  # queue sums over 3 * 8 in turn that place it alike: the second proves
   # the first stored. Only the dropped worker's queue moves between them.
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.0625 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: rpm }, is: 0.5 }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 11 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.078125 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: rpm }, is: 0.625 }
   - send: { as: burst, count: 5, at_once: true }
   # The turn: `a` goes over the load limit and `b` empties, with two of the
-  # seven left in the budget.
+  # ten left in the budget.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 15 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.09375 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: rpm }, is: 0.75 }
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 18 } }
   - until:
-      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: setup }, is: 0.109375 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: rpm }, is: 0.875 }
   - send: { as: after, count: 4 }
 
 expect:
@@ -64,7 +64,7 @@ expect:
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: rpm, result: passed }
-      is: 7
+      is: 10
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: rpm, result: refused, amount: requests }
