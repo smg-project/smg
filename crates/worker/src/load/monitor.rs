@@ -585,6 +585,9 @@ struct WidthAnchor {
     polled: Option<(usize, Instant, Instant)>,
     floor_at: Option<(Instant, Instant)>,
     polled_mask: u64,
+    /// A contradiction erased the previous set. The next listing must
+    /// invalidate samples predating it even without a mask to compare.
+    needs_confirmation: bool,
     barrier: Option<Instant>,
 }
 
@@ -615,6 +618,9 @@ impl WidthAnchor {
     fn bump(&mut self, samples: &mut [RankSample], at: Instant, corroborated: bool) {
         self.barrier = Some(self.barrier.map_or(at, |b| b.max(at)));
         for s in samples {
+            if s.pushed_sample_at.is_none_or(|t| t < at) {
+                s.advertised = 0;
+            }
             let downgrade = match s.width {
                 RowWidth::Unknown(_) => !corroborated,
                 RowWidth::Verified(_) | RowWidth::Unverified(_) => true,
@@ -641,6 +647,7 @@ impl WidthAnchor {
                 observed: if w.pinned { 0 } else { ranks },
             };
             (self.polled, self.polled_mask, self.floor_at) = (None, 0, None);
+            self.needs_confirmation = false;
             return self.bump(samples, asked, false);
         }
         let previous = self.coverage.floor();
@@ -656,7 +663,9 @@ impl WidthAnchor {
             if w.attested
                 .is_some_and(|n| self.coverage.observed.count_ones() as usize > n)
             {
-                self.coverage.expected = self.coverage.expected.max(floor_before);
+                // Per-row bounds can be replaced by a later push. Never
+                // promote them to an independent poll observation.
+                self.needs_confirmation = true;
                 load.dp_rank_count_unverified = true;
                 (self.polled, self.polled_mask) = (None, 0);
                 return self.bump(samples, asked, false);
@@ -664,7 +673,7 @@ impl WidthAnchor {
         }
         let swapped = (w.complete || full_listing) && w.mask != 0 && {
             let prev = std::mem::replace(&mut self.polled_mask, w.mask);
-            prev != 0 && prev != w.mask
+            std::mem::take(&mut self.needs_confirmation) || (prev != 0 && prev != w.mask)
         };
         // A profiled legacy poll may shrink the width back to a previously
         // attested set. Matching rank IDs do not make that attestation current.
@@ -906,9 +915,7 @@ impl PushedFile {
             .iter()
             .zip(&self.samples)
             .filter(|(row, sample)| {
-                poll.mask & rank_bit(row.dp_rank) != 0
-                    && matches!(sample.width, RowWidth::Verified(n) if n == poll.polled)
-                    && sample.pushed_sample_at.is_some()
+                poll.mask & rank_bit(row.dp_rank) != 0 && sample.advertised == poll.polled
             })
             .count()
             == poll.polled
@@ -931,7 +938,8 @@ impl PushedFile {
         // The same cardinality can name different ranks after a restart.
         // Only fresh, unanimous explicit widths can replace a polled set.
         let different_members = w.polled_mask != 0 && w.polled_mask != rank_mask(&self.report);
-        let supersede = different_members
+        let supersede = w.needs_confirmation
+            || different_members
             || w.coverage.floor() > rows
             || w.polled.is_some_and(|(p, ..)| p != rows);
         let latest = w.polled.map(|(.., a)| a).max(w.floor_at.map(|(_, r)| r));
@@ -939,6 +947,7 @@ impl PushedFile {
             let cutoff = Some(at.checked_add(PUSHED_ONE_WAY_MARGIN).unwrap_or(at));
             if self.samples.iter().all(|s| s.pushed_sample_at > cutoff) {
                 (w.polled, w.polled_mask, w.floor_at) = (None, 0, None);
+                w.needs_confirmation = false;
                 w.bump(&mut [], at, false);
                 w.coverage = RankCoverage {
                     expected: declared_dp_ranks(&self.pusher).unwrap_or(1).max(rows),
@@ -954,6 +963,7 @@ impl PushedFile {
         let count = rows.max(if pinned { 1 } else { floor });
         self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
         let ok = rows > 0
+            && !w.needs_confirmation
             && !blocked
             && (!different_members || w.polled_mask == 0)
             && rows == count
@@ -1084,6 +1094,9 @@ struct RankSample {
     /// Most recent positive width by sample time. The floor may still be
     /// higher until a profiled poll retires the older evidence.
     explicit_width: Option<(usize, Instant)>,
+    /// Latest trusted push width for remaps, or zero if unknown. A fallback
+    /// can replace the reading but cannot supply this evidence itself.
+    advertised: usize,
     /// The rank's last push is in no publication yet.
     unpublished: bool,
     used: Option<Instant>,
@@ -1109,17 +1122,19 @@ impl RankSample {
 
     /// Replace a reading while preserving the ordering of earlier pushes.
     fn polled(
+        self,
         at: Instant,
         version: Option<(u64, u64)>,
         width: RowWidth,
-        last_pushed_at: Option<Instant>,
+        clear_floor: bool,
     ) -> Self {
         Self {
             version,
             received: None,
             pushed_sample_at: None,
-            last_pushed_at,
+            last_pushed_at: self.last_pushed_at,
             explicit_width: None,
+            advertised: if clear_floor { 0 } else { self.advertised },
             unpublished: false,
             used: Some(at),
             total: Some(at),
@@ -1604,7 +1619,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             });
             let prev = if pinned { 0 } else { width_floor(s.width) };
-            let width = match (stale, stated) {
+            // A shrink racing a contradictory poll cannot retire a wider
+            // bound until its sample clears the same margin as a new set.
+            let racing_shrink = file.width.needs_confirmation
+                && stated.is_some_and(|n| n < prev)
+                && file.width.floor_at.is_some_and(|(_, received)| {
+                    sampled_at.saturating_duration_since(received) <= PUSHED_ONE_WAY_MARGIN
+                });
+            let width = match (stale || racing_shrink, stated) {
                 (_, Some(0)) => RowWidth::Unverified(prev),
                 (true, _) => RowWidth::Unverified(stated.unwrap_or(0).max(prev)),
                 (false, None) => RowWidth::Unknown(prev),
@@ -1612,6 +1634,9 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             if !pinned {
                 file.width.coverage.observed |= rank_bit(dp_rank);
+            }
+            if !stale && !racing_shrink {
+                s.advertised = stated.unwrap_or(0);
             }
             if let Some(n) = stated.filter(|&n| n > 0) {
                 // A late smaller width must not redate the inherited floor.
@@ -1724,13 +1749,9 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs.
-        let advertised = file
-            .samples
-            .iter()
-            .map(|s| width_floor(s.width))
-            .max()
-            .unwrap_or(0);
-        if advertised > 0
+        let advertised = file.samples.iter().map(|s| s.advertised).max().unwrap_or(0);
+        if file.report.dp_rank_count_unverified
+            && advertised > 0
             && file.report.loads.len() >= advertised
             && file.width.coverage.observed.count_ones() as usize > advertised
         {
@@ -1946,12 +1967,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     row.sampled_at = Some(received);
-                    *sample = RankSample::polled(
-                        received,
-                        version,
-                        row_width(sample.width),
-                        sample.last_pushed_at,
-                    );
+                    *sample =
+                        sample.polled(received, version, row_width(sample.width), clear_floor);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until

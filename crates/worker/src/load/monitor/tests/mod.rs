@@ -6208,3 +6208,124 @@ async fn rank_width_fresh_pushes_retire_an_empty_poll_contradiction() {
         assert_eq!(report.verified_dp_rank_count(), (count == 2).then_some(2));
     }
 }
+
+/// Reconfirming membership after a contradiction must fence delayed pushes.
+#[tokio::test]
+async fn rank_width_reconfirmed_membership_dates_the_new_set() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://reconfirmed-set:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let record = pushed(1).dp_rank_count(2);
+    monitor.apply_pushed_load(&w, 0, &record, t);
+    monitor.flush_pushed();
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0), (1, 0)], 2, false), at(1));
+    monitor.apply_polled_load(w.url(), &poll_response(&[(1, 0)], 1, false), at(2));
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0), (2, 0)], 2, false), at(4));
+    for (age, expected) in [(2, None), (0, Some(2))] {
+        let delayed = PushedRecord {
+            age: Duration::from_secs(age),
+            ..pushed(1).dp_rank_count(2)
+        };
+        monitor.apply_pushed_load(&w, 2, &delayed, at(5));
+        monitor.flush_pushed();
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            expected
+        );
+    }
+}
+
+/// A pushed floor stays replaceable even after an inconsistent poll.
+#[tokio::test]
+async fn rank_width_contradiction_does_not_promote_an_old_push_to_a_poll() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://stale-push-remap:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1).dp_rank_count(2), at(2));
+    }
+    monitor.flush_pushed();
+    let delayed = PushedRecord {
+        age: Duration::from_secs(2),
+        ..pushed(1).dp_rank_count(4)
+    };
+    monitor.apply_pushed_load(&w, 0, &delayed, at(3));
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(4), poll_response(&[(1, 0)], 1, false));
+    assert_eq!(published_report(&monitor, w.url()).dp_rank_count, 4);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).dp_rank_count(2), at(5));
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        at(6),
+        poll_response(&[(0, 0), (2, 0)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    assert!(!monitor.has_receipt(w.url(), 1));
+}
+
+/// A fallback replaces the reading while the push still corroborates membership.
+#[tokio::test]
+async fn rank_width_fallback_preserves_an_advertised_remap() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://fallback-remap:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let record = pushed(1).dp_rank_count(2);
+    for rank in [2, 3, 0] {
+        monitor.apply_pushed_load(&w, rank, &record, t);
+    }
+    monitor.flush_pushed();
+    let mut fallback = poll_response(&[(0, 0), (1, 0)], 2, true);
+    fallback.loads[1].is_placeholder = true;
+    polled_at(&monitor, &w, at(1), fallback);
+    monitor.apply_pushed_load(&w, 1, &record, at(2));
+    monitor.flush_pushed();
+    polled_at(
+        &monitor,
+        &w,
+        at(3),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    for rank in [2, 3] {
+        assert!(!monitor.has_receipt(w.url(), rank));
+    }
+}
+
+/// A numeric bound inherited from a poll is not a pushed advertisement.
+#[tokio::test]
+async fn rank_width_verified_legacy_rows_do_not_force_fallback() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://legacy-fallback:9000", None);
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), t);
+    monitor.flush_pushed();
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0)], 1, false), at(1));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(3));
+    monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0), (1, 0)], 2, false), at(2));
+    monitor.apply_pushed_load(&w, 1, &pushed(1), at(4));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        Some(2)
+    );
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(5), Duration::from_secs(10)),
+        PollMode::Suppressed
+    );
+}
