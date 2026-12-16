@@ -21,7 +21,7 @@ use engine_zmq_client::{
     protocol::{
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
-        sglang::{request::SglangRequest, SglangProtocol},
+        sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
         tokenspeed::{
             request::TokenSpeedRequestType, wire_carries_control_calls, TokenSpeedProtocol,
         },
@@ -75,9 +75,10 @@ use crate::{
     vllm::{
         constraint_ref as vllm_constraint_ref, fan_out_requests, has_media, kv_transfer_params,
         now_secs, pulls_on_do_remote_prefill, ranked_candidate_count, refuse_greedy_choices,
+        refuse_too_many_stop_token_ids,
         send_answer_tag_as_schema as vllm_send_answer_tag_as_schema, translate_media,
         translate_request_with_media, translated_from_processed, validate_token_ids,
-        ProcessedMedia, TranslatedMedia, VllmGenerateStream, VocabBounds,
+        ProcessedMedia, StopIdCaps, TranslatedMedia, VllmGenerateStream, VocabBounds,
     },
 };
 
@@ -258,6 +259,12 @@ pub(crate) struct ZmqConnectionMeta {
     /// connection ([`PerImageItems::declared`]): on the SGLang wire, whose
     /// translation alone asks it.
     per_image: PerImageItems,
+    /// Whether every rank's scheduler takes the encode dispatch's failure
+    /// notice ([`takes_dispatch_notices`]), read once at the handshake: a
+    /// request whose media goes to the encoders is refused before its
+    /// dispatch on a connection where one does not. Only the SGLang wire's
+    /// generate path asks it.
+    ranks_take_dispatch_notices: bool,
     /// What the ranks declared at their handshakes of where a request is
     /// placed, of the logprob columns and of an item's grid tensors, read
     /// once here for every request of the connection
@@ -266,6 +273,10 @@ pub(crate) struct ZmqConnectionMeta {
     tokenspeed: TokenSpeedHandshakes,
     /// Shared by all requests on this connection when idle-child demotion is enabled.
     tokenspeed_session_cache: OnceLock<SessionCache>,
+    /// The caps on distinct stop ids the ranks' releases hold vLLM requests
+    /// to, and the engine's own where the servicer set it
+    /// ([`ZmqEngineClient::set_max_stop_token_ids`]).
+    stop_id_caps: StopIdCaps,
     /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
     /// by the tests alone.
     #[cfg(test)]
@@ -726,10 +737,25 @@ impl ZmqEngineClient {
                 PerImageItems::default()
             }
         };
+        let ranks_take_dispatch_notices = transport
+            .engines
+            .iter()
+            .all(|engine| takes_dispatch_notices(&engine.ready_response));
         let tokenspeed = match dialect {
             ZmqDialect::TokenSpeed => TokenSpeedHandshakes::declared(&transport.engines),
             ZmqDialect::Vllm | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
                 TokenSpeedHandshakes::declared(&[])
+            }
+        };
+        let stop_id_caps = match dialect {
+            ZmqDialect::Vllm => StopIdCaps::declared(transport.engines.iter().map(|engine| {
+                (
+                    engine.engine_id.engine_index(),
+                    engine.ready_response.vllm_version.as_str(),
+                )
+            })),
+            ZmqDialect::TokenSpeed | ZmqDialect::Sglang | ZmqDialect::Trtllm => {
+                StopIdCaps::default()
             }
         };
         let backend = match dialect {
@@ -756,8 +782,10 @@ impl ZmqEngineClient {
                 pin_yield: PinYieldNote::default(),
                 request_timeout: OnceLock::new(),
                 per_image,
+                ranks_take_dispatch_notices,
                 tokenspeed,
                 tokenspeed_session_cache: OnceLock::new(),
+                stop_id_caps,
                 #[cfg(test)]
                 engines_compared: AtomicUsize::new(0),
             }),
@@ -910,6 +938,24 @@ impl ZmqEngineClient {
     /// The vocabulary bounds, once [`Self::set_vocab_size`] set them.
     pub(crate) fn vocab_bounds(&self) -> Option<VocabBounds> {
         self.meta.vocab_bounds.get().copied()
+    }
+
+    /// Whether a vLLM request of this connection may be held to a cap on
+    /// distinct stop ids: some rank names no release before the cap.
+    pub fn stop_token_ids_capped(&self) -> bool {
+        self.meta.stop_id_caps.some_rank_held()
+    }
+
+    /// Hold the vLLM requests of this connection to the engine's own cap on
+    /// distinct stop ids, `max`, in place of vLLM's default of 128. The
+    /// engine reports none, so only the servicer calls this: it launched the
+    /// engine and reads its `VLLM_MAX_STOP_TOKEN_IDS` as vLLM's own frontend
+    /// does, for the ranks it launched: those below `local_ranks`, or every
+    /// rank where `None`. A rank launched elsewhere is presumed at the
+    /// default, so only a lower `max` holds there. It applies only to a rank
+    /// whose release has the cap. The first call wins.
+    pub fn set_max_stop_token_ids(&self, max: usize, local_ranks: Option<u32>) {
+        self.meta.stop_id_caps.set_max(max, local_ranks);
     }
 
     /// Note the engine's KV connector and role, as the servicer reports
@@ -1269,6 +1315,16 @@ impl ZmqEngineClient {
             let mut request =
                 translate_request_with_media(sub, sub_media, max_model_len, &eos, support)
                     .map_err(tonic::Status::invalid_argument)?;
+            // vLLM counts the stop ids it decodes, so they are counted here
+            // as translated, the engine's extra EOS ids merged in, unlike
+            // `validate_token_ids`, which judges the caller's ids before the
+            // translation. Every choice carries the same stop ids: a request
+            // over the cap is refused on its first, before any is sent.
+            let cap = self.meta.stop_id_caps.cap_for(request.data_parallel_rank);
+            if let (Some(max), Some(sp)) = (cap, &request.sampling_params) {
+                refuse_too_many_stop_token_ids(&sp.stop_token_ids, max)
+                    .map_err(tonic::Status::invalid_argument)?;
+            }
             request.trace_headers.clone_from(&trace_headers);
             // The engine returns the sampled/prompt token's logprob
             // plus the requested ranked candidates per position; carry
@@ -1733,6 +1789,14 @@ impl ZmqEngineClient {
                         "multimodal payload carries media references but no preprocessed \
                          tensors, and this worker runs no encode dispatch (not a language-only \
                          worker of an encode/prefill-disaggregated deployment)",
+                    ));
+                }
+                (Some(_), Some(_)) if !self.meta.ranks_take_dispatch_notices => {
+                    return Err(tonic::Status::failed_precondition(
+                        "a scheduler plugin of this worker does not declare the encode-dispatch \
+                         failure notice (EncoderDispatchErrorReq): a request whose media is \
+                         encoded on encoder workers needs SGLang 0.5.20 or later and a plugin \
+                         that declares it",
                     ));
                 }
                 (Some(media), Some(dispatcher)) => {
@@ -2227,17 +2291,16 @@ impl ZmqEngineClient {
     /// engine's index.
     pub fn get_loads(&self) -> WorkerLoadResponse {
         let engines = self.engines();
-        let expected_ranks = engines
-            .iter()
-            .filter(|engine| engine.engine_id.engine_index().is_some())
-            .count();
+        let expected = self.engine_count();
         let loads: Vec<SchedulerLoadSnapshot> = engines
             .iter()
             .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
+        let all_covered = expected > 0 && loads.len() == expected;
         WorkerLoadResponse {
             timestamp: String::new(),
-            dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count: i32::try_from(expected.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count_unverified: !all_covered,
             loads,
             ..Default::default()
         }
@@ -2254,13 +2317,22 @@ impl ZmqEngineClient {
         };
         // The rank table was read off the engines of this connection: every
         // index it holds is a connected engine's.
-        let expected_ranks = self.meta.tokenspeed.ranks.len();
+        let expected = self.engine_count();
+        let expected_ranks = self.meta.tokenspeed.ranks.len().max(expected);
         let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
             self.reported_load(index)
         });
+        let all_covered = expected > 0
+            && self.meta.tokenspeed.ranks.len() == expected
+            && loads.len() == expected
+            && loads
+                .iter()
+                .enumerate()
+                .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
         WorkerLoadResponse {
             timestamp: String::new(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
+            dp_rank_count_unverified: !all_covered,
             loads,
             ..Default::default()
         }
@@ -2282,6 +2354,47 @@ impl ZmqEngineClient {
             .flatten()
     }
 
+    /// Resolve a handshake DP rank to its connected engine index (through
+    /// TokenSpeed's handshake rank table when running on TokenSpeed).
+    fn engine_index_of_rank(&self, dp_rank: u32) -> Option<u32> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return Some(dp_rank);
+        };
+        self.meta.tokenspeed.ranks.index_of(dp_rank)
+    }
+
+    /// One connected rank's entry of [`get_loads_by_rank`](Self::get_loads_by_rank),
+    /// numbered by the rank a pin reaches (for TokenSpeed, resolved through the
+    /// handshake rank table rather than raw engine index).
+    pub fn rank_load_by_rank(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return self.rank_load(dp_rank);
+        };
+        let index = self.engine_index_of_rank(dp_rank)?;
+        let mut load = self.reported_load(index)?;
+        load.dp_rank = i32::try_from(dp_rank).ok()?;
+        Some(load)
+    }
+
+    /// Raw engine load for `dp_rank`, resolved through TokenSpeed's handshake
+    /// rank table when running on TokenSpeed and by engine index otherwise.
+    pub fn engine_load_by_rank(&self, dp_rank: u32) -> Option<EngineLoad> {
+        self.engine_load(self.engine_index_of_rank(dp_rank)?)
+    }
+
+    /// Handshake DP rank for `engine_index`: resolves TokenSpeed's handshake
+    /// rank table when running on TokenSpeed and returns `Some(engine_index)`
+    /// otherwise.
+    pub fn rank_of_engine(&self, engine_index: u32) -> Option<u32> {
+        let ZmqBackend::TokenSpeed(_) = &self.backend else {
+            return Some(engine_index);
+        };
+        (0..self.meta.tokenspeed.ranks.len()).find_map(|rank| {
+            let rank = u32::try_from(rank).ok()?;
+            (self.meta.tokenspeed.ranks.index_of(rank) == Some(engine_index)).then_some(rank)
+        })
+    }
+
     /// The entry of the engine at `engine_index`, `None` until it has
     /// reported: for a caller that holds the index of a connected engine,
     /// which [`rank_load`](Self::rank_load) finds out by a search of the
@@ -2293,6 +2406,7 @@ impl ZmqEngineClient {
                 num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
                 num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
                 token_usage: load.kv_cache_usage,
+                active_token_usage: load.active_kv_usage,
                 num_resident_tokens: load
                     .num_resident_tokens
                     .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
@@ -2514,6 +2628,8 @@ fn is_served_elsewhere(error: &engine_zmq_client::Error) -> bool {
         | Error::Io(_)
         | Error::Transport(_)
         | Error::ClientClosed { .. }
+        | Error::CancellationPending { .. }
+        | Error::CancellationCapacity
         | Error::EngineInputBlocked { .. }
         | Error::EngineInputFull { .. }
         | Error::EngineInputBytesFull { .. }
@@ -2878,7 +2994,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
         let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
-        let mut ready = default_ready_response();
+        let mut ready = engine_zmq_client::mock_engine::sglang_ready_response();
         ready.sglang_managed = Some(ManagedSglangHandshake {
             version: 1,
             role: "prefill".into(),
@@ -3075,6 +3191,10 @@ mod tests {
             request_id: "r".to_string(),
         };
         assert_eq!(zmq_status(stream_closed()).code(), Code::Unavailable);
+        let pending = Error::CancellationPending {
+            request_id: "r".into(),
+        };
+        assert_eq!(zmq_status(pending).code(), Code::Unavailable);
         let shared_dead = Error::Shared(Arc::new(Error::EngineCoreDead));
         assert_eq!(zmq_status(shared_dead).code(), Code::Unavailable);
         let shared_closed = Error::Shared(Arc::new(closed()));
@@ -3836,6 +3956,12 @@ mod tests {
                 futures::future::join_all(ranks),
             );
             let client = client.expect("adapter connect");
+            assert_eq!(
+                client.get_loads().dp_rank_count,
+                i32::try_from(count).unwrap()
+            );
+            assert_eq!(client.get_loads().verified_dp_rank_count(), None);
+            assert_eq!(client.get_loads_by_rank().verified_dp_rank_count(), None);
             // Every engine reports a load that names it.
             let mut engines: Vec<MockEngine> = engines
                 .into_iter()
@@ -3864,6 +3990,7 @@ mod tests {
             let running_of = |index: u32| i32::try_from(index).unwrap() + 1;
             let entries = |read: WorkerLoadResponse| -> Vec<(i32, i32)> {
                 assert_eq!(read.dp_rank_count, i32::try_from(count).unwrap());
+                assert_eq!(read.verified_dp_rank_count(), Some(count));
                 read.loads
                     .iter()
                     .map(|load| (load.dp_rank, load.num_running_reqs))
@@ -5043,6 +5170,78 @@ mod tests {
                     format!("{name} ZMQ backend cannot serve a {wire} {request} request")
                 );
             }
+        }
+    }
+
+    /// A drained rank's load snapshot forwards the connector's zero active KV
+    /// usage while preserving the reported resident KV-cache ratio.
+    #[tokio::test]
+    async fn drained_vllm_rank_forwards_zero_active_token_usage() {
+        use engine_zmq_client::{
+            codec::encode_msgpack,
+            protocol::vllm::{
+                output::{
+                    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
+                    RequestBatchOutputs,
+                },
+                stats::SchedulerStats,
+            },
+        };
+
+        let (client, mut engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let request = vllm::GenerateRequest {
+            request_id: "idle-kv-req".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            ..Default::default()
+        };
+        let mut stream = client
+            .generate_vllm(request)
+            .await
+            .expect("submit vllm request");
+        engine.recv_request().await.expect("engine receives add");
+
+        let done = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            outputs: vec![EngineCoreOutput {
+                request_id: "idle-kv-req".into(),
+                new_token_ids: vec![4],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.42,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        engine
+            .send_output(vec![bytes::Bytes::from(encode_msgpack(&done).unwrap())])
+            .await
+            .expect("engine sends terminal batch");
+        while let Some(item) = stream.next().await {
+            item.expect("stream chunk");
+        }
+
+        let loads = client.get_loads();
+        assert_eq!(loads.loads.len(), 1);
+        for snapshot in [&loads.loads[0], &client.rank_load(0).expect("rank 0 load")] {
+            assert_eq!(
+                (snapshot.num_running_reqs, snapshot.num_waiting_reqs),
+                (0, 0)
+            );
+            assert!((snapshot.token_usage - 0.42).abs() < 1e-9);
+            assert_eq!(
+                snapshot.active_token_usage,
+                Some(0.0),
+                "drained rank should forward zero active KV usage"
+            );
         }
     }
 }

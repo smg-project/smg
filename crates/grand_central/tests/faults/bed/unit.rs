@@ -28,7 +28,7 @@ use tokio::{net::TcpListener as Listener, sync::Notify, task::JoinSet, time};
 use super::{
     check_exit, gateway_ports, on_free_ports, promotion_after, start_leader, Decisions, Fleet,
     Interval, KillAt, LeaseRead, Process, Receipt, Receipts, Recovery, Replication, Usage, Worker,
-    NUMBERS, PACE, PORT_TAKEN,
+    NUMBERS, PACE, PORT_TAKEN, TERMS_FROM,
 };
 use crate::{net::loopback, replicas::ROOM};
 
@@ -507,13 +507,15 @@ fn the_lease_file_must_match_the_leader_rpc_on_both_sides_of_the_kill() {
     let mut file = FileLease::new(dir.path().join("lease"));
     assert!(LeaseRead::agreed(&mut file, "leader", 1).is_err());
     let initial = lease_read(1);
+    let killed = UNIX_EPOCH + TERMS_FROM + Duration::from_secs(3);
     for (holder, term, agreed, promoted) in [
         ("leader", 1, true, false),
         ("standby", 1, false, false),
-        ("leader", 2, false, false),
+        ("leader", 3, false, false),
         ("", 1, false, false),
-        ("standby", 2, false, true),
-        ("standby", 3, false, false),
+        ("standby", 2, false, false),
+        ("standby", 3, false, true),
+        ("standby", 4, false, true),
     ] {
         let mut record = lease_read(1).record;
         holder.clone_into(&mut record.holder);
@@ -525,7 +527,7 @@ fn the_lease_file_must_match_the_leader_rpc_on_both_sides_of_the_kill() {
         .expect("a lease file");
         let result = LeaseRead::agreed(&mut file, "leader", 1);
         assert_eq!(result.is_ok(), agreed, "{record:?}");
-        let result = initial.promoted(&mut file, "standby", term);
+        let result = initial.promoted(&mut file, "standby", term, killed);
         assert_eq!(result.is_ok(), promoted, "{record:?}");
     }
 }
