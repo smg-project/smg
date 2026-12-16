@@ -53,6 +53,7 @@ fn default_generate_request() -> GenerateRequest {
         logprob_start_len: None,
         top_logprobs_num: None,
         token_ids_logprob: None,
+        token_ids_logprob_rows: None,
         return_text_in_logprobs: false,
         return_prompt_token_ids: false,
         stream: false,

@@ -126,7 +126,7 @@ fn generate_request_custom_deserialize_handles_all_fields_duplicates_nulls_and_p
         "image_data":"a.png","video_data":null,"audio_data":["a.wav"],
         "sampling_params":{"temperature":0.5,"max_new_tokens":8,"n":2},
         "return_logprob":true,"logprob_start_len":0,"top_logprobs_num":3,
-        "token_ids_logprob":[1],"return_text_in_logprobs":true,
+        "token_ids_logprob":[1],"token_ids_logprob_rows":[[1],[]],"return_text_in_logprobs":true,
         "return_prompt_token_ids":null,"stream":null,"log_metrics":false,
         "return_hidden_states":true,"modalities":["image"],
         "session_params":{"sid":"s1"},"lora_path":"/a","lora_id":"l1",
@@ -142,6 +142,10 @@ fn generate_request_custom_deserialize_handles_all_fields_duplicates_nulls_and_p
     assert!(!req.stream);
     assert!(!req.return_prompt_token_ids);
     assert!(!req.log_metrics);
+    assert_eq!(
+        req.token_ids_logprob_rows.as_deref().unwrap(),
+        [vec![1], vec![]]
+    );
     assert_eq!(req.other.get("ext_a"), Some(&json!(2)));
     assert_eq!(req.other.get("ext_b"), Some(&json!("ok")));
     assert!(req.validate().is_ok());

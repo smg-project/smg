@@ -246,6 +246,7 @@ fn generate_settlement_takes_the_shared_prompt_once_and_sums_the_choices() {
                 prompt_tokens: 9,
                 weight_version: "default".to_string(),
                 input_token_logprobs: None,
+                input_token_ids_logprobs: None,
                 output_token_logprobs: None,
                 completion_tokens,
                 cached_tokens,

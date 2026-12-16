@@ -83,6 +83,13 @@ pub struct GenerateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_ids_logprob: Option<Vec<u32>>,
 
+    /// Per-position token id lists for prompt logprobs, starting one token after
+    /// `logprob_start_len`. An empty list skips that position. A null field is unset.
+    /// The gateway's gRPC path requires a direct TokenSpeed ZMQ worker with prompt
+    /// row support. HTTP routers forward the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_ids_logprob_rows: Option<Arc<[Vec<u32>]>>,
+
     /// Whether to detokenize tokens in text in the returned logprobs.
     #[serde(default)]
     pub return_text_in_logprobs: bool,
@@ -553,6 +560,7 @@ fn empty_generate_request() -> GenerateRequest {
         logprob_start_len: None,
         top_logprobs_num: None,
         token_ids_logprob: None,
+        token_ids_logprob_rows: None,
         return_text_in_logprobs: false,
         return_prompt_token_ids: false,
         stream: false,
@@ -706,6 +714,7 @@ generate_request_fields! {
     LogprobStartLen => logprob_start_len : plain,
     TopLogprobsNum => top_logprobs_num : plain,
     TokenIdsLogprob => token_ids_logprob : plain,
+    TokenIdsLogprobRows => token_ids_logprob_rows : plain,
     ReturnTextInLogprobs => return_text_in_logprobs : plain,
     ReturnPromptTokenIds => return_prompt_token_ids : null_false,
     Stream => stream : null_false,
@@ -1207,7 +1216,7 @@ pub(crate) mod fast_json {
                 b: [ReturnTextInLogprobs => return_text_in_logprobs, LogMetrics => log_metrics, ReturnHiddenStates => return_hidden_states, Background => background, NoLogs => no_logs, ReturnBytes => return_bytes, ReturnEntropy => return_entropy],
                 ob: [ReturnLogprob => return_logprob],
                 v: [InputEmbeds => input_embeds, ImageData => image_data, VideoData => video_data, AudioData => audio_data],
-                s: [InputIds => input_ids, LogprobStartLen => logprob_start_len, TopLogprobsNum => top_logprobs_num, TokenIdsLogprob => token_ids_logprob, Modalities => modalities, LoraPath => lora_path, LoraId => lora_id, CustomLogitProcessor => custom_logit_processor, BootstrapHost => bootstrap_host, BootstrapPort => bootstrap_port, BootstrapRoom => bootstrap_room, BootstrapPairKey => bootstrap_pair_key, DataParallelRank => data_parallel_rank, ConversationId => conversation_id, Priority => priority, ExtraKey => extra_key, CustomLabels => custom_labels, Rid => rid]
+                s: [InputIds => input_ids, LogprobStartLen => logprob_start_len, TopLogprobsNum => top_logprobs_num, TokenIdsLogprob => token_ids_logprob, TokenIdsLogprobRows => token_ids_logprob_rows, Modalities => modalities, LoraPath => lora_path, LoraId => lora_id, CustomLogitProcessor => custom_logit_processor, BootstrapHost => bootstrap_host, BootstrapPort => bootstrap_port, BootstrapRoom => bootstrap_room, BootstrapPairKey => bootstrap_pair_key, DataParallelRank => data_parallel_rank, ConversationId => conversation_id, Priority => priority, ExtraKey => extra_key, CustomLabels => custom_labels, Rid => rid]
             }
             Some(())
         }
@@ -1573,12 +1582,27 @@ pub struct GenerateMetaInfo {
     pub prompt_tokens: u32,
     pub weight_version: String,
     pub input_token_logprobs: Option<Vec<Vec<Option<f64>>>>,
+    /// Prompt logprobs for the requested token ids, one entry per position from
+    /// `logprob_start_len`. The first position and skipped positions are `null`.
+    /// Each other entry lists `[logprob, token id, null]` triples in request order.
+    #[schemars(transform = nullable_input_logprob_rows)]
+    #[expect(clippy::type_complexity)]
+    pub input_token_ids_logprobs: Option<Vec<Option<Vec<(f64, u32, ())>>>>,
     pub output_token_logprobs: Option<Vec<Vec<Option<f64>>>>,
     pub completion_tokens: u32,
     pub cached_tokens: u32,
     pub reasoning_tokens: Option<u32>,
     pub e2e_latency: f64,
     pub matched_stop: Option<Value>,
+}
+
+// The Python client generator drops null from nested array types unless
+// the schema spells out the alternatives with `anyOf`.
+fn nullable_input_logprob_rows(schema: &mut schemars::Schema) {
+    if let Some(row) = schema.get_mut("items") {
+        row["type"] = "array".into();
+        *row = serde_json::json!({"anyOf": [row, {"type": "null"}]});
+    }
 }
 
 /// Finish reason for generate endpoint
@@ -1678,6 +1702,7 @@ impl Serialize for GenerateMetaInfo {
             prompt_tokens,
             weight_version,
             input_token_logprobs,
+            input_token_ids_logprobs,
             output_token_logprobs,
             completion_tokens,
             cached_tokens,
@@ -1687,6 +1712,7 @@ impl Serialize for GenerateMetaInfo {
         } = self;
         let len = 7
             + usize::from(input_token_logprobs.is_some())
+            + usize::from(input_token_ids_logprobs.is_some())
             + usize::from(output_token_logprobs.is_some())
             + usize::from(reasoning_tokens.is_some())
             + usize::from(matched_stop.is_some());
@@ -1699,6 +1725,11 @@ impl Serialize for GenerateMetaInfo {
             s.serialize_field("input_token_logprobs", &SerSome::<9, _>(lp))?;
         } else {
             s.skip_field("input_token_logprobs")?;
+        }
+        if let Some(lp) = input_token_ids_logprobs {
+            s.serialize_field("input_token_ids_logprobs", &SerSome::<19, _>(lp))?;
+        } else {
+            s.skip_field("input_token_ids_logprobs")?;
         }
         if let Some(lp) = output_token_logprobs {
             s.serialize_field("output_token_logprobs", &SerSome::<10, _>(lp))?;
@@ -1759,6 +1790,7 @@ mod tests {
         let v = serde_json::to_value(&r).expect("serialize");
         assert!(v.get("return_hidden_states").is_none());
         assert!(v.get("return_prompt_token_ids").is_none());
+        assert!(v.get("token_ids_logprob_rows").is_none());
 
         let back: GenerateRequest = serde_json::from_value(v).expect("roundtrip");
         assert!(!back.return_hidden_states);

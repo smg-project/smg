@@ -1987,6 +1987,7 @@ fn a_typed_field_is_unjudged_until_it_is_listed() {
         json!("a"),
         json!(["a"]),
         json!([1]),
+        json!([[1]]),
         json!({ "a": "b" }),
         json!({ "a": 1 }),
         json!({ "type": "enabled" }),
