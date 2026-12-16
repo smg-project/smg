@@ -1124,14 +1124,19 @@ mod neon {
 }
 
 /// The x86-64 path: the formula on eight `f32` lanes with AVX2. `multiversion`
-/// compiles each entry twice, with AVX2 and without, and selects the clone at
-/// the first call; the clone without AVX2 is the same arithmetic one value at
-/// a time, reached only through a formula built without the detection, which
-/// none is. No `unsafe`: the words move through `bytemuck` casts of
+/// compiles the three-op, `f32`, and stepped entries twice (with AVX2 and
+/// without) and compiles the affine `bfloat16` entries three times (with
+/// AVX2+FMA, with AVX2 without FMA, and without AVX2), selecting the host's
+/// clone at the first call. The AVX2-without-FMA affine clone is a live
+/// production path on AVX2 cores that lack FMA, and [`Bf16Formula::reproducing`]
+/// validates whichever clone the host dispatches; the scalar default clone is
+/// reached only through a formula built without detection or in a build with
+/// compile-time AVX2. No `unsafe`: the words move through `bytemuck` casts of
 /// exact-size arrays.
 ///
-/// A build with AVX2 on for all of its code runs that one-value arithmetic
-/// and calls no kernel: `kernel_or_plain!` says why.
+/// A build with AVX2 on for all of its code runs the one-value scalar
+/// arithmetic in both the check and the writer and calls no kernel:
+/// `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
     target_feature = "avx2",
