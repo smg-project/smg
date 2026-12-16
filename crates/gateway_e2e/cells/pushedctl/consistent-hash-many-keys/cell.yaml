@@ -1,4 +1,4 @@
-shows: Under the controller, a consistent-hash ring keeps each of eight routing keys on one of three gRPC workers for all three of its requests, and forty keys reach all three.
+shows: Under the controller, a consistent-hash ring keeps each of eight routing keys on one of three gRPC workers, and sends forty keys to the workers whose ring points they name.
 
 controller: { replicas: [lead] }
 
@@ -27,8 +27,11 @@ script:
   - send: { as: key-6, count: 3, headers: { x-conv: key-6 } }
   - send: { as: key-7, count: 3, headers: { x-conv: key-7 } }
   - send: { as: key-8, count: 3, headers: { x-conv: key-8 } }
-  # Forty keys, one request each. The prefix keeps them apart from key-1 to key-8.
-  - send: { as: spread, count: 40, headers: { x-conv: "spread-${n}" } }
+  # Forty keys, one request each. Point n of a worker stands at the hash of
+  # `<address>#n`, so the worker a key names owns it on any ports.
+  - send: { as: points-of-a, count: 14, headers: { x-conv: "${a}#${n}" } }
+  - send: { as: points-of-b, count: 13, headers: { x-conv: "${b}#${n}" } }
+  - send: { as: points-of-c, count: 13, headers: { x-conv: "${c}#${n}" } }
 
 expect:
   # Any other pick would take three workers in turn, or by load.
@@ -41,12 +44,10 @@ expect:
   - answers: { of: key-7, status: 200, one_worker: true }
   - answers: { of: key-8, status: 200, one_worker: true }
   # A key that reaches the controller as one value for every request would
-  # put all forty on one worker. With even shares, one of the three misses
-  # all forty keys about once in four million runs.
-  - answers:
-      of: spread
-      status: 200
-      worker: { a: { min: 1 }, b: { min: 1 }, c: { min: 1 } }
+  # put all forty on one worker.
+  - answers: { of: points-of-a, status: 200, worker: { a: 14 } }
+  - answers: { of: points-of-b, status: 200, worker: { b: 13 } }
+  - answers: { of: points-of-c, status: 200, worker: { c: 13 } }
   # A gRPC placement the controller answered counts under `controller`; one
   # the gateway made by itself would count under its profile.
   - metric:
