@@ -6,7 +6,7 @@ use openai_protocol::{
     chat::ChatCompletionRequest,
     common::{Tool, ToolChoice, ToolChoiceValue},
 };
-use symphony::formats::{forced::arguments_schema, json::required_calls_schema};
+use symphony::formats::{forced::arguments_schema, json::required_calls_schema_with_parallel};
 
 /// Every tool the model sees: the request-level `tools` followed by the tools
 /// declared on messages, as the request's provider profile defines them (the
@@ -90,7 +90,9 @@ pub(crate) fn tool_constraint_for(
         ToolChoice::Function { function, .. } => {
             arguments_schema(&tools, &function.name).ok_or_else(|| narrowed_to_none(tool_choice))?
         }
-        ToolChoice::Value(_) | ToolChoice::AllowedTools { .. } => required_calls_schema(allowed)?,
+        ToolChoice::Value(_) | ToolChoice::AllowedTools { .. } => {
+            required_calls_schema_with_parallel(allowed, !request.disables_parallel_tool_calls())?
+        }
     };
     let schema = serde_json::to_string(&schema)
         .map_err(|e| format!("Failed to serialize tool parameters: {e}"))?;

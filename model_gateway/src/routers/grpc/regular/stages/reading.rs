@@ -11,7 +11,9 @@
 
 use std::sync::Arc;
 
-use ::symphony::formats::{json::required_calls_schema, table_for, table_for_card, Table};
+use ::symphony::formats::{
+    json::required_calls_schema_with_parallel, table_for, table_for_card, Table,
+};
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
@@ -235,15 +237,7 @@ pub(crate) fn forced_call_schema(
     }
     let schema = match choice {
         ToolChoice::Function { .. } => first.function.parameters_schema().to_string(),
-        _ => {
-            let mut calls = required_calls_schema(tools)?;
-            // The fallback schema replaces the table's one-call grammar.
-            // Limit the list of calls, never an array inside a tool's arguments.
-            if !parallel {
-                calls["maxItems"] = 1.into();
-            }
-            calls.to_string()
-        }
+        _ => required_calls_schema_with_parallel(tools, parallel)?.to_string(),
     };
     Ok(Some(ToolConstraint::JsonSchema(schema)))
 }
@@ -1121,8 +1115,8 @@ mod tests {
             "<|content_thinking|>",
             "<|end_message|>",
         ]);
-        // GLM's tag opens with free text when the worker names no grammar
-        // start. A reasoning-only card can have no call tag at all.
+        // The gateway falls back when a tag allows free text before the
+        // first call or when the table supplies no call tag at all.
         for (parser, components, prompt) in [
             (
                 "glm",

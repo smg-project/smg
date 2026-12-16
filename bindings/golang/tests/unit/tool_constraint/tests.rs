@@ -57,6 +57,21 @@ fn tool_names(json: &str) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn required_calls_respect_the_parallel_setting() {
+    for parallel in [Some(false), Some(true), None] {
+        let mut chat = request(json!("required"));
+        chat.parallel_tool_calls = parallel;
+        let schema = schema_of(&chat);
+        assert_eq!(schema["minItems"], 1);
+        assert_eq!(
+            schema.get("maxItems"),
+            (parallel == Some(false)).then(|| json!(1)).as_ref()
+        );
+        assert_eq!(schema["items"]["anyOf"].as_array().unwrap().len(), 2);
+    }
+}
+
 /// A choice naming the second tool is constrained with that tool's
 /// parameter schema, not the first tool's.
 #[test]
