@@ -568,6 +568,9 @@ struct PushedFile {
     set: u64,
     /// The width the pushes last advertised (`0` before the first or unstated).
     set_width: usize,
+    /// A stream opened since the last push that named a rank: the next such
+    /// push starts a set, so an open alone changes no reading.
+    reopened: bool,
 }
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
@@ -753,6 +756,7 @@ impl PushedFile {
             queued: false,
             set: 0,
             set_width: 0,
+            reopened: false,
         }
     }
 
@@ -766,12 +770,6 @@ impl PushedFile {
             .unwrap_or(0)
     }
 
-    /// Starts a new set of ranks named at `width`.
-    fn start_set(&mut self, width: usize) {
-        self.set += 1;
-        self.set_width = width;
-    }
-
     /// Names the rank at `at` in the set the stream pushes now, at the width its
     /// record states (`None`: unstated; a placeholder names nothing). Returns
     /// whether rows left: once a set of stated width is whole, those it does not
@@ -781,8 +779,10 @@ impl PushedFile {
             return false;
         }
         let width = advertised.map_or(0, |width| width as usize);
-        if width != self.set_width {
-            self.start_set(width);
+        if width != self.set_width || self.reopened {
+            self.set += 1;
+            self.set_width = width;
+            self.reopened = false;
         }
         let set = self.set;
         if let Some(sample) = self.samples.get_mut(at) {
@@ -840,10 +840,11 @@ impl PushedFile {
     }
 
     /// Whether a row the current set has not named may be another frontend's:
-    /// the rows outnumber the set's width, or the row last advertised another.
-    /// Same width reads as the same frontend, as on a reconnect to it.
+    /// the rows outnumber the set's width (any row, when it states none), or
+    /// the row last advertised another. Same width reads as the same
+    /// frontend, as on a reconnect to it.
     fn mixes_sets(&self) -> bool {
-        let outnumbered = self.set_width != 0 && self.samples.len() > self.set_width;
+        let outnumbered = self.samples.len() > self.set_width;
         self.samples.iter().any(|sample| {
             sample.set != self.set
                 && (outnumbered
@@ -1564,14 +1565,14 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     /// A new stream of `worker` opened, possibly on another frontend: its
-    /// pushes name their ranks afresh against the width last advertised.
+    /// pushes name their ranks afresh.
     pub fn note_stream_opened(&self, worker: &Arc<dyn Worker>) {
         let mut reports = self.pushed_reports.lock();
         if let Some(file) = reports
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
         {
-            file.start_set(file.set_width);
+            file.reopened = true;
         }
     }
 
@@ -9247,33 +9248,36 @@ mod native_loads_tests {
     /// without it; until then a row that may be another frontend's reads partial.
     #[tokio::test]
     async fn a_whole_set_of_pushed_ranks_retires_the_rows_outside_it() {
+        const OPEN: i32 = -1;
         let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
         let at = Instant::now();
-        // (ranks pushed, their width, streams opened: 1 before the next
-        // pushes, 2 also before they publish, ranks pushed then at `width`,
-        // ranks left, whether the report lists every rank)
+        // (ranks pushed, their width, once published the ranks pushed at
+        // `width` with a stream opening at each `OPEN`, ranks left, whether
+        // the report lists every rank)
         #[rustfmt::skip]
-        let cases: [(&[i32], Option<u32>, usize, &[i32], Option<u32>, &[i32], bool); 17] = [
-            (&[2, 3], Some(2), 1, &[0, 1], Some(2), &[0, 1], true),
-            (&[2, 3], Some(0), 0, &[0, 1], Some(2), &[0, 1], true),
-            (&[2, 3], None, 0, &[0, 1], Some(2), &[0, 1], true),
-            (&[0, 1, 2, 3], Some(4), 0, &[0, 1], Some(2), &[0, 1], true),
-            (&[1, 2], Some(2), 1, &[2, 3], Some(2), &[2, 3], true),
-            (&[2, 3], Some(2), 1, &[0, 1, 2, 3], Some(4), &[0, 1, 2, 3], true),
-            (&[0, 1], Some(2), 1, &[1, 0], Some(2), &[0, 1], true),
-            (&[0, 1, 2, 3], Some(4), 0, &[0], Some(2), &[0, 1, 2, 3], false),
-            (&[2, 3], Some(2), 1, &[1], Some(2), &[1, 2, 3], false),
-            (&[2, 3], Some(2), 1, &[1, 2], Some(2), &[1, 2], true),
-            (&[2, 3], Some(2), 0, &[0], Some(2), &[0, 2, 3], true),
-            (&[0, 1], Some(2), 1, &[1], Some(2), &[0, 1], true),
-            (&[2, 3], Some(2), 2, &[1], Some(2), &[1, 2, 3], false),
-            (&[2], Some(1), 1, &[0], Some(2), &[0, 2], false),
-            (&[2], Some(1), 1, &[0, 1], Some(2), &[0, 1], true),
-            (&[0], Some(1), 1, &[1], None, &[0, 1], false),
-            (&[0], Some(1), 1, &[1, 0], None, &[0, 1], true),
+        let cases: [(&[i32], Option<u32>, &[i32], Option<u32>, &[i32], bool); 20] = [
+            (&[2, 3], Some(2), &[OPEN, 0, 1], Some(2), &[0, 1], true),
+            (&[2, 3], Some(0), &[0, 1], Some(2), &[0, 1], true),
+            (&[2, 3], None, &[0, 1], Some(2), &[0, 1], true),
+            (&[0, 1, 2, 3], Some(4), &[0, 1], Some(2), &[0, 1], true),
+            (&[1, 2], Some(2), &[OPEN, 2, 3], Some(2), &[2, 3], true),
+            (&[2, 3], Some(2), &[OPEN, 0, 1, 2, 3], Some(4), &[0, 1, 2, 3], true),
+            (&[0, 1], Some(2), &[OPEN, 1, 0], Some(2), &[0, 1], true),
+            (&[0, 1, 2, 3], Some(4), &[0], Some(2), &[0, 1, 2, 3], false),
+            (&[2, 3], Some(2), &[OPEN, 1], Some(2), &[1, 2, 3], false),
+            (&[2, 3], Some(2), &[OPEN, 1, 2], Some(2), &[1, 2], true),
+            (&[2, 3], Some(2), &[0], Some(2), &[0, 2, 3], true),
+            (&[0, 1], Some(2), &[OPEN, 1], Some(2), &[0, 1], true),
+            (&[2, 3], Some(2), &[OPEN, 1, OPEN], Some(2), &[1, 2, 3], false),
+            (&[2], Some(1), &[OPEN, 0], Some(2), &[0, 2], false),
+            (&[2], Some(1), &[OPEN, 0, 1], Some(2), &[0, 1], true),
+            (&[0], Some(1), &[OPEN, 1], None, &[0, 1], false),
+            (&[0], Some(1), &[OPEN, 1, 0], None, &[0, 1], true),
+            (&[0], Some(1), &[0, OPEN], None, &[0], true),
+            (&[0], Some(1), &[OPEN, 1, OPEN, 0], None, &[0, 1], false),
+            (&[0], Some(1), &[OPEN, 1, OPEN, 0, 1], None, &[0, 1], true),
         ];
-        for (case, (before, old_width, opens, after, width, left, whole)) in
-            cases.into_iter().enumerate()
+        for (case, (before, old_width, after, width, left, whole)) in cases.into_iter().enumerate()
         {
             let w = reg_worker(&reg, &format!("grpc://remap-{case}.invalid:50051"), |b| {
                 b.connection_mode(ConnectionMode::Grpc)
@@ -9287,14 +9291,12 @@ mod native_loads_tests {
                 mon.apply_pushed_load(&w, rank, &record(old_width), at);
             }
             mon.flush_pushed();
-            if opens > 0 {
-                mon.note_stream_opened(&w);
-            }
             for &rank in after {
-                mon.apply_pushed_load(&w, rank, &record(width), at);
-            }
-            if opens > 1 {
-                mon.note_stream_opened(&w);
+                if rank == OPEN {
+                    mon.note_stream_opened(&w);
+                } else {
+                    mon.apply_pushed_load(&w, rank, &record(width), at);
+                }
             }
             mon.flush_pushed();
             let report = mon
