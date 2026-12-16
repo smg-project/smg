@@ -684,11 +684,39 @@ fn write_image_wire_in_bands(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    if splits_short_rows(params.patch) {
+    if params.patch == 14 && params.temporal == 2 && writer.has_bf16_affine_twin() {
+        write_image_wire_in_bands_twin14(rgb, geometry, params, writer, band, tasks)
+    } else if splits_short_rows(params.patch) {
         write_image_wire_in_bands_short_rows(rgb, geometry, params, writer, band, tasks)
     } else {
         write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, writer, band, tasks)
     }
+}
+
+/// Out-of-line patch-14 temporal-2 bfloat16 band writer fusing both temporal
+/// copies in one vector pass, leaving other patch sizes and dtypes on the
+/// unchanged base paths.
+#[inline(never)]
+fn write_image_wire_in_bands_twin14(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    writer: &WireWriter,
+    band: &mut [u8],
+    tasks: usize,
+) -> Result<(), TransformError> {
+    write_image_wire_in_bands_of::<true, _>(
+        rgb,
+        geometry,
+        Params {
+            patch: 14,
+            temporal: 2,
+            ..params
+        },
+        &TwinBf16(writer),
+        band,
+        tasks,
+    )
 }
 
 /// [`write_image_wire_in_bands_of`] with the short split, never inlined:
@@ -740,8 +768,14 @@ fn half_table_only(writer: &WireWriter) -> Option<&[[u16; 256]; 3]> {
 /// strips, and temporal copies live in one frame while each writer
 /// monomorphizes its own inner strip loop.
 trait RunWriter: Sync {
+    const TWIN_BF16: bool = false;
     fn element_size(&self) -> usize;
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
+    #[inline(always)]
+    fn write_run_twin(&self, first: &mut [u8], second: &mut [u8], src: &[u8], channel: usize) {
+        self.write_run(first, src, channel);
+        second.copy_from_slice(first);
+    }
 }
 
 impl RunWriter for WireWriter {
@@ -753,6 +787,30 @@ impl RunWriter for WireWriter {
     #[inline(always)]
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         WireWriter::write_run(self, dst, src, channel);
+    }
+}
+
+/// Patch-14 temporal-2 `bfloat16` affine twin writer: monomorphizing
+/// [`write_image_wire_in_bands_of`] over this type fuses both temporal copies
+/// without touching [`WireWriter`] or [`HalfTables`].
+struct TwinBf16<'a>(&'a WireWriter);
+
+impl RunWriter for TwinBf16<'_> {
+    const TWIN_BF16: bool = true;
+
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        self.0.write_run(dst, src, channel);
+    }
+
+    #[inline(always)]
+    fn write_run_twin(&self, first: &mut [u8], second: &mut [u8], src: &[u8], channel: usize) {
+        self.0.write_run_twin(first, second, src, channel);
     }
 }
 
@@ -959,9 +1017,13 @@ fn write_wire_blocks<const SHORT_ROWS: bool, W: RunWriter>(
                 .enumerate()
             {
                 let (first, copies) = words.split_at_mut(plane_bytes);
-                writer.write_run(first, source, channel);
-                for copy in copies.chunks_exact_mut(plane_bytes) {
-                    copy.copy_from_slice(first);
+                if W::TWIN_BF16 {
+                    writer.write_run_twin(first, copies, source, channel);
+                } else {
+                    writer.write_run(first, source, channel);
+                    for copy in copies.chunks_exact_mut(plane_bytes) {
+                        copy.copy_from_slice(first);
+                    }
                 }
             }
         }

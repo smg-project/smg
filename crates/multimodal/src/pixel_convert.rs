@@ -239,6 +239,59 @@ impl WireWriter {
         }
     }
 
+    /// Whether [`Self::write_run_twin`] takes the fused two-copy `bfloat16`
+    /// affine vector writer instead of writing once and copying.
+    #[inline]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::unused_self,
+            reason = "fused bfloat16 twin writer is x86-64 only"
+        )
+    )]
+    pub(crate) fn has_bf16_affine_twin(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            matches!(
+                self,
+                Self::Half {
+                    formula: Some(formula),
+                    ..
+                } if formula.uses_affine()
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Writes one channel's run into two identical temporal destinations
+    /// (`dst0` and `dst1`, each `src.len() * element_size()` bytes).
+    #[inline(always)]
+    pub(crate) fn write_run_twin(
+        &self,
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        channel: usize,
+    ) {
+        debug_assert_eq!(dst0.len(), src.len() * self.element_size());
+        debug_assert_eq!(dst1.len(), src.len() * self.element_size());
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Half {
+            formula: Some(formula),
+            ..
+        } = self
+        {
+            if formula.write_twin(dst0, dst1, src, channel) {
+                return;
+            }
+        }
+        self.write_run(dst0, src, channel);
+        dst1.copy_from_slice(dst0);
+    }
+
     /// [`Self::write_run`] for one channel of interleaved RGB pixels: the
     /// `channel` byte of every pixel as `dst`, through the tables (the vector
     /// formula for a strided source is [`Self::write_patches`]).
@@ -1028,8 +1081,29 @@ mod formula {
             }
         }
 
+        /// Writes `channel`'s `bfloat16` words for `src` into two identical
+        /// temporal copies (`dst0`, `dst1`) when using the affine path; returns
+        /// `false` on the three-op fallback.
+        #[cfg(target_arch = "x86_64")]
+        #[inline]
+        pub(crate) fn write_twin(
+            &self,
+            dst0: &mut [u8],
+            dst1: &mut [u8],
+            src: &[u8],
+            channel: usize,
+        ) -> bool {
+            match &self.kind {
+                Bf16Kind::Affine(s, i) => {
+                    vector::write_bf16_affine_twin(dst0, dst1, src, s[channel], i[channel]);
+                    true
+                }
+                Bf16Kind::ThreeOp(..) => false,
+            }
+        }
+
         /// Whether this formula selected the affine FMA / blend path.
-        #[cfg(all(test, target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub(crate) fn uses_affine(&self) -> bool {
             matches!(self.kind, Bf16Kind::Affine(..))
         }
@@ -1306,6 +1380,23 @@ mod avx2 {
         );
     }
 
+    /// [`write_bf16_affine`] writing two identical temporal copies (`dst0`,
+    /// `dst1`) directly so patch-14 temporal-2 planes skip a trailing `memcpy`.
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
+    pub(super) fn write_bf16_affine_twin(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        affine_dispatch!(
+            write_bf16_affine_twin_fma(dst0, dst1, src, slope, intercept),
+            write_bf16_affine_twin_avx2(dst0, dst1, src, slope, intercept),
+            write_bf16_affine_twin_scalar(dst0, dst1, src, slope, intercept)
+        );
+    }
+
     /// The `bfloat16` words of the patches of `layout` over `rgb` into `dst`
     /// through `byte * slope[ch] + intercept[ch]`.
     #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
@@ -1425,6 +1516,49 @@ mod avx2 {
         };
     }
 
+    /// Two-times unrolled 32-byte affine `bfloat16` run loop writing two
+    /// identical temporal copies (`dst0`, `dst1`) in one pass, parameterized
+    /// over `$mul_add`.
+    macro_rules! write_bf16_affine_twin_body {
+        ($dst0:expr, $dst1:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let n = $src.len().min($dst0.len() / 2).min($dst1.len() / 2);
+            let (src, dst0, dst1) = (&$src[..n], &mut $dst0[..n * 2], &mut $dst1[..n * 2]);
+            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+            let (chunks32, rest32) = src.as_chunks::<32>();
+            let (out0_64, out0_rest64) = dst0.as_chunks_mut::<64>();
+            let (out1_64, out1_rest64) = dst1.as_chunks_mut::<64>();
+            for (chunk, (o0, o1)) in chunks32
+                .iter()
+                .zip(out0_64.iter_mut().zip(out1_64.iter_mut()))
+            {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
+                let w: [u8; 64] = bytemuck::must_cast([
+                    bf16_words_eo!(c0, sl, ic, bias, lo, $mul_add),
+                    bf16_words_eo!(c1, sl, ic, bias, lo, $mul_add),
+                ]);
+                *o0 = w;
+                *o1 = w;
+            }
+            let (chunks16, rest) = rest32.as_chunks::<16>();
+            let (out0_32, out0_rest) = out0_rest64.as_chunks_mut::<32>();
+            let (out1_32, out1_rest) = out1_rest64.as_chunks_mut::<32>();
+            for (chunk, (o0, o1)) in chunks16
+                .iter()
+                .zip(out0_32.iter_mut().zip(out1_32.iter_mut()))
+            {
+                let w = bf16_words_eo!(*chunk, sl, ic, bias, lo, $mul_add);
+                *o0 = w;
+                *o1 = w;
+            }
+            if !rest.is_empty() {
+                let w = bf16_words_eo!(load_head::<16>(rest), sl, ic, bias, lo, $mul_add);
+                store_head(out0_rest, &w);
+                store_head(out1_rest, &w);
+            }
+        }};
+    }
+
     #[target_feature(enable = "avx2,fma")]
     fn write_bf16_affine_fma(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_bf16_affine_body!(dst, src, slope, intercept, fma_op);
@@ -1433,6 +1567,65 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     fn write_bf16_affine_avx2(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_bf16_affine_body!(dst, src, slope, intercept, mul_add_op);
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn write_bf16_affine_twin_fma(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        write_bf16_affine_twin_body!(dst0, dst1, src, slope, intercept, fma_op);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_affine_twin_avx2(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        write_bf16_affine_twin_body!(dst0, dst1, src, slope, intercept, mul_add_op);
+    }
+
+    /// Entry to the AVX2-without-FMA twin affine run path for tests.
+    #[cfg(test)]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_affine_twin_nofma_for_test(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        kernel_or_plain!(
+            write_bf16_affine_twin_avx2(dst0, dst1, src, slope, intercept),
+            write_bf16_affine_twin_scalar(dst0, dst1, src, slope, intercept)
+        );
+    }
+
+    pub(super) fn write_bf16_affine_twin_scalar(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        for ((o0, o1), &value) in dst0
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(dst1.as_chunks_mut::<2>().0.iter_mut())
+            .zip(src)
+        {
+            let bits = (f32::from(value) * slope + intercept).to_bits();
+            let word = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+            *o0 = word;
+            *o1 = word;
+        }
     }
 
     /// Entry to the AVX2-without-FMA affine run path for tests. In a build

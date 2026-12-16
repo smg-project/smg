@@ -2005,10 +2005,28 @@ impl QwenVLProcessorBase {
                 output.len()
             )));
         }
+        // Patch-14 temporal-2 bfloat16 planes (392 B, non-512 B stride) fuse
+        // both temporal copies in one pass; other patch sizes (including 512 B
+        // patch-16 planes, where dual writes hit L1D bank conflicts) and wire
+        // dtypes stay on the base band writer.
+        if patch_size == 14 && temporal_patch_size == 2 && writer.has_bf16_affine_twin() {
+            Self::patchify_image_rgb_wire_twin14(
+                raw,
+                width,
+                merge_size,
+                merged_patch,
+                pc_blocks,
+                n_blocks,
+                block_bytes,
+                output,
+                writer,
+            );
+            return Ok(());
+        }
         with_split!(
             SubPatchSplit::for_image(patch_size),
             S => dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-                Self::patchify_image_rgb_wire_block_band::<S>(
+                Self::patchify_image_rgb_wire_block_band::<S, false>(
                     raw,
                     width,
                     patch_size,
@@ -2025,11 +2043,46 @@ impl QwenVLProcessorBase {
         Ok(())
     }
 
+    /// Out-of-line patch-14 temporal-2 bfloat16 dispatcher, keeping the base
+    /// `patchify_image_rgb_wire_into` codegen untouched for other patch sizes
+    /// and dtypes.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches patch-14 temporal-2 wire blocks with the image layout and writer"
+    )]
+    fn patchify_image_rgb_wire_twin14(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        merged_patch: usize,
+        pc_blocks: usize,
+        n_blocks: usize,
+        block_bytes: usize,
+        output: &mut [u8],
+        writer: &WireWriter,
+    ) {
+        dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
+            Self::patchify_image_rgb_wire_block_band::<SplitShortRows, true>(
+                raw,
+                width,
+                14,
+                merge_size,
+                2,
+                merged_patch,
+                pc_blocks,
+                block_start,
+                band,
+                writer,
+            );
+        });
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "RGB image patchifier to the wire: raw bytes + grid dims + output band + the writer"
     )]
-    fn patchify_image_rgb_wire_block_band<S: SplitSubPatch>(
+    fn patchify_image_rgb_wire_block_band<S: SplitSubPatch, const TWIN_BF16: bool>(
         raw: &[u8],
         width: usize,
         patch_size: usize,
@@ -2083,9 +2136,13 @@ impl QwenVLProcessorBase {
                         let start = (base + c * channel) * element_size;
                         let (first, copies) =
                             chunk[start..start + channel * element_size].split_at_mut(plane_bytes);
-                        writer.write_run(first, source, c);
-                        for copy in copies.chunks_mut(plane_bytes) {
-                            copy.copy_from_slice(first);
+                        if TWIN_BF16 {
+                            writer.write_run_twin(first, copies, source, c);
+                        } else {
+                            writer.write_run(first, source, c);
+                            for copy in copies.chunks_mut(plane_bytes) {
+                                copy.copy_from_slice(first);
+                            }
                         }
                     }
                 }
