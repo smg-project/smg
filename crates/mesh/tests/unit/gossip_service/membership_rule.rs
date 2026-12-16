@@ -1202,6 +1202,80 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         let late = answer("a", ANOTHER_POD, NodeStatus::Leaving);
         GossipController::record_in_table(&state, "m", &pending, &late).is_none()
     };
+    let alias_yielded_to_a_successor_that_terminates_counts: Row = || {
+        let (state, members, pod) = watched_pod();
+        confirm(&state, &pod, "a", ELSEWHERE);
+        members.pod_terminating("r1", Some(POD.into()));
+        let newer = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![newer.clone()]);
+        members.pod_not_ready_at("r2", Some(POD.into()));
+        let reprobe = Probe::start(&newer, &state.read(), "m");
+        let again = answer("a", ELSEWHERE, NodeStatus::Alive);
+        if GossipController::record_in_table(&state, "m", &reprobe, &again).is_none() {
+            return false;
+        }
+        members.pod_terminating("r2", Some(POD.into()));
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("a", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_declined_for_a_claim_that_terminates_counts: Row = || {
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None)]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let discovery = NodeState {
+            version: 9,
+            ..entry("r1", POD, NodeStatus::Alive, Some(""))
+        };
+        gossip(&state, "m").merge_state(vec![discovery.clone()]);
+        confirm(&state, &discovery, "a", ELSEWHERE);
+        let Some((_, r0)) = members.pod_ready("r0", MOVED.into()) else {
+            return false;
+        };
+        confirm(&state, &r0, "a", ANOTHER_POD);
+        members.pod_not_ready_at("r1", Some(POD.into()));
+        members.pod_terminating("r0", Some(MOVED.into()));
+        let a = state.read()["a"].clone();
+        let pending = Probe::start(&a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let reply = answer("a", ANOTHER_POD, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &reply).is_some()
+    };
+    let alias_bound_mid_dial_before_a_move_ends: Row = || {
+        let retired = NodeState {
+            version: 6,
+            ..entry("r1", POD, NodeStatus::Down, Some(""))
+        };
+        let state = table(&[&entry("m", OWN, NodeStatus::Alive, None), &retired]);
+        let members = MemberTable::new(Arc::clone(&state), "m");
+        let report = entry("r1", POD, NodeStatus::Alive, Some(""));
+        gossip(&state, "m").merge_state(vec![report]);
+        let target = restart_targets(&state.read(), "m")
+            .find(|(held, _)| held.name == "r1")
+            .map(|(held, address)| NodeState {
+                address: address.to_string(),
+                ..held.clone()
+            });
+        let Some(target) = target else {
+            return false;
+        };
+        let probe = Probe::start(&target, &state.read(), "m");
+        members.pod_not_ready_at("r1", Some(POD.into()));
+        let reply = answer("Mesh_a", ELSEWHERE, NodeStatus::Alive);
+        if GossipController::record_in_table(&state, "m", &probe, &reply).is_none() {
+            return false;
+        }
+        members.pod_ready("r1", MOVED.into());
+        let mesh_a = state.read()["Mesh_a"].clone();
+        let pending = Probe::start(&mesh_a, &state.read(), "m");
+        members.pod_deleted("r1");
+        let late = answer("Mesh_a", ELSEWHERE, NodeStatus::Leaving);
+        GossipController::record_in_table(&state, "m", &pending, &late).is_none()
+    };
     let alias_at_a_socket_it_left_counts: Row = || {
         let (state, members, _) = watched_pod();
         members.pod_not_ready_at("r1", Some(MOVED.into()));
@@ -1392,6 +1466,18 @@ fn a_pods_end_is_at_the_sockets_its_watch_saw_until_it_is_gone() {
         (
             "an alias bound at a socket it had left",
             alias_at_a_socket_it_left_counts,
+        ),
+        (
+            "an alias it yielded to a successor that then terminates",
+            alias_yielded_to_a_successor_that_terminates_counts,
+        ),
+        (
+            "an alias it declined for a claim that then terminates",
+            alias_declined_for_a_claim_that_terminates_counts,
+        ),
+        (
+            "an alias bound mid-dial at the socket it then left",
+            alias_bound_mid_dial_before_a_move_ends,
         ),
     ]
     .into_iter()
@@ -1686,6 +1772,45 @@ fn a_restart_answered_under_another_name_binds_a_down_discoverys_alias() {
     let again =
         restart_targets(&state.read(), "m").any(|(held, at)| held.name == "r1" && at == POD);
     assert!(again);
+}
+
+/// An alias at one socket leaves a restart probe at another to its own entry.
+#[test]
+fn a_restart_at_another_socket_counts_though_the_aliass_member_changed() {
+    use NodeStatus::{Alive, Down};
+
+    let (state, _members, _) = watched_pod();
+    let verdict = NodeState {
+        version: 6,
+        ..entry("r1", POD, Down, Some("Mesh_a"))
+    };
+    gossip(&state, "m").merge_state(vec![verdict]);
+    let (held, address) = restart_targets(&state.read(), "m")
+        .find(|(held, _)| held.name == "r1")
+        .map(|(held, address)| (held.clone(), address.to_string()))
+        .expect("the pod's report of its socket");
+    let target = NodeState { address, ..held };
+    let probe = Probe::start(&target, &state.read(), "m");
+    let reply = answer("Mesh_a", ELSEWHERE, Alive);
+    GossipController::record_in_table(&state, "m", &probe, &reply).expect("a new member");
+    let elsewhere = NodeState {
+        version: 1,
+        ..entry("r1", ANOTHER_POD, Alive, Some(""))
+    };
+    gossip(&state, "m").merge_state(vec![elsewhere]);
+    let (held, address) = restart_targets(&state.read(), "m")
+        .find(|(held, _)| held.name == "r1")
+        .map(|(held, address)| (held.clone(), address.to_string()))
+        .expect("the report at another socket");
+    let target = NodeState { address, ..held };
+    let probe = Probe::start(&target, &state.read(), "m");
+    let moved = NodeState {
+        version: 3,
+        ..entry("Mesh_a", ELSEWHERE, Alive, None)
+    };
+    gossip(&state, "m").merge_state(vec![moved]);
+    let reply = answer("r1", ANOTHER_POD, Alive);
+    assert!(GossipController::record_in_table(&state, "m", &probe, &reply).is_some());
 }
 
 /// Gossip carries no pod UID, so only this node's own probe binds an alias.

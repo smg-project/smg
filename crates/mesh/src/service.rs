@@ -509,20 +509,19 @@ struct PodTrace {
 
 impl PodTrace {
     fn read(mut bytes: &[u8]) -> Option<Self> {
-        let sockets = take_texts(&mut bytes)?;
-        let names = take_texts(&mut bytes)?;
+        Self::take(&mut bytes)
+    }
+
+    fn take(bytes: &mut &[u8]) -> Option<Self> {
+        let sockets = take_texts(bytes)?;
+        let names = take_texts(bytes)?;
         Some(Self { sockets, names })
     }
 
     fn bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        for texts in [&self.sockets, &self.names] {
-            bytes.extend(texts.len().to_le_bytes());
-            for text in texts {
-                bytes.extend(text.len().to_le_bytes());
-                bytes.extend(text.as_bytes());
-            }
-        }
+        put_texts(&mut bytes, &self.sockets);
+        put_texts(&mut bytes, &self.names);
         bytes
     }
 
@@ -531,10 +530,6 @@ impl PodTrace {
     }
 
     /// The latest socket alone: an alias bound at a socket the pod has left is not its.
-    fn current(&self) -> &[String] {
-        Self::current_of(&self.sockets)
-    }
-
     fn current_of(sockets: &[String]) -> &[String] {
         sockets
             .first()
@@ -544,6 +539,14 @@ impl PodTrace {
 
     fn has_name(&self, name: &str) -> bool {
         self.names.iter().any(|named| named == name)
+    }
+}
+
+fn put_texts(bytes: &mut Vec<u8>, texts: &[String]) {
+    bytes.extend(texts.len().to_le_bytes());
+    for text in texts {
+        bytes.extend(text.len().to_le_bytes());
+        bytes.extend(text.as_bytes());
     }
 }
 
@@ -575,15 +578,17 @@ enum PodPhase {
 
 /// The pod `name` as this node's watch sees it: its phase, each socket the watch saw it
 /// at, and each other name that answered at the latest while no successor was seen
-/// there. Only the sockets claim a discovery.
+/// there. Only the sockets claim a discovery. A name the pod yielded, or whose alias it
+/// saw claimed by another pod, is declined: its end never takes it from that alias.
 struct PodSight {
     phase: PodPhase,
     trace: PodTrace,
+    declined: Vec<String>,
 }
 
 impl PodSight {
     fn read(own: &NodeState, name: &str) -> Option<Self> {
-        let (phase, trace) = own
+        let (phase, mut rest) = own
             .metadata
             .get(&format!("{POD_SEEN}{name}"))?
             .split_first()?;
@@ -592,9 +597,12 @@ impl PodSight {
             2 => PodPhase::Terminating,
             _ => PodPhase::NotReady,
         };
+        let trace = PodTrace::take(&mut rest)?;
+        let declined = take_texts(&mut rest)?;
         Some(Self {
             phase,
-            trace: PodTrace::read(trace)?,
+            trace,
+            declined,
         })
     }
 
@@ -604,12 +612,18 @@ impl PodSight {
             PodPhase::Ready => 1,
             PodPhase::Terminating => 2,
         };
-        let seen = [vec![phase], self.trace.bytes()].concat();
+        let mut seen = [vec![phase], self.trace.bytes()].concat();
+        put_texts(&mut seen, &self.declined);
         own.metadata.insert(format!("{POD_SEEN}{name}"), seen);
     }
 
+    fn declines(&self, name: &str) -> bool {
+        self.declined.iter().any(|declined| declined == name)
+    }
+
     /// Sees the pod again. A sight with no socket keeps the one seen last, and every sight
-    /// keeps among the pod's names the member of the alias held at its latest socket.
+    /// takes among the pod's names the member of the alias held at its latest socket or the
+    /// one it leaves, or declines it if another pod claims it.
     fn seen(
         own: &NodeState,
         name: &str,
@@ -623,16 +637,24 @@ impl PodSight {
                 sockets: vec![String::new()],
                 names: Vec::new(),
             },
+            declined: Vec::new(),
         });
+        let left = sight.socket().to_owned();
         sight.phase = phase;
         if let Some(socket) = socket.filter(|socket| *socket != sight.socket()) {
             let sockets = &mut sight.trace.sockets;
             sockets.retain(|at| !at.is_empty() && at != socket);
             sockets.insert(0, socket.to_owned());
         }
-        let alias = Self::held_alias(own, name, sight.trace.current(), held);
-        if let Some(alias) = alias.filter(|alias| !sight.trace.has_name(alias)) {
-            sight.trace.names.push(alias);
+        let latest = [sight.socket().to_owned(), left];
+        let alias = Self::alias_at(&latest, held)
+            .filter(|alias| !sight.trace.has_name(alias) && !sight.declines(alias));
+        if let Some(alias) = alias {
+            if Self::claimed_elsewhere(own, name, &alias) {
+                sight.declined.push(alias);
+            } else {
+                sight.trace.names.push(alias);
+            }
         }
         sight
     }
@@ -665,10 +687,14 @@ impl PodSight {
             };
             let yields = succeeded && *phase == PodPhase::Terminating;
             let claims = pod != member && !yields;
-            if sight.trace.has_name(member) != claims {
+            if sight.trace.has_name(member) != claims || sight.declines(member) != yields {
                 sight.trace.names.retain(|named| named != member);
+                sight.declined.retain(|declined| declined != member);
                 if claims {
                     sight.trace.names.push(member.to_owned());
+                }
+                if yields {
+                    sight.declined.push(member.to_owned());
                 }
                 sight.write(own, pod);
             }
@@ -717,7 +743,7 @@ impl PodSight {
             Some(sight) => sight.trace.sockets.clone(),
             None => held.map(|(at, _)| at.clone()).into_iter().collect(),
         };
-        let alias = Self::held_alias(own, name, PodTrace::current_of(&sockets), held);
+        let alias = Self::own_alias(own, name, PodTrace::current_of(&sockets), held);
         let mut names: Vec<String> = std::iter::once(name.to_owned())
             .chain(sight.into_iter().flat_map(|sight| sight.trace.names))
             .collect();
@@ -733,14 +759,26 @@ impl PodSight {
         sockets: &[String],
         held: Option<&HeldAt>,
     ) -> Option<String> {
-        let (at, alias) = held?;
-        alias
-            .clone()
-            .filter(|_| sockets.contains(at))
-            .filter(|alias| !Self::claimed_elsewhere(own, name, alias))
+        Self::alias_at(sockets, held).filter(|alias| !Self::claimed_elsewhere(own, name, alias))
     }
 
-    /// A terminating pod's claim is older than any alias bound since, so it vetoes none.
+    /// The held alias's member the pod `name` has not declined.
+    fn own_alias(
+        own: &NodeState,
+        name: &str,
+        sockets: &[String],
+        held: Option<&HeldAt>,
+    ) -> Option<String> {
+        Self::held_alias(own, name, sockets, held)
+            .filter(|alias| !Self::read(own, name).is_some_and(|sight| sight.declines(alias)))
+    }
+
+    fn alias_at(sockets: &[String], held: Option<&HeldAt>) -> Option<String> {
+        let (at, alias) = held?;
+        alias.clone().filter(|_| sockets.contains(at))
+    }
+
+    /// A terminating pod's claim vetoes no alias: a pod that saw the claim declined it.
     fn claimed_elsewhere(own: &NodeState, name: &str, member: &str) -> bool {
         own.metadata
             .keys()
@@ -939,7 +977,7 @@ fn note_probe_address(
             let ended = match again {
                 Some(socket) => {
                     let sockets: Vec<String> = socket.map(str::to_owned).into_iter().collect();
-                    let alias = PodSight::held_alias(own, name, &sockets, held_at.as_ref());
+                    let alias = PodSight::own_alias(own, name, &sockets, held_at.as_ref());
                     PodTrace {
                         sockets,
                         names: alias.into_iter().collect(),
@@ -991,6 +1029,15 @@ fn member_behind<'a>(
     }
 }
 
+/// The member `held` speaks for at `address`: an alias only at the socket it was bound at.
+fn member_at<'a>(
+    table: &'a BTreeMap<String, NodeState>,
+    held: &'a NodeState,
+    address: &str,
+) -> Option<&'a NodeState> {
+    member_behind(table, held).filter(|_| held.address == address)
+}
+
 struct RestartHint<'a> {
     held: &'a NodeState,
     address: &'a str,
@@ -1012,10 +1059,7 @@ fn restart_hints<'a>(
                 let (reports, address) = SocketReports::read(value)?;
                 let checking =
                     reports.check_while_live && is_confirmed(held) && held.address != address;
-                // An alias speaks for its member only at the socket it was bound at.
-                let speaks_for = member_behind(table, held)
-                    .filter(|_| held.address == address)
-                    .unwrap_or(held);
+                let speaks_for = member_at(table, held, address).unwrap_or(held);
                 if !checking && is_live(speaks_for) {
                     return None;
                 }
@@ -1178,7 +1222,8 @@ impl<'a> Probe<'a> {
 
     fn unchanged_target(&self, table: &BTreeMap<String, NodeState>, held: &NodeState) -> bool {
         self.unchanged(held)
-            && member_behind(table, held).is_none_or(|member| self.unchanged(member))
+            && member_at(table, held, &self.target.address)
+                .is_none_or(|member| self.unchanged(member))
     }
 
     fn accepts(
