@@ -1,6 +1,8 @@
 # A manual profile leaves every placement to its binding's sessions rule,
-# which pins a key to the worker it first placed it on. The filter leaves
-# out a worker over the overload thresholds.
+# which pins a key to the worker it first placed it on. Under the default
+# recovery, `original`, a worker the key moves to joins as its second pin,
+# and the first leads again once routable. The filter leaves out a worker
+# over the overload thresholds.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]

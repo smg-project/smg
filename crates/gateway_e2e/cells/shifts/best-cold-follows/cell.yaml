@@ -1,30 +1,40 @@
 shows: Under best-with-temperature at 0.01 every request follows a queue that moves from one worker to the other.
 
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
 workers:
   - name: a
   - name: b
 
 script:
-  # A queue of a million tokens on `a`. A send no report shows yet counts
-  # 1,024 tokens, so `b` keeps the better score for the whole phase.
-  - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
   - until:
-      report_read: { worker: a, waiting: 1 }
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # A queue of a million tokens on `a` outweighs the 20 sends at 1,024 tokens
+  # each. `2 - 2/128` holds once the engine has read both reports.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:
-      report_read: { worker: b, waiting: 0 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.984375
   - send: { as: a-queued, count: 20 }
-  # The queue moves to `b`.
-  - state_load: { worker: a, load: { num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
-  - state_load: { worker: b, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  # The queue moves to `b`; running count 2 on each yields `2 - 4/128`.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - until:
-      report_read: { worker: a, waiting: 0 }
-  - until:
-      report_read: { worker: b, waiting: 1 }
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
   - send: { as: b-queued, count: 20 }
 
 expect:
-  # Scores 1 and 0 at 0.01 weigh the worse worker at e^-100 a draw. The
-  # picker at temperature 1 would send it about 5 of each 20.
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
   - answers:
       of: a-queued
       status: 200
@@ -33,7 +43,7 @@ expect:
       of: b-queued
       status: 200
       worker: { a: 20 }
-  - received: { a: 20, b: 20 }
+  - received: { a: 21, b: 21 }
   - metric:
       name: smg_worker_selection_total
       labels: { policy: follow }

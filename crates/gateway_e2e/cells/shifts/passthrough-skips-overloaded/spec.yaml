@@ -1,7 +1,15 @@
 # Passthrough behind the overload filter: the first worker of the
-# gateway's list that the filter keeps.
+# gateway's list that the filter keeps. The shadow ignores overload, so
+# it names the list's first worker on every request.
 apiVersion: smg.policy/v1
 profiles:
   first:
     filter: [healthy, not-overloaded]
     pick: passthrough
+  listed:
+    filter: [healthy]
+    pick: passthrough
+bindings:
+  - match: { model: "*" }
+    profile: first
+    shadow: listed
