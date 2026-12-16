@@ -163,10 +163,6 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
                 bulk,
             )
         };
-        until("the engine reads the starting records", || {
-            ask_http().is_ok()
-        })
-        .await;
         let mut served: Vec<_> = (0..4)
             .map(|_| ask_http().expect("a placement").worker().url().to_owned())
             .collect();
@@ -175,6 +171,21 @@ async fn a_fleet_with_no_load_endpoint_serves_under_the_shed_flag() {
         urls.sort();
         assert_eq!(served, urls, "{runtime:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_the_engine_holds_no_record_of_is_served_under_the_shed_flag() {
+    let (registry, policies, feed) = gateway(&["http://w:1", "http://w:2"], &flags_spec(true));
+    let mut picks = placed(&registry, &policies, 4);
+    picks.sort();
+    picks.dedup();
+    assert_eq!(picks, ["http://w:1", "http://w:2"]);
+    feed.publish(&reports(&[("http://w:1", 8)]));
+    until(
+        "w:1 left out at its limit beside w:2 with no record",
+        || placed(&registry, &policies, 4) == ["http://w:2"; 4],
+    )
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

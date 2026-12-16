@@ -321,7 +321,7 @@ A refusal says which stage or check removed the last worker.
 - A worker at its ceiling is *overloaded*.
   A limit that needs a `load.` metric also vetoes a worker whose record exceeds the specified age.
 - A failed HTTP poll leaves the record and its sample time intact.
-  A withdrawn record adds no measured capacity, and the worker counts as overloaded until it reports again.
+  A withdrawn record adds no measured capacity, and no limit that reads a record vetoes the worker until it reports again.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - Under `enforce`, only limits that count sends can make low-priority requests wait for capacity, up to the queue timeout.
 - A pool can still serve requests when `smg_policy_admission_load_limit_workers` reads 0 and `smg_policy_admission_load_limit_use_ratio` reads 1.

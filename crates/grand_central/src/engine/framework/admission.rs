@@ -312,8 +312,11 @@ const fn uncounted_bit(rule: usize) -> u64 {
 const NOT_READY: u64 = uncounted_bit(put_out::RULES);
 const UNCOUNTED: u64 =
     NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
+/// The engine holds no load record of the worker: the overload veto leaves
+/// out the load limits that read one ([`LoadLimits::report_rules`]).
+const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) < 64);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 64);
 
 /// Whether a worker whose word is `word` has room for the bands of
 /// `level`: every load limit of its pool counts it, and none reads it
@@ -965,6 +968,8 @@ pub(crate) struct LoadLimits {
     queue_pools: u8,
     /// Crossing and uncounted bits of the limits that count sends.
     queue_rules: u64,
+    /// Crossing and uncounted bits of the limits that read a load report.
+    report_rules: u64,
     /// The workers that each load limit counts, one place a rule: the log
     /// and the series read them, and no request does.
     counted: Box<[AtomicU32]>,
@@ -1052,9 +1057,13 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
+        let mut report_rules = 0;
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
+            if rule.loads {
+                report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+            }
             if !rule.reads_sends() {
                 continue;
             }
@@ -1079,6 +1088,7 @@ impl LoadLimits {
             local_pools,
             queue_pools,
             queue_rules,
+            report_rules,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
             members: Default::default(),
@@ -2254,6 +2264,9 @@ impl Held {
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
+                    if rule.loads && report.is_none() {
+                        is |= UNREPORTED;
+                    }
                     continue;
                 };
                 if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
@@ -2379,7 +2392,7 @@ impl Held {
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
-                over: AtomicU64::new(UNCOUNTED),
+                over: AtomicU64::new(UNCOUNTED | UNREPORTED),
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
