@@ -755,6 +755,8 @@ mod avx2 {
         )
     }
 
+    /// Deinterleaves eight consecutive `[f32; 3]` RGB pixels into three
+    /// 8-lane channel vectors `[R, G, B]`.
     #[inline]
     #[target_feature(enable = "avx2")]
     fn deinterleave_8_rgb_avx2(half: &[[f32; 3]; 8]) -> [__m256; 3] {
@@ -771,6 +773,12 @@ mod avx2 {
         ]
     }
 
+    /// Normalizes `[R, G, B]` in exact `(x / 255 - mean) / std` `f32` order,
+    /// rounds ties-to-even to `bfloat16`, and logically shifts right by 16 so
+    /// every signed `i32` lane lies in `0..=0xFFFF`; that guarantees the
+    /// downstream `_mm256_packus_epi32` is lossless (an arithmetic shift would
+    /// produce negative lanes for values below `255 * mean`, which `packus`
+    /// would saturate to `0x0000`).
     #[inline]
     #[target_feature(enable = "avx2")]
     fn norm_to_bf16_u32_avx2(chans: [__m256; 3]) -> [__m256i; 3] {
@@ -793,6 +801,13 @@ mod avx2 {
         })
     }
 
+    /// AVX2 direct-to-wire writer for one `PATCH_SIZE`-row resized strip:
+    /// packs each channel row's two 8-lane `0..=0xFFFF` vectors losslessly
+    /// with `_mm256_packus_epi32` (guaranteed non-negative by the logical
+    /// shift in [`norm_to_bf16_u32_avx2`]) and `_mm256_permute4x64_epi64`.
+    /// Returns `false` if `strip` has fewer than
+    /// `PATCH_SIZE * cols * PATCH_SIZE` pixels, if `runs` runs out before
+    /// `cols` patches, or if a run is shorter than one patch.
     #[target_feature(enable = "avx2")]
     fn write_resized_bf16_strip_avx2(
         strip: &[f32],
