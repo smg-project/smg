@@ -2329,9 +2329,41 @@ struct SnapshotPacer {
 struct PacerSlots {
     next: u64,
     held: BTreeMap<u64, Instant>,
+    /// The latest instant a reservation or a look at the clock was made
+    /// at: time on the clock never goes back, so an earlier instant asked
+    /// later counts as this one. Every slot let go as expired ended by it.
+    latest: Option<Instant>,
 }
 
 impl PacerSlots {
+    /// `asked`, or the latest instant the clock was asked at if that is
+    /// later: a caller that read the time and then waited for the lock
+    /// cannot place a slot before one already let go as past.
+    fn now(&mut self, asked: Instant) -> Instant {
+        let now = self.latest.map_or(asked, |latest| latest.max(asked));
+        self.latest = Some(now);
+        now
+    }
+
+    /// A slot of `span` at the clock, asked at `asked`.
+    fn reserve(&mut self, span: Duration, asked: Instant) -> Reservation {
+        let now = self.now(asked);
+        self.expire(now);
+        let start = self.clock(now);
+        let end = start + span;
+        self.next += 1;
+        let id = self.next;
+        self.held.insert(id, end);
+        Reservation {
+            id: Some(id),
+            delay: end.saturating_duration_since(now + SNAPSHOT_BURST),
+            #[cfg(test)]
+            start,
+            #[cfg(test)]
+            end,
+        }
+    }
+
     /// Let go of the slots whose end has passed by `now`.
     fn expire(&mut self, now: Instant) {
         while let Some(entry) = self.held.first_entry() {
@@ -2365,35 +2397,25 @@ impl SnapshotPacer {
         self.reserve_at(bytes, now).delay
     }
 
-    /// A slot on the clock for `bytes`, asked at `now`: how long they wait,
-    /// and the slot, for a [`PacerRefund`].
-    fn reserve_at(&self, bytes: usize, now: Instant) -> Reservation {
+    /// A slot on the clock for `bytes`, asked now (read under the lock):
+    /// how long they wait, and the slot, for a [`PacerRefund`].
+    fn reserve(&self, bytes: usize) -> Reservation {
         if self.rate == 0 {
-            return Reservation {
-                id: None,
-                delay: Duration::ZERO,
-                #[cfg(test)]
-                start: now,
-                #[cfg(test)]
-                end: now,
-            };
+            return Reservation::unpaced(Instant::now());
         }
         let span = self.span(bytes);
         let mut slots = self.slots.lock();
-        slots.expire(now);
-        let start = slots.clock(now);
-        let end = start + span;
-        slots.next += 1;
-        let id = slots.next;
-        slots.held.insert(id, end);
-        Reservation {
-            id: Some(id),
-            delay: end.saturating_duration_since(now + SNAPSHOT_BURST),
-            #[cfg(test)]
-            start,
-            #[cfg(test)]
-            end,
+        slots.reserve(span, Instant::now())
+    }
+
+    /// [`Self::reserve`] asked at `now`, which may be a stale reading.
+    #[cfg(test)]
+    fn reserve_at(&self, bytes: usize, now: Instant) -> Reservation {
+        if self.rate == 0 {
+            return Reservation::unpaced(now);
         }
+        let span = self.span(bytes);
+        self.slots.lock().reserve(span, now)
     }
 
     /// The send time of `bytes` at the rate.
@@ -2412,6 +2434,7 @@ impl SnapshotPacer {
     #[cfg(test)]
     fn clock_at(&self, now: Instant) -> Instant {
         let mut slots = self.slots.lock();
+        let now = slots.now(now);
         slots.expire(now);
         slots.clock(now)
     }
@@ -2429,6 +2452,20 @@ struct Reservation {
     /// Where it ends.
     #[cfg(test)]
     end: Instant,
+}
+
+impl Reservation {
+    /// No slot: unpaced bytes go at once.
+    fn unpaced(#[cfg_attr(not(test), expect(unused_variables))] now: Instant) -> Self {
+        Self {
+            id: None,
+            delay: Duration::ZERO,
+            #[cfg(test)]
+            start: now,
+            #[cfg(test)]
+            end: now,
+        }
+    }
 }
 
 /// A paced chunk's bytes, refunded to the pacer unless [`Self::sent`]: a
@@ -2858,7 +2895,7 @@ impl Subscriber {
                             if self.snapshot_pacer.rate > 0 {
                                 self.paced_snapshot_bytes += bytes as u64;
                             }
-                            let reservation = self.snapshot_pacer.reserve_at(bytes, Instant::now());
+                            let reservation = self.snapshot_pacer.reserve(bytes);
                             let delay = reservation.delay;
                             if !delay.is_zero() {
                                 // A stream dropped while it waits gives its

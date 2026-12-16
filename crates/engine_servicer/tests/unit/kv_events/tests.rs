@@ -3986,11 +3986,43 @@ fn cancelling_streams_in_any_order_leaves_no_delay_behind() {
     }
 }
 
+/// A stream that read the time and then waited for the lock gets no slot
+/// before one already sent: with 250 ms chunks, A is reserved at 0 and
+/// sent; B reads 200 ms and pauses; C is reserved at 250 ms, letting A's
+/// passed slot go, and is cancelled; B resumes with its 200 ms reading,
+/// then D is reserved at 260 ms. B does not start inside A, nor D inside B.
+#[test]
+fn a_stale_reading_never_places_a_slot_before_a_sent_one() {
+    const RATE: u64 = 1 << 20;
+    const CHUNK: usize = RATE as usize / 4;
+    let pacer = SnapshotPacer::new(RATE);
+    let zero = Instant::now();
+    let at = |ms: u64| zero + Duration::from_millis(ms);
+    let a = pacer.reserve_at(CHUNK, at(0));
+    let b_read = at(200);
+    let c = pacer.reserve_at(CHUNK, at(250));
+    pacer.refund(&c);
+    let b = pacer.reserve_at(CHUNK, b_read);
+    assert!(
+        b.start >= a.end,
+        "B starts {:?} inside A, sent",
+        a.end.saturating_duration_since(b.start)
+    );
+    let d = pacer.reserve_at(CHUNK, at(260));
+    assert!(
+        d.start >= b.end,
+        "D starts {:?} inside B",
+        b.end.saturating_duration_since(d.start)
+    );
+}
+
 /// Reservations, sends and refunds in a pseudo-random order at
 /// nondecreasing instants, checked against a model of the slots held (not
 /// refunded, end not yet passed): the clock is the later of now and the
 /// last held end, never more; so a new slot never starts inside a held
-/// one, and with nothing held the next slot starts now.
+/// one, and with nothing held the next slot starts now. Every so often the
+/// run drains: the waiting slots are refunded in a random order and time
+/// passes the sent ones, after which the next slot starts now.
 #[test]
 fn no_refund_order_lets_a_slot_overlap_a_kept_one() {
     const RATE: u64 = 1 << 20;
@@ -4006,8 +4038,28 @@ fn no_refund_order_lets_a_slot_overlap_a_kept_one() {
     // Slots sent and slots still waiting, until their end passes.
     let mut sent: Vec<Reservation> = Vec::new();
     let mut waiting: Vec<Reservation> = Vec::new();
+    // Times the pacer's clock fell back to now from ahead of it (it held
+    // some slots and then none), and drains of a pacer holding some.
     let mut emptied = 0;
-    for _ in 0..20_000 {
+    let mut drains = 0;
+    let mut was_held = false;
+    for step in 1..=20_000 {
+        let holding = sent.iter().chain(&waiting).any(|slot| slot.end > now);
+        if step % 500 == 0 && holding && !sent.is_empty() && !waiting.is_empty() {
+            drains += 1;
+            was_held = true;
+            while !waiting.is_empty() {
+                let index = next(waiting.len() as u64) as usize;
+                pacer.refund(&waiting.swap_remove(index));
+            }
+            now = sent.iter().map(|slot| slot.end).fold(now, Instant::max);
+            assert_eq!(
+                pacer.clock_at(now),
+                now,
+                "a drained pacer's clock is {:?} ahead",
+                pacer.clock_at(now) - now
+            );
+        }
         now += Duration::from_millis(next(300));
         sent.retain(|slot| slot.end > now);
         let held_end = sent
@@ -4018,9 +4070,10 @@ fn no_refund_order_lets_a_slot_overlap_a_kept_one() {
             .max();
         let clock = pacer.clock_at(now);
         assert_eq!(clock, held_end.map_or(now, |end| end.max(now)));
-        if held_end.is_none() {
+        if was_held && clock == now {
             emptied += 1;
         }
+        was_held = clock > now;
         match next(4) {
             0 | 1 => {
                 let bytes = 1 + next(2 * RATE) as usize;
@@ -4047,7 +4100,11 @@ fn no_refund_order_lets_a_slot_overlap_a_kept_one() {
             _ => {}
         }
     }
-    assert!(emptied > 0, "the run never held nothing");
+    assert!(drains > 0, "the run never drained");
+    assert!(
+        emptied >= drains,
+        "the pacer emptied {emptied} times over {drains} drains"
+    );
 }
 
 /// Time the pacer sat idle banks no credit past one burst: after a quiet spell the next bytes wait their rate.
