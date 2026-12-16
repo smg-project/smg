@@ -1051,12 +1051,14 @@ async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
         Push,
         Conflict,
         Legacy,
+        TemporaryExpansion,
         RacingOmission,
     }
     for source in [
         Source::Push,
         Source::Conflict,
         Source::Legacy,
+        Source::TemporaryExpansion,
         Source::RacingOmission,
     ] {
         let (registry, monitor) = build_monitor();
@@ -1076,10 +1078,13 @@ async fn rank_width_retirement_keeps_a_busy_poll_instead_of_a_backdated_push() {
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
         match source {
-            Source::Legacy => {
+            Source::Legacy | Source::TemporaryExpansion => {
+                if matches!(source, Source::TemporaryExpansion) {
+                    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+                }
                 let mut listing = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
                 listing.dp_rank_count_unverified = true;
-                polled_at(&monitor, &w, t, listing);
+                polled_at(&monitor, &w, at(500), listing);
             }
             Source::Conflict => {
                 monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), t);
@@ -1155,8 +1160,9 @@ async fn rank_width_an_omission_cannot_restore_a_retired_push_floor() {
         poll_with_slots(&[(0, 1000)], 1, 4),
     );
     assert!(!published_report(&monitor, w.url()).lists_every_rank());
-    // Newer than the previous push, but still before the shrink.
-    old.age = Duration::from_millis(1200);
+    // 990 ms is after the verdict floor (980 ms) but before the
+    // shrink (1000 ms). Only the membership cutoff rejects it.
+    old.age = Duration::from_millis(1020);
     monitor.apply_pushed_load(&w, 0, &old, at(2030));
     polled_between(
         &monitor,
@@ -1169,4 +1175,41 @@ async fn rank_width_an_omission_cannot_restore_a_retired_push_floor() {
         published_report(&monitor, w.url()).loads[0].max_running_requests,
         4
     );
+}
+
+#[tokio::test]
+async fn rank_width_a_racing_omission_retires_only_the_rank_losing_its_floor() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://scoped-floor:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    polled_at(&monitor, &w, t, full.clone());
+    monitor.apply_pushed_load(&w, 0, &rank_push(3, 4), at(100));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1005));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4).with_requests(1, 8), at(1010));
+    monitor.apply_pushed_load(&w, 2, &pushed(1), at(1030));
+    assert!(w.is_overloaded());
+    polled_between(&monitor, &w, (at(1000), at(1040)), full);
+    assert!(w.is_overloaded());
+    assert_eq!(
+        published_report(&monitor, w.url()).loads[1].num_waiting_reqs,
+        8
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_rejected_push_cannot_hide_a_polled_queue() {
+    let (monitor, w) = rank_monitor("grpc://rejected-queue:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &pushed(1).with_requests(1, 0), t);
+    let mut stale = pushed(1).with_requests(1, 8);
+    stale.age = Duration::from_secs(2);
+    monitor.apply_pushed_load(&w, 0, &stale, at(1030));
+    let mut full = poll_with_slots(&[(0, 1000)], 1, 4);
+    full.loads[0].num_waiting_reqs = 1;
+    polled_between(&monitor, &w, (at(1000), at(1040)), full);
+    assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 1);
 }
