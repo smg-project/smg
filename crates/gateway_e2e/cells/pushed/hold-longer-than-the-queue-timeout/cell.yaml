@@ -1,0 +1,44 @@
+shows: Without a controller, a request held before a gRPC worker waits out its hold queue's timeout_ms of 3 seconds, past the gateway's --queue-timeout-secs of 1, and is refused with 429 policy_hold_timeout; the gateway's queue bound does not cut the hold.
+
+gateway:
+  args: [--queue-timeout-secs, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  # No later record frees the limit: the held request waits until its hold times out.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # The engine takes each report on a task of its own: wait until it counts this one.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # The limit is full, so a plain send is held; an open send could not read its refusal.
+  - send: { as: held }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  # Ended at the hold's 3 seconds, not at the gateway's 1-second bound.
+  - answers:
+      of: held
+      status: 429
+      code: policy_hold_timeout
+      worker: { a: 0 }
+      took_ms: { min: 3000, max: 6000 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 1
