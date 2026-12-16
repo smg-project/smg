@@ -2506,6 +2506,9 @@ impl Relaying<'_> {
     /// is not asked from where the pages stopped but filled as the gap before
     /// the next live batch. A roll is not marked lost at once: the live
     /// socket may still hold what it skipped, queued while the pages ran.
+    /// The page that showed the roll is dropped too and asked again by that
+    /// gap's fill, so what the buffer evicts in between becomes holes, as
+    /// after a single cut-short replay.
     ///
     /// The trade-off: until that live batch comes, the record ends where
     /// the pages stopped. An engine that goes idle right after a start

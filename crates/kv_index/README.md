@@ -158,7 +158,8 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   started past where the one before stopped because the engine's buffer rolled between them) is
   not resumed, since a later page could come from a restarted engine: the rest is filled as the
   gap before the next live batch. A roll is not marked lost at once, since the live socket may
-  still hold the batches it skipped. Until the next live batch, an engine that went idle shows a
+  still hold the batches it skipped; the page that showed the roll is dropped and asked again by
+  that gap's fill, so what the engine evicts in between becomes holes. Until the next live batch, an engine that went idle shows a
   window that reads as whole from its first batch, and a subscriber from zero gets that prefix from the
   history without the tail and without a degraded mark. A live batch the replay already brought
   is a duplicate only if its payload matches the replayed one byte for byte; any other payload
