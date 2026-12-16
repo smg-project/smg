@@ -27,7 +27,11 @@ fn ready_pod(state: &RwLock<BTreeMap<String, NodeState>>, name: &str, address: &
 /// outlive any probe: what is left are its reports of probe sockets.
 fn probe_reports(own: &NodeState) -> NodeState {
     let mut own = own.clone();
-    own.metadata.retain(|key, _| !key.starts_with("pod-seen:"));
+    own.metadata.retain(|key, _| {
+        ["pod-seen:", "pod-end", "name-of:"]
+            .iter()
+            .all(|mark| !key.starts_with(mark))
+    });
     own
 }
 
@@ -711,31 +715,16 @@ fn a_retired_alias_stays_down_while_its_pod_keeps_its_address() {
 
 /// A failed probe writes its verdict only over the entry it read: a leave
 /// the table took while the probe ran stands, and an entry that did not
-/// move turns `Suspected` one version past the one read.
+/// move turns `Suspected` one version past the one read. The verdict is
+/// written here, not through this node's own server, which is not serving.
 #[tokio::test]
 async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
-    use crate::gossip_service::GossipService;
-
-    // This node's own server takes the verdict the probe broadcasts to
-    // every member it holds `Alive`, this node among them.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind this node");
-    let addr = listener.local_addr().expect("the address of this node");
+    let addr: SocketAddr = "127.0.0.1:2".parse().expect("this node's address");
     let own = NodeState {
         address: addr.to_string(),
         ..node("self")
     };
     let state = Arc::new(RwLock::new(BTreeMap::from([("self".to_string(), own)])));
-    let server = GossipService::new(Arc::clone(&state), addr, addr, "self")
-        .prepare(Some(listener))
-        .await
-        .expect("this node's server");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "this node's server answers for the duration of the case"
-    )]
-    let served = tokio::spawn(server.serve(std::future::pending::<()>()));
     let controller = GossipController::new(
         Arc::clone(&state),
         addr,
@@ -782,7 +771,6 @@ async fn a_failed_probe_writes_its_verdict_only_over_the_entry_it_read() {
         }),
         "the entry the probe read turns Suspected one version on"
     );
-    served.abort();
 }
 
 /// A matching failed probe advances `Init` and `Alive` to `Suspected` and
@@ -1066,7 +1054,7 @@ fn a_ready_socket_is_probed_without_reopening_the_departing_owner() {
         let sent = Probe::state_sync(&state.read(), "self");
         assert_eq!(sent.nodes, [leave.clone(), own.clone()]);
         assert!(!controller.has_another_member());
-        members.pod_not_ready("r1");
+        members.pod_not_ready_at("r1", None);
         let peer = controller.probe_targets();
         assert_eq!(
             peer["r1"].address, "127.0.0.1:5",
@@ -1133,7 +1121,7 @@ fn an_ordinary_answer_keeps_the_ready_socket_for_a_later_restart() {
             let members = MemberTable::new(Arc::clone(&state), "self");
             members.pod_deleted(target);
             assert!(controller.probe_targets().is_empty());
-            assert_eq!(state.read()["self"], own);
+            assert_eq!(probe_reports(&state.read()["self"]), probe_reports(&own));
         }
     }
 }
@@ -1420,7 +1408,7 @@ fn a_reply_sent_before_the_pod_went_away_cannot_restore_its_member() {
         status: NodeStatus::Alive as i32,
     };
     let withdrawals: [fn(&MemberTable); 3] = [
-        |members| drop(members.pod_not_ready("r1")),
+        |members| drop(members.pod_not_ready_at("r1", None)),
         |members| drop(members.pod_deleted("r1")),
         |members| members.pod_replaced("r1"),
     ];
@@ -1471,7 +1459,7 @@ fn a_failed_pod_probe_does_not_hide_the_pod_going_away() {
         status: NodeStatus::Alive as i32,
     };
     let withdrawals: [fn(&MemberTable); 2] = [
-        |members| drop(members.pod_not_ready("r1")),
+        |members| drop(members.pod_not_ready_at("r1", None)),
         |members| drop(members.pod_deleted("r1")),
     ];
     for (case, withdraw) in withdrawals.into_iter().enumerate() {
@@ -1536,10 +1524,10 @@ fn a_relist_of_a_pod_still_not_ready_keeps_a_later_reply() {
     };
     write_member(&mut state.write(), "self", Write::Peer(peer));
     members.pod_ready("r1", socket.into());
-    members.pod_not_ready("r1");
+    members.pod_not_ready_at("r1", None);
     let targets = controller.probe_targets();
     let fresh = Probe::start(&targets["r1"], &state.read(), "self");
-    members.pod_not_ready("r1");
+    members.pod_not_ready_at("r1", None);
     let back = GossipController::record_in_table(&state, "self", &fresh, &alive)
         .expect("a relist is no new withdrawal");
     assert_eq!(back.status, NodeStatus::Alive as i32);
@@ -1612,7 +1600,7 @@ fn a_deletion_after_not_ready_voids_a_reply_sent_in_between() {
         if seen_ready_first {
             members.pod_ready("r1", socket.into());
         }
-        members.pod_not_ready("r1");
+        members.pod_not_ready_at("r1", None);
         let targets = controller.probe_targets();
         let sent = Probe::start(&targets["r1"], &state.read(), "self");
         members.pod_deleted("r1");
@@ -1932,7 +1920,7 @@ fn only_a_probe_of_the_current_socket_after_the_latest_leave_restores_the_member
                             write_member(&mut state.write(), "self", Write::Peer(leave));
                         }
                         NotReady => {
-                            members.pod_not_ready(target);
+                            members.pod_not_ready_at(target, None);
                         }
                         Deleted => {
                             members.pod_deleted(target);
