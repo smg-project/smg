@@ -1,0 +1,9 @@
+# Power-of-two over the resident tokens the workers report. With two
+# workers the picker draws none and compares both.
+apiVersion: smg.policy/v1
+profiles:
+  two:
+    filter: [healthy]
+    score:
+      - resident-work: { request_tokens: 0 }
+    pick: power-of-two

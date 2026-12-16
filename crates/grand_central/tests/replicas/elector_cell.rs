@@ -11,7 +11,7 @@
 use std::{
     env, fs,
     path::Path,
-    process::Command,
+    process::{Child, Command},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -23,6 +23,7 @@ use smg_grand_central::service::elector::{
 const ROLE: &str = "SMG_ELECTOR_CELL_ROLE";
 const LEASE: &str = "SMG_ELECTOR_CELL_LEASE";
 const TEST: &str = "two_processes_over_one_lease_file_hand_over_without_an_overlap";
+const CHILD_START_LIMIT: Duration = Duration::from_secs(120);
 
 /// Shorten the timings while preserving the order of period, deadline and duration.
 fn settings() -> ElectionSettings {
@@ -93,7 +94,7 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
             // Suspend renewals until takeover, with a timeout so a failed handover cannot hang.
             let mut watch = FileLease::new(path);
             let stalled = Instant::now();
-            while stalled.elapsed() < Duration::from_secs(10) {
+            while stalled.elapsed() < CHILD_START_LIMIT {
                 let moved = watch
                     .read()
                     .expect("read")
@@ -122,6 +123,15 @@ fn run_child(role: &str, path: &Path) -> Vec<String> {
         }
     }
     lines
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
 }
 
 struct Line {
@@ -210,31 +220,37 @@ fn two_processes_over_one_lease_file_hand_over_without_an_overlap() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let path = dir.path().join("lease");
     let spawn = |role: &str| {
-        Command::new(env::current_exe().expect("this test binary"))
-            .args(["--exact", TEST, "--test-threads=1"])
-            .env(ROLE, role)
-            .env(LEASE, &path)
-            .spawn()
-            .expect("a child process")
+        ChildGuard(
+            Command::new(env::current_exe().expect("this test binary"))
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(ROLE, role)
+                .env(LEASE, &path)
+                .spawn()
+                .expect("a child process"),
+        )
     };
     let mut holder = spawn("holder");
     // Wait for the first write so the taker cannot race the initial acquisition.
     let started = Instant::now();
     while !path.exists() {
+        if let Some(status) = holder.0.try_wait().expect("the holder's state") {
+            panic!("the holder ended with {status} before it wrote the lease");
+        }
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "the holder never wrote the lease"
+            started.elapsed() < CHILD_START_LIMIT,
+            "the holder wrote no lease in {CHILD_START_LIMIT:?}"
         );
         thread::sleep(Duration::from_millis(5));
     }
     let mut taker = spawn("taker");
+    // The taker first: a failed taker ends the run at once, not after the holder's stall.
     assert!(
-        holder.wait().expect("the holder").success(),
-        "the holder's run"
+        taker.0.wait().expect("the taker").success(),
+        "the taker's run"
     );
     assert!(
-        taker.wait().expect("the taker").success(),
-        "the taker's run"
+        holder.0.wait().expect("the holder").success(),
+        "the holder's run"
     );
 
     // After a scheduling delay, a takeover can lose the compare-and-swap to a renewal.

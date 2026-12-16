@@ -53,7 +53,6 @@ fn a_retry_that_states_no_size_moves_only_the_output_in_each_kind() {
 }
 
 #[test]
-#[ignore = "finding: a retry that states no size tells no prompt token to the tokens series"]
 fn a_retry_that_states_no_size_tells_its_prompts_tokens_at_its_good_end() {
     let limits = every_kind();
     let _first = estimated(&limits, 60, 40, MINUTE);
@@ -69,6 +68,20 @@ fn a_retry_that_states_no_size_tells_its_prompts_tokens_at_its_good_end() {
         limits[0].read().told,
         Some([60, 100, 20]),
         "an end with no output tells its prompt too"
+    );
+}
+
+#[test]
+fn a_retry_that_states_no_size_and_ends_with_no_output_moves_no_budget() {
+    let limits = every_kind();
+    let _first = estimated(&limits, 60, 40, MINUTE);
+    let charged = spent(&limits[0]);
+    let retry = Charged::again(&limits, 0, NOBODY, 0, false);
+    ended(&limits, retry, (80, 50, 0), MINUTE);
+    assert_eq!(
+        spent(&limits[0]),
+        charged,
+        "the first charge stands in every budget"
     );
 }
 

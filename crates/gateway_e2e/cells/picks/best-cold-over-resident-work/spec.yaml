@@ -1,0 +1,10 @@
+# Best-with-temperature near zero over the resident tokens the workers
+# report. A worse score weighs exp(-1 / 0.01) against the best: none.
+apiVersion: smg.policy/v1
+profiles:
+  cold:
+    filter: [healthy]
+    score:
+      - resident-work: { request_tokens: 0 }
+    pick:
+      best-with-temperature: { temperature: 0.01 }
